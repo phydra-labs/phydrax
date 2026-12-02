@@ -39,7 +39,7 @@ def _constant_growth_problem(*, initial: Any = 1.0) -> Any:
     return domain, batch, problem
 
 
-def test_neural_galerkin_scenario_1() -> None:
+def test_diffrax_neural_galerkin_evolves_and_reconstructs_constant_field() -> None:
     _domain, batch, problem = _constant_growth_problem()
     grid = phx.dynamics.TimeGrid(
         jnp.asarray([0.0, 0.1, 0.2]),
@@ -63,6 +63,9 @@ def test_neural_galerkin_scenario_1() -> None:
     assert jnp.all(jnp.isfinite(dense.data))
     assert jnp.all(result.audit.accepted)
     assert jnp.max(result.audit.relative_projection_defect) < 1e-10
+
+
+def test_default_tsit5_neural_galerkin_matches_exponential_growth() -> None:
     _domain, _batch, problem = _constant_growth_problem()
     grid = phx.dynamics.TimeGrid(
         jnp.linspace(0.0, 0.4, 5),
@@ -84,6 +87,9 @@ def test_neural_galerkin_scenario_1() -> None:
         atol=2e-6,
     )
     assert result.parameter_solution.solver_name == "Tsit5"
+
+
+def test_gram_neural_galerkin_accepts_randomized_nystrom_preconditioning() -> None:
     _domain, _batch, problem = _constant_growth_problem()
     damping = 1e-3
     tangent = phx.solver.NeuralTangentSolvePolicy(

@@ -95,7 +95,12 @@ def _far_field(
         schedule.point_order.sorted_active, strengths[order], 0.0
     )
     multipoles, _ = plan._upward_pass(
-        structure, relative / scales[:, None], sorted_strengths, operators
+        schedule,
+        structure.schedule_plan,
+        structure.positions.dtype,
+        relative / scales[:, None],
+        sorted_strengths,
+        operators,
     )
     local, _, _ = plan._downward_pass(structure, multipoles, operators)
     potential, gradient = jax.vmap(
@@ -196,7 +201,9 @@ def _case(
     synchronize((sorted_positions, sorted_strengths, normalized_relative))
     upward, phases["upward"] = measure(
         fmm_plan._upward_pass,
-        structure,
+        schedule,
+        structure.schedule_plan,
+        structure.positions.dtype,
         normalized_relative,
         sorted_strengths,
         operators,

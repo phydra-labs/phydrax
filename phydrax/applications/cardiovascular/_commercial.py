@@ -1396,6 +1396,48 @@ def evaluate_cardiovascular_release_candidate(
         raise TypeError("signature_verifiers must be a verifier mapping.")
     timestamp = _timestamp(at_time, "at_time")
     reasons: list[str] = []
+    _check_release_case_scope(profile, bundle, reasons)
+    completed_execution_pairs = _completed_release_run_pairs(bundle, reasons)
+    reasons.extend(bundle.artifacts.blockers(profile.required_artifact_kinds, timestamp))
+    reasons.extend(
+        _dependency_profile_blockers(
+            profile.dependency_profile_ids,
+            dependency_profiles,
+            trust_policy,
+            timestamp,
+        )
+    )
+    gates_by_gate = {gate.gate: gate for gate in bundle.gates}
+    known_ids = _known_evidence_ids(profile, bundle)
+    for gate in CardiovascularReleaseGate:
+        gate_record = gates_by_gate.get(gate)
+        if gate_record is None:
+            reasons.append(f"missing-gate:{gate.gate_key}")
+            continue
+        _check_gate_evidence(
+            gate,
+            gate_record,
+            profile.security_policy,
+            bundle.roles,
+            trust_policy,
+            signature_verifiers,
+            timestamp,
+            known_ids,
+            completed_execution_pairs,
+            reasons,
+        )
+    _check_release_clause_evidence(profile, bundle, gates_by_gate, reasons)
+    _check_non_claim_evidence(profile, bundle, signature_verifiers, timestamp, reasons)
+    return _make_release_candidate(
+        profile, bundle, dependency_profiles, timestamp, reasons
+    )
+
+
+def _check_release_case_scope(
+    profile: CardiovascularCommercialSupportProfile,
+    bundle: CardiovascularQualificationBundle,
+    reasons: list[str],
+) -> None:
     if bundle.roles.release_approver_id not in profile.security_policy.trusted_signer_ids:
         reasons.append("untrusted-release-approver")
     if bundle.support_tuple.support_tuple_id != profile.support_tuple.support_tuple_id:
@@ -1436,6 +1478,12 @@ def evaluate_cardiovascular_release_candidate(
         not in bundle.case_manifest.data_rights_ids
     ):
         reasons.append("case-data-rights-artifact-missing")
+
+
+def _completed_release_run_pairs(
+    bundle: CardiovascularQualificationBundle,
+    reasons: list[str],
+) -> set[tuple[str, str]]:
     execution_by_id = {
         manifest.manifest_id: manifest for manifest in bundle.execution_manifests
     }
@@ -1458,57 +1506,61 @@ def evaluate_cardiovascular_release_candidate(
         ):
             completed_execution_pairs.add((record.record_id, execution.manifest_id))
 
-    reasons.extend(bundle.artifacts.blockers(profile.required_artifact_kinds, timestamp))
-    reasons.extend(
-        _dependency_profile_blockers(
-            profile.dependency_profile_ids,
-            dependency_profiles,
-            trust_policy,
-            timestamp,
-        )
-    )
-    gates_by_gate = {gate.gate: gate for gate in bundle.gates}
-    known_ids = _known_evidence_ids(profile, bundle)
-    for gate in CardiovascularReleaseGate:
-        gate_record = gates_by_gate.get(gate)
-        if gate_record is None:
-            reasons.append(f"missing-gate:{gate.gate_key}")
-            continue
-        evidence = gate_record.release_evidence
-        if evidence.reviewer_id != bundle.roles.expected_reviewer(gate):
-            reasons.append(f"independent-reviewer-mismatch:{gate.gate_key}")
-        if evidence.reviewer_id not in profile.security_policy.authorized_reviewer_ids:
-            reasons.append(f"unauthorized-reviewer:{gate.gate_key}")
-        if gate_record.signer_id not in profile.security_policy.trusted_signer_ids:
-            reasons.append(f"untrusted-gate-signer:{gate.gate_key}")
-        elif gate_record.signer_id not in signature_verifiers:
-            reasons.append(f"missing-gate-verifier:{gate.gate_key}")
-        elif not gate_record.verify(signature_verifiers[gate_record.signer_id]):
-            reasons.append(f"invalid-gate-signature:{gate.gate_key}")
-        if not evidence.passed:
-            reasons.append(f"failed-gate:{gate.gate_key}")
-        elif evidence.deviation_ids:
-            reasons.append(f"unapproved-deviation:{gate.gate_key}")
-        elif not evidence.is_current(timestamp):
-            reasons.append(f"stale-gate:{gate.gate_key}")
-        elif not trust_policy.accepts_evidence(evidence, timestamp):
-            reasons.append(f"untrusted-gate-evidence:{gate.gate_key}")
-        for evidence_id in evidence.evidence_ids:
-            if evidence_id not in known_ids:
-                reasons.append(
-                    f"unresolved-evidence-reference:{gate.gate_key}:{evidence_id}"
-                )
-        if gate in (
-            CardiovascularReleaseGate.G1_CODE_VERIFICATION,
-            CardiovascularReleaseGate.G2_SOLUTION_VERIFICATION,
-            CardiovascularReleaseGate.G3_VALIDATION_UQ,
-            CardiovascularReleaseGate.G4_DERIVATIVE_VALIDITY,
-        ) and not any(
-            run_id in evidence.evidence_ids and execution_id in evidence.evidence_ids
-            for run_id, execution_id in completed_execution_pairs
-        ):
-            reasons.append(f"missing-exact-run-execution-evidence:{gate.gate_key}")
+    return completed_execution_pairs
 
+
+def _check_gate_evidence(
+    gate: CardiovascularReleaseGate,
+    gate_record: CardiovascularGateEvidence,
+    security_policy: CardiovascularSecurityPolicy,
+    roles: CardiovascularReviewRoles,
+    trust_policy: ReleaseTrustPolicy,
+    signature_verifiers: Mapping[str, CardiovascularSignatureVerifier],
+    timestamp: int,
+    known_ids: set[str],
+    completed_execution_pairs: set[tuple[str, str]],
+    reasons: list[str],
+) -> None:
+    evidence = gate_record.release_evidence
+    if evidence.reviewer_id != roles.expected_reviewer(gate):
+        reasons.append(f"independent-reviewer-mismatch:{gate.gate_key}")
+    if evidence.reviewer_id not in security_policy.authorized_reviewer_ids:
+        reasons.append(f"unauthorized-reviewer:{gate.gate_key}")
+    if gate_record.signer_id not in security_policy.trusted_signer_ids:
+        reasons.append(f"untrusted-gate-signer:{gate.gate_key}")
+    elif gate_record.signer_id not in signature_verifiers:
+        reasons.append(f"missing-gate-verifier:{gate.gate_key}")
+    elif not gate_record.verify(signature_verifiers[gate_record.signer_id]):
+        reasons.append(f"invalid-gate-signature:{gate.gate_key}")
+    if not evidence.passed:
+        reasons.append(f"failed-gate:{gate.gate_key}")
+    elif evidence.deviation_ids:
+        reasons.append(f"unapproved-deviation:{gate.gate_key}")
+    elif not evidence.is_current(timestamp):
+        reasons.append(f"stale-gate:{gate.gate_key}")
+    elif not trust_policy.accepts_evidence(evidence, timestamp):
+        reasons.append(f"untrusted-gate-evidence:{gate.gate_key}")
+    for evidence_id in evidence.evidence_ids:
+        if evidence_id not in known_ids:
+            reasons.append(f"unresolved-evidence-reference:{gate.gate_key}:{evidence_id}")
+    if gate in (
+        CardiovascularReleaseGate.G1_CODE_VERIFICATION,
+        CardiovascularReleaseGate.G2_SOLUTION_VERIFICATION,
+        CardiovascularReleaseGate.G3_VALIDATION_UQ,
+        CardiovascularReleaseGate.G4_DERIVATIVE_VALIDITY,
+    ) and not any(
+        run_id in evidence.evidence_ids and execution_id in evidence.evidence_ids
+        for run_id, execution_id in completed_execution_pairs
+    ):
+        reasons.append(f"missing-exact-run-execution-evidence:{gate.gate_key}")
+
+
+def _check_release_clause_evidence(
+    profile: CardiovascularCommercialSupportProfile,
+    bundle: CardiovascularQualificationBundle,
+    gates_by_gate: Mapping[CardiovascularReleaseGate, CardiovascularGateEvidence],
+    reasons: list[str],
+) -> None:
     g0 = gates_by_gate.get(CardiovascularReleaseGate.G0_INTENDED_USE)
     if g0 is not None:
         required_g0_ids = {
@@ -1550,6 +1602,14 @@ def evaluate_cardiovascular_release_candidate(
     if g7 is not None and bundle.roles.roles_id not in g7.release_evidence.evidence_ids:
         reasons.append(f"g7-missing-review-roles:{bundle.roles.roles_id}")
 
+
+def _check_non_claim_evidence(
+    profile: CardiovascularCommercialSupportProfile,
+    bundle: CardiovascularQualificationBundle,
+    signature_verifiers: Mapping[str, CardiovascularSignatureVerifier],
+    timestamp: int,
+    reasons: list[str],
+) -> None:
     non_claims_by_use = {record.excluded_use: record for record in bundle.non_claims}
     for excluded_use in _REQUIRED_NON_CLAIMS:
         if excluded_use not in non_claims_by_use:
@@ -1572,6 +1632,15 @@ def evaluate_cardiovascular_release_candidate(
             reasons.append(f"invalid-non-claim-signature:{record.excluded_use}")
         if not record.is_current(timestamp):
             reasons.append(f"stale-non-claim:{record.excluded_use}")
+
+
+def _make_release_candidate(
+    profile: CardiovascularCommercialSupportProfile,
+    bundle: CardiovascularQualificationBundle,
+    dependency_profiles: Sequence[CapabilityProfile],
+    timestamp: int,
+    reasons: list[str],
+) -> CardiovascularReleaseCandidate:
     validity_deadlines = (
         *(gate.release_evidence.expires_at for gate in bundle.gates),
         *(reference.expires_at for reference in bundle.artifacts.references),

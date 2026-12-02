@@ -176,7 +176,10 @@ class _PreparedDiffraxStateAdapter(StrictModule, NonTrainableState):
 
     def _public_value(self, value: Any, owner: str, /) -> Any:
         if self.tree_mode:
-            assert self.coordinates is not None
+            if self.coordinates is None:
+                raise RuntimeError(
+                    "Packed Diffrax PyTree state requires a coordinate map."
+                )
             return self.coordinates.validate_state(value)
         array = jnp.asarray(value)
         if tuple(array.shape) != self.state_shape:
@@ -410,15 +413,14 @@ def _prepare_diffrax_state_adapter(
     if not leaves:
         raise ValueError("Diffrax state must contain array leaves.")
     complex_state = any(jnp.iscomplexobj(leaf) for leaf in leaves)
-    if not state_is_array and state_coordinates is None:
-        raise ValueError(
-            "PyTree Diffrax states require an explicit PreparedRealCoordinateTree."
-        )
     if state_is_array:
         shape = tuple(state.shape)
         public_dtype = precision_dtype_name(leaves[0].dtype)
     else:
-        assert state_coordinates is not None
+        if state_coordinates is None:
+            raise ValueError(
+                "PyTree Diffrax states require an explicit PreparedRealCoordinateTree."
+            )
         shape = state_coordinates.evidence.source_shape
         public_dtype = state_coordinates.evidence.source_dtype
     if resolved.strategy == "native":

@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import phydrax as phx
 
 
-def test_gaussian_factor_scenario_1() -> None:
+def test_rectangular_factor_prediction_matches_dense_covariance_algebra() -> None:
     mean = jnp.asarray([0.5, -1.0, 0.25])
     root = jnp.asarray([[1.0, 0.0], [0.5, 0.75], [-0.25, 0.4]])
     factor = phx.uq.GaussianFactor(root, factor_id="rectangular-prior")
@@ -42,6 +42,11 @@ def test_gaussian_factor_scenario_1() -> None:
     assert jnp.allclose(moments.cross_covariance, dense_covariance @ matrix.T)
     assert moments.factor.resolved_method == "qr-compression"
     assert bool(moments.valid)
+
+
+def test_rectangular_regression_evaluation_has_zero_input_output_cross_covariance() -> (
+    None
+):
     regression = phx.uq.GaussianRegression(
         jnp.asarray([[1.0, -0.5, 0.25], [0.2, 0.75, -1.0]]),
         jnp.asarray([0.1, -0.2]),
@@ -55,6 +60,9 @@ def test_gaussian_factor_scenario_1() -> None:
     assert jnp.allclose(evaluated.mean, regression.matrix @ value + regression.offset)
     assert jnp.allclose(evaluated.covariance, regression.noise_factor.covariance)
     assert bool(evaluated.valid)
+
+
+def test_independent_factor_addition_and_explicit_regularization_are_preserved() -> None:
     covariance = jnp.asarray([[1.5, 0.25], [0.25, 0.5]])
     regularized = phx.uq.gaussian_factor_from_covariance(
         covariance,
@@ -76,6 +84,9 @@ def test_gaussian_factor_scenario_1() -> None:
     assert summed.rank == 3
     assert bool(regularized.valid)
     assert int(regularized.status) == phx.uq.GAUSSIAN_FACTOR_SUCCESS
+
+
+def test_factor_addition_preserves_invalid_operand_provenance_and_metadata() -> None:
     nonhermitian = phx.uq.gaussian_factor_from_covariance(
         jnp.asarray([[1.0, 0.5], [0.0, 1.0]])
     )
@@ -116,7 +127,7 @@ def test_gaussian_factor_scenario_1() -> None:
     assert regularization_failure.regularization == -0.25
 
 
-def test_gaussian_factor_scenario_2() -> None:
+def test_invalid_rank_tolerance_precedes_psd_diagnostics() -> None:
     covariance = jnp.asarray([[1.0, 0.0], [0.0, -1.0]])
 
     for tolerance in (-1.0, jnp.nan):
@@ -126,6 +137,9 @@ def test_gaussian_factor_scenario_2() -> None:
         )
         assert not bool(factor.valid)
         assert int(factor.status) == phx.uq.GAUSSIAN_FACTOR_INVALID_REGULARIZATION
+
+
+def test_singular_and_zero_noise_conditioning_remain_exact() -> None:
     prior = phx.uq.GaussianFactor(jnp.asarray([[1.0, 0.0], [0.0, 0.0]]))
     predicted = phx.uq.predict_affine_gaussian(
         jnp.asarray([0.0, 0.0]),
@@ -166,6 +180,9 @@ def test_gaussian_factor_scenario_2() -> None:
     assert jnp.array_equal(zero.covariance, jnp.zeros((2, 2)))
     assert phx.uq.gaussian_factor_quadratic_form(zero, jnp.zeros(2)) == 0.0
     assert jnp.isposinf(phx.uq.gaussian_factor_quadratic_form(zero, jnp.ones(2)))
+
+
+def test_singular_condition_rejects_observations_outside_the_gaussian_support() -> None:
     prior = phx.uq.GaussianFactor(jnp.asarray([[1.0], [0.0]]))
     output = phx.uq.predict_affine_gaussian(
         jnp.zeros(2),
@@ -185,6 +202,9 @@ def test_gaussian_factor_scenario_2() -> None:
 
     assert not bool(conditioned.valid)
     assert int(conditioned.status) == phx.uq.CONDITIONAL_GAUSSIAN_INCONSISTENT_CONDITION
+
+
+def test_conditioning_propagates_invalid_input_and_output_factors() -> None:
     invalid_input = phx.uq.gaussian_factor_from_covariance(
         jnp.asarray([[1.0, 0.25], [0.0, 1.0]]),
         hermitian_tolerance=0.0,
@@ -229,6 +249,9 @@ def test_gaussian_factor_scenario_2() -> None:
         assert int(evaluated.status) == phx.uq.CONDITIONAL_GAUSSIAN_INVALID_FACTOR
         assert not bool(conditioned.valid)
         assert int(conditioned.status) == phx.uq.CONDITIONAL_GAUSSIAN_INVALID_FACTOR
+
+
+def test_conditioning_matches_dense_gaussian_formula() -> None:
     mean = jnp.asarray([0.4, -0.2])
     covariance = jnp.asarray([[1.2, 0.3], [0.3, 0.8]])
     prior = phx.uq.gaussian_factor_from_covariance(
@@ -262,7 +285,7 @@ def test_gaussian_factor_scenario_2() -> None:
     assert bool(conditioned.valid)
 
 
-def test_gaussian_factor_scenario_3() -> None:
+def test_complex_factors_use_hermitian_adjoints_everywhere() -> None:
     root = jnp.asarray(
         [[1.0 + 0.5j, 0.2 - 0.1j], [0.3j, 0.8 + 0.4j]],
         dtype=jnp.complex128,
@@ -292,6 +315,9 @@ def test_gaussian_factor_scenario_3() -> None:
         jnp.real(jnp.vdot(residual, jnp.linalg.solve(covariance, residual))),
     )
     assert bool(reconstructed.valid)
+
+
+def test_nonhermitian_dense_input_is_diagnosed_without_silent_symmetrization() -> None:
     covariance = jnp.asarray([[1.0 + 0.0j, 0.0 + 0.5j], [0.0 + 0.5j, 1.0 + 0.0j]])
     factor = phx.uq.gaussian_factor_from_covariance(covariance, hermitian_tolerance=0.0)
 
@@ -300,6 +326,9 @@ def test_gaussian_factor_scenario_3() -> None:
     compressed = phx.uq.compress_gaussian_factor(factor)
     assert not bool(compressed.valid)
     assert int(compressed.status) == phx.uq.GAUSSIAN_FACTOR_NON_HERMITIAN
+
+
+def test_gaussian_modules_are_jittable_pytrees_with_exact_reconstruction() -> None:
     factor = phx.uq.GaussianFactor(
         jnp.asarray([[1.0, 0.0], [0.25, 0.5]]), factor_id="tree-factor"
     )
@@ -344,6 +373,9 @@ def test_gaussian_factor_scenario_3() -> None:
     rebuilt_moments = jax.tree_util.tree_unflatten(moment_structure, moment_leaves)
     assert rebuilt_moments.moments_id == "tree-moments"
     assert jnp.array_equal(rebuilt_moments.cross_covariance, factor.covariance)
+
+
+def test_gaussian_smoothing_regression_composition_matches_direct_moments() -> None:
     inner_noise = phx.uq.GaussianFactor(jnp.asarray([[0.3], [0.1]]))
     outer_noise = phx.uq.GaussianFactor(jnp.asarray([[0.2], [-0.15]]))
     inner = phx.uq.GaussianRegression(

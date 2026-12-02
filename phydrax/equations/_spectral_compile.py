@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any, TYPE_CHECKING
+from typing import Any, TYPE_CHECKING, TypeGuard
 
 import equinox as eqx
 import jax
@@ -403,27 +403,25 @@ class _SpectralEvaluator(StrictModule):
 
     def _components(self, expression: PDEExpression, /) -> int:
         if expression.op == "field":
-            assert expression.symbol is not None
+            symbol_name = expression._require_operand(expression.symbol, "symbol")
             return self.layout.component_counts[
-                self.layout.field_names.index(expression.symbol)
+                self.layout.field_names.index(symbol_name)
             ]
         if expression.op == "parameter":
-            assert expression.symbol is not None
-            return self.parameter_components[
-                self.parameter_names.index(expression.symbol)
-            ]
+            symbol_name = expression._require_operand(expression.symbol, "symbol")
+            return self.parameter_components[self.parameter_names.index(symbol_name)]
         if expression.op == "coordinate":
-            assert expression.symbol is not None
+            symbol_name = expression._require_operand(expression.symbol, "symbol")
             return (
-                1
-                if expression.symbol == self.time_coordinate
-                else len(self._axes(expression.symbol))
+                1 if symbol_name == self.time_coordinate else len(self._axes(symbol_name))
             )
         if expression.op in ("component", "dot", "divergence"):
             return 1
         if expression.op == "gradient":
-            assert expression.coordinate is not None
-            return len(self._axes(expression.coordinate))
+            coordinate_name = expression._require_operand(
+                expression.coordinate, "coordinate"
+            )
+            return len(self._axes(coordinate_name))
         if expression.op == "curl":
             return 3
         if not expression.args:
@@ -451,6 +449,31 @@ class _SpectralEvaluator(StrictModule):
             return array[..., None]
         return value
 
+    @staticmethod
+    def _spherical_derivative(
+        evaluation: SphericalSpectralDiscretization,
+        coefficients: Array,
+        /,
+        *,
+        axis: int,
+        order: int,
+    ) -> Array:
+        coordinate = "theta" if axis == 0 else "phi"
+
+        def first_derivative(values: Array, /) -> Array:
+            return evaluation.coordinate_derivative(
+                values,
+                coordinate=coordinate,
+                representation="physical",
+                require_all_valid=False,
+            ).values
+
+        # PDEExpression ensures a positive derivative order before lowering.
+        result = first_derivative(coefficients)
+        for _ in range(1, order):
+            result = first_derivative(evaluation.project(result))
+        return result
+
     def _direct_field_derivative(
         self,
         field_name: str,
@@ -465,20 +488,9 @@ class _SpectralEvaluator(StrictModule):
             return jnp.zeros_like(reconstructed)
         embedded = self.method.dealiasing.embed(fields[field_name])
         if isinstance(self.evaluation, SphericalSpectralDiscretization):
-            coordinate = "theta" if axis == 0 else "phi"
-            coefficients = embedded
-            result = None
-            for derivative_order in range(order):
-                result = self.evaluation.coordinate_derivative(
-                    coefficients,
-                    coordinate=coordinate,
-                    representation="physical",
-                    require_all_valid=False,
-                ).values
-                if derivative_order + 1 < order:
-                    coefficients = self.evaluation.project(result)
-            assert result is not None
-            return result
+            return self._spherical_derivative(
+                self.evaluation, embedded, axis=axis, order=order
+            )
         return self.evaluation.derivative_values(embedded, axis=axis, order=order)
 
     def _derivative(
@@ -492,28 +504,18 @@ class _SpectralEvaluator(StrictModule):
         order: int,
     ) -> Array:
         if expression.op == "field":
-            assert expression.symbol is not None
+            symbol_name = expression._require_operand(expression.symbol, "symbol")
             return self._direct_field_derivative(
-                expression.symbol,
+                symbol_name,
                 fields,
                 axis=axis,
                 order=order,
             )
         coefficients = self.evaluation.project(value)
         if isinstance(self.evaluation, SphericalSpectralDiscretization):
-            coordinate = "theta" if axis == 0 else "phi"
-            result = None
-            for derivative_order in range(order):
-                result = self.evaluation.coordinate_derivative(
-                    coefficients,
-                    coordinate=coordinate,
-                    representation="physical",
-                    require_all_valid=False,
-                ).values
-                if derivative_order + 1 < order:
-                    coefficients = self.evaluation.project(result)
-            assert result is not None
-            return result
+            return self._spherical_derivative(
+                self.evaluation, coefficients, axis=axis, order=order
+            )
         return self.evaluation.derivative_values(coefficients, axis=axis, order=order)
 
     def _integrate_values(self, values: Array, axes: tuple[int, ...], /) -> Array:
@@ -557,17 +559,17 @@ class _SpectralEvaluator(StrictModule):
         if node in cache:
             return cache[node]
         if node.op == "constant":
-            assert node.value is not None
-            result: Any = jnp.asarray(float(node.value))
+            literal_value = node._require_operand(node.value, "value")
+            result: Any = jnp.asarray(float(literal_value))
         elif node.op == "field":
-            assert node.symbol is not None
-            result = self.method.dealiasing.reconstruct(fields[node.symbol])
+            symbol_name = node._require_operand(node.symbol, "symbol")
+            result = self.method.dealiasing.reconstruct(fields[symbol_name])
         elif node.op == "parameter":
-            assert node.symbol is not None
-            result = self._parameter(node.symbol, args)
+            symbol_name = node._require_operand(node.symbol, "symbol")
+            result = self._parameter(symbol_name, args)
         elif node.op == "coordinate":
-            assert node.symbol is not None
-            result = self._coordinate(node.symbol, time)
+            symbol_name = node._require_operand(node.symbol, "symbol")
+            result = self._coordinate(symbol_name, time)
         else:
             values = tuple(
                 self._evaluate(argument, time, args, fields, cache)
@@ -619,13 +621,13 @@ class _SpectralEvaluator(StrictModule):
             elif node.op == "sqrt":
                 result = jnp.sqrt(values[0])
             elif node.op == "component":
-                assert node.axis is not None
-                result = values[0][..., node.axis]
+                component_axis = node._require_operand(node.axis, "axis")
+                result = values[0][..., component_axis]
             elif node.op == "dot":
                 result = jnp.sum(values[0] * values[1], axis=-1)
             elif node.op in ("derivative", "gradient", "divergence", "curl", "laplacian"):
-                assert node.coordinate is not None
-                axes = self._axes(node.coordinate)
+                coordinate_name = node._require_operand(node.coordinate, "coordinate")
+                axes = self._axes(coordinate_name)
                 expression = node.args[0]
                 if isinstance(
                     self.evaluation, SphericalSpectralDiscretization
@@ -647,10 +649,10 @@ class _SpectralEvaluator(StrictModule):
                             "Spherical Laplace-Beltrami requires both intrinsic axes."
                         )
                     if expression.op == "field":
-                        assert expression.symbol is not None
-                        modal_value = self.method.dealiasing.embed(
-                            fields[expression.symbol]
+                        symbol_name = expression._require_operand(
+                            expression.symbol, "symbol"
                         )
+                        modal_value = self.method.dealiasing.embed(fields[symbol_name])
                     else:
                         modal_value = self.evaluation.project(values[0])
                     result = self.evaluation.reconstruct(
@@ -732,8 +734,8 @@ class _SpectralEvaluator(StrictModule):
                             order=2,
                         )
             elif node.op == "integral":
-                assert node.region is not None
-                result = self._integrate_values(values[0], self._region(node.region))
+                region_name = node._require_operand(node.region, "region")
+                result = self._integrate_values(values[0], self._region(region_name))
             else:
                 raise ValueError(f"Unsupported spectral PDE operation {node.op!r}.")
         cache[node] = result
@@ -921,6 +923,12 @@ class CompiledSpectralDynamics(StrictModule):
         return self.drift(jnp.asarray(time), state, args)
 
 
+def _has_linear_symbols(
+    children: tuple[tuple[Array, Array] | None, ...], /
+) -> TypeGuard[tuple[tuple[Array, Array], ...]]:
+    return all(child is not None for child in children)
+
+
 def _linear_symbol(
     expression: PDEExpression,
     field_name: str,
@@ -932,24 +940,24 @@ def _linear_symbol(
     dtype = jnp.dtype(discretization.plan.precision.coefficient_dtype)
     zero = jnp.zeros(discretization.modal_shape, dtype=dtype)
     if expression.op == "constant":
-        assert expression.value is not None
-        return jnp.asarray(float(expression.value), dtype=dtype), zero
+        literal_value = expression._require_operand(expression.value, "value")
+        return jnp.asarray(float(literal_value), dtype=dtype), zero
     if expression.op == "parameter":
-        assert expression.symbol is not None
-        if expression.symbol not in parameter_values:
+        symbol_name = expression._require_operand(expression.symbol, "symbol")
+        if symbol_name not in parameter_values:
             return None
-        value = jnp.asarray(parameter_values[expression.symbol], dtype=dtype)
+        value = jnp.asarray(parameter_values[symbol_name], dtype=dtype)
         return (value, zero) if value.shape == () else None
     if expression.op == "coordinate":
         return None
     if expression.op == "field":
-        assert expression.symbol is not None
+        symbol_name = expression._require_operand(expression.symbol, "symbol")
         return (
             (
                 jnp.asarray(0.0, dtype=dtype),
                 jnp.ones(discretization.modal_shape, dtype=dtype),
             )
-            if expression.symbol == field_name
+            if symbol_name == field_name
             else None
         )
     children = tuple(
@@ -963,12 +971,11 @@ def _linear_symbol(
         for argument in expression.args
     )
     if expression.op == "add":
-        if any(child is None for child in children):
+        if not _has_linear_symbols(children):
             return None
         constant = jnp.asarray(0.0, dtype=dtype)
         symbol = zero
         for child in children:
-            assert child is not None
             constant = constant + child[0]
             symbol = symbol + child[1]
         return constant, symbol
@@ -976,12 +983,11 @@ def _linear_symbol(
         child = children[0]
         return None if child is None else (-child[0], -child[1])
     if expression.op == "multiply":
-        if any(child is None for child in children):
+        if not _has_linear_symbols(children):
             return None
         constant = jnp.asarray(1.0, dtype=dtype)
         symbol = zero
         for child in children:
-            assert child is not None
             symbol = symbol * child[0] + constant * child[1]
             constant = constant * child[0]
         return constant, symbol

@@ -169,7 +169,10 @@ class _AbstractSupervisedDatasetObservationTerm(AbstractSamplingTerm):
 
     def _batch(self, indices: Array, /) -> SupervisedDatasetBatch:
         layout = self.sampling.layout
-        assert layout is not None
+        if layout is None:
+            raise RuntimeError(
+                "Supervised observation sampling requires a normalized layout."
+            )
         return SupervisedDatasetBatch(
             points=self.domain.points_from_indices(indices, structure=layout),
             target=self.values[indices],

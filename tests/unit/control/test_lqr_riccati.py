@@ -93,7 +93,9 @@ def _equality_kkt_solution(
     return states, controls
 
 
-def test_lqr_riccati_scenario_1() -> None:
+def test_continuous_are_matches_textbook_and_scipy_for_stable_and_unstable_systems() -> (
+    None
+):
     b = jnp.ones((1, 1))
     q = jnp.ones((1, 1))
     r = jnp.ones((1, 1))
@@ -115,6 +117,9 @@ def test_lqr_riccati_scenario_1() -> None:
     np.testing.assert_allclose(result.matrix, reference, rtol=2e-9, atol=2e-9)
     assert result.diagnostics.equation.system_type == "continuous"
     assert result.diagnostics.relative_residual < 1e-9
+
+
+def test_discrete_are_matches_scipy_and_stabilizes_unstable_system() -> None:
     a = np.array([[1.15, 0.2], [0.0, 0.8]])
     b = np.array([[1.0], [0.4]])
     q = np.diag([1.5, 0.5])
@@ -128,6 +133,9 @@ def test_lqr_riccati_scenario_1() -> None:
     assert np.max(np.abs(np.linalg.eigvals(closed_loop))) < 1.0
     assert bool(result.valid)
     assert result.diagnostics.equation.system_type == "discrete"
+
+
+def test_unstabilizable_and_undetectable_modes_have_explicit_status() -> None:
     continuous_unstabilizable = solve_continuous_are(
         jnp.diag(jnp.array([1.0, -1.0])),
         jnp.array([[0.0], [1.0]]),
@@ -150,7 +158,7 @@ def test_lqr_riccati_scenario_1() -> None:
     assert not bool(discrete_undetectable.valid)
 
 
-def test_lqr_riccati_scenario_2() -> None:
+def test_invalid_infinite_lqr_results_retain_only_raw_policy_evidence() -> None:
     one = jnp.ones((1, 1))
     zero = jnp.zeros((1, 1))
 
@@ -170,6 +178,9 @@ def test_lqr_riccati_scenario_2() -> None:
         assert result.feedback_gain.shape == (1, 1)
     assert int(continuous.status) == RiccatiStatus.UNSTABILIZABLE
     assert int(discrete.status) == RiccatiStatus.UNSTABILIZABLE
+
+
+def test_batched_infinite_lqr_retains_independent_valid_case_policy() -> None:
     result = continuous_lqr(
         jnp.array([[[-1.0]], [[0.0]]]),
         jnp.array([[[1.0]], [[0.0]]]),
@@ -182,6 +193,9 @@ def test_lqr_riccati_scenario_2() -> None:
     assert result.feedback_gain is not None
     assert bool(jnp.isfinite(result.feedback_gain[0, 0, 0]))
     assert int(result.status[1]) == RiccatiStatus.UNSTABILIZABLE
+
+
+def test_riccati_equation_convergence_excludes_outer_structural_diagnosis() -> None:
     result = solve_continuous_are(
         jnp.ones((1, 1)),
         jnp.ones((1, 1)),
@@ -197,7 +211,9 @@ def test_lqr_riccati_scenario_2() -> None:
     assert int(result.status) == RiccatiStatus.UNDETECTABLE
 
 
-def test_lqr_riccati_scenario_3() -> None:
+def test_finite_lqr_nonfinite_value_constants_and_residuals_have_nonfinite_status() -> (
+    None
+):
     horizon = 2
     stage = jnp.ones((horizon, 1, 1))
     huge = jnp.asarray(0.75 * np.finfo(np.float64).max)
@@ -215,6 +231,9 @@ def test_lqr_riccati_scenario_3() -> None:
     assert not bool(result.diagnostics.finite)
     assert not bool(result.valid)
     assert int(result.status) == RiccatiStatus.NONFINITE
+
+
+def test_finite_lqr_rejects_complex_data_nan_tolerances_and_nan_query_times() -> None:
     stage = jnp.ones((1, 1, 1))
     with pytest.raises(TypeError, match="real-valued"):
         finite_horizon_lqr(
@@ -244,6 +263,9 @@ def test_lqr_riccati_scenario_3() -> None:
         )
     with pytest.raises(eqx.EquinoxRuntimeError, match="physical grid"):
         result.value.evaluate(jnp.asarray(jnp.nan), jnp.ones((1,)))
+
+
+def test_finite_lqr_preserves_explicit_case_and_time_axes() -> None:
     horizon = 3
     case_shape = (2,)
     a = jnp.array([1.0, 0.8])[:, None, None, None] * jnp.ones(
@@ -268,6 +290,9 @@ def test_lqr_riccati_scenario_3() -> None:
         state=jnp.array([[1.0], [2.0]]),
     )
     assert controls.shape == case_shape + (1,)
+
+
+def test_singular_or_indefinite_costs_are_rejected_without_regularization() -> None:
     stage = jnp.ones((2, 1, 1))
     with pytest.raises(eqx.EquinoxRuntimeError, match="singular control costs"):
         finite_horizon_lqr(stage, stage, stage, jnp.zeros_like(stage), jnp.ones((1, 1)))
@@ -278,6 +303,9 @@ def test_lqr_riccati_scenario_3() -> None:
             jnp.array([[-1.0]]),
             jnp.ones((1, 1)),
         )
+
+
+def test_affine_time_varying_riccati_matches_full_kkt_block_solve() -> None:
     a = jnp.array(
         [
             [[1.0, 0.2], [0.0, 1.0]],
@@ -321,6 +349,9 @@ def test_lqr_riccati_scenario_3() -> None:
     assert result.diagnostics.method == "sequential-riccati"
     assert result.diagnostics.maximum_kkt_residual < 1e-10
     assert bool(result.valid)
+
+
+def test_affine_tracking_feedback_rolls_out_through_control_foundation() -> None:
     horizon = 8
     time_grid = phx.dynamics.TimeGrid(
         jnp.linspace(0.0, 1.0, horizon + 1), time_id="lqr-rollout-grid"

@@ -6,7 +6,7 @@ combining their approximation semantics.
 ## Event-driven trajectories
 
 `solve_event_driven_quantum_jump` evolves the unnormalized no-jump state,
-brackets survival-threshold crossings, and refines event times by bisection.
+brackets survival-threshold crossings, and refines them with the selected bracketed root method. On refusal, the final state is the last committed state, at its actual time.
 
 ::: phydrax.solver.solve_event_driven_quantum_jump
 

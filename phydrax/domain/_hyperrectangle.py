@@ -14,14 +14,9 @@ from jax.typing import ArrayLike, DTypeLike
 
 from .._doc import DOC_KEY0
 from .._dtype_names import real_precision_dtype_name
-from .._sampling import (
-    DesignLike,
-    HammersleyDesign,
-    host_design_factory,
-    resolve_design,
-    seed_from_key,
-)
+from .._sampling import host_design_factory, seed_from_key
 from ..discretization._axis import broadcasted_grid
+from ..geometry._sampling import RejectionSamplingPlan, require_complete, SamplingResult
 from ..typing import AnyShape, Bool, Float, PRNGKey, Scalar
 from ._base import (
     _PointDim,
@@ -30,17 +25,8 @@ from ._base import (
     EnforcementGateMethod,
     GeometryTransitionKind,
 )
+from ._design_sampling import DesignSupport, sample_design
 from ._structure import _validate_label
-
-
-def _validate_rejection_design(
-    where: Callable[..., object] | None, sampler: DesignLike, /
-) -> None:
-    if where is not None and isinstance(resolve_design(sampler), HammersleyDesign):
-        raise ValueError(
-            "Hammersley is count-dependent and cannot be used with a rejection "
-            "filter; use a prefix-stable or randomized sampler."
-        )
 
 
 def _coordinate_dtype(dtype: DTypeLike, /) -> str:
@@ -176,9 +162,8 @@ class HyperRectangle(AbstractGeometry):
         self._require_concrete_support(
             other, self.lower, self.upper, other.lower, other.upper
         )
-        return bool(
-            np.allclose(np.asarray(self.lower), np.asarray(other.lower))
-            and np.allclose(np.asarray(self.upper), np.asarray(other.upper))
+        return np.array_equal(self.lower, other.lower) and np.array_equal(
+            self.upper, other.upper
         )
 
     def _points_2d(self, points: ArrayLike, /) -> tuple[Array, bool]:
@@ -204,132 +189,73 @@ class HyperRectangle(AbstractGeometry):
             f"Expected points with shape ({dim},) or (N, {dim}), got {pts.shape}."
         )
 
+    def sample_interior_result(
+        self,
+        num_points: int,
+        *,
+        sampler: str = "latin_hypercube",
+        where: Callable[[Array], ArrayLike] | None = None,
+        key: PRNGKey = DOC_KEY0,
+        plan: RejectionSamplingPlan | None = None,
+    ) -> SamplingResult:
+        return sample_design(
+            self.lower,
+            self.upper,
+            num_points,
+            DesignSupport.INTERIOR,
+            sampler=sampler,
+            where=where,
+            key=key,
+            plan=plan,
+        )
+
     def sample_interior(
         self,
         num_points: int,
         *,
-        where: Callable | None = None,
         sampler: str = "latin_hypercube",
+        where: Callable[[Array], ArrayLike] | None = None,
         key: PRNGKey = DOC_KEY0,
+        plan: RejectionSamplingPlan | None = None,
     ) -> Array:
-        _validate_rejection_design(where, sampler)
-        lower = np.asarray(self.lower, dtype=np.float64)
-        upper = np.asarray(self.upper, dtype=np.float64)
-        dim = int(self.spatial_dim)
-        coordinate = np.dtype(self.lower.dtype)
-        where_fn = where or (lambda _: True)
+        result = self.sample_interior_result(
+            num_points, sampler=sampler, where=where, key=key, plan=plan
+        )
+        return require_complete(result, context="sample_interior")
 
-        def _sample_interior_host(
-            num_points: int,
-            sampler: str,
-            where_fn: Callable[..., object],
-            key: ArrayLike,
-        ) -> np.ndarray:
-            rng = np.random.default_rng(seed_from_key(key))
-            sampler_fn = host_design_factory(sampler, dimension=dim, seed=rng)
-            sampled = np.empty((0, dim), dtype=np.float64)
-
-            while sampled.shape[0] < int(num_points):
-                remaining = int(num_points) - sampled.shape[0]
-                unit = sampler_fn(remaining)
-                points = lower + unit * (upper - lower)
-                if where_fn is not None:
-                    mask = np.asarray(
-                        jax.vmap(where_fn)(jnp.asarray(points, dtype=coordinate)),
-                        dtype=np.bool_,
-                    ).reshape((-1,))
-                    points = points[mask]
-                sampled = np.vstack((sampled, np.asarray(points, dtype=np.float64)))
-
-            return sampled[: int(num_points)].astype(coordinate)
-
-        zeros = jnp.zeros((int(num_points), dim), dtype=coordinate)
-        shape_dtype = jax.ShapeDtypeStruct(zeros.shape, zeros.dtype)
-        return eqx.filter_pure_callback(
-            _sample_interior_host,
-            int(num_points),
-            sampler,
-            where_fn,
-            key,
-            result_shape_dtypes=shape_dtype,
+    def sample_boundary_result(
+        self,
+        num_points: int,
+        *,
+        sampler: str = "latin_hypercube",
+        where: Callable[[Array], ArrayLike] | None = None,
+        key: PRNGKey = DOC_KEY0,
+        plan: RejectionSamplingPlan | None = None,
+    ) -> SamplingResult:
+        return sample_design(
+            self.lower,
+            self.upper,
+            num_points,
+            DesignSupport.FACES,
+            sampler=sampler,
+            where=where,
+            key=key,
+            plan=plan,
         )
 
     def sample_boundary(
         self,
         num_points: int,
         *,
-        where: Callable | None = None,
         sampler: str = "latin_hypercube",
+        where: Callable[[Array], ArrayLike] | None = None,
         key: PRNGKey = DOC_KEY0,
+        plan: RejectionSamplingPlan | None = None,
     ) -> Array:
-        _validate_rejection_design(where, sampler)
-        lower = np.asarray(self.lower, dtype=np.float64)
-        upper = np.asarray(self.upper, dtype=np.float64)
-        widths = upper - lower
-        dim = int(self.spatial_dim)
-        coordinate = np.dtype(self.lower.dtype)
-        where_fn = where or (lambda _: True)
-
-        if dim == 1:
-            face_probs = np.asarray([0.5, 0.5], dtype=np.float64)
-        else:
-            face_measures = np.prod(widths) / widths
-            face_probs = np.repeat(face_measures, 2)
-            face_probs = face_probs / np.sum(face_probs)
-
-        def _sample_boundary_host(
-            num_points: int,
-            sampler: str,
-            where_fn: Callable[..., object],
-            key: ArrayLike,
-        ) -> np.ndarray:
-            rng = np.random.default_rng(seed_from_key(key))
-            sampler_dim = max(dim - 1, 1)
-            sampler_fn = host_design_factory(sampler, dimension=sampler_dim, seed=rng)
-            sampled = np.empty((0, dim), dtype=np.float64)
-
-            while sampled.shape[0] < int(num_points):
-                remaining = int(num_points) - sampled.shape[0]
-                face_ids = rng.choice(2 * dim, size=(remaining,), p=face_probs)
-                axes = face_ids // 2
-                sides = face_ids % 2
-                unit = sampler_fn(remaining)
-                points = np.empty((remaining, dim), dtype=np.float64)
-
-                for row in range(remaining):
-                    axis = int(axes[row])
-                    local_col = 0
-                    for col in range(dim):
-                        if col == axis:
-                            points[row, col] = (
-                                lower[col] if sides[row] == 0 else upper[col]
-                            )
-                        else:
-                            points[row, col] = (
-                                lower[col] + unit[row, local_col] * widths[col]
-                            )
-                            local_col += 1
-
-                if where_fn is not None:
-                    mask = np.asarray(
-                        jax.vmap(where_fn)(jnp.asarray(points, dtype=coordinate)),
-                        dtype=np.bool_,
-                    ).reshape((-1,))
-                    points = points[mask]
-                sampled = np.vstack((sampled, np.asarray(points, dtype=np.float64)))
-
-            return sampled[: int(num_points)].astype(coordinate)
-
-        zeros = jnp.zeros((int(num_points), dim), dtype=coordinate)
-        shape_dtype = jax.ShapeDtypeStruct(zeros.shape, zeros.dtype)
-        return eqx.filter_pure_callback(
-            _sample_boundary_host,
-            int(num_points),
-            sampler,
-            where_fn,
-            key,
-            result_shape_dtypes=shape_dtype,
+        result = self.sample_boundary_result(
+            num_points, sampler=sampler, where=where, key=key, plan=plan
         )
+        return require_complete(result, context="sample_boundary")
 
     def _sample_interior_separable(
         self,

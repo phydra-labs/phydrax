@@ -1065,19 +1065,23 @@ only over the parameter blocks it references. Its robust normal model retains
 the radial second-order block curvature and clips only a negative radial
 eigenvalue, with the number of clipped blocks retained as evidence.
 
-`ResidualGraphLinearization.curvature` is a linear operator retaining only
-factor-local blocks, not a dense array. Use `curvature.mv(direction)` for an
-action or `phydrax.linalg.materialize(curvature, MaterializationPolicy(...))`
-for explicitly admitted dense output. Damping adds an identity operator.
-Dense QR/SVD is selected only below `LeastSquaresRoutePolicy.dense_dimension`
-and is admitted by `dense_max_bytes` (64 MiB by default); oversize dense
-requests refuse before materialization. LSMR and Schur consume operator
-actions throughout. `solve_schur_system` takes a linear operator, including
-`DenseLinearOperator` for an explicitly supplied tiny matrix.
+`ResidualGraphLinearization.curvature` retains one linearization at each factor’s
+projected tangent origin. It applies the Jacobian and its adjoint without storing
+local Jacobians or Gram matrices. `jacobian_support_upper_bound` is the declared
+factor incidence bound, not a measured count of nonzero derivatives. Use
+`curvature.mv(direction)` for an action; dense output requires explicit admission.
+`workspace_max_bytes` bounds the solver’s tape and trial storage before evaluation;
+it does not bound intermediate storage inside an arbitrary residual callback.
+
+A small admitted pivot is factored once and used in a stationary Schur complement.
+A larger pivot is solved iteratively **as a preconditioner** for full-system FGMRES.
+`prepare_schur_plan` binds the partition, precision and inner/outer policies.
+`solve_schur_system` returns `SchurSolveResult`: inspect `successful`, `step`,
+full residual norm and inner/outer work, including failed attempts.
 
 `prepare_residual_graph` fixes block shapes, factor adjacency, and elimination
-ordering. `plan_least_squares_route` selects dense QR/SVD, portable LSMR, or
-Schur execution from active dimension, rank, density, and elimination evidence;
+ordering. `plan_least_squares_route` selects dense QR/SVD, portable LSMR, stationary
+Schur or block-preconditioned FGMRES from dimensions, budget, and elimination groups;
 constant parameter blocks do not consume solve coordinates. `solve_residual_graph`
 executes that plan, reports the route and plan IDs, and uses
 `prepare_schur_plan`/`solve_schur_system` when Schur elimination is selected.

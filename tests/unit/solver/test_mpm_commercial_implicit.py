@@ -32,7 +32,7 @@ def _splat() -> Any:
     return prepared, position, index_space
 
 
-def test_mpm_commercial_implicit_scenario_1() -> None:
+def test_route_superset_jvp_vjp_and_topology_guard() -> None:
     prepared, position, _ = _splat()
     deformation = jnp.broadcast_to(jnp.eye(2), (2, 2, 2))
     plan = phx.solver.MPMRouteSupersetPlan(prepared, minimum_margin=1e-10)
@@ -57,6 +57,9 @@ def test_mpm_commercial_implicit_scenario_1() -> None:
     assert bool(result.successful)
     assert jnp.all(jnp.isfinite(result.weight_jvp))
     assert jnp.all(jnp.isfinite(result.position_transpose))
+
+
+def test_compact_residual_jvp_transpose_match_dense_operator() -> None:
     prepared, position, index_space = _splat()
     routes = prepared.build(position)
     topology_plan = phx.discretization.SparseBlockTopologyPlan(
@@ -83,6 +86,9 @@ def test_mpm_commercial_implicit_scenario_1() -> None:
     assert result.dense_compact_residual_defect < 1e-10
     assert result.dense_compact_jvp_defect < 1e-10
     assert result.dense_compact_transpose_defect < 1e-10
+
+
+def test_compact_implicit_mpm_solves_on_storage_node_unknowns() -> None:
     grid_plan = phx.discretization.TensorGridPlan(
         tuple(
             phx.discretization.UniformAxisSpec(8, periodic=True, endpoint=False)
@@ -131,6 +137,9 @@ def test_mpm_commercial_implicit_scenario_1() -> None:
     assert bool(result.successful)
     assert result.grid.mass.shape == (1, storage.storage_capacity)
     assert result.diagnostics.residual_norm < 1.0e-10
+
+
+def test_implicit_unknown_layout_and_contact_generalized_actions() -> None:
     free = jnp.ones((2, 1, 2), dtype="bool")
     essential = jnp.zeros_like(free).at[0, 0, 1].set(True)
     free = free & ~essential

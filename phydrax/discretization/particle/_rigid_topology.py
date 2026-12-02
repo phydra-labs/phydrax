@@ -1113,17 +1113,12 @@ def _event_replay_digest(
     return jax.lax.fori_loop(0, events.valid.shape[0], mix, initial_digest)
 
 
-def apply_rigid_topology_transactions(
+def _require_rigid_topology_transaction_binding(
     prepared: PreparedRigidTopology,
     state: RigidTopologyState,
     proposal: RigidTopologyProposal,
-    equivalent_loading: ArrayLike,
-    loading_derivative: ArrayLike,
-    step_index: ArrayLike,
     /,
-) -> RigidTopologyTransition:
-    """Evaluate one deterministic all-or-nothing composite topology transition."""
-
+) -> None:
     if not isinstance(prepared, PreparedRigidTopology):
         raise TypeError("prepared must be a PreparedRigidTopology.")
     if not isinstance(state, RigidTopologyState):
@@ -1146,6 +1141,20 @@ def apply_rigid_topology_transactions(
         raise ValueError("Rigid topology body mask has incompatible fixed shape.")
     if state.journal.valid.shape != (prepared.plan.event_capacity,):
         raise ValueError("Rigid topology journal has incompatible fixed capacity.")
+
+
+def apply_rigid_topology_transactions(
+    prepared: PreparedRigidTopology,
+    state: RigidTopologyState,
+    proposal: RigidTopologyProposal,
+    equivalent_loading: ArrayLike,
+    loading_derivative: ArrayLike,
+    step_index: ArrayLike,
+    /,
+) -> RigidTopologyTransition:
+    """Evaluate one deterministic all-or-nothing composite topology transition."""
+
+    _require_rigid_topology_transaction_binding(prepared, state, proposal)
 
     requested = proposal.requested_transactions
     current_body = state.body_active_mask

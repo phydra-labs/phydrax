@@ -24,9 +24,9 @@ from .._training_kernel import (
     KernelObjective,
     KernelUpdateContext,
     prepare_training_kernel,
-    run_training_attempt,
     TrainingAttemptOutcome,
     TrainingKernelSpec,
+    TrainingKernelState,
     TrainingKeys,
 )
 from .._training_objective import _ObjectiveContribution
@@ -387,6 +387,11 @@ class _CalabiYauBacktrackingRule(AbstractKernelUpdateRule):
         return descend(step), measured, rule_state, accepted
 
 
+type _CalabiYauCarry = tuple[
+    TrainingKernelState, Array, Array, Array, Array, Array, Array
+]
+
+
 def solve_calabi_yau_metric(
     problem: CalabiYauMetricProblem,
     /,
@@ -430,36 +435,60 @@ def solve_calabi_yau_metric(
     state = kernel.init(problem.potential_model, jax.random.key(0))
     payload = _CalabiYauPayload(problem)
     tolerance = problem.precision.decision(policy_.gradient_tolerance)
-    objectives = []
-    residuals = []
-    margins = []
-    accepted = []
-    converged = False
-    for _ in range(policy_.iterations):
-        state, evidence = run_training_attempt(kernel, state, payload)
+    measured = state.rule_state
+    history_shape = (policy_.iterations,)
+    initial: _CalabiYauCarry = (
+        state,
+        jnp.zeros((), dtype=jnp.int32),
+        jnp.asarray(False),
+        jnp.zeros(history_shape, dtype=measured.value.dtype),
+        jnp.zeros(history_shape, dtype=measured.residual.dtype),
+        jnp.zeros(history_shape, dtype=measured.margin.dtype),
+        jnp.zeros(history_shape, dtype=jnp.bool_),
+    )
+
+    def should_attempt(carry: _CalabiYauCarry) -> Array:
+        _, index, converged, *_ = carry
+        return (index < policy_.iterations) & ~converged
+
+    def attempt(carry: _CalabiYauCarry) -> _CalabiYauCarry:
+        current, index, _, objectives, residuals, margins, accepted = carry
+        # At most one rejection per attempt and no host hooks: the rejection
+        # budget equals the attempt capacity, so the kernel owns all rollback.
+        next_state, evidence = kernel.attempt(current, payload)
         (diagnostics,) = evidence.diagnostics
         did_accept = evidence.outcome == TrainingAttemptOutcome.ACCEPTED
-        measured = state.rule_state
-        objectives.append(jnp.where(did_accept, measured.value, evidence.value))
-        residuals.append(jnp.where(did_accept, measured.residual, diagnostics.residual))
-        margins.append(jnp.where(did_accept, measured.margin, diagnostics.margin))
-        accepted.append(did_accept)
-        if bool(
-            jax.device_get(
-                problem.precision.decision(evidence.gradient_norm) <= tolerance
-            )
-        ):
-            converged = True
-            break
+        measured = next_state.rule_state
+        return (
+            next_state,
+            index + 1,
+            problem.precision.decision(evidence.gradient_norm) <= tolerance,
+            objectives.at[index].set(
+                jnp.where(did_accept, measured.value, evidence.value)
+            ),
+            residuals.at[index].set(
+                jnp.where(did_accept, measured.residual, diagnostics.residual)
+            ),
+            margins.at[index].set(
+                jnp.where(did_accept, measured.margin, diagnostics.margin)
+            ),
+            accepted.at[index].set(did_accept),
+        )
+
+    state, count, converged, objectives, residuals, margins, accepted = (
+        jax.lax.while_loop(should_attempt, attempt, initial)
+        if policy_.iterations
+        else initial
+    )
+    # The public history has an exact-length axis, not a padded capacity axis.
+    stop = int(jax.device_get(count)) if policy_.iterations else 0
     return CalabiYauMetricResult(
         kernel.tree(state),
         problem.normalization,
-        problem.precision.output(
-            jnp.stack(objectives) if objectives else jnp.zeros((0,))
-        ),
-        problem.precision.output(jnp.stack(residuals) if residuals else jnp.zeros((0,))),
-        problem.precision.output(jnp.stack(margins) if margins else jnp.zeros((0,))),
-        jnp.asarray(accepted, dtype=jnp.bool_),
+        problem.precision.output(objectives[:stop]),
+        problem.precision.output(residuals[:stop]),
+        problem.precision.output(margins[:stop]),
+        accepted[:stop],
         converged=converged,
         hypersurface_id=problem.hypersurface.hypersurface_id,
         precision_evidence=problem.precision.evidence_for(problem.weights),

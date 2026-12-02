@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from numbers import Integral, Real
-from typing import Any
+from typing import Any, Protocol
 
 import equinox as eqx
 import jax
@@ -367,7 +367,7 @@ def bayesian_optimize(
     acquisition_errors: list[Array] = []
     fantasy_keys: list[Array] = []
     kernel_fit_results: list[GaussianProcessKernelFitResult] = []
-    objective_surrogate = plan.objective_surrogate
+    epoch_plan = plan
 
     def evaluate(unit: Array, category: Array, proposal_kind: int) -> None:
         point = domain.decode(unit, category)
@@ -401,33 +401,48 @@ def bayesian_optimize(
         )
 
     while len(points) < plan.max_evaluations:
-        epoch_index = len(fantasy_keys)
-        if (
-            plan.kernel_fit is not None
-            and len(points) >= plan.kernel_fit.minimum_data_count
-            and epoch_index % plan.kernel_fit.refit_interval == 0
-        ):
-            fit_mask = np.asarray(
-                jax.device_get(jnp.isfinite(jnp.stack(tuple(objectives))))
+        encoded = jnp.stack(tuple(encoded_rows))
+        objective_values = jnp.stack(tuple(objectives))
+        constraint_values = jnp.stack(tuple(constraint_rows))
+        objective_valid = jnp.isfinite(objective_values)
+        if problem.constraints:
+            constraints_valid = jnp.all(jnp.isfinite(constraint_values), axis=1)
+            observed_feasible = (
+                objective_valid
+                & constraints_valid
+                & jnp.all(constraint_values <= 0.0, axis=1)
             )
-            if int(np.sum(fit_mask)) >= plan.kernel_fit.minimum_data_count:
-                fit_result = fit_gaussian_process_kernel(
-                    jnp.stack(tuple(encoded_rows))[fit_mask],
-                    jnp.stack(tuple(objectives))[fit_mask],
-                    plan.kernel_fit,
-                    previous_state=objective_surrogate,
-                )
-                kernel_fit_results.append(fit_result)
-                objective_surrogate = fit_result.state
-        epoch_plan = eqx.tree_at(
-            lambda value: value.objective_surrogate,
-            plan,
-            objective_surrogate,
-        )
+            # Exact GP factor dimensions depend on the actual finite rows.
+            objective_mask, constraint_mask = jax.device_get(
+                (objective_valid, constraints_valid)
+            )
+        else:
+            observed_feasible = objective_valid
+            objective_mask = jax.device_get(objective_valid)
+            constraint_mask = None
+
+        objective_indices = np.flatnonzero(objective_mask)
+        kernel_fit = plan.kernel_fit
+        if (
+            kernel_fit is not None
+            and objective_indices.size >= kernel_fit.minimum_data_count
+            and len(fantasy_keys) % kernel_fit.refit_interval == 0
+        ):
+            fit_result = fit_gaussian_process_kernel(
+                encoded[objective_indices],
+                objective_values[objective_indices],
+                kernel_fit,
+                previous_state=epoch_plan.objective_surrogate,
+            )
+            kernel_fit_results.append(fit_result)
+            epoch_plan = eqx.tree_at(
+                lambda value: value.objective_surrogate,
+                plan,
+                fit_result.state,
+            )
         key, candidate_key, fantasy_key = jr.split(key, 3)
         fantasy_keys.append(fantasy_key)
         tuple_units, tuple_categories = _candidate_tuples(domain, candidate_key, plan)
-        encoded = jnp.stack(tuple(encoded_rows))
         occupied = jnp.concatenate((encoded, pending_encoded), axis=0)
         encoded_tuples = _encode_tuples(domain, tuple_units, tuple_categories)
         separated = _separated_tuples(
@@ -435,27 +450,18 @@ def bayesian_optimize(
             occupied,
             minimum_separation=plan.minimum_separation,
         )
-        objective_values = jnp.stack(tuple(objectives))
-        constraint_values = jnp.stack(tuple(constraint_rows))
-        objective_valid = jnp.isfinite(objective_values)
-        constraints_valid = (
-            jnp.all(jnp.isfinite(constraint_values), axis=1)
-            if problem.constraints
-            else jnp.ones_like(objective_valid)
-        )
-        observed_feasible = objective_valid & constraints_valid
-        if problem.constraints:
-            observed_feasible = observed_feasible & jnp.all(
-                constraint_values <= 0.0, axis=1
+        if objective_indices.size >= 2:
+            constraint_indices = (
+                np.flatnonzero(constraint_mask)
+                if constraint_mask is not None
+                else objective_indices
             )
-        has_feasible = bool(jnp.any(observed_feasible))
-        if int(jnp.sum(objective_valid)) >= 2:
             scores, errors = _acquisition_scores(
                 encoded,
                 objective_values,
                 constraint_values,
-                objective_valid,
-                constraints_valid,
+                objective_indices,
+                constraint_indices,
                 observed_feasible,
                 tuple_units,
                 tuple_categories,
@@ -465,33 +471,24 @@ def bayesian_optimize(
                 fantasy_key,
             )
             scores = jnp.where(separated & jnp.isfinite(scores), scores, -jnp.inf)
-            usable = bool(jnp.any(jnp.isfinite(scores)))
         else:
             scores = jnp.full((plan.candidate_tuple_count,), -jnp.inf)
             errors = jnp.full_like(scores, jnp.nan)
-            usable = False
-        if usable:
-            selected = int(jnp.argmax(scores))
-            proposal = (
-                BAYESIAN_OPTIMIZATION_ACQUISITION
-                if has_feasible or not problem.constraints
-                else BAYESIAN_OPTIMIZATION_FEASIBILITY_FIRST
-            )
+        selected, proposal = _select_proposal(
+            scores,
+            observed_feasible,
+            separated,
+            encoded_tuples,
+            occupied,
+            constrained=bool(problem.constraints),
+        )
+        if proposal == BAYESIAN_OPTIMIZATION_SPACE_FILLING:
+            missing = jnp.asarray(jnp.nan, dtype=objective_values.dtype)
+            acquisition_estimates.append(missing)
+            acquisition_errors.append(missing)
+        else:
             acquisition_estimates.append(scores[selected])
             acquisition_errors.append(errors[selected])
-        else:
-            if not bool(jnp.any(separated)):
-                raise ValueError(
-                    "The BO candidate pool has no tuple separated from observations and pending points."
-                )
-            selected = int(
-                _space_filling_tuple(encoded_tuples, occupied, eligible=separated)
-            )
-            proposal = BAYESIAN_OPTIMIZATION_SPACE_FILLING
-            acquisition_estimates.append(
-                jnp.asarray(jnp.nan, dtype=objective_values.dtype)
-            )
-            acquisition_errors.append(jnp.asarray(jnp.nan, dtype=objective_values.dtype))
         remaining = plan.max_evaluations - len(points)
         take = min(plan.batch_size, remaining)
         for member in range(take):
@@ -510,8 +507,9 @@ def bayesian_optimize(
     else:
         feasible = valid
     eligible = jnp.where(feasible, objective_array, jnp.inf)
-    has_result = bool(jnp.any(feasible))
-    best_index = int(jnp.argmin(eligible)) if has_result else 0
+    has_result, best_index, invalid_count = jax.device_get(
+        (jnp.any(feasible), jnp.argmin(eligible), jnp.sum(~valid))
+    )
     incumbent = jnp.minimum.accumulate(eligible)
     acquisition_array = (
         jnp.stack(tuple(acquisition_estimates))
@@ -551,7 +549,7 @@ def bayesian_optimize(
         ),
         kernel_fit_results=tuple(kernel_fit_results),
         evaluation_count=plan.max_evaluations,
-        invalid_evaluation_count=int(jnp.sum(~valid)),
+        invalid_evaluation_count=int(invalid_count),
         pending_count=len(problem.pending),
         termination_reason=(
             "evaluation_budget_exhausted"
@@ -560,6 +558,56 @@ def bayesian_optimize(
         ),
         globally_optimal=False,
     )
+
+
+def _select_proposal(
+    scores: Array,
+    observed_feasible: Array,
+    separated: Array,
+    encoded_tuples: Array,
+    occupied: Array,
+    /,
+    *,
+    constrained: bool,
+) -> tuple[Array, int]:
+    # The proposal tag belongs to the host evaluation ledger. Its device index
+    # can gather the chosen point without another host synchronization.
+    proposal = int(
+        jax.device_get(
+            jnp.where(
+                jnp.any(jnp.isfinite(scores)),
+                jnp.where(
+                    jnp.any(observed_feasible) | (not constrained),
+                    BAYESIAN_OPTIMIZATION_ACQUISITION,
+                    BAYESIAN_OPTIMIZATION_FEASIBILITY_FIRST,
+                ),
+                jnp.where(jnp.any(separated), BAYESIAN_OPTIMIZATION_SPACE_FILLING, -1),
+            )
+        )
+    )
+    if proposal == -1:
+        raise ValueError(
+            "The BO candidate pool has no tuple separated from observations and pending points."
+        )
+    if proposal == BAYESIAN_OPTIMIZATION_SPACE_FILLING:
+        return _space_filling_tuple(
+            encoded_tuples, occupied, eligible=separated
+        ), proposal
+    return jnp.argmax(scores), proposal
+
+
+class _CandidatePoolPlan(Protocol):
+    @property
+    def initial_evaluations(self) -> int: ...
+
+    @property
+    def batch_size(self) -> int: ...
+
+    @property
+    def candidate_tuple_count(self) -> int: ...
+
+    @property
+    def minimum_separation(self) -> float: ...
 
 
 def _candidate_points(
@@ -584,7 +632,7 @@ def _candidate_points(
 def _candidate_tuples(
     domain: BayesianOptimizationDomain,
     key: Array,
-    plan: GaussianProcessBayesianOptimization,
+    plan: _CandidatePoolPlan,
     /,
 ) -> tuple[Array, Array]:
     units, categories = _candidate_points(
@@ -616,7 +664,7 @@ def _initial_candidate_points(
     domain: BayesianOptimizationDomain,
     key: Array,
     pending: tuple[BayesianOptimizationPoint, ...],
-    plan: GaussianProcessBayesianOptimization,
+    plan: _CandidatePoolPlan,
     /,
 ) -> tuple[Array, Array]:
     if domain.continuous_dimension == 0:
@@ -638,23 +686,28 @@ def _initial_candidate_points(
             categories = categories.at[0].set(0)
     candidate_encoded = _encode_tuples(domain, units[:, None, :], categories[:, None])
     occupied = _pending_encodings(domain, pending)
-    selected: list[int] = []
-    for _ in range(plan.initial_evaluations):
-        separated = _separated_tuples(
-            candidate_encoded,
-            occupied,
-            minimum_separation=plan.minimum_separation,
+    eligible = _separated_tuples(
+        candidate_encoded, occupied, minimum_separation=plan.minimum_separation
+    )
+
+    def reserve(remaining: Array, _: None) -> tuple[Array, tuple[Array, Array]]:
+        index = jnp.argmax(remaining)
+        has_candidate = jnp.any(remaining)
+        chosen = jax.lax.dynamic_slice_in_dim(
+            candidate_encoded[:, 0, :], index, 1, axis=0
         )
-        if not bool(jnp.any(separated)):
-            raise ValueError(
-                "The BO domain has too few separated points for the initial design after accounting for pending points."
-            )
-        index = int(jnp.argmax(separated))
-        selected.append(index)
-        occupied = jnp.concatenate(
-            (occupied, candidate_encoded[index, 0][None, :]), axis=0
+        separate_from_chosen = _separated_tuples(
+            candidate_encoded, chosen, minimum_separation=plan.minimum_separation
         )
-    indices = jnp.asarray(selected, dtype=jnp.int32)
+        return remaining & separate_from_chosen, (index, has_candidate)
+
+    _, (indices, found) = jax.lax.scan(
+        reserve, eligible, None, length=plan.initial_evaluations
+    )
+    if not bool(jax.device_get(jnp.all(found))):
+        raise ValueError(
+            "The BO domain has too few separated points for the initial design after accounting for pending points."
+        )
     return units[indices], categories[indices]
 
 
@@ -676,15 +729,16 @@ def _gp_posterior(
     train_points: Array,
     train_values: Array,
     query_points: Array,
-    valid: Array,
+    training_indices: np.ndarray,
     state: GaussianProcessLikelihoodState,
     /,
 ) -> tuple[Array, Array, Array]:
     _require_unconditioned_state(state)
-    host_valid = np.asarray(jax.device_get(valid))
-    points = train_points[host_valid]
-    values = train_values[host_valid]
-    noise = jnp.broadcast_to(state.noise_scale, (train_points.shape[0],))[host_valid]
+    points = train_points[training_indices]
+    values = train_values[training_indices]
+    noise = jnp.broadcast_to(state.noise_scale, (train_points.shape[0],))[
+        training_indices
+    ]
     if points.shape[0] == 0:
         prior = state.kernel.matrix(query_points, query_points)
         return (
@@ -721,8 +775,8 @@ def _acquisition_scores(
     encoded: Array,
     objectives: Array,
     constraints: Array,
-    objective_valid: Array,
-    constraints_valid: Array,
+    objective_indices: np.ndarray,
+    constraint_indices: np.ndarray,
     feasible: Array,
     tuple_units: Array,
     tuple_categories: Array,
@@ -747,16 +801,15 @@ def _acquisition_scores(
         objectives,
         flat_candidates,
         pending_encoded,
-        objective_valid,
+        objective_indices,
         plan.objective_surrogate,
         keys[0],
         fantasy_count=plan.fantasy_count,
     )
     objective_means = objective_means.reshape((plan.fantasy_count, tuple_count, q))
     objective_covariance = objective_covariance.reshape((tuple_count, q, tuple_count, q))
-    objective_blocks = jnp.stack(
-        tuple(objective_covariance[index, :, index, :] for index in range(tuple_count))
-    )
+    diagonal = jnp.arange(tuple_count)
+    objective_blocks = objective_covariance[diagonal, :, diagonal, :]
     normal = jr.normal(
         keys[1],
         (plan.fantasy_count, tuple_count, q),
@@ -777,16 +830,14 @@ def _acquisition_scores(
             constraints[:, index],
             flat_candidates,
             pending_encoded,
-            constraints_valid,
+            constraint_indices,
             state,
             keys[2 + 2 * index],
             fantasy_count=plan.fantasy_count,
         )
         means = means.reshape((plan.fantasy_count, tuple_count, q))
         covariance = covariance.reshape((tuple_count, q, tuple_count, q))
-        blocks = jnp.stack(
-            tuple(covariance[item, :, item, :] for item in range(tuple_count))
-        )
+        blocks = covariance[diagonal, :, diagonal, :]
         factor = jax.vmap(jnp.linalg.cholesky)(blocks)
         child_normal = jr.normal(
             keys[3 + 2 * index],
@@ -814,7 +865,7 @@ def _pending_fantasy_posterior(
     train_values: Array,
     query_points: Array,
     pending_points: Array,
-    valid: Array,
+    training_indices: np.ndarray,
     state: GaussianProcessLikelihoodState,
     key: Array,
     /,
@@ -823,7 +874,7 @@ def _pending_fantasy_posterior(
 ) -> tuple[Array, Array, Array]:
     if pending_points.shape[0] == 0:
         mean, covariance, usable = _gp_posterior(
-            train_points, train_values, query_points, valid, state
+            train_points, train_values, query_points, training_indices, state
         )
         return (
             jnp.broadcast_to(mean, (fantasy_count,) + mean.shape),
@@ -832,7 +883,7 @@ def _pending_fantasy_posterior(
         )
     joint = jnp.concatenate((pending_points, query_points), axis=0)
     mean, covariance, usable = _gp_posterior(
-        train_points, train_values, joint, valid, state
+        train_points, train_values, joint, training_indices, state
     )
     pending_count = pending_points.shape[0]
     pending_mean = mean[:pending_count]

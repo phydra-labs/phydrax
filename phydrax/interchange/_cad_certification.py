@@ -1052,6 +1052,26 @@ def _bspline_surface_clip_error_bound(
     return bound if isfinite(bound) else None
 
 
+def _try_prepare_bspline_interval(
+    function: Callable[[Array], Array],
+    dimension: int,
+    batch_capacity: int,
+    /,
+    *,
+    derivative: bool = False,
+) -> PreparedIntervalFunction | None:
+    """Unsupported interval extensions leave the enclosing proof to its fallback."""
+    try:
+        return prepare_interval_function(
+            jax.jacfwd(function) if derivative else function,
+            dimension,
+            batch_capacity=batch_capacity,
+            execution="host",
+        )
+    except (IntervalExtensionError, ValueError, NotImplementedError):
+        return None
+
+
 def _certify_bspline_surface_piece(
     patch: BSplineSurfacePatch,
     pcurve: AbstractCurve,
@@ -1078,75 +1098,33 @@ def _certify_bspline_surface_piece(
     def _pc_vec(x: Array) -> Array:
         return pc_eval(x[0])
 
-    uv_prog: PreparedIntervalFunction | None
-    jac_uv: PreparedIntervalFunction | None
-    try:
-        uv_prog = prepare_interval_function(
-            _pc_vec, 1, batch_capacity=16, execution="host"
-        )
-    except (IntervalExtensionError, ValueError, NotImplementedError):
-        uv_prog = None
-    if uv_prog is not None and not is_linear:
-        try:
-            jac_uv = prepare_interval_function(
-                jax.jacfwd(_pc_vec), 1, batch_capacity=16, execution="host"
-            )
-        except (IntervalExtensionError, ValueError, NotImplementedError):
-            jac_uv = None
-    else:
-        jac_uv = None
+    uv_prog = _try_prepare_bspline_interval(_pc_vec, 1, 16)
+    jac_uv = (
+        _try_prepare_bspline_interval(_pc_vec, 1, 16, derivative=True)
+        if uv_prog is not None and not is_linear
+        else None
+    )
 
-    span_cache: dict[
-        tuple[int, int],
-        tuple[
-            Callable[[Array], Array],
-            PreparedIntervalFunction | None,
-            Callable[[Array], Array],
-            PreparedIntervalFunction | None,
-            PreparedIntervalFunction | None,
-        ],
-    ] = {}
+    span_cache: dict[tuple[int, int], _BSplineSpanPrograms] = {}
 
-    def _get_span_progs(
-        su: int, sv: int
-    ) -> tuple[
-        Callable[[Array], Array],
-        PreparedIntervalFunction | None,
-        Callable[[Array], Array],
-        PreparedIntervalFunction | None,
-        PreparedIntervalFunction | None,
-    ]:
+    def _get_span_progs(su: int, sv: int) -> _BSplineSpanPrograms:
         key = (su, sv)
         cached = span_cache.get(key)
         if cached is not None:
             return cached
         p_eval = _deboor_surface_span_eval(patch, su, sv)
-        try:
-            p_jac: PreparedIntervalFunction | None = prepare_interval_function(
-                jax.jacfwd(p_eval), 2, batch_capacity=2, execution="host"
-            )
-        except (IntervalExtensionError, ValueError, NotImplementedError):
-            p_jac = None
+        p_jac = _try_prepare_bspline_interval(p_eval, 2, 2, derivative=True)
 
         def _diff_fn(x: Array, *, _p_eval: Callable[[Array], Array] = p_eval) -> Array:
             t = x[0]
             return _p_eval(pc_eval(t)) - c_eval(t)
 
-        try:
-            d_val: PreparedIntervalFunction | None = prepare_interval_function(
-                _diff_fn, 1, batch_capacity=64, execution="host"
-            )
-        except (IntervalExtensionError, ValueError, NotImplementedError):
-            d_val = None
-        if d_val is not None:
-            try:
-                d_jac: PreparedIntervalFunction | None = prepare_interval_function(
-                    jax.jacfwd(_diff_fn), 1, batch_capacity=64, execution="host"
-                )
-            except (IntervalExtensionError, ValueError, NotImplementedError):
-                d_jac = None
-        else:
-            d_jac = None
+        d_val = _try_prepare_bspline_interval(_diff_fn, 1, 64)
+        d_jac = (
+            _try_prepare_bspline_interval(_diff_fn, 1, 64, derivative=True)
+            if d_val is not None
+            else None
+        )
         entry = (p_eval, p_jac, _diff_fn, d_val, d_jac)
         span_cache[key] = entry
         return entry
@@ -1158,110 +1136,50 @@ def _certify_bspline_surface_piece(
 
     while worklist:
         lo, hi, depth = worklist.pop()
-        uv_box = _enclose_pcurve_uv_box(
+        intersections = _enclosed_bspline_span_intersections(
             pcurve,
+            pu,
+            pv,
+            nu,
+            nv,
+            u_knots,
+            v_knots,
             lo,
             hi,
-            use_control_hull=(depth == 0),
-            is_linear=is_linear,
-            uv_prog=uv_prog,
-            jac_uv=jac_uv,
+            depth,
+            is_linear,
+            uv_prog,
+            jac_uv,
         )
-        if uv_box is not None:
-            u_lo, u_hi, v_lo, v_hi = uv_box
-            u_spans = _active_bspline_spans(u_knots, pu, nu, u_lo, u_hi)
-            v_spans = _active_bspline_spans(v_knots, pv, nv, v_lo, v_hi)
-            if depth == 0 and (
-                len(u_spans) > 1
-                or len(v_spans) > 1
-                or any(item[3] > 0.0 for item in u_spans)
-                or any(item[3] > 0.0 for item in v_spans)
-            ):
-                tight_box = _enclose_pcurve_uv_box(
-                    pcurve,
-                    lo,
-                    hi,
-                    use_control_hull=False,
-                    is_linear=is_linear,
-                    uv_prog=uv_prog,
-                    jac_uv=jac_uv,
+        clip_bounds = _admit_bspline_clip_bounds(
+            intersections, _get_span_progs, clip_limit
+        )
+        if clip_bounds is None or clip_bounds:
+            mid = 0.5 * (lo + hi)
+            piece_max: float | None = None
+            if clip_bounds is not None:
+                piece_max = _certify_clipped_bspline_spans(
+                    clip_bounds, _get_span_progs, lo, hi, target_tolerance
                 )
-                if tight_box is not None:
-                    u_lo, u_hi, v_lo, v_hi = tight_box
-                    u_spans = _active_bspline_spans(u_knots, pu, nu, u_lo, u_hi)
-                    v_spans = _active_bspline_spans(v_knots, pv, nv, v_lo, v_hi)
-            if u_spans and v_spans:
-                candidates = [
-                    (su, sv, du, dv, (uk0, uk1), (vk0, vk1))
-                    for su, uk0, uk1, du in u_spans
-                    for sv, vk0, vk1, dv in v_spans
-                ]
-                clip_bounds: list[tuple[int, int, float]] = []
-                needs_bisect = False
-                for su, sv, du, dv, dom_u, dom_v in candidates:
-                    _, p_jac, _, _, _ = _get_span_progs(su, sv)
-                    c_err = _bspline_surface_clip_error_bound(
-                        p_jac, u_lo, u_hi, v_lo, v_hi, du, dv, dom_u, dom_v
-                    )
-                    if c_err is None or c_err > clip_limit:
-                        needs_bisect = True
-                        break
-                    clip_bounds.append((su, sv, c_err))
-
-                mid = 0.5 * (lo + hi)
-                if needs_bisect and splits < max_splits and lo < mid < hi:
-                    splits += 1
-                    worklist.append((mid, hi, depth + 1))
-                    worklist.append((lo, mid, depth + 1))
-                    continue
-
-                if not needs_bisect and clip_bounds:
-                    piece_max = 0.0
-                    for su, sv, c_err in clip_bounds:
-                        _, _, d_fn, d_val, d_jac = _get_span_progs(su, sv)
-                        sub_tol = (
-                            None
-                            if target_tolerance is None
-                            else max(
-                                0.0,
-                                float(np.nextafter(target_tolerance - c_err, -np.inf)),
-                            )
-                        )
-                        raw_b = _certify_vector_map_norm_interval(
-                            d_fn,
-                            lo,
-                            hi,
-                            (),
-                            target_tolerance=sub_tol,
-                            prepared_val=d_val,
-                            prepared_jac=d_jac,
-                            use_prepared_jac=(d_val is not None),
-                        )
-                        total_b = _add_clip_error(raw_b, c_err)
-                        if total_b > piece_max:
-                            piece_max = total_b
-                        if target_tolerance is not None and piece_max > target_tolerance:
-                            break
-                    exceeds_goal = (
-                        piece_max > target_tolerance
-                        if target_tolerance is not None
-                        else piece_max > 1.0e-6
-                    )
-                    if (
-                        len(clip_bounds) > 1
-                        and exceeds_goal
-                        and splits < max_splits
-                        and lo < mid < hi
-                    ):
-                        splits += 1
-                        worklist.append((mid, hi, depth + 1))
-                        worklist.append((lo, mid, depth + 1))
-                        continue
-                    if piece_max > worst:
-                        worst = piece_max
-                    if target_tolerance is not None and worst > target_tolerance:
-                        return worst
-                    continue
+                exceeds_goal = (
+                    piece_max > target_tolerance
+                    if target_tolerance is not None
+                    else piece_max > 1.0e-6
+                )
+                needs_bisect = len(clip_bounds) > 1 and exceeds_goal
+            else:
+                needs_bisect = True
+            if needs_bisect and splits < max_splits and lo < mid < hi:
+                splits += 1
+                worklist.append((mid, hi, depth + 1))
+                worklist.append((lo, mid, depth + 1))
+                continue
+            if piece_max is not None:
+                if piece_max > worst:
+                    worst = piece_max
+                if target_tolerance is not None and worst > target_tolerance:
+                    return worst
+                continue
 
         def _fallback_diff(x: Array) -> Array:
             t = x[0]
@@ -1276,6 +1194,138 @@ def _certify_bspline_surface_piece(
             return worst
 
     return worst
+
+
+type _BSplineSpanPrograms = tuple[
+    Callable[[Array], Array],
+    PreparedIntervalFunction | None,
+    Callable[[Array], Array],
+    PreparedIntervalFunction | None,
+    PreparedIntervalFunction | None,
+]
+
+
+def _admit_bspline_clip_bounds(
+    intersections: tuple[
+        tuple[float, float, float, float],
+        list[tuple[int, float, float, float]],
+        list[tuple[int, float, float, float]],
+    ]
+    | None,
+    get_span_programs: Callable[[int, int], _BSplineSpanPrograms],
+    clip_limit: float,
+) -> Sequence[tuple[int, int, float]] | None:
+    """An empty bank requests the native fallback; `None` first requests bisection."""
+    if intersections is None:
+        return ()
+    (u_lo, u_hi, v_lo, v_hi), u_spans, v_spans = intersections
+    if not u_spans or not v_spans:
+        return ()
+    clip_bounds: list[tuple[int, int, float]] = []
+    for su, uk0, uk1, du in u_spans:
+        for sv, vk0, vk1, dv in v_spans:
+            _, p_jac, _, _, _ = get_span_programs(su, sv)
+            c_err = _bspline_surface_clip_error_bound(
+                p_jac, u_lo, u_hi, v_lo, v_hi, du, dv, (uk0, uk1), (vk0, vk1)
+            )
+            if c_err is None or c_err > clip_limit:
+                return None
+            clip_bounds.append((su, sv, c_err))
+    return clip_bounds
+
+
+def _certify_clipped_bspline_spans(
+    clip_bounds: Sequence[tuple[int, int, float]],
+    get_span_programs: Callable[[int, int], _BSplineSpanPrograms],
+    lo: float,
+    hi: float,
+    target_tolerance: float | None,
+) -> float:
+    piece_max = 0.0
+    for su, sv, c_err in clip_bounds:
+        _, _, d_fn, d_val, d_jac = get_span_programs(su, sv)
+        sub_tol = (
+            None
+            if target_tolerance is None
+            else max(
+                0.0,
+                float(np.nextafter(target_tolerance - c_err, -np.inf)),
+            )
+        )
+        raw_b = _certify_vector_map_norm_interval(
+            d_fn,
+            lo,
+            hi,
+            (),
+            target_tolerance=sub_tol,
+            prepared_val=d_val,
+            prepared_jac=d_jac,
+            use_prepared_jac=(d_val is not None),
+        )
+        total_b = _add_clip_error(raw_b, c_err)
+        if total_b > piece_max:
+            piece_max = total_b
+        if target_tolerance is not None and piece_max > target_tolerance:
+            break
+    return piece_max
+
+
+def _enclosed_bspline_span_intersections(
+    pcurve: AbstractCurve,
+    pu: int,
+    pv: int,
+    nu: int,
+    nv: int,
+    u_knots: np.ndarray,
+    v_knots: np.ndarray,
+    lo: float,
+    hi: float,
+    depth: int,
+    is_linear: bool,
+    uv_prog: PreparedIntervalFunction | None,
+    jac_uv: PreparedIntervalFunction | None,
+) -> (
+    tuple[
+        tuple[float, float, float, float],
+        list[tuple[int, float, float, float]],
+        list[tuple[int, float, float, float]],
+    ]
+    | None
+):
+    uv_box = _enclose_pcurve_uv_box(
+        pcurve,
+        lo,
+        hi,
+        use_control_hull=(depth == 0),
+        is_linear=is_linear,
+        uv_prog=uv_prog,
+        jac_uv=jac_uv,
+    )
+    if uv_box is not None:
+        u_lo, u_hi, v_lo, v_hi = uv_box
+        u_spans = _active_bspline_spans(u_knots, pu, nu, u_lo, u_hi)
+        v_spans = _active_bspline_spans(v_knots, pv, nv, v_lo, v_hi)
+        if depth == 0 and (
+            len(u_spans) > 1
+            or len(v_spans) > 1
+            or any(item[3] > 0.0 for item in u_spans)
+            or any(item[3] > 0.0 for item in v_spans)
+        ):
+            tight_box = _enclose_pcurve_uv_box(
+                pcurve,
+                lo,
+                hi,
+                use_control_hull=False,
+                is_linear=is_linear,
+                uv_prog=uv_prog,
+                jac_uv=jac_uv,
+            )
+            if tight_box is not None:
+                u_lo, u_hi, v_lo, v_hi = tight_box
+                u_spans = _active_bspline_spans(u_knots, pu, nu, u_lo, u_hi)
+                v_spans = _active_bspline_spans(v_knots, pv, nv, v_lo, v_hi)
+        return (u_lo, u_hi, v_lo, v_hi), u_spans, v_spans
+    return None
 
 
 def _add_clip_error(raw_b: float, c_err: float, /) -> float:

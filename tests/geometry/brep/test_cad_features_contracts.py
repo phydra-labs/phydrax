@@ -1582,10 +1582,7 @@ def test_sheet_metal_flange_refuses_3d_collision_and_reports_real_metadata() -> 
         brep_sheet_flange(step2.model, f2_id, e3, spec3_collide, bend_direction="up")
 
 
-def test_sheet_metal_preserves_assembly_placement_and_refuses_tapered_and_disjoint_bends() -> (
-    None
-):
-    # 1. Assembly placement preservation on brep_sheet_flange and brep_unfold.
+def test_sheet_metal_flange_and_unfold_preserve_placement_and_bend_overlap() -> None:
     base = brep_box((0.0, 0.0, 0.0), (2.0, 1.0, 0.1), coordinate_contract=_CONTRACT)
     assert base.geometry.assembly_graph is not None
     occ_path = next(iter(base.geometry.iter_occurrences())).path
@@ -1634,65 +1631,6 @@ def test_sheet_metal_preserves_assembly_placement_and_refuses_tapered_and_disjoi
     _, mapped_top = _face_by_tag(flanged.model, "cap:top")
     unfolded = brep_unfold(flanged.model, mapped_top, k_factor=0.4)
     assert unfolded.flat_model.geometry.assembly_graph == placed_graph
-
-    # 2. Tapered plate (normal differs by 5e-7 < _NORMAL_TOL over length L=10) -> refused!
-    tapered_profile = PlanarProfile(
-        ProfilePlane(),
-        ProfileLoop.polygon(((0.0, 0.0), (10.0, 0.0), (10.0, 0.1 + 5.0e-6), (0.0, 0.1))),
-    )
-    tapered = brep_extrusion(
-        tapered_profile, (0.0, 0.0, 1.0), coordinate_contract=_CONTRACT
-    )
-    # Pick the y=0 face (outward normal -y).
-    r_y = brep_normal_ranges(
-        tapered, (0.0, -1.0, 0.0), draft_angle=0.0, angular_tolerance=1.0e-3
-    )
-    bottom_face = next(
-        tapered.face_ids[i]
-        for i, rec in enumerate(r_y)
-        if float(np.asarray(rec.angle_enclosure)[1]) < 1.0e-3
-    )
-    with pytest.raises(ValueError, match="opposite planar face"):
-        brep_unfold(tapered, bottom_face)
-
-    # 3. _cylinders_match_pair refuses disjoint collinear cylinders along the same axis,
-    #    and _cones_match_pair refuses opposite semi-angle polarity!
-    # Build two separate coaxial bends shifted in y on an L-bracket via relief or check directly:
-    c_mod, _ = _build_planar_capped_conical_bend_solid()
-    cone_indices = [i for i, p in enumerate(c_mod.patches) if isinstance(p, ConePatch)]
-    assert len(cone_indices) == 2
-    assert _cones_match_pair(c_mod, cone_indices[0], cone_indices[1], 0.1) is True
-    # Flip semi_angle sign on one cone patch (keeping same axis) -> must NOT match!
-    p_bad = c_mod.patches[cone_indices[1]]
-    assert isinstance(p_bad, ConePatch)
-    flipped_cone = ConePatch(
-        p_bad.origin,
-        p_bad.first_axis,
-        p_bad.second_axis,
-        p_bad.axis,
-        float(np.asarray(p_bad.reference_radius)),
-        -float(np.asarray(p_bad.semi_angle)),
-    )
-    bad_patches = list(c_mod.patches)
-    bad_patches[cone_indices[1]] = flipped_cone
-
-    # Replace patch directly in a temporary shallow model wrapper to test _cones_match_pair.
-    class _FakeModel:
-        def __init__(self, patches: tuple[object, ...]) -> None:
-            self.patches = patches
-            self.geometry = c_mod.geometry
-            self.orientation = c_mod.orientation
-            self.parameter_bounds = c_mod.parameter_bounds
-
-    assert (
-        _cones_match_pair(
-            _FakeModel(tuple(bad_patches)),  # ty: ignore[invalid-argument-type]
-            cone_indices[0],
-            cone_indices[1],
-            0.1,
-        )
-        is False
-    )
 
     # Disjoint collinear cylinders (same axis & radii, shifted along axis) must NOT match!
     cyl_indices = [
@@ -1761,7 +1699,67 @@ def test_sheet_metal_preserves_assembly_placement_and_refuses_tapered_and_disjoi
         is False
     )
 
-    # L-block concave corner face MUST NOT flood under operation="pocket" (refuses cleanly).
+
+def test_sheet_metal_unfold_rejects_a_tapered_plate() -> None:
+    tapered_profile = PlanarProfile(
+        ProfilePlane(),
+        ProfileLoop.polygon(((0.0, 0.0), (10.0, 0.0), (10.0, 0.1 + 5.0e-6), (0.0, 0.1))),
+    )
+    tapered = brep_extrusion(
+        tapered_profile, (0.0, 0.0, 1.0), coordinate_contract=_CONTRACT
+    )
+    # Pick the y=0 face (outward normal -y).
+    r_y = brep_normal_ranges(
+        tapered, (0.0, -1.0, 0.0), draft_angle=0.0, angular_tolerance=1.0e-3
+    )
+    bottom_face = next(
+        tapered.face_ids[i]
+        for i, rec in enumerate(r_y)
+        if float(np.asarray(rec.angle_enclosure)[1]) < 1.0e-3
+    )
+    with pytest.raises(ValueError, match="opposite planar face"):
+        brep_unfold(tapered, bottom_face)
+
+
+def test_sheet_metal_cone_pair_rejects_opposite_semi_angle() -> None:
+    c_mod, _ = _build_planar_capped_conical_bend_solid()
+    cone_indices = [i for i, p in enumerate(c_mod.patches) if isinstance(p, ConePatch)]
+    assert len(cone_indices) == 2
+    assert _cones_match_pair(c_mod, cone_indices[0], cone_indices[1], 0.1) is True
+    # Flip semi_angle sign on one cone patch (keeping same axis) -> must NOT match!
+    p_bad = c_mod.patches[cone_indices[1]]
+    assert isinstance(p_bad, ConePatch)
+    flipped_cone = ConePatch(
+        p_bad.origin,
+        p_bad.first_axis,
+        p_bad.second_axis,
+        p_bad.axis,
+        float(np.asarray(p_bad.reference_radius)),
+        -float(np.asarray(p_bad.semi_angle)),
+    )
+    bad_patches = list(c_mod.patches)
+    bad_patches[cone_indices[1]] = flipped_cone
+
+    # Replace patch directly in a temporary shallow model wrapper to test _cones_match_pair.
+    class _FakeModel:
+        def __init__(self, patches: tuple[object, ...]) -> None:
+            self.patches = patches
+            self.geometry = c_mod.geometry
+            self.orientation = c_mod.orientation
+            self.parameter_bounds = c_mod.parameter_bounds
+
+    assert (
+        _cones_match_pair(
+            _FakeModel(tuple(bad_patches)),  # ty: ignore[invalid-argument-type]
+            cone_indices[0],
+            cone_indices[1],
+            0.1,
+        )
+        is False
+    )
+
+
+def test_defeature_pocket_does_not_flood_a_concave_corner() -> None:
     l_block = brep_extrusion(
         PlanarProfile(
             ProfilePlane(),

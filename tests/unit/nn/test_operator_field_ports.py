@@ -35,7 +35,7 @@ def _velocity(**overrides: Any) -> Any:
     return OperatorFieldSpec("velocity", **declaration)
 
 
-def test_operator_field_ports_scenario_1() -> None:
+def test_vector_field_port_carries_declared_semantics() -> None:
     port = _velocity().value_port()
 
     assert port.semantic_id == "velocity"
@@ -48,11 +48,17 @@ def test_operator_field_ports_scenario_1() -> None:
     assert port.frame_id is None
     assert port.axis_keys is None
     assert port.normalization_id is not None
+
+
+def test_field_port_is_deterministic_across_equal_and_serialized_declarations() -> None:
     field = _velocity()
     restored = OperatorFieldSpec.from_dict(field.to_dict())
 
     assert field.value_port().port_id == _velocity().value_port().port_id
     assert restored.value_port().port_id == field.value_port().port_id
+
+
+def test_unnamed_components_follow_scalar_and_indexed_rules() -> None:
     scalar = OperatorFieldSpec("pressure", dimension=phx.units.PRESSURE).value_port()
     named_scalar = OperatorFieldSpec("pressure", component_names=("p",)).value_port()
     channels = OperatorFieldSpec("q", channels=2).value_port()
@@ -67,10 +73,13 @@ def test_operator_field_ports_scenario_1() -> None:
     assert (single.event_shape, single.component_ids) == ((1,), ("q[0]",))
 
 
-def test_operator_field_ports_scenario_2() -> None:
+def test_covector_field_port_is_covariant() -> None:
     port = _velocity(representation="covector").value_port()
 
     assert port.variance == "covariant"
+
+
+def test_differing_field_declarations_change_port_id() -> None:
     for overrides in [
         {"scale": 3.0},
         {"offset": 1.0},
@@ -86,6 +95,9 @@ def test_operator_field_ports_scenario_2() -> None:
             _velocity(**overrides).value_port().port_id
             != _velocity().value_port().port_id
         )
+
+
+def test_tensor_and_clifford_fields_use_the_packed_channel_event() -> None:
     vector = TensorType(("contravariant",), dimension=2)
     stress = TensorType(("covariant", "covariant"), dimension=2)
     layout = TensorFieldLayout(
@@ -131,7 +143,7 @@ def test_cochain_declaration_identifies_the_field_space() -> None:
     assert edge.variance == "neutral"
 
 
-def test_operator_field_ports_scenario_3() -> None:
+def test_classification_field_port_is_dimensionless_scalar() -> None:
     classification = OperatorClassificationSpec("binary", ("off", "on"))
     field = OperatorFieldSpec(
         "phase",
@@ -143,6 +155,9 @@ def test_operator_field_ports_scenario_3() -> None:
     assert port.event_shape == ()
     assert port.component_ids == ("phase",)
     assert port.dimensions == (phx.units.DIMENSIONLESS,)
+
+
+def test_query_port_carries_coordinate_components_and_dimensions() -> None:
     port = _query().value_port()
     undeclared = _query(coordinate_dimensions=()).value_port()
 
@@ -156,6 +171,9 @@ def test_operator_field_ports_scenario_3() -> None:
     assert port.axis_keys is None
     assert undeclared.dimensions is None
     assert undeclared.port_id != port.port_id
+
+
+def test_query_port_identity_follows_coordinate_declarations() -> None:
     port = _query().value_port()
     restored = OperatorQuerySpec.from_dict(_query().to_dict()).value_port()
 

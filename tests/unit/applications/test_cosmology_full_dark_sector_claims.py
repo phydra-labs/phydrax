@@ -186,7 +186,7 @@ def _profile(
     )
 
 
-def test_cosmology_full_dark_sector_claims_scenario_1() -> None:
+def test_dark_sector_differential_claim_surface_declares_all_diagnostics() -> None:
     for profile_name, factory in _FACTORIES:
         claim = _profile(profile_name, factory)
         support = dict(claim.support.attributes)
@@ -212,6 +212,9 @@ def test_cosmology_full_dark_sector_claims_scenario_1() -> None:
         assert set(value.metric_id for value in claim.criteria) == set(
             claims.full_dark_sector_claim_metric_ids(profile_name)
         )
+
+
+def test_dark_sector_claim_profile_binds_reference_inputs() -> None:
     name, factory = _FACTORIES[0]
     baseline_units = _units()
     baseline_frame = _frame(baseline_units)
@@ -243,6 +246,9 @@ def test_cosmology_full_dark_sector_claims_scenario_1() -> None:
     assert baseline.claim_id != changed_frame.claim_id
     assert baseline.claim_id != changed_normalization.claim_id
     assert claims.full_dark_sector_promotion_channel(baseline).endswith(baseline.claim_id)
+
+
+def test_dark_sector_claim_rejects_missing_required_physics_evidence() -> None:
     name, factory = _FACTORIES[3]
     units = _units()
     frame = _frame(units)

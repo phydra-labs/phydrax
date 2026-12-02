@@ -138,6 +138,120 @@ def compare_fields(
     return comparisons, fields
 
 
+def _compare_campaign_sample(
+    directory: Path,
+    record: dict[str, Any],
+    prepared: Any,
+    parameters: Any,
+    diagnostics: Any,
+    dt: float,
+    step: int,
+    main0: np.ndarray,
+    indices: np.ndarray,
+    energy_history: np.ndarray,
+    rtol: float,
+    /,
+) -> dict[str, Any]:
+    """Read the locked sample and compare native fields and reconstructed channels."""
+    raw_main = np.fromfile(
+        checked_file(directory, record, f"outputs/cell_data_main-3d-{step:03d}.data"),
+        dtype="<f4",
+    ).reshape((-1, 21))
+    raw_tensor = np.fromfile(
+        checked_file(directory, record, f"outputs/cell_data_tensors-3d-{step:03d}.data"),
+        dtype="<f4",
+    ).reshape((-1, 69))
+    if not np.array_equal(raw_main[:, :4], main0[:, :4]) or not np.array_equal(
+        raw_tensor[:, :4], main0[:, :4]
+    ):
+        raise ValueError("External quadrature layout changed during the campaign.")
+    comparisons, fields = compare_fields(
+        prepared, dt, raw_main, raw_tensor, indices, rtol
+    )
+    row = {
+        "step": step,
+        "time_s": step * dt,
+        "native_solve_successful": True,
+        "fields": comparisons,
+    }
+    response = fields["response"]
+    weights = np.asarray(fields["weights_m3"])
+    volume = float(np.sum(np.asarray(response.volume_ratio) * weights))
+    source_internal = float(
+        np.sum(
+            np.asarray(response.first_piola_Pa)
+            * (np.asarray(fields["deformation_gradient"]) - np.eye(3))
+            * weights[..., None, None]
+        )
+    )
+    source_kinetic = float(
+        0.5
+        * np.asarray(parameters.density_kg_per_m3)
+        * np.sum(np.asarray(fields["velocity_m_per_s"]) ** 2 * weights[..., None])
+    )
+    row["source_energy_density"] = measure(
+        np.array((source_kinetic, source_internal)) / volume,
+        energy_history[step, 1:3],
+        rtol=rtol,
+        atol=0.1,
+    )
+    row["source_volume_m3"] = measure(
+        volume, energy_history[step, -1], rtol=rtol, atol=1e-8
+    )
+    traces = prepared.geometry.traces
+    P = np.asarray(response.first_piola_Pa)[
+        np.asarray(traces.cells)[:, None], np.asarray(traces.nearest_volume_qp)
+    ]
+    traction = np.sum(P * np.asarray(traces.normals)[..., None, :], axis=-1)
+    face_force = np.sum(traction * np.asarray(traces.weights_m2)[..., None], axis=1)
+    source_force = np.zeros((8, 3))
+    boundaries = np.asarray(traces.boundary_ids)
+    np.add.at(source_force, boundaries[boundaries >= 0], face_force[boundaries >= 0])
+    force_file = checked_file(directory, record, f"outputs/force_data-3d-{step:03d}.csv")
+    force = np.loadtxt(force_file, delimiter=",", skiprows=1)
+    row["source_boundary_force_N"] = measure(
+        source_force[force[:, 0].astype("int64")], force[:, 1:4], rtol=rtol, atol=0.02
+    )
+    if diagnostics is not None:
+        row["diagnostics"] = {
+            "free_force_residual_N": float(diagnostics.free_force_residual_N),
+            "interface_displacement_jump_l2_m": float(
+                diagnostics.interface_displacement_jump_l2_m
+            ),
+            "interface_traction_jump_l2_Pa": float(
+                diagnostics.interface_traction_jump_l2_Pa
+            ),
+            "interface_power_defect_W": float(diagnostics.interface_power_defect_W),
+            "pressure_weak_residual_m3": float(
+                diagnostics.mixed_space.pressure_weak_residual_m3
+            ),
+            "dilation_weak_residual_J": float(
+                diagnostics.mixed_space.dilation_weak_residual_J
+            ),
+            "pressure_jump_l2_Pa": float(diagnostics.mixed_space.pressure_jump_l2_Pa),
+            "work_energy_residual_J": float(diagnostics.work_energy_residual_J),
+            "source_stress_displacement_contraction_J": float(
+                diagnostics.source_stress_displacement_contraction_J
+            ),
+        }
+    return row
+
+
+def _save_campaign_sample(save_native: Path, prepared: Any, step: int, /) -> None:
+    save_native.mkdir(parents=True, exist_ok=True)
+    state_arrays = {
+        "displacement_m": np.asarray(prepared.state.displacement_m),
+        "velocity_m_per_s": np.asarray(prepared.state.velocity_m_per_s),
+        "pressure_coefficients_Pa": np.asarray(prepared.state.pressure_coefficients_Pa),
+        "dilation_coefficients": np.asarray(prepared.state.dilation_coefficients),
+        "deformation_gradient": np.asarray(prepared.state.deformation_gradient),
+        "reference_velocity_gradient_per_s": np.asarray(
+            prepared.state.reference_velocity_gradient_per_s
+        ),
+    }
+    np.savez(save_native / f"native-{step:03d}.npz", **state_arrays)
+
+
 def qualify(
     directory: Any,
     inputs: Any,
@@ -220,7 +334,7 @@ def qualify(
         delimiter=",",
         skiprows=1,
     )
-    rows = []
+    rows: list[dict[str, Any]] = []
     started = time.perf_counter()
     expected_steps = int(round((end - 1e-8) / dt))
     if maximum_step < 0 or maximum_step > expected_steps:
@@ -252,114 +366,26 @@ def qualify(
                 break
             diagnostics = candidate.diagnostics
             prepared = candidate.commit(prepared)
-        raw_main = np.fromfile(
-            checked_file(directory, record, f"outputs/cell_data_main-3d-{step:03d}.data"),
-            dtype="<f4",
-        ).reshape((-1, 21))
-        raw_tensor = np.fromfile(
-            checked_file(
-                directory, record, f"outputs/cell_data_tensors-3d-{step:03d}.data"
-            ),
-            dtype="<f4",
-        ).reshape((-1, 69))
-        if not np.array_equal(raw_main[:, :4], main0[:, :4]) or not np.array_equal(
-            raw_tensor[:, :4], main0[:, :4]
-        ):
-            raise ValueError("External quadrature layout changed during the campaign.")
-        comparisons, fields = compare_fields(
-            prepared, dt, raw_main, raw_tensor, indices, rtol
+        row = _compare_campaign_sample(
+            directory,
+            record,
+            prepared,
+            parameters,
+            diagnostics,
+            dt,
+            step,
+            main0,
+            indices,
+            energy_history,
+            rtol,
         )
-        row = {
-            "step": step,
-            "time_s": step * dt,
-            "native_solve_successful": True,
-            "fields": comparisons,
-        }
-        response = fields["response"]
-        weights = np.asarray(fields["weights_m3"])
-        volume = float(np.sum(np.asarray(response.volume_ratio) * weights))
-        source_internal = float(
-            np.sum(
-                np.asarray(response.first_piola_Pa)
-                * (np.asarray(fields["deformation_gradient"]) - np.eye(3))
-                * weights[..., None, None]
-            )
-        )
-        source_kinetic = float(
-            0.5
-            * np.asarray(parameters.density_kg_per_m3)
-            * np.sum(np.asarray(fields["velocity_m_per_s"]) ** 2 * weights[..., None])
-        )
-        row["source_energy_density"] = measure(
-            np.array((source_kinetic, source_internal)) / volume,
-            energy_history[step, 1:3],
-            rtol=rtol,
-            atol=0.1,
-        )
-        row["source_volume_m3"] = measure(
-            volume, energy_history[step, -1], rtol=rtol, atol=1e-8
-        )
-        traces = prepared.geometry.traces
-        P = np.asarray(response.first_piola_Pa)[
-            np.asarray(traces.cells)[:, None], np.asarray(traces.nearest_volume_qp)
-        ]
-        traction = np.sum(P * np.asarray(traces.normals)[..., None, :], axis=-1)
-        face_force = np.sum(traction * np.asarray(traces.weights_m2)[..., None], axis=1)
-        source_force = np.zeros((8, 3))
-        boundaries = np.asarray(traces.boundary_ids)
-        np.add.at(source_force, boundaries[boundaries >= 0], face_force[boundaries >= 0])
-        force_file = checked_file(
-            directory, record, f"outputs/force_data-3d-{step:03d}.csv"
-        )
-        force = np.loadtxt(force_file, delimiter=",", skiprows=1)
-        row["source_boundary_force_N"] = measure(
-            source_force[force[:, 0].astype("int64")], force[:, 1:4], rtol=rtol, atol=0.02
-        )
-        if diagnostics is not None:
-            row["diagnostics"] = {
-                "free_force_residual_N": float(diagnostics.free_force_residual_N),
-                "interface_displacement_jump_l2_m": float(
-                    diagnostics.interface_displacement_jump_l2_m
-                ),
-                "interface_traction_jump_l2_Pa": float(
-                    diagnostics.interface_traction_jump_l2_Pa
-                ),
-                "interface_power_defect_W": float(diagnostics.interface_power_defect_W),
-                "pressure_weak_residual_m3": float(
-                    diagnostics.mixed_space.pressure_weak_residual_m3
-                ),
-                "dilation_weak_residual_J": float(
-                    diagnostics.mixed_space.dilation_weak_residual_J
-                ),
-                "pressure_jump_l2_Pa": float(diagnostics.mixed_space.pressure_jump_l2_Pa),
-                "work_energy_residual_J": float(diagnostics.work_energy_residual_J),
-                "source_stress_displacement_contraction_J": float(
-                    diagnostics.source_stress_displacement_contraction_J
-                ),
-            }
         rows.append(row)
         if save_native is not None:
-            save_native.mkdir(parents=True, exist_ok=True)
-            state_arrays = {
-                "displacement_m": np.asarray(prepared.state.displacement_m),
-                "velocity_m_per_s": np.asarray(prepared.state.velocity_m_per_s),
-                "pressure_coefficients_Pa": np.asarray(
-                    prepared.state.pressure_coefficients_Pa
-                ),
-                "dilation_coefficients": np.asarray(prepared.state.dilation_coefficients),
-                "deformation_gradient": np.asarray(prepared.state.deformation_gradient),
-                "reference_velocity_gradient_per_s": np.asarray(
-                    prepared.state.reference_velocity_gradient_per_s
-                ),
-            }
-            # ty: ignore[invalid-argument-type]
-            np.savez(save_native / f"native-{step:03d}.npz", **state_arrays)
+            _save_campaign_sample(save_native, prepared, step)
     all_passed = len(rows) == maximum_step + 1 and all(
         row["native_solve_successful"]
-        # ty: ignore[not-subscriptable, unresolved-attribute]
         and all(value["passed"] for value in row.get("fields", {}).values())
         and all(
-            # ty: ignore[not-subscriptable]
             row.get(key, {"passed": False})["passed"]
             for key in (
                 "source_boundary_force_N",

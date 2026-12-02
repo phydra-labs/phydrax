@@ -151,7 +151,9 @@ def _solve_exact_profile(problem: Any, controls: Any, inequality_multipliers: An
     return solve_prepared_open_loop_gne(prepared)
 
 
-def test_games_generalized_nash_scenario_1() -> None:
+def test_shared_resource_continuum_endpoints_keep_unequal_player_multiplier_copies() -> (
+    None
+):
     constraints = _two_player_shared_resource()
     problem = _separable_problem(
         (2.0, 2.0), constraints=constraints, problem_id="test:gne-endpoints"
@@ -178,6 +180,9 @@ def test_games_generalized_nash_scenario_1() -> None:
     assert left.physical_shared_residuals.shape == (1,)
     assert left.multiplier_layout.num_multipliers == 2
     assert left.multiplier_layout.shared_slice == (2, 2)
+
+
+def test_shared_participant_subset_allocates_no_multiplier_to_nonparticipant() -> None:
     partition = PlayerControlPartition(("player-0", "player-1", "player-2"), (1, 1, 1))
     resource = _path_inequality(
         lambda time, state, control, args: control[0] + control[1] - 1.0,
@@ -208,6 +213,11 @@ def test_games_generalized_nash_scenario_1() -> None:
     assert plan.multiplier_layout.player_slices == ((0, 1), (1, 2), (2, 2))
     assert result.physical_constraint_residuals.shape == (1,)
     assert bool(result.original_kkt_valid)
+
+
+def test_variational_midpoint_is_one_generic_gne_without_common_multiplier_claim() -> (
+    None
+):
     constraints = _two_player_shared_resource()
     problem = _separable_problem(
         (2.0, 2.0), constraints=constraints, problem_id="test:ve-is-gne"
@@ -232,6 +242,11 @@ def test_games_generalized_nash_scenario_1() -> None:
     assert bool(midpoint.nonuniqueness_evidence)
     assert int(midpoint.branch_dimension) == 1
     assert int(midpoint.status) == int(OpenLoopGNEStatus.RESIDUAL_VALID_NONISOLATED)
+
+
+def test_private_and_shared_constraints_retain_one_physical_copy_and_player_blocks() -> (
+    None
+):
     constraints = _two_player_shared_resource(include_private=True)
     problem = _separable_problem(
         (2.0, 2.0), constraints=constraints, problem_id="test:private-shared-gne"
@@ -286,7 +301,9 @@ def test_best_response_gap_uses_minimizer_sign_and_complete_audit_enables_global
     assert int(result.status) == int(OpenLoopGNEStatus.ORIGINAL_KKT_FAILURE)
 
 
-def test_games_generalized_nash_scenario_2() -> None:
+def test_complete_best_response_audits_publish_separate_global_convex_gap_evidence() -> (
+    None
+):
     problem = _separable_problem((1.0, 2.0), problem_id="test:global-gap-gne")
 
     result = solve_open_loop_gne(problem, audit_best_responses=True)
@@ -297,6 +314,9 @@ def test_games_generalized_nash_scenario_2() -> None:
     assert float(result.global_gne_gap_bound) <= 2.0e-5
     assert result.certificate_label == OPEN_LOOP_GENERALIZED_NASH_KKT
     assert result.global_gap_certificate_label == GLOBAL_CONVEX_GNE_GAP_EVIDENCE
+
+
+def test_zero_game_reports_nonisolated_branch_without_fabricating_uniqueness() -> None:
     partition = PlayerControlPartition(("player-0", "player-1"), (1, 1))
     problem = FiniteHorizonLQOpenLoopGNEProblem(
         jnp.zeros((1, 1, 1)),
@@ -317,6 +337,9 @@ def test_games_generalized_nash_scenario_2() -> None:
     assert not bool(result.branch_isolated)
     assert bool(result.valid)
     assert int(result.status) == int(OpenLoopGNEStatus.RESIDUAL_VALID_NONISOLATED)
+
+
+def test_player_owned_coupled_constraint_has_only_the_owner_multiplier() -> None:
     partition = PlayerControlPartition(("player-0", "player-1"), (1, 1))
     unilateral = _path_inequality(
         lambda time, state, control, args: control[0] + control[1] - 1.0,
@@ -380,7 +403,7 @@ def test_failed_inner_best_response_solve_has_stable_status_and_no_global_bound(
     assert not bool(result.valid)
 
 
-def test_games_generalized_nash_scenario_3() -> None:
+def test_dependent_active_rows_report_failed_player_cq_and_singular_branch() -> None:
     partition = PlayerControlPartition(("player-0",), (1,))
     first = _path_inequality(
         lambda time, state, control, args: control[0],
@@ -411,6 +434,11 @@ def test_games_generalized_nash_scenario_3() -> None:
     assert int(result.branch_dimension) == 1
     assert not bool(result.branch_regular)
     assert not bool(result.regularity_certified)
+
+
+def test_case_axes_jit_and_refresh_preserve_topology_and_change_numeric_solution() -> (
+    None
+):
     first = _separable_problem(
         jnp.asarray(((1.0, 2.0), (3.0, -1.0))),
         problem_id="test:case-refresh-gne",

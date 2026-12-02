@@ -12,7 +12,7 @@ import pytest
 from phydrax.ml import metrics
 
 
-def test_calibration_probabilistic_scenario_1() -> None:
+def test_hard_calibration_bins_return_auditable_statistics() -> None:
     target = jnp.array([0, 0, 1, 1])
     probability = jnp.array([0.1, 0.2, 0.8, 0.9])
 
@@ -26,6 +26,9 @@ def test_calibration_probabilistic_scenario_1() -> None:
     assert jnp.allclose(expected.empirical_frequency, jnp.array([0.0, 1.0]))
     assert jnp.allclose(expected.value, 0.15)
     assert jnp.allclose(maximum.value, 0.15)
+
+
+def test_hard_calibration_is_local_while_smooth_calibration_crosses_bins() -> None:
     target = jnp.array([0, 1])
     probability = jnp.array([0.1, 0.6])
     hard_gradient = jax.grad(
@@ -64,6 +67,9 @@ def test_calibration_probabilistic_scenario_1() -> None:
             probability.astype(jnp.complex64),
             num_bins=2,
         )
+
+
+def test_smooth_calibration_surrogates_are_distinct_and_differentiable() -> None:
     target = jnp.array([0, 0, 1, 1])
     probability = jnp.array([0.1, 0.2, 0.8, 0.9])
     hard = metrics.expected_calibration_error(target, probability, num_bins=2)
@@ -98,11 +104,17 @@ def test_calibration_probabilistic_scenario_1() -> None:
     assert jnp.isfinite(smooth_maximum.value)
     assert jnp.all(jnp.isfinite(gradient))
     assert jnp.any(jnp.abs(gradient) > 0.0)
+
+
+def test_calibration_invalid_probability_is_explicit() -> None:
     result = metrics.expected_calibration_error(
         jnp.array([0, 1]), jnp.array([0.1, 1.2]), num_bins=2
     )
     assert not bool(result.valid)
     assert int(result.status) == metrics.METRIC_INVALID_INPUT
+
+
+def test_calibration_norm_bins_weights_masks_case_axes_and_classwise_score() -> None:
     target = jnp.array([0, 1, 1])
     probability = jnp.array([0.1, 0.6, jnp.nan])
     weight = jnp.array([1.0, 3.0, 9.0])
@@ -196,7 +208,7 @@ def test_calibration_probabilistic_scenario_1() -> None:
     assert jnp.allclose(compiled, mapped)
 
 
-def test_calibration_probabilistic_scenario_2() -> None:
+def test_gaussian_interval_and_ordered_categorical_scores() -> None:
     target = jnp.array([0.0, 0.0])
     mean = jnp.zeros(2)
     variance = jnp.ones(2)
@@ -219,6 +231,9 @@ def test_calibration_probabilistic_scenario_2() -> None:
     spherical = metrics.spherical_score(labels, perfect)
     assert jnp.allclose(ranked.value, 0.0)
     assert jnp.allclose(spherical.value, 1.0)
+
+
+def test_empirical_crps_and_energy_score_definitions() -> None:
     observation = jnp.array([0.0])
     ensemble = jnp.array([[-1.0, 1.0]])
     crps = metrics.crps_ensemble(observation, ensemble)

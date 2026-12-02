@@ -425,82 +425,10 @@ class MeshArrayArtifact:
         if len(dict(entity_sets)) != len(entity_sets):
             raise ValueError("Entity global ID dimensions must be unique.")
         by_dimension = dict(entity_sets)
-        for field in fields_:
-            if field.association is MeshArrayAssociation.ENTITY:
-                field_dimension, field_ids = field.entity_dimension, field.entity_ids
-                if field_dimension is None or field_ids is None:
-                    raise ValueError(
-                        "Mesh array entity fields require a dimension and scoped IDs."
-                    )
-                declared_ids = by_dimension.get(field_dimension)
-                if declared_ids is None or not np.all(np.isin(field_ids, declared_ids)):
-                    raise ValueError(
-                        "Mesh array entity field indexes undeclared entity IDs."
-                    )
-                continue
-            if field.association is MeshArrayAssociation.POINT:
-                expected = coordinates.shape[0]
-            else:
-                block_name = field.block_name
-                if block_name is None or block_name not in block_by_name:
-                    raise ValueError("Mesh array cell field names an undeclared block.")
-                expected = block_by_name[block_name].connectivity.shape[0]
-            if field.values.shape[0] != expected:
-                raise ValueError(
-                    "Mesh array field cardinality does not match its association."
-                )
-        organization = (
-            ("zones", zones_),
-            ("labels", labels_),
-            ("patches", patches_),
+        _validate_mesh_array_fields(
+            fields_, coordinates.shape[0], block_by_name, by_dimension
         )
-        for organization_kind, selections in organization:
-            if not all(
-                isinstance(selection, MeshArraySelection) for selection in selections
-            ):
-                raise TypeError(
-                    "Mesh array organization must contain MeshArraySelection values."
-                )
-            if len({selection.name for selection in selections}) != len(selections):
-                raise ValueError("Mesh array organization names must be unique.")
-            for selection in selections:
-                if organization_kind == "zones":
-                    if (
-                        selection.role is None
-                        or selection.connected is not None
-                        or selection.adjacent_zone_ids
-                        or (
-                            selection.material_id is not None
-                            and selection.role != "region"
-                        )
-                    ):
-                        raise ValueError("Mesh array zones require zone metadata only.")
-                elif organization_kind == "labels":
-                    if (
-                        selection.role is not None
-                        or selection.material_id is not None
-                        or selection.region_role is not None
-                        or selection.connected is not None
-                        or selection.adjacent_zone_ids
-                    ):
-                        raise ValueError(
-                            "Mesh array labels cannot carry zone or patch metadata."
-                        )
-                elif (
-                    selection.role is not None
-                    or selection.material_id is not None
-                    or selection.region_role is not None
-                    or selection.connected is None
-                ):
-                    raise ValueError("Mesh array patches require patch metadata only.")
-                if selection.entity_dimension not in by_dimension or not np.all(
-                    np.isin(
-                        selection.entity_ids, by_dimension[selection.entity_dimension]
-                    )
-                ):
-                    raise ValueError(
-                        "Mesh array selection indexes undeclared entity IDs."
-                    )
+        _validate_mesh_array_organization(zones_, labels_, patches_, by_dimension)
         vertex_points = (
             None
             if vertex_coordinates is None
@@ -574,3 +502,84 @@ __all__ = [
     "MeshArrayField",
     "MeshArraySelection",
 ]
+
+
+def _validate_mesh_array_fields(
+    fields_: tuple[MeshArrayField, ...],
+    point_count: int,
+    block_by_name: dict[str, MeshArrayBlock],
+    by_dimension: dict[int, np.ndarray],
+) -> None:
+    for field in fields_:
+        if field.association is MeshArrayAssociation.ENTITY:
+            field_dimension, field_ids = field.entity_dimension, field.entity_ids
+            if field_dimension is None or field_ids is None:
+                raise ValueError(
+                    "Mesh array entity fields require a dimension and scoped IDs."
+                )
+            declared_ids = by_dimension.get(field_dimension)
+            if declared_ids is None or not np.all(np.isin(field_ids, declared_ids)):
+                raise ValueError("Mesh array entity field indexes undeclared entity IDs.")
+            continue
+        if field.association is MeshArrayAssociation.POINT:
+            expected = point_count
+        else:
+            block_name = field.block_name
+            if block_name is None or block_name not in block_by_name:
+                raise ValueError("Mesh array cell field names an undeclared block.")
+            expected = block_by_name[block_name].connectivity.shape[0]
+        if field.values.shape[0] != expected:
+            raise ValueError(
+                "Mesh array field cardinality does not match its association."
+            )
+
+
+def _validate_mesh_array_organization(
+    zones_: tuple[MeshArraySelection, ...],
+    labels_: tuple[MeshArraySelection, ...],
+    patches_: tuple[MeshArraySelection, ...],
+    by_dimension: dict[int, np.ndarray],
+) -> None:
+    organization = (
+        ("zones", zones_),
+        ("labels", labels_),
+        ("patches", patches_),
+    )
+    for organization_kind, selections in organization:
+        if not all(isinstance(selection, MeshArraySelection) for selection in selections):
+            raise TypeError(
+                "Mesh array organization must contain MeshArraySelection values."
+            )
+        if len({selection.name for selection in selections}) != len(selections):
+            raise ValueError("Mesh array organization names must be unique.")
+        for selection in selections:
+            if organization_kind == "zones":
+                if (
+                    selection.role is None
+                    or selection.connected is not None
+                    or selection.adjacent_zone_ids
+                    or (selection.material_id is not None and selection.role != "region")
+                ):
+                    raise ValueError("Mesh array zones require zone metadata only.")
+            elif organization_kind == "labels":
+                if (
+                    selection.role is not None
+                    or selection.material_id is not None
+                    or selection.region_role is not None
+                    or selection.connected is not None
+                    or selection.adjacent_zone_ids
+                ):
+                    raise ValueError(
+                        "Mesh array labels cannot carry zone or patch metadata."
+                    )
+            elif (
+                selection.role is not None
+                or selection.material_id is not None
+                or selection.region_role is not None
+                or selection.connected is None
+            ):
+                raise ValueError("Mesh array patches require patch metadata only.")
+            if selection.entity_dimension not in by_dimension or not np.all(
+                np.isin(selection.entity_ids, by_dimension[selection.entity_dimension])
+            ):
+                raise ValueError("Mesh array selection indexes undeclared entity IDs.")

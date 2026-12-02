@@ -3012,6 +3012,126 @@ def _accept_profile(
             f"Pure-family request produced {counts}, expected only {sorted(required)}."
         )
 
+    measured_total, relative_error, measured_regions, region_errors = (
+        _check_profile_measures(case, result)
+    )
+
+    associations = tuple(result.associations)
+    if not associations or not any(item.complete for item in associations):
+        raise RuntimeError(
+            "Accepted native result omitted complete source ancestry associations."
+        )
+    source_id = getattr(case.source, "source_id", None)
+    source_revision = getattr(case.source, "source_revision", None)
+    matching_associations = tuple(
+        item
+        for item in associations
+        if item.source_id == source_id and item.source_revision == source_revision
+    )
+    if not matching_associations or not any(
+        item.complete for item in matching_associations
+    ):
+        raise RuntimeError(
+            "Complete source associations do not retain this profile's source/revision identity."
+        )
+    source_roles = sorted(
+        {
+            getattr(role, "value", str(role))
+            for association in matching_associations
+            for role in association.source_roles
+        }
+    )
+
+    quality_record = _check_profile_quality(case, result)
+
+    fidelity = _fidelity_record(case, result)
+    if (
+        case.expected_domain is not None
+        and result.certification.inputs.domain is not case.expected_domain
+    ):
+        raise RuntimeError(
+            "Native certification lost the exact authored source-domain object."
+        )
+    mapped_source_map = result.geometry.source_map
+    if isinstance(case.source, NativeMappedHexSource):
+        _check_mapped_hex_restriction(
+            case.source, result, source_id, source_revision, mapped_source_map
+        )
+    elif isinstance(case.source, NativeSweepSource) and isinstance(
+        case.source.domain, MappedReferenceDomain
+    ):
+        _check_mapped_sweep_restriction(case.source.domain, result, mapped_source_map)
+    family_name = profile_id.removeprefix(_PROFILE_PREFIX).removesuffix(":larger")
+    certification = result.certification
+    if (
+        certification is None
+        or not certification.passed
+        or not result.audit.passed
+        or not result.compliance.passed
+    ):
+        raise RuntimeError("Family publication lacks strict independent certification.")
+    if family_name in _STRICT_ASSOCIATION_PROFILES and any(
+        (item.source_id, item.source_revision) != (source_id, source_revision)
+        for item in associations
+    ):
+        raise RuntimeError("Family result lost its source/revision associations.")
+    regions = _independent_regions(family_name, result.mesh)
+    published_regions = certification.inputs.cell_regions
+    if published_regions is not None and not np.array_equal(
+        regions, np.asarray(published_regions)
+    ):
+        raise RuntimeError(
+            "Published cell-material assignments disagree with independent geometry."
+        )
+    material_record = _material_acceptance(family_name, case, result, regions)
+    if isinstance(case.source, NativeMappedHexSource):
+        _check_donor_material_scope(case, result, material_record)
+    independent_quality = _independent_quality(family_name, case, result)
+    obligation = _obligation_class(case)
+    class_record: dict[str, object] = {}
+    if obligation == "general-nonsweepable-all-hex":
+        class_record["topology"] = _topology_acceptance(case, result.mesh, regions)
+    elif obligation == "feature-conforming-quad":
+        class_record["feature_topology"] = _quad_feature_acceptance(case, result.mesh)
+
+    return {
+        "status": "passed",
+        "profile_id": profile_id,
+        "expected_admission": "positive",
+        "route": plan.route,
+        "plan_id": plan.plan_id,
+        "source_provenance": _source_record(case.source),
+        "obligation_class": obligation,
+        **class_record,
+        "material_organization": material_record,
+        "independent_quality": independent_quality,
+        "physical_domain_oracle": {
+            "independent_total_measure": case.expected_measure,
+            "measured_total_measure": measured_total,
+            "relative_error": relative_error,
+            "tolerance_relative": _PROFILE_TOLERANCE,
+            "independent_region_measures": dict(case.expected_regions),
+            "measured_region_measures": measured_regions,
+            "region_relative_errors": region_errors,
+        },
+        "family_inventory": counts,
+        "quality_oracle": quality_record,
+        "ancestry": {
+            "association_count": len(associations),
+            "complete_association_count": sum(
+                bool(item.complete) for item in associations
+            ),
+            "matching_source_association_count": len(matching_associations),
+            "source_roles": source_roles,
+        },
+        "source_fidelity": fidelity,
+        "accepted_native_evidence": accepted,
+    }
+
+
+def _check_profile_measures(
+    case: _FamilyInput, result: Any
+) -> tuple[float, float, dict[str, float], dict[str, float]]:
     measures = np.asarray(result.quality.evaluation.measures, dtype=np.float64)
     if measures.size == 0 or not np.all(np.isfinite(measures)) or np.any(measures <= 0.0):
         raise RuntimeError(
@@ -3053,33 +3173,10 @@ def _accept_profile(
             raise RuntimeError(
                 f"Material ancestry {sorted(observed_materials)} differs from expected {sorted(expected_materials)}."
             )
+    return measured_total, relative_error, measured_regions, region_errors
 
-    associations = tuple(result.associations)
-    if not associations or not any(item.complete for item in associations):
-        raise RuntimeError(
-            "Accepted native result omitted complete source ancestry associations."
-        )
-    source_id = getattr(case.source, "source_id", None)
-    source_revision = getattr(case.source, "source_revision", None)
-    matching_associations = tuple(
-        item
-        for item in associations
-        if item.source_id == source_id and item.source_revision == source_revision
-    )
-    if not matching_associations or not any(
-        item.complete for item in matching_associations
-    ):
-        raise RuntimeError(
-            "Complete source associations do not retain this profile's source/revision identity."
-        )
-    source_roles = sorted(
-        {
-            getattr(role, "value", str(role))
-            for association in matching_associations
-            for role in association.source_roles
-        }
-    )
 
+def _check_profile_quality(case: _FamilyInput, result: Any) -> dict[str, object]:
     quality = result.quality
     quality_limits = {**_QUALITY_LIMITS, **case.quality_limits}
     quality_record: dict[str, object] = {
@@ -3135,235 +3232,164 @@ def _accept_profile(
                 "Minimum angle is below the authored profile quality target."
             )
         quality_record["minimum_angle_radians"] = minimum_angle
+    return quality_record
 
-    fidelity = _fidelity_record(case, result)
+
+def _check_mapped_hex_restriction(
+    source: NativeMappedHexSource,
+    result: Any,
+    source_id: Any,
+    source_revision: Any,
+    mapped_source_map: Any,
+) -> None:
+    from phydrax.geometry._embedding_cells import prepare_embedding_cells
+    from phydrax.geometry._restricted_embedding import (
+        reference_chart_composition_equal,
+    )
+
+    domain = source.domain
+    restriction = result.geometry.restriction_source
     if (
-        case.expected_domain is not None
-        and result.certification.inputs.domain is not case.expected_domain
+        (domain.source_id, domain.source_revision) != (source_id, source_revision)
+        or result.certification.inputs.domain is not domain
+        or restriction is None
+        or restriction.source_geometry_id != cell_geometry_id(domain.source_geometry)
+        or restriction.source_topology_id != domain.reference_mesh.topology_id
     ):
-        raise RuntimeError(
-            "Native certification lost the exact authored source-domain object."
-        )
-    mapped_source_map = result.geometry.source_map
-    if isinstance(case.source, NativeMappedHexSource):
-        from phydrax.geometry._embedding_cells import prepare_embedding_cells
-        from phydrax.geometry._restricted_embedding import (
-            reference_chart_composition_equal,
-        )
-
-        domain = case.source.domain
-        restriction = result.geometry.restriction_source
-        if (
-            (domain.source_id, domain.source_revision) != (source_id, source_revision)
-            or result.certification.inputs.domain is not domain
-            or restriction is None
-            or restriction.source_geometry_id != cell_geometry_id(domain.source_geometry)
-            or restriction.source_topology_id != domain.reference_mesh.topology_id
-        ):
-            raise RuntimeError(
-                "Mapped output lost its authored domain or root restriction."
-            )
-        parents = {
-            cell.global_id: cell
-            for cell in prepare_embedding_cells(
-                domain.reference_mesh, domain.source_geometry
-            )
-        }
-        targets = {
-            cell.global_id: cell
-            for cell in prepare_embedding_cells(result.mesh, result.geometry)
-        }
-        visited: set[int] = set()
-        for block_name, witness in restriction.block_parent_reference_maps.items():
-            if witness is None or witness.source_reference_chart_arguments is None:
-                raise RuntimeError("Mapped output omitted exact root chart arguments.")
-            parent_ids = np.asarray(restriction.block_parent_cell_ids[block_name])
-            if not np.array_equal(parent_ids, np.asarray(witness.source_cell_ids)):
-                raise RuntimeError(
-                    "Mapped output chart parent IDs disagree with its restriction."
-                )
-            for target_id, parent_id, arguments in zip(
-                np.asarray(witness.target_cell_ids),
-                parent_ids,
-                witness.source_reference_chart_arguments,
-                strict=True,
-            ):
-                target_id, parent_id = int(target_id), int(parent_id)
-                if (
-                    target_id in visited
-                    or target_id not in targets
-                    or parent_id not in parents
-                    or reference_chart_composition_equal(
-                        parents[parent_id], targets[target_id], tuple(arguments)
-                    )
-                    is not True
-                ):
-                    raise RuntimeError(
-                        "Mapped output is not the exact root-map composition."
-                    )
-                visited.add(target_id)
-        if visited != set(targets):
-            raise RuntimeError(
-                "Mapped output root charts do not cover every target cell."
-            )
-        source_map = domain.source_geometry.source_map
-        if source_map is not None and (
-            mapped_source_map is None
-            or (mapped_source_map.source_id, mapped_source_map.source_revision)
-            != (source_map.source_id, source_map.source_revision)
-            or getattr(mapped_source_map, "source_geometry", None)
-            is not domain.source_geometry
-            or getattr(mapped_source_map, "source_mesh", None)
-            is not domain.reference_mesh
-        ):
-            raise RuntimeError("Mapped output lost its authored coordinate source map.")
-    elif isinstance(case.source, NativeSweepSource) and isinstance(
-        case.source.domain, MappedReferenceDomain
-    ):
-        from phydrax.discretization._coordinate_enclosure import axes
-        from phydrax.geometry._embedding_cells import prepare_embedding_cells
-        from phydrax.geometry._restricted_embedding import (
-            reference_chart_composition_equal,
-        )
-
-        domain = case.source.domain
-        restriction = result.geometry.restriction_source
-        if (
-            restriction is None
-            or restriction.source_geometry_id != cell_geometry_id(domain.source_geometry)
-            or restriction.source_topology_id != domain.reference_mesh.topology_id
-            or result.certification.inputs.domain is not domain
-        ):
-            raise RuntimeError("Mapped sweep lost its original root geometry or domain.")
-        parents = {
-            cell.global_id: cell
-            for cell in prepare_embedding_cells(
-                domain.reference_mesh, domain.source_geometry
-            )
-        }
-        targets = {
-            cell.global_id: cell
-            for cell in prepare_embedding_cells(result.mesh, result.geometry)
-        }
-        visited: set[int] = set()
-        for block in result.mesh.blocks:
-            parent_ids = np.asarray(restriction.block_parent_cell_ids[block.name])
-            for target_id, parent_id in zip(block.global_ids, parent_ids, strict=True):
-                target_id, parent_id = int(target_id), int(parent_id)
-                if (
-                    target_id in visited
-                    or target_id not in targets
-                    or parent_id not in parents
-                    or reference_chart_composition_equal(
-                        parents[parent_id], targets[target_id], axes(3)
-                    )
-                    is not True
-                ):
-                    raise RuntimeError(
-                        "Mapped sweep is not the exact authored root-map composition."
-                    )
-                visited.add(target_id)
-        if visited != set(targets):
-            raise RuntimeError("Mapped sweep root maps omit target cells.")
-        source_map = domain.source_geometry.source_map
-        if source_map is not None and (
-            mapped_source_map is None
-            or (mapped_source_map.source_id, mapped_source_map.source_revision)
-            != (source_map.source_id, source_map.source_revision)
-        ):
-            raise RuntimeError("Mapped sweep lost its authored coordinate source map.")
-    family_name = profile_id.removeprefix(_PROFILE_PREFIX).removesuffix(":larger")
-    certification = result.certification
-    if (
-        certification is None
-        or not certification.passed
-        or not result.audit.passed
-        or not result.compliance.passed
-    ):
-        raise RuntimeError("Family publication lacks strict independent certification.")
-    if family_name in _STRICT_ASSOCIATION_PROFILES and any(
-        (item.source_id, item.source_revision) != (source_id, source_revision)
-        for item in associations
-    ):
-        raise RuntimeError("Family result lost its source/revision associations.")
-    regions = _independent_regions(family_name, result.mesh)
-    published_regions = certification.inputs.cell_regions
-    if published_regions is not None and not np.array_equal(
-        regions, np.asarray(published_regions)
-    ):
-        raise RuntimeError(
-            "Published cell-material assignments disagree with independent geometry."
-        )
-    material_record = _material_acceptance(family_name, case, result, regions)
-    if isinstance(case.source, NativeMappedHexSource):
-        restriction = result.geometry.restriction_source
-        parents = {
-            int(target): int(parent)
-            for block in result.mesh.blocks
-            for target, parent in zip(
-                np.asarray(block.global_ids).tolist(),
-                np.asarray(restriction.block_parent_cell_ids[block.name]).tolist(),
-                strict=True,
-            )
-        }
-        region_zones = {
-            zone.name: zone for zone in result.zones if zone.role is MeshZoneRole.REGION
-        }
-        equality = case.physical_input["region_scope_root_cell_equality"]
-        for entry in cast(list[dict[str, Any]], equality):
-            zone = region_zones.get(entry["region"])
-            if (
-                zone is None
-                or zone.material_id != entry["material_id"]
-                or {parents[int(cell)] for cell in np.asarray(zone.scope.entity_ids)}
-                != set(entry["donor_root_cell_ids"])
-            ):
-                raise RuntimeError(
-                    f"Published region {entry['region']!r} does not cover exactly the "
-                    "donor root-cell scope with its donor material."
-                )
-        material_record["donor_root_cell_scope_equality"] = equality
-    independent_quality = _independent_quality(family_name, case, result)
-    obligation = _obligation_class(case)
-    class_record: dict[str, object] = {}
-    if obligation == "general-nonsweepable-all-hex":
-        class_record["topology"] = _topology_acceptance(case, result.mesh, regions)
-    elif obligation == "feature-conforming-quad":
-        class_record["feature_topology"] = _quad_feature_acceptance(case, result.mesh)
-
-    return {
-        "status": "passed",
-        "profile_id": profile_id,
-        "expected_admission": "positive",
-        "route": plan.route,
-        "plan_id": plan.plan_id,
-        "source_provenance": _source_record(case.source),
-        "obligation_class": obligation,
-        **class_record,
-        "material_organization": material_record,
-        "independent_quality": independent_quality,
-        "physical_domain_oracle": {
-            "independent_total_measure": case.expected_measure,
-            "measured_total_measure": measured_total,
-            "relative_error": relative_error,
-            "tolerance_relative": _PROFILE_TOLERANCE,
-            "independent_region_measures": dict(case.expected_regions),
-            "measured_region_measures": measured_regions,
-            "region_relative_errors": region_errors,
-        },
-        "family_inventory": counts,
-        "quality_oracle": quality_record,
-        "ancestry": {
-            "association_count": len(associations),
-            "complete_association_count": sum(
-                bool(item.complete) for item in associations
-            ),
-            "matching_source_association_count": len(matching_associations),
-            "source_roles": source_roles,
-        },
-        "source_fidelity": fidelity,
-        "accepted_native_evidence": accepted,
+        raise RuntimeError("Mapped output lost its authored domain or root restriction.")
+    parents = {
+        cell.global_id: cell
+        for cell in prepare_embedding_cells(domain.reference_mesh, domain.source_geometry)
     }
+    targets = {
+        cell.global_id: cell
+        for cell in prepare_embedding_cells(result.mesh, result.geometry)
+    }
+    visited: set[int] = set()
+    for block_name, witness in restriction.block_parent_reference_maps.items():
+        if witness is None or witness.source_reference_chart_arguments is None:
+            raise RuntimeError("Mapped output omitted exact root chart arguments.")
+        parent_ids = np.asarray(restriction.block_parent_cell_ids[block_name])
+        if not np.array_equal(parent_ids, np.asarray(witness.source_cell_ids)):
+            raise RuntimeError(
+                "Mapped output chart parent IDs disagree with its restriction."
+            )
+        for target_id, parent_id, arguments in zip(
+            np.asarray(witness.target_cell_ids),
+            parent_ids,
+            witness.source_reference_chart_arguments,
+            strict=True,
+        ):
+            target_id, parent_id = int(target_id), int(parent_id)
+            if (
+                target_id in visited
+                or target_id not in targets
+                or parent_id not in parents
+                or reference_chart_composition_equal(
+                    parents[parent_id], targets[target_id], tuple(arguments)
+                )
+                is not True
+            ):
+                raise RuntimeError("Mapped output is not the exact root-map composition.")
+            visited.add(target_id)
+    if visited != set(targets):
+        raise RuntimeError("Mapped output root charts do not cover every target cell.")
+    source_map = domain.source_geometry.source_map
+    if source_map is not None and (
+        mapped_source_map is None
+        or (mapped_source_map.source_id, mapped_source_map.source_revision)
+        != (source_map.source_id, source_map.source_revision)
+        or getattr(mapped_source_map, "source_geometry", None)
+        is not domain.source_geometry
+        or getattr(mapped_source_map, "source_mesh", None) is not domain.reference_mesh
+    ):
+        raise RuntimeError("Mapped output lost its authored coordinate source map.")
+
+
+def _check_mapped_sweep_restriction(
+    domain: MappedReferenceDomain, result: Any, mapped_source_map: Any
+) -> None:
+    from phydrax.discretization._coordinate_enclosure import axes
+    from phydrax.geometry._embedding_cells import prepare_embedding_cells
+    from phydrax.geometry._restricted_embedding import (
+        reference_chart_composition_equal,
+    )
+
+    restriction = result.geometry.restriction_source
+    if (
+        restriction is None
+        or restriction.source_geometry_id != cell_geometry_id(domain.source_geometry)
+        or restriction.source_topology_id != domain.reference_mesh.topology_id
+        or result.certification.inputs.domain is not domain
+    ):
+        raise RuntimeError("Mapped sweep lost its original root geometry or domain.")
+    parents = {
+        cell.global_id: cell
+        for cell in prepare_embedding_cells(domain.reference_mesh, domain.source_geometry)
+    }
+    targets = {
+        cell.global_id: cell
+        for cell in prepare_embedding_cells(result.mesh, result.geometry)
+    }
+    visited: set[int] = set()
+    for block in result.mesh.blocks:
+        parent_ids = np.asarray(restriction.block_parent_cell_ids[block.name])
+        for target_id, parent_id in zip(block.global_ids, parent_ids, strict=True):
+            target_id, parent_id = int(target_id), int(parent_id)
+            if (
+                target_id in visited
+                or target_id not in targets
+                or parent_id not in parents
+                or reference_chart_composition_equal(
+                    parents[parent_id], targets[target_id], axes(3)
+                )
+                is not True
+            ):
+                raise RuntimeError(
+                    "Mapped sweep is not the exact authored root-map composition."
+                )
+            visited.add(target_id)
+    if visited != set(targets):
+        raise RuntimeError("Mapped sweep root maps omit target cells.")
+    source_map = domain.source_geometry.source_map
+    if source_map is not None and (
+        mapped_source_map is None
+        or (mapped_source_map.source_id, mapped_source_map.source_revision)
+        != (source_map.source_id, source_map.source_revision)
+    ):
+        raise RuntimeError("Mapped sweep lost its authored coordinate source map.")
+
+
+def _check_donor_material_scope(
+    case: _FamilyInput, result: Any, material_record: dict[str, object]
+) -> None:
+    restriction = result.geometry.restriction_source
+    parents = {
+        int(target): int(parent)
+        for block in result.mesh.blocks
+        for target, parent in zip(
+            np.asarray(block.global_ids).tolist(),
+            np.asarray(restriction.block_parent_cell_ids[block.name]).tolist(),
+            strict=True,
+        )
+    }
+    region_zones = {
+        zone.name: zone for zone in result.zones if zone.role is MeshZoneRole.REGION
+    }
+    equality = case.physical_input["region_scope_root_cell_equality"]
+    for entry in cast(list[dict[str, Any]], equality):
+        zone = region_zones.get(entry["region"])
+        if (
+            zone is None
+            or zone.material_id != entry["material_id"]
+            or {parents[int(cell)] for cell in np.asarray(zone.scope.entity_ids)}
+            != set(entry["donor_root_cell_ids"])
+        ):
+            raise RuntimeError(
+                f"Published region {entry['region']!r} does not cover exactly the "
+                "donor root-cell scope with its donor material."
+            )
+    material_record["donor_root_cell_scope_equality"] = equality
 
 
 def _run_profile(

@@ -573,7 +573,7 @@ def _expected_jacobian(amplitudes: Any) -> Any:
     )
 
 
-def test_oed_scenario_1() -> None:
+def test_battery_oed_whitened_jacobian_and_fisher_match_dense_reference() -> None:
     for criterion in ("d_optimal", "a_optimal", "e_optimal"):
         prepared = _oed(criterion=criterion)
         amplitudes = jnp.asarray((1.0, 2.0))
@@ -601,6 +601,9 @@ def test_oed_scenario_1() -> None:
         assert result.protocol_values_digest
         assert result.initial_state_digest
         assert result.parameters_digest
+
+
+def test_battery_oed_exact_finite_search_ranks_candidate() -> None:
     prepared = _oed()
     candidates = BatteryOEDCandidateSet(jnp.asarray(((0.5, 0.5), (1.0, 1.0), (2.0, 2.0))))
     problem = prepare_battery_oed_enumeration(prepared, candidates)
@@ -617,6 +620,9 @@ def test_oed_scenario_1() -> None:
     # ty: ignore[unresolved-attribute]
     assert search.landscape_valid.tolist() == [True, True, True]
     assert problem.candidate_ids == candidates.candidate_ids
+
+
+def test_battery_oed_reports_current_duration_and_step_count_invalidity() -> None:
     prepared = _oed()
     outside = prepared.evaluate(jnp.asarray((4.0, 0.0)))
     assert not bool(outside.current_valid)
@@ -634,7 +640,7 @@ def test_oed_scenario_1() -> None:
         prepared.evaluate(jnp.asarray((1.0,)))
 
 
-def test_oed_scenario_2() -> None:
+def test_failed_model_and_ledger_paths_are_infeasible_not_finite_scores() -> None:
     model_failure = _oed(domain_ok=False)
     model_result = model_failure.evaluate(jnp.asarray((1.0, 1.0)))
     assert not bool(model_result.simulation_valid)
@@ -656,6 +662,9 @@ def test_oed_scenario_2() -> None:
     ).evaluator(jnp.asarray((1.0, 1.0)))
     assert not bool(ledger_valid)
     assert bool(jnp.isnan(ledger_score))
+
+
+def test_jit_gradients_native_problem_and_provenance_are_deterministic() -> None:
     first = _oed()
     second = _oed()
     assert first.plan_id == second.plan_id
@@ -686,6 +695,9 @@ def test_oed_scenario_2() -> None:
     assert bool(jnp.isfinite(value))
     assert gradient.shape == amplitudes.shape
     assert bool(jnp.all(jnp.isfinite(gradient)))
+
+
+def test_observed_voltage_values_do_not_leak_into_local_design_information() -> None:
     baseline = _oed(observation_shift=0.0)
     shifted_observations = _oed(observation_shift=5.0)
     amplitudes = jnp.asarray((1.25, 1.75))

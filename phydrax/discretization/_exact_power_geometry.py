@@ -743,6 +743,189 @@ def _vertex_power_point(
     return next(iter(rounded_candidates.items()))
 
 
+type _CarrierBarycentric = tuple[Fraction, Fraction, Fraction, Fraction]
+
+
+def _resolve_power_output_rows(value: Any, vertex_count: int, /) -> np.ndarray:
+    if value is None:
+        output_rows = np.arange(vertex_count, dtype=np.int64)
+    else:
+        raw_output_rows = np.asarray(value)
+        if raw_output_rows.ndim != 1 or raw_output_rows.dtype.kind not in "iu":
+            raise TypeError("output_vertex_indices must be an integer row vector.")
+        output_rows = raw_output_rows.astype(np.int64, copy=False)
+        if (
+            output_rows.size == 0
+            or np.any(output_rows < 0)
+            or np.any(output_rows >= vertex_count)
+            or np.unique(output_rows).size != output_rows.size
+        ):
+            raise ValueError(
+                "output_vertex_indices must select unique in-range power vertices."
+            )
+    if output_rows.size == 0:
+        raise ValueError(
+            "output_vertex_indices must select a nonempty power vertex bank."
+        )
+    return output_rows
+
+
+def _require_precomputed_power_layout(
+    vertices: tuple[ExactPoint3, ...] | None,
+    barycentric: tuple[_CarrierBarycentric, ...] | None,
+    output_count: int,
+    /,
+) -> None:
+    if vertices is None and barycentric is None:
+        return
+    if vertices is None or barycentric is None:
+        raise ValueError(
+            "Precomputed power roots require both exact coordinates and carrier proofs."
+        )
+    if (
+        len(vertices) != output_count
+        or len(barycentric) != output_count
+        or any(
+            not isinstance(point, tuple)
+            or len(point) != 3
+            or any(not isinstance(value, Fraction) for value in point)
+            for point in vertices
+        )
+        or any(
+            not isinstance(row, tuple)
+            or len(row) != 4
+            or any(not isinstance(value, Fraction) for value in row)
+            for row in barycentric
+        )
+    ):
+        raise ValueError("Precomputed exact power root proofs are malformed.")
+
+
+def _require_power_carrier_incidence(
+    mesh: CellMesh,
+    offsets: np.ndarray,
+    sites: np.ndarray,
+    carriers: np.ndarray,
+    vertex_count: int,
+    /,
+) -> np.ndarray:
+    """Admit the exact source simplices before constructing a root bank."""
+    for vertex in range(vertex_count):
+        row = sites[offsets[vertex] : offsets[vertex + 1]]
+        if np.any(np.diff(row) <= 0):
+            raise ValueError("Equal-power site IDs must be sorted and unique per vertex.")
+    carrier_mask = carriers >= 0
+    carrier_counts = np.sum(carrier_mask, axis=1)
+    if (
+        np.any(carrier_counts < 1)
+        or np.any(carrier_counts > 4)
+        or np.any(carrier_mask != (np.arange(4)[None, :] < carrier_counts[:, None]))
+        or np.any(carriers[carrier_mask] >= mesh.coordinates.shape[0])
+        or any(
+            np.unique(row[row >= 0]).size != np.count_nonzero(row >= 0)
+            for row in carriers
+        )
+    ):
+        raise ValueError("Carrier point IDs must form unique valid-prefix rows.")
+    carrier_tets: list[np.ndarray] = []
+    for block in mesh.blocks:
+        if block.cell_kind not in ("tetrahedron", "simplex:3"):
+            raise ValueError(
+                "Power source carrier mesh must contain tetrahedral blocks only."
+            )
+        carrier_tets.append(np.asarray(block.vertices, dtype=np.int64))
+    tets = np.concatenate(carrier_tets, axis=0)
+    if any(int(index) >= mesh.coordinates.shape[0] for index in tets.flat):
+        raise ValueError("Carrier tetrahedra reference absent mesh vertices.")
+    return tets
+
+
+def _prepare_exact_power_roots(
+    carrier_mesh: CellMesh,
+    tets: np.ndarray,
+    rounded: np.ndarray,
+    offsets: np.ndarray,
+    sites: np.ndarray,
+    carriers: np.ndarray,
+    output_rows: np.ndarray,
+    exact_sites: tuple[ExactPoint3, ...],
+    weights: np.ndarray,
+    precomputed_vertices: tuple[ExactPoint3, ...] | None,
+    precomputed_barycentric: tuple[_CarrierBarycentric, ...] | None,
+    /,
+) -> tuple[list[ExactPoint3], list[_CarrierBarycentric]]:
+    """Construct or replay selected roots without changing their witness order."""
+    carrier_coordinates = np.asarray(carrier_mesh.coordinates, dtype=np.float64)
+    exact_weights = tuple(Fraction(float(value)) for value in weights)
+    prepared_site_bank = _prepare_power_site_bank(exact_sites, exact_weights)
+    exact_carrier = tuple(_fraction_point(row) for row in carrier_coordinates)
+    exact_vertices: list[ExactPoint3] = []
+    barycentric: list[_CarrierBarycentric] = []
+    for output_row, vertex in enumerate(output_rows.tolist()):
+        carrier_row = carriers[vertex]
+        carrier_ids = tuple(map(int, carrier_row[carrier_row >= 0]))
+        if not any(set(carrier_ids) <= set(map(int, tet)) for tet in tets):
+            raise ValueError(
+                "A power vertex carrier must name a recovered source simplex or face."
+            )
+        carrier = tuple(exact_carrier[index] for index in carrier_ids)
+        equal = tuple(map(int, sites[int(offsets[vertex]) : int(offsets[vertex + 1])]))
+        if precomputed_vertices is None:
+            exact, weights_in_carrier = _vertex_power_point(
+                rounded[vertex],
+                exact_sites,
+                exact_weights,
+                equal,
+                carrier,
+                prepared_site_bank=prepared_site_bank,
+            )
+        else:
+            if precomputed_barycentric is None:
+                raise ValueError(
+                    "Precomputed power roots require exact carrier barycentrics."
+                )
+            exact = precomputed_vertices[output_row]
+            weights_in_carrier = precomputed_barycentric[output_row]
+            carrier_count = len(carrier)
+            if (
+                any(value < 0 for value in weights_in_carrier[:carrier_count])
+                or sum(weights_in_carrier[:carrier_count], Fraction(0)) != 1
+                or any(weights_in_carrier[carrier_count:])
+            ):
+                raise ValueError("Precomputed power carrier barycentrics are invalid.")
+            reconstructed = tuple(
+                sum(
+                    (
+                        weights_in_carrier[index] * carrier[index][axis]
+                        for index in range(carrier_count)
+                    ),
+                    Fraction(0),
+                )
+                for axis in range(3)
+            )
+            point_norm = _dot(exact, exact)
+            reference_power = _site_power_value(
+                exact, point_norm, equal[0], prepared_site_bank
+            )
+            if (
+                reconstructed != exact
+                or not np.array_equal(
+                    np.asarray(exact, dtype=np.float64), rounded[vertex]
+                )
+                or any(
+                    _site_power_value(exact, point_norm, site, prepared_site_bank)
+                    != reference_power
+                    for site in equal[1:]
+                )
+            ):
+                raise ValueError(
+                    "Precomputed power root disagrees with its exact carrier or site proof."
+                )
+        exact_vertices.append(exact)
+        barycentric.append(weights_in_carrier)
+    return exact_vertices, barycentric
+
+
 class ExactPowerCellGeometrySource(StrictModule, NonTrainableState):
     """Exact rational power vertices bound to source sites and PLC carrier witnesses."""
 
@@ -879,159 +1062,32 @@ class ExactPowerCellGeometrySource(StrictModule, NonTrainableState):
                     "periodic_source_context must be ExactPeriodicPowerSourceContext."
                 )
             periodic_source_context.require_image_bank(exact_sites, points, weights)
-        if output_vertex_indices is None:
-            output_rows = np.arange(rounded.shape[0], dtype=np.int64)
-        else:
-            raw_output_rows = np.asarray(output_vertex_indices)
-            if raw_output_rows.ndim != 1 or raw_output_rows.dtype.kind not in "iu":
-                raise TypeError("output_vertex_indices must be an integer row vector.")
-            output_rows = raw_output_rows.astype(np.int64, copy=False)
-            if (
-                output_rows.size == 0
-                or np.any(output_rows < 0)
-                or np.any(output_rows >= rounded.shape[0])
-                or np.unique(output_rows).size != output_rows.size
-            ):
-                raise ValueError(
-                    "output_vertex_indices must select unique in-range power vertices."
-                )
-        if output_rows.size == 0:
-            raise ValueError(
-                "output_vertex_indices must select a nonempty power vertex bank."
-            )
-        if precomputed_exact_vertices is None:
-            if precomputed_carrier_barycentrics is not None:
-                raise ValueError(
-                    "Precomputed power roots require both exact coordinates and carrier proofs."
-                )
-        elif precomputed_carrier_barycentrics is None:
-            raise ValueError(
-                "Precomputed power roots require both exact coordinates and carrier proofs."
-            )
-        elif (
-            len(precomputed_exact_vertices) != output_rows.size
-            or len(precomputed_carrier_barycentrics) != output_rows.size
-            or any(
-                not isinstance(point, tuple)
-                or len(point) != 3
-                or any(not isinstance(value, Fraction) for value in point)
-                for point in precomputed_exact_vertices
-            )
-            or any(
-                not isinstance(row, tuple)
-                or len(row) != 4
-                or any(not isinstance(value, Fraction) for value in row)
-                for row in precomputed_carrier_barycentrics
-            )
-        ):
-            raise ValueError("Precomputed exact power root proofs are malformed.")
+        output_rows = _resolve_power_output_rows(output_vertex_indices, rounded.shape[0])
+        _require_precomputed_power_layout(
+            precomputed_exact_vertices, precomputed_carrier_barycentrics, output_rows.size
+        )
 
         offsets = offsets.astype(np.int64, copy=False)
         sites = sites.astype(np.int64, copy=False)
         carriers = carriers.astype(np.int64, copy=False)
         cell_sites = cell_sites.astype(np.int64, copy=False)
         cell_regions = cell_regions.astype(np.int64, copy=False)
-        for vertex in range(rounded.shape[0]):
-            row = sites[offsets[vertex] : offsets[vertex + 1]]
-            if np.any(np.diff(row) <= 0):
-                raise ValueError(
-                    "Equal-power site IDs must be sorted and unique per vertex."
-                )
-        carrier_mask = carriers >= 0
-        carrier_counts = np.sum(carrier_mask, axis=1)
-        if (
-            np.any(carrier_counts < 1)
-            or np.any(carrier_counts > 4)
-            or np.any(carrier_mask != (np.arange(4)[None, :] < carrier_counts[:, None]))
-            or np.any(carriers[carrier_mask] >= carrier_mesh.coordinates.shape[0])
-            or any(
-                np.unique(row[row >= 0]).size != np.count_nonzero(row >= 0)
-                for row in carriers
-            )
-        ):
-            raise ValueError("Carrier point IDs must form unique valid-prefix rows.")
-        carrier_tets: list[np.ndarray] = []
-        for block in carrier_mesh.blocks:
-            if block.cell_kind not in ("tetrahedron", "simplex:3"):
-                raise ValueError(
-                    "Power source carrier mesh must contain tetrahedral blocks only."
-                )
-            carrier_tets.append(np.asarray(block.vertices, dtype=np.int64))
-        tets = np.concatenate(carrier_tets, axis=0)
-        if any(int(index) >= carrier_mesh.coordinates.shape[0] for index in tets.flat):
-            raise ValueError("Carrier tetrahedra reference absent mesh vertices.")
-        carrier_coordinates = np.asarray(carrier_mesh.coordinates, dtype=np.float64)
-        exact_weights = tuple(Fraction(float(value)) for value in weights)
-        prepared_site_bank = _prepare_power_site_bank(exact_sites, exact_weights)
-        exact_carrier = tuple(_fraction_point(row) for row in carrier_coordinates)
-        exact_vertices: list[ExactPoint3] = []
-        barycentric: list[tuple[Fraction, Fraction, Fraction, Fraction]] = []
-        for output_row, vertex in enumerate(output_rows.tolist()):
-            carrier_row = carriers[vertex]
-            carrier_ids = tuple(map(int, carrier_row[carrier_row >= 0]))
-            if not any(set(carrier_ids) <= set(map(int, tet)) for tet in tets):
-                raise ValueError(
-                    "A power vertex carrier must name a recovered source simplex or face."
-                )
-            carrier = tuple(exact_carrier[index] for index in carrier_ids)
-            equal = tuple(
-                map(int, sites[int(offsets[vertex]) : int(offsets[vertex + 1])])
-            )
-            if precomputed_exact_vertices is None:
-                exact, weights_in_carrier = _vertex_power_point(
-                    rounded[vertex],
-                    exact_sites,
-                    exact_weights,
-                    equal,
-                    carrier,
-                    prepared_site_bank=prepared_site_bank,
-                )
-            else:
-                if precomputed_carrier_barycentrics is None:
-                    raise ValueError(
-                        "Precomputed power roots require exact carrier barycentrics."
-                    )
-                exact = precomputed_exact_vertices[output_row]
-                weights_in_carrier = precomputed_carrier_barycentrics[output_row]
-                carrier_count = len(carrier)
-                if (
-                    any(value < 0 for value in weights_in_carrier[:carrier_count])
-                    or sum(weights_in_carrier[:carrier_count], Fraction(0)) != 1
-                    or any(weights_in_carrier[carrier_count:])
-                ):
-                    raise ValueError(
-                        "Precomputed power carrier barycentrics are invalid."
-                    )
-                reconstructed = tuple(
-                    sum(
-                        (
-                            weights_in_carrier[index] * carrier[index][axis]
-                            for index in range(carrier_count)
-                        ),
-                        Fraction(0),
-                    )
-                    for axis in range(3)
-                )
-                point_norm = _dot(exact, exact)
-                reference_power = _site_power_value(
-                    exact, point_norm, equal[0], prepared_site_bank
-                )
-                if (
-                    reconstructed != exact
-                    or not np.array_equal(
-                        np.asarray(exact, dtype=np.float64), rounded[vertex]
-                    )
-                    or any(
-                        _site_power_value(exact, point_norm, site, prepared_site_bank)
-                        != reference_power
-                        for site in equal[1:]
-                    )
-                ):
-                    raise ValueError(
-                        "Precomputed power root disagrees with its exact carrier or site proof."
-                    )
-            exact_vertices.append(exact)
-            barycentric.append(weights_in_carrier)
+        tets = _require_power_carrier_incidence(
+            carrier_mesh, offsets, sites, carriers, rounded.shape[0]
+        )
+        exact_vertices, barycentric = _prepare_exact_power_roots(
+            carrier_mesh,
+            tets,
+            rounded,
+            offsets,
+            sites,
+            carriers,
+            output_rows,
+            exact_sites,
+            weights,
+            precomputed_exact_vertices,
+            precomputed_carrier_barycentrics,
+        )
         identity = canonical_fingerprint(
             {
                 "kind": "exact-power-cell-geometry-source",

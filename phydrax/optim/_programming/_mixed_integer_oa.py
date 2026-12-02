@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from math import isfinite
 from typing import TYPE_CHECKING
@@ -12,6 +13,7 @@ import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 import numpy.typing as npt
+from jax import Array
 
 from .._bounds import Bounds
 from ._conic_cuts import (
@@ -359,6 +361,104 @@ def _oa_result(
     )
 
 
+def _admit_oa_cut(
+    conic: ConicProgram,
+    method: ConicOuterApproximation,
+    state: _ConicOuterApproximationState,
+    accepted_cuts: list[ConicCut],
+    cut: ConicCut,
+    /,
+    *,
+    require_violation: bool,
+) -> bool:
+    audit = audit_conic_cut(
+        conic,
+        cut,
+        tolerance=method.separation_tolerance,
+    )
+    if not bool(np.asarray(audit.global_valid)):
+        return False
+    if require_violation and not bool(np.asarray(audit.source_violated)):
+        return False
+    row = np.asarray(cut.row)
+    rhs = float(np.asarray(cut.rhs))
+    for existing in accepted_cuts:
+        if np.allclose(
+            row,
+            np.asarray(existing.row),
+            atol=method.duplicate_tolerance,
+            rtol=method.duplicate_tolerance,
+        ) and np.isclose(
+            rhs,
+            float(np.asarray(existing.rhs)),
+            atol=method.duplicate_tolerance,
+            rtol=method.duplicate_tolerance,
+        ):
+            return False
+    if len(accepted_cuts) >= method.maximum_cuts:
+        return False
+    accepted_cuts.append(cut)
+    dual = np.asarray(cut.dual)
+    duplicate_tolerance = method.duplicate_tolerance
+    if not any(
+        np.allclose(
+            dual,
+            existing,
+            atol=duplicate_tolerance,
+            rtol=duplicate_tolerance,
+        )
+        for existing in state.retained_duals
+    ):
+        state.retained_duals.append(dual.copy())
+    return True
+
+
+def _reconcile_fixed_conic_result(
+    conic: ConicProgram,
+    result: ConvexProgramResult,
+    binding_id: str,
+    source_primal: Array,
+    consider: Callable[[MixedIntegerCandidate, ConvexProgramResult], bool],
+    accept_cut: Callable[[ConicCut, bool], bool],
+    /,
+) -> bool:
+    fixed_status = ConvexProgramStatus(int(np.asarray(result.status)))
+    if bool(np.asarray(result.successful)):
+        fixed_candidate = MixedIntegerCandidate(
+            result.primal,
+            reported_objective=result.objective,
+            source_kind="fixed-discrete-conic",
+            source_id=result.provenance.structure_id,
+        )
+        consider(fixed_candidate, result)
+        cut = conic_cut_from_dual(
+            conic,
+            result.cone_dual,
+            source_kind="fixed-discrete-dual",
+            cone_block=-1,
+            cone_id=conic.cone.cone_id,
+            binding_id=binding_id,
+            source_primal=source_primal,
+        )
+        accept_cut(cut, False)
+    elif fixed_status == ConvexProgramStatus.PRIMAL_INFEASIBLE and bool(
+        np.asarray(result.certificate.dual_ray_valid)
+    ):
+        cut = conic_cut_from_dual(
+            conic,
+            result.certificate.inequality_dual_ray,
+            source_kind="infeasibility-ray",
+            cone_block=-1,
+            cone_id=conic.cone.cone_id,
+            binding_id=binding_id,
+            source_primal=source_primal,
+        )
+        accept_cut(cut, True)
+    else:
+        return False
+    return True
+
+
 def solve_conic_outer_approximation(
     prepared: PreparedMixedIntegerProgram,
     candidates: tuple[MixedIntegerCandidate, ...],
@@ -415,50 +515,46 @@ def solve_conic_outer_approximation(
             incumbent_relaxation = relaxation_result
         return True
 
-    def accept_cut(cut: ConicCut, *, require_violation: bool) -> bool:
+    def accept_cut(cut: ConicCut, require_violation: bool) -> bool:
         nonlocal cuts_proposed, cuts_accepted
         cuts_proposed += 1
-        audit = audit_conic_cut(
-            conic,
-            cut,
-            tolerance=method.separation_tolerance,
-        )
-        if not bool(np.asarray(audit.global_valid)):
-            return False
-        if require_violation and not bool(np.asarray(audit.source_violated)):
-            return False
-        row = np.asarray(cut.row)
-        rhs = float(np.asarray(cut.rhs))
-        for existing in accepted_cuts:
-            if np.allclose(
-                row,
-                np.asarray(existing.row),
-                atol=method.duplicate_tolerance,
-                rtol=method.duplicate_tolerance,
-            ) and np.isclose(
-                rhs,
-                float(np.asarray(existing.rhs)),
-                atol=method.duplicate_tolerance,
-                rtol=method.duplicate_tolerance,
-            ):
-                return False
-        if len(accepted_cuts) >= method.maximum_cuts:
-            return False
-        accepted_cuts.append(cut)
-        dual = np.asarray(cut.dual)
-        duplicate_tolerance = method.duplicate_tolerance
-        if not any(
-            np.allclose(
-                dual,
-                existing,
-                atol=duplicate_tolerance,
-                rtol=duplicate_tolerance,
-            )
-            for existing in state.retained_duals
+        if not _admit_oa_cut(
+            conic, method, state, accepted_cuts, cut, require_violation=require_violation
         ):
-            state.retained_duals.append(dual.copy())
+            return False
         cuts_accepted += 1
         return True
+
+    def finish(
+        status: MixedIntegerStatus,
+        /,
+        *,
+        search_complete: bool = False,
+        infeasible: bool = False,
+        bound_refused: bool = False,
+    ) -> MixedIntegerResult:
+        return _oa_result(
+            prepared,
+            method,
+            status=status,
+            audit=None if infeasible else incumbent_audit,
+            lower_bound=float("inf") if infeasible else global_lower_bound,
+            global_bound_certified=infeasible
+            or (global_bound_certified and not bound_refused),
+            search_complete=search_complete,
+            incumbent_relaxation=None if infeasible else incumbent_relaxation,
+            last_master=last_master,
+            explored_nodes=explored_nodes,
+            pruned_nodes=pruned_nodes,
+            frontier_size=frontier_size,
+            relaxation_solves=relaxation_solves,
+            master_solves=master_solves,
+            fixed_discrete_solves=fixed_discrete_solves,
+            cuts_proposed=cuts_proposed,
+            cuts_accepted=cuts_accepted,
+            candidates_audited=candidates_audited,
+            candidates_accepted=candidates_accepted,
+        )
 
     for candidate in candidates:
         consider(candidate)
@@ -475,49 +571,11 @@ def solve_conic_outer_approximation(
     if continuous_status == ConvexProgramStatus.PRIMAL_INFEASIBLE and bool(
         np.asarray(continuous.certificate.dual_ray_valid)
     ):
-        return _oa_result(
-            prepared,
-            method,
-            status=MixedIntegerStatus.INFEASIBLE,
-            audit=None,
-            lower_bound=float("inf"),
-            global_bound_certified=True,
-            search_complete=True,
-            incumbent_relaxation=None,
-            last_master=None,
-            explored_nodes=0,
-            pruned_nodes=0,
-            frontier_size=0,
-            relaxation_solves=relaxation_solves,
-            master_solves=0,
-            fixed_discrete_solves=0,
-            cuts_proposed=0,
-            cuts_accepted=0,
-            candidates_audited=candidates_audited,
-            candidates_accepted=candidates_accepted,
+        return finish(
+            MixedIntegerStatus.INFEASIBLE, search_complete=True, infeasible=True
         )
     if not bool(np.asarray(continuous.successful)):
-        return _oa_result(
-            prepared,
-            method,
-            status=MixedIntegerStatus.RELAXATION_FAILURE,
-            audit=incumbent_audit,
-            lower_bound=-float("inf"),
-            global_bound_certified=False,
-            search_complete=False,
-            incumbent_relaxation=incumbent_relaxation,
-            last_master=None,
-            explored_nodes=0,
-            pruned_nodes=0,
-            frontier_size=0,
-            relaxation_solves=relaxation_solves,
-            master_solves=0,
-            fixed_discrete_solves=0,
-            cuts_proposed=0,
-            cuts_accepted=0,
-            candidates_audited=candidates_audited,
-            candidates_accepted=candidates_accepted,
-        )
+        return finish(MixedIntegerStatus.RELAXATION_FAILURE, bound_refused=True)
     global_lower_bound = float(np.asarray(continuous.objective))
     continuous_candidate = MixedIntegerCandidate(
         continuous.primal,
@@ -587,26 +645,8 @@ def solve_conic_outer_approximation(
             if incumbent_audit is None and bool(
                 np.asarray(last_master.certificate.infeasibility_certified)
             ):
-                return _oa_result(
-                    prepared,
-                    method,
-                    status=MixedIntegerStatus.INFEASIBLE,
-                    audit=None,
-                    lower_bound=float("inf"),
-                    global_bound_certified=True,
-                    search_complete=True,
-                    incumbent_relaxation=None,
-                    last_master=last_master,
-                    explored_nodes=explored_nodes,
-                    pruned_nodes=pruned_nodes,
-                    frontier_size=frontier_size,
-                    relaxation_solves=relaxation_solves,
-                    master_solves=master_solves,
-                    fixed_discrete_solves=fixed_discrete_solves,
-                    cuts_proposed=cuts_proposed,
-                    cuts_accepted=cuts_accepted,
-                    candidates_audited=candidates_audited,
-                    candidates_accepted=candidates_accepted,
+                return finish(
+                    MixedIntegerStatus.INFEASIBLE, search_complete=True, infeasible=True
                 )
             break
         if not bool(np.asarray(last_master.feasible)):
@@ -615,27 +655,7 @@ def solve_conic_outer_approximation(
                 if master_status == MixedIntegerStatus.WORK_LIMIT
                 else MixedIntegerStatus.RELAXATION_FAILURE
             )
-            return _oa_result(
-                prepared,
-                method,
-                status=status,
-                audit=incumbent_audit,
-                lower_bound=global_lower_bound,
-                global_bound_certified=global_bound_certified,
-                search_complete=False,
-                incumbent_relaxation=incumbent_relaxation,
-                last_master=last_master,
-                explored_nodes=explored_nodes,
-                pruned_nodes=pruned_nodes,
-                frontier_size=frontier_size,
-                relaxation_solves=relaxation_solves,
-                master_solves=master_solves,
-                fixed_discrete_solves=fixed_discrete_solves,
-                cuts_proposed=cuts_proposed,
-                cuts_accepted=cuts_accepted,
-                candidates_audited=candidates_audited,
-                candidates_accepted=candidates_accepted,
-            )
+            return finish(status)
 
         accepted_before = cuts_accepted
         master_candidate = MixedIntegerCandidate(
@@ -652,27 +672,7 @@ def solve_conic_outer_approximation(
             binding_id=prepared.binding_id,
         )
         if not bool(np.asarray(separation.valid)):
-            return _oa_result(
-                prepared,
-                method,
-                status=MixedIntegerStatus.CERTIFICATION_FAILURE,
-                audit=incumbent_audit,
-                lower_bound=global_lower_bound,
-                global_bound_certified=global_bound_certified,
-                search_complete=False,
-                incumbent_relaxation=incumbent_relaxation,
-                last_master=last_master,
-                explored_nodes=explored_nodes,
-                pruned_nodes=pruned_nodes,
-                frontier_size=frontier_size,
-                relaxation_solves=relaxation_solves,
-                master_solves=master_solves,
-                fixed_discrete_solves=fixed_discrete_solves,
-                cuts_proposed=cuts_proposed,
-                cuts_accepted=cuts_accepted,
-                candidates_audited=candidates_audited,
-                candidates_accepted=candidates_accepted,
-            )
+            return finish(MixedIntegerStatus.CERTIFICATION_FAILURE)
         for cut in separation.cuts:
             accept_cut(cut, require_violation=True)
 
@@ -687,60 +687,15 @@ def solve_conic_outer_approximation(
             ).result
             fixed_discrete_solves += 1
             relaxation_solves += 1
-            fixed_status = ConvexProgramStatus(int(np.asarray(fixed_result.status)))
-            if bool(np.asarray(fixed_result.successful)):
-                fixed_candidate = MixedIntegerCandidate(
-                    fixed_result.primal,
-                    reported_objective=fixed_result.objective,
-                    source_kind="fixed-discrete-conic",
-                    source_id=fixed_result.provenance.structure_id,
-                )
-                consider(fixed_candidate, fixed_result)
-                cut = conic_cut_from_dual(
-                    conic,
-                    fixed_result.cone_dual,
-                    source_kind="fixed-discrete-dual",
-                    cone_block=-1,
-                    cone_id=conic.cone.cone_id,
-                    binding_id=prepared.binding_id,
-                    source_primal=last_master.primal,
-                )
-                accept_cut(cut, require_violation=False)
-            elif fixed_status == ConvexProgramStatus.PRIMAL_INFEASIBLE and bool(
-                np.asarray(fixed_result.certificate.dual_ray_valid)
+            if not _reconcile_fixed_conic_result(
+                conic,
+                fixed_result,
+                prepared.binding_id,
+                last_master.primal,
+                consider,
+                accept_cut,
             ):
-                cut = conic_cut_from_dual(
-                    conic,
-                    fixed_result.certificate.inequality_dual_ray,
-                    source_kind="infeasibility-ray",
-                    cone_block=-1,
-                    cone_id=conic.cone.cone_id,
-                    binding_id=prepared.binding_id,
-                    source_primal=last_master.primal,
-                )
-                accept_cut(cut, require_violation=True)
-            else:
-                return _oa_result(
-                    prepared,
-                    method,
-                    status=MixedIntegerStatus.RELAXATION_FAILURE,
-                    audit=incumbent_audit,
-                    lower_bound=global_lower_bound,
-                    global_bound_certified=global_bound_certified,
-                    search_complete=False,
-                    incumbent_relaxation=incumbent_relaxation,
-                    last_master=last_master,
-                    explored_nodes=explored_nodes,
-                    pruned_nodes=pruned_nodes,
-                    frontier_size=frontier_size,
-                    relaxation_solves=relaxation_solves,
-                    master_solves=master_solves,
-                    fixed_discrete_solves=fixed_discrete_solves,
-                    cuts_proposed=cuts_proposed,
-                    cuts_accepted=cuts_accepted,
-                    candidates_audited=candidates_audited,
-                    candidates_accepted=candidates_accepted,
-                )
+                return finish(MixedIntegerStatus.RELAXATION_FAILURE)
 
         objective = (
             float("inf")
@@ -756,71 +711,11 @@ def solve_conic_outer_approximation(
                 if master_status == MixedIntegerStatus.OPTIMAL
                 else MixedIntegerStatus.GAP_REACHED
             )
-            return _oa_result(
-                prepared,
-                method,
-                status=status,
-                audit=incumbent_audit,
-                lower_bound=global_lower_bound,
-                global_bound_certified=global_bound_certified,
-                search_complete=status == MixedIntegerStatus.OPTIMAL,
-                incumbent_relaxation=incumbent_relaxation,
-                last_master=last_master,
-                explored_nodes=explored_nodes,
-                pruned_nodes=pruned_nodes,
-                frontier_size=frontier_size,
-                relaxation_solves=relaxation_solves,
-                master_solves=master_solves,
-                fixed_discrete_solves=fixed_discrete_solves,
-                cuts_proposed=cuts_proposed,
-                cuts_accepted=cuts_accepted,
-                candidates_audited=candidates_audited,
-                candidates_accepted=candidates_accepted,
-            )
+            return finish(status, search_complete=status == MixedIntegerStatus.OPTIMAL)
         if cuts_accepted == accepted_before:
-            return _oa_result(
-                prepared,
-                method,
-                status=MixedIntegerStatus.CERTIFICATION_FAILURE,
-                audit=incumbent_audit,
-                lower_bound=global_lower_bound,
-                global_bound_certified=global_bound_certified,
-                search_complete=False,
-                incumbent_relaxation=incumbent_relaxation,
-                last_master=last_master,
-                explored_nodes=explored_nodes,
-                pruned_nodes=pruned_nodes,
-                frontier_size=frontier_size,
-                relaxation_solves=relaxation_solves,
-                master_solves=master_solves,
-                fixed_discrete_solves=fixed_discrete_solves,
-                cuts_proposed=cuts_proposed,
-                cuts_accepted=cuts_accepted,
-                candidates_audited=candidates_audited,
-                candidates_accepted=candidates_accepted,
-            )
+            return finish(MixedIntegerStatus.CERTIFICATION_FAILURE)
 
-    return _oa_result(
-        prepared,
-        method,
-        status=MixedIntegerStatus.WORK_LIMIT,
-        audit=incumbent_audit,
-        lower_bound=global_lower_bound,
-        global_bound_certified=global_bound_certified,
-        search_complete=False,
-        incumbent_relaxation=incumbent_relaxation,
-        last_master=last_master,
-        explored_nodes=explored_nodes,
-        pruned_nodes=pruned_nodes,
-        frontier_size=frontier_size,
-        relaxation_solves=relaxation_solves,
-        master_solves=master_solves,
-        fixed_discrete_solves=fixed_discrete_solves,
-        cuts_proposed=cuts_proposed,
-        cuts_accepted=cuts_accepted,
-        candidates_audited=candidates_audited,
-        candidates_accepted=candidates_accepted,
-    )
+    return finish(MixedIntegerStatus.WORK_LIMIT)
 
 
 __all__ = [

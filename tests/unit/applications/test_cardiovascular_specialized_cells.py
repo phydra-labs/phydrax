@@ -57,7 +57,7 @@ def _models() -> Any:
     )
 
 
-def test_cardiovascular_specialized_cells_scenario_1() -> None:
+def test_specialized_cardiac_states_round_trip_distinct_layouts() -> None:
     atrial, san, av, purkinje = _models()
 
     states = tuple(model.initialize((2, 3)) for model in (atrial, san, av, purkinje))
@@ -145,6 +145,9 @@ def test_cardiovascular_specialized_cells_scenario_1() -> None:
         failed = adapter.evaluate(state, mismatched_parameters)
         assert not jnp.any(failed.valid)
         assert jnp.all(jnp.isnan(failed.state_rate))
+
+
+def test_specialized_cardiac_parameters_enforce_model_admission() -> None:
     plans = (
         CourtemancheAtrialParameters(),
         ZhangSinoatrialParameters(),
@@ -189,6 +192,9 @@ def test_cardiovascular_specialized_cells_scenario_1() -> None:
         InadaAtrioventricularParameters(g_f=True)
     with pytest.raises(TypeError, match="not bool"):
         StewartPurkinjeParameters(g_f=True)
+
+
+def test_specialized_cardiac_cell_transitions_preserve_rate_contracts() -> None:
     atrial, san, av, purkinje = _models()
     atrial_rate = float(atrial.rates(atrial.initialize()).state_rate.voltage_mV_per_ms)
     san_rate = float(san.rates(san.initialize()).state_rate.voltage_mV_per_ms)
@@ -216,7 +222,7 @@ def test_cardiovascular_specialized_cells_scenario_1() -> None:
     assert atrial_currents.ultrarapid_potassium.shape == ()
 
 
-def test_cardiovascular_specialized_cells_scenario_2() -> None:
+def test_vectorized_rate_systems_are_finite_under_jit() -> None:
     for model in _models():
         state = model.initialize((4,), dtype=jnp.float32)
         evaluation = jax.jit(model.rates)(state)
@@ -226,6 +232,9 @@ def test_cardiovascular_specialized_cells_scenario_2() -> None:
         assert evaluation.currents.total_ionic.shape == (4,)
         assert evaluation.calcium.net_cytosolic_flux_mM_per_ms.shape == (4,)
         assert jnp.all(evaluation.evidence.successful)
+
+
+def test_admissibility_is_fail_closed_for_each_typed_layout() -> None:
     statuses = (
         AtrialAdmissibilityStatus,
         NodalAdmissibilityStatus,

@@ -24,7 +24,14 @@ separate.
 - Exact symbolic results remain provider-attributed unless Phydrax independently
   verifies the exact identity.
 
+Smale proofs admit the exact derivative expansion against `resources` (dimension,
+integer bits and logical slots) and `maximum_operations`. A refused budget
+raises `ExactProofResourceError`; it is not a negative root certificate.
+
 ## Krawczyk workspace admission
+
+These binary64 proof receipts require x64-enabled execution. A narrower output
+dtype cannot preserve outward-rounded bounds.
 
 `krawczyk_certificate` requires a dense center-Jacobian preconditioner for its
 interval enclosure. Its keyword-only `maximum_dense_workspace_bytes` defaults to

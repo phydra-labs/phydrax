@@ -94,7 +94,9 @@ def _learned_closure(key: Any = 0, **options: Any) -> Any:
     )
 
 
-def test_finite_volume_face_closures_scenario_1() -> None:
+def test_symmetrized_learned_closure_is_consistent_and_orientation_antisymmetric() -> (
+    None
+):
     system, left = _euler_states(6)
     _, right = _euler_states(6, seed=3)
     normal = _unit_normals(6)
@@ -116,6 +118,9 @@ def test_finite_volume_face_closures_scenario_1() -> None:
     assert tuple(certificate.capability_id for certificate in closure.certificates) == (
         "face-closure-consistency-antisymmetry",
     )
+
+
+def test_declared_closure_contract_rejects_inconsistent_nonfinite_and_mistyped() -> None:
     system, left = _euler_states(3)
     normal = _unit_normals(3)
     baseline = jnp.zeros_like(left)
@@ -146,6 +151,11 @@ def test_finite_volume_face_closures_scenario_1() -> None:
     )
     with pytest.raises(TypeError, match="dtype"):
         single.apply(system, left, left + 1.0, baseline, _context(normal))
+
+
+def test_face_flux_context_requires_unit_normal_positive_measure_and_axis_identity() -> (
+    None
+):
     normal = _unit_normals(4)
     with pytest.raises(Exception, match="finite unit normals"):
         _context(2.0 * normal)
@@ -164,6 +174,9 @@ def test_finite_volume_face_closures_scenario_1() -> None:
         active=jnp.zeros(2, dtype=bool),
     )
     assert not bool(jnp.any(inactive.active))
+
+
+def test_face_closure_refuses_magnetic_systems() -> None:
     closure = _learned_closure()
     with pytest.raises(ValueError, match="constrained MHD"):
         closure.admit_system(phx.equations.IdealMHDSystem(2))

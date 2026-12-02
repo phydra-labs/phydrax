@@ -94,7 +94,7 @@ def _nonfinite_gradient_solver() -> Any:
     return phx.solver.FunctionalSolver(functions={"u": field}, terms=(term,))
 
 
-def test_functional_training_runtime_scenario_1() -> None:
+def test_optax_line_search_rejects_nonfinite_gradient_without_committing() -> None:
     solver = _nonfinite_gradient_solver()
     accepted_steps = []
 
@@ -121,6 +121,9 @@ def test_functional_training_runtime_scenario_1() -> None:
         trained.training_state.current_functions["u"].func(),
         jnp.asarray([0.0]),
     )
+
+
+def test_residual_block_layout_preserves_authored_loss_and_root_partition() -> None:
     layout = phx.terms.ResidualBlockLayout(("first", "second"))
     solver = _fixed_interval_solver(blocks=layout)
     params, fixed = partition_functional_parameters(solver.functions)
@@ -138,6 +141,9 @@ def test_functional_training_runtime_scenario_1() -> None:
     first = residual.layout.logical_indices(0, "first")
     second = residual.layout.logical_indices(0, "second")
     assert first.size == second.size == 4
+
+
+def test_prepared_update_separates_equal_physical_and_untransformed_surrogate() -> None:
     solver = _fixed_interval_solver()
     params, fixed = partition_functional_parameters(solver.functions)
     prepared = solver.objective.prepare_training(
@@ -588,7 +594,7 @@ def test_functional_session_cursor_resumes_in_memory(tmp_path: Any) -> None:
     assert [event.sequence for event in events] == list(range(session.cursor))
 
 
-def test_functional_training_runtime_scenario_2() -> None:
+def test_standard_optax_gradient_accumulation_preserves_update_semantics() -> None:
     solver = _fixed_interval_solver()
     standard = solver.solve(
         num_iter=2,
@@ -619,6 +625,9 @@ def test_functional_training_runtime_scenario_2() -> None:
         standard["u"].func(),
         accumulated["u"].func(),
     )
+
+
+def test_gradient_accumulation_rejects_nonstandard_functional_backends() -> None:
     for optimizer in (
         phx.optim.GaussNewton(),
         phx.optim.NewtonKrylov(),
@@ -635,6 +644,9 @@ def test_functional_training_runtime_scenario_2() -> None:
                 keep_best=False,
                 log_every=0,
             )
+
+
+def test_gradient_accumulation_rejects_stateful_functional_preparation() -> None:
     plan = phx.solver.FunctionalTrainingPlan(
         diagnostics=phx.solver.FunctionalDiagnosticsPolicy(every=1),
     )
@@ -647,6 +659,9 @@ def test_functional_training_runtime_scenario_2() -> None:
             log_every=0,
             training=plan,
         )
+
+
+def test_fixed_evaluation_selection_is_recorded() -> None:
     solver = _fixed_interval_solver(evaluation=True)
     plan = phx.solver.FunctionalTrainingPlan(
         selection=phx.solver.FunctionalSelectionPolicy(every=1)
@@ -982,7 +997,7 @@ def test_target_policy_keep_best_requires_fixed_selection_and_resumes_exactly(
         )
 
 
-def test_functional_training_runtime_scenario_3() -> None:
+def test_exact_nonlinear_correction_freezes_base_and_restores_physical_scale() -> None:
     solver = _fixed_interval_solver()
     correction = solver.functions["u"].domain.Parameter(jnp.asarray([0.5, 1.0]))
     problem = phx.solver.prepare_functional_correction(
@@ -1002,6 +1017,9 @@ def test_functional_training_runtime_scenario_3() -> None:
         scaled_loss,
         finalized.loss(key=jr.key(9)) / 0.1**2,
     )
+
+
+def test_training_policy_publishes_finite_ntk_diagnostics() -> None:
     trained = _fixed_interval_solver().solve(
         num_iter=1,
         optim=optax.sgd(0.01),
@@ -1021,6 +1039,9 @@ def test_functional_training_runtime_scenario_3() -> None:
     assert "ntk/trace" in trained.training_diagnostics
     assert bool(trained.training_diagnostics["ntk/finite"])
     assert trained.training_diagnostics["ntk/trace"] > 0.0
+
+
+def test_frozen_correction_field_preserves_explicit_derivative_rules() -> None:
     domain = phx.domain.Interval1d(0.0, 1.0)
     field = domain.Parameter(2.0).with_derivative_rule(
         phx.domain.CallbackDerivativeRule(lambda **kwargs: domain.Parameter(7.0))

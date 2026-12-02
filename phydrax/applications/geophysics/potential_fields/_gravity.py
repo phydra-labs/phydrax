@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import Literal
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -159,19 +160,18 @@ class FreeSpaceGravityPlan(StrictModule, NonTrainableState):
             raise ValueError(
                 "Gravity observations, separation, or block size are invalid."
             )
-        minimum = np.min(
-            np.sqrt(
-                np.sum(
-                    (observations[:, None, :] - np.asarray(source.points_m)[None, :, :])
-                    ** 2,
-                    axis=-1,
+        points = np.asarray(source.points_m)
+        # The runtime owns one all-source reduction per observer. Use the
+        # same bounded observation workset for host exclusion admission.
+        tile = max(1, min(block, block // max(1, points.shape[0])))
+        for start in range(0, observations.shape[0], tile):
+            displacement = (
+                observations[start : start + tile, None, :] - points[None, :, :]
+            )
+            if np.any(np.sqrt(np.sum(displacement**2, axis=-1)) < separation):
+                raise ValueError(
+                    "Gravity observation is inside the declared near-singular exclusion."
                 )
-            )
-        )
-        if minimum < separation:
-            raise ValueError(
-                "Gravity observation is inside the declared near-singular exclusion."
-            )
         self.source = source
         self.observations_m = jnp.asarray(observations)
         self.minimum_separation_m, self.block_size = separation, block
@@ -195,11 +195,10 @@ class FreeSpaceGravityPlan(StrictModule, NonTrainableState):
             "Gravity density must be finite.",
         )
         masses = density[self.source.cell_indices] * self.source.volume_weights_m3
-        potential_rows, acceleration_rows, gradient_rows = [], [], []
         identity = jnp.eye(3, dtype=masses.dtype)
-        for start in range(0, self.observations_m.shape[0], self.block_size):
-            observation = self.observations_m[start : start + self.block_size]
-            displacement = self.source.points_m[None, :, :] - observation[:, None, :]
+
+        def field(point: Array) -> tuple[Array, Array, Array]:
+            displacement = self.source.points_m - point[None, :]
             radius_squared = jnp.sum(displacement**2, axis=-1)
             radius = jnp.sqrt(radius_squared)
             radius = eqx.error_if(
@@ -208,25 +207,28 @@ class FreeSpaceGravityPlan(StrictModule, NonTrainableState):
                 "Gravity evaluation entered its near-singular exclusion.",
             )
             inverse = 1.0 / radius
-            potential_rows.append(
-                GRAVITATIONAL_CONSTANT_M3_KG_S2 * ein.contract("q,oq->o", masses, inverse)
+            potential = GRAVITATIONAL_CONSTANT_M3_KG_S2 * ein.contract(
+                "q,q->", masses, inverse
             )
-            acceleration_rows.append(
-                GRAVITATIONAL_CONSTANT_M3_KG_S2
-                * ein.contract("q,oq,oqi->oi", masses, inverse**3, displacement)
+            acceleration = GRAVITATIONAL_CONSTANT_M3_KG_S2 * ein.contract(
+                "q,q,qi->i", masses, inverse**3, displacement
             )
-            dyad = ein.contract("oqi,oqj->oqij", displacement, displacement)
+            dyad = ein.contract("qi,qj->qij", displacement, displacement)
             kernel = (
-                3.0 * dyad * inverse[..., None, None] ** 5
-                - identity * inverse[..., None, None] ** 3
+                3.0 * dyad * inverse[:, None, None] ** 5
+                - identity[None, :, :] * inverse[:, None, None] ** 3
             )
-            gradient_rows.append(
-                GRAVITATIONAL_CONSTANT_M3_KG_S2
-                * ein.contract("q,oqij->oij", masses, kernel)
+            gradient = GRAVITATIONAL_CONSTANT_M3_KG_S2 * ein.contract(
+                "q,qij->ij", masses, kernel
             )
-        potential = jnp.concatenate(potential_rows)
-        acceleration = jnp.concatenate(acceleration_rows)
-        gradient = jnp.concatenate(gradient_rows)
+            return potential, acceleration, gradient
+
+        tile = max(
+            1, min(self.observations_m.shape[0], self.block_size // max(1, masses.size))
+        )
+        potential, acceleration, gradient = jax.lax.map(
+            field, self.observations_m, batch_size=tile
+        )
         finite = (
             jnp.all(jnp.isfinite(potential))
             & jnp.all(jnp.isfinite(acceleration))

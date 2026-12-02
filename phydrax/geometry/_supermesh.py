@@ -1660,10 +1660,7 @@ def prepare_compact_cell_common_refinement(
     ) -> tuple[
         tuple[np.ndarray, ...], np.ndarray, tuple[tuple[np.ndarray, ...], ...] | None
     ]:
-        if isinstance(raw_vertices, np.ndarray) and raw_vertices.ndim == 3:
-            vertices = tuple(np.asarray(row, dtype=np.float64) for row in raw_vertices)
-        else:
-            vertices = tuple(np.asarray(row, dtype=np.float64) for row in raw_vertices)
+        vertices = tuple(np.asarray(row, dtype=np.float64) for row in raw_vertices)
         identifiers = np.asarray(raw_ids)
         if (
             identifiers.ndim != 1

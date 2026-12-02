@@ -80,7 +80,9 @@ _FIT_SURFACES = (
 )
 
 
-def test_neighbor_edge_contracts_scenario_1() -> None:
+def test_exact_neighbors_select_unmasked_geometry_preserve_target_axes_and_freeze() -> (
+    None
+):
     features = jnp.array([[0.0], [2.0], [5.0]])
     targets = jnp.array([[0.0, 10.0], [20.0, 30.0], [50.0, 60.0]])
     recipe = KNeighborsRegressorRecipe(1, metric="euclidean")
@@ -111,6 +113,9 @@ def test_neighbor_edge_contracts_scenario_1() -> None:
     assert model.model_execution_contract().regularity == regularity
     _assert_finite(jax.grad(lambda point: jnp.sum(model(point)))(jnp.array([1.7])))
     _assert_prediction_parameter_gradient(model, jnp.array([[1.7], [4.6]]))
+
+
+def test_exact_classifier_weights_labels_and_weight_policy_are_observable() -> None:
     features = jnp.array([[0.0], [2.0], [5.0]])
     labels = jnp.array([0, 1, 3], dtype=jnp.int32)
     sample_weight = jnp.array([1.0, 3.0, 7.0])
@@ -145,6 +150,9 @@ def test_neighbor_edge_contracts_scenario_1() -> None:
         )
     with pytest.raises(Exception, match="class capacity"):
         NearestCentroidRecipe(class_count=2).fit_batch(MLBatch(features, labels))
+
+
+def test_sparse_inputs_fail_closed_without_implicit_densification() -> None:
     dense = jnp.array([[-1.0, -0.5], [-0.7, -1.1], [0.8, 0.6], [1.2, 1.0]])
     sparse = SparseFeatures(
         dense,
@@ -170,6 +178,9 @@ def test_neighbor_edge_contracts_scenario_1() -> None:
     for recipe in (KernelDensityRecipe(0.7), LocalOutlierFactorRecipe(1)):
         with pytest.raises(TypeError, match="SparseFeatures|sparse|dense"):
             recipe.fit_batch(MLBatch(sparse))
+
+
+def test_complex_geometry_follows_each_family_contract() -> None:
     dense = jnp.array([[-1.0, -0.5], [-0.7, -1.1], [0.8, 0.6], [1.2, 1.0]])
     labels = jnp.array([0, 0, 1, 1], dtype=jnp.int32)
 

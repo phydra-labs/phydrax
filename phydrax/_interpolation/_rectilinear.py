@@ -236,8 +236,7 @@ def rectilinear_stencil(
         )
     ):
         coordinate = query[..., axis]
-        if mode == "periodic":
-            assert period is not None
+        if period is not None:
             coordinate = jnp.mod(coordinate - domain_lower, period) + domain_lower
             upper_raw = jnp.searchsorted(values, coordinate, side="right")
             lower_index = jnp.mod(upper_raw - 1, size)

@@ -1741,7 +1741,10 @@ class UnstructuredFiniteVolumePlan(AbstractDiscretizationPlan):
                 tetrahedra = connectivity.cells
             else:
                 block = mesh.blocks[0]
-                assert isinstance(block, CellBlock)
+                if not isinstance(block, CellBlock):
+                    raise RuntimeError(
+                        "Tetrahedral connectivity requires a vertex cell block."
+                    )
                 tetrahedra = block.vertices
             if tetrahedra.shape[0] == 0 or np.any(
                 _reversed_tetrahedra(

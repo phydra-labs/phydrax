@@ -30,6 +30,7 @@ from .._physical import SpatialCoordinateContract
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ..discretization._cell_mesh import CellBlock, CellMesh
+from ..discretization._periodic_cell import PeriodicCell
 from ..discretization._periodic_topology import PeriodicMeshTopology
 from ..geometry.implicit._periodic_discovery import (
     cartesian_lift_displacement_upper,
@@ -214,6 +215,54 @@ def _quotient_components(mesh: CellMesh, topology: PeriodicMeshTopology, /) -> i
     return len({find(row) for row in range(tetrahedra.shape[0])})
 
 
+def _bind_fixed_periodic_volume(
+    lifted: CellMeshingResult,
+    coordinates: np.ndarray,
+    representatives: np.ndarray,
+    windings: np.ndarray,
+    cell: PeriodicCell,
+    /,
+) -> tuple[CellMesh, PeriodicMeshTopology, np.ndarray]:
+    """Bind byte-exact source vertices to the fixed-boundary fill and issue its quotient topology."""
+    mesh = lifted.mesh
+    output = np.asarray(mesh.coordinates, dtype=np.float64)
+    source_rows = {coordinates[row].tobytes(): row for row in range(coordinates.shape[0])}
+    count = output.shape[0]
+    output_reps = np.arange(count, dtype=np.int64)
+    output_shifts = np.zeros((count, 3), dtype=np.int64)
+    output_of_source = np.full(coordinates.shape[0], -1, dtype=np.int64)
+    for row in range(count):
+        source_row = source_rows.get(output[row].tobytes())
+        if source_row is not None:
+            output_of_source[source_row] = row
+    if np.any(output_of_source < 0):
+        raise ValueError("The fixed-boundary fill dropped a source vertex.")
+    for source_row in range(coordinates.shape[0]):
+        row = output_of_source[source_row]
+        output_reps[row] = output_of_source[representatives[source_row]]
+        output_shifts[row] = windings[source_row]
+    # The periodic routes and their orbit-locked adaptation owners carry
+    # oriented "tetrahedron" blocks; the native fill's simplex rows are kept.
+    blocks = tuple(
+        CellBlock(
+            block.name,
+            "tetrahedron",
+            np.asarray(block.vertices, dtype=np.int64),
+            global_ids=np.asarray(block.global_ids, dtype=np.int64),
+        )
+        for block in mesh.blocks
+    )
+    unbound = CellMesh(output, blocks, vertex_global_ids=mesh.vertex_global_ids)
+    topology = PeriodicMeshTopology(unbound, cell, output_reps, output_shifts)
+    periodic = CellMesh(
+        output,
+        blocks,
+        vertex_global_ids=mesh.vertex_global_ids,
+        periodic_topology=topology,
+    )
+    return periodic, topology, output
+
+
 @checked
 def mesh_periodic_trigonometric_region(
     surface: PeriodicImplicitSurface,
@@ -370,41 +419,8 @@ def mesh_periodic_trigonometric_region(
         .plan(source, specification, coordinate_contract=contract)
         .execute(prove=True)
     )
-    mesh = lifted.mesh
-    output = np.asarray(mesh.coordinates, dtype=np.float64)
-    source_rows = {coordinates[row].tobytes(): row for row in range(coordinates.shape[0])}
-    count = output.shape[0]
-    output_reps = np.arange(count, dtype=np.int64)
-    output_shifts = np.zeros((count, 3), dtype=np.int64)
-    output_of_source = np.full(coordinates.shape[0], -1, dtype=np.int64)
-    for row in range(count):
-        source_row = source_rows.get(output[row].tobytes())
-        if source_row is not None:
-            output_of_source[source_row] = row
-    if np.any(output_of_source < 0):
-        raise ValueError("The fixed-boundary fill dropped a source vertex.")
-    for source_row in range(coordinates.shape[0]):
-        row = output_of_source[source_row]
-        output_reps[row] = output_of_source[representatives[source_row]]
-        output_shifts[row] = windings[source_row]
-    # The periodic routes and their orbit-locked adaptation owners carry
-    # oriented "tetrahedron" blocks; the native fill's simplex rows are kept.
-    blocks = tuple(
-        CellBlock(
-            block.name,
-            "tetrahedron",
-            np.asarray(block.vertices, dtype=np.int64),
-            global_ids=np.asarray(block.global_ids, dtype=np.int64),
-        )
-        for block in mesh.blocks
-    )
-    unbound = CellMesh(output, blocks, vertex_global_ids=mesh.vertex_global_ids)
-    topology = PeriodicMeshTopology(unbound, cell, output_reps, output_shifts)
-    periodic = CellMesh(
-        output,
-        blocks,
-        vertex_global_ids=mesh.vertex_global_ids,
-        periodic_topology=topology,
+    periodic, topology, output = _bind_fixed_periodic_volume(
+        lifted, coordinates, representatives, windings, cell
     )
     result = certify_cell_mesh(periodic, contract)
     volumes = []

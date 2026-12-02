@@ -28,18 +28,18 @@ from phydrax.applications.atmosphere import (
 )
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--steps", type=int, default=120)
-    parser.add_argument("--time-step", type=float, default=10.0)
-    args = parser.parse_args()
-    if args.steps < 1 or not np.isfinite(args.time_step) or args.time_step <= 0:
-        parser.error("steps and time-step must be positive and finite")
-    pxconfig.configure(pxconfig.RuntimeConfig(enable_x64=True))
-    thermo = MoistThermodynamicPlan()
-    exchange = BulkSurfaceExchangePlan()
-    slab_plan = WetSlabPlan(thermo, dry_heat_capacity=5e5)
-    volume, pressure, wind, height = 100.0, 1e5, 5.0, 10.0
+def _run_surface_exchange_cohort(
+    thermo: MoistThermodynamicPlan,
+    exchange: BulkSurfaceExchangePlan,
+    slab_plan: WetSlabPlan,
+    volume: float,
+    pressure: float,
+    wind: float,
+    height: float,
+    steps: int,
+    time_step: float,
+    /,
+) -> tuple[dict[str, dict[str, float]], jax.Array, jax.Array, jax.Array]:
     reports = {}
 
     for name, surface_t, air_t, vapor in (
@@ -81,8 +81,8 @@ def main() -> None:
                     water,
                     energy,
                     volume,
-                    water_mass=args.time_step * rates.water_mass,
-                    energy=args.time_step * (rates.sensible_heat + rates.water_enthalpy),
+                    water_mass=time_step * rates.water_mass,
+                    energy=time_step * (rates.sensible_heat + rates.water_enthalpy),
                 )
                 successful = rates.successful & transfer.successful
                 candidate = (
@@ -95,7 +95,7 @@ def main() -> None:
                 )
                 return committed, successful
 
-            return jax.lax.scan(step, initial, None, length=args.steps)
+            return jax.lax.scan(step, initial, None, length=steps)
 
         (final_slab, final_water, final_energy), successful = eqx.filter_jit(rollout)(
             (slab, water_mass, air_energy)
@@ -127,7 +127,18 @@ def main() -> None:
             "closed_water_residual_kg_m2": water_residual,
             "closed_energy_residual_J_m2": energy_residual,
         }
+    return reports, dry_mass, water_mass, air_energy
 
+
+def _differentiate_exchange(
+    thermo: MoistThermodynamicPlan,
+    exchange: BulkSurfaceExchangePlan,
+    slab_plan: WetSlabPlan,
+    pressure: float,
+    height: float,
+    time_step: float,
+    /,
+) -> tuple[jax.Array, jax.Array, float]:
     def observable(parameters: Any) -> Any:
         temperature, vapor, speed, water, heat_scale, moisture_scale, capacity_scale = (
             parameters
@@ -150,8 +161,8 @@ def main() -> None:
             thermo, 295.0, 1.1, vapor, pressure, temperature, speed, height
         )
         candidate = WetSlabState(
-            slab.water_mass - args.time_step * rates.water_mass,
-            slab.energy - args.time_step * (rates.sensible_heat + rates.water_enthalpy),
+            slab.water_mass - time_step * rates.water_mass,
+            slab.energy - time_step * (rates.sensible_heat + rates.water_enthalpy),
         )
         return jnp.stack(
             (
@@ -182,6 +193,35 @@ def main() -> None:
             jnp.abs(derivative - finite_difference)
             / jnp.maximum(jnp.abs(finite_difference), 1.0)
         )
+    )
+    return derivative, finite_difference, relative_error
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--steps", type=int, default=120)
+    parser.add_argument("--time-step", type=float, default=10.0)
+    args = parser.parse_args()
+    if args.steps < 1 or not np.isfinite(args.time_step) or args.time_step <= 0:
+        parser.error("steps and time-step must be positive and finite")
+    pxconfig.configure(pxconfig.RuntimeConfig(enable_x64=True))
+    thermo = MoistThermodynamicPlan()
+    exchange = BulkSurfaceExchangePlan()
+    slab_plan = WetSlabPlan(thermo, dry_heat_capacity=5e5)
+    volume, pressure, wind, height = 100.0, 1e5, 5.0, 10.0
+    reports, dry_mass, water_mass, air_energy = _run_surface_exchange_cohort(
+        thermo,
+        exchange,
+        slab_plan,
+        volume,
+        pressure,
+        wind,
+        height,
+        args.steps,
+        args.time_step,
+    )
+    derivative, finite_difference, relative_error = _differentiate_exchange(
+        thermo, exchange, slab_plan, pressure, height, args.time_step
     )
     saturated = thermo.saturation_pressure(300.0)
     epsilon = thermo.dry_gas_constant / thermo.vapor_gas_constant

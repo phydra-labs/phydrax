@@ -200,6 +200,106 @@ class MACPressureProjectionPlan(StrictModule, NonTrainableState):
     closure_id: str = eqx.field(static=True)
     plan_id: str = eqx.field(static=True)
 
+    def _prepare_constant_pressure_routes(
+        self,
+        operators: PreparedMACOperators,
+        boundaries_: PreparedMACBoundaryPlan,
+        tolerance_: float,
+        budget: int,
+        solve_method: MACPressureSolveMethod,
+        nonsymmetric_traction: bool,
+        line_axis: int | None,
+        policy: LinearSolvePolicy,
+        /,
+    ) -> tuple[
+        FDLaplacianSolvePlan | None, PreparedTransformLineSolve | None, Array, str, str
+    ]:
+        """Admit only certified constant-coefficient routes and explain the selection."""
+        transform_plan = (
+            self._prepare_transform(operators, boundaries_, tolerance_, budget)
+            if solve_method in ("auto", "direct", "transform")
+            and not nonsymmetric_traction
+            else None
+        )
+        if solve_method == "transform" and transform_plan is None:
+            raise ValueError(
+                "Transform MAC projection requires a uniform certified separable closure."
+            )
+        if solve_method == "direct" and transform_plan is None and line_axis is None:
+            raise ValueError(
+                "Explicit direct MAC projection has no certified transform route."
+            )
+        hybrid_plan = None
+        hybrid_action_defect = jnp.asarray(jnp.inf, dtype=operators.pressure_space.dtype)
+        if (
+            not nonsymmetric_traction
+            and line_axis is not None
+            and (
+                solve_method in ("direct", "hybrid")
+                or (solve_method == "auto" and transform_plan is None)
+            )
+        ):
+            hybrid_plan, hybrid_action_defect = self._prepare_hybrid(
+                operators,
+                boundaries_,
+                line_axis,
+                tolerance_,
+                policy,
+                budget,
+            )
+        if solve_method == "hybrid" and hybrid_plan is None:
+            raise ValueError(
+                "Hybrid MAC projection requires a certified symmetric line action."
+            )
+        match solve_method:
+            case "hybrid":
+                constant_route = "hybrid"
+                route_reason = "explicit certified transform-line pressure action"
+            case "transform":
+                constant_route = "transform"
+                route_reason = "explicit certified tensor-transform pressure action"
+            case "direct":
+                if transform_plan is not None:
+                    constant_route = "transform"
+                    route_reason = "explicit direct request accepted by tensor action"
+                elif hybrid_plan is not None:
+                    constant_route = "hybrid"
+                    route_reason = (
+                        "explicit direct request accepted by transform-line action"
+                    )
+                else:
+                    raise ValueError(
+                        "Explicit direct MAC projection has no certified exact representation."
+                    )
+            case "iterative":
+                constant_route = "iterative"
+                route_reason = "explicit iterative pressure route"
+            case "auto":
+                if transform_plan is not None:
+                    constant_route = "transform"
+                    route_reason = (
+                        "auto selected exact constant-coefficient tensor action"
+                    )
+                elif hybrid_plan is not None:
+                    constant_route = "hybrid"
+                    route_reason = "auto selected exact retained-line action"
+                else:
+                    constant_route = "iterative"
+                    route_reason = (
+                        "auto selected FGMRES for stabilized nonsymmetric traction"
+                        if nonsymmetric_traction
+                        else "auto selected PCG because no exact action certified"
+                    )
+            case _:
+                assert_never(solve_method)
+        return (
+            transform_plan,
+            hybrid_plan,
+            hybrid_action_defect,
+            constant_route,
+            route_reason,
+        )
+
     @checked
     def __init__(
         self,
@@ -352,83 +452,22 @@ class MACPressureProjectionPlan(StrictModule, NonTrainableState):
         if not isinstance(policy, LinearSolvePolicy):
             raise TypeError("linear_policy must be LinearSolvePolicy or None.")
         prepared_linear = prepare(problem, policy)
-        transform_plan = (
-            self._prepare_transform(operators, boundaries_, tolerance_, budget)
-            if solve_method in ("auto", "direct", "transform")
-            and not nonsymmetric_traction
-            else None
+        (
+            transform_plan,
+            hybrid_plan,
+            hybrid_action_defect,
+            constant_route,
+            route_reason,
+        ) = self._prepare_constant_pressure_routes(
+            operators,
+            boundaries_,
+            tolerance_,
+            budget,
+            solve_method,
+            nonsymmetric_traction,
+            line_axis,
+            policy,
         )
-        if solve_method == "transform" and transform_plan is None:
-            raise ValueError(
-                "Transform MAC projection requires a uniform certified separable closure."
-            )
-        if solve_method == "direct" and transform_plan is None and line_axis is None:
-            raise ValueError(
-                "Explicit direct MAC projection has no certified transform route."
-            )
-        hybrid_plan = None
-        hybrid_action_defect = jnp.asarray(jnp.inf, dtype=operators.pressure_space.dtype)
-        if (
-            not nonsymmetric_traction
-            and line_axis is not None
-            and (
-                solve_method in ("direct", "hybrid")
-                or (solve_method == "auto" and transform_plan is None)
-            )
-        ):
-            hybrid_plan, hybrid_action_defect = self._prepare_hybrid(
-                operators,
-                boundaries_,
-                line_axis,
-                tolerance_,
-                policy,
-                budget,
-            )
-        if solve_method == "hybrid" and hybrid_plan is None:
-            raise ValueError(
-                "Hybrid MAC projection requires a certified symmetric line action."
-            )
-        match solve_method:
-            case "hybrid":
-                constant_route = "hybrid"
-                route_reason = "explicit certified transform-line pressure action"
-            case "transform":
-                constant_route = "transform"
-                route_reason = "explicit certified tensor-transform pressure action"
-            case "direct":
-                if transform_plan is not None:
-                    constant_route = "transform"
-                    route_reason = "explicit direct request accepted by tensor action"
-                elif hybrid_plan is not None:
-                    constant_route = "hybrid"
-                    route_reason = (
-                        "explicit direct request accepted by transform-line action"
-                    )
-                else:
-                    raise ValueError(
-                        "Explicit direct MAC projection has no certified exact representation."
-                    )
-            case "iterative":
-                constant_route = "iterative"
-                route_reason = "explicit iterative pressure route"
-            case "auto":
-                if transform_plan is not None:
-                    constant_route = "transform"
-                    route_reason = (
-                        "auto selected exact constant-coefficient tensor action"
-                    )
-                elif hybrid_plan is not None:
-                    constant_route = "hybrid"
-                    route_reason = "auto selected exact retained-line action"
-                else:
-                    constant_route = "iterative"
-                    route_reason = (
-                        "auto selected FGMRES for stabilized nonsymmetric traction"
-                        if nonsymmetric_traction
-                        else "auto selected PCG because no exact action certified"
-                    )
-            case _:
-                assert_never(solve_method)
         identifier = canonical_fingerprint(
             {
                 "kind": "mac-pressure-projection-plan",
@@ -685,69 +724,17 @@ class MACPressureProjectionPlan(StrictModule, NonTrainableState):
             else self.boundaries.validate_stage(stage)
         )
 
-    def project(
+    def _bind_runtime_pressure_route(
         self,
-        velocity: FaceVelocity,
-        step_size: ArrayLike,
+        inverse: Array,
+        face_inverse: FaceVelocity,
+        step: Array,
+        inverse_momentum_diagonal: ArrayLike | None,
+        control: LinearSolveControl | None,
         /,
-        *,
-        pressure: ArrayLike | None = None,
-        inverse_momentum_diagonal: ArrayLike | None = None,
-        boundary_stage: MACBoundaryStageData | None = None,
-        control: LinearSolveControl | None = None,
-    ) -> MACPressureProjectionResult:
-        if control is not None and not isinstance(control, LinearSolveControl):
-            raise TypeError("control must be a LinearSolveControl or None.")
-        stage = self._stage(boundary_stage)
-        values = self.operators.validate_velocity(velocity)
+    ) -> tuple[str, str, PreparedTransformLineSolve | None, Array, Array]:
+        """Re-certify the active route on runtime coefficients before any solve."""
         dtype = self.operators.pressure_space.dtype
-        step = jnp.asarray(step_size, dtype=dtype).reshape(())
-        step = eqx.error_if(
-            step,
-            ~jnp.isfinite(step) | (step <= 0.0),
-            "Pressure projection step_size must be positive and finite.",
-        )
-        incoming_pressure = (
-            jnp.zeros(self.operators.discretization.cell_shape, dtype=dtype)
-            if pressure is None
-            else self.operators.validate_pressure(pressure)
-        )
-        if self.closure_kind == "neumann":
-            incoming_pressure = self.operators.gauge_project(incoming_pressure)
-        inverse = (
-            jnp.full(
-                self.operators.discretization.cell_shape,
-                step / self.density,
-                dtype=dtype,
-            )
-            if inverse_momentum_diagonal is None
-            else self.operators.validate_pressure(inverse_momentum_diagonal)
-        )
-        inverse = eqx.error_if(
-            inverse,
-            jnp.any(~jnp.isfinite(inverse) | (inverse <= 0.0)),
-            "Inverse momentum diagonal must be positive and finite.",
-        )
-        face_inverse = self.operators.interpolate_inverse_momentum(inverse)
-        divergence_before = self.operators.divergence(values)
-        zero_pressure = jnp.zeros_like(divergence_before)
-        boundary_gradient = self.boundaries.pressure_gradient(
-            zero_pressure, stage, homogeneous=False
-        )
-        boundary_divergence = self.operators.divergence(
-            tuple(
-                coefficient * derivative
-                for coefficient, derivative in zip(
-                    face_inverse, boundary_gradient, strict=True
-                )
-            )
-        )
-        raw_rhs = -divergence_before + boundary_divergence
-        rhs = (
-            self.operators.compatibility_project(raw_rhs)
-            if self.closure_kind == "neumann"
-            else raw_rhs
-        )
         route = self.constant_route
         route_reason = self.route_reason
         active_hybrid_plan = self.hybrid_plan
@@ -824,6 +811,26 @@ class MACPressureProjectionPlan(StrictModule, NonTrainableState):
             raise ValueError(
                 "LinearSolveControl is only valid for iterative MAC pressure routes."
             )
+        return route, route_reason, active_hybrid_plan, active_hybrid_defect, direct_scale
+
+    def _execute_pressure_route(
+        self,
+        route: str,
+        rhs: Array,
+        direct_scale: Array,
+        face_inverse: FaceVelocity,
+        active_hybrid_plan: PreparedTransformLineSolve | None,
+        incoming_pressure: Array,
+        control: LinearSolveControl | None,
+        /,
+    ) -> tuple[
+        Array,
+        Array,
+        LinearSolveResult | None,
+        TransformDiagonalSolveResult | None,
+        TransformLineSolveResult | None,
+    ]:
+        """Execute the admitted pressure action once with its matching evidence type."""
         if route == "transform":
             # A transform route is selected only with a prepared transform plan.
             transform_plan = self.transform_plan
@@ -884,6 +891,87 @@ class MACPressureProjectionPlan(StrictModule, NonTrainableState):
             solve_success = linear.successful
             transform = None
             hybrid = None
+        return solution_candidate, solve_success, linear, transform, hybrid
+
+    def project(
+        self,
+        velocity: FaceVelocity,
+        step_size: ArrayLike,
+        /,
+        *,
+        pressure: ArrayLike | None = None,
+        inverse_momentum_diagonal: ArrayLike | None = None,
+        boundary_stage: MACBoundaryStageData | None = None,
+        control: LinearSolveControl | None = None,
+    ) -> MACPressureProjectionResult:
+        if control is not None and not isinstance(control, LinearSolveControl):
+            raise TypeError("control must be a LinearSolveControl or None.")
+        stage = self._stage(boundary_stage)
+        values = self.operators.validate_velocity(velocity)
+        dtype = self.operators.pressure_space.dtype
+        step = jnp.asarray(step_size, dtype=dtype).reshape(())
+        step = eqx.error_if(
+            step,
+            ~jnp.isfinite(step) | (step <= 0.0),
+            "Pressure projection step_size must be positive and finite.",
+        )
+        incoming_pressure = (
+            jnp.zeros(self.operators.discretization.cell_shape, dtype=dtype)
+            if pressure is None
+            else self.operators.validate_pressure(pressure)
+        )
+        if self.closure_kind == "neumann":
+            incoming_pressure = self.operators.gauge_project(incoming_pressure)
+        inverse = (
+            jnp.full(
+                self.operators.discretization.cell_shape,
+                step / self.density,
+                dtype=dtype,
+            )
+            if inverse_momentum_diagonal is None
+            else self.operators.validate_pressure(inverse_momentum_diagonal)
+        )
+        inverse = eqx.error_if(
+            inverse,
+            jnp.any(~jnp.isfinite(inverse) | (inverse <= 0.0)),
+            "Inverse momentum diagonal must be positive and finite.",
+        )
+        face_inverse = self.operators.interpolate_inverse_momentum(inverse)
+        divergence_before = self.operators.divergence(values)
+        zero_pressure = jnp.zeros_like(divergence_before)
+        boundary_gradient = self.boundaries.pressure_gradient(
+            zero_pressure, stage, homogeneous=False
+        )
+        boundary_divergence = self.operators.divergence(
+            tuple(
+                coefficient * derivative
+                for coefficient, derivative in zip(
+                    face_inverse, boundary_gradient, strict=True
+                )
+            )
+        )
+        raw_rhs = -divergence_before + boundary_divergence
+        rhs = (
+            self.operators.compatibility_project(raw_rhs)
+            if self.closure_kind == "neumann"
+            else raw_rhs
+        )
+        route, route_reason, active_hybrid_plan, active_hybrid_defect, direct_scale = (
+            self._bind_runtime_pressure_route(
+                inverse, face_inverse, step, inverse_momentum_diagonal, control
+            )
+        )
+        solution_candidate, solve_success, linear, transform, hybrid = (
+            self._execute_pressure_route(
+                route,
+                rhs,
+                direct_scale,
+                face_inverse,
+                active_hybrid_plan,
+                incoming_pressure,
+                control,
+            )
+        )
         if self.closure_kind == "neumann":
             increment_candidate = solution_candidate
             pressure_candidate = self.operators.gauge_project(

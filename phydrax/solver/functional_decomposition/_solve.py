@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, ClassVar, final, Literal
 
 import equinox as eqx
@@ -671,7 +671,10 @@ def _solve_local(
             tree, derive_key(root, _patch_address("local-training", patch_id, "root"))
         )
     elif resumed:
-        assert kernel_checkpoint_id is not None
+        if kernel_checkpoint_id is None:
+            raise ValueError(
+                f"Restored patch {patch_id!r} has no kernel checkpoint identity."
+            )
         state = resume_functional_kernel_state(kernel, kernel_state, kernel_checkpoint_id)
     else:
         state = kernel_state
@@ -689,6 +692,102 @@ def _solve_local(
     )
 
 
+def _execute_block_sweep(
+    prepared: PreparedFunctionalDecomposition,
+    strategy: BlockDecompositionTraining | SchwarzDecompositionTraining,
+    current: frozendict[str, DomainFunction],
+    trace: SchwarzTraceState | None,
+    active_indices: tuple[int, ...],
+    active_ids: set[str],
+    local: Callable[
+        [int, Mapping[str, DomainFunction], SchwarzTraceState | None],
+        frozendict[str, DomainFunction],
+    ],
+    sweep: int,
+    capture_relaxation: float,
+    aitken: AitkenRelaxation | None,
+    /,
+) -> tuple[frozendict[str, DomainFunction], SchwarzTraceState | None]:
+    def exchange() -> SchwarzTraceState | None:
+        if not isinstance(strategy, SchwarzDecompositionTraining):
+            return trace
+        return capture_schwarz_trace_state(
+            prepared.problem,
+            current,
+            prepared.trace_batches,
+            sweep=sweep,
+            relaxation=capture_relaxation,
+            previous=trace if aitken is None else None,
+        )
+
+    def merge_batch(indices: tuple[int, ...]) -> frozendict[str, DomainFunction]:
+        # All updates in a batch see the same field and incoming trace.
+        candidates = [local(index, current, trace) for index in indices]
+        merged = current
+        for index, candidate in zip(indices, candidates, strict=True):
+            merged = _merge_patch_candidate(prepared, merged, candidate, index)
+        return merged
+
+    if strategy.sweep == "jacobi":
+        current = merge_batch(active_indices)
+        trace = exchange()
+    elif strategy.sweep == "gauss-seidel":
+        for index in active_indices:
+            current = local(index, current, trace)
+            trace = exchange()
+    else:
+        patch_indices = {
+            patch_id: index
+            for index, patch_id in enumerate(prepared.problem.cover.patch_ids)
+        }
+        for color in prepared.routing.colors:
+            current = merge_batch(
+                tuple(
+                    patch_indices[patch_id]
+                    for patch_id in color
+                    if patch_id in active_ids
+                )
+            )
+            trace = exchange()
+    return current, trace
+
+
+def _initialize_block_sweep(
+    prepared: PreparedFunctionalDecomposition,
+    strategy: BlockDecompositionTraining | SchwarzDecompositionTraining,
+    state: FunctionalDecompositionState | None,
+    /,
+) -> tuple[
+    frozendict[str, DomainFunction],
+    list[TrainingKernelState | None],
+    list[str | None],
+    int,
+]:
+    patch_count = len(prepared.problem.cover.patches)
+    if state is None:
+        return (
+            frozendict(prepared.solver.functions),
+            [None] * patch_count,
+            [None] * patch_count,
+            0,
+        )
+    expected = (
+        "schwarz" if isinstance(strategy, SchwarzDecompositionTraining) else "block"
+    )
+    if state.strategy != expected:
+        raise ValueError("Resume state strategy does not match the prepared plan.")
+    if len(state.kernel_states) != patch_count:
+        raise ValueError("Resume state kernel-state count does not match the cover.")
+    if state.completed_sweeps > strategy.sweeps:
+        raise ValueError("Resume state exceeds the planned number of sweeps.")
+    return (
+        frozendict(state.functions),
+        list(state.kernel_states),
+        list(state.kernel_checkpoint_ids),
+        state.completed_sweeps,
+    )
+
+
 def _solve_blocks(
     prepared: PreparedFunctionalDecomposition,
     strategy: BlockDecompositionTraining | SchwarzDecompositionTraining,
@@ -699,29 +798,11 @@ def _solve_blocks(
     max_sweeps: int | None = None,
     seed: int,
     jit: bool,
-    session: IterationSession | None = None,
-    iteration_scope: IterationScope | None = None,
+    iteration: tuple[IterationSession, IterationScope] | None = None,
 ) -> tuple[FunctionalSolver, FunctionalDecompositionState]:
-    patch_count = len(prepared.problem.cover.patches)
-    if state is None:
-        functions = frozendict(prepared.solver.functions)
-        kernel_states: list[TrainingKernelState | None] = [None] * patch_count
-        checkpoint_ids: list[str | None] = [None] * patch_count
-        completed = 0
-    else:
-        expected = (
-            "schwarz" if isinstance(strategy, SchwarzDecompositionTraining) else "block"
-        )
-        if state.strategy != expected:
-            raise ValueError("Resume state strategy does not match the prepared plan.")
-        if len(state.kernel_states) != patch_count:
-            raise ValueError("Resume state kernel-state count does not match the cover.")
-        if state.completed_sweeps > strategy.sweeps:
-            raise ValueError("Resume state exceeds the planned number of sweeps.")
-        functions = frozendict(state.functions)
-        kernel_states = list(state.kernel_states)
-        checkpoint_ids = list(state.kernel_checkpoint_ids)
-        completed = state.completed_sweeps
+    functions, kernel_states, checkpoint_ids, completed = _initialize_block_sweep(
+        prepared, strategy, state
+    )
     # Kernel states handed in by the caller are verified at their first use.
     unverified = {index for index, value in enumerate(kernel_states) if value is not None}
 
@@ -807,80 +888,21 @@ def _solve_blocks(
             raise ValueError("max_sweeps must be non-negative or None.")
         stop_sweep = min(strategy.sweeps, completed + count)
     for sweep_index in range(completed, stop_sweep):
-        if session is not None and session.stop_requested:
+        if iteration is not None and iteration[0].stop_requested:
             break
-        snapshot = frozendict(functions)
         sweep_entry_trace = trace_state
-        if strategy.sweep == "jacobi":
-            candidates = [
-                (patch_index, local(patch_index, snapshot, trace_state))
-                for patch_index in active_indices
-            ]
-            merged = snapshot
-            for patch_index, candidate in candidates:
-                merged = _merge_patch_candidate(
-                    prepared,
-                    merged,
-                    candidate,
-                    patch_index,
-                )
-            functions = merged
-            if isinstance(strategy, SchwarzDecompositionTraining):
-                trace_state = capture_schwarz_trace_state(
-                    prepared.problem,
-                    functions,
-                    prepared.trace_batches,
-                    sweep=sweep_index + 1,
-                    relaxation=capture_relaxation,
-                    previous=trace_state if aitken is None else None,
-                )
-        elif strategy.sweep == "gauss-seidel":
-            current = snapshot
-            for patch_index in active_indices:
-                current = local(patch_index, current, trace_state)
-                if isinstance(strategy, SchwarzDecompositionTraining):
-                    trace_state = capture_schwarz_trace_state(
-                        prepared.problem,
-                        current,
-                        prepared.trace_batches,
-                        sweep=sweep_index + 1,
-                        relaxation=capture_relaxation,
-                        previous=trace_state if aitken is None else None,
-                    )
-            functions = current
-        else:
-            current = snapshot
-            patch_indices = {
-                patch_id: index
-                for index, patch_id in enumerate(prepared.problem.cover.patch_ids)
-            }
-            for color in prepared.routing.colors:
-                color_snapshot = current
-                candidates = []
-                indices = tuple(
-                    patch_indices[patch_id]
-                    for patch_id in color
-                    if patch_id in active_ids
-                )
-                for patch_index in indices:
-                    candidates.append(local(patch_index, color_snapshot, trace_state))
-                for patch_index, candidate in zip(indices, candidates, strict=True):
-                    current = _merge_patch_candidate(
-                        prepared,
-                        current,
-                        candidate,
-                        patch_index,
-                    )
-                if isinstance(strategy, SchwarzDecompositionTraining):
-                    trace_state = capture_schwarz_trace_state(
-                        prepared.problem,
-                        current,
-                        prepared.trace_batches,
-                        sweep=sweep_index + 1,
-                        relaxation=capture_relaxation,
-                        previous=trace_state if aitken is None else None,
-                    )
-            functions = current
+        functions, trace_state = _execute_block_sweep(
+            prepared,
+            strategy,
+            frozendict(functions),
+            trace_state,
+            active_indices,
+            active_ids,
+            local,
+            sweep_index + 1,
+            capture_relaxation,
+            aitken,
+        )
         if aitken is not None:
             if sweep_entry_trace is None or trace_state is None or omega is None:
                 raise ValueError("Aitken Schwarz sweep has incomplete trace carry.")
@@ -888,8 +910,8 @@ def _solve_blocks(
                 sweep_entry_trace, trace_state, aitken, previous_increment, omega
             )
         completed = sweep_index + 1
-        if session is not None:
-            assert iteration_scope is not None
+        if iteration is not None:
+            session, iteration_scope = iteration
             defect = (
                 jnp.asarray(jnp.nan)
                 if trace_state is None
@@ -958,7 +980,7 @@ def solve_functional_decomposition(
     if session is not None and not isinstance(session, IterationSession):
         raise TypeError("session must be IterationSession or None.")
     strategy = prepared.plan.training
-    iteration_scope = None
+    iteration = None
     if session is not None:
         if (
             isinstance(strategy, JointDecompositionTraining)
@@ -978,6 +1000,7 @@ def solve_functional_decomposition(
             capabilities,
             f"functional-decomposition:{prepared.plan.plan_id}",
         )
+        iteration = (session, iteration_scope)
         initial_steps = () if state is None else state.local_steps
         initial_sweeps = 0 if state is None else state.completed_sweeps
         session.emit(
@@ -1027,8 +1050,7 @@ def solve_functional_decomposition(
             max_sweeps=max_sweeps,
             seed=seed,
             jit=jit,
-            session=session,
-            iteration_scope=iteration_scope,
+            iteration=iteration,
         )
     else:
         raise TypeError("Unknown decomposition training strategy.")
@@ -1052,8 +1074,8 @@ def solve_functional_decomposition(
         if finite
         else "nonfinite"
     )
-    if session is not None:
-        assert iteration_scope is not None
+    if iteration is not None:
+        session, iteration_scope = iteration
         defect = (
             jnp.asarray(jnp.nan)
             if state.trace_state is None

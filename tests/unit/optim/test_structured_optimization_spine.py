@@ -208,7 +208,7 @@ def test_structured_contracts() -> None:
     assert program.upper_indices.tolist() == [2]
 
 
-def test_structured_optimization_spine_scenario_1() -> None:
+def test_sparse_augmented_method_uses_exact_structured_derivatives() -> None:
     compilation = _compilation()
     method = opt.PrimalDualInteriorPoint(mode="sparse-augmented")
     result = opt.solve_structured_minimization(
@@ -224,6 +224,9 @@ def test_structured_optimization_spine_scenario_1() -> None:
         jnp.asarray([0.25, 0.75]),
         atol=2e-3,
     )
+
+
+def test_sparse_structured_ipm_honors_relative_tolerance_and_evaluation_limit() -> None:
     compilation = _compilation()
     method = opt.PrimalDualInteriorPoint(mode="sparse-augmented")
     relative = opt.solve_structured_minimization(
@@ -251,6 +254,9 @@ def test_structured_optimization_spine_scenario_1() -> None:
         opt.OptimizationStatus.MAXIMUM_EVALUATIONS_REACHED
     )
     assert int(exhausted.structured.work.backtracking_evaluations) == 0
+
+
+def test_sparse_structured_ipm_counts_each_attempted_line_search_trial() -> None:
     compilation = _compilation()
     result = opt.solve_structured_minimization(
         compilation,
@@ -270,6 +276,9 @@ def test_structured_optimization_spine_scenario_1() -> None:
         int(result.structured.work.backtracking_evaluations)
         == int(result.optimization.diagnostics.objective_evaluations) - 2
     )
+
+
+def test_kkt_plan_reports_executed_dense_form_and_reuses_factorization() -> None:
     plan = opt.plan_kkt(2, 1)
     assert plan.form == "dense-augmented"
     factor = opt.factor_kkt(
@@ -289,6 +298,9 @@ def test_structured_optimization_spine_scenario_1() -> None:
     )
     assert bool(first.finite & first.inertia_matches)
     assert float(second.residual_norm) <= 1e-10
+
+
+def test_spineax_provider_is_explicit_and_reports_unreliable_zero_inertia() -> None:
     capabilities = phx.linalg.sparse_provider_capabilities("cudss")
     assert capabilities.factorization == "ldlt"
     assert capabilities.numeric_refactorization
@@ -310,7 +322,9 @@ def test_structured_optimization_spine_scenario_1() -> None:
         )
 
 
-def test_structured_optimization_spine_scenario_2() -> None:
+def test_bound_form_certificate_splits_two_sided_net_duals_but_rejects_one_sided_wrong_signs() -> (
+    None
+):
     for lower, upper, point, multiplier, valid in [
         (0.5, 1.5, 0.5, -1.0, True),
         (0.5, 1.5, 1.5, 1.0, True),
@@ -359,6 +373,9 @@ def test_structured_optimization_spine_scenario_2() -> None:
             assert certificate.complementarity == 0.0
         else:
             assert certificate.dual_feasibility > 0.0
+
+
+def test_dense_structured_route_rejects_unconsumed_dual_warm_start() -> None:
     compilation = _compilation()
     dense = opt.PrimalDualInteriorPoint(mode="dense-filter", max_dense_dimension=32)
     solved = opt.solve_structured_minimization(

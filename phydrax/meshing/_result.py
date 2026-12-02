@@ -1429,6 +1429,189 @@ def _reprove_certified_acceptance(
     )
 
 
+def _require_mapped_result_associations(
+    result: CellMeshingResult,
+    mapped_source: NativeLayerCoreSource | None,
+    layer_core_root_geometry: LayerCoreRootGeometry | None,
+    computed_root: ComputedLayerCoreRoot | None,
+    /,
+) -> None:
+    """Revalidate the mapped associations on the published result revision."""
+    from ._layer_core_association_transfer import (
+        NativeLayerCoreAssociationTransfer,
+    )
+
+    if mapped_source is None or layer_core_root_geometry is None:
+        raise ValueError("Mapped layer result lost its source/root authority.")
+    transfer = NativeLayerCoreAssociationTransfer(
+        mapped_source, layer_core_root_geometry.specification
+    )
+    if computed_root is None:
+        transfer.validate_source(result)
+    else:
+        transfer._validate_source(result, computed_root=computed_root)
+
+
+def _bind_retained_result_layer_root(
+    certification: MeshCertificationReport | None,
+    layer_core_root_geometry: LayerCoreRootGeometry | None,
+    layer_core_carrier_witness: NativeLayerCoreCarrierWitness | None,
+    layer_core_overlap_stencils: OverlapSourceStencils | None,
+    layer_core_column_certification: RefinedColumnCertification | None,
+    computed_root: ComputedLayerCoreRoot | None,
+    /,
+) -> tuple[bool, NativeLayerCoreSource | None]:
+    """Bind mapped or physical retained layer evidence before publishing a result."""
+    mapped_source = None
+    mapped_layer_root = False
+    if layer_core_root_geometry is not None:
+        root = layer_core_root_geometry
+        mapped_layer_root = root.reference_mesh is not None
+        if (
+            layer_core_carrier_witness is None
+            or root.source_binding_id != layer_core_carrier_witness.source_binding_id
+            or root.specification_id != layer_core_carrier_witness.specification_id
+        ):
+            raise ValueError(
+                "Layer root geometry and retained evidence have different source bindings."
+            )
+        if mapped_layer_root:
+            from .providers._native_sources import NativeLayerCoreSource
+
+            if certification is None:
+                raise ValueError("Mapped physical layer results require certification.")
+            source = certification.inputs.feature_source
+            if (
+                not isinstance(source, NativeLayerCoreSource)
+                or source.mapped_domain is None
+                or certification.inputs.layer_core_root_geometry is not root
+                or layer_core_overlap_stencils is not None
+                or layer_core_column_certification is not None
+            ):
+                raise ValueError(
+                    "Mapped physical layer results require their original mapped root."
+                )
+            mapped_source = source
+        elif (
+            layer_core_overlap_stencils is None
+            or layer_core_column_certification is None
+            or root.overlap_stencils.witness_id != layer_core_overlap_stencils.witness_id
+            or layer_core_column_certification.source_binding_id != root.source_binding_id
+            or layer_core_column_certification.specification_id != root.specification_id
+        ):
+            raise ValueError(
+                "Layer root geometry and retained evidence have different source bindings."
+            )
+    if computed_root is not None:
+        from .providers._native_sources import NativeLayerCoreSource
+
+        if (
+            layer_core_root_geometry is None
+            or certification is None
+            or type(certification.inputs.feature_source) is not NativeLayerCoreSource
+        ):
+            raise ValueError("A computed root requires its actual certified source.")
+        computed_root.require(
+            certification.inputs.feature_source,
+            layer_core_root_geometry.specification,
+            layer_core_root_geometry.mesh,
+            layer_core_root_geometry.geometry,
+            layer_core_root_geometry,
+        )
+    return mapped_layer_root, mapped_source
+
+
+def _restore_result_publication_metadata(
+    value: CellMeshingResult, /
+) -> tuple[
+    tuple[AdapterReport, ...],
+    MeshingComplianceReport,
+    MeshingProviderInfo,
+    MeshingRuntimeInfo,
+    MeshingTrace,
+]:
+    """Replay provider publication records after the scientific evidence is rebuilt."""
+    from ._contracts import MeshingFailureEvidence
+    from ._trace import MeshingDiagnostic, MeshingStageReport
+
+    adapter_reports = tuple(
+        _restored_adapter_report(item) for item in value.adapter_reports
+    )
+    stored_compliance = value.compliance
+    compliance = MeshingComplianceReport(
+        stored_compliance.specification_id,
+        issues=stored_compliance.issues,
+        requested=stored_compliance.requested,
+        achieved=stored_compliance.achieved,
+    )
+    if not _same_tree_content(compliance, stored_compliance):
+        raise ValueError("Stored meshing compliance changed.")
+    stored_provider = value.provider
+    provider = MeshingProviderInfo(
+        stored_provider.name,
+        stored_provider.version,
+        stored_provider.license_spdx,
+        operations=stored_provider.operations,
+        source_kinds=stored_provider.source_kinds,
+        capabilities=stored_provider.capabilities,
+        cell_kinds=stored_provider.cell_kinds,
+        dimensions=stored_provider.dimensions,
+        execution_modes=stored_provider.execution_modes,
+    )
+    if not _same_tree_content(provider, stored_provider):
+        raise ValueError("Stored provider identity changed.")
+    stored_runtime = value.runtime
+    runtime = MeshingRuntimeInfo(
+        stored_runtime.provider_id,
+        stored_runtime.actual_version,
+        stored_runtime.execution_mode,
+        deterministic=stored_runtime.deterministic,
+    )
+    if not _same_tree_content(runtime, stored_runtime):
+        raise ValueError("Stored provider runtime changed.")
+    stages = []
+    for stage in value.trace.stages:
+        diagnostics = []
+        for item in stage.diagnostics:
+            failure = None
+            if item.evidence_id:
+                failure = MeshingFailureEvidence(
+                    requested_quantities=item.requested_quantities,
+                    achieved_quantities=item.achieved_quantities,
+                    checkpoint=item.checkpoint,
+                    logical_findings=item.logical_findings,
+                )
+            diagnostic = MeshingDiagnostic(
+                item.severity,
+                item.message,
+                provider_code=item.provider_code,
+                failure_category=item.failure_category,
+                entity_ids=item.entity_ids,
+                locations=item.locations,
+                failure_evidence=failure,
+            )
+            if not _same_tree_content(diagnostic, item):
+                raise ValueError("Stored meshing diagnostic changed.")
+            diagnostics.append(diagnostic)
+        rebuilt_stage = MeshingStageReport(
+            stage.stage,
+            stage.status,
+            input_ids=stage.input_ids,
+            output_ids=stage.output_ids,
+            diagnostics=tuple(diagnostics),
+            created_count=stage.created_count,
+            modified_count=stage.modified_count,
+            deleted_count=stage.deleted_count,
+        )
+        if not _same_tree_content(rebuilt_stage, stage):
+            raise ValueError("Stored meshing stage changed.")
+        stages.append(rebuilt_stage)
+    trace = MeshingTrace(tuple(stages))
+    if not _same_tree_content(trace, value.trace):
+        raise ValueError("Stored meshing trace changed.")
+    return adapter_reports, compliance, provider, runtime, trace
+
+
 @final
 class CellMeshingResult(AbstractCellMeshingResult):
     mesh: CellMesh
@@ -1550,67 +1733,14 @@ class CellMeshingResult(AbstractCellMeshingResult):
                     "Layer curving evidence belongs to a different physical frame."
                 )
             layer_curving_evidence.require_current(mesh, geometry)
-        mapped_source = None
-        mapped_layer_root = False
-        if layer_core_root_geometry is not None:
-            root = layer_core_root_geometry
-            mapped_layer_root = root.reference_mesh is not None
-            if (
-                layer_core_carrier_witness is None
-                or root.source_binding_id != layer_core_carrier_witness.source_binding_id
-                or root.specification_id != layer_core_carrier_witness.specification_id
-            ):
-                raise ValueError(
-                    "Layer root geometry and retained evidence have different source bindings."
-                )
-            if mapped_layer_root:
-                from .providers._native_sources import NativeLayerCoreSource
-
-                if certification is None:
-                    raise ValueError(
-                        "Mapped physical layer results require certification."
-                    )
-                source = certification.inputs.feature_source
-                if (
-                    not isinstance(source, NativeLayerCoreSource)
-                    or source.mapped_domain is None
-                    or certification.inputs.layer_core_root_geometry is not root
-                    or layer_core_overlap_stencils is not None
-                    or layer_core_column_certification is not None
-                ):
-                    raise ValueError(
-                        "Mapped physical layer results require their original mapped root."
-                    )
-                mapped_source = source
-            elif (
-                layer_core_overlap_stencils is None
-                or layer_core_column_certification is None
-                or root.overlap_stencils.witness_id
-                != layer_core_overlap_stencils.witness_id
-                or layer_core_column_certification.source_binding_id
-                != root.source_binding_id
-                or layer_core_column_certification.specification_id
-                != root.specification_id
-            ):
-                raise ValueError(
-                    "Layer root geometry and retained evidence have different source bindings."
-                )
-        if computed_root is not None:
-            from .providers._native_sources import NativeLayerCoreSource
-
-            if (
-                layer_core_root_geometry is None
-                or certification is None
-                or type(certification.inputs.feature_source) is not NativeLayerCoreSource
-            ):
-                raise ValueError("A computed root requires its actual certified source.")
-            computed_root.require(
-                certification.inputs.feature_source,
-                layer_core_root_geometry.specification,
-                layer_core_root_geometry.mesh,
-                layer_core_root_geometry.geometry,
-                layer_core_root_geometry,
-            )
+        mapped_layer_root, mapped_source = _bind_retained_result_layer_root(
+            certification,
+            layer_core_root_geometry,
+            layer_core_carrier_witness,
+            layer_core_overlap_stencils,
+            layer_core_column_certification,
+            computed_root,
+        )
         self.mesh = mesh
         self.geometry = geometry
         self.coordinate_contract = coordinate_contract
@@ -1705,19 +1835,9 @@ class CellMeshingResult(AbstractCellMeshingResult):
             }
         )
         if mapped_layer_root:
-            from ._layer_core_association_transfer import (
-                NativeLayerCoreAssociationTransfer,
+            _require_mapped_result_associations(
+                self, mapped_source, layer_core_root_geometry, computed_root
             )
-
-            if mapped_source is None or layer_core_root_geometry is None:
-                raise ValueError("Mapped layer result lost its source/root authority.")
-            transfer = NativeLayerCoreAssociationTransfer(
-                mapped_source, layer_core_root_geometry.specification
-            )
-            if computed_root is None:
-                transfer.validate_source(self)
-            else:
-                transfer._validate_source(self, computed_root=computed_root)
 
     @classmethod
     def _restore_uncertified(
@@ -2019,84 +2139,9 @@ class CellMeshingResult(AbstractCellMeshingResult):
         # Scientific acceptance is recomputed above. Reconstruct publication
         # metadata separately: it records the actual provider operation rather
         # than the canonical certifier's own lifecycle.
-        from ._contracts import MeshingFailureEvidence
-        from ._trace import MeshingDiagnostic, MeshingStageReport
-
-        adapter_reports = tuple(
-            _restored_adapter_report(item) for item in value.adapter_reports
+        adapter_reports, compliance, provider, runtime, trace = (
+            _restore_result_publication_metadata(value)
         )
-        stored_compliance = value.compliance
-        compliance = MeshingComplianceReport(
-            stored_compliance.specification_id,
-            issues=stored_compliance.issues,
-            requested=stored_compliance.requested,
-            achieved=stored_compliance.achieved,
-        )
-        if not _same_tree_content(compliance, stored_compliance):
-            raise ValueError("Stored meshing compliance changed.")
-        stored_provider = value.provider
-        provider = MeshingProviderInfo(
-            stored_provider.name,
-            stored_provider.version,
-            stored_provider.license_spdx,
-            operations=stored_provider.operations,
-            source_kinds=stored_provider.source_kinds,
-            capabilities=stored_provider.capabilities,
-            cell_kinds=stored_provider.cell_kinds,
-            dimensions=stored_provider.dimensions,
-            execution_modes=stored_provider.execution_modes,
-        )
-        if not _same_tree_content(provider, stored_provider):
-            raise ValueError("Stored provider identity changed.")
-        stored_runtime = value.runtime
-        runtime = MeshingRuntimeInfo(
-            stored_runtime.provider_id,
-            stored_runtime.actual_version,
-            stored_runtime.execution_mode,
-            deterministic=stored_runtime.deterministic,
-        )
-        if not _same_tree_content(runtime, stored_runtime):
-            raise ValueError("Stored provider runtime changed.")
-        stages = []
-        for stage in value.trace.stages:
-            diagnostics = []
-            for item in stage.diagnostics:
-                failure = None
-                if item.evidence_id:
-                    failure = MeshingFailureEvidence(
-                        requested_quantities=item.requested_quantities,
-                        achieved_quantities=item.achieved_quantities,
-                        checkpoint=item.checkpoint,
-                        logical_findings=item.logical_findings,
-                    )
-                diagnostic = MeshingDiagnostic(
-                    item.severity,
-                    item.message,
-                    provider_code=item.provider_code,
-                    failure_category=item.failure_category,
-                    entity_ids=item.entity_ids,
-                    locations=item.locations,
-                    failure_evidence=failure,
-                )
-                if not _same_tree_content(diagnostic, item):
-                    raise ValueError("Stored meshing diagnostic changed.")
-                diagnostics.append(diagnostic)
-            rebuilt_stage = MeshingStageReport(
-                stage.stage,
-                stage.status,
-                input_ids=stage.input_ids,
-                output_ids=stage.output_ids,
-                diagnostics=tuple(diagnostics),
-                created_count=stage.created_count,
-                modified_count=stage.modified_count,
-                deleted_count=stage.deleted_count,
-            )
-            if not _same_tree_content(rebuilt_stage, stage):
-                raise ValueError("Stored meshing stage changed.")
-            stages.append(rebuilt_stage)
-        trace = MeshingTrace(tuple(stages))
-        if not _same_tree_content(trace, value.trace):
-            raise ValueError("Stored meshing trace changed.")
         provenance = SemanticProvenance.from_stored_fields(value.provenance)
         if provenance.matches_content_fields({"kind": "native-mesh-construction"}) and (
             inputs is None

@@ -15,7 +15,7 @@ from phydrax.applications.atmosphere._dry import (
 )
 
 
-def test_dry_atmosphere_scenario_1() -> None:
+def test_dry_atmosphere_shape_and_perturbation_trajectory() -> None:
     for family, shape in [("isothermal", (6,)), ("isentropic", (4, 6))]:
         bounds = (
             ((0.0,), (6000.0,)) if len(shape) == 1 else ((0.0, 0.0), (4000.0, 6000.0))
@@ -42,6 +42,9 @@ def test_dry_atmosphere_scenario_1() -> None:
             1.0,
         )
         np.testing.assert_allclose(result.budget.closure / scale, 0.0, atol=2e-10)
+
+
+def test_dry_atmosphere_stable_step_jit_matches_eager() -> None:
     # ty: ignore[invalid-argument-type]
     prepared = DryAtmospherePlan((4, 6), ((0.0, 0.0), (4000.0, 6000.0))).prepare()
     coordinates = prepared.balance.discretization.cell_centers
@@ -64,6 +67,9 @@ def test_dry_atmosphere_scenario_1() -> None:
     np.testing.assert_allclose(closure[:3] / result.budget.species_mass, 0.0, atol=5e-14)
     np.testing.assert_allclose(closure[-1] / result.budget.total_energy, 0.0, atol=5e-14)
     assert float(jnp.max(jnp.abs(result.state.conserved[..., -2]))) > 0.0
+
+
+def test_dry_atmosphere_checkpoint_restores_and_replays_advance() -> None:
     prepared = DryAtmospherePlan(
         (6,),
         # ty: ignore[invalid-argument-type]
@@ -89,6 +95,7 @@ def test_dry_atmosphere_scenario_1() -> None:
         restored.state.source_integral, continued.state.source_integral
     )
     assert float(restored.state.time) == float(continued.state.time)
+
     other = DryAtmospherePlan(
         (6,),
         # ty: ignore[invalid-argument-type]
@@ -99,7 +106,7 @@ def test_dry_atmosphere_scenario_1() -> None:
         other.restore(prepared.checkpoint(first.state))
 
 
-def test_dry_atmosphere_scenario_2() -> None:
+def test_invalid_and_unstable_states_are_not_clipped_or_partially_accepted() -> None:
     # ty: ignore[invalid-argument-type]
     prepared = DryAtmospherePlan((4,), ((0.0,), (2000.0,))).prepare()
     initial = prepared.initial_state()
@@ -114,6 +121,9 @@ def test_dry_atmosphere_scenario_2() -> None:
     )
     assert int(result.state.accepted_steps) == 0
     assert float(result.state.time) == 0.0
+
+
+def test_reference_pressure_drop_agrees_with_integrated_column_weight() -> None:
     air = DryAir()
     prepared = DryAtmospherePlan(
         (8,),
@@ -136,6 +146,9 @@ def test_dry_atmosphere_scenario_2() -> None:
         air.heat_capacity_pressure,
         rtol=2e-12,
     )
+
+
+def test_vertical_periodicity_is_rejected_in_nonperiodic_gravity() -> None:
     with pytest.raises(ValueError, match="vertical gravity"):
         DryAtmospherePlan(
             (4,),

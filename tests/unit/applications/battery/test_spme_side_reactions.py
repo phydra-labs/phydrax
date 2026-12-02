@@ -245,7 +245,9 @@ def _observable(adapter: Any, output: Any, name: Any) -> Any:
     return output.values[..., adapter.observable_names.index(name)]
 
 
-def test_spme_side_reactions_scenario_1() -> None:
+def test_local_side_current_uses_electrode_average_only_at_particle_boundary_and_rest_cancels() -> (
+    None
+):
     parameters = _parameters()
     adapter, prepared = _adapter()
     state = _state(adapter, prepared, parameters)
@@ -288,6 +290,9 @@ def test_spme_side_reactions_scenario_1() -> None:
         rtol=2.0e-6,
         atol=1.0e-15,
     )
+
+
+def test_porosity_changes_storage_effective_transport_and_local_film_voltage() -> None:
     parameters = _parameters()
     adapter, prepared = _adapter()
     state = _state(adapter, prepared, parameters)
@@ -372,6 +377,9 @@ def test_spme_side_reactions_scenario_1() -> None:
         _observable(adapter, output, "voltage:sei_film_correction_v"),
         aged.film_voltage_correction_v,
     )
+
+
+def test_zero_sei_is_exact_marquis_reduction_for_state_rate_and_observables() -> None:
     parameters = _parameters(rate=0.0, initial_film=0.0)
     adapter, prepared = _adapter()
     state = _state(adapter, prepared, parameters)
@@ -418,7 +426,7 @@ def test_spme_side_reactions_scenario_1() -> None:
     assert bool(_observable(adapter, output, "spme_sr:zero_sei_reduction"))
 
 
-def test_spme_side_reactions_scenario_2() -> None:
+def test_domain_and_two_spme_sr_asymptotic_assumptions_fail_explicitly() -> None:
     parameters = _parameters(rate=1.0e-11, maximum_current=0.02)
     adapter, prepared = _adapter(weak_threshold=1.0e-5, overpotential_threshold=1.0e-5)
     state = _state(adapter, prepared, parameters)
@@ -449,6 +457,9 @@ def test_spme_side_reactions_scenario_2() -> None:
     )
     assert not bool(invalid_output.domain_valid)
     assert bool(jnp.all(jnp.isfinite(invalid_output.values)))
+
+
+def test_orchestration_closes_lithium_charge_product_film_and_porosity_ledgers() -> None:
     parameters = _parameters()
     adapter = BrosaPlanellaSpmeSeiAdapter(
         BrosaPlanellaSpmeSeiPlan(
@@ -516,6 +527,11 @@ def test_spme_side_reactions_scenario_2() -> None:
     np.testing.assert_allclose(
         ledger.total_lithium_conservation_residual_mol, 0.0, atol=1.0e-10
     )
+
+
+def test_state_is_strictly_isothermal_sei_only_without_thermal_or_plating_fields() -> (
+    None
+):
     parameters = _parameters()
     adapter, prepared = _adapter()
     state = _state(adapter, prepared, parameters)

@@ -585,6 +585,114 @@ def _stage_segment(
     return np.asarray(first), np.asarray(second)
 
 
+def _solve_stage_plic_offsets(
+    polygons: Array,
+    cell_vertex_valid: Array,
+    normals: Array,
+    cell_active: Array,
+    alpha: Array,
+    cell_volumes: Array,
+    bisection_iterations: int,
+    /,
+) -> tuple[Array, Array, Array]:
+    """Solve one bounded oriented half-space offset per active cell."""
+    projections = ein.contract("cvd,cd->cv", polygons, normals)
+    lower = jnp.min(jnp.where(cell_vertex_valid, projections, jnp.inf), axis=1)
+    upper = jnp.max(jnp.where(cell_vertex_valid, projections, -jnp.inf), axis=1)
+    lower = jnp.where(cell_active, lower, 0.0)
+    upper = jnp.where(cell_active, upper, 0.0)
+    target_measure = jnp.where(cell_active, alpha * cell_volumes, 0.0)
+
+    def bisect(_: Array, bounds: _ArrayPair) -> _ArrayPair:
+        lower_, upper_ = bounds
+        midpoint = 0.5 * (lower_ + upper_)
+        clipped_measure = jax.vmap(_jax_clipped_measure)(
+            polygons,
+            cell_vertex_valid,
+            normals,
+            midpoint,
+        )
+        below = clipped_measure < target_measure
+        return (
+            jnp.where(below, midpoint, lower_),
+            jnp.where(below, upper_, midpoint),
+        )
+
+    bisected_lower, bisected_upper = jax.lax.fori_loop(
+        0,
+        bisection_iterations,
+        bisect,
+        (lower, upper),
+    )
+    mixed = cell_active & (alpha > 0.0) & (alpha < 1.0)
+    offsets = 0.5 * (bisected_lower + bisected_upper)
+    offsets = jnp.where(cell_active & (alpha == 0.0), lower, offsets)
+    offsets = jnp.where(cell_active & (alpha == 1.0), upper, offsets)
+    offsets = jnp.where(cell_active, offsets, 0.0)
+    return target_measure, mixed, offsets
+
+
+def _qualify_stage_plic_artifact(
+    self: UnstructuredVOFPlan,
+    alpha: np.ndarray,
+    geometry: UnstructuredFiniteVolumeDiscretization,
+    plic: PLICReconstruction,
+    stage_metrics: FiniteVolumeStageMetrics,
+    /,
+) -> tuple[str, np.ndarray, np.ndarray, np.ndarray]:
+    """Bind the host PLIC to the current fraction, geometry and stage epoch."""
+    volume_fraction_id = canonical_fingerprint(
+        {
+            "kind": "unstructured-vof-volume-fraction",
+            "plan": self.plan_id,
+            "array": array_tree_fingerprint(alpha),
+        }
+    )
+    if (
+        plic.geometry_id != geometry.geometry_id
+        or plic.prepared_id != geometry.prepared_id
+        or plic.topology_id != geometry.topology_id
+    ):
+        raise ValueError("PLIC reconstruction is stale for this geometry.")
+    if plic.volume_fraction_id != volume_fraction_id:
+        raise ValueError("PLIC reconstruction is stale for this volume fraction.")
+    plic_normals = np.asarray(plic.normals)
+    plic_offsets = np.asarray(plic.offsets)
+    if plic_normals.shape != (geometry.cell_count, 2):
+        raise ValueError("PLIC normals have an incompatible geometry shape.")
+    if plic_offsets.shape != (geometry.cell_count,):
+        raise ValueError("PLIC offsets have an incompatible geometry shape.")
+    if not np.all(np.isfinite(plic_normals)) or not np.all(np.isfinite(plic_offsets)):
+        raise ValueError("PLIC geometry is not finite.")
+    normal_lengths = np.linalg.norm(plic_normals, axis=-1)
+    normal_tolerance = 1024.0 * np.finfo(plic_normals.dtype).eps
+    if np.any(np.abs(normal_lengths - 1.0) > normal_tolerance):
+        raise ValueError("PLIC normals are not unit vectors.")
+    statuses = np.asarray(plic.interface_status)
+    evidence = np.asarray(plic.interface_evidence, dtype=np.bool_)
+    if statuses.shape != (geometry.cell_count,) or evidence.shape != statuses.shape:
+        raise ValueError("PLIC interface status/evidence shape is invalid.")
+    valid_statuses = {
+        int(PLICInterfaceStatus.EMPTY),
+        int(PLICInterfaceStatus.FULL),
+        int(PLICInterfaceStatus.INTERFACE),
+    }
+    if any(int(item) not in valid_statuses for item in statuses):
+        raise ValueError("PLIC interface status is invalid.")
+    if np.any(statuses == int(PLICInterfaceStatus.AMBIGUOUS)) or not np.all(evidence):
+        raise ValueError("PLIC interface status/evidence is ambiguous.")
+    if not bool(np.asarray(stage_metrics.evidence.passed)):
+        raise ValueError("Stage geometry evidence is not certified.")
+    if stage_metrics.cell_count != geometry.cell_count:
+        raise ValueError("Stage geometry has an incompatible cell count.")
+    if (
+        stage_metrics.topology_epoch_id != self.topology_epoch_id
+        or stage_metrics.geometry_family_id != self.geometry_family_id
+    ):
+        raise ValueError("Stage geometry is stale for this VOF geometry epoch.")
+    return volume_fraction_id, plic_normals, plic_offsets, statuses
+
+
 class UnstructuredVOFPlan(StrictModule, NonTrainableState):
     """Bounded upwind VOF transport with host-prepared 2-D PLIC geometry."""
 
@@ -978,39 +1086,15 @@ class UnstructuredVOFPlan(StrictModule, NonTrainableState):
             "Stage PLIC normals are not finite unit vectors.",
         )
 
-        projections = ein.contract("cvd,cd->cv", polygons, normals)
-        lower = jnp.min(jnp.where(cell_vertex_valid, projections, jnp.inf), axis=1)
-        upper = jnp.max(jnp.where(cell_vertex_valid, projections, -jnp.inf), axis=1)
-        lower = jnp.where(cell_active, lower, 0.0)
-        upper = jnp.where(cell_active, upper, 0.0)
-        target_measure = jnp.where(cell_active, alpha * cell_volumes, 0.0)
-
-        def bisect(_: Array, bounds: _ArrayPair) -> _ArrayPair:
-            lower_, upper_ = bounds
-            midpoint = 0.5 * (lower_ + upper_)
-            clipped_measure = jax.vmap(_jax_clipped_measure)(
-                polygons,
-                cell_vertex_valid,
-                normals,
-                midpoint,
-            )
-            below = clipped_measure < target_measure
-            return (
-                jnp.where(below, midpoint, lower_),
-                jnp.where(below, upper_, midpoint),
-            )
-
-        bisected_lower, bisected_upper = jax.lax.fori_loop(
-            0,
+        target_measure, mixed, offsets = _solve_stage_plic_offsets(
+            polygons,
+            cell_vertex_valid,
+            normals,
+            cell_active,
+            alpha,
+            cell_volumes,
             self.bisection_iterations,
-            bisect,
-            (lower, upper),
         )
-        mixed = cell_active & (alpha > 0.0) & (alpha < 1.0)
-        offsets = 0.5 * (bisected_lower + bisected_upper)
-        offsets = jnp.where(cell_active & (alpha == 0.0), lower, offsets)
-        offsets = jnp.where(cell_active & (alpha == 1.0), upper, offsets)
-        offsets = jnp.where(cell_active, offsets, 0.0)
         (
             clipped_polygons,
             clipped_counts,
@@ -1426,55 +1510,9 @@ class UnstructuredVOFPlan(StrictModule, NonTrainableState):
 
         alpha = np.asarray(self.validate_volume_fraction(volume_fraction))
         geometry = self.discretization
-        volume_fraction_id = canonical_fingerprint(
-            {
-                "kind": "unstructured-vof-volume-fraction",
-                "plan": self.plan_id,
-                "array": array_tree_fingerprint(alpha),
-            }
+        volume_fraction_id, plic_normals, plic_offsets, statuses = (
+            _qualify_stage_plic_artifact(self, alpha, geometry, plic, stage_metrics)
         )
-        if (
-            plic.geometry_id != geometry.geometry_id
-            or plic.prepared_id != geometry.prepared_id
-            or plic.topology_id != geometry.topology_id
-        ):
-            raise ValueError("PLIC reconstruction is stale for this geometry.")
-        if plic.volume_fraction_id != volume_fraction_id:
-            raise ValueError("PLIC reconstruction is stale for this volume fraction.")
-        plic_normals = np.asarray(plic.normals)
-        plic_offsets = np.asarray(plic.offsets)
-        if plic_normals.shape != (geometry.cell_count, 2):
-            raise ValueError("PLIC normals have an incompatible geometry shape.")
-        if plic_offsets.shape != (geometry.cell_count,):
-            raise ValueError("PLIC offsets have an incompatible geometry shape.")
-        if not np.all(np.isfinite(plic_normals)) or not np.all(np.isfinite(plic_offsets)):
-            raise ValueError("PLIC geometry is not finite.")
-        normal_lengths = np.linalg.norm(plic_normals, axis=-1)
-        normal_tolerance = 1024.0 * np.finfo(plic_normals.dtype).eps
-        if np.any(np.abs(normal_lengths - 1.0) > normal_tolerance):
-            raise ValueError("PLIC normals are not unit vectors.")
-        statuses = np.asarray(plic.interface_status)
-        evidence = np.asarray(plic.interface_evidence, dtype=np.bool_)
-        if statuses.shape != (geometry.cell_count,) or evidence.shape != statuses.shape:
-            raise ValueError("PLIC interface status/evidence shape is invalid.")
-        valid_statuses = {
-            int(PLICInterfaceStatus.EMPTY),
-            int(PLICInterfaceStatus.FULL),
-            int(PLICInterfaceStatus.INTERFACE),
-        }
-        if any(int(item) not in valid_statuses for item in statuses):
-            raise ValueError("PLIC interface status is invalid.")
-        if np.any(statuses == int(PLICInterfaceStatus.AMBIGUOUS)) or not np.all(evidence):
-            raise ValueError("PLIC interface status/evidence is ambiguous.")
-        if not bool(np.asarray(stage_metrics.evidence.passed)):
-            raise ValueError("Stage geometry evidence is not certified.")
-        if stage_metrics.cell_count != geometry.cell_count:
-            raise ValueError("Stage geometry has an incompatible cell count.")
-        if (
-            stage_metrics.topology_epoch_id != self.topology_epoch_id
-            or stage_metrics.geometry_family_id != self.geometry_family_id
-        ):
-            raise ValueError("Stage geometry is stale for this VOF geometry epoch.")
 
         vertices = np.asarray(geometry.vertices)
         connectivity = geometry.connectivity
@@ -1570,8 +1608,8 @@ class UnstructuredVOFPlan(StrictModule, NonTrainableState):
                     _, owner_centroid, owner_aperture = _segment_phase_geometry(
                         first,
                         second,
-                        np.asarray(plic.normals)[owner_cell],
-                        float(np.asarray(plic.offsets)[owner_cell]),
+                        plic_normals[owner_cell],
+                        float(plic_offsets[owner_cell]),
                     )
                 local_owner_aperture[route] = owner_aperture
                 local_owner_centroid[route] = owner_centroid
@@ -1588,8 +1626,8 @@ class UnstructuredVOFPlan(StrictModule, NonTrainableState):
                         _, receptor_centroid, receptor_aperture = _segment_phase_geometry(
                             first,
                             second,
-                            np.asarray(plic.normals)[receptor_cell],
-                            float(np.asarray(plic.offsets)[receptor_cell]),
+                            plic_normals[receptor_cell],
+                            float(plic_offsets[receptor_cell]),
                         )
                     local_receptor_aperture[route] = receptor_aperture
                     local_receptor_centroid[route] = receptor_centroid

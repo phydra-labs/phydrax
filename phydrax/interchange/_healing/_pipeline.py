@@ -1044,23 +1044,17 @@ def heal_cad_stage(
         f"max_healing_tolerance={policy.max_healing_tolerance:.3e}.",
     )
 
-    face_labels_final = tuple(face.label for face in active_stage.faces)
-    face_mesh_cache = _audit_model_shells_and_self_intersection(
-        model, policy, shell_labels, face_labels_final, originally_closed_shells
-    )
-    model, extra_flips = _orient_general_shells_on_model(
+    model, extra_flips = _finish_healed_shell_proof(
         model,
+        active_stage,
+        stage,
         policy,
         shell_labels,
+        originally_closed_shells,
         records,
-        face_mesh_cache=face_mesh_cache,
+        healed_entity_maps,
     )
     flipped_shells += extra_flips
-
-    if len(model.geometry.solid_shells) != len(stage.solids):
-        healed_entity_maps["solid"] = {}
-    active_stage.healed_entity_maps = healed_entity_maps
-    _sync_stage_state(stage, active_stage)
 
     displacements = BRepHealingDisplacements(
         vertex=max_v_disp,
@@ -1077,6 +1071,48 @@ def heal_cad_stage(
         flipped_shells=flipped_shells,
         capped_faces=capped_faces,
     )
+    evidence, losses = _healing_receipt(
+        model, policy, source_rev, records, displacements, counts
+    )
+    return model, evidence, losses
+
+
+def _finish_healed_shell_proof(
+    model: BRepModel,
+    active_stage: CadStage,
+    stage: CadStage,
+    policy: BRepHealingPolicy,
+    shell_labels: Sequence[str],
+    originally_closed_shells: bool,
+    records: list[BRepHealingEntityRecord],
+    healed_entity_maps: dict[str, dict[int, int]],
+) -> tuple[BRepModel, int]:
+    face_labels_final = tuple(face.label for face in active_stage.faces)
+    face_mesh_cache = _audit_model_shells_and_self_intersection(
+        model, policy, shell_labels, face_labels_final, originally_closed_shells
+    )
+    model, extra_flips = _orient_general_shells_on_model(
+        model,
+        policy,
+        shell_labels,
+        records,
+        face_mesh_cache=face_mesh_cache,
+    )
+    if len(model.geometry.solid_shells) != len(stage.solids):
+        healed_entity_maps["solid"] = {}
+    active_stage.healed_entity_maps = healed_entity_maps
+    _sync_stage_state(stage, active_stage)
+    return model, extra_flips
+
+
+def _healing_receipt(
+    model: BRepModel,
+    policy: BRepHealingPolicy,
+    source_rev: str,
+    records: Sequence[BRepHealingEntityRecord],
+    displacements: BRepHealingDisplacements,
+    counts: BRepHealingCounts,
+) -> tuple[BRepHealingEvidence, tuple[AdapterLoss, ...]]:
     any_modified = counts.total > 0 or displacements.maximum > 0.0
     evidence = BRepHealingEvidence(
         source_revision=source_rev,
@@ -1098,14 +1134,14 @@ def heal_cad_stage(
                 f"Audited B-Rep healing applied under policy {policy.policy_id[:16]} "
                 f"(max_displacement={displacements.maximum:.17g} <= "
                 f"max_healing_tolerance={policy.max_healing_tolerance:.17g}, "
-                f"recovered_pcurves={recovered_pcurves}, stitched_edges={stitched_edges}, "
-                f"merged_vertices={merged_vertices}, collapsed_micro_edges={collapsed_micro}, "
-                f"removed_sliver_faces={removed_slivers}, normalized_seams={normalized_seams}, "
-                f"flipped_shells={flipped_shells}, capped_faces={capped_faces}).",
+                f"recovered_pcurves={counts.recovered_pcurves}, stitched_edges={counts.stitched_edges}, "
+                f"merged_vertices={counts.merged_vertices}, collapsed_micro_edges={counts.collapsed_micro_edges}, "
+                f"removed_sliver_faces={counts.removed_sliver_faces}, normalized_seams={counts.normalized_seams}, "
+                f"flipped_shells={counts.flipped_shells}, capped_faces={counts.capped_faces}).",
                 changes_interpretation=evidence.changes_interpretation,
             ),
         )
-    return model, evidence, losses
+    return evidence, losses
 
 
 def _open_edge_defects(

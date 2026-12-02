@@ -23,7 +23,9 @@ def _paulis() -> Any:
     return x, z
 
 
-def test_local_hamiltonian_evolution_scenario_1() -> None:
+def test_single_term_local_evolution_matches_direct_exponential_and_saves_states() -> (
+    None
+):
     _, z = _paulis()
     layout = q.HilbertRegisterLayout(("q",), (2,))
     hamiltonian = s.LocalHamiltonian(
@@ -48,6 +50,9 @@ def test_local_hamiltonian_evolution_scenario_1() -> None:
     assert result.saved_states.shape == (2, 2)
     assert jnp.allclose(result.saved_states[0], initial)
     assert jnp.allclose(result.saved_states[1], expected)
+
+
+def test_local_hamiltonian_materialization_and_heterogeneous_batch_evolution() -> None:
     x, _ = _paulis()
     number = jnp.diag(jnp.arange(3.0)).astype(jnp.complex128)
     layout = q.HilbertRegisterLayout(("q", "r"), (2, 3))
@@ -66,6 +71,9 @@ def test_local_hamiltonian_evolution_scenario_1() -> None:
     assert jnp.allclose(dense, jnp.kron(x, number))
     assert result.final_state.shape == (6, 6)
     assert jnp.allclose(result.final_state, jsp.linalg.expm(-0.1j * dense).T)
+
+
+def test_local_hamiltonian_lowers_exactly_to_heterogeneous_noncontiguous_mpo() -> None:
     x, z = _paulis()
     number = jnp.diag(jnp.arange(3.0)).astype(jnp.complex128)
     layout = q.HilbertRegisterLayout(("a", "r", "b"), (2, 3, 2))
@@ -104,6 +112,9 @@ def test_local_hamiltonian_evolution_scenario_1() -> None:
     )
     with pytest.raises(ValueError, match="product_factors"):
         s.lower_local_hamiltonian_to_mpo(unfactored)
+
+
+def test_local_hamiltonian_rejects_invalid_structure_and_reports_bad_invariants() -> None:
     x, _ = _paulis()
     layout = q.HilbertRegisterLayout(("q",), (2,))
     with pytest.raises(ValueError, match="unique"):

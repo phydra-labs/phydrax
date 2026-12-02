@@ -25,7 +25,7 @@ def _gaussian_problem() -> Any:
     )
 
 
-def test_variational_scenario_1() -> None:
+def test_mean_field_samples_and_normalized_log_density_are_consistent() -> None:
     family = phx.uq.MeanFieldGaussianFamily.from_position(
         {"a": jnp.asarray([0.2, -0.1]), "b": jnp.asarray(0.3)},
         initial_scale=0.4,
@@ -43,6 +43,9 @@ def test_variational_scenario_1() -> None:
         bool(jnp.all(leaf))
         for leaf in jax.tree.leaves(jax.tree.map(jnp.isfinite, family.scale))
     )
+
+
+def test_mean_field_vi_recovers_analytic_gaussian_posterior() -> None:
     problem = _gaussian_problem()
     result = phx.uq.fit_variational(
         problem,
@@ -73,6 +76,9 @@ def test_variational_scenario_1() -> None:
     )
     # ty: ignore[unresolved-attribute]
     assert observations.samples.data.shape == (1000, 2)
+
+
+def test_variational_family_preserves_constrained_parameter_coordinates() -> None:
     likelihood = phx.uq.Normal(2.0, 0.3)
     space = phx.uq.ParameterSpace(
         jnp.asarray(0.0),

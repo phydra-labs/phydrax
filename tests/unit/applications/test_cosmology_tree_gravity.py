@@ -25,7 +25,7 @@ def _direct(positions: Any, masses: Any, softening: Any) -> Any:
     )
 
 
-def test_cosmology_tree_gravity_scenario_1() -> None:
+def test_octree_barnes_hut_fmm_and_treepm_are_finite() -> None:
     positions = jnp.asarray(
         [
             [0.1, 0.1, 0.1],
@@ -72,6 +72,9 @@ def test_cosmology_tree_gravity_scenario_1() -> None:
         periodic.acceleration,
     )
     assert bool(calibration.successful)
+
+
+def test_cartesian_fmm_operators_complete_all_six_passes() -> None:
     space = cosmology.CartesianExpansionSpace(1)
     operators = cosmology.CartesianFMMOperators(space, 1.0, 0.01)
     positions = jnp.asarray([[0.1, 0.0, 0.0], [0.2, 0.0, 0.0]])
@@ -85,6 +88,9 @@ def test_cosmology_tree_gravity_scenario_1() -> None:
     assert jnp.isfinite(potential)
     assert jnp.all(jnp.isfinite(acceleration))
     assert jnp.all(jnp.isfinite(direct))
+
+
+def test_high_order_plane_fmm_converges_and_reports_resources() -> None:
     positions = jnp.asarray(
         [
             [0.08, 0.10, 0.12],
@@ -129,7 +135,7 @@ def test_cosmology_tree_gravity_scenario_1() -> None:
     assert errors[2] < 5.0e-2
 
 
-def test_cosmology_tree_gravity_scenario_2() -> None:
+def test_plane_fmm_reports_capacity_failure_without_partial_result() -> None:
     positions = jnp.asarray(
         [
             [0.1, 0.1, 0.1],
@@ -158,6 +164,9 @@ def test_cosmology_tree_gravity_scenario_2() -> None:
     assert not bool(result.evidence.traversal_complete)
     assert not bool(result.evidence.finite)
     assert np.isnan(np.asarray(result.acceleration)).all()
+
+
+def test_treepm_short_range_matches_mesh_complement_reference() -> None:
     positions = jnp.asarray(
         [
             [0.10, 0.10, 0.10],
@@ -213,6 +222,7 @@ def test_cosmology_tree_gravity_scenario_2() -> None:
         rtol=2.0e-2,
         atol=2.0e-3,
     )
+
     calibration = cosmology.MeshComplementCalibrationPlan(2.0e-2).qualify(
         expected,
         result.long_range_acceleration,
@@ -227,6 +237,9 @@ def test_cosmology_tree_gravity_scenario_2() -> None:
     )
     with pytest.raises(ValueError, match="split scale"):
         cosmology.TreePMPlan(full_range, split)
+
+
+def test_distributed_particle_layout_assigns_stable_key_ranges() -> None:
     layout = cosmology.DistributedParticleLayout(
         2, 16, jnp.asarray([0, 32, 64], dtype=jnp.uint32)
     )

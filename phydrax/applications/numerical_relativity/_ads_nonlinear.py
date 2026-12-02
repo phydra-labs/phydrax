@@ -13,7 +13,7 @@ from typing import Literal, TypeAlias
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
-from jax import Array
+from jax import Array, lax
 from jax.typing import ArrayLike
 
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
@@ -242,7 +242,9 @@ def _constraint_metric(
     energy = radial_derivative**2 + momentum**2
     metric_a = jnp.ones_like(points)
     delta = jnp.zeros_like(points)
-    for index in range(points.shape[0] - 1):
+
+    def integrate(index: Array, carry: tuple[Array, Array]) -> tuple[Array, Array]:
+        metric_a, delta = carry
         coordinate = points[index]
         sine = jnp.sin(coordinate)
         cosine = jnp.cos(coordinate)
@@ -278,6 +280,9 @@ def _constraint_metric(
         delta = delta.at[index + 1].set(
             delta[index] + 0.5 * spacing * (derivative_delta + next_derivative_delta)
         )
+        return metric_a, delta
+
+    metric_a, delta = lax.fori_loop(0, points.shape[0] - 1, integrate, (metric_a, delta))
     delta = delta - delta[-1]
     return metric_a, delta
 

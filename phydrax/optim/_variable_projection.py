@@ -20,6 +20,7 @@ from ..linalg import (
     DenseLinearOperator,
     DenseSVD,
     LeastSquaresProblem,
+    LinearCapabilityError,
     LinearSolvePolicy,
     solve as solve_linear,
 )
@@ -131,10 +132,18 @@ class VariableProjectionProblem(StrictModule):
             self.precision.accumulation(augmented_right),
             policy=self.precision.bind_linear(self.linear),
         )
-        solution = self.precision.direction(linear_result.value)
+        checked = eqx.error_if(
+            linear_result.value,
+            ~jnp.all(linear_result.successful),
+            "Variable projection coefficient solve failed.",
+        )
+        solution = self.precision.direction(checked)
         rank = linear_result.diagnostics.rank
         singular_values = linear_result.diagnostics.singular_values
-        assert singular_values is not None
+        if singular_values is None:
+            raise LinearCapabilityError(
+                "Variable projection requires a coefficient solver that reports its singular spectrum."
+            )
         residual = self.precision.residual(matrix @ solution + offset - self.observations)
         return solution, residual, rank, singular_values
 

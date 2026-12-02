@@ -161,9 +161,8 @@ def _run_scalar_iterations(
     /,
 ) -> tuple[
     _ScalarRun,
-    IterationScope | None,
-    IterationCapabilities | None,
-    IterationRuntimeState | None,
+    tuple[IterationPlan, IterationScope, IterationCapabilities, IterationRuntimeState]
+    | None,
 ]:
     state = method.prepare_state(value_function, initial_parameters)
     state, static_state = eqx.partition(state, eqx.is_array)
@@ -172,30 +171,7 @@ def _run_scalar_iterations(
         int(OptimizationStatus.ITERATING),
         int(OptimizationStatus.NONFINITE_INPUT),
     ).astype(jnp.int32)
-    iteration_scope = None
-    iteration_capabilities = None
-    iteration_state = None
-    if iteration is not None:
-        iteration_capabilities = IterationCapabilities(
-            ("terminal", "step", "attempt"),
-            device_stop=True,
-            mapped_records=True,
-        )
-        if iteration.stop_rule is not None and iteration.granularity == "terminal":
-            raise ValueError("Terminal-only optimization observation cannot stop.")
-        iteration_scope = bind_iteration_scope(
-            iteration,
-            iteration_capabilities,
-            method.method_id,
-        )
-        iteration_state = initialize_iteration(
-            iteration,
-            _scalar_iteration_record(
-                eqx.combine(state, static_state),
-                initial_status,
-                IterationPhase.START,
-            ),
-        )
+    observation = None
 
     def condition(carry: _ScalarCarry) -> Array:
         _, current_state, status = carry
@@ -239,7 +215,26 @@ def _run_scalar_iterations(
             (initial_parameters, state, initial_status),
         )
     else:
-        assert iteration_state is not None
+        iteration_capabilities = IterationCapabilities(
+            ("terminal", "step", "attempt"),
+            device_stop=True,
+            mapped_records=True,
+        )
+        if iteration.stop_rule is not None and iteration.granularity == "terminal":
+            raise ValueError("Terminal-only optimization observation cannot stop.")
+        iteration_scope = bind_iteration_scope(
+            iteration,
+            iteration_capabilities,
+            method.method_id,
+        )
+        iteration_state = initialize_iteration(
+            iteration,
+            _scalar_iteration_record(
+                eqx.combine(state, static_state),
+                initial_status,
+                IterationPhase.START,
+            ),
+        )
 
         def observed_condition(carry: _ObservedScalarCarry) -> Array:
             return condition(carry[:3]) & ~carry[3].stop_requested
@@ -276,24 +271,25 @@ def _run_scalar_iterations(
             observed_body,
             (initial_parameters, state, initial_status, iteration_state),
         )
+        observation = (
+            iteration,
+            iteration_scope,
+            iteration_capabilities,
+            iteration_state,
+        )
     state = eqx.combine(state, static_state)
     status = jnp.where(
         status == int(OptimizationStatus.ITERATING),
         int(OptimizationStatus.MAXIMUM_STEPS_REACHED),
         status,
     )
-    if iteration_state is not None:
+    if observation is not None:
         status = jnp.where(
-            iteration_state.stop_requested,
+            observation[3].stop_requested,
             int(OptimizationStatus.USER_STOPPED),
             status,
         )
-    return (
-        _ScalarRun(parameters, state, status),
-        iteration_scope,
-        iteration_capabilities,
-        iteration_state,
-    )
+    return _ScalarRun(parameters, state, status), observation
 
 
 def solve_scalar_iterative(
@@ -331,12 +327,7 @@ def solve_scalar_iterative(
 
     value_function = _PreparedMinimizationValue(problem, args)
 
-    (
-        run,
-        iteration_scope,
-        iteration_capabilities,
-        iteration_state,
-    ) = _run_scalar_iterations(
+    run, observation = _run_scalar_iterations(
         method,
         value_function,
         parameters,
@@ -410,11 +401,8 @@ def solve_scalar_iterative(
         provenance,
         method_evidence=problem.hessian_action_kind,
     )
-    if iteration is None:
+    if observation is None:
         return result
-    assert iteration_scope is not None
-    assert iteration_capabilities is not None
-    assert iteration_state is not None
     terminal = _scalar_iteration_record(
         state,
         status,
@@ -423,13 +411,7 @@ def solve_scalar_iterative(
         committed=result.successful,
         terminal=True,
     )
-    evidence = finalize_iteration(
-        iteration,
-        iteration_scope,
-        iteration_capabilities,
-        iteration_state,
-        terminal,
-    )
+    evidence = finalize_iteration(*observation, terminal)
     return eqx.tree_at(
         lambda value: value.iteration_evidence,
         result,

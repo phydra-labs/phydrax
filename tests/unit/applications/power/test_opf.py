@@ -57,7 +57,7 @@ def _congested(*, quadratic: Any = 0.0, q_load: Any = 0.0) -> Any:
     )
 
 
-def test_opf_scenario_1() -> None:
+def test_dc_power_flow_and_dispatch_match_congested_network_reference() -> None:
     network = PowerNetwork(
         (Bus("r"), Bus("d")),
         (Branch("t", "r", "d", 0, 0.1, tap=1.1, phase=0.2),),
@@ -75,6 +75,9 @@ def test_opf_scenario_1() -> None:
         np.testing.assert_allclose(result.generator_power, [0.4, 0.6], atol=2e-6)
         np.testing.assert_allclose(result.branch_from, [0.4], atol=2e-6)
         assert float(result.original_feasibility) < 1e-6
+
+
+def test_ac_opf_respects_original_flow_limits_and_balance() -> None:
     compilation = compile_ac_opf(_congested(q_load=0.1), study=TWO_BUS_STUDY)
     result = solve_ac_opf(
         compilation,
@@ -90,6 +93,9 @@ def test_opf_scenario_1() -> None:
     assert 0.39 < float(result.generator_power[0].real) <= 0.400001
     np.testing.assert_allclose(result.bus_balance, 0, atol=1e-6)
     np.testing.assert_allclose(result.total_balance, 0, atol=1e-6)
+
+
+def test_dc_opf_reports_infeasible_study() -> None:
     network = PowerNetwork(
         (Bus("r"),),
         (),

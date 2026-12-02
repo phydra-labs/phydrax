@@ -731,12 +731,10 @@ def _analyze_conditional_affinity(
         zip(reaction_indices, reverse_flags, strict=True)
     ):
         reaction = mechanism.reactions[int(reaction_index)]
-        rate = (
-            reaction.reverse_rate
-            if bool(reverse) and reaction.reverse_rate is not None
-            else reaction.forward_rate
-        )
-        assert rate is not None
+        rate = reaction.reverse_rate if reverse else None
+        if rate is None:
+            # A thermodynamic reverse channel depends on its forward rate plan.
+            rate = reaction.forward_rate
         dependency_indices = _rate_concentration_dependencies(rate)
         dependencies.append(tuple(species_names[index] for index in dependency_indices))
         channel_reasons = []

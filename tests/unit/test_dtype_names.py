@@ -19,7 +19,7 @@ from phydrax.precision import (
 )
 
 
-def test_dtype_names_scenario_1() -> None:
+def test_dtype_names_resolve_exact_and_real_precision() -> None:
     assert precision_dtype_name(np.float32) == "float32"
     assert precision_dtype_name("bfloat16") == "bfloat16"
     assert real_precision_dtype_name(jnp.float64) == "float64"
@@ -29,6 +29,9 @@ def test_dtype_names_scenario_1() -> None:
         precision_dtype_name(np.int32)
     with pytest.raises(ValueError):
         real_precision_dtype_name(np.complex64)
+
+
+def test_dtype_matching_respects_exact_and_category_rule() -> None:
     rule = exact_dtype_rule(np.float64)
 
     assert dtype_matches(rule, np.dtype(np.float64))
@@ -50,11 +53,14 @@ def test_dtype_names_scenario_1() -> None:
         assert dtype_matches(category_dtype_rule(category), np.dtype(dtype)) is matches
 
 
-def test_dtype_names_scenario_2() -> None:
+def test_prng_key_category_accepts_only_typed_keys() -> None:
     rule = category_dtype_rule("prng_key")
 
     assert dtype_matches(rule, jax.random.key(0).dtype)
     assert not dtype_matches(rule, jax.random.PRNGKey(0).dtype)
+
+
+def test_rules_name_exactly_one_dtype_or_category() -> None:
     with pytest.raises(ValueError):
         DTypeRule(None, None)
     with pytest.raises(ValueError):

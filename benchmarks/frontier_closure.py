@@ -4,11 +4,9 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 import argparse
 import json
-from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -46,8 +44,20 @@ def _timed_case(name: str, function: Any) -> Any:
 
 
 def benchmark_cases() -> list[dict[str, object]]:
-    cases: list[dict[str, object]] = []
+    return [
+        _finite_group_case(),
+        _virasoro_case(),
+        _pfaffian_case(),
+        _fuzzy_many_body_case(),
+        _native_rge_case(),
+        _mapped_defect_case(),
+        _spherical_ads_case(),
+        _coupled_envelope_case(),
+        _sl2c_boost_case(),
+    ]
 
+
+def _finite_group_case() -> dict[str, object]:
     resources = SectorBasisResourcePolicy(
         maximum_dimension=32,
         maximum_table_bytes=1_000_000,
@@ -94,11 +104,12 @@ def benchmark_cases() -> list[dict[str, object]]:
     )
     case["scientific_residual"] = float(irrep.evidence.covariance_residual)
     case["successful"] = bool(
-        np.isfinite(case["scientific_residual"])
-        and case["scientific_residual"] <= 1e-8
+        np.isfinite(case["scientific_residual"]) and case["scientific_residual"] <= 1e-8
     )
-    cases.append(case)
+    return case
 
+
+def _virasoro_case() -> dict[str, object]:
     case, virasoro = _timed_case(
         "generic-virasoro",
         lambda: cb.prepare_virasoro_elliptic_block(
@@ -116,8 +127,10 @@ def benchmark_cases() -> list[dict[str, object]]:
     case["successful"] = bool(
         np.all(np.isfinite(np.asarray(virasoro.gram_condition_numbers)))
     )
-    cases.append(case)
+    return case
 
+
+def _pfaffian_case() -> dict[str, object]:
     generator = np.random.default_rng(21)
     raw = generator.normal(size=(32, 32)) + 1j * generator.normal(size=(32, 32))
     matrix = raw - raw.T
@@ -134,8 +147,10 @@ def benchmark_cases() -> list[dict[str, object]]:
         and not pfaffian.singular
         and case["scientific_residual"] <= 1e-8
     )
-    cases.append(case)
+    return case
 
+
+def _fuzzy_many_body_case() -> dict[str, object]:
     case, fuzzy = _timed_case(
         "fuzzy-many-body",
         lambda: fuzzy_space.prepare_fuzzy_sphere_many_body(
@@ -151,11 +166,12 @@ def benchmark_cases() -> list[dict[str, object]]:
     )
     case["scientific_residual"] = float(fuzzy.evidence.hermiticity_residual)
     case["successful"] = bool(
-        np.isfinite(case["scientific_residual"])
-        and case["scientific_residual"] <= 1e-8
+        np.isfinite(case["scientific_residual"]) and case["scientific_residual"] <= 1e-8
     )
-    cases.append(case)
+    return case
 
+
+def _native_rge_case() -> dict[str, object]:
     sm_plan = NativeSpectrumModelPlan("sm-one-loop", scheme="msbar")
     sm_initial = np.asarray((0.36, 0.65, 1.17, 0.94, 0.024, 0.01, 0.13, -7800.0))
     case, history = _timed_case(
@@ -166,8 +182,10 @@ def benchmark_cases() -> list[dict[str, object]]:
     case["successful"] = bool(
         int(history.status) == 0 and history.accepted_step_sizes.size > 0
     )
-    cases.append(case)
+    return case
 
+
+def _mapped_defect_case() -> dict[str, object]:
     potential = phase_field.PolynomialDefectPotential(
         SparsePolynomialSystem.from_coo(
             ("phi",),
@@ -193,8 +211,10 @@ def benchmark_cases() -> list[dict[str, object]]:
     )
     case["scientific_residual"] = float(defect.evidence.residual_norm)
     case["successful"] = bool(defect.evidence.converged)
-    cases.append(case)
+    return case
 
+
+def _spherical_ads_case() -> dict[str, object]:
     radial_points = np.linspace(0.0, np.pi / 2.0 - 0.05, 33)
     ads_plan = nr.SphericalConformalAdSPlan(
         radial_points,
@@ -212,11 +232,11 @@ def benchmark_cases() -> list[dict[str, object]]:
         lambda: nr.run_spherical_conformal_ads(ads_plan, ads_initial),
     )
     case["scientific_residual"] = float(ads.evidence.relative_mass_change)
-    case["successful"] = bool(
-        ads.evidence.finite and ads.evidence.status == "complete"
-    )
-    cases.append(case)
+    case["successful"] = bool(ads.evidence.finite and ads.evidence.status == "complete")
+    return case
 
+
+def _coupled_envelope_case() -> dict[str, object]:
     time = np.linspace(-2.0, 2.0, 32, endpoint=False)
     envelope_plan = wave.CoupledEnvelopePlan(
         time,
@@ -244,8 +264,10 @@ def benchmark_cases() -> list[dict[str, object]]:
     )
     case["scientific_residual"] = float(envelope.evidence.relative_energy_change)
     case["successful"] = bool(envelope.evidence.finite)
-    cases.append(case)
+    return case
 
+
+def _sl2c_boost_case() -> dict[str, object]:
     case, boost = _timed_case(
         "sl2c-boost-kernel",
         lambda: spin_foam.evaluate_sl2c_boost(
@@ -256,8 +278,7 @@ def benchmark_cases() -> list[dict[str, object]]:
     )
     case["scientific_residual"] = float(boost.unitarity_residual)
     case["successful"] = bool(boost.accepted)
-    cases.append(case)
-    return cases
+    return case
 
 
 def main() -> None:

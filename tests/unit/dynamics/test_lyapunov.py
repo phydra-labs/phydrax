@@ -39,7 +39,7 @@ def _time_grid(start: Any, end: Any, num_steps: Any, *, grid_id: Any) -> Any:
     return phx.dynamics.TimeGrid(jnp.linspace(start, end, num_steps + 1), time_id=grid_id)
 
 
-def test_lyapunov_scenario_1() -> None:
+def test_linear_map_full_leading_and_qr_cadence_agree() -> None:
     expected = jnp.asarray([0.2, -0.1, -0.5])
     matrix = jnp.diag(jnp.exp(expected))
     initial = jnp.asarray([0.7, -0.3, 0.2])
@@ -81,6 +81,9 @@ def test_lyapunov_scenario_1() -> None:
     assert every_step.finite_time_exponents.shape == (8, 3)
     assert bool(jnp.isfinite(every_step.convergence_drift))
     assert leading.approximation == "leading_k_finite_time_spectrum"
+
+
+def test_truncated_default_basis_reaches_reversed_diagonal_leading_direction() -> None:
     matrix = jnp.diag(jnp.exp(jnp.asarray([-1.0, 1.0])))
     result = phx.dynamics.analysis.finite_time_lyapunov_spectrum(
         _map_evolution(matrix, system_id="reversed-diagonal-map"),
@@ -93,6 +96,9 @@ def test_lyapunov_scenario_1() -> None:
 
     np.testing.assert_allclose(result.exponents, jnp.asarray([1.0]), atol=1.0e-2)
     assert float(result.exponents[0]) > 0.0
+
+
+def test_qr_cadence_invariance_for_a_rotated_tangent_basis() -> None:
     rotation = jnp.asarray([[0.8, -0.6], [0.6, 0.8]])
     matrix = rotation @ jnp.diag(jnp.exp(jnp.asarray([0.2, -0.3]))) @ rotation.T
     evolution = _map_evolution(matrix, system_id="rotated-map")
@@ -115,7 +121,7 @@ def test_lyapunov_scenario_1() -> None:
     np.testing.assert_allclose(every_ninth.exponents, every_step.exponents, atol=3.0e-14)
 
 
-def test_lyapunov_scenario_2() -> None:
+def test_map_checkpoint_resume_matches_uninterrupted_accumulation() -> None:
     matrix = jnp.asarray([[1.03, 0.2], [-0.1, 0.94]])
     initial = jnp.asarray([0.4, -0.2])
     evolution = _map_evolution(matrix, system_id="resume-map")
@@ -150,6 +156,9 @@ def test_lyapunov_scenario_2() -> None:
         atol=2.0e-13,
     )
     assert resumed.checkpoint.step_index == uninterrupted.checkpoint.step_index == 100
+
+
+def test_pre_burn_checkpoint_remains_numerically_resumable() -> None:
     matrix = jnp.asarray([[1.08, 0.15], [-0.03, 0.92]])
     initial = jnp.asarray([0.4, -0.2])
     evolution = _map_evolution(matrix, system_id="pre-burn-resume-map")
@@ -215,6 +224,9 @@ def test_lyapunov_scenario_2() -> None:
         resumed.checkpoint.accumulated_intervals
         == uninterrupted.checkpoint.accumulated_intervals
     )
+
+
+def test_post_burn_reports_use_physical_elapsed_time() -> None:
     matrix = jnp.diag(jnp.asarray([1.03, 0.97]))
     map_result = phx.dynamics.analysis.finite_time_lyapunov_spectrum(
         _map_evolution(matrix, system_id="burn-relative-map"),
@@ -308,13 +320,16 @@ def test_lorenz_spectrum_has_literature_range_and_divergence_sum() -> None:
     )
 
 
-def test_lyapunov_scenario_3() -> None:
+def test_kaplan_yorke_dimension_known_spectrum() -> None:
     spectrum = jnp.asarray([0.9, 0.0, -14.4])
     np.testing.assert_allclose(
         phx.dynamics.analysis.kaplan_yorke_dimension(spectrum),
         2.0 + 0.9 / 14.4,
         atol=1.0e-14,
     )
+
+
+def test_singular_tangent_is_recorded_as_invalid_without_repair() -> None:
     result = phx.dynamics.analysis.finite_time_lyapunov_spectrum(
         _map_evolution(jnp.zeros((2, 2)), system_id="singular-map"),
         jnp.ones(2),

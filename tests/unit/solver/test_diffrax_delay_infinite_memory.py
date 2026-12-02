@@ -43,7 +43,7 @@ def _infinite_memory_problem(*, stochastic: Any = False) -> Any:
     )
 
 
-def test_diffrax_delay_infinite_memory_scenario_1() -> None:
+def test_full_history_supports_infinite_memory_functionals() -> None:
     problem = _infinite_memory_problem()
     solution = phx.solver.solve_diffrax_delay(
         problem,
@@ -61,6 +61,9 @@ def test_diffrax_delay_infinite_memory_scenario_1() -> None:
     assert jnp.isinf(
         solution.metadata["functional_delay_contracts"][0]["lag_interval"][1]
     )
+
+
+def test_stochastic_full_history_accepts_infinite_memory_functionals() -> None:
     problem = _infinite_memory_problem(stochastic=True)
     realization = phx.stochastic.WienerRealization(
         jr.key(31),
@@ -80,6 +83,9 @@ def test_diffrax_delay_infinite_memory_scenario_1() -> None:
 
     assert jnp.allclose(solution.states[..., 0], jnp.asarray([1.0, 1.05, 1.1]))
     assert solution.metadata["infinite_memory"]
+
+
+def test_infinite_memory_rejects_bounded_history_execution() -> None:
     for execution in ["rolling", "segmented"]:
         problem = _infinite_memory_problem()
 

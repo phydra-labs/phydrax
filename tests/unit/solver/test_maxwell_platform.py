@@ -103,7 +103,7 @@ def test_matrix_constitutive_material_preserves_isotropic_maps_and_evidence() ->
         ).prepare(bridge, layout)
 
 
-def test_maxwell_platform_scenario_1() -> None:
+def test_resource_policy_fails_before_projection_and_streaming_matches_steps() -> None:
     bridge = _bridge((2, 2, 2))
     with pytest.raises(ValueError, match="resource budget"):
         phx.solver.CompatibleMaxwellPlan(
@@ -122,6 +122,9 @@ def test_maxwell_platform_scenario_1() -> None:
     )
     assert solved.resource_estimate.logical_primary_bytes > 0
     assert solved.step_count == 2
+
+
+def test_projection_is_sparse_and_elision_is_capability_gated() -> None:
     bridge = _bridge((2, 2, 2))
     runtime = phx.solver.CompatibleMaxwellPlan(
         bridge,
@@ -150,6 +153,9 @@ def test_maxwell_platform_scenario_1() -> None:
                 "elide"
             ),
         ).prepare()
+
+
+def test_genuine_tez_tmz_layouts_and_chain_invariants() -> None:
     bridge = _bridge((3, 4))
     tez = phx.solver.CompatibleMaxwellPlan(bridge, polarization="tez").prepare()
     tmz = phx.solver.CompatibleMaxwellPlan(bridge, polarization="tmz").prepare()
@@ -162,7 +168,7 @@ def test_maxwell_platform_scenario_1() -> None:
     np.testing.assert_allclose(bridge.exterior_derivative(1, exact_b), 0.0, atol=1e-14)
 
 
-def test_maxwell_platform_scenario_2() -> None:
+def test_packed_cpml_terms_and_fixed_coefficients_share_exact_support() -> None:
     bridge = _bridge((4, 4, 4))
     runtime = phx.solver.CompatibleMaxwellPlan(
         bridge,
@@ -178,6 +184,9 @@ def test_maxwell_platform_scenario_2() -> None:
     assert tuple(value.term_id for value in coefficients.electric) == tuple(
         value.term_id for value in runtime.pml.electric_terms
     )
+
+
+def test_prepared_paired_source_substep_phases_and_charge_continuity() -> None:
     bridge = _bridge((2, 2, 2))
     layout = phx.solver.maxwell.MaxwellCochainLayout(bridge)
     source = phx.solver.maxwell.MaxwellPairedCurrentSourcePlan(
@@ -216,6 +225,9 @@ def test_maxwell_platform_scenario_2() -> None:
         stepped.primary.charge, 1.0e-3 * expected_charge_rate, atol=1e-13
     )
     np.testing.assert_allclose(unstructured.constraints(stepped)[0], 0.0, atol=1e-13)
+
+
+def test_cochain_rate_partition_closes_repeated_incidence_routes() -> None:
     cochain = _bridge((2, 2)).cochain
     categories = [np.zeros((count,), dtype=np.int32) for count in cochain.cell_counts]
     incidence = cochain.topology.incidences[0].relation
@@ -301,7 +313,7 @@ def test_time_domain_cpml_reflects_below_its_calibrated_target() -> None:
     assert abs(coarse - fine) < 0.05 * fine
 
 
-def test_maxwell_platform_scenario_3() -> None:
+def test_unstructured_maxwell_rejects_noninstantaneous_material() -> None:
     bridge = _bridge((2, 2, 2))
     plan = phx.solver.maxwell.UnstructuredMaxwellPlan(
         bridge.cochain,
@@ -315,6 +327,9 @@ def test_maxwell_platform_scenario_3() -> None:
 
     with pytest.raises(ValueError, match="instantaneous lossless"):
         plan.prepare()
+
+
+def test_harmonic_defects_and_independent_batch_match_serial() -> None:
     bridge = _bridge((2, 2))
     runtime = phx.solver.CompatibleMaxwellPlan(bridge, polarization="tez").prepare()
     frequency = phx.solver.maxwell.FrequencyMaxwellOperator(
@@ -374,6 +389,9 @@ def test_maxwell_platform_scenario_3() -> None:
     baseline = solved.final_states.primary.electric_displacement[:, 0]
     jacobian = jax.jacfwd(lambda values: values + baseline)(jnp.ones((2,)))
     np.testing.assert_allclose(jacobian, jnp.eye(2))
+
+
+def test_scalar_geometry_material_assembly_is_degree_aligned_and_positive() -> None:
     bridge = _bridge((3, 3))
     layout = phx.solver.maxwell.MaxwellCochainLayout(bridge, "tez")
     geometry = phx.geometry.Square(center=(0.5, 0.5), side=4.0).compile()
@@ -427,10 +445,13 @@ def test_frequency_adjoint_retains_failed_primal_and_adjoint_evidence(
     assert int(result.adjoint_result.status) == 3
 
 
-def test_maxwell_platform_scenario_4() -> None:
+def test_maxwell_resource_estimate_reserves_complex_primary_storage() -> None:
     runtime = phx.solver.CompatibleMaxwellPlan(_bridge((2, 2, 2))).prepare()
     expected = np.dtype(np.complex128).itemsize * sum(runtime.primary_counts)
     assert runtime.resource_estimate.logical_primary_bytes == expected
+
+
+def test_tmz_reversible_step_uses_the_retained_electric_degree() -> None:
     bridge = _bridge((3, 3))
     runtime = phx.solver.CompatibleMaxwellPlan(
         bridge,
@@ -457,6 +478,9 @@ def test_maxwell_platform_scenario_4() -> None:
         rtol=1e-11,
         atol=1e-11,
     )
+
+
+def test_mode_observer_demodulates_exp_minus_iwt_fields() -> None:
     runtime = phx.solver.CompatibleMaxwellPlan(
         _bridge((2, 2)),
         polarization="tez",

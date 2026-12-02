@@ -29,6 +29,7 @@ from ...equations import (
     FiniteElementExecutionContext,
     FiniteElementForm,
 )
+from ...linalg import MaterializationPolicy
 from ...nn.parameters import ParameterSubspace
 from ...solver._field_equilibrium import (
     prepare_functional_stationarity,
@@ -466,6 +467,7 @@ def prepare_mixed_hyperelastic_problem(
     initial_state: tuple[ArrayLike, ArrayLike] | None = None,
     args: object = None,
     form_id: str = "mixed-hyperelastic-equilibrium",
+    materialization: MaterializationPolicy | None = None,
 ) -> PreparedMixedFiniteElementConstraint:
     """Compile and certify one Taylor-Hood/Q2-Q1 mixed hyperelastic root."""
 
@@ -483,7 +485,9 @@ def prepare_mixed_hyperelastic_problem(
         model,
         form_id=form_id,
     )
-    return plan.prepare(form, initial_state=initial_state, args=args)
+    return plan.prepare(
+        form, initial_state=initial_state, args=args, materialization=materialization
+    )
 
 
 def _mixed_neural_fields(

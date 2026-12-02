@@ -124,7 +124,7 @@ def _problem(
     return coupling, state, stage
 
 
-def test_reactive_monolithic_scenario_1() -> None:
+def test_monolithic_heat_exchange_is_conservative_and_implicit() -> None:
     coupling, state, stage = _problem()
     prepared = phx.solver.prepare_reactive_monolithic_step(
         coupling, phx.solver.ReactiveMonolithicSolverPlan(), stage
@@ -134,6 +134,9 @@ def test_reactive_monolithic_scenario_1() -> None:
     assert result.accepted_state.fluid.temperature[0] < state.fluid.temperature[0]
     # ty: ignore[unresolved-attribute]
     assert jnp.abs(result.evaluation.energy_residual) < 1.0e-12
+
+
+def test_monolithic_implicit_drag_closes_momentum() -> None:
     coupling, state, stage = _problem(drag=100.0)
     prepared = phx.solver.prepare_reactive_monolithic_step(
         coupling, phx.solver.ReactiveMonolithicSolverPlan(), stage
@@ -144,6 +147,9 @@ def test_reactive_monolithic_scenario_1() -> None:
     assert result.accepted_state.fluid.velocity[0, 0] < 1.0
     # ty: ignore[unresolved-attribute]
     assert jnp.linalg.norm(result.evaluation.momentum_residual) < 1.0e-12
+
+
+def test_monolithic_preconditioner_modes_recover_same_root() -> None:
     coupling, state, stage = _problem(drag=10.0)
     values = []
     for mode in phx.solver.ReactiveMonolithicPreconditionerMode:
@@ -155,6 +161,9 @@ def test_reactive_monolithic_scenario_1() -> None:
         assert result.successful
         values.append(result.accepted_state.fluid.temperature)
     assert jnp.allclose(jnp.stack(values), values[0], rtol=1.0e-8)
+
+
+def test_monolithic_residual_has_finite_matrix_free_jvp() -> None:
     coupling, _, stage = _problem(drag=1.0)
     unknown = coupling.initial_unknown(stage)
     tangent = jax.tree.map(jnp.ones_like, unknown)
@@ -165,6 +174,9 @@ def test_reactive_monolithic_scenario_1() -> None:
     )
     assert all(jnp.all(jnp.isfinite(value)) for value in jax.tree.leaves(primal))
     assert all(jnp.all(jnp.isfinite(value)) for value in jax.tree.leaves(derivative))
+
+
+def test_monolithic_species_exchange_closes_inventory() -> None:
     coupling, state, stage = _problem(fluid_species=2.0, mass_transfer=1.0)
     result = phx.solver.solve_reactive_monolithic_step(
         phx.solver.prepare_reactive_monolithic_step(
@@ -179,6 +191,9 @@ def test_reactive_monolithic_scenario_1() -> None:
         result.accepted_state.fluid.species_concentration[0, 0],
         state.fluid.species_concentration[0, 0],
     )
+
+
+def test_monolithic_radiative_source_is_solved_inside_root() -> None:
     coupling, state, stage = _problem()
     stage = phx.solver.make_reactive_monolithic_stage(
         coupling,
@@ -203,6 +218,9 @@ def test_reactive_monolithic_scenario_1() -> None:
     assert jnp.sum(result.accepted_state.conversion.batches[0].internal_energy) > jnp.sum(
         state.conversion.batches[0].internal_energy
     )
+
+
+def test_monolithic_event_margin_rejects_and_rolls_back() -> None:
     coupling, state, stage = _problem()
     solver = phx.solver.ReactiveMonolithicSolverPlan(event_margin=2.0)
     result = phx.solver.solve_reactive_monolithic_step(
@@ -211,6 +229,9 @@ def test_reactive_monolithic_scenario_1() -> None:
     assert not result.successful
     assert result.event_split_required
     assert jnp.allclose(result.accepted_state.fluid.temperature, state.fluid.temperature)
+
+
+def test_stiff_monolithic_exchange_converges_without_staggered_iterations() -> None:
     coupling, state, stage = _problem(drag=1.0e4)
     result = phx.solver.solve_reactive_monolithic_step(
         phx.solver.prepare_reactive_monolithic_step(

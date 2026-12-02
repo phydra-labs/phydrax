@@ -1482,8 +1482,9 @@ def _run_tier2_fallback(
         rhs_norm = _column_norm(target_space, rhs)
         threshold = config.absolute_tolerance + config.relative_tolerance * rhs_norm
         cand_finite = jnp.all(jnp.isfinite(cand_value), axis=-2) & jnp.isfinite(cand_norm)
-        cand_conv = cand_finite & (cand_norm <= threshold)
-        improved = cand_finite & (
+        admissible = cand_finite & ~_is_fatal_child_status(fb_status)
+        cand_conv = admissible & (cand_norm <= threshold)
+        improved = admissible & (
             (cand_norm <= operand.residual_norm) | cand_conv | ~operand.finite
         )
         take = needs_tier2 & improved

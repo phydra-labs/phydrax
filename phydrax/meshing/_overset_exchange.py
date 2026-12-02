@@ -23,9 +23,15 @@ from .._interpolation import GatherStencil
 from .._owned_programs import run_owned_program
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
+from ..discretization._cell_locator import (
+    CellInverseRefusal,
+    CellLocationRefusalError,
+    CellLocationStatus,
+)
 from ..discretization._distributed_field import DistributedHaloPlan
 from ..discretization._field_query import PreparedFieldQuery
 from ..discretization._mapped_locator import (
+    prepare_owner_local_mapped_cell_locator,
     PreparedMappedCellLocator,
     PreparedOwnerLocalMappedCellMap,
 )
@@ -42,6 +48,7 @@ from ..discretization.finite_volume._field_view import (
 from ..typing import checked, ConvertibleToArray
 from ._coupling import OversetCoupling, OversetValueAction
 from ._overset import (
+    _to_source,
     OversetCellStatus,
     OversetConnectivity,
     OversetReceptorEvidence,
@@ -363,55 +370,44 @@ def _periodic_donor_images(
     return point + translations
 
 
-def _local_donor_candidates(
+type _DonorImageFrame = tuple[PeriodicCell, np.ndarray, np.ndarray, float]
+type _DonorLocator = PreparedPolyhedralCellLocator | PreparedMappedCellLocator
+
+
+class _DonorBlockSearch(NamedTuple):
+    locator: _DonorLocator
+    searchable: np.ndarray
+    active: np.ndarray
+    supported: np.ndarray
+    block_name: str
+    image_frame: _DonorImageFrame | None
+    cell_ids: np.ndarray
+
+
+class _LocatedDonorImages(NamedTuple):
+    images: np.ndarray
+    query_indices: np.ndarray
+    cells: np.ndarray
+    references: np.ndarray
+    residuals: np.ndarray
+
+
+def _prepare_local_donor_search_geometry(
     connectivity: OversetConnectivity,
     geometries: Mapping[str, OwnerLocalCellGeometry],
-    queries: tuple[tuple[str, int], ...],
-    query_points: Mapping[int, np.ndarray],
+    declared_names: Mapping[str, object],
     process_rank: int,
     /,
-) -> tuple[
-    dict[int, tuple[Any, ...]],
-    dict[int, set[str]],
-    set[int],
-]:
-    from ..discretization._cell_locator import (
-        CellInverseRefusal,
-        CellLocationRefusalError,
-        CellLocationStatus,
-    )
-    from ..discretization._mapped_locator import prepare_owner_local_mapped_cell_locator
-    from ..discretization._polyhedral_locator import PreparedPolyhedralCellLocator
-    from ._overset import _to_source
-
-    specs = connectivity.specs
-    spec_by_name = {spec.part_name: spec for spec in specs}
-    part_order = {
-        name: index for index, name in enumerate(connectivity.assembly.global_part_names)
-    }
-    priority_values = sorted({spec.priority for spec in specs}, reverse=True)
-    priority_order = {value: index for index, value in enumerate(priority_values)}
+) -> tuple[dict[str, dict[int, float]], dict[str, tuple[_DonorBlockSearch, ...]]]:
     blanking_by_name = {value.part_name: value for value in connectivity.blanking}
     measure_by_part: dict[str, dict[int, float]] = {}
-    active_by_part: dict[str, dict[int, bool]] = {}
-    owner_by_id: dict[str, dict[int, int]] = {}
-    locators_by_part: dict[
-        str,
-        tuple[
-            tuple[
-                Any,
-                np.ndarray,
-                np.ndarray,
-                np.ndarray,
-                str,
-                tuple[PeriodicCell, np.ndarray, np.ndarray, float] | None,
-            ],
-            ...,
-        ],
-    ] = {}
+    locators_by_part: dict[str, tuple[_DonorBlockSearch, ...]] = {}
     for name, view in geometries.items():
-        spec = spec_by_name.get(name)
-        if spec is None or view.part_name != name or view.owner_rank != process_rank:
+        if (
+            name not in declared_names
+            or view.part_name != name
+            or view.owner_rank != process_rank
+        ):
             raise ValueError(
                 "Owner-local geometry does not match its declared donor owner."
             )
@@ -434,7 +430,7 @@ def _local_donor_candidates(
                 strict=True,
             )
         )
-        owner_by_id[name] = dict(
+        owner_by_id = dict(
             zip(
                 np.asarray(view.cell_ids, dtype=np.int64).tolist(),
                 np.asarray(view.cell_owner_ranks, dtype=np.int32).tolist(),
@@ -456,19 +452,19 @@ def _local_donor_candidates(
             )
         )
         if (
-            set(status_by_id) != set(owner_by_id[name])
-            or set(support_by_id) != set(owner_by_id[name])
-            or set(ambiguous_by_id) != set(owner_by_id[name])
+            set(status_by_id) != set(owner_by_id)
+            or set(support_by_id) != set(owner_by_id)
+            or set(ambiguous_by_id) != set(owner_by_id)
         ):
             raise ValueError(
                 "Overset blanking/support/ambiguity do not cover compact local cell IDs."
             )
-        active_by_part[name] = {
+        active_by_id = {
             identifier: (
                 status_by_id[identifier] == int(OversetCellStatus.ACTIVE)
                 and not ambiguous_by_id[identifier]
             )
-            for identifier in owner_by_id[name]
+            for identifier in owner_by_id
         }
         locators = []
         for block in view.blocks:
@@ -482,7 +478,7 @@ def _local_donor_candidates(
             )
             search_mask = np.asarray(
                 [
-                    owner_by_id[name][int(identifier)] == process_rank
+                    owner_by_id[int(identifier)] == process_rank
                     for identifier in block_ids
                 ],
                 dtype=np.bool_,
@@ -493,22 +489,118 @@ def _local_donor_candidates(
             )
             active = np.asarray(
                 [
-                    active_by_part[name][int(identifier)] and search_mask[row]
+                    active_by_id[int(identifier)] and search_mask[row]
                     for row, identifier in enumerate(block_ids)
                 ],
                 dtype=np.bool_,
             )
             locators.append(
-                (
+                _DonorBlockSearch(
                     locator,
                     search_mask,
                     active,
                     supported,
                     block.name,
                     _periodic_donor_image_frame(view, block, search_mask),
+                    block_ids,
                 )
             )
         locators_by_part[name] = tuple(locators)
+    return measure_by_part, locators_by_part
+
+
+def _locate_donor_block_images(
+    block: _DonorBlockSearch,
+    donor_name: str,
+    donor_queries: list[int],
+    donor_points: Mapping[int, np.ndarray],
+    /,
+) -> _LocatedDonorImages:
+    locator = block.locator
+    search_mask = block.searchable
+    block_name = block.block_name
+    image_frame = block.image_frame
+    # One bounded location batch per donor block: every query's donor
+    # point with its complete lattice image set, grouped by query.
+    image_rows = [
+        _periodic_donor_images(image_frame, donor_points[index])
+        for index in donor_queries
+    ]
+    image_queries = np.repeat(
+        np.asarray(donor_queries, dtype=np.int64),
+        [rows.shape[0] for rows in image_rows],
+    )
+    images = np.concatenate(image_rows, axis=0)
+    location = locator.locate(images, cell_mask=search_mask)
+    complete = np.asarray(location.candidates_complete, dtype=np.bool_)
+    status = np.asarray(location.status, dtype=np.int32)
+    if not np.all(complete) or not np.all(
+        np.isin(
+            status,
+            (
+                int(CellLocationStatus.LOCATED),
+                int(CellLocationStatus.OUTSIDE),
+            ),
+        )
+    ):
+        # Refusal points are re-indexed from lattice images to receptor queries.
+        refusals = sorted(
+            (
+                CellInverseRefusal(
+                    int(image_queries[refusal.point]),
+                    refusal.cell,
+                    refusal.reason,
+                    refusal.lower,
+                    refusal.upper,
+                    refusal.witness,
+                )
+                for refusal in location.inverse_refusals
+            ),
+            key=lambda refusal: (refusal.point, refusal.cell),
+        )
+        raise CellLocationRefusalError(
+            "Owner-local donor search has incomplete source-bound candidates "
+            f"in donor block {block_name!r} of part {donor_name!r}; refusal "
+            "points index receptor queries and cells the block's local cells.",
+            tuple(refusals),
+        )
+    candidates = np.asarray(location.candidate_cells, dtype=np.int64)
+    references = np.asarray(location.candidate_reference, dtype=np.float64)
+    residuals = np.asarray(location.geometry_residual, dtype=np.float64)
+    if (
+        candidates.ndim != 2
+        or candidates.shape[0] != images.shape[0]
+        or references.ndim != 3
+        or references.shape[:2] != candidates.shape
+        or residuals.shape != (images.shape[0],)
+    ):
+        raise ValueError("Owner-local candidate rows do not match receptor points.")
+    return _LocatedDonorImages(images, image_queries, candidates, references, residuals)
+
+
+def _local_donor_candidates(
+    connectivity: OversetConnectivity,
+    geometries: Mapping[str, OwnerLocalCellGeometry],
+    queries: tuple[tuple[str, int], ...],
+    query_points: Mapping[int, np.ndarray],
+    process_rank: int,
+    /,
+) -> tuple[
+    dict[int, tuple[Any, ...]],
+    dict[int, set[str]],
+    set[int],
+]:
+
+    specs = connectivity.specs
+    spec_by_name = {spec.part_name: spec for spec in specs}
+    part_order = {
+        name: index for index, name in enumerate(connectivity.assembly.global_part_names)
+    }
+    priority_values = sorted({spec.priority for spec in specs}, reverse=True)
+    priority_order = {value: index for index, value in enumerate(priority_values)}
+    measure_by_part, locators_by_part = _prepare_local_donor_search_geometry(
+        connectivity, geometries, spec_by_name, process_rank
+    )
     best: dict[int, tuple[Any, ...]] = {}
     candidate_parts: dict[int, set[str]] = {}
     blocked: set[int] = set()
@@ -531,72 +623,14 @@ def _local_donor_candidates(
             )
             for index in donor_queries
         }
-        for (
-            locator,
-            search_mask,
-            active,
-            supported,
-            block_name,
-            image_frame,
-        ) in locators_by_part[donor_name]:
-            # One bounded location batch per donor block: every query's donor
-            # point with its complete lattice image set, grouped by query.
-            image_rows = [
-                _periodic_donor_images(image_frame, donor_points[index])
-                for index in donor_queries
-            ]
-            image_queries = np.repeat(
-                np.asarray(donor_queries, dtype=np.int64),
-                [rows.shape[0] for rows in image_rows],
+        for block in locators_by_part[donor_name]:
+            images, image_queries, candidates, references, residuals = (
+                _locate_donor_block_images(block, donor_name, donor_queries, donor_points)
             )
-            images = np.concatenate(image_rows, axis=0)
-            location = locator.locate(images, cell_mask=search_mask)
-            complete = np.asarray(location.candidates_complete, dtype=np.bool_)
-            status = np.asarray(location.status, dtype=np.int32)
-            if not np.all(complete) or not np.all(
-                np.isin(
-                    status,
-                    (
-                        int(CellLocationStatus.LOCATED),
-                        int(CellLocationStatus.OUTSIDE),
-                    ),
-                )
-            ):
-                # Refusal points are re-indexed from lattice images to receptor queries.
-                refusals = sorted(
-                    (
-                        CellInverseRefusal(
-                            int(image_queries[refusal.point]),
-                            refusal.cell,
-                            refusal.reason,
-                            refusal.lower,
-                            refusal.upper,
-                            refusal.witness,
-                        )
-                        for refusal in location.inverse_refusals
-                    ),
-                    key=lambda refusal: (refusal.point, refusal.cell),
-                )
-                raise CellLocationRefusalError(
-                    "Owner-local donor search has incomplete source-bound candidates "
-                    f"in donor block {block_name!r} of part {donor_name!r}; refusal "
-                    "points index receptor queries and cells the block's local cells.",
-                    tuple(refusals),
-                )
-            candidates = np.asarray(location.candidate_cells, dtype=np.int64)
-            references = np.asarray(location.candidate_reference, dtype=np.float64)
-            residuals = np.asarray(location.geometry_residual, dtype=np.float64)
-            if (
-                candidates.ndim != 2
-                or candidates.shape[0] != images.shape[0]
-                or references.ndim != 3
-                or references.shape[:2] != candidates.shape
-                or residuals.shape != (images.shape[0],)
-            ):
-                raise ValueError(
-                    "Owner-local candidate rows do not match receptor points."
-                )
-            global_ids = np.asarray(locator.cell_map.cell_global_ids, dtype=np.int64)
+            active = block.active
+            supported = block.supported
+            block_name = block.block_name
+            global_ids = block.cell_ids
             for image, slot in zip(*np.nonzero(candidates >= 0), strict=True):
                 query_index = int(image_queries[image])
                 local_cell_ = int(candidates[image, slot])
@@ -838,16 +872,181 @@ def _collective_candidate_counts(
     return np.sum(presence, axis=-1, dtype=np.int32), blocked_result.astype(np.bool_)
 
 
-def _owner_local_donor_results(
+class _ReceptorPointDiagnostics(NamedTuple):
+    missing_view: str
+    allocation: str
+    remote_error: str
+    collective_error: str
+
+
+_PUBLISH_RECEPTOR_POINTS = _ReceptorPointDiagnostics(
+    "Receptor owner lacks its accepted local source geometry.",
+    "Owner-local receptor query failed allocation.",
+    "another owner lacks a receptor point",
+    "Owner-local receptor query failed collectively: ",
+)
+_VERIFY_RECEPTOR_POINTS = _ReceptorPointDiagnostics(
+    "Receptor owner lacks its local source geometry.",
+    "Owner-local receptor preparation failed allocation.",
+    "another owner lacks a receptor query row",
+    "Owner-local receptor preparation failed collectively: ",
+)
+
+
+class _OwnerSearchEvidence(NamedTuple):
+    local_best: dict[int, tuple[Any, ...]]
+    found: np.ndarray
+    winner_part: np.ndarray
+    winner_cell: np.ndarray
+    winner_rank: np.ndarray
+    winner_measure: np.ndarray
+    winner_residual: np.ndarray
+    candidate_counts: np.ndarray
+    blocked: np.ndarray
+
+
+def _exchange_owned_receptor_points(
+    plan: DistributedHaloPlan,
+    queries: tuple[tuple[str, int], ...],
+    query_owners: tuple[int, ...],
+    geometries: Mapping[str, OwnerLocalCellGeometry],
+    partition_index: int,
+    point_dimension: int,
+    devices: tuple[jax.Device, ...],
+    axis_name: str,
+    diagnostics: _ReceptorPointDiagnostics,
+    /,
+) -> tuple[np.ndarray, dict[int, int]]:
+    capacity = max(1, plan.local_capacity)
+    local_points = np.zeros((capacity, point_dimension), dtype=np.float64)
+    local_ids = np.asarray(plan.local_global_ids, dtype=np.int64)[partition_index]
+    local_valid = np.asarray(plan.local_valid, dtype=np.bool_)[partition_index]
+    local_owned = np.asarray(plan.local_owned, dtype=np.bool_)[partition_index]
+    local_slots = {
+        int(identifier): row
+        for row, (identifier, valid) in enumerate(
+            zip(local_ids, local_valid, strict=True)
+        )
+        if valid
+    }
+    receptor_error: Exception | None = None
+    try:
+        for query_index, ((part_name, receptor_id), owner) in enumerate(
+            zip(queries, query_owners, strict=True)
+        ):
+            if owner != partition_index:
+                continue
+            view = geometries.get(part_name)
+            if view is None:
+                raise ValueError(diagnostics.missing_view)
+            row = local_slots.get(query_index)
+            if row is None or not local_owned[row]:
+                raise ValueError("Receptor owner lacks its owned stable query row.")
+            point = np.asarray(
+                view.point_coordinates(np.asarray((receptor_id,), dtype=np.int64)),
+                dtype=np.float64,
+            )
+            if point.shape != (1, point_dimension) or not np.all(np.isfinite(point)):
+                raise ValueError("Owner-local receptor point is malformed.")
+            local_points[row] = point[0]
+    except MemoryError:
+        receptor_error = MemoryError(diagnostics.allocation)
+    except Exception as error:
+        receptor_error = error
+    if _synchronize_owner_search_failure(receptor_error is not None, devices, axis_name):
+        detail = (
+            str(receptor_error)
+            if receptor_error is not None
+            else diagnostics.remote_error
+        )
+        raise ValueError(diagnostics.collective_error + detail)
+    points = _owner_local_halo_exchange(plan, local_points, devices, axis_name)
+    return points, local_slots
+
+
+def _search_owned_receptor_points(
+    connectivity: OversetConnectivity,
+    geometries: Mapping[str, OwnerLocalCellGeometry],
+    queries: tuple[tuple[str, int], ...],
+    points_by_query: Mapping[int, np.ndarray],
+    query_count: int,
+    partition_index: int,
+    devices: tuple[jax.Device, ...],
+    axis_name: str,
+    /,
+) -> _OwnerSearchEvidence:
+    local_best: dict[int, tuple[Any, ...]] = {}
+    local_candidate_parts: dict[int, set[str]] = {}
+    local_blocked: set[int] = set()
+    search_error: Exception | None = None
+    try:
+        local_best, local_candidate_parts, local_blocked = _local_donor_candidates(
+            connectivity,
+            geometries,
+            queries,
+            points_by_query,
+            partition_index,
+        )
+    except MemoryError:
+        search_error = MemoryError("Owner-local source search failed allocation.")
+    except Exception as error:
+        search_error = error
+    if _synchronize_owner_search_failure(search_error is not None, devices, axis_name):
+        detail = (
+            str(search_error)
+            if search_error is not None
+            else "another owner reported incomplete source-location evidence"
+        )
+        raise ValueError("Owner-local donor search failed collectively: " + detail)
+    (
+        found,
+        winner_part,
+        winner_cell,
+        winner_rank,
+        winner_measure,
+        winner_residual,
+    ) = _collective_candidate_winners(
+        connectivity,
+        local_best,
+        query_count,
+        partition_index,
+        devices,
+        axis_name,
+    )
+    candidate_counts, blocked = _collective_candidate_counts(
+        connectivity,
+        local_candidate_parts,
+        local_blocked,
+        query_count,
+        devices,
+        axis_name,
+    )
+    return _OwnerSearchEvidence(
+        local_best,
+        found,
+        winner_part,
+        winner_cell,
+        winner_rank,
+        winner_measure,
+        winner_residual,
+        candidate_counts,
+        blocked,
+    )
+
+
+def _prepare_owned_donor_publication(
     connectivity: OversetConnectivity,
     geometries: Mapping[str, OwnerLocalCellGeometry],
     execution_group: ExecutionGroup,
     axis_name: str,
     /,
-) -> tuple[Any, ...]:
-    from ._coupling import CouplingSearchStatus
-    from ._overset import OversetConnectivity as Connectivity
-
+) -> tuple[
+    int,
+    tuple[tuple[str, int], ...],
+    DistributedHaloPlan,
+    tuple[int, ...],
+    tuple[tuple[int, ...], ...],
+]:
     devices = execution_group.devices
     group_ranks = execution_group.spec.process_indices
     process_rank = jax.process_index()
@@ -949,159 +1148,28 @@ def _owner_local_donor_results(
         view.require_owner_directory_current(
             execution_group, axis_name=f"{axis_name}_{name}_directory"
         )
-    query_count = len(queries)
-    if not query_count:
-        resolved = Connectivity(
-            connectivity.assembly,
-            connectivity.specs,
-            connectivity.policy,
-            connectivity.blanking,
-            connectivity.receptors,
-            (),
-            connectivity.geometries,
-            epoch=connectivity.epoch,
-            predecessor_id=connectivity.predecessor_id,
-            connectivity_id=canonical_fingerprint(
-                {
-                    "kind": "owner-local-resolved-overset-connectivity",
-                    "preparation": connectivity.connectivity_id,
-                    "receptors": tuple(
-                        item.evidence_id for item in connectivity.receptors
-                    ),
-                }
-            ),
-            global_conflict_count=connectivity.conflict_count,
-            global_ambiguous_count=connectivity.ambiguous_count,
-            donor_search_complete=True,
-        )
-        empty_i32 = np.empty((0,), dtype=np.int32)
-        empty_i64 = np.empty((0,), dtype=np.int64)
-        empty_f64 = np.empty((0,), dtype=np.float64)
-        empty_bool = np.empty((0,), dtype=np.bool_)
-        return (
-            resolved,
-            queries,
-            query_owners,
-            candidate_owners,
-            {},
-            {},
-            empty_bool,
-            empty_i32,
-            empty_i64,
-            empty_i32,
-            empty_f64,
-            empty_f64,
-            empty_i32,
-            empty_bool,
-        )
-    point_dimension = connectivity.assembly.part_manifest[0].ambient_dimension
-    capacity = max(1, plan.local_capacity)
-    local_points = np.zeros((capacity, point_dimension), dtype=np.float64)
-    local_ids = np.asarray(plan.local_global_ids, dtype=np.int64)[partition_index]
-    local_valid = np.asarray(plan.local_valid, dtype=np.bool_)[partition_index]
-    local_owned = np.asarray(plan.local_owned, dtype=np.bool_)[partition_index]
-    local_slots = {
-        int(identifier): row
-        for row, (identifier, valid) in enumerate(
-            zip(local_ids, local_valid, strict=True)
-        )
-        if valid
-    }
-    receptor_error: Exception | None = None
-    try:
-        for query_index, ((part_name, receptor_id), owner) in enumerate(
-            zip(queries, query_owners, strict=True)
-        ):
-            if owner != partition_index:
-                continue
-            view = geometries.get(part_name)
-            if view is None:
-                raise ValueError(
-                    "Receptor owner lacks its accepted local source geometry."
-                )
-            row = local_slots.get(query_index)
-            if row is None or not local_owned[row]:
-                raise ValueError("Receptor owner lacks its owned stable query row.")
-            point = np.asarray(
-                view.point_coordinates(np.asarray((receptor_id,), dtype=np.int64)),
-                dtype=np.float64,
-            )
-            if point.shape != (1, point_dimension) or not np.all(np.isfinite(point)):
-                raise ValueError("Owner-local receptor point is malformed.")
-            local_points[row] = point[0]
-    except MemoryError:
-        receptor_error = MemoryError("Owner-local receptor query failed allocation.")
-    except Exception as error:
-        receptor_error = error
-    if _synchronize_owner_search_failure(receptor_error is not None, devices, axis_name):
-        detail = (
-            str(receptor_error)
-            if receptor_error is not None
-            else "another owner lacks a receptor point"
-        )
-        raise ValueError("Owner-local receptor query failed collectively: " + detail)
-    points = _owner_local_halo_exchange(plan, local_points, devices, axis_name)
-    # Candidate tokens only create the owner-to-candidate halo routes; each
-    # candidate reads the query point from the query entity row itself, which is
-    # owned on the query owner and a received halo copy everywhere else.
-    points_by_query = {
-        query_index: points[local_slots[query_index]]
-        for query_index in range(query_count)
-        if partition_index in candidate_owners[query_index] and query_index in local_slots
-    }
-    point_error = (
-        None
-        if len(points_by_query) == query_count
-        else ValueError("Owner-local query exchange omitted a candidate owner.")
-    )
-    if _synchronize_owner_search_failure(point_error is not None, devices, axis_name):
-        raise ValueError("Owner-local query exchange failed collectively.")
-    local_best: dict[int, tuple[Any, ...]] = {}
-    local_candidate_parts: dict[int, set[str]] = {}
-    local_blocked: set[int] = set()
-    search_error: Exception | None = None
-    try:
-        local_best, local_candidate_parts, local_blocked = _local_donor_candidates(
-            connectivity,
-            geometries,
-            queries,
-            points_by_query,
-            partition_index,
-        )
-    except MemoryError:
-        search_error = MemoryError("Owner-local source search failed allocation.")
-    except Exception as error:
-        search_error = error
-    if _synchronize_owner_search_failure(search_error is not None, devices, axis_name):
-        detail = (
-            str(search_error)
-            if search_error is not None
-            else "another owner reported incomplete source-location evidence"
-        )
-        raise ValueError("Owner-local donor search failed collectively: " + detail)
+    return partition_index, queries, plan, query_owners, candidate_owners
+
+
+def _publish_owner_local_receptors(
+    connectivity: OversetConnectivity,
+    queries: tuple[tuple[str, int], ...],
+    search: _OwnerSearchEvidence,
+    /,
+) -> OversetConnectivity:
+    from ._coupling import CouplingSearchStatus
+
     (
+        _,
         found,
         winner_part,
         winner_cell,
-        winner_rank,
+        _,
         winner_measure,
         winner_residual,
-    ) = _collective_candidate_winners(
-        connectivity,
-        local_best,
-        query_count,
-        partition_index,
-        devices,
-        axis_name,
-    )
-    candidate_counts, blocked = _collective_candidate_counts(
-        connectivity,
-        local_candidate_parts,
-        local_blocked,
-        query_count,
-        devices,
-        axis_name,
-    )
+        candidate_counts,
+        blocked,
+    ) = search
     status = np.where(
         found,
         int(CouplingSearchStatus.FOUND),
@@ -1154,13 +1222,20 @@ def _owner_local_donor_results(
                 donor_refusals=(),
             )
         )
-    resolved_receptors_tuple = tuple(resolved_receptors)
-    resolved = Connectivity(
+    return _resolved_owner_local_connectivity(connectivity, tuple(resolved_receptors))
+
+
+def _resolved_owner_local_connectivity(
+    connectivity: OversetConnectivity,
+    receptors: tuple[OversetReceptorEvidence, ...],
+    /,
+) -> OversetConnectivity:
+    return OversetConnectivity(
         connectivity.assembly,
         connectivity.specs,
         connectivity.policy,
         connectivity.blanking,
-        resolved_receptors_tuple,
+        receptors,
         (),
         connectivity.geometries,
         epoch=connectivity.epoch,
@@ -1169,42 +1244,28 @@ def _owner_local_donor_results(
             {
                 "kind": "owner-local-resolved-overset-connectivity",
                 "preparation": connectivity.connectivity_id,
-                "receptors": tuple(item.evidence_id for item in resolved_receptors_tuple),
+                "receptors": tuple(item.evidence_id for item in receptors),
             }
         ),
         global_conflict_count=connectivity.conflict_count,
         global_ambiguous_count=connectivity.ambiguous_count,
         donor_search_complete=True,
     )
-    return (
-        resolved,
-        queries,
-        query_owners,
-        candidate_owners,
-        points_by_query,
-        local_best,
-        found,
-        winner_part,
-        winner_cell,
-        winner_rank,
-        winner_measure,
-        winner_residual,
-        candidate_counts,
-        blocked,
-    )
 
 
-def _validate_local_donor_search(
+def _prepare_owned_donor_validation(
     transfer: PreparedOversetFieldTransfer,
     geometries: Mapping[str, OwnerLocalCellGeometry],
     execution_group: ExecutionGroup,
-    process_rank: int,
     partition_index: int,
-    /,
-    *,
     axis_name: str,
-) -> None:
-    """Collectively search only owner-local geometry and validate winner metadata."""
+    /,
+) -> tuple[
+    tuple[tuple[str, int], ...],
+    DistributedHaloPlan,
+    tuple[int, ...],
+    tuple[tuple[int, ...], ...],
+]:
     specs = transfer.connectivity.specs
     spec_by_name = {spec.part_name: spec for spec in specs}
     group_ranks = execution_group.spec.process_indices
@@ -1214,7 +1275,6 @@ def _validate_local_donor_search(
     plan: DistributedHaloPlan | None = None
     query_owners: tuple[int, ...] = ()
     candidate_owners: tuple[tuple[int, ...], ...] = ()
-    points_by_query: dict[int, np.ndarray] = {}
     try:
         expected_local_names = {
             part.name for part in transfer.connectivity.assembly.parts
@@ -1252,122 +1312,27 @@ def _validate_local_donor_search(
         raise ValueError("Owner-local source metadata failed collectively: " + detail)
     if local_error is not None or plan is None:
         raise ValueError("Owner-local source metadata failed collectively.")
-    if not queries:
-        return
-    query_count = len(queries)
-    point_dimension = transfer.connectivity.assembly.part_manifest[0].ambient_dimension
-    capacity = max(1, plan.local_capacity)
-    local_points = np.zeros((capacity, point_dimension), dtype=np.float64)
-    local_ids = np.asarray(plan.local_global_ids, dtype=np.int64)[partition_index]
-    local_valid = np.asarray(plan.local_valid, dtype=np.bool_)[partition_index]
-    local_owned = np.asarray(plan.local_owned, dtype=np.bool_)[partition_index]
-    local_slots = {
-        int(identifier): row
-        for row, (identifier, valid) in enumerate(
-            zip(local_ids, local_valid, strict=True)
-        )
-        if valid
-    }
-    receptor_views_error: Exception | None = None
-    try:
-        for query_index, ((part_name, receptor_id), owner) in enumerate(
-            zip(queries, query_owners, strict=True)
-        ):
-            if owner != partition_index:
-                continue
-            view = geometries.get(part_name)
-            if view is None:
-                raise ValueError("Receptor owner lacks its local source geometry.")
-            row = local_slots.get(query_index)
-            if row is None or not local_owned[row]:
-                raise ValueError("Receptor owner lacks its owned stable query row.")
-            point = np.asarray(
-                view.point_coordinates(np.asarray((receptor_id,), dtype=np.int64)),
-                dtype=np.float64,
-            )
-            if point.shape != (1, point_dimension) or not np.all(np.isfinite(point)):
-                raise ValueError("Owner-local receptor point is malformed.")
-            local_points[row] = point[0]
-    except MemoryError:
-        receptor_views_error = MemoryError(
-            "Owner-local receptor preparation failed allocation."
-        )
-    except Exception as error:
-        receptor_views_error = error
-    if _synchronize_owner_search_failure(
-        receptor_views_error is not None, execution_group.devices, axis_name
-    ):
-        detail = (
-            str(receptor_views_error)
-            if receptor_views_error is not None
-            else "another owner lacks a receptor query row"
-        )
-        raise ValueError(
-            "Owner-local receptor preparation failed collectively: " + detail
-        )
-    points = _owner_local_halo_exchange(
-        plan, local_points, execution_group.devices, axis_name
-    )
-    local_query_indices = tuple(
-        index
-        for index, owners in enumerate(candidate_owners)
-        if partition_index in owners
-    )
-    points_by_query: dict[int, np.ndarray] = {}
-    for query_index in local_query_indices:
-        row = local_slots.get(query_index)
-        if row is not None:
-            points_by_query[query_index] = points[row]
-    point_error = (
-        None
-        if set(points_by_query) == set(local_query_indices)
-        else ValueError("Owner-local query exchange omitted a candidate owner.")
-    )
-    if _synchronize_owner_search_failure(
-        point_error is not None, execution_group.devices, axis_name
-    ):
-        raise ValueError("Owner-local query exchange failed collectively.")
-    local_best: dict[int, tuple[Any, ...]] = {}
-    search_error: Exception | None = None
-    try:
-        local_best, local_candidate_parts, local_blocked = _local_donor_candidates(
-            transfer.connectivity,
-            geometries,
-            queries,
-            points_by_query,
-            partition_index,
-        )
-    except MemoryError:
-        search_error = MemoryError("Owner-local source search failed allocation.")
-    except Exception as error:
-        search_error = error
-    if _synchronize_owner_search_failure(
-        search_error is not None, execution_group.devices, axis_name
-    ):
-        detail = (
-            str(search_error)
-            if search_error is not None
-            else "another owner reported incomplete source-location evidence"
-        )
-        raise ValueError("Owner-local donor search failed collectively: " + detail)
-    found, winner_part, winner_cell, winner_rank, winner_measure, winner_residual = (
-        _collective_candidate_winners(
-            transfer.connectivity,
-            local_best,
-            query_count,
-            partition_index,
-            execution_group.devices,
-            axis_name,
-        )
-    )
-    candidate_counts, _blocked = _collective_candidate_counts(
-        transfer.connectivity,
-        local_candidate_parts,
-        local_blocked,
-        query_count,
-        execution_group.devices,
-        axis_name,
-    )
+    return queries, plan, query_owners, candidate_owners
+
+
+def _require_published_donor_winners(
+    transfer: PreparedOversetFieldTransfer,
+    queries: tuple[tuple[str, int], ...],
+    search: _OwnerSearchEvidence,
+    /,
+) -> None:
+    specs = transfer.connectivity.specs
+    (
+        _,
+        found,
+        winner_part,
+        winner_cell,
+        winner_rank,
+        winner_measure,
+        winner_residual,
+        candidate_counts,
+        _,
+    ) = search
     evidence_by_key: dict[tuple[str, int], tuple[int, float, float]] = {}
     for evidence in transfer.receptors:
         for receptor_id, candidates, measure, residual in zip(
@@ -1433,6 +1398,156 @@ def _validate_local_donor_search(
             raise ValueError(
                 "Owner-local candidate evidence differs from registered connectivity."
             )
+
+
+def _owner_local_donor_results(
+    connectivity: OversetConnectivity,
+    geometries: Mapping[str, OwnerLocalCellGeometry],
+    execution_group: ExecutionGroup,
+    axis_name: str,
+    /,
+) -> tuple[Any, ...]:
+    devices = execution_group.devices
+    partition_index, queries, plan, query_owners, candidate_owners = (
+        _prepare_owned_donor_publication(
+            connectivity, geometries, execution_group, axis_name
+        )
+    )
+    query_count = len(queries)
+    if not query_count:
+        resolved = _resolved_owner_local_connectivity(
+            connectivity, connectivity.receptors
+        )
+        empty_i32 = np.empty((0,), dtype=np.int32)
+        empty_i64 = np.empty((0,), dtype=np.int64)
+        empty_f64 = np.empty((0,), dtype=np.float64)
+        empty_bool = np.empty((0,), dtype=np.bool_)
+        return (
+            resolved,
+            queries,
+            query_owners,
+            candidate_owners,
+            {},
+            {},
+            empty_bool,
+            empty_i32,
+            empty_i64,
+            empty_i32,
+            empty_f64,
+            empty_f64,
+            empty_i32,
+            empty_bool,
+        )
+    points, local_slots = _exchange_owned_receptor_points(
+        plan,
+        queries,
+        query_owners,
+        geometries,
+        partition_index,
+        connectivity.assembly.part_manifest[0].ambient_dimension,
+        devices,
+        axis_name,
+        _PUBLISH_RECEPTOR_POINTS,
+    )
+    # Candidate tokens only create the owner-to-candidate halo routes; each
+    # candidate reads the query point from the query entity row itself, which is
+    # owned on the query owner and a received halo copy everywhere else.
+    points_by_query = {
+        query_index: points[local_slots[query_index]]
+        for query_index in range(query_count)
+        if partition_index in candidate_owners[query_index] and query_index in local_slots
+    }
+    point_error = (
+        None
+        if len(points_by_query) == query_count
+        else ValueError("Owner-local query exchange omitted a candidate owner.")
+    )
+    if _synchronize_owner_search_failure(point_error is not None, devices, axis_name):
+        raise ValueError("Owner-local query exchange failed collectively.")
+    search = _search_owned_receptor_points(
+        connectivity,
+        geometries,
+        queries,
+        points_by_query,
+        query_count,
+        partition_index,
+        devices,
+        axis_name,
+    )
+    resolved = _publish_owner_local_receptors(connectivity, queries, search)
+    return (
+        resolved,
+        queries,
+        query_owners,
+        candidate_owners,
+        points_by_query,
+        *search,
+    )
+
+
+def _validate_local_donor_search(
+    transfer: PreparedOversetFieldTransfer,
+    geometries: Mapping[str, OwnerLocalCellGeometry],
+    execution_group: ExecutionGroup,
+    process_rank: int,
+    partition_index: int,
+    /,
+    *,
+    axis_name: str,
+) -> None:
+    """Collectively search only owner-local geometry and validate winner metadata."""
+    del process_rank
+    queries, plan, query_owners, candidate_owners = _prepare_owned_donor_validation(
+        transfer,
+        geometries,
+        execution_group,
+        partition_index,
+        axis_name,
+    )
+    if not queries:
+        return
+    query_count = len(queries)
+    points, local_slots = _exchange_owned_receptor_points(
+        plan,
+        queries,
+        query_owners,
+        geometries,
+        partition_index,
+        transfer.connectivity.assembly.part_manifest[0].ambient_dimension,
+        execution_group.devices,
+        axis_name,
+        _VERIFY_RECEPTOR_POINTS,
+    )
+    local_query_indices = tuple(
+        index
+        for index, owners in enumerate(candidate_owners)
+        if partition_index in owners
+    )
+    points_by_query: dict[int, np.ndarray] = {}
+    for query_index in local_query_indices:
+        row = local_slots.get(query_index)
+        if row is not None:
+            points_by_query[query_index] = points[row]
+    point_error = (
+        None
+        if set(points_by_query) == set(local_query_indices)
+        else ValueError("Owner-local query exchange omitted a candidate owner.")
+    )
+    if _synchronize_owner_search_failure(
+        point_error is not None, execution_group.devices, axis_name
+    ):
+        raise ValueError("Owner-local query exchange failed collectively.")
+    search = _search_owned_receptor_points(
+        transfer.connectivity,
+        geometries,
+        queries,
+        points_by_query,
+        query_count,
+        partition_index,
+        execution_group.devices,
+        axis_name,
+    )
+    _require_published_donor_winners(transfer, queries, search)
 
 
 @eqx.filter_jit
@@ -2803,6 +2918,500 @@ def _owner_local_field_exchange_state(
     )
 
 
+def _admit_replicated_overset_metadata(
+    transfer: PreparedOversetFieldTransfer,
+    coefficient_ids: Mapping[str, ConvertibleToArray],
+    execution_group: ExecutionGroup,
+    owner_local_geometry: Mapping[str, OwnerLocalCellGeometry],
+    axis_name: str,
+    /,
+) -> tuple[
+    tuple[jax.Device, ...],
+    int,
+    int,
+    str,
+    dict[str, int],
+    dict[int, int],
+    dict[str, int],
+    int,
+    dict[str, np.ndarray],
+    dict[str, tuple[int, ...]],
+]:
+    """Agree on the registered ranks and exact coefficient metadata collectively."""
+    devices = execution_group.devices
+    parts = len(devices)
+    process_rank = jax.process_index()
+    group_ranks = execution_group.spec.process_indices
+    axis = str(axis_name).strip()
+    if (
+        len(devices) != len(group_ranks)
+        or tuple(device.process_index for device in devices) != group_ranks
+        or not execution_group.is_member
+    ):
+        raise ValueError(
+            "Overset owner exchange requires one group device per registered owner process."
+        )
+    owner_by_name = {
+        spec.part_name: spec.owner_rank for spec in transfer.connectivity.specs
+    }
+    receptor_owners = tuple(
+        int(owner)
+        for evidence in transfer.receptors
+        for owner in np.asarray(evidence.owner_ranks, dtype=np.int32)
+    )
+    local_group_error: Exception | None = None
+    if not axis:
+        local_group_error = ValueError("axis_name must be non-empty.")
+    elif any(
+        not isinstance(view, OwnerLocalCellGeometry)
+        for view in owner_local_geometry.values()
+    ):
+        local_group_error = TypeError(
+            "owner_local_geometry must contain canonical source-bound views."
+        )
+    else:
+        local_cell_owners = {
+            int(rank)
+            for view in owner_local_geometry.values()
+            for rank in np.asarray(view.cell_owner_ranks, dtype=np.int32)
+        }
+        registered_owners = (
+            set(owner_by_name.values()) | set(receptor_owners) | local_cell_owners
+        )
+        if any(
+            owner < 0 or owner >= jax.process_count() for owner in registered_owners
+        ) or not registered_owners.issubset(set(group_ranks)):
+            local_group_error = ValueError(
+                "Execution group omits a declared part, receptor, or local-cell owner."
+            )
+    if _synchronize_owner_search_failure(
+        local_group_error is not None, devices, "overset_preflight"
+    ):
+        detail = (
+            str(local_group_error)
+            if local_group_error is not None
+            else "another process has an invalid owner-group contract"
+        )
+        raise ValueError("Overset owner-group validation failed collectively: " + detail)
+    partition_by_rank = {process: part for part, process in enumerate(group_ranks)}
+    owner_partition_by_name = {
+        name: partition_by_rank[owner] for name, owner in owner_by_name.items()
+    }
+    partition_index = partition_by_rank[process_rank]
+    id_banks: dict[str, np.ndarray] = {}
+    coefficient_shapes = dict(
+        zip(transfer.donor_names, transfer.coefficient_shapes, strict=True)
+    )
+    local_metadata_error: Exception | None = None
+    local_memory_error = False
+    try:
+        if set(coefficient_ids) != set(transfer.donor_names):
+            raise ValueError(
+                "Stable coefficient IDs must name every field used by this transfer."
+            )
+        for name in transfer.donor_names:
+            raw = np.asarray(coefficient_ids[name])
+            if (
+                raw.shape != (coefficient_shapes[name][0],)
+                or raw.dtype.kind not in "iu"
+                or np.any(raw < 0)
+                or np.unique(raw).size != raw.size
+                or raw.size
+                and int(np.max(raw)) > np.iinfo(np.int64).max
+            ):
+                raise ValueError(
+                    "Stable coefficient IDs must provide one unique nonnegative int64 ID per field coefficient row."
+                )
+            id_banks[name] = raw.astype(np.int64)
+    except MemoryError:
+        local_memory_error = True
+    except Exception as error:
+        local_metadata_error = error
+    if _synchronize_owner_search_failure(
+        local_memory_error, devices, "overset_preflight"
+    ):
+        raise MemoryError(
+            "Overset coefficient preparation failed allocation collectively."
+        )
+    if _synchronize_owner_search_failure(
+        local_metadata_error is not None, devices, "overset_preflight"
+    ):
+        detail = (
+            str(local_metadata_error)
+            if local_metadata_error is not None
+            else "another owner supplied invalid coefficient IDs"
+        )
+        raise ValueError("Overset coefficient metadata failed collectively: " + detail)
+    metadata_id = canonical_fingerprint(
+        {
+            "kind": "owner-local-overset-metadata",
+            "transfer": transfer.transfer_id,
+            "connectivity": transfer.connectivity.connectivity_id,
+            "donors": transfer.donor_names,
+            "coefficient_shapes": transfer.coefficient_shapes,
+            "value_shape": transfer.value_shape,
+            "owners": tuple(sorted(owner_by_name.items())),
+            "processes": group_ranks,
+            "mesh_axes": execution_group.spec.mesh_axes,
+            "axis": axis,
+            "coefficient_ids": tuple(
+                (name, id_banks[name]) for name in transfer.donor_names
+            ),
+        }
+    )
+    if _owner_metadata_mismatch(metadata_id, devices):
+        raise ValueError(
+            "Overset owner metadata differ across execution-group processes."
+        )
+    return (
+        devices,
+        parts,
+        process_rank,
+        axis,
+        owner_by_name,
+        partition_by_rank,
+        owner_partition_by_name,
+        partition_index,
+        id_banks,
+        coefficient_shapes,
+    )
+
+
+def _resolve_replicated_overset_scalar_routes(
+    transfer: PreparedOversetFieldTransfer,
+    id_banks: dict[str, np.ndarray],
+    coefficient_shapes: dict[str, tuple[int, ...]],
+    coefficient_rows: dict[tuple[str, int, int], int],
+    output_entity_rows: dict[tuple[str, int, int], int],
+    value_components: int,
+    /,
+) -> tuple[dict[int, tuple[tuple[int, float], ...]], set[tuple[int, int]]]:
+    """Bind each receptor scalar to one nonempty stable donor action."""
+    route_table: dict[int, tuple[tuple[int, float], ...]] = {}
+    adjacency: set[tuple[int, int]] = set()
+    for route in transfer.routes:
+        packet = route.packet
+        stencil = _scalar_stencil(route.query, route.coupling)
+        indices = np.asarray(stencil.indices, dtype=np.int64)
+        weights = np.asarray(stencil.weights, dtype=np.float64)
+        valid = np.asarray(stencil.valid, dtype=np.bool_)
+        if indices.shape != weights.shape or valid.shape != indices.shape:
+            raise ValueError(
+                "Overset scalar routes have incompatible CSR stencil arrays."
+            )
+        if indices.shape[0] != packet.receptor_ids.size * value_components:
+            raise ValueError(
+                "Overset query outputs do not align with packet receptor IDs."
+            )
+        field_ids = id_banks[packet.donor_part]
+        source_components = prod(coefficient_shapes[packet.donor_part][1:])
+        for point, receptor_id in enumerate(
+            np.asarray(packet.receptor_ids, dtype=np.int64)
+        ):
+            for component in range(value_components):
+                row = point * value_components + component
+                output_key = (packet.receptor_part, int(receptor_id), component)
+                output_global = output_entity_rows[output_key]
+                if output_global in route_table:
+                    raise ValueError(
+                        "Overset receptor scalar has more than one owner route."
+                    )
+                support = []
+                for column in np.flatnonzero(valid[row]):
+                    coefficient_row = int(indices[row, column])
+                    if coefficient_row < 0 or coefficient_row >= prod(
+                        coefficient_shapes[packet.donor_part]
+                    ):
+                        raise ValueError(
+                            "Overset query requests an absent flattened coefficient row."
+                        )
+                    source_row, source_component = divmod(
+                        coefficient_row, source_components
+                    )
+                    coefficient_global = coefficient_rows[
+                        packet.donor_part,
+                        int(field_ids[source_row]),
+                        source_component,
+                    ]
+                    weight = float(weights[row, column])
+                    support.append((coefficient_global, weight))
+                    adjacency.add((coefficient_global, output_global))
+                if not support:
+                    raise ValueError(
+                        "Every overset receptor scalar requires a nonempty donor action."
+                    )
+                route_table[output_global] = tuple(support)
+    return route_table, adjacency
+
+
+def _index_replicated_overset_entities(
+    transfer: PreparedOversetFieldTransfer,
+    id_banks: dict[str, np.ndarray],
+    coefficient_shapes: dict[str, tuple[int, ...]],
+    owner_partition_by_name: dict[str, int],
+    partition_by_rank: dict[int, int],
+    /,
+) -> tuple[
+    list[tuple[str, str, int, int]],
+    list[int],
+    dict[str, tuple[int, ...]],
+    dict[tuple[str, int, int], int],
+    dict[int, tuple[tuple[int, float], ...]],
+    set[tuple[int, int]],
+    int,
+]:
+    """Build stable coefficient and receptor rows before packing the sparse halo."""
+    entity_keys: list[tuple[str, str, int, int]] = []
+    entity_owners: list[int] = []
+    coefficient_rows: dict[tuple[str, int, int], int] = {}
+    field_entity_rows: dict[str, tuple[int, ...]] = {}
+    for name in transfer.donor_names:
+        ids = id_banks[name]
+        owner = owner_partition_by_name[name]
+        rows = []
+        component_count = prod(coefficient_shapes[name][1:])
+        for identifier in sorted(int(value) for value in ids):
+            for component in range(component_count):
+                global_row = len(entity_keys)
+                entity_keys.append(("coefficient", name, identifier, component))
+                entity_owners.append(owner)
+                coefficient_rows[name, identifier, component] = global_row
+        rows.extend(
+            coefficient_rows[name, int(value), component]
+            for value in ids
+            for component in range(component_count)
+        )
+        field_entity_rows[name] = tuple(rows)
+    value_components = prod(transfer.value_shape)
+    if value_components < 1:
+        raise ValueError("Overset field outputs require at least one scalar component.")
+    receptor_keys: list[tuple[str, int, int]] = []
+    for evidence in transfer.receptors:
+        ids = np.asarray(evidence.receptor_ids, dtype=np.int64)
+        receptor_owners = np.asarray(evidence.owner_ranks, dtype=np.int32)
+        if receptor_owners.shape != ids.shape:
+            raise ValueError("Receptor owner ranks do not align with stable IDs.")
+        for identifier, owner_rank in zip(ids, receptor_owners, strict=True):
+            owner = partition_by_rank[int(owner_rank)]
+            for component in range(value_components):
+                receptor_keys.append((evidence.part_name, int(identifier), component))
+                entity_keys.append(
+                    ("receptor", evidence.part_name, int(identifier), component)
+                )
+                entity_owners.append(owner)
+    output_entity_rows = {
+        key: len(entity_keys) - len(receptor_keys) + index
+        for index, key in enumerate(receptor_keys)
+    }
+    route_table, adjacency = _resolve_replicated_overset_scalar_routes(
+        transfer,
+        id_banks,
+        coefficient_shapes,
+        coefficient_rows,
+        output_entity_rows,
+        value_components,
+    )
+    if len(route_table) != len(receptor_keys):
+        raise ValueError(
+            "Every receptor scalar must have exactly one owner-local field action."
+        )
+    if len(entity_keys) > np.iinfo(np.int32).max:
+        raise ValueError(
+            "Owner-local overset relation exceeds the canonical int32 local-index domain."
+        )
+    return (
+        entity_keys,
+        entity_owners,
+        field_entity_rows,
+        output_entity_rows,
+        route_table,
+        adjacency,
+        value_components,
+    )
+
+
+def _pack_replicated_overset_halo(
+    entity_keys: list[tuple[str, str, int, int]],
+    entity_owners: list[int],
+    route_table: dict[int, tuple[tuple[int, float], ...]],
+    adjacency: set[tuple[int, int]],
+    parts: int,
+    /,
+) -> tuple[
+    DistributedHaloPlan,
+    list[dict[int, int]],
+    int,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
+    """Lower globally indexed receptor supports into each partition's halo rows."""
+    owners = np.asarray(entity_owners, dtype=np.int32)
+    adjacency_rows = np.asarray(sorted(adjacency), dtype=np.int32).reshape((-1, 2))
+    halo = DistributedHaloPlan(owners, adjacency_rows, parts)
+    local_ids = np.asarray(halo.local_global_ids, dtype=np.int64)
+    local_valid = np.asarray(halo.local_valid, dtype=np.bool_)
+    local_lookups: list[dict[int, int]] = []
+    for part in range(parts):
+        local_lookups.append(
+            {
+                int(global_id): row
+                for row, global_id in enumerate(local_ids[part])
+                if local_valid[part, row]
+            }
+        )
+    outputs_by_part = [
+        [
+            index
+            for index, owner in enumerate(owners)
+            if owner == part and entity_keys[index][0] == "receptor"
+        ]
+        for part in range(parts)
+    ]
+    output_capacity = max(1, max((len(rows) for rows in outputs_by_part), default=0))
+    route_width = max(
+        1,
+        max(
+            (len(route_table[index]) for rows in outputs_by_part for index in rows),
+            default=0,
+        ),
+    )
+    if route_table and (not any(outputs_by_part) or not any(route_table.values())):
+        raise ValueError(
+            "Owner-local overset exchange lacks receptor routes or donor support."
+        )
+    route_indices = np.zeros((parts, output_capacity, route_width), dtype=np.int32)
+    route_weights = np.zeros((parts, output_capacity, route_width), dtype=np.float64)
+    route_valid = np.zeros(route_indices.shape, dtype=np.bool_)
+    output_local_indices = np.zeros((parts, output_capacity), dtype=np.int32)
+    output_valid = np.zeros(output_local_indices.shape, dtype=np.bool_)
+    for part, output_rows in enumerate(outputs_by_part):
+        for slot, output_global in enumerate(output_rows):
+            output_local = local_lookups[part].get(output_global)
+            if output_local is None:
+                raise ValueError("Receptor owner lacks its local output scalar row.")
+            output_local_indices[part, slot] = output_local
+            output_valid[part, slot] = True
+            for column, (coefficient_global, weight) in enumerate(
+                route_table[output_global]
+            ):
+                row = local_lookups[part].get(coefficient_global)
+                if row is None:
+                    raise ValueError(
+                        "Receptor owner lacks a requested donor coefficient halo row."
+                    )
+                route_indices[part, slot, column] = row
+                route_weights[part, slot, column] = weight
+                route_valid[part, slot, column] = True
+    return (
+        halo,
+        local_lookups,
+        output_capacity,
+        adjacency_rows,
+        route_indices,
+        route_weights,
+        route_valid,
+        output_local_indices,
+        output_valid,
+    )
+
+
+def _require_replicated_overset_local_layouts(
+    transfer: PreparedOversetFieldTransfer,
+    owner_by_name: dict[str, int],
+    field_entity_rows: dict[str, tuple[int, ...]],
+    output_entity_rows: dict[tuple[str, int, int], int],
+    local_lookups: list[dict[int, int]],
+    halo: DistributedHaloPlan,
+    value_components: int,
+    process_rank: int,
+    partition_index: int,
+    owner_local_geometry: Mapping[str, OwnerLocalCellGeometry],
+    execution_group: ExecutionGroup,
+    devices: tuple[jax.Device, ...],
+    axis: str,
+    /,
+) -> tuple[
+    tuple[tuple[str, int], ...],
+    list[_LocalLayout],
+    list[_LocalLayout],
+    list[tuple[str, tuple[int, ...]]],
+]:
+    """Prove the local donor and receptor layouts and synchronize searched refusals."""
+    owner_specs = tuple((name, owner_by_name[name]) for name in transfer.donor_names)
+    donor_layouts = []
+    receptor_layouts = []
+    local_search_error: Exception | None = None
+    local_memory_error = False
+    try:
+        for name, owner in owner_specs:
+            if owner != process_rank:
+                continue
+            field_index = transfer.donor_names.index(name)
+            shape = transfer.coefficient_shapes[field_index]
+            local_rows = tuple(
+                local_lookups[partition_index][global_row]
+                for global_row in field_entity_rows[name]
+            )
+            if any(
+                not bool(np.asarray(halo.local_owned)[partition_index, row])
+                for row in local_rows
+            ):
+                raise ValueError(
+                    "Donor field coefficients are not owned by their declared process."
+                )
+            donor_layouts.append((name, shape, local_rows))
+        receptor_global_ids = []
+        for evidence in transfer.receptors:
+            ids_all = np.asarray(evidence.receptor_ids, dtype=np.int64)
+            owner_ranks = np.asarray(evidence.owner_ranks, dtype=np.int32)
+            ids = tuple(
+                int(identifier)
+                for identifier, owner_rank in zip(ids_all, owner_ranks, strict=True)
+                if int(owner_rank) == process_rank
+            )
+            if not ids:
+                continue
+            rows = tuple(
+                local_lookups[partition_index][
+                    output_entity_rows[(evidence.part_name, identifier, component)]
+                ]
+                for identifier in ids
+                for component in range(value_components)
+            )
+            receptor_layouts.append(
+                (evidence.part_name, (len(ids), *transfer.value_shape), rows)
+            )
+            receptor_global_ids.append((evidence.part_name, ids))
+        _validate_local_donor_search(
+            transfer,
+            owner_local_geometry,
+            execution_group,
+            process_rank,
+            partition_index,
+            axis_name=axis,
+        )
+    except MemoryError:
+        local_memory_error = True
+    except Exception as error:
+        local_search_error = error
+    if _synchronize_owner_search_failure(local_memory_error, devices, axis):
+        raise MemoryError(
+            "Owner-local overset preparation failed allocation collectively."
+        )
+    if _synchronize_owner_search_failure(local_search_error is not None, devices, axis):
+        detail = (
+            str(local_search_error)
+            if local_search_error is not None
+            else "another owner reported incomplete source-location evidence"
+        )
+        raise ValueError("Owner-local overset search failed collectively: " + detail)
+    return owner_specs, donor_layouts, receptor_layouts, receptor_global_ids
+
+
 @final
 class PreparedOwnerLocalOversetExchange(StrictModule, NonTrainableState):
     """Collective owner-local interpolation using canonical halo and transpose routes.
@@ -2876,369 +3485,65 @@ class PreparedOwnerLocalOversetExchange(StrictModule, NonTrainableState):
                 axis_name=axis_name,
             )
             return
-        devices = execution_group.devices
-        parts = len(devices)
-        process_rank = jax.process_index()
-        group_ranks = execution_group.spec.process_indices
-        axis = str(axis_name).strip()
-        if (
-            len(devices) != len(group_ranks)
-            or tuple(device.process_index for device in devices) != group_ranks
-            or not execution_group.is_member
-        ):
-            raise ValueError(
-                "Overset owner exchange requires one group device per registered owner process."
-            )
-        owner_by_name = {
-            spec.part_name: spec.owner_rank for spec in transfer.connectivity.specs
-        }
-        receptor_owners = tuple(
-            int(owner)
-            for evidence in transfer.receptors
-            for owner in np.asarray(evidence.owner_ranks, dtype=np.int32)
+        (
+            devices,
+            parts,
+            process_rank,
+            axis,
+            owner_by_name,
+            partition_by_rank,
+            owner_partition_by_name,
+            partition_index,
+            id_banks,
+            coefficient_shapes,
+        ) = _admit_replicated_overset_metadata(
+            transfer, coefficient_ids, execution_group, owner_local_geometry, axis_name
         )
-        local_group_error: Exception | None = None
-        if not axis:
-            local_group_error = ValueError("axis_name must be non-empty.")
-        elif any(
-            not isinstance(view, OwnerLocalCellGeometry)
-            for view in owner_local_geometry.values()
-        ):
-            local_group_error = TypeError(
-                "owner_local_geometry must contain canonical source-bound views."
-            )
-        else:
-            local_cell_owners = {
-                int(rank)
-                for view in owner_local_geometry.values()
-                for rank in np.asarray(view.cell_owner_ranks, dtype=np.int32)
-            }
-            registered_owners = (
-                set(owner_by_name.values()) | set(receptor_owners) | local_cell_owners
-            )
-            if any(
-                owner < 0 or owner >= jax.process_count() for owner in registered_owners
-            ) or not registered_owners.issubset(set(group_ranks)):
-                local_group_error = ValueError(
-                    "Execution group omits a declared part, receptor, or local-cell owner."
-                )
-        if _synchronize_owner_search_failure(
-            local_group_error is not None, devices, "overset_preflight"
-        ):
-            detail = (
-                str(local_group_error)
-                if local_group_error is not None
-                else "another process has an invalid owner-group contract"
-            )
-            raise ValueError(
-                "Overset owner-group validation failed collectively: " + detail
-            )
-        partition_by_rank = {process: part for part, process in enumerate(group_ranks)}
-        owner_partition_by_name = {
-            name: partition_by_rank[owner] for name, owner in owner_by_name.items()
-        }
-        partition_index = partition_by_rank[process_rank]
-        id_banks: dict[str, np.ndarray] = {}
-        coefficient_shapes = dict(
-            zip(transfer.donor_names, transfer.coefficient_shapes, strict=True)
+        (
+            entity_keys,
+            entity_owners,
+            field_entity_rows,
+            output_entity_rows,
+            route_table,
+            adjacency,
+            value_components,
+        ) = _index_replicated_overset_entities(
+            transfer,
+            id_banks,
+            coefficient_shapes,
+            owner_partition_by_name,
+            partition_by_rank,
         )
-        local_metadata_error: Exception | None = None
-        local_memory_error = False
-        try:
-            if set(coefficient_ids) != set(transfer.donor_names):
-                raise ValueError(
-                    "Stable coefficient IDs must name every field used by this transfer."
-                )
-            for name in transfer.donor_names:
-                raw = np.asarray(coefficient_ids[name])
-                if (
-                    raw.shape != (coefficient_shapes[name][0],)
-                    or raw.dtype.kind not in "iu"
-                    or np.any(raw < 0)
-                    or np.unique(raw).size != raw.size
-                    or raw.size
-                    and int(np.max(raw)) > np.iinfo(np.int64).max
-                ):
-                    raise ValueError(
-                        "Stable coefficient IDs must provide one unique nonnegative int64 ID per field coefficient row."
-                    )
-                id_banks[name] = raw.astype(np.int64)
-        except MemoryError:
-            local_memory_error = True
-        except Exception as error:
-            local_metadata_error = error
-        if _synchronize_owner_search_failure(
-            local_memory_error, devices, "overset_preflight"
-        ):
-            raise MemoryError(
-                "Overset coefficient preparation failed allocation collectively."
-            )
-        if _synchronize_owner_search_failure(
-            local_metadata_error is not None, devices, "overset_preflight"
-        ):
-            detail = (
-                str(local_metadata_error)
-                if local_metadata_error is not None
-                else "another owner supplied invalid coefficient IDs"
-            )
-            raise ValueError(
-                "Overset coefficient metadata failed collectively: " + detail
-            )
-        metadata_id = canonical_fingerprint(
-            {
-                "kind": "owner-local-overset-metadata",
-                "transfer": transfer.transfer_id,
-                "connectivity": transfer.connectivity.connectivity_id,
-                "donors": transfer.donor_names,
-                "coefficient_shapes": transfer.coefficient_shapes,
-                "value_shape": transfer.value_shape,
-                "owners": tuple(sorted(owner_by_name.items())),
-                "processes": group_ranks,
-                "mesh_axes": execution_group.spec.mesh_axes,
-                "axis": axis,
-                "coefficient_ids": tuple(
-                    (name, id_banks[name]) for name in transfer.donor_names
-                ),
-            }
+        (
+            halo,
+            local_lookups,
+            output_capacity,
+            adjacency_rows,
+            route_indices,
+            route_weights,
+            route_valid,
+            output_local_indices,
+            output_valid,
+        ) = _pack_replicated_overset_halo(
+            entity_keys, entity_owners, route_table, adjacency, parts
         )
-        if _owner_metadata_mismatch(metadata_id, devices):
-            raise ValueError(
-                "Overset owner metadata differ across execution-group processes."
-            )
-        entity_keys: list[tuple[str, str, int, int]] = []
-        entity_owners: list[int] = []
-        coefficient_rows: dict[tuple[str, int, int], int] = {}
-        field_entity_rows: dict[str, tuple[int, ...]] = {}
-        for name in transfer.donor_names:
-            ids = id_banks[name]
-            owner = owner_partition_by_name[name]
-            rows = []
-            component_count = prod(coefficient_shapes[name][1:])
-            for identifier in sorted(int(value) for value in ids):
-                for component in range(component_count):
-                    global_row = len(entity_keys)
-                    entity_keys.append(("coefficient", name, identifier, component))
-                    entity_owners.append(owner)
-                    coefficient_rows[name, identifier, component] = global_row
-            rows.extend(
-                coefficient_rows[name, int(value), component]
-                for value in ids
-                for component in range(component_count)
-            )
-            field_entity_rows[name] = tuple(rows)
-        value_components = prod(transfer.value_shape)
-        if value_components < 1:
-            raise ValueError(
-                "Overset field outputs require at least one scalar component."
-            )
-        receptor_keys: list[tuple[str, int, int]] = []
-        for evidence in transfer.receptors:
-            ids = np.asarray(evidence.receptor_ids, dtype=np.int64)
-            receptor_owners = np.asarray(evidence.owner_ranks, dtype=np.int32)
-            if receptor_owners.shape != ids.shape:
-                raise ValueError("Receptor owner ranks do not align with stable IDs.")
-            for identifier, owner_rank in zip(ids, receptor_owners, strict=True):
-                owner = partition_by_rank[int(owner_rank)]
-                for component in range(value_components):
-                    receptor_keys.append((evidence.part_name, int(identifier), component))
-                    entity_keys.append(
-                        ("receptor", evidence.part_name, int(identifier), component)
-                    )
-                    entity_owners.append(owner)
-        output_entity_rows = {
-            key: len(entity_keys) - len(receptor_keys) + index
-            for index, key in enumerate(receptor_keys)
-        }
-        route_table: dict[int, tuple[tuple[int, float], ...]] = {}
-        adjacency: set[tuple[int, int]] = set()
-        for route in transfer.routes:
-            packet = route.packet
-            stencil = _scalar_stencil(route.query, route.coupling)
-            indices = np.asarray(stencil.indices, dtype=np.int64)
-            weights = np.asarray(stencil.weights, dtype=np.float64)
-            valid = np.asarray(stencil.valid, dtype=np.bool_)
-            if indices.shape != weights.shape or valid.shape != indices.shape:
-                raise ValueError(
-                    "Overset scalar routes have incompatible CSR stencil arrays."
-                )
-            if indices.shape[0] != packet.receptor_ids.size * value_components:
-                raise ValueError(
-                    "Overset query outputs do not align with packet receptor IDs."
-                )
-            field_ids = id_banks[packet.donor_part]
-            source_components = prod(coefficient_shapes[packet.donor_part][1:])
-            for point, receptor_id in enumerate(
-                np.asarray(packet.receptor_ids, dtype=np.int64)
-            ):
-                for component in range(value_components):
-                    row = point * value_components + component
-                    output_key = (packet.receptor_part, int(receptor_id), component)
-                    output_global = output_entity_rows[output_key]
-                    if output_global in route_table:
-                        raise ValueError(
-                            "Overset receptor scalar has more than one owner route."
-                        )
-                    support = []
-                    for column in np.flatnonzero(valid[row]):
-                        coefficient_row = int(indices[row, column])
-                        if coefficient_row < 0 or coefficient_row >= prod(
-                            coefficient_shapes[packet.donor_part]
-                        ):
-                            raise ValueError(
-                                "Overset query requests an absent flattened coefficient row."
-                            )
-                        source_row, source_component = divmod(
-                            coefficient_row, source_components
-                        )
-                        coefficient_global = coefficient_rows[
-                            packet.donor_part,
-                            int(field_ids[source_row]),
-                            source_component,
-                        ]
-                        weight = float(weights[row, column])
-                        support.append((coefficient_global, weight))
-                        adjacency.add((coefficient_global, output_global))
-                    if not support:
-                        raise ValueError(
-                            "Every overset receptor scalar requires a nonempty donor action."
-                        )
-                    route_table[output_global] = tuple(support)
-        if len(route_table) != len(receptor_keys):
-            raise ValueError(
-                "Every receptor scalar must have exactly one owner-local field action."
-            )
-        if len(entity_keys) > np.iinfo(np.int32).max:
-            raise ValueError(
-                "Owner-local overset relation exceeds the canonical int32 local-index domain."
-            )
-        owners = np.asarray(entity_owners, dtype=np.int32)
-        adjacency_rows = np.asarray(sorted(adjacency), dtype=np.int32).reshape((-1, 2))
-        halo = DistributedHaloPlan(owners, adjacency_rows, parts)
-        local_ids = np.asarray(halo.local_global_ids, dtype=np.int64)
-        local_valid = np.asarray(halo.local_valid, dtype=np.bool_)
-        local_lookups: list[dict[int, int]] = []
-        for part in range(parts):
-            local_lookups.append(
-                {
-                    int(global_id): row
-                    for row, global_id in enumerate(local_ids[part])
-                    if local_valid[part, row]
-                }
-            )
-        outputs_by_part = [
-            [
-                index
-                for index, owner in enumerate(owners)
-                if owner == part and entity_keys[index][0] == "receptor"
-            ]
-            for part in range(parts)
-        ]
-        output_capacity = max(1, max((len(rows) for rows in outputs_by_part), default=0))
-        route_width = max(
-            1,
-            max(
-                (len(route_table[index]) for rows in outputs_by_part for index in rows),
-                default=0,
-            ),
-        )
-        if receptor_keys and (not any(outputs_by_part) or not any(route_table.values())):
-            raise ValueError(
-                "Owner-local overset exchange lacks receptor routes or donor support."
-            )
-        route_indices = np.zeros((parts, output_capacity, route_width), dtype=np.int32)
-        route_weights = np.zeros((parts, output_capacity, route_width), dtype=np.float64)
-        route_valid = np.zeros(route_indices.shape, dtype=np.bool_)
-        output_local_indices = np.zeros((parts, output_capacity), dtype=np.int32)
-        output_valid = np.zeros(output_local_indices.shape, dtype=np.bool_)
-        for part, output_rows in enumerate(outputs_by_part):
-            for slot, output_global in enumerate(output_rows):
-                output_key = entity_keys[output_global]
-                output_local = local_lookups[part].get(output_global)
-                if output_local is None:
-                    raise ValueError("Receptor owner lacks its local output scalar row.")
-                output_local_indices[part, slot] = output_local
-                output_valid[part, slot] = True
-                for column, (coefficient_global, weight) in enumerate(
-                    route_table[output_global]
-                ):
-                    row = local_lookups[part].get(coefficient_global)
-                    if row is None:
-                        raise ValueError(
-                            "Receptor owner lacks a requested donor coefficient halo row."
-                        )
-                    route_indices[part, slot, column] = row
-                    route_weights[part, slot, column] = weight
-                    route_valid[part, slot, column] = True
-        owner_specs = tuple((name, owner_by_name[name]) for name in transfer.donor_names)
-        donor_layouts = []
-        receptor_layouts = []
-        local_search_error: Exception | None = None
-        local_memory_error = False
-        try:
-            for name, owner in owner_specs:
-                if owner != process_rank:
-                    continue
-                field_index = transfer.donor_names.index(name)
-                shape = transfer.coefficient_shapes[field_index]
-                local_rows = tuple(
-                    local_lookups[partition_index][global_row]
-                    for global_row in field_entity_rows[name]
-                )
-                if any(
-                    not bool(np.asarray(halo.local_owned)[partition_index, row])
-                    for row in local_rows
-                ):
-                    raise ValueError(
-                        "Donor field coefficients are not owned by their declared process."
-                    )
-                donor_layouts.append((name, shape, local_rows))
-            receptor_global_ids = []
-            for evidence in transfer.receptors:
-                ids_all = np.asarray(evidence.receptor_ids, dtype=np.int64)
-                owner_ranks = np.asarray(evidence.owner_ranks, dtype=np.int32)
-                ids = tuple(
-                    int(identifier)
-                    for identifier, owner_rank in zip(ids_all, owner_ranks, strict=True)
-                    if int(owner_rank) == process_rank
-                )
-                if not ids:
-                    continue
-                rows = tuple(
-                    local_lookups[partition_index][
-                        output_entity_rows[(evidence.part_name, identifier, component)]
-                    ]
-                    for identifier in ids
-                    for component in range(value_components)
-                )
-                receptor_layouts.append(
-                    (evidence.part_name, (len(ids), *transfer.value_shape), rows)
-                )
-                receptor_global_ids.append((evidence.part_name, ids))
-            _validate_local_donor_search(
+        owner_specs, donor_layouts, receptor_layouts, receptor_global_ids = (
+            _require_replicated_overset_local_layouts(
                 transfer,
-                owner_local_geometry,
-                execution_group,
+                owner_by_name,
+                field_entity_rows,
+                output_entity_rows,
+                local_lookups,
+                halo,
+                value_components,
                 process_rank,
                 partition_index,
-                axis_name=axis,
+                owner_local_geometry,
+                execution_group,
+                devices,
+                axis,
             )
-        except MemoryError:
-            local_memory_error = True
-        except Exception as error:
-            local_search_error = error
-        if _synchronize_owner_search_failure(local_memory_error, devices, axis):
-            raise MemoryError(
-                "Owner-local overset preparation failed allocation collectively."
-            )
-        if _synchronize_owner_search_failure(
-            local_search_error is not None, devices, axis
-        ):
-            detail = (
-                str(local_search_error)
-                if local_search_error is not None
-                else "another owner reported incomplete source-location evidence"
-            )
-            raise ValueError("Owner-local overset search failed collectively: " + detail)
+        )
         self.halo = halo
         self.route_indices = jnp.asarray(route_indices)
         self.route_weights = jnp.asarray(route_weights)

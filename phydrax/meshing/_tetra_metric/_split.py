@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from fractions import Fraction
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -16,6 +16,7 @@ from ..._geometry_predicates import PredicateMode
 from ..._meshcore import (
     metric_lengths,
     metric_midpoints,
+    TetMeshArrays,
     TetMeshEdit,
     TetMeshEditKind,
     TetMeshEditStatus,
@@ -209,17 +210,45 @@ def _dyadic_split_parameters(
     return None
 
 
-def _split_edit(
-    state: _NativeState, split_parameters: dict[tuple[int, int], Fraction], /
-) -> tuple[TetMeshEdit, dict[str, Any]]:
-    """Build one complete disjoint metric edge-split transaction."""
-    if not split_parameters:
-        raise ValueError("A split edit requires at least one finite candidate.")
-    snapshot = state.snapshot
-    topology = _state_topology(state)
-    points = np.asarray(snapshot.points, dtype=np.float64)
-    native_vertex_ids = np.asarray(snapshot.vertex_ids, dtype=np.int64)
+class _SplitBoundaryRows(NamedTuple):
+    facet_group_by_key: dict[tuple[int, int, int], int]
+    removed_facet_ids: list[int]
+    replacement_facet_ids: list[int]
+    replacement_facet_vertices: list[tuple[int, int, int]]
+    replacement_facet_sources: list[int]
+    replacement_facet_orientations: list[int]
+    replacement_protected_facets: list[int]
+    next_facet: int
+    removed_segment_ids: list[int]
+    replacement_segment_ids: list[int]
+    replacement_segment_vertices: list[tuple[int, int]]
+    replacement_segment_sources: list[int]
+    replacement_protected_segments: list[int]
+    next_segment: int
 
+
+class _SplitVolumeRows(NamedTuple):
+    removed_cells: list[int]
+    replacement_records: list[
+        tuple[int, int, tuple[int, int], tuple[int, int, int, int], int, int]
+    ]
+    replacement_ids: list[int]
+    replacement_regions: list[int]
+    replacement_targets: list[int]
+    replacement_blocks: list[int]
+    replacement_ancestry: list[tuple[int, ...]]
+    next_cell: int
+    next_target_cell: int
+    cell_facet_sources: np.ndarray
+
+
+def _admit_split_vertex_proposals(
+    state: _NativeState,
+    topology: _TetTopology,
+    split_parameters: dict[tuple[int, int], Fraction],
+    /,
+) -> tuple[list[tuple[int, int]], np.ndarray, list[_SplitProposal]]:
+    """Bind exact edge parameters, source stencils and new native/target vertex IDs."""
     source_vertex_rows = {
         int(identifier): row
         for row, identifier in enumerate(state.source_vertex_ids.tolist())
@@ -270,8 +299,18 @@ def _split_edit(
                 int(new_target_vertex_ids[row]),
             )
         )
+    return canonical_edges, new_native_vertex_ids, proposals
 
-    proposal_by_edge = {proposal.edge: proposal for proposal in proposals}
+
+def _stage_split_boundary_rows(
+    state: _NativeState,
+    snapshot: TetMeshArrays,
+    native_vertex_ids: np.ndarray,
+    canonical_edges: list[tuple[int, int]],
+    proposal_by_edge: dict[tuple[int, int], _SplitProposal],
+    /,
+) -> _SplitBoundaryRows:
+    """Preserve directed source facets and segments while assigning replacement IDs."""
     facet_vertices = np.asarray(
         native_vertex_ids[np.asarray(snapshot.faces, dtype=np.int64)],
         dtype=np.int64,
@@ -389,7 +428,38 @@ def _split_edit(
             replacement_segment_sources.append(group)
             replacement_protected_segments.append(int(protected))
             next_segment += 1
+    return _SplitBoundaryRows(
+        facet_group_by_key,
+        removed_facet_ids,
+        replacement_facet_ids,
+        replacement_facet_vertices,
+        replacement_facet_sources,
+        replacement_facet_orientations,
+        replacement_protected_facets,
+        next_facet,
+        removed_segment_ids,
+        replacement_segment_ids,
+        replacement_segment_vertices,
+        replacement_segment_sources,
+        replacement_protected_segments,
+        next_segment,
+    )
 
+
+def _stage_positive_split_cell_rows(
+    state: _NativeState,
+    snapshot: TetMeshArrays,
+    topology: _TetTopology,
+    points: np.ndarray,
+    native_vertex_ids: np.ndarray,
+    canonical_edges: list[tuple[int, int]],
+    proposals: list[_SplitProposal],
+    proposal_by_edge: dict[tuple[int, int], _SplitProposal],
+    new_native_vertex_ids: np.ndarray,
+    facet_group_by_key: dict[tuple[int, int, int], int],
+    /,
+) -> _SplitVolumeRows:
+    """Stage exact positively oriented children, bind source parents and keep native/target ID order."""
     removed_cells = sorted(
         {
             int(np.asarray(snapshot.cell_ids, dtype=np.int64)[row])
@@ -481,6 +551,50 @@ def _split_edit(
         for local_face, face in enumerate(_TETRA_FACES):
             key = _face_key(vertices[index] for index in face)
             cell_facet_sources[row, local_face] = facet_group_by_key.get(key, -1)
+    return _SplitVolumeRows(
+        removed_cells,
+        replacement_records,
+        replacement_ids,
+        replacement_regions,
+        replacement_targets,
+        replacement_blocks,
+        replacement_ancestry,
+        next_cell,
+        next_target_cell,
+        cell_facet_sources,
+    )
+
+
+def _split_edit(
+    state: _NativeState, split_parameters: dict[tuple[int, int], Fraction], /
+) -> tuple[TetMeshEdit, dict[str, Any]]:
+    """Build one complete disjoint metric edge-split transaction."""
+    if not split_parameters:
+        raise ValueError("A split edit requires at least one finite candidate.")
+    snapshot = state.snapshot
+    topology = _state_topology(state)
+    points = np.asarray(snapshot.points, dtype=np.float64)
+    native_vertex_ids = np.asarray(snapshot.vertex_ids, dtype=np.int64)
+
+    canonical_edges, new_native_vertex_ids, proposals = _admit_split_vertex_proposals(
+        state, topology, split_parameters
+    )
+    proposal_by_edge = {proposal.edge: proposal for proposal in proposals}
+    boundary = _stage_split_boundary_rows(
+        state, snapshot, native_vertex_ids, canonical_edges, proposal_by_edge
+    )
+    volume = _stage_positive_split_cell_rows(
+        state,
+        snapshot,
+        topology,
+        points,
+        native_vertex_ids,
+        canonical_edges,
+        proposals,
+        proposal_by_edge,
+        new_native_vertex_ids,
+        boundary.facet_group_by_key,
+    )
 
     changed_ids = np.asarray(new_native_vertex_ids, dtype=np.uint64)
     changed_points = np.asarray(
@@ -492,9 +606,9 @@ def _split_edit(
         _current_edge_stencil(state, proposal) for proposal in proposals
     ]
     changed_ancestry = _ancestry_csr(native_changed_stencils)
-    cell_offsets = np.arange(len(replacement_records) + 1, dtype=np.int64)
+    cell_offsets = np.arange(len(volume.replacement_records) + 1, dtype=np.int64)
     cell_ancestor_ids = np.asarray(
-        [record[0] for record in replacement_records], dtype=np.uint64
+        [record[0] for record in volume.replacement_records], dtype=np.uint64
     )
     changed_ancestor_winding = _native_ancestor_windings(state, changed_ancestry[1])
     edit = TetMeshEdit(
@@ -505,7 +619,7 @@ def _split_edit(
         source_map_id=state.source_identity[2],
         frame_id=state.source_identity[3],
         split_edges=np.asarray(canonical_edges, dtype=np.uint64),
-        removed_cell_ids=np.asarray(removed_cells, dtype=np.uint64),
+        removed_cell_ids=np.asarray(volume.removed_cells, dtype=np.uint64),
         changed_vertex_ids=changed_ids,
         changed_vertex_points=changed_points,
         changed_witness_strata=np.zeros((len(proposals),), dtype=np.int8),
@@ -525,88 +639,95 @@ def _split_edit(
         changed_vertex_ancestry_weights=changed_ancestry[2],
         replacement_cell_ancestry_offsets=cell_offsets,
         replacement_cell_ancestor_ids=cell_ancestor_ids,
-        replacement_cell_ids=np.asarray(replacement_ids, dtype=np.uint64),
+        replacement_cell_ids=np.asarray(volume.replacement_ids, dtype=np.uint64),
         replacement_cell_vertices=np.asarray(
-            [record[3] for record in replacement_records], dtype=np.uint64
+            [record[3] for record in volume.replacement_records], dtype=np.uint64
         ),
-        replacement_cell_facet_sources=cell_facet_sources,
-        replacement_regions=np.asarray(replacement_regions, dtype=np.int32),
+        replacement_cell_facet_sources=volume.cell_facet_sources,
+        replacement_regions=np.asarray(volume.replacement_regions, dtype=np.int32),
         removed_facet_ids=(
-            np.asarray(sorted(removed_facet_ids), dtype=np.uint64)
-            if removed_facet_ids
+            np.asarray(sorted(boundary.removed_facet_ids), dtype=np.uint64)
+            if boundary.removed_facet_ids
             else None
         ),
         replacement_facet_ids=(
-            np.asarray(replacement_facet_ids, dtype=np.uint64)
-            if replacement_facet_ids
+            np.asarray(boundary.replacement_facet_ids, dtype=np.uint64)
+            if boundary.replacement_facet_ids
             else None
         ),
         replacement_facet_vertices=(
-            np.asarray(replacement_facet_vertices, dtype=np.uint64).reshape((-1, 3))
-            if replacement_facet_vertices
+            np.asarray(boundary.replacement_facet_vertices, dtype=np.uint64).reshape(
+                (-1, 3)
+            )
+            if boundary.replacement_facet_vertices
             else None
         ),
         replacement_facet_sources=(
-            np.asarray(replacement_facet_sources, dtype=np.int32)
-            if replacement_facet_sources
+            np.asarray(boundary.replacement_facet_sources, dtype=np.int32)
+            if boundary.replacement_facet_sources
             else None
         ),
         replacement_facet_orientations=(
-            np.asarray(replacement_facet_orientations, dtype=np.int8)
-            if replacement_facet_orientations
+            np.asarray(boundary.replacement_facet_orientations, dtype=np.int8)
+            if boundary.replacement_facet_orientations
             else None
         ),
         replacement_protected_facets=(
-            np.asarray(replacement_protected_facets, dtype=np.int8)
-            if replacement_protected_facets
+            np.asarray(boundary.replacement_protected_facets, dtype=np.int8)
+            if boundary.replacement_protected_facets
             else None
         ),
         removed_segment_ids=(
-            np.asarray(sorted(removed_segment_ids), dtype=np.uint64)
-            if removed_segment_ids
+            np.asarray(sorted(boundary.removed_segment_ids), dtype=np.uint64)
+            if boundary.removed_segment_ids
             else None
         ),
         replacement_segment_ids=(
-            np.asarray(replacement_segment_ids, dtype=np.uint64)
-            if replacement_segment_ids
+            np.asarray(boundary.replacement_segment_ids, dtype=np.uint64)
+            if boundary.replacement_segment_ids
             else None
         ),
         replacement_segment_vertices=(
-            np.asarray(replacement_segment_vertices, dtype=np.uint64).reshape((-1, 2))
-            if replacement_segment_vertices
+            np.asarray(boundary.replacement_segment_vertices, dtype=np.uint64).reshape(
+                (-1, 2)
+            )
+            if boundary.replacement_segment_vertices
             else None
         ),
         replacement_segment_sources=(
-            np.asarray(replacement_segment_sources, dtype=np.int32)
-            if replacement_segment_sources
+            np.asarray(boundary.replacement_segment_sources, dtype=np.int32)
+            if boundary.replacement_segment_sources
             else None
         ),
         replacement_protected_segments=(
-            np.asarray(replacement_protected_segments, dtype=np.int8)
-            if replacement_protected_segments
+            np.asarray(boundary.replacement_protected_segments, dtype=np.int8)
+            if boundary.replacement_protected_segments
             else None
         ),
     )
     metadata = {
         "proposals": proposals,
-        "removed_cells": removed_cells,
-        "replacement_native_cell_ids": np.asarray(replacement_ids, dtype=np.int64),
-        "replacement_target_cell_ids": np.asarray(replacement_targets, dtype=np.int64),
-        "replacement_parent_ids": np.asarray(
-            [record[0] for record in replacement_records], dtype=np.int64
+        "removed_cells": volume.removed_cells,
+        "replacement_native_cell_ids": np.asarray(volume.replacement_ids, dtype=np.int64),
+        "replacement_target_cell_ids": np.asarray(
+            volume.replacement_targets, dtype=np.int64
         ),
-        "replacement_blocks": np.asarray(replacement_blocks, dtype=np.int32),
-        "replacement_ancestry": replacement_ancestry,
-        "next_native_cell": next_cell + len(replacement_ids),
-        "next_target_cell": next_target_cell + len(replacement_targets),
-        "next_native_facet": next_facet + len(replacement_facet_ids),
-        "next_native_segment": next_segment + len(replacement_segment_ids),
+        "replacement_parent_ids": np.asarray(
+            [record[0] for record in volume.replacement_records], dtype=np.int64
+        ),
+        "replacement_blocks": np.asarray(volume.replacement_blocks, dtype=np.int32),
+        "replacement_ancestry": volume.replacement_ancestry,
+        "next_native_cell": volume.next_cell + len(volume.replacement_ids),
+        "next_target_cell": volume.next_target_cell + len(volume.replacement_targets),
+        "next_native_facet": boundary.next_facet + len(boundary.replacement_facet_ids),
+        "next_native_segment": boundary.next_segment
+        + len(boundary.replacement_segment_ids),
         "next_native_vertex": state.next_native_vertex + len(proposals),
         "next_target_vertex": state.next_target_vertex + len(proposals),
         "changed_metrics": changed_tensors,
         "changed_stencils": changed_stencils,
-        "replacement_facet_groups": tuple(replacement_facet_sources),
-        "replacement_segment_groups": tuple(replacement_segment_sources),
+        "replacement_facet_groups": tuple(boundary.replacement_facet_sources),
+        "replacement_segment_groups": tuple(boundary.replacement_segment_sources),
     }
     return edit, metadata
 

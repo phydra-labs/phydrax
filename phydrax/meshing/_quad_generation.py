@@ -1419,25 +1419,15 @@ def _source_chart_inputs(
     )
 
 
-@checked
-def prepare_surface_quad_layout(
+def _reprove_quad_cross_field(
     mesh: CellMesh,
+    data: _TriangleData,
+    points: np.ndarray,
     cross_field: SurfaceCrossField,
+    feature_edges: set[int],
     /,
-    *,
-    maximum_field_error: float = 2.0,
-    source_geometry: CellGeometrySpec | None = None,
-    complete: bool = True,
-) -> SurfaceQuadLayout:
-    """Extract an exact, field-guided quad patching with parity and valence constraints.
-
-    ``complete=False`` instead returns the maximal positive pairing; triangles
-    it leaves unpaired are subdivided by the quad mesh builder.
-    """
-    data, tolerance, source_geometry, affine_source, feature_edges = _layout_inputs(
-        mesh, cross_field, maximum_field_error, source_geometry
-    )
-    points = np.asarray(mesh.coordinates, dtype=np.float64)
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Replay triangle frames, edge transport, feature directions, sparse solve and vertex index."""
     expected_frames = _triangle_frames(mesh, data.cells)
     if not np.allclose(
         np.asarray(cross_field.frames),
@@ -1583,91 +1573,19 @@ def prepare_surface_quad_layout(
             "field_evidence",
             "Cross-field vertex-index evidence does not match the solved field.",
         )
-    if complete:
-        _require_patch_parity(data, patches)
-    elements, routes, source_coordinate_bank = _source_chart_inputs(
-        mesh, source_geometry, affine_source
-    )
-    reference_triangles = _reference_points_2d(mesh.blocks[0].cell_kind)
-    reference_quads = _reference_points_2d("quadrilateral")
-    candidates: list[_PairCandidate] = []
-    rejected_source_map_edges: list[int] = []
-    considered_edges: list[int] = []
-    for edge_row_value, edge_values in enumerate(data.edges.tolist()):
-        edge = _edge_key(int(edge_values[0]), int(edge_values[1]))
-        faces = data.edge_owners[edge]
-        if (
-            len(faces) != 2
-            or edge_row_value in feature_edges
-            or patches[faces[0]] != patches[faces[1]]
-        ):
-            continue
-        considered_edges.append(edge_row_value)
-        face_pair = (faces[0], faces[1])
-        candidate = _pair_candidate(
-            edge_row_value,
-            face_pair,
-            edge,
-            data,
-            cross_field,
-            points,
-        )
-        if candidate is None:
-            continue
-        # Only partial pairings need midpoint propagation. Check the actual
-        # rounded child templates before selecting those pairs; an exactly
-        # convex parent may round into a degenerate split child.
-        if (
-            not complete
-            and affine_source
-            and points.shape[1] == 2
-            and not _split_quad_templates_valid(candidate.vertices, points)
-        ):
-            continue
-        if candidate.alignment_error > tolerance:
-            continue
-        if not affine_source:
-            expressions = _pair_source_chart_expressions(
-                mesh,
-                source_geometry,
-                candidate.faces,
-                candidate.vertices,
-                elements,
-                routes,
-                source_coordinate_bank,
-                reference_triangles,
-                reference_quads,
-            )
-            if not expression_sequence_equal(expressions[0], expressions[1]):
-                rejected_source_map_edges.append(edge_row_value)
-                continue
-        candidates.append(candidate)
-    candidates.sort(key=lambda item: (item.edge_row, item.faces))
-    if not candidates and complete:
-        if rejected_source_map_edges:
-            raise QuadLayoutObstruction(
-                "source_map",
-                "No field-compatible patch pair shares one exact source map.",
-                source_edge_rows=rejected_source_map_edges,
-            )
-        raise QuadLayoutObstruction(
-            "field_alignment",
-            "No feature-compatible, positive-quality, field-aligned source patch pair exists.",
-            source_cell_rows=range(data.cells.shape[0]),
-            source_edge_rows=considered_edges,
-        )
-    if not complete:
-        return _surface_quad_layout(
-            mesh,
-            source_geometry,
-            cross_field,
-            patches,
-            singular_vertices,
-            singularity_indices,
-            _maximum_partial_pairing(candidates, data.cells.shape[0]),
-            tolerance,
-            complete=False,
-        )
+    return patches, singular_vertices, singularity_indices
+
+
+def _solve_complete_quad_pairing(
+    mesh: CellMesh,
+    data: _TriangleData,
+    candidates: list[_PairCandidate],
+    feature_edges: set[int],
+    singular_vertices: np.ndarray,
+    singularity_indices: np.ndarray,
+    /,
+) -> list[int]:
+    """Prove complete patch pairing, then enforce interior valence and minimize alignment cost."""
     candidate_count = len(candidates)
     face_count = data.cells.shape[0]
     face_rows = np.asarray(
@@ -1797,6 +1715,119 @@ def prepare_surface_quad_layout(
         candidate.edge_row
         for candidate, selected_row in zip(candidates, selection.tolist(), strict=True)
         if selected_row == 1
+    )
+    return selected
+
+
+@checked
+def prepare_surface_quad_layout(
+    mesh: CellMesh,
+    cross_field: SurfaceCrossField,
+    /,
+    *,
+    maximum_field_error: float = 2.0,
+    source_geometry: CellGeometrySpec | None = None,
+    complete: bool = True,
+) -> SurfaceQuadLayout:
+    """Extract an exact, field-guided quad patching with parity and valence constraints.
+
+    ``complete=False`` instead returns the maximal positive pairing; triangles
+    it leaves unpaired are subdivided by the quad mesh builder.
+    """
+    data, tolerance, source_geometry, affine_source, feature_edges = _layout_inputs(
+        mesh, cross_field, maximum_field_error, source_geometry
+    )
+    points = np.asarray(mesh.coordinates, dtype=np.float64)
+    patches, singular_vertices, singularity_indices = _reprove_quad_cross_field(
+        mesh, data, points, cross_field, feature_edges
+    )
+    if complete:
+        _require_patch_parity(data, patches)
+    elements, routes, source_coordinate_bank = _source_chart_inputs(
+        mesh, source_geometry, affine_source
+    )
+    reference_triangles = _reference_points_2d(mesh.blocks[0].cell_kind)
+    reference_quads = _reference_points_2d("quadrilateral")
+    candidates: list[_PairCandidate] = []
+    rejected_source_map_edges: list[int] = []
+    considered_edges: list[int] = []
+    for edge_row_value, edge_values in enumerate(data.edges.tolist()):
+        edge = _edge_key(int(edge_values[0]), int(edge_values[1]))
+        faces = data.edge_owners[edge]
+        if (
+            len(faces) != 2
+            or edge_row_value in feature_edges
+            or patches[faces[0]] != patches[faces[1]]
+        ):
+            continue
+        considered_edges.append(edge_row_value)
+        face_pair = (faces[0], faces[1])
+        candidate = _pair_candidate(
+            edge_row_value,
+            face_pair,
+            edge,
+            data,
+            cross_field,
+            points,
+        )
+        if candidate is None:
+            continue
+        # Only partial pairings need midpoint propagation. Check the actual
+        # rounded child templates before selecting those pairs; an exactly
+        # convex parent may round into a degenerate split child.
+        if (
+            not complete
+            and affine_source
+            and points.shape[1] == 2
+            and not _split_quad_templates_valid(candidate.vertices, points)
+        ):
+            continue
+        if candidate.alignment_error > tolerance:
+            continue
+        if not affine_source:
+            expressions = _pair_source_chart_expressions(
+                mesh,
+                source_geometry,
+                candidate.faces,
+                candidate.vertices,
+                elements,
+                routes,
+                source_coordinate_bank,
+                reference_triangles,
+                reference_quads,
+            )
+            if not expression_sequence_equal(expressions[0], expressions[1]):
+                rejected_source_map_edges.append(edge_row_value)
+                continue
+        candidates.append(candidate)
+    candidates.sort(key=lambda item: (item.edge_row, item.faces))
+    if not candidates and complete:
+        if rejected_source_map_edges:
+            raise QuadLayoutObstruction(
+                "source_map",
+                "No field-compatible patch pair shares one exact source map.",
+                source_edge_rows=rejected_source_map_edges,
+            )
+        raise QuadLayoutObstruction(
+            "field_alignment",
+            "No feature-compatible, positive-quality, field-aligned source patch pair exists.",
+            source_cell_rows=range(data.cells.shape[0]),
+            source_edge_rows=considered_edges,
+        )
+    if not complete:
+        return _surface_quad_layout(
+            mesh,
+            source_geometry,
+            cross_field,
+            patches,
+            singular_vertices,
+            singularity_indices,
+            _maximum_partial_pairing(candidates, data.cells.shape[0]),
+            tolerance,
+            complete=False,
+        )
+    selected = _solve_complete_quad_pairing(
+        mesh, data, candidates, feature_edges, singular_vertices, singularity_indices
     )
     return _surface_quad_layout(
         mesh,
@@ -2725,46 +2756,60 @@ def _source_quad_coordinate_expressions(
     return tuple(compose_expression(value, chart) for value in physical)
 
 
-def _compose_quad_source_geometry(
+def _require_quad_chart_edge_agreement(
+    quad: list[int],
+    reference_quads: tuple[QuadReferencePoint, ...],
+    expressions: tuple[Expression, ...],
+    exact_edge_expressions: dict[tuple[int, int], tuple[Expression, ...]],
+    /,
+) -> None:
+    """Prove one exact map per shared quad edge in canonical vertex order."""
+    for index, start_vertex in enumerate(quad):
+        stop_vertex = quad[(index + 1) % 4]
+        start_reference = reference_quads[index]
+        stop_reference = reference_quads[(index + 1) % 4]
+        if start_vertex > stop_vertex:
+            start_reference, stop_reference = stop_reference, start_reference
+        first_edge_chart: Polynomial = {
+            (0, 0): start_reference[0],
+            (1, 0): stop_reference[0] - start_reference[0],
+        }
+        second_edge_chart: Polynomial = {
+            (0, 0): start_reference[1],
+            (1, 0): stop_reference[1] - start_reference[1],
+        }
+        edge_chart: QuadChart = (first_edge_chart, second_edge_chart)
+        edge_expression: tuple[Expression, ...] = tuple(
+            compose_expression(value, edge_chart) for value in expressions
+        )
+        edge_key = _edge_key(start_vertex, stop_vertex)
+        previous_expression = exact_edge_expressions.get(edge_key)
+        if previous_expression is not None and not expression_sequence_equal(
+            previous_expression, edge_expression
+        ):
+            raise ValueError(
+                "Adjacent source charts disagree on an exact shared quad-edge map."
+            )
+        exact_edge_expressions[edge_key] = edge_expression
+
+
+def _prove_exact_quad_source_charts(
     source: CellMesh,
-    target: CellMesh,
+    source_geometry: CellGeometrySpec,
+    source_cells: np.ndarray,
+    source_vertex_ids: np.ndarray,
     supports: np.ndarray,
     parent_offsets: np.ndarray,
     parent_cells: np.ndarray,
-    source_geometry: CellGeometrySpec,
+    quad_rows: np.ndarray,
+    elements: tuple[ScalarCoordinateElement, ...],
+    source_routes: tuple[Array, ...],
+    source_coordinate_bank: CoordinateSourceBank,
+    reference_triangles: tuple[QuadReferencePoint, ...],
+    reference_quads: tuple[QuadReferencePoint, ...],
     /,
-) -> tuple[CellMesh, CellGeometrySpec]:
-    """Compose each output quad through its exact source chart or shared patch map."""
-    source_cells = np.asarray(source.blocks[0].vertices, dtype=np.int64)
-    source_cell_ids = np.asarray(source.blocks[0].global_ids, dtype=np.int64)
-    if (
-        len(source.blocks) != 1
-        or target.topological_dimension != 2
-        or len(target.blocks) != 1
-    ):
-        raise ValueError(
-            "Curved quad chart composition requires one source and target block."
-        )
-    resolved_elements, source_routes, _ = source_geometry.resolve(source)
-    if len(resolved_elements) != 1:
-        raise ValueError(
-            "Curved quad chart composition requires one exact source coordinate element."
-        )
-    source_element = resolved_elements[0]
-    if not isinstance(source_element, ScalarCoordinateElement):
-        raise ValueError(
-            "Curved quad chart composition requires one exact scalar coordinate element."
-        )
-    elements = (source_element,)
-    source_vertex_ids = np.asarray(source.vertex_global_ids, dtype=np.int64)
-    reference_triangles = _reference_points_2d(source.blocks[0].cell_kind)
-    reference_quads = _reference_points_2d("quadrilateral")
-    block = target.blocks[0]
-    quad_rows = np.asarray(block.vertices, dtype=np.int64)
-    target_cell_ids = np.asarray(block.global_ids, dtype=np.int64)
-    source_coordinate_bank = _exact_source_coordinate_bank(
-        source_geometry.source_coordinates()
-    )
+) -> tuple[np.ndarray, np.ndarray, list[QuadChart]]:
+    """Build exact parent charts and prove common maps across source patches and shared edges."""
     selected_parent_rows = np.empty((quad_rows.shape[0],), dtype=np.int64)
     parent_vertex_ids = np.empty((quad_rows.shape[0], 3), dtype=np.int64)
     charts: list[QuadChart] = []
@@ -2895,43 +2940,71 @@ def _compose_quad_source_geometry(
             raise ValueError(
                 "A curved field-paired quad crosses source charts without one exact common patch map."
             )
-        for index, start_vertex in enumerate(quad):
-            stop_vertex = quad[(index + 1) % 4]
-            start_reference = reference_quads[index]
-            stop_reference = reference_quads[(index + 1) % 4]
-            if start_vertex > stop_vertex:
-                start_reference, stop_reference = stop_reference, start_reference
-            first_edge_chart: Polynomial = {
-                (0, 0): start_reference[0],
-                (1, 0): stop_reference[0] - start_reference[0],
-            }
-            second_edge_chart: Polynomial = {
-                (0, 0): start_reference[1],
-                (1, 0): stop_reference[1] - start_reference[1],
-            }
-            edge_chart: QuadChart = (first_edge_chart, second_edge_chart)
-            edge_expression: tuple[Expression, ...] = tuple(
-                compose_expression(value, edge_chart)
-                for value in expressions_by_parent[0]
-            )
-            edge_key = _edge_key(start_vertex, stop_vertex)
-            edge_expression = tuple(
-                compose_expression(value, edge_chart)
-                for value in expressions_by_parent[0]
-            )
-            edge_key = (min(start_vertex, stop_vertex), max(start_vertex, stop_vertex))
-            previous_expression = exact_edge_expressions.get(edge_key)
-            if previous_expression is not None and not expression_sequence_equal(
-                previous_expression, edge_expression
-            ):
-                raise ValueError(
-                    "Adjacent source charts disagree on an exact shared quad-edge map."
-                )
-            exact_edge_expressions[edge_key] = edge_expression
+        _require_quad_chart_edge_agreement(
+            quad, reference_quads, expressions_by_parent[0], exact_edge_expressions
+        )
         parent = candidate_parents[0]
         selected_parent_rows[row] = parent
         parent_vertex_ids[row] = source_vertex_ids[source_cells[parent]]
         charts.append(chart_by_parent[0])
+    return selected_parent_rows, parent_vertex_ids, charts
+
+
+def _compose_quad_source_geometry(
+    source: CellMesh,
+    target: CellMesh,
+    supports: np.ndarray,
+    parent_offsets: np.ndarray,
+    parent_cells: np.ndarray,
+    source_geometry: CellGeometrySpec,
+    /,
+) -> tuple[CellMesh, CellGeometrySpec]:
+    """Compose each output quad through its exact source chart or shared patch map."""
+    source_cells = np.asarray(source.blocks[0].vertices, dtype=np.int64)
+    source_cell_ids = np.asarray(source.blocks[0].global_ids, dtype=np.int64)
+    if (
+        len(source.blocks) != 1
+        or target.topological_dimension != 2
+        or len(target.blocks) != 1
+    ):
+        raise ValueError(
+            "Curved quad chart composition requires one source and target block."
+        )
+    resolved_elements, source_routes, _ = source_geometry.resolve(source)
+    if len(resolved_elements) != 1:
+        raise ValueError(
+            "Curved quad chart composition requires one exact source coordinate element."
+        )
+    source_element = resolved_elements[0]
+    if not isinstance(source_element, ScalarCoordinateElement):
+        raise ValueError(
+            "Curved quad chart composition requires one exact scalar coordinate element."
+        )
+    elements = (source_element,)
+    source_vertex_ids = np.asarray(source.vertex_global_ids, dtype=np.int64)
+    reference_triangles = _reference_points_2d(source.blocks[0].cell_kind)
+    reference_quads = _reference_points_2d("quadrilateral")
+    block = target.blocks[0]
+    quad_rows = np.asarray(block.vertices, dtype=np.int64)
+    target_cell_ids = np.asarray(block.global_ids, dtype=np.int64)
+    source_coordinate_bank = _exact_source_coordinate_bank(
+        source_geometry.source_coordinates()
+    )
+    selected_parent_rows, parent_vertex_ids, charts = _prove_exact_quad_source_charts(
+        source,
+        source_geometry,
+        source_cells,
+        source_vertex_ids,
+        supports,
+        parent_offsets,
+        parent_cells,
+        quad_rows,
+        elements,
+        source_routes,
+        source_coordinate_bank,
+        reference_triangles,
+        reference_quads,
+    )
 
     target_points = np.asarray(target.coordinates, dtype=np.float64).copy()
     exact_at_vertex: dict[int, tuple[ExactScalar, ...]] = {}

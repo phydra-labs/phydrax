@@ -1576,43 +1576,9 @@ def _continue_profile(
     if not isinstance(epochs, list):
         raise ValueError("Profile epochs must be a list.")
     for step in range(start_step, 2):
-        advances: dict[str, phx.meshing.MeshMotionAdvance] = {}
-        motion_records: dict[str, object] = {}
-        for body in profile.bodies:
-            predecessor = connectivity.assembly.part(body.name)
-            advance = _rigid_body_motion(predecessor, body, sources[body.name], step)
-            advances[body.name] = advance
-            transition = advance.source_transition
-            if transition is None:
-                raise RuntimeError("Body motion omitted its successor source authority.")
-            centers[body.name] = _source_center(transition.successor)
-            motion_records[body.name] = {
-                "accepted": advance.accepted,
-                "advance_id": advance.advance_id,
-                "source_mesh_id": advance.source_mesh_id,
-                "source_result_id": advance.source_result_id,
-                "target_result_id": _motion_result(advance).result_id,
-                "rigid_translation": body.offset(step).tolist(),
-                "source_bound": True,
-            }
-        background = connectivity.assembly.part(_BACKGROUND)
-        background_motion = _background_rezone(background, profile, step)
-        advances[_BACKGROUND] = background_motion
-        motion_records[_BACKGROUND] = {
-            "accepted": background_motion.accepted,
-            "advance_id": background_motion.advance_id,
-            "source_mesh_id": background_motion.source_mesh_id,
-            "source_result_id": background_motion.source_result_id,
-            "target_result_id": _motion_result(background_motion).result_id,
-            "motion": "fixed-exterior-interior-rezone",
-            "source_bound": True,
-        }
-        candidate_sources = dict(sources)
-        for body in profile.bodies:
-            transition = advances[body.name].source_transition
-            if transition is None:
-                raise RuntimeError("Body motion omitted its successor source authority.")
-            candidate_sources[body.name] = transition.successor
+        advances, motion_records, background_motion, candidate_sources = (
+            _prepare_profile_motion(profile, connectivity, centers, sources, step)
+        )
         transport, conservative = _conservative_epoch_transport(
             connectivity,
             background_motion,
@@ -1785,6 +1751,58 @@ def _continue_profile(
     profile_record["orphan_failure"] = orphan
     profile_record["status"] = "passed"
     return profile_record
+
+
+def _prepare_profile_motion(
+    profile: _Profile,
+    connectivity: phx.meshing.OversetConnectivity,
+    centers: dict[str, np.ndarray],
+    sources: dict[str, NativePlanarSource],
+    step: int,
+) -> tuple[
+    dict[str, phx.meshing.MeshMotionAdvance],
+    dict[str, object],
+    phx.meshing.MeshMotionAdvance,
+    dict[str, NativePlanarSource],
+]:
+    advances: dict[str, phx.meshing.MeshMotionAdvance] = {}
+    motion_records: dict[str, object] = {}
+    for body in profile.bodies:
+        predecessor = connectivity.assembly.part(body.name)
+        advance = _rigid_body_motion(predecessor, body, sources[body.name], step)
+        advances[body.name] = advance
+        transition = advance.source_transition
+        if transition is None:
+            raise RuntimeError("Body motion omitted its successor source authority.")
+        centers[body.name] = _source_center(transition.successor)
+        motion_records[body.name] = {
+            "accepted": advance.accepted,
+            "advance_id": advance.advance_id,
+            "source_mesh_id": advance.source_mesh_id,
+            "source_result_id": advance.source_result_id,
+            "target_result_id": _motion_result(advance).result_id,
+            "rigid_translation": body.offset(step).tolist(),
+            "source_bound": True,
+        }
+    background = connectivity.assembly.part(_BACKGROUND)
+    background_motion = _background_rezone(background, profile, step)
+    advances[_BACKGROUND] = background_motion
+    motion_records[_BACKGROUND] = {
+        "accepted": background_motion.accepted,
+        "advance_id": background_motion.advance_id,
+        "source_mesh_id": background_motion.source_mesh_id,
+        "source_result_id": background_motion.source_result_id,
+        "target_result_id": _motion_result(background_motion).result_id,
+        "motion": "fixed-exterior-interior-rezone",
+        "source_bound": True,
+    }
+    candidate_sources = dict(sources)
+    for body in profile.bodies:
+        transition = advances[body.name].source_transition
+        if transition is None:
+            raise RuntimeError("Body motion omitted its successor source authority.")
+        candidate_sources[body.name] = transition.successor
+    return advances, motion_records, background_motion, candidate_sources
 
 
 def _require_refinement_convergence(

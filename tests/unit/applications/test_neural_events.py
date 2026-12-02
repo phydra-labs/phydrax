@@ -43,7 +43,7 @@ def _assert_unchanged(before: Any, after: Any) -> None:
         np.testing.assert_array_equal(original, result)
 
 
-def test_neural_events_scenario_1() -> None:
+def test_heap_same_time_slot_order_and_same_relation_emission_order() -> None:
     queue = initialize_event_queue(6)
     events = [
         (2.0, 5, 10.0),
@@ -77,6 +77,9 @@ def test_neural_events_scenario_1() -> None:
     assert not bool(accepted)
     assert np.isposinf(float(time))
     assert (int(slot), int(generation), float(amplitude), int(count)) == (-1, -1, 0.0, 0)
+
+
+def test_heap_interleaved_push_pop_matches_independent_priority_queue() -> None:
     queue = initialize_event_queue(13)
     reference = []
     random = np.random.default_rng(941)
@@ -110,6 +113,9 @@ def test_neural_events_scenario_1() -> None:
             expected_slot,
             expected_amplitude,
         )
+
+
+def test_capacity_rejection_preserves_all_events_and_emission_counter() -> None:
     queue = initialize_event_queue(2)
     queue, _ = _enqueue(queue, 2.0, 1, 0, 0.5)
     queue, _ = _enqueue(queue, 1.0, 2, 0, 0.25)
@@ -129,6 +135,9 @@ def test_neural_events_scenario_1() -> None:
     popped = _pop(empty)
     assert not bool(popped[-1])
     _assert_unchanged(empty, popped[0])
+
+
+def test_invalid_events_cannot_consume_capacity_or_overflow_identifiers() -> None:
     queue, _ = _enqueue(initialize_event_queue(3), 2.0, 0, 1, 0.25)
     invalid = [
         (np.nan, 0, 1, 1.0, 1),
@@ -152,7 +161,7 @@ def test_neural_events_scenario_1() -> None:
     assert (float(time), int(slot), float(amplitude)) == (1.0, 2, -0.5)
 
 
-def test_neural_events_scenario_2() -> None:
+def test_generation_cancellation_compacts_and_preserves_surviving_event_order() -> None:
     queue = initialize_event_queue(8)
     events = [
         (0.0, 0, 0, 10.0, 1),
@@ -186,6 +195,9 @@ def test_neural_events_scenario_2() -> None:
         (6.0, 0, 1, 50.0, 1),
     ]
     assert np.isposinf(float(peek_neural_event_time(compacted)))
+
+
+def test_source_fanout_indexes_only_active_relations_with_stable_row_order() -> None:
     synapse = CurrentSynapse(5.0, -0.1)
     prepared = SynapseNetworkPlan(
         (2, 1),

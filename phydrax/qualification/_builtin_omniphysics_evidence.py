@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
 import platform
 
 import jax
@@ -132,38 +133,36 @@ def _constitutive_refinement() -> RefinementCampaignEvidence:
     )
 
 
+if TYPE_CHECKING:
+    from phydrax.manufacturing import ManufacturingStepResult
+
+
 def _controls_and_applications() -> tuple[
     tuple[NumericalControlEvidence, ...], tuple[ApplicationValidationEvidence, ...]
 ]:
-    from phydrax import (
-        acoustics,
-        chemo_mechanics,
-        correlation,
-        discretization,
-        electrochemistry,
-        electrohydrodynamics,
-        frequency,
-        interfacial_transport,
-        manufacturing,
-        materials,
-        membranes,
-        optomechanics,
-        phoresis,
-        population_balance,
-        process_systems,
-        rheology,
-        smart_materials,
-        solver,
-        structural_dynamics,
-        surface_chemistry,
-        system_modeling,
-        thermal_systems,
-        tribology,
+    material_controls, runtime_step = _material_manufacturing_controls()
+    controls = (
+        *material_controls,
+        *_frequency_population_acausal_controls(),
+        *_rheology_interfacial_structural_controls(),
+        *_coupled_transport_controls(),
+        *_membrane_catalytic_controls(),
+        *_transduction_process_controls(),
     )
-    from phydrax.applications import flight_dynamics, reservoir
+    return controls, (
+        _manufacturing_application(runtime_step),
+        _electrostatic_pic_application(),
+        _reservoir_application(),
+        _flight_trim_application(),
+    )
 
-    controls = []
 
+def _material_manufacturing_controls() -> tuple[
+    tuple[NumericalControlEvidence, ...], ManufacturingStepResult
+]:
+    from phydrax import manufacturing, materials
+
+    controls: list[NumericalControlEvidence] = []
     material_state = materials.MaterialState(
         jnp.asarray((300.0, 400.0)),
         jnp.asarray((1e5, 1e5)),
@@ -215,7 +214,13 @@ def _controls_and_applications() -> tuple[
             source="integrated scheduled source",
         )
     )
+    return tuple(controls), runtime_step
 
+
+def _frequency_population_acausal_controls() -> tuple[NumericalControlEvidence, ...]:
+    from phydrax import frequency, population_balance, system_modeling
+
+    controls: list[NumericalControlEvidence] = []
     frequency_result = frequency.CompiledFrequencySystem.create(
         jnp.asarray(((1.0,),)), jnp.asarray(((0.2,),)), jnp.asarray(((4.0,),))
     ).solve(jnp.asarray((1.0,)), jnp.asarray((1.0,)))
@@ -266,7 +271,13 @@ def _controls_and_applications() -> tuple[
     controls.append(
         _control("system-modeling", "acausal-connection-residual", compiled.residual_norm)
     )
+    return tuple(controls)
 
+
+def _rheology_interfacial_structural_controls() -> tuple[NumericalControlEvidence, ...]:
+    from phydrax import correlation, interfacial_transport, rheology, structural_dynamics
+
+    controls: list[NumericalControlEvidence] = []
     law = rheology.ViscoelasticLaw("oldroyd-b", 1.0, 1.0)
     rheology_step = rheology.SpatialConformationSolver.create(
         jnp.ones(1), jnp.zeros((1, 1)), law
@@ -323,7 +334,20 @@ def _controls_and_applications() -> tuple[
             1.0,
         )
     )
+    return tuple(controls)
 
+
+def _coupled_transport_controls() -> tuple[NumericalControlEvidence, ...]:
+    from phydrax import (
+        chemo_mechanics,
+        electrohydrodynamics,
+        phoresis,
+        smart_materials,
+        thermal_systems,
+        tribology,
+    )
+
+    controls: list[NumericalControlEvidence] = []
     ehd_solver = electrohydrodynamics.CoupledElectrohydrodynamicSolver.create(
         jnp.ones(2),
         jnp.eye(2),
@@ -389,7 +413,13 @@ def _controls_and_applications() -> tuple[
     controls.append(
         _control("thermal", "enclosure-energy-balance", radiation.enclosure_balance_w)
     )
+    return tuple(controls)
 
+
+def _membrane_catalytic_controls() -> tuple[NumericalControlEvidence, ...]:
+    from phydrax import membranes, surface_chemistry
+
+    controls: list[NumericalControlEvidence] = []
     membrane = membranes.CrossflowMembraneModule.create(
         jnp.ones(2),
         jnp.asarray((1e-6, 0.5e-6)),
@@ -421,7 +451,13 @@ def _controls_and_applications() -> tuple[
             jnp.max(jnp.abs(catalyst.conserved_quantity_residual)),
         )
     )
+    return tuple(controls)
 
+
+def _transduction_process_controls() -> tuple[NumericalControlEvidence, ...]:
+    from phydrax import acoustics, electrochemistry, optomechanics, process_systems
+
+    controls: list[NumericalControlEvidence] = []
     stop = optomechanics.SpatialOptomechanicalSystem.create(
         jnp.eye(2),
         jnp.eye(2),
@@ -494,8 +530,13 @@ def _controls_and_applications() -> tuple[
             "process-systems", "recycle-equation-residual", flowsheet.scaled_residual_norm
         )
     )
+    return tuple(controls)
 
-    ded_application = ApplicationValidationEvidence(
+
+def _manufacturing_application(
+    runtime_step: ManufacturingStepResult,
+) -> ApplicationValidationEvidence:
+    return ApplicationValidationEvidence(
         "additive-manufacturing",
         "two-cell-conservative-source",
         (
@@ -514,6 +555,11 @@ def _controls_and_applications() -> tuple[
         ),
         "closed-form constant-rate integration",
     )
+
+
+def _electrostatic_pic_application() -> ApplicationValidationEvidence:
+    from phydrax import discretization, solver
+
     pic_grid = discretization.TensorGridPlan(
         (discretization.UniformCellAxisSpec(16, periodic=True),),
         axis_names=("x",),
@@ -548,7 +594,7 @@ def _controls_and_applications() -> tuple[
         (jnp.zeros((1, 1)), jnp.zeros((1, 1))),
     )
     maxwell_pic = pic_plan.step_detailed(pic_state, 1e-3)
-    plasma_application = ApplicationValidationEvidence(
+    return ApplicationValidationEvidence(
         "electrostatic-pic",
         "periodic-neutral-dipole",
         (
@@ -567,6 +613,11 @@ def _controls_and_applications() -> tuple[
         ),
         "spectral periodic Poisson identity",
     )
+
+
+def _reservoir_application() -> ApplicationValidationEvidence:
+    from phydrax.applications import reservoir
+
     reservoir_step = reservoir.ReservoirPressureSystem.create(
         jnp.asarray((1e-6, 1e-6)),
         jnp.asarray(((1e-8, -1e-8), (-1e-8, 1e-8))),
@@ -579,7 +630,7 @@ def _controls_and_applications() -> tuple[
         jnp.full(2, 9e6),
         100.0,
     )
-    reservoir_application = ApplicationValidationEvidence(
+    return ApplicationValidationEvidence(
         "reservoir-pressure",
         "closed-two-cell-well-balance",
         (
@@ -592,6 +643,11 @@ def _controls_and_applications() -> tuple[
         ),
         "finite-volume material balance",
     )
+
+
+def _flight_trim_application() -> ApplicationValidationEvidence:
+    from phydrax.applications import flight_dynamics
+
     flight = flight_dynamics.RigidBodyFlightSystem.create(
         2.0, jnp.diag(jnp.asarray((1.0, 2.0, 3.0)))
     ).advance(
@@ -606,7 +662,7 @@ def _controls_and_applications() -> tuple[
         jnp.zeros(3),
         0.1,
     )
-    flight_application = ApplicationValidationEvidence(
+    return ApplicationValidationEvidence(
         "flight-dynamics",
         "gravity-trim",
         (
@@ -619,12 +675,6 @@ def _controls_and_applications() -> tuple[
             ("quaternion-norm-error", _float(flight.quaternion_norm_error), 0.0, 1e-12),
         ),
         "Newtonian static trim",
-    )
-    return tuple(controls), (
-        ded_application,
-        plasma_application,
-        reservoir_application,
-        flight_application,
     )
 
 

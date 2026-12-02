@@ -365,11 +365,6 @@ class InteriorAnchors(StrictModule):
 
         if self.time_interp == "hermite":
             raise ValueError("Hermite sensor tracks cannot be flattened into anchors.")
-        assert (
-            self.sensors is not None
-            and self.times is not None
-            and self.sensor_values is not None
-        )
         if self.space_label not in labels or self.time_label not in labels:
             raise KeyError(
                 f"Sensor-track anchors require labels ({self.space_label!r}, {self.time_label!r}) in {labels!r}."
@@ -379,22 +374,8 @@ class InteriorAnchors(StrictModule):
                 "Sensor-track anchors require domain labels exactly (space_label, time_label)."
             )
 
-        sensors = jnp.asarray(self.sensors, dtype=jnp.float64)
-        if sensors.ndim == 1:
-            sensors = sensors.reshape((1, -1))
-        times = jnp.asarray(self.times, dtype=jnp.float64).reshape((-1,))
-        values = jnp.asarray(self.sensor_values, dtype=jnp.float64)
-        if values.ndim == 1:
-            values = values.reshape((1, -1, 1))
-        elif values.ndim == 2:
-            values = values.reshape((values.shape[0], values.shape[1], 1))
-
-        m = sensors.shape[0]
-        n = times.shape[0]
-        if values.shape[0] != m or values.shape[1] != n:
-            raise ValueError(
-                "sensor_values must have shape (M, N) or (M, N, C) matching sensors/times."
-            )
+        sensors, times, values = self._as_track()
+        m, n = sensors.shape[0], times.shape[0]
 
         xs = jnp.broadcast_to(sensors[:, None, :], (m, n, sensors.shape[1])).reshape(
             (-1, sensors.shape[1])
@@ -407,16 +388,15 @@ class InteriorAnchors(StrictModule):
         return frozendict({self.space_label: xs, self.time_label: ts}), ys
 
     def _as_track(self) -> tuple[Array, Array, Array]:
-        assert (
-            self.sensors is not None
-            and self.times is not None
-            and self.sensor_values is not None
-        )
-        sensors = jnp.asarray(self.sensors, dtype=jnp.float64)
+        if self.sensors is None or self.times is None or self.sensor_values is None:
+            raise ValueError(
+                "Sensor-track interpolation requires sensors, times, and sensor_values."
+            )
+        sensors = self.sensors
         if sensors.ndim == 1:
             sensors = sensors.reshape((1, -1))
-        times = jnp.asarray(self.times, dtype=jnp.float64).reshape((-1,))
-        values = jnp.asarray(self.sensor_values, dtype=jnp.float64)
+        times = self.times
+        values = self.sensor_values
         if values.ndim == 1:
             values = values.reshape((1, -1, 1))
         elif values.ndim == 2:
@@ -1204,25 +1184,27 @@ class _InitialEnforcedOverlay(StrictModule):
         return enforce_initial(u, self.component, var=self.var, targets=self.targets)
 
 
-def _complement_where(wheres: Sequence[Callable | None], /) -> Callable | None:
-    if any(w is None for w in wheres):
+def _complement_where(
+    wheres: Sequence[Callable[[Array], Array] | None], /
+) -> Callable[[Array], Array] | None:
+    if any(predicate is None for predicate in wheres):
         return None
     if not wheres:
         return lambda x: jnp.asarray(True)
+    predicates = []
+    for predicate in wheres:
+        if not callable(predicate):
+            raise TypeError("Boundary piece predicate must be callable or None.")
+        predicates.append(predicate)
 
-    def _union(x: Array) -> Array:
-        fn = wheres[0]
-        assert callable(fn)
-        out = fn(x)
-        for fn in wheres[1:]:
-            assert callable(fn)
-            out = jnp.logical_or(out, fn(x))
-        return out
+    def complement(x: Array) -> Array:
+        pieces = iter(predicates)
+        union = next(pieces)(x)
+        for piece in pieces:
+            union = jnp.logical_or(union, piece(x))
+        return jnp.logical_not(union)
 
-    def _comp(x: Array) -> Array:
-        return jnp.logical_not(_union(x))
-
-    return _comp
+    return complement
 
 
 def _idw_weights(

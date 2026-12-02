@@ -141,9 +141,11 @@ def _adapter_pressure_law(
     /,
 ) -> Array:
     del reference, current, state
-    assert measure.current_normal is not None
-    pressure = jnp.asarray(args, dtype=measure.current_normal.dtype)
-    return pressure[..., None] * measure.current_normal
+    normal = measure.current_normal
+    if normal is None:
+        raise RuntimeError("Surface pressure quadrature requires a current normal.")
+    pressure = jnp.asarray(args, dtype=normal.dtype)
+    return pressure[..., None] * normal
 
 
 def _surface_adapter_quadrature(

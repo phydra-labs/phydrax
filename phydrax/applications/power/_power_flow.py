@@ -282,7 +282,8 @@ def solve_power_flow(
             injections[i].real + 1j * (qvalue - compiled.load_power[i].imag)
         )
         switching.add(buses[i].id)
-    assert fixed is not None
+    if fixed is None:
+        raise RuntimeError("The positive mode budget did not execute a fixed-mode solve.")
     # Evidence refers to the last actually solved mode, not an unexecuted proposal.
     modes_final = fixed.modes
     generated = np.asarray(

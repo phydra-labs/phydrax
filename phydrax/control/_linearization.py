@@ -234,7 +234,10 @@ def _point_model(
 
     def physical(state_value: Array, control_value: Array) -> tuple[Array, Array]:
         if system_type == "discrete":
-            assert isinstance(system, DiscreteSystem)
+            if not isinstance(system, DiscreteSystem):
+                raise RuntimeError(
+                    "Discrete control linearization requires a discrete system."
+                )
             result = system.evaluate_result(
                 DiscreteStepContext(time, target_time, step_index),
                 state_value,
@@ -248,7 +251,10 @@ def _point_model(
             value = accepted * poison
             successful = jnp.asarray(result.successful)
         else:
-            assert isinstance(system, ContinuousSystem)
+            if not isinstance(system, ContinuousSystem):
+                raise RuntimeError(
+                    "Differential control linearization requires a continuous system."
+                )
             value = _inexact(
                 system.evaluate(time, state_value, args, inputs=control_value)
             )

@@ -32,6 +32,8 @@ the exact fixed-pair Galerkin operator and face-area coordinate tangents and
 returns the implicit density/capacitance JVP. Pair classes and topology remain
 discrete derivative boundaries.
 
+`linear_result` retains the native batched solve status and diagnostics. Its right-hand-side axes are `(conductor,)` for the primal and `(parameter, conductor)` for a coordinate JVP.
+
 `advance_laplace_capacitance_3d` accepts an explicit
 `BoundaryRefinementResult`, target Galerkin product, target conductor
 selections, and one-to-one conductor correspondence. It returns a candidate

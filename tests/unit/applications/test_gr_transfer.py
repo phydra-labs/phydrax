@@ -63,7 +63,7 @@ def _snapshot(
     )
 
 
-def test_gr_transfer_scenario_1() -> None:
+def test_fast_light_fixed_stencil_reports_support_and_is_jittable() -> None:
     snapshot = _snapshot(0.0)
     coordinates = jnp.asarray([[0.2, 0.3, 0.4], [1.2, 0.3, 0.4]])
     plan = snapshot.prepare_sampling(coordinates)
@@ -91,6 +91,9 @@ def test_gr_transfer_scenario_1() -> None:
         )
     )(jnp.asarray(0.2))
     np.testing.assert_allclose(spatial_derivative, 1.0, rtol=1.0e-6)
+
+
+def test_monotone_slow_light_stationary_limit_matches_fast_light() -> None:
     first = _snapshot(0.0)
     second = _snapshot(1.0)
     worldtube = MonotoneSlowLightWorldtube(
@@ -109,6 +112,9 @@ def test_gr_transfer_scenario_1() -> None:
 
     with pytest.raises(ValueError, match="strictly increasing"):
         MonotoneSlowLightWorldtube((first, _snapshot(0.0)), worldtube_id="nonmonotone")
+
+
+def test_invariant_scalar_transfer_vacuum_slab_thin_and_thick_limits() -> None:
     units = InvariantTransferUnitContract.si_affine_length()
     plan = InvariantScalarTransferPlan(jnp.asarray([2.0]), units, path_id="slab")
 
@@ -362,7 +368,7 @@ def test_polarized_contracts() -> None:
     np.testing.assert_allclose(path.tangents[1], ray.event_ledger.tangent[0], atol=2.0e-7)
 
 
-def test_gr_transfer_scenario_2() -> None:
+def test_ray_metric_and_medium_chart_identities_are_exactly_bound() -> None:
     metric, ray = _flat_polarized_ray(jnp.asarray([0.0, 0.5]))
     path = PolarizedRayPath(ray, metric, ray_index=0)
     wrong_metric = minkowski_metric(
@@ -418,6 +424,9 @@ def test_gr_transfer_scenario_2() -> None:
     slow = worldtube.sample(worldtube.prepare_path_sampling(path))
     assert bool(slow.evidence.qualified[0])
     assert not bool(slow.evidence.in_support[-1])
+
+
+def test_opaque_metric_identity_flows_through_polarized_transfer() -> None:
     metric = LorentzianMetric(
         _OpaqueMinkowskiMetric(),
         chart=CoordinateChart("opaque-transfer-cartesian", ("t", "x", "y", "z")),

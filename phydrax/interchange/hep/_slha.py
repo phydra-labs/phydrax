@@ -186,32 +186,7 @@ def parse_slha(
         tokens = stripped.split()
         keyword = tokens[0].upper()
         if keyword == "BLOCK":
-            if len(tokens) < 2:
-                raise ValueError(f"SLHA BLOCK header is malformed on line {line_number}.")
-            name = tokens[1].upper()
-            scale = None
-            header_arguments: list[str] = []
-            index = 2
-            while index < len(tokens):
-                token = tokens[index]
-                upper = token.upper()
-                if upper == "Q=" and index + 1 < len(tokens):
-                    scale = _number(tokens[index + 1])
-                    index += 2
-                    continue
-                if upper.startswith("Q=") and len(token) > 2:
-                    scale = _number(token[2:])
-                    index += 1
-                    continue
-                header_arguments.append(token)
-                index += 1
-            active_block = _MutableBlock(
-                name,
-                scale,
-                [],
-                comment,
-                tuple(header_arguments),
-            )
+            active_block = _slha_block_header(tokens, comment, line_number)
             blocks.append(active_block)
             active_decay = None
             continue
@@ -245,18 +220,8 @@ def parse_slha(
             active_block.entries.append(entry)
             entry_count += 1
         elif active_decay is not None:
-            if len(tokens) < 3:
-                raise ValueError(
-                    f"SLHA decay channel is malformed on line {line_number}."
-                )
-            daughter_count = int(tokens[1])
-            daughters = tuple(int(token) for token in tokens[2:])
-            if daughter_count != len(daughters):
-                raise ValueError(
-                    f"SLHA decay daughter count is inconsistent on line {line_number}."
-                )
             active_decay.channels.append(
-                SLHADecayChannel(_number(tokens[0]), daughters, tokens[0], comment)
+                _slha_decay_channel(tokens, comment, line_number)
             )
             entry_count += 1
         else:
@@ -332,6 +297,55 @@ def parse_slha(
         source_id,
         profile_id,
     )
+
+
+def _slha_block_header(
+    tokens: list[str],
+    comment: str,
+    line_number: int,
+) -> _MutableBlock:
+    if len(tokens) < 2:
+        raise ValueError(f"SLHA BLOCK header is malformed on line {line_number}.")
+    name = tokens[1].upper()
+    scale = None
+    header_arguments: list[str] = []
+    index = 2
+    while index < len(tokens):
+        token = tokens[index]
+        upper = token.upper()
+        if upper == "Q=" and index + 1 < len(tokens):
+            scale = _number(tokens[index + 1])
+            index += 2
+            continue
+        if upper.startswith("Q=") and len(token) > 2:
+            scale = _number(token[2:])
+            index += 1
+            continue
+        header_arguments.append(token)
+        index += 1
+    return _MutableBlock(
+        name,
+        scale,
+        [],
+        comment,
+        tuple(header_arguments),
+    )
+
+
+def _slha_decay_channel(
+    tokens: list[str],
+    comment: str,
+    line_number: int,
+) -> SLHADecayChannel:
+    if len(tokens) < 3:
+        raise ValueError(f"SLHA decay channel is malformed on line {line_number}.")
+    daughter_count = int(tokens[1])
+    daughters = tuple(int(token) for token in tokens[2:])
+    if daughter_count != len(daughters):
+        raise ValueError(
+            f"SLHA decay daughter count is inconsistent on line {line_number}."
+        )
+    return SLHADecayChannel(_number(tokens[0]), daughters, tokens[0], comment)
 
 
 def serialize_slha(document: SLHADocument, /) -> bytes:

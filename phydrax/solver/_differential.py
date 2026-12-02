@@ -411,16 +411,9 @@ class DifferentialProblem(StrictModule):
             raise ValueError(
                 "PyTree DifferentialProblem stochastic terms require an explicit tree-valued noise layout."
             )
-        structured = tuple(
-            term for term in terms if term.representation in ("diagonal", "operator")
-        )
-        for term in structured:
-            if not state_is_array:
-                raise ValueError("Structured Wiener terms require one array state.")
-            assert tangent_shape is not None
+        for term in terms:
             if term.representation == "diagonal" and (
-                tangent_shape != tuple(state.shape)
-                or term.noise_shape != tuple(state.shape)
+                tangent_shape != point_shape or term.noise_shape != point_shape
             ):
                 raise ValueError(
                     "Diagonal Wiener terms require equal point, tangent, and noise shapes."
@@ -429,7 +422,10 @@ class DifferentialProblem(StrictModule):
         offset = 0
         slices: dict[str, tuple[int, int]] = {}
         for term in terms:
-            assert tangent_shape is not None
+            if tangent_shape is None:
+                raise RuntimeError(
+                    "Prepared Wiener terms require an array tangent shape."
+                )
             if term.representation == "operator":
                 term.coefficient_operator(
                     start,
@@ -502,6 +498,102 @@ class DifferentialProblem(StrictModule):
         )
 
 
+def _validated_differential_solution_state(
+    times: ArrayLike,
+    states: Any,
+    valid: ArrayLike,
+    terminal_time: ArrayLike,
+    terminal_state: Any,
+    sample_shape: Sequence[int],
+    /,
+) -> tuple[Array, Any, Array, tuple[int, ...], Array, Any, Array]:
+    if eqx.is_array_like(states):
+        clock = jnp.asarray(times)
+        arrays = validate_solution_arrays(
+            clock,
+            states,
+            valid,
+            sample_shape=sample_shape,
+            state_shape=None,
+            time_layout="per_path",
+            owner="DifferentialSolution",
+            time_dtype=_solution_clock_dtype(clock),
+        )
+        samples = arrays.sample_shape
+        times_array = arrays.times
+        states_array = arrays.states
+        valid_array = arrays.valid
+        state_shape = arrays.state_shape
+    else:
+        if tuple(sample_shape):
+            raise ValueError(
+                "PyTree DifferentialSolution currently requires scalar sample shape."
+            )
+        times_array = jnp.asarray(times)
+        valid_array = jnp.asarray(valid, dtype=jnp.bool_)
+        if times_array.ndim != 1 or valid_array.shape != times_array.shape:
+            raise ValueError("PyTree solution times/valid must share one rank-one shape.")
+        states_array = jax.tree.map(jnp.asarray, states)
+        if any(
+            leaf.ndim < 1 or leaf.shape[0] != times_array.size
+            for leaf in jax.tree.leaves(states_array)
+        ):
+            raise ValueError(
+                "Every PyTree solution leaf must begin with the saved-time axis."
+            )
+        samples = ()
+        state_shape = None
+    terminal_time_array = jnp.asarray(terminal_time, dtype=times_array.dtype)
+    if terminal_time_array.shape != samples:
+        raise ValueError("DifferentialSolution terminal_time must have the sample shape.")
+    if state_shape is not None:
+        terminal_state_array = jnp.asarray(terminal_state)
+        expected_terminal_shape = samples + state_shape
+        if terminal_state_array.shape != expected_terminal_shape:
+            raise ValueError(
+                "DifferentialSolution terminal_state must have shape "
+                f"{expected_terminal_shape}; got {terminal_state_array.shape}."
+            )
+        if terminal_state_array.dtype != states_array.dtype:
+            raise TypeError(
+                "DifferentialSolution terminal_state dtype must match states."
+            )
+        terminal_finite = jnp.all(
+            jnp.isfinite(terminal_state_array),
+            axis=tuple(range(len(samples), terminal_state_array.ndim)),
+        )
+    else:
+        terminal_state_array = jax.tree.map(jnp.asarray, terminal_state)
+        if jax.tree.structure(terminal_state_array) != jax.tree.structure(states_array):
+            raise ValueError(
+                "DifferentialSolution terminal_state must match the state PyTree."
+            )
+        terminal_finite_leaves = []
+        for terminal_leaf, saved_leaf in zip(
+            jax.tree.leaves(terminal_state_array),
+            jax.tree.leaves(states_array),
+            strict=True,
+        ):
+            if terminal_leaf.shape != saved_leaf.shape[1:]:
+                raise ValueError(
+                    "Each terminal_state leaf must omit the saved-time axis."
+                )
+            if terminal_leaf.dtype != saved_leaf.dtype:
+                raise TypeError("Each terminal_state leaf dtype must match saved states.")
+            terminal_finite_leaves.append(jnp.all(jnp.isfinite(terminal_leaf)))
+        terminal_finite = jnp.all(jnp.stack(tuple(terminal_finite_leaves)))
+    terminal_valid = jnp.isfinite(terminal_time_array) & terminal_finite
+    return (
+        times_array,
+        states_array,
+        valid_array,
+        samples,
+        terminal_time_array,
+        terminal_state_array,
+        terminal_valid,
+    )
+
+
 class DifferentialSolution(StrictModule):
     """Requested history plus the exact backend terminal state and provenance."""
 
@@ -562,88 +654,17 @@ class DifferentialSolution(StrictModule):
         problem_id: str | None = None,
         iteration_evidence: IterationEvidence | None = None,
     ) -> None:
-        if eqx.is_array_like(states):
-            clock = jnp.asarray(times)
-            arrays = validate_solution_arrays(
-                clock,
-                states,
-                valid,
-                sample_shape=sample_shape,
-                state_shape=None,
-                time_layout="per_path",
-                owner="DifferentialSolution",
-                time_dtype=_solution_clock_dtype(clock),
-            )
-            samples = arrays.sample_shape
-            times_array = arrays.times
-            states_array = arrays.states
-            valid_array = arrays.valid
-        else:
-            if tuple(sample_shape):
-                raise ValueError(
-                    "PyTree DifferentialSolution currently requires scalar sample shape."
-                )
-            times_array = jnp.asarray(times)
-            valid_array = jnp.asarray(valid, dtype=jnp.bool_)
-            if times_array.ndim != 1 or valid_array.shape != times_array.shape:
-                raise ValueError(
-                    "PyTree solution times/valid must share one rank-one shape."
-                )
-            states_array = jax.tree.map(jnp.asarray, states)
-            if any(
-                leaf.ndim < 1 or leaf.shape[0] != times_array.size
-                for leaf in jax.tree.leaves(states_array)
-            ):
-                raise ValueError(
-                    "Every PyTree solution leaf must begin with the saved-time axis."
-                )
-            samples = ()
-        terminal_time_array = jnp.asarray(terminal_time, dtype=times_array.dtype)
-        if terminal_time_array.shape != samples:
-            raise ValueError(
-                "DifferentialSolution terminal_time must have the sample shape."
-            )
-        if eqx.is_array_like(states_array):
-            terminal_state_array = jnp.asarray(terminal_state)
-            expected_terminal_shape = samples + arrays.state_shape
-            if terminal_state_array.shape != expected_terminal_shape:
-                raise ValueError(
-                    "DifferentialSolution terminal_state must have shape "
-                    f"{expected_terminal_shape}; got {terminal_state_array.shape}."
-                )
-            if terminal_state_array.dtype != states_array.dtype:
-                raise TypeError(
-                    "DifferentialSolution terminal_state dtype must match states."
-                )
-            terminal_finite = jnp.all(
-                jnp.isfinite(terminal_state_array),
-                axis=tuple(range(len(samples), terminal_state_array.ndim)),
-            )
-        else:
-            terminal_state_array = jax.tree.map(jnp.asarray, terminal_state)
-            if jax.tree.structure(terminal_state_array) != jax.tree.structure(
-                states_array
-            ):
-                raise ValueError(
-                    "DifferentialSolution terminal_state must match the state PyTree."
-                )
-            terminal_finite_leaves = []
-            for terminal_leaf, saved_leaf in zip(
-                jax.tree.leaves(terminal_state_array),
-                jax.tree.leaves(states_array),
-                strict=True,
-            ):
-                if terminal_leaf.shape != saved_leaf.shape[1:]:
-                    raise ValueError(
-                        "Each terminal_state leaf must omit the saved-time axis."
-                    )
-                if terminal_leaf.dtype != saved_leaf.dtype:
-                    raise TypeError(
-                        "Each terminal_state leaf dtype must match saved states."
-                    )
-                terminal_finite_leaves.append(jnp.all(jnp.isfinite(terminal_leaf)))
-            terminal_finite = jnp.all(jnp.stack(tuple(terminal_finite_leaves)))
-        terminal_valid = jnp.isfinite(terminal_time_array) & terminal_finite
+        (
+            times_array,
+            states_array,
+            valid_array,
+            samples,
+            terminal_time_array,
+            terminal_state_array,
+            terminal_valid,
+        ) = _validated_differential_solution_state(
+            times, states, valid, terminal_time, terminal_state, sample_shape
+        )
         if not isinstance(solver_name, str) or not solver_name:
             raise ValueError("DifferentialSolution solver_name must be non-empty.")
         resolved_solver_id = f"solver:{solver_name}" if solver_id is None else solver_id

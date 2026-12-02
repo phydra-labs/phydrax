@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from enum import IntEnum
 from math import isfinite
-from typing import Any, Literal, TypeAlias
+from typing import Any, Literal, NamedTuple, TypeAlias
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -52,6 +52,7 @@ from ._rod_plant import (
 from ._rod_reduced_dynamics import (
     PreparedReducedRodDynamics,
     ReducedRodDynamicsEvaluation,
+    ReducedRodInverseMassResult,
     ReducedRodMaterialControl,
     ReducedRodMaterialState,
 )
@@ -122,6 +123,171 @@ class ReducedRodContactPlantState(StrictModule):
         self.actuator_state = actuator_state
         self.contact_state = contact_state
         self.sensor_state = sensor_state
+
+
+def _prepare_rod_contact_law(
+    capacity: int,
+    dynamic_friction: ArrayLike,
+    static_friction: ArrayLike | None,
+    compliance: ArrayLike,
+    capability_id: RodContactCapabilityId | None,
+    /,
+) -> tuple[Array, Array, np.ndarray, RodContactCapabilityId]:
+    dynamic = _route_values(dynamic_friction, capacity, "dynamic_friction")
+    static = (
+        dynamic
+        if static_friction is None
+        else _route_values(static_friction, capacity, "static_friction")
+    )
+    if np.any(np.asarray(dynamic) < 0.0) or np.any(
+        np.asarray(static) < np.asarray(dynamic)
+    ):
+        raise ValueError("Friction requires static >= dynamic >= 0.")
+    compliance_ = np.asarray(compliance)
+    if (
+        not np.issubdtype(compliance_.dtype, np.inexact)
+        or np.iscomplexobj(compliance_)
+        or np.any(~np.isfinite(compliance_))
+        or np.any(compliance_ < 0.0)
+        or compliance_.shape not in ((), (3,), (capacity, 3))
+    ):
+        raise ValueError(
+            "compliance must be a finite nonnegative scalar, local vector, or contact-local array."
+        )
+    derived_capability: RodContactCapabilityId = (
+        FRICTIONLESS_ROD_CONTACT_CAPABILITY
+        if not np.any(np.asarray(static) != 0.0)
+        else ISOTROPIC_COULOMB_ROD_CONTACT_CAPABILITY
+    )
+    selected_capability = derived_capability if capability_id is None else capability_id
+    if selected_capability not in (
+        FRICTIONLESS_ROD_CONTACT_CAPABILITY,
+        ISOTROPIC_COULOMB_ROD_CONTACT_CAPABILITY,
+    ):
+        raise ValueError("Unsupported rod contact capability_id.")
+    if selected_capability != derived_capability:
+        raise ValueError("capability_id does not match the prepared friction law.")
+    return dynamic, static, compliance_, selected_capability
+
+
+def _rod_contact_initial_state(
+    dynamics: PreparedReducedRodDynamics,
+    initial_reduced_state: ReducedRodState | None,
+    initial_material_state: ReducedRodMaterialState | None,
+    search: PreparedRodContactSearch,
+    capacity: int,
+    /,
+) -> tuple[ReducedRodContactPlantState, ReducedRodPlantParameters]:
+    reduced = (
+        dynamics.reduction.initialize_state()
+        if initial_reduced_state is None
+        else initial_reduced_state
+    )
+    dynamics.reduction.validate_state(reduced)
+    material = (
+        dynamics.initialize_material_state()
+        if initial_material_state is None
+        else initial_material_state
+    )
+    if not isinstance(material, ReducedRodMaterialState):
+        raise TypeError("initial_material_state must be ReducedRodMaterialState or None.")
+    template = dynamics.initialize_material_state()
+    if (
+        material.stretch_shear_history.shape != template.stretch_shear_history.shape
+        or material.stretch_shear_history.dtype != template.stretch_shear_history.dtype
+        or material.bend_twist_history.shape != template.bend_twist_history.shape
+        or material.bend_twist_history.dtype != template.bend_twist_history.dtype
+    ):
+        raise ValueError("Initial material history does not match prepared dynamics.")
+    dtype = reduced.values.dtype
+    empty = jnp.zeros((0,), dtype=dtype)
+    manifold = empty_rod_contact_manifold(
+        capacity, catalogue_id=search.catalogue_id, dtype=dtype
+    )
+    initial = ReducedRodContactPlantState(
+        reduced,
+        material,
+        ReducedRodPassiveActuatorState(empty),
+        manifold,
+        ReducedRodPassiveSensorState(empty),
+    )
+    parameters = ReducedRodPlantParameters(empty)
+    return initial, parameters
+
+
+def _rod_contact_signature(
+    dynamics: PreparedReducedRodDynamics,
+    policy: ReducedRodIntegratorPolicy,
+    participant: ReducedRodCapsuleContactParticipant,
+    search: PreparedRodContactSearch,
+    ccd: RodContactCCDPlan,
+    solver: ContactConeSolverPlan,
+    initial: ReducedRodContactPlantState,
+    dynamic: Array,
+    compliance_: np.ndarray,
+    /,
+    *,
+    capacity: int,
+    speculative_iterations: int,
+    selected_capability: RodContactCapabilityId,
+    relaxation: float,
+) -> ExecutableSignature:
+    reduced, material, manifold = (
+        initial.reduced_state,
+        initial.material_state,
+        initial.contact_state,
+    )
+    return ExecutableSignature(
+        shapes={
+            "reduced_state": reduced.values.shape,
+            "stretch_shear_history": material.stretch_shear_history.shape,
+            "bend_twist_history": material.bend_twist_history.shape,
+            "manifold_keys": manifold.route_keys.shape,
+            "manifold_impulse": manifold.impulse.shape,
+            "manifold_slip": manifold.slip.shape,
+            "friction": dynamic.shape,
+            "compliance": compliance_.shape,
+            "parameters": (0,),
+        },
+        dtypes={
+            "mechanics": reduced.values.dtype,
+            "history": manifold.impulse.dtype,
+            "keys": manifold.route_keys.dtype,
+        },
+        space_ids={
+            "configuration_tangent": dynamics.reduction.coefficient_space.space_id,
+            "effort_cotangent": dynamics.reduction.reduced_effort_space.space_id,
+            "contact_velocity": participant.contact_velocity_space.space_id,
+        },
+        topology_ids={
+            "native_rod": dynamics.reduction.rod.prepared_id,
+            "reduction": dynamics.reduction.prepared_id,
+            "capsules": participant.geometry.prepared_id,
+            "contact_search": search.prepared_id,
+        },
+        capacities={
+            "coordinates": dynamics.reduction.plan.coordinate_count,
+            "nodes": dynamics.reduction.rod.plan.node_count,
+            "segments": dynamics.reduction.rod.plan.segment_count,
+            "self_contact_routes": search.plan.capacity,
+            "plane_contact_routes": search.plan.plane_capacity,
+            "manifold_routes": capacity,
+            "ccd_iterations": ccd.maximum_iterations,
+            "cone_iterations": solver.maximum_iterations,
+            "speculative_contact_iterations": speculative_iterations,
+        },
+        algorithm_facts={
+            "integrator": policy.route,
+            "integrator_policy_id": policy.policy_id,
+            "search_route": int(search.plan.route),
+            "ccd_plan_id": ccd.plan_id,
+            "cone_solver_id": solver.plan_id,
+            "speculative_contact_iterations": speculative_iterations,
+            "capability_id": selected_capability,
+            "time_policy": "full-requested-interval-or-reject",
+            "speculative_relaxation": relaxation,
+        },
+    )
 
 
 class ReducedRodContactEnergyEvidence(StrictModule):
@@ -252,6 +418,37 @@ def _first_failure_status(
     return status
 
 
+class _RodContactImpact(NamedTuple):
+    free_step: ReducedRodStepResult
+    swept_ccd: RodContactCCDResult
+    full_interval_covered: Array
+    event_q: Array
+    event_positions: Array
+    event_search: RodContactSearchResult
+    event_manifold: RodContactManifoldTransition
+    remaining: Array
+    zero_effort: Array
+    inverse_mass: ReducedRodInverseMassResult
+    response: CompositeContactResult
+    post_velocity: Array
+    uncorrected_q: Array
+
+
+class _RodContactRecertification(NamedTuple):
+    final_search: RodContactSearchResult
+    response: CompositeContactResult
+    inverse_mass: ReducedRodInverseMassResult
+    correction_ccd: RodContactCCDResult
+    correction_covered: Array
+    corrected_reduced: ReducedRodState
+    corrected_evaluation: ReducedRodDynamicsEvaluation
+    authoritative_response_manifold: RodContactManifoldTransition
+    position_correction_iterations: int
+    fixed_point_residual: Array
+    position_correction_norm: Array
+    position_correction_successful: Array
+
+
 class PreparedReducedRodContactPlant(AbstractDiscretePlant, NonTrainableState):
     """Atomic fixed-base capsule-rod mechanics and nonsmooth contact plant.
 
@@ -365,79 +562,13 @@ class PreparedReducedRodContactPlant(AbstractDiscretePlant, NonTrainableState):
         if any(not isfinite(value) or value < 0.0 for value in tolerances):
             raise ValueError("Contact plant tolerances must be finite and nonnegative.")
         capacity = search.plan.total_capacity
-        dynamic = _route_values(dynamic_friction, capacity, "dynamic_friction")
-        static = (
-            dynamic
-            if static_friction is None
-            else _route_values(static_friction, capacity, "static_friction")
+        dynamic, static, compliance_, selected_capability = _prepare_rod_contact_law(
+            capacity, dynamic_friction, static_friction, compliance, capability_id
         )
-        if np.any(np.asarray(dynamic) < 0.0) or np.any(
-            np.asarray(static) < np.asarray(dynamic)
-        ):
-            raise ValueError("Friction requires static >= dynamic >= 0.")
-        compliance_ = np.asarray(compliance)
-        if (
-            not np.issubdtype(compliance_.dtype, np.inexact)
-            or np.iscomplexobj(compliance_)
-            or np.any(~np.isfinite(compliance_))
-            or np.any(compliance_ < 0.0)
-            or compliance_.shape not in ((), (3,), (capacity, 3))
-        ):
-            raise ValueError(
-                "compliance must be a finite nonnegative scalar, local vector, or contact-local array."
-            )
-        derived_capability: RodContactCapabilityId = (
-            FRICTIONLESS_ROD_CONTACT_CAPABILITY
-            if not np.any(np.asarray(static) != 0.0)
-            else ISOTROPIC_COULOMB_ROD_CONTACT_CAPABILITY
+        initial, parameters = _rod_contact_initial_state(
+            dynamics, initial_reduced_state, initial_material_state, search, capacity
         )
-        selected_capability = (
-            derived_capability if capability_id is None else capability_id
-        )
-        if selected_capability not in (
-            FRICTIONLESS_ROD_CONTACT_CAPABILITY,
-            ISOTROPIC_COULOMB_ROD_CONTACT_CAPABILITY,
-        ):
-            raise ValueError("Unsupported rod contact capability_id.")
-        if selected_capability != derived_capability:
-            raise ValueError("capability_id does not match the prepared friction law.")
-        reduced = (
-            dynamics.reduction.initialize_state()
-            if initial_reduced_state is None
-            else initial_reduced_state
-        )
-        dynamics.reduction.validate_state(reduced)
-        material = (
-            dynamics.initialize_material_state()
-            if initial_material_state is None
-            else initial_material_state
-        )
-        if not isinstance(material, ReducedRodMaterialState):
-            raise TypeError(
-                "initial_material_state must be ReducedRodMaterialState or None."
-            )
-        template = dynamics.initialize_material_state()
-        if (
-            material.stretch_shear_history.shape != template.stretch_shear_history.shape
-            or material.stretch_shear_history.dtype
-            != template.stretch_shear_history.dtype
-            or material.bend_twist_history.shape != template.bend_twist_history.shape
-            or material.bend_twist_history.dtype != template.bend_twist_history.dtype
-        ):
-            raise ValueError("Initial material history does not match prepared dynamics.")
-        dtype = reduced.values.dtype
-        empty = jnp.zeros((0,), dtype=dtype)
-        manifold = empty_rod_contact_manifold(
-            capacity, catalogue_id=search.catalogue_id, dtype=dtype
-        )
-        initial = ReducedRodContactPlantState(
-            reduced,
-            material,
-            ReducedRodPassiveActuatorState(empty),
-            manifold,
-            ReducedRodPassiveSensorState(empty),
-        )
-        parameters = ReducedRodPlantParameters(empty)
+        dtype = initial.reduced_state.values.dtype
         material_control = dynamics.initialize_material_control()
         state_schema = ArrayPyTreeSchema.from_tree(initial, case_ndim=0)
         parameter_schema = ArrayPyTreeSchema.from_tree(parameters, case_ndim=0)
@@ -477,56 +608,20 @@ class PreparedReducedRodContactPlant(AbstractDiscretePlant, NonTrainableState):
                 ),
             },
         )
-        signature = ExecutableSignature(
-            shapes={
-                "reduced_state": reduced.values.shape,
-                "stretch_shear_history": material.stretch_shear_history.shape,
-                "bend_twist_history": material.bend_twist_history.shape,
-                "manifold_keys": manifold.route_keys.shape,
-                "manifold_impulse": manifold.impulse.shape,
-                "manifold_slip": manifold.slip.shape,
-                "friction": dynamic.shape,
-                "compliance": compliance_.shape,
-                "parameters": (0,),
-            },
-            dtypes={
-                "mechanics": reduced.values.dtype,
-                "history": manifold.impulse.dtype,
-                "keys": manifold.route_keys.dtype,
-            },
-            space_ids={
-                "configuration_tangent": dynamics.reduction.coefficient_space.space_id,
-                "effort_cotangent": dynamics.reduction.reduced_effort_space.space_id,
-                "contact_velocity": participant.contact_velocity_space.space_id,
-            },
-            topology_ids={
-                "native_rod": dynamics.reduction.rod.prepared_id,
-                "reduction": dynamics.reduction.prepared_id,
-                "capsules": participant.geometry.prepared_id,
-                "contact_search": search.prepared_id,
-            },
-            capacities={
-                "coordinates": dynamics.reduction.plan.coordinate_count,
-                "nodes": dynamics.reduction.rod.plan.node_count,
-                "segments": dynamics.reduction.rod.plan.segment_count,
-                "self_contact_routes": search.plan.capacity,
-                "plane_contact_routes": search.plan.plane_capacity,
-                "manifold_routes": capacity,
-                "ccd_iterations": ccd.maximum_iterations,
-                "cone_iterations": solver.maximum_iterations,
-                "speculative_contact_iterations": speculative_iterations,
-            },
-            algorithm_facts={
-                "integrator": policy.route,
-                "integrator_policy_id": policy.policy_id,
-                "search_route": int(search.plan.route),
-                "ccd_plan_id": ccd.plan_id,
-                "cone_solver_id": solver.plan_id,
-                "speculative_contact_iterations": speculative_iterations,
-                "capability_id": selected_capability,
-                "time_policy": "full-requested-interval-or-reject",
-                "speculative_relaxation": relaxation,
-            },
+        signature = _rod_contact_signature(
+            dynamics,
+            policy,
+            participant,
+            search,
+            ccd,
+            solver,
+            initial,
+            dynamic,
+            compliance_,
+            capacity=capacity,
+            speculative_iterations=speculative_iterations,
+            selected_capability=selected_capability,
+            relaxation=relaxation,
         )
         plant_id = canonical_fingerprint(
             {
@@ -692,6 +787,13 @@ class PreparedReducedRodContactPlant(AbstractDiscretePlant, NonTrainableState):
             raise TypeError("source must be ReducedRodContactPlantState.")
         if not isinstance(parameters, ReducedRodPlantParameters):
             raise TypeError("parameters must be ReducedRodPlantParameters.")
+        impact = self._solve_contact_impact(source, context)
+        recertified = self._recertify_contact_endpoint(source, context, impact)
+        return self._publish_contact_proposal(source, impact, recertified)
+
+    def _solve_contact_impact(
+        self, source: ReducedRodContactPlantState, context: PlantStepContext, /
+    ) -> _RodContactImpact:
         integration_source = ReducedRodIntegrationState(
             source.reduced_state,
             source.material_state,
@@ -767,7 +869,8 @@ class PreparedReducedRodContactPlant(AbstractDiscretePlant, NonTrainableState):
         post_velocity = response.post_velocities[0]
         uncorrected_q = event_q + remaining * post_velocity
         uncorrected_positions = self.participant.positions(uncorrected_q)
-        correction_ccd = self.ccd.evaluate(
+        # Check the first corrected path before speculative recertification.
+        self.ccd.evaluate(
             self.search,
             event_positions,
             uncorrected_positions,
@@ -775,7 +878,39 @@ class PreparedReducedRodContactPlant(AbstractDiscretePlant, NonTrainableState):
                 event_manifold.witnesses.valid
             ],
         )
-        correction_covered = correction_ccd.evidence.full_step_safe
+        return _RodContactImpact(
+            free_step,
+            swept_ccd,
+            full_interval_covered,
+            event_q,
+            event_positions,
+            event_search,
+            event_manifold,
+            remaining,
+            zero_effort,
+            inverse_mass,
+            response,
+            post_velocity,
+            uncorrected_q,
+        )
+
+    def _recertify_contact_endpoint(
+        self,
+        source: ReducedRodContactPlantState,
+        context: PlantStepContext,
+        impact: _RodContactImpact,
+        /,
+    ) -> _RodContactRecertification:
+        free_reduced = impact.free_step.candidate_state.reduced_state
+        event_q = impact.event_q
+        event_positions = impact.event_positions
+        event_manifold = impact.event_manifold
+        remaining = impact.remaining
+        zero_effort = impact.zero_effort
+        inverse_mass = impact.inverse_mass
+        response = impact.response
+        post_velocity = impact.post_velocity
+        uncorrected_q = impact.uncorrected_q
         corrected_q = uncorrected_q
         position_correction_iterations = 0
         position_correction_norm = jnp.asarray(0.0, dtype=corrected_q.dtype)
@@ -886,7 +1021,32 @@ class PreparedReducedRodContactPlant(AbstractDiscretePlant, NonTrainableState):
             step_size=context.duration,
             native_loads=self.native_loads,
         )
-        response_manifold = authoritative_response_manifold
+        return _RodContactRecertification(
+            final_search,
+            response,
+            inverse_mass,
+            correction_ccd,
+            correction_covered,
+            corrected_reduced,
+            corrected_evaluation,
+            authoritative_response_manifold,
+            position_correction_iterations,
+            fixed_point_residual,
+            position_correction_norm,
+            position_correction_successful,
+        )
+
+    def _publish_contact_proposal(
+        self,
+        source: ReducedRodContactPlantState,
+        impact: _RodContactImpact,
+        recertified: _RodContactRecertification,
+        /,
+    ) -> PlantProposal:
+        response = recertified.response
+        corrected_evaluation = recertified.corrected_evaluation
+        final_search = recertified.final_search
+        response_manifold = recertified.authoritative_response_manifold
         response_valid = response_manifold.witnesses.valid
         candidate_event_contact = record_contact_response(
             response_manifold.manifold.candidate,
@@ -894,7 +1054,7 @@ class PreparedReducedRodContactPlant(AbstractDiscretePlant, NonTrainableState):
             response.candidate_impulse,
             response.branch,
             response.slip_velocity,
-            step_size=remaining,
+            step_size=impact.remaining,
             valid=response_valid,
         )
         accepted_event_contact = record_contact_response(
@@ -903,7 +1063,7 @@ class PreparedReducedRodContactPlant(AbstractDiscretePlant, NonTrainableState):
             response.impulse,
             response.branch,
             response.slip_velocity,
-            step_size=remaining,
+            step_size=impact.remaining,
             valid=response_valid,
         )
         candidate_final_manifold = update_rod_contact_manifold(
@@ -919,14 +1079,14 @@ class PreparedReducedRodContactPlant(AbstractDiscretePlant, NonTrainableState):
             retention_steps=self.retention_steps,
         )
         candidate = ReducedRodContactPlantState(
-            corrected_reduced,
+            recertified.corrected_reduced,
             corrected_evaluation.candidate_material_state,
             source.actuator_state,
             candidate_final_manifold.manifold.candidate,
             source.sensor_state,
         )
         accepted_payload = ReducedRodContactPlantState(
-            corrected_reduced,
+            recertified.corrected_reduced,
             corrected_evaluation.candidate_material_state,
             source.actuator_state,
             accepted_final_manifold.manifold.candidate,
@@ -934,42 +1094,53 @@ class PreparedReducedRodContactPlant(AbstractDiscretePlant, NonTrainableState):
         )
         final_minimum_gap = _minimum_gap(final_search)
         gap_valid = final_minimum_gap >= -self.gap_tolerance
-        energy = self._energy_evidence(source, free_step, corrected_evaluation, response)
-        conservation = self._conservation_evidence(inverse_mass, response)
-        mass_valid = inverse_mass.solve_evidence.valid
+        energy = self._energy_evidence(
+            source, impact.free_step, corrected_evaluation, response
+        )
+        conservation = self._conservation_evidence(recertified.inverse_mass, response)
+        mass_valid = recertified.inverse_mass.solve_evidence.valid
         status = _first_failure_status(
             (
-                (free_step.successful, ReducedRodContactPlantStatus.FREE_DYNAMICS_FAILED),
                 (
-                    swept_ccd.search.evidence.failure
+                    impact.free_step.successful,
+                    ReducedRodContactPlantStatus.FREE_DYNAMICS_FAILED,
+                ),
+                (
+                    impact.swept_ccd.search.evidence.failure
                     != int(RodContactSearchFailure.CAPACITY_OVERFLOW),
                     ReducedRodContactPlantStatus.SEARCH_CAPACITY_EXCEEDED,
                 ),
-                (swept_ccd.search.successful, ReducedRodContactPlantStatus.SEARCH_FAILED),
-                (swept_ccd.successful, ReducedRodContactPlantStatus.CCD_FAILED),
                 (
-                    full_interval_covered,
+                    impact.swept_ccd.search.successful,
+                    ReducedRodContactPlantStatus.SEARCH_FAILED,
+                ),
+                (impact.swept_ccd.successful, ReducedRodContactPlantStatus.CCD_FAILED),
+                (
+                    impact.full_interval_covered,
                     ReducedRodContactPlantStatus.CCD_SAFE_PREFIX_ONLY,
                 ),
                 (
-                    event_search.successful,
+                    impact.event_search.successful,
                     ReducedRodContactPlantStatus.EVENT_SEARCH_FAILED,
                 ),
                 (
-                    event_manifold.manifold.successful,
+                    impact.event_manifold.manifold.successful,
                     ReducedRodContactPlantStatus.MANIFOLD_TRANSITION_FAILED,
                 ),
                 (mass_valid, ReducedRodContactPlantStatus.MASS_RESPONSE_FAILED),
                 (response.successful, ReducedRodContactPlantStatus.RESPONSE_SOLVE_FAILED),
                 (
-                    position_correction_successful,
+                    recertified.position_correction_successful,
                     ReducedRodContactPlantStatus.CORRECTED_INTEGRATION_FAILED,
                 ),
                 (
                     corrected_evaluation.valid,
                     ReducedRodContactPlantStatus.CORRECTED_INTEGRATION_FAILED,
                 ),
-                (correction_covered, ReducedRodContactPlantStatus.CORRECTION_CCD_FAILED),
+                (
+                    recertified.correction_covered,
+                    ReducedRodContactPlantStatus.CORRECTION_CCD_FAILED,
+                ),
                 (
                     final_search.successful,
                     ReducedRodContactPlantStatus.FINAL_SEARCH_FAILED,
@@ -985,15 +1156,15 @@ class PreparedReducedRodContactPlant(AbstractDiscretePlant, NonTrainableState):
             )
         )
         finite = (
-            free_step.evidence.finite
-            & swept_ccd.evidence.finite
-            & event_search.evidence.finite
-            & event_manifold.manifold.finite
-            & inverse_mass.solve_evidence.finite
+            impact.free_step.evidence.finite
+            & impact.swept_ccd.evidence.finite
+            & impact.event_search.evidence.finite
+            & impact.event_manifold.manifold.finite
+            & recertified.inverse_mass.solve_evidence.finite
             & response.evidence.finite
             & corrected_evaluation.finite
-            & position_correction_successful
-            & correction_ccd.evidence.finite
+            & recertified.position_correction_successful
+            & recertified.correction_ccd.evidence.finite
             & final_search.evidence.finite
             & candidate_final_manifold.manifold.finite
             & accepted_final_manifold.manifold.finite
@@ -1004,28 +1175,28 @@ class PreparedReducedRodContactPlant(AbstractDiscretePlant, NonTrainableState):
         successful = (status == int(ReducedRodContactPlantStatus.SUCCESS)) & finite
         backend_status = jnp.where(
             response.successful,
-            free_step.backend_status,
+            impact.free_step.backend_status,
             response.cone.evidence.iterations,
         ).astype(jnp.int32)
         evidence = ReducedRodContactPlantStepEvidence(
-            free_step,
-            swept_ccd,
-            event_search,
-            event_manifold,
+            impact.free_step,
+            impact.swept_ccd,
+            impact.event_search,
+            impact.event_manifold,
             response,
             corrected_evaluation,
-            correction_ccd,
+            recertified.correction_ccd,
             final_search,
             candidate_final_manifold,
             accepted_final_manifold,
             final_minimum_gap,
-            jnp.asarray(position_correction_iterations, dtype=jnp.int32),
-            fixed_point_residual,
-            position_correction_norm,
-            position_correction_successful,
+            jnp.asarray(recertified.position_correction_iterations, dtype=jnp.int32),
+            recertified.fixed_point_residual,
+            recertified.position_correction_norm,
+            recertified.position_correction_successful,
             energy,
             conservation,
-            full_interval_covered,
+            impact.full_interval_covered,
             finite,
             successful,
             status,

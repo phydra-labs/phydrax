@@ -1391,7 +1391,8 @@ class PreparedRodDynamics(StrictModule, NonTrainableState):
             angular_increment = jnp.max(jnp.abs(time_step * angular_velocity))
         else:
             inertia_solve = self.inertia_solve
-            assert inertia_solve is not None
+            if inertia_solve is None:
+                raise RuntimeError("Spatial rods require a prepared inertia solve.")
             angular_momentum = ein.contract(
                 "sij,sj->si", rod_plan.segment_inertias, state.angular_velocities
             )

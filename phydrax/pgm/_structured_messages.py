@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from typing import Literal
 
+import jax
 import jax.numpy as jnp
 import jax.scipy as jsp
 from jax import Array
@@ -19,11 +20,16 @@ from ._model import (
 
 
 def _reduce(values: Array, mode: Literal["sum", "max"], /, *, axis: int = -1) -> Array:
-    return (
-        jsp.special.logsumexp(values, axis=axis)
+    # An all-impossible count has log weight -inf and zero derivative.
+    # Never differentiate logsumexp(-inf,...,-inf) in padded recurrence lanes.
+    empty = jnp.all(jnp.isneginf(values), axis=axis, keepdims=True)
+    safe = jnp.where(empty, 0.0, values)
+    reduced = (
+        jsp.special.logsumexp(safe, axis=axis)
         if mode == "sum"
-        else jnp.max(values, axis=axis)
+        else jnp.max(safe, axis=axis)
     )
+    return jnp.where(jnp.squeeze(empty, axis=axis), -jnp.inf, reduced)
 
 
 def _normalize(values: Array) -> Array:
@@ -189,18 +195,6 @@ def logical_factor_messages(
     return tuple(outputs)
 
 
-def _count_convolution(left: Array, right: Array, mode: Literal["sum", "max"]) -> Array:
-    output = []
-    for count in range(left.shape[-1] + right.shape[-1] - 1):
-        terms = []
-        for left_count in range(left.shape[-1]):
-            right_count = count - left_count
-            if 0 <= right_count < right.shape[-1]:
-                terms.append(left[:, left_count] + right[:, right_count])
-        output.append(_reduce(jnp.stack(terms, axis=-1), mode))
-    return jnp.stack(output, axis=-1)
-
-
 def cardinality_factor_messages(
     group: BinaryCardinalityFactorGroup,
     incoming: tuple[Array, ...],
@@ -209,22 +203,47 @@ def cardinality_factor_messages(
     mode: Literal["sum", "max"],
 ) -> tuple[Array, ...]:
     """Compute binary cardinality messages by count dynamic programming."""
-    outputs = []
-    factor_count = incoming[0].shape[0]
-    for target in range(len(incoming)):
-        distribution = jnp.zeros((factor_count, 1), dtype=incoming[target].dtype)
-        for index, values in enumerate(incoming):
-            if index != target:
-                distribution = _count_convolution(distribution, values, mode)
-        scores = []
-        for target_state in range(2):
-            potentials = jnp.asarray(
-                group.log_count_potentials,
-                dtype=incoming[target].dtype,
-            )[:, target_state : target_state + distribution.shape[-1]]
-            scores.append(_reduce(distribution + potentials, mode))
-        outputs.append(_normalize(jnp.stack(scores, axis=-1)))
-    return tuple(outputs)
+    size = len(incoming)
+    values = jnp.stack(incoming)
+    potential = jnp.asarray(group.log_count_potentials, dtype=values.dtype)
+    initial = (
+        jnp.full((values.shape[1], size), -jnp.inf, dtype=values.dtype).at[:, 0].set(0.0)
+    )
+
+    def outgoing(target: Array) -> Array:
+        def convolve(
+            distribution: Array, entry: tuple[Array, Array]
+        ) -> tuple[Array, None]:
+            index, signal = entry
+
+            def update() -> Array:
+                stay = distribution + signal[:, 0, None]
+                move = jnp.concatenate(
+                    (
+                        jnp.full_like(distribution[:, :1], -jnp.inf),
+                        distribution[:, :-1] + signal[:, 1, None],
+                    ),
+                    axis=1,
+                )
+                return _reduce(jnp.stack((move, stay), axis=-1), mode)
+
+            return jax.lax.cond(index == target, lambda: distribution, update), None
+
+        counts, _ = jax.lax.scan(
+            convolve, initial, (jnp.arange(size, dtype=jnp.int32), values)
+        )
+        return _normalize(
+            jnp.stack(
+                (
+                    _reduce(counts + potential[:, :size], mode),
+                    _reduce(counts + potential[:, 1:], mode),
+                ),
+                axis=-1,
+            )
+        )
+
+    messages = jax.lax.map(outgoing, jnp.arange(size, dtype=jnp.int32))
+    return tuple(messages)
 
 
 __all__ = [

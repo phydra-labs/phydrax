@@ -790,8 +790,8 @@ def _cut_cover(
     return np.sort(
         np.concatenate(
             (
-                first[~np.asarray(reached_rows, dtype=bool)],
-                second[np.asarray(reached_columns, dtype=bool)],
+                first[~np.asarray(reached_rows, dtype=np.bool_)],
+                second[np.asarray(reached_columns, dtype=np.bool_)],
             )
         )
     )

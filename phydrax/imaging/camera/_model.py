@@ -299,14 +299,13 @@ def _optics_status_to_ray_status(status: Array, /) -> Array:
 
 def _project_through_refractive_stack(
     camera: CameraModel,
+    stack: PlanarRefractiveStack,
     points: Array,
     initial_normalized: Array,
     *,
     maximum_iterations: int,
     tolerance: float,
 ) -> tuple[Array, Array, Array]:
-    stack = camera.refractive_stack
-    assert stack is not None
     origin = camera.pose.frame.translation.astype(points.dtype)
     rotation = camera.pose.frame.rotation.astype(points.dtype)
     solve_plan = SmallLinearSolvePlan(
@@ -430,10 +429,12 @@ def project_points(
         int(ProjectionStatus.SUCCESS),
         dtype=jnp.int32,
     )
-    if camera.refractive_stack is not None:
+    stack = camera.refractive_stack
+    if stack is not None:
         normalized, refraction_valid, refraction_status = (
             _project_through_refractive_stack(
                 camera,
+                stack,
                 points_,
                 normalized,
                 maximum_iterations=int(refraction_maximum_iterations),

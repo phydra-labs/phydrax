@@ -33,7 +33,7 @@ def _points_batch() -> Any:
     return batch, case_axis, sample_axis
 
 
-def test_operator_domain_views_scenario_1() -> None:
+def test_points_domain_view_round_trips_named_prediction_fields() -> None:
     batch, case_axis, sample_axis = _points_batch()
     view = phx.nn.operator.operator_domain_view_from_points(
         batch,
@@ -63,6 +63,9 @@ def test_operator_domain_views_scenario_1() -> None:
     assert view.batch.query("state").sample_shape == (4,)
     assert restored["solution"].dims == (case_axis, sample_axis)
     assert jnp.array_equal(jnp.asarray(restored["solution"].data), values)
+
+
+def test_points_domain_model_dispatches_shared_query_geometry_end_to_end() -> None:
     data = phx.domain.DatasetDomain(jnp.ones((2, 4)), label="data")
     domain = data @ phx.domain.Interval1d(0.0, 1.0)
     sampled = domain.component().sample(
@@ -98,6 +101,9 @@ def test_operator_domain_views_scenario_1() -> None:
     assert output.dims == tuple(sampled.structure.axis_names)
     assert output.data.shape == (2, 4)
     assert jnp.all(jnp.isfinite(jnp.asarray(output.data)))
+
+
+def test_coord_separable_domain_view_preserves_axes_and_restores_output() -> None:
     nx = 8
     data = phx.domain.DatasetDomain(jnp.ones((3, nx)), label="data")
     geometry = phx.domain.GeometryDomain(
@@ -140,6 +146,9 @@ def test_operator_domain_views_scenario_1() -> None:
     assert view.batch.query("query").axis_names == sampled.coord_axes_by_label["x"]
     assert restored.dims == view.batch.case_axes + sampled.coord_axes_by_label["x"]
     assert restored.data.shape == output.shape
+
+
+def test_graph_domain_view_pads_graph_cases_and_restores_ragged_entity_axis() -> None:
     domain = phx.domain.GraphDatasetDomain((_graph(2), _graph(3)), label="graph")
     sampled = domain.points_from_indices(
         jnp.asarray([0, 1]),
@@ -182,6 +191,9 @@ def test_operator_domain_views_scenario_1() -> None:
     assert jnp.array_equal(
         jnp.asarray(evaluated.data), jnp.asarray([0.0, 1.0, 0.0, 1.0, 2.0])
     )
+
+
+def test_graph_trajectory_domain_view_includes_time_in_query_geometry() -> None:
     domain = phx.domain.GraphTrajectoryDatasetDomain(
         (_graph(2), _graph(3)),
         jnp.asarray([3, 4]),
@@ -233,7 +245,7 @@ def _graph(node_count: Any) -> Any:
     )
 
 
-def test_operator_domain_views_scenario_2() -> None:
+def test_simplicial_domain_view_retains_cell_site_and_graph_node_entity() -> None:
     complex_graph = phx.graph.triangle_mesh_to_simplicial_graph(
         jnp.asarray([[0, 1, 2], [0, 2, 3]]),
         num_vertices=4,
@@ -256,6 +268,9 @@ def test_operator_domain_views_scenario_2() -> None:
     assert topology.site == "face"
     assert topology.entity == "node"
     assert jnp.array_equal(topology.sample_entities, complex_graph.face_cells)
+
+
+def test_ragged_series_domain_view_preserves_masks_weights_and_model_dispatch() -> None:
     domain = phx.domain.RaggedSeriesDatasetDomain(
         jnp.arange(12.0).reshape((3, 4, 1)),
         jnp.asarray([2, 4, 3]),
@@ -314,6 +329,9 @@ def test_operator_domain_views_scenario_2() -> None:
         ]
         == 0.0
     )
+
+
+def test_trajectory_domain_views_group_cases_and_restore_observation_order() -> None:
     regular = phx.domain.TrajectoryDatasetDomain(
         jnp.asarray([[1.0, 2.0], [3.0, 4.0]]),
         jnp.asarray([3, 3]),

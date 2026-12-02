@@ -81,7 +81,7 @@ def _context(state: Any) -> Any:
     )
 
 
-def test_robot_mjx_adapter_scenario_1() -> None:
+def test_supported_provider_pair_reports_matching_qualified_release() -> None:
     availability = mjx_availability()
 
     assert availability.available
@@ -91,6 +91,9 @@ def test_robot_mjx_adapter_scenario_1() -> None:
         versions["mujoco-mjx"].split(".post", 1)[0]
         == versions["mujoco"].split(".post", 1)[0]
     )
+
+
+def test_prepared_plant_keeps_closed_manifest_device_and_dtype() -> None:
     plant = prepare_mjx_adapter(_model())
     other_device = "gpu" if plant.device != "gpu" else "cpu"
     other_dtype = "float64" if plant.dtype != "float64" else "float32"
@@ -116,6 +119,9 @@ def test_robot_mjx_adapter_scenario_1() -> None:
         )
     with pytest.raises(BackendUnavailableError, match="dtype"):
         plant.profile.require((RoboticsOperationRequirement("step", dtype=other_dtype),))
+
+
+def test_reset_step_refresh_and_observe_use_plant_runtime_state() -> None:
     model = _model()
     plant = prepare_mjx_adapter(model)
 
@@ -173,7 +179,7 @@ def test_unsupported_model_feature_rejects_before_transfer(monkeypatch: Any) -> 
     assert not transfers
 
 
-def test_robot_mjx_adapter_scenario_2() -> None:
+def test_observation_request_selects_content_not_freshness() -> None:
     model = _model()
     plant = prepare_mjx_adapter(model)
     source = _reset(plant).accepted_state
@@ -184,6 +190,9 @@ def test_robot_mjx_adapter_scenario_2() -> None:
     assert bool(observation.successful)
     assert observation.projection.index_map.names == ("qvel/hinge",)
     assert observation.projection.values.shape == (model.nv,)
+
+
+def test_shared_schema_covers_complete_payload_and_exact_case_axes() -> None:
     plant = prepare_mjx_adapter(_model(), case_ndim=1)
     state = _reset(plant, (2,)).accepted_state
     provider_leaves = jax.tree_util.tree_leaves(state.payload.opaque)
@@ -207,6 +216,9 @@ def test_robot_mjx_adapter_scenario_2() -> None:
     malformed = eqx.tree_at(lambda runtime: runtime.payload, state, malformed_payload)
     with pytest.raises(ValueError, match="intrinsic shape"):
         plant.qpos(malformed)
+
+
+def test_stale_and_wrong_control_projection_are_rejected() -> None:
     first = prepare_mjx_adapter(_model(mass="1"))
     second = prepare_mjx_adapter(_model(mass="2"))
     first_state = _reset(first).accepted_state
@@ -241,7 +253,7 @@ def test_robot_mjx_adapter_scenario_2() -> None:
             first.step(_context(first_state), first_state, wrong_kind, first.parameters)
 
 
-def test_robot_mjx_adapter_scenario_3() -> None:
+def test_one_nonfinite_case_rolls_back_the_complete_payload_only_for_that_case() -> None:
     plant = prepare_mjx_adapter(_model(), case_ndim=1)
     source = _reset(plant, (2,)).accepted_state
     command = plant.control(source)
@@ -268,6 +280,11 @@ def test_robot_mjx_adapter_scenario_3() -> None:
         strict=True,
     ):
         assert jnp.array_equal(accepted_leaf[1], source_leaf[1])
+
+
+def test_generic_checkpoint_and_replay_digest_without_serializing_provider_objects() -> (
+    None
+):
     plant = prepare_mjx_adapter(_model())
     source = _reset(plant).accepted_state
     checkpoint = plant.checkpoint(source)

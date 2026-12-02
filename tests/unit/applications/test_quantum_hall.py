@@ -26,7 +26,7 @@ def _energy_scale() -> Any:
     )
 
 
-def test_quantum_hall_scenario_1() -> None:
+def test_haldane_model_is_hermitian_and_has_two_bands() -> None:
     prepared = qh.HaldaneModelPlan(
         1.0,
         0.1,
@@ -45,6 +45,9 @@ def test_quantum_hall_scenario_1() -> None:
     )
     assert evaluation.hamiltonians.shape == (2, 2, 2)
     assert bool(evaluation.successful)
+
+
+def test_kane_mele_rashba_phase_has_nontrivial_time_reversal_invariant() -> None:
     result = qh.evaluate_kane_mele_topology(
         qh.KaneMeleModelPlan(
             1.0,
@@ -63,6 +66,9 @@ def test_quantum_hall_scenario_1() -> None:
     # ty: ignore[unresolved-attribute]
     assert float(result.z2.endpoint_kramers_residual) < 1.0e-10
     assert bool(result.successful)
+
+
+def test_projected_sphere_uses_direct_lz_sector_and_matrix_free_operator() -> None:
     sphere = qh.HaldaneSpherePlan(
         2,
         qh.MonopoleLandauLevel(3, 0, qh.SPIN_POLARIZED_ELECTRON),
@@ -109,7 +115,7 @@ def _sphere_spectrum(twice_monopole_strength: Any, ground_energy: Any) -> Any:
     )
 
 
-def test_quantum_hall_scenario_2() -> None:
+def test_charge_gap_combines_adjacent_flux_sector_ground_energies() -> None:
     result = qh.charge_gap(
         _sphere_spectrum(2, 1.0),
         _sphere_spectrum(3, 0.5),
@@ -127,6 +133,9 @@ def test_quantum_hall_scenario_2() -> None:
             _sphere_spectrum(4, 0.5),
             _sphere_spectrum(3, 1.5),
         )
+
+
+def test_laughlin_amplitude_is_antisymmetric_for_odd_exponent() -> None:
     amplitude = qh.LaughlinSphereAmplitude(3, 3)
     configuration = jnp.asarray(((0.8, -0.2), (1.4, 0.7), (2.0, -1.1)))
     exchanged = configuration[jnp.asarray((1, 0, 2))]
@@ -136,6 +145,9 @@ def test_quantum_hall_scenario_2() -> None:
 
     np.testing.assert_allclose(ratio, -1.0, atol=1.0e-10)
     assert bool(first.valid & first.nonzero)
+
+
+def test_monopole_attention_is_antisymmetric_and_vmc_prepares() -> None:
     sphere = qh.HaldaneSpherePlan(
         2,
         qh.MonopoleLandauLevel(3, 0, qh.SPIN_POLARIZED_ELECTRON),
@@ -163,13 +175,16 @@ def test_quantum_hall_scenario_2() -> None:
     assert prepared.problem.initial_configurations.shape == (4, 2, 2)
 
 
-def test_quantum_hall_scenario_3() -> None:
+def test_sphere_proposal_is_supported_and_hastings_symmetric() -> None:
     configuration = jnp.asarray(((0.8, -0.2), (1.4, 0.7)))
     move = SingleElectronSphereProposal(2, 0.3).propose(jr.key(11), configuration)
 
     assert bool(move.valid)
     np.testing.assert_allclose(move.log_forward, move.log_reverse, atol=1.0e-12)
     assert float(move.payload.angular_displacement) <= 0.3
+
+
+def test_subband_form_factor_has_exact_zero_momentum_limit() -> None:
     positions = np.linspace(-5.0e-9, 5.0e-9, 101)
     density = np.full_like(positions, 1.0 / (positions[-1] - positions[0]))
     plan = qh.SubbandCoulombFormFactorPlan(
@@ -185,6 +200,9 @@ def test_quantum_hall_scenario_3() -> None:
     np.testing.assert_allclose(result.form_factors[0], 1.0, atol=1.0e-12)
     assert np.all(np.diff(np.asarray(result.form_factors)) <= 0.0)
     assert bool(result.successful)
+
+
+def test_periodic_chain_lead_is_causal_and_has_psd_broadening() -> None:
     plan = PeriodicPrincipalLayerLeadPlan(
         np.asarray(((0.0,),)),
         np.asarray(((-1.0,),)),

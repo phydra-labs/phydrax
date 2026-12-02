@@ -30,7 +30,7 @@ def _wigner_valid(plan: WignerTransformPlan) -> jax.Array:
     )
 
 
-def test_wigner_laguerre_transform_scenario_1() -> None:
+def test_wigner_transform_constant_oracle_and_normalization() -> None:
     plan = WignerTransformPlan(4, 2)
     coefficients = plan.analysis(jnp.ones(plan.sample_shape))
     center_n = plan.directional_bandlimit - 1
@@ -69,6 +69,9 @@ def test_wigner_laguerre_transform_scenario_1() -> None:
     assert jnp.allclose(actual[center_n], expected_n_zero, rtol=1e-11, atol=1e-11)
     assert jnp.allclose(actual[:center_n], 0.0, rtol=0.0, atol=1e-11)
     assert jnp.allclose(actual[center_n + 1 :], 0.0, rtol=0.0, atol=1e-11)
+
+
+def test_wigner_transform_analysis_synthesis_preserves_coefficients() -> None:
     plan = WignerTransformPlan(5, 3)
     valid = _wigner_valid(plan)
     coefficients = (
@@ -110,6 +113,9 @@ def test_wigner_laguerre_transform_scenario_1() -> None:
         assert values.shape == plan.sample_shape
         assert actual.shape == plan.coefficient_shape
         assert jnp.allclose(actual, coefficients, rtol=1e-10, atol=1e-10)
+
+
+def test_wigner_laguerre_transform_preserves_angular_radial_coordinates() -> None:
     radial = RadialLaguerrePlan(3)
     wigner = WignerTransformPlan(3, 2)
     plan = WignerLaguerrePlan(radial, wigner)
@@ -141,6 +147,8 @@ def test_wigner_laguerre_transform_scenario_1() -> None:
     with pytest.raises(ValueError, match="max_precompute_bytes"):
         WignerTransformPlan(4, 2, max_precompute_bytes=1)
 
+
+def test_wigner_transform_refuses_invalid_shape_and_mask() -> None:
     plan = WignerTransformPlan(4, 2)
     with pytest.raises(ValueError, match="Wigner analysis expects"):
         plan.analysis(jnp.ones((3, 4, 8)))

@@ -1635,12 +1635,27 @@ class SphericalHydrostaticMosaicPlan(StrictModule, NonTrainableState):
             second_normal = second_normal / jnp.linalg.norm(
                 second_normal, axis=-1, keepdims=True
             )
-            return jnp.nan_to_num(jnp.stack((first_normal, second_normal), axis=-1))
+            frame = jnp.stack((first_normal, second_normal), axis=-1)
+            if not bool(jnp.all(jnp.isfinite(frame))):
+                raise ValueError(
+                    "Spherical mosaic coordinate map has a singular regular boundary frame."
+                )
+            return frame
 
         xi_lower_frame = boundary_frame(jnp.zeros_like(eta), eta)
         xi_upper_frame = boundary_frame(jnp.ones_like(eta), eta)
-        eta_lower_frame = boundary_frame(xi, jnp.zeros_like(xi))
-        eta_upper_frame = boundary_frame(xi, jnp.ones_like(xi))
+        # A declared collapsed edge represents a point with zero face measure
+        # and no tangent frame. Never apply the pole convention to regular seams.
+        eta_lower_frame = (
+            jnp.zeros((nx, 3, 2), dtype=xi.dtype)
+            if collapse_second_lower
+            else boundary_frame(xi, jnp.zeros_like(xi))
+        )
+        eta_upper_frame = (
+            jnp.zeros((nx, 3, 2), dtype=xi.dtype)
+            if collapse_second_upper
+            else boundary_frame(xi, jnp.ones_like(xi))
+        )
         longitude = jnp.arctan2(cartesian[..., 1], cartesian[..., 0])
         latitude = jnp.arcsin(jnp.clip(cartesian[..., 2], -1.0, 1.0))
         coriolis = 2.0 * self.rotation_rate * cartesian[..., 2]

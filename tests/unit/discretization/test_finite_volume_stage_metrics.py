@@ -241,7 +241,7 @@ def test_static_stage_refuses_nonclosing_oriented_face_geometry() -> None:
     assert int(metrics.evidence.status) == int(FiniteVolumeGeometryStatus.FAILED)
 
 
-def test_finite_volume_stage_metrics_scenario_1() -> None:
+def test_static_unstructured_lowering_has_stationary_success_evidence() -> None:
     discretization = _unstructured()
     metrics = lower_static_unstructured_stage_metrics(
         discretization,
@@ -318,42 +318,48 @@ def test_finite_volume_stage_metrics_scenario_1() -> None:
         block.quadrature_weights,
         discretization.face_quadrature_weights[source_block.face_ids],
     )
-    for vertices in (
+
+
+@pytest.mark.parametrize(
+    "vertices",
+    (
         ((2.0, -3.0), (3.0, -3.0), (3.0, -2.0), (2.0, -2.0)),
         ((0.0, 0.0), (0.0, 1.0), (-1.0, 1.0), (-1.0, 0.0)),
-    ):
-        base = _unstructured()
-        changed = _unstructured(vertices)
-        first = lower_static_unstructured_stage_metrics(base, topology_epoch_id="epoch-a")
-        next_epoch = lower_static_unstructured_stage_metrics(
-            base, topology_epoch_id="epoch-b"
-        )
-        moved = lower_static_unstructured_stage_metrics(
-            changed,
-            topology_epoch_id="epoch-a",
-        )
+    ),
+)
+def test_static_stage_family_binds_equal_volume_geometry_not_route_layout(
+    vertices: Any,
+) -> None:
+    base = _unstructured()
+    changed = _unstructured(vertices)
+    first = lower_static_unstructured_stage_metrics(base, topology_epoch_id="epoch-a")
+    next_epoch = lower_static_unstructured_stage_metrics(
+        base, topology_epoch_id="epoch-b"
+    )
+    moved = lower_static_unstructured_stage_metrics(
+        changed,
+        topology_epoch_id="epoch-a",
+    )
 
-        np.testing.assert_allclose(
-            first.effective_cell_volumes, moved.effective_cell_volumes
-        )
-        assert first.geometry_family_id == base.geometry_id
-        assert moved.geometry_family_id == changed.geometry_id
-        assert first.geometry_family_id == next_epoch.geometry_family_id
-        assert first.geometry_family_id != moved.geometry_family_id
-        assert first.geometry_layout_id == next_epoch.geometry_layout_id
-        assert first.geometry_layout_id == moved.geometry_layout_id
-        assert (
-            first.face_blocks[0].layout.block_id
-            != next_epoch.face_blocks[0].layout.block_id
-        )
-        assert (
-            first.face_blocks[0].layout.block_id == moved.face_blocks[0].layout.block_id
-        )
-        assert first.evidence.policy_id == next_epoch.evidence.policy_id
-        assert first.evidence.policy_id == moved.evidence.policy_id
-        assert int(first.geometry_version) == 0
-        assert int(next_epoch.geometry_version) == 0
-        assert int(moved.geometry_version) == 0
+    np.testing.assert_allclose(first.effective_cell_volumes, moved.effective_cell_volumes)
+    assert first.geometry_family_id == base.geometry_id
+    assert moved.geometry_family_id == changed.geometry_id
+    assert first.geometry_family_id == next_epoch.geometry_family_id
+    assert first.geometry_family_id != moved.geometry_family_id
+    assert first.geometry_layout_id == next_epoch.geometry_layout_id
+    assert first.geometry_layout_id == moved.geometry_layout_id
+    assert (
+        first.face_blocks[0].layout.block_id != next_epoch.face_blocks[0].layout.block_id
+    )
+    assert first.face_blocks[0].layout.block_id == moved.face_blocks[0].layout.block_id
+    assert first.evidence.policy_id == next_epoch.evidence.policy_id
+    assert first.evidence.policy_id == moved.evidence.policy_id
+    assert int(first.geometry_version) == 0
+    assert int(next_epoch.geometry_version) == 0
+    assert int(moved.geometry_version) == 0
+
+
+def test_moving_layout_preserves_exact_physical_boundary_routes() -> None:
     vertices = np.asarray(((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)))
     base_plan = phx.discretization.UnstructuredFiniteVolumePlan(
         vertices,
@@ -389,6 +395,9 @@ def test_finite_volume_stage_metrics_scenario_1() -> None:
     )
     assert all(stage.geometry_family_id == motion.plan_id for stage in stages)
     assert tuple(int(stage.geometry_version) for stage in stages) == (0, 1, 2, 3)
+
+
+def test_embedded_lowering_binds_exact_physical_and_cut_policy_counts() -> None:
     discretization = _quadrilateral_strip()
     embedded = phx.discretization.EmbeddedBoundaryPlan(
         discretization,
@@ -428,7 +437,7 @@ def test_finite_volume_stage_metrics_scenario_1() -> None:
         assert np.all(policies[active & (neighbors >= 0)] == -1)
 
 
-def test_finite_volume_stage_metrics_scenario_2() -> None:
+def test_closed_inactive_face_has_safe_zero_grid_velocity_average() -> None:
     block = _face_block(
         active_mask=np.asarray((True, False)),
         area_vectors=np.asarray(((1.0, 0.0), (0.0, 0.0))),
@@ -448,13 +457,24 @@ def test_finite_volume_stage_metrics_scenario_2() -> None:
     )
     np.testing.assert_allclose(block.grid_normal_velocity, (3.0, 0.0))
     assert np.all(np.isfinite(block.grid_normal_velocity))
-    for boundary_policy_ids, message in (
+
+
+@pytest.mark.parametrize(
+    ("boundary_policy_ids", "message"),
+    (
         (None, "Active boundary face routes"),
         (np.asarray((-1, 1), dtype=np.int32), "in-range nonnegative"),
         (np.asarray((0, 0), dtype=np.int32), "Active interior face routes"),
-    ):
-        with pytest.raises(ValueError, match=message):
-            _face_layout(boundary_policy_ids=boundary_policy_ids)
+    ),
+)
+def test_active_face_routes_require_valid_boundary_policy_ownership(
+    boundary_policy_ids: Any, message: Any
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _face_layout(boundary_policy_ids=boundary_policy_ids)
+
+
+def test_active_face_routes_must_own_only_active_cells() -> None:
     inactive_face = {
         "active_mask": np.asarray((True, False)),
         "area_vectors": np.asarray(((1.0, 0.0), (0.0, 0.0))),
@@ -492,6 +512,9 @@ def test_finite_volume_stage_metrics_scenario_2() -> None:
                 ),
             ),
         )
+
+
+def test_inactive_face_routes_normalize_boundary_policy_ids_to_minus_one() -> None:
     layout = _face_layout(
         active_mask=np.asarray((False, True)),
         boundary_policy_ids=np.asarray(
@@ -502,6 +525,9 @@ def test_finite_volume_stage_metrics_scenario_2() -> None:
 
     np.testing.assert_array_equal(layout.boundary_policy_ids, (-1, 0))
     assert np.asarray(layout.boundary_policy_ids).dtype == np.int32
+
+
+def test_inactive_solid_cell_may_have_zero_effective_and_coordinate_volume() -> None:
     block = _face_block(
         owner_cells=np.asarray((0, 1), dtype=np.int32),
         neighbor_cells=np.asarray((-1, -1), dtype=np.int32),
@@ -776,17 +802,26 @@ def test_stage_metrics_require_exact_zero_mesh_volume_rate_on_inactive_cells() -
         jax.block_until_ready(metrics.mesh_volume_rate)
 
 
-def test_finite_volume_stage_metrics_scenario_3() -> None:
-    for tolerance_field in (
+@pytest.mark.parametrize(
+    "tolerance_field",
+    (
         "coordinate_effective_volume_tolerance",
         "face_closure_tolerance",
         "gcl_identity_tolerance",
-    ):
-        with pytest.raises(ValueError, match="one entry per cell"):
-            _geometry_evidence(**{tolerance_field: np.zeros((1,))})
-        with pytest.raises((ValueError, eqx.EquinoxRuntimeError), match="nonnegative"):
-            _geometry_evidence(**{tolerance_field: np.asarray((0.0, -1.0e-10))})
-    for overrides, message in (
+    ),
+)
+def test_geometry_evidence_tolerances_are_nonnegative_per_cell(
+    tolerance_field: Any,
+) -> None:
+    with pytest.raises(ValueError, match="one entry per cell"):
+        _geometry_evidence(**{tolerance_field: np.zeros((1,))})
+    with pytest.raises((ValueError, eqx.EquinoxRuntimeError), match="nonnegative"):
+        _geometry_evidence(**{tolerance_field: np.asarray((0.0, -1.0e-10))})
+
+
+@pytest.mark.parametrize(
+    "overrides, message",
+    (
         (
             {
                 "coordinate_effective_volume_defect": np.asarray((0.0, 1.0e-9)),
@@ -817,9 +852,16 @@ def test_finite_volume_stage_metrics_scenario_3() -> None:
             },
             "status must equal",
         ),
-    ):
-        with pytest.raises((ValueError, eqx.EquinoxRuntimeError), match=message):
-            _geometry_evidence(**overrides)
+    ),
+)
+def test_geometry_evidence_rejects_pass_or_status_inconsistent_with_thresholds(
+    overrides: Any, message: Any
+) -> None:
+    with pytest.raises((ValueError, eqx.EquinoxRuntimeError), match=message):
+        _geometry_evidence(**overrides)
+
+
+def test_geometry_evidence_accepts_defects_exactly_at_every_threshold() -> None:
     coordinate_tolerance = np.asarray((2.0e-12, 3.0e-12))
     closure_tolerance = np.asarray((4.0e-12, 5.0e-12))
     gcl_tolerance = np.asarray((6.0e-12, 7.0e-12))
@@ -835,6 +877,9 @@ def test_finite_volume_stage_metrics_scenario_3() -> None:
 
     assert bool(evidence.passed)
     assert int(evidence.status) == int(FiniteVolumeGeometryStatus.SUCCESS)
+
+
+def test_zero_mixed_tolerances_produce_safe_finite_retry_reductions() -> None:
     policy = ALEGeometryConsistencyPolicy(
         absolute_tolerance=0.0,
         relative_tolerance=0.5,
@@ -855,24 +900,32 @@ def test_finite_volume_stage_metrics_scenario_3() -> None:
     assert not bool(evidence.passed)
     assert np.isfinite(float(evidence.proposed_reduction_factor))
     assert float(evidence.proposed_reduction_factor) == pytest.approx(0.8 / np.sqrt(2.0))
-    for defect_field in (
+
+
+@pytest.mark.parametrize(
+    "defect_field",
+    (
         "coordinate_effective_volume_defect",
         "face_closure_defect",
         "gcl_identity_defect",
-    ):
-        evidence = _geometry_evidence(
-            **{
-                defect_field: np.asarray((0.0, 1.0e-9)),
-                "proposed_reduction_factor": 0.5,
-                "passed": False,
-                "status": FiniteVolumeGeometryStatus.FAILED,
-            }
-        )
+    ),
+)
+def test_each_geometry_defect_threshold_mechanically_fails_evidence(
+    defect_field: Any,
+) -> None:
+    evidence = _geometry_evidence(
+        **{
+            defect_field: np.asarray((0.0, 1.0e-9)),
+            "proposed_reduction_factor": 0.5,
+            "passed": False,
+            "status": FiniteVolumeGeometryStatus.FAILED,
+        }
+    )
 
-        assert not bool(evidence.passed)
-        assert int(evidence.status) == int(FiniteVolumeGeometryStatus.FAILED)
-        assert int(evidence.expected_order) == 2
-        assert float(evidence.proposed_reduction_factor) == pytest.approx(0.5)
+    assert not bool(evidence.passed)
+    assert int(evidence.status) == int(FiniteVolumeGeometryStatus.FAILED)
+    assert int(evidence.expected_order) == 2
+    assert float(evidence.proposed_reduction_factor) == pytest.approx(0.5)
 
 
 def test_positive_defect_over_zero_tolerance_uses_infinite_ratio_and_finite_floor() -> (

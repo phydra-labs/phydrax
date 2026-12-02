@@ -24,7 +24,7 @@ from phydrax.solver._scalar_screen_junction3d import (
 )
 
 
-def test_fvb_finite_envelopes_scenario_1() -> None:
+def test_mortar_loads_are_exact_transposes_and_bind_coupled_scalar_solve() -> None:
     mass = np.asarray([[2.0, 0.2], [0.1, 1.5]])
     scalar = prepare_scalar_mortar_interface_trace_3d(
         mass, mass, coverage_fraction=1.0, orientation_margin=1.0, geometric_residual=0.0
@@ -66,6 +66,9 @@ def test_fvb_finite_envelopes_scenario_1() -> None:
     coupled = prepare_scalar_nonmatching_fem_bem_3d(jnp.eye(2), jnp.eye(2), scalar)
     coupled_result = coupled.solve(jnp.asarray([1.0, 0.0]), jnp.asarray([0.0, 1.0]))
     assert bool(coupled_result.successful)
+
+
+def test_curved_edge_has_positive_jacobian() -> None:
     edge = CurvedVirtualElementEdge(
         "circle",
         # ty: ignore[invalid-argument-type]
@@ -76,6 +79,9 @@ def test_fvb_finite_envelopes_scenario_1() -> None:
         [0.5, 0.5],
     )
     assert edge.minimum_jacobian > 0.0
+
+
+def test_p_adaptation_preserves_constant_transfer() -> None:
     # ty: ignore[invalid-argument-type]
     epoch = VirtualElementEpoch([3, 7], [1, 2])
     result = adapt_virtual_element_p(
@@ -87,6 +93,9 @@ def test_fvb_finite_envelopes_scenario_1() -> None:
     )
     assert result.conservation_defect == 0.0
     assert result.target.generation == 1
+
+
+def test_screen_junction_enforces_continuity() -> None:
     # ty: ignore[invalid-argument-type]
     condition = ScalarScreenJunctionCondition3D("tip", "continuity", [[1.0, -1.0]])
     prepared = prepare_scalar_screen_junction_solve_3d(jnp.eye(2), (condition,))
@@ -94,6 +103,8 @@ def test_fvb_finite_envelopes_scenario_1() -> None:
     assert bool(result.successful)
     assert result.constraint_defect < 1e-10
 
+
+def test_displacement_discontinuity_annihilates_rigid_mode() -> None:
     vertices = np.asarray(
         [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]
     )

@@ -169,7 +169,7 @@ def test_governed_external_and_field_references_are_content_verified_and_evidenc
     assert report["passed"]
 
 
-def test_geophysics_production_qualification_scenario_1() -> None:
+def test_time_leaps_planetary_ellipsoid_and_vector_petrophysics_are_explicit() -> None:
     source = phx.interchange.bounded_resource_from_bytes(
         b"leap", limits=phx.interchange.ResourceLimits(100, 1, 1, 1, 0)
     ).manifest
@@ -226,6 +226,9 @@ def test_geophysics_production_qualification_scenario_1() -> None:
     facies = geo.FaciesProbabilityPlan(("sand", "clay"), [[1.0, 10.0], [3.0, 30.0]])
     # ty: ignore[invalid-argument-type]
     np.testing.assert_allclose(facies.mixture([0.0, 0.0]), [2.0, 20.0], rtol=1e-12)
+
+
+def test_fwi_rtm_source_projection_and_anisotropic_equilibrium_are_exact() -> None:
     grid = geo.AcousticGrid((7, 7), (1.0, 1.0))
     # ty: ignore[invalid-argument-type]
     acquisition = geo.SeismicAcquisition(grid, [[3.0, 3.0]], [[4.0, 3.0]])
@@ -269,6 +272,9 @@ def test_geophysics_production_qualification_scenario_1() -> None:
             geo.ElasticAcquisition(other_grid, [[3.0, 3.0]], [[4.0, 3.0]]),
             jnp.zeros((2, 1, 2)),
         )
+
+
+def test_layered_mt_surface_wave_and_noise_processing_recover_known_responses() -> None:
     # ty: ignore[invalid-argument-type]
     layered = geo.LayeredEarthModel([100.0], [0.01, 0.001])
     plan, expected = geo.MagnetotelluricResponsePlan.from_layered(
@@ -447,7 +453,7 @@ def test_distributed_operator_topology_transfer_and_physics_preconditioners_are_
     np.testing.assert_allclose(cpr.apply([2.0, 4.0]), [1.0, 0.0])
 
 
-def test_geophysics_production_qualification_scenario_2() -> None:
+def test_dispersive_gpr_uses_passive_ade_cpml_runtime() -> None:
     bridge = _bridge()
     pulse = geo.GaussianDerivativeWaveform(10.0, 0.1)
     source = phx.solver.maxwell.MaxwellElectricCurrentSourcePlan(
@@ -478,6 +484,9 @@ def test_geophysics_production_qualification_scenario_2() -> None:
     assert result.finite
     assert result.passive
     np.testing.assert_allclose(pulse(0.1), 0.0, atol=1e-15)
+
+
+def test_native_map_ensemble_pcn_and_monitoring_workflows_execute() -> None:
     objective = lambda value: 0.5 * jnp.sum((value - 2.0) ** 2)
     hessian = lambda _parameters, direction: direction
     map_plan = geo.MatrixFreeMAPPlan(

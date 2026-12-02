@@ -15,7 +15,7 @@ from jax.sharding import Mesh
 import phydrax as phx
 
 
-def test_lifting_walls_workflows_scenario_1() -> None:
+def test_vortex_ring_sheet_diffusion_preserves_circulation() -> None:
     topology = phx.discretization.VortexRingSheetTopology(
         4,
         (0, 1, 2, 3),
@@ -55,6 +55,9 @@ def test_lifting_walls_workflows_scenario_1() -> None:
     np.testing.assert_allclose(step.evidence.circulation_residual, 0.0)
     assert jnp.all(step.accepted.edge_core_radius > state.edge_core_radius)
     assert bool(step.successful)
+
+
+def test_coupled_lifting_surfaces_close_normal_and_kelvin_constraints() -> None:
     surface = phx.discretization.MultiLiftingSurfacePlan(
         (_component("left", -1.5), _component("right", 1.5))
     ).prepare()
@@ -72,6 +75,9 @@ def test_lifting_walls_workflows_scenario_1() -> None:
     assert jnp.linalg.norm(result.constraints.kelvin_residual) < 1e-8
     assert result.load.total_force[2] > 0.0
     assert bool(result.successful)
+
+
+def test_airfoil_polar_stall_and_compressibility_report_finite_evidence() -> None:
     angle = jnp.deg2rad(jnp.asarray((-10.0, 0.0, 10.0)))
     reynolds = jnp.asarray((1.0e5, 1.0e6))
     mach = jnp.asarray((0.0, 0.5))
@@ -122,7 +128,7 @@ def _component(name: Any, y_offset: Any) -> Any:
     return phx.discretization.LiftingComponentPlan(name, surface, frame)
 
 
-def test_lifting_walls_workflows_scenario_2() -> None:
+def test_native_boundary_panel_adapter_and_wall_flux_close_slip() -> None:
     geometry = phx.geometry.Circle((0.0, 0.0), 1.0).compile()
     panelization = phx.operators.BoundaryPanelization2D(
         geometry.boundary_atlas,
@@ -143,6 +149,9 @@ def test_lifting_walls_workflows_scenario_2() -> None:
     assert flux.vortex_sheet_strength.shape == (native.straight.length.size,)
     assert jnp.all(jnp.isfinite(flux.vortex_sheet_strength))
     assert flux.evidence.slip_norm < 1e-5
+
+
+def test_native_panel_doublet_field_matches_double_layer_potential() -> None:
     geometry = phx.geometry.Circle((0.0, 0.0), 1.0).compile()
     panelization = phx.operators.BoundaryPanelization2D(
         geometry.boundary_atlas,
@@ -169,6 +178,9 @@ def test_lifting_walls_workflows_scenario_2() -> None:
         evaluation.velocity, jax.vmap(jax.grad(reference))(targets)
     )
     assert bool(evaluation.finite)
+
+
+def test_native_three_dimensional_panel_field_is_finite_off_surface() -> None:
     geometry = phx.geometry.Sphere((0.0, 0.0, 0.0), 1.0).compile()
     panelization = phx.operators.SurfacePanelization3D(
         geometry.boundary_atlas,
@@ -185,6 +197,9 @@ def test_lifting_walls_workflows_scenario_2() -> None:
 
     assert result.velocity.shape == (1, 3)
     assert bool(result.successful)
+
+
+def test_wall_corrected_pse_reports_flux_ledger() -> None:
     source = phx.discretization.VortexSourceState(
         jnp.asarray(((0.0, 0.1), (0.3, 0.2))),
         jnp.asarray((1.0, -1.0)),
@@ -203,6 +218,9 @@ def test_lifting_walls_workflows_scenario_2() -> None:
     assert evaluation.rate.shape == source.strength.shape
     assert evidence.conservative_with_flux
     assert bool(evaluation.successful)
+
+
+def test_random_vortex_antithetic_noise_has_zero_weak_mean() -> None:
     direct = phx.operators.GaussianDirectVortexPlan2D(
         maximum_sources=2,
     ).prepare(source_capacity=2, target_capacity=2)
@@ -256,7 +274,7 @@ def test_assimilation_and_constrained_closure_enforce_contracts() -> None:
     assert closure.dissipation <= 0.0
 
 
-def test_lifting_walls_workflows_scenario_3() -> None:
+def test_sharding_preflight_is_real_on_available_devices() -> None:
     mesh = Mesh(np.asarray(jax.devices()), ("vortex",))
     policy = phx.operators.VortexShardingPolicy(
         mesh,
@@ -272,6 +290,9 @@ def test_lifting_walls_workflows_scenario_3() -> None:
 
     assert int(evidence.device_count) == len(jax.devices())
     assert bool(evidence.supported)
+
+
+def test_mac_immersed_vortex_hybrid_preserves_zero_total_strength() -> None:
     grid = phx.discretization.TensorGridPlan(
         tuple(phx.discretization.UniformCellAxisSpec(6, periodic=True) for _ in range(2)),
         axis_names=("x", "y"),

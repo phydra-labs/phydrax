@@ -825,9 +825,8 @@ def test_triangle_wall_coplanar_seam_dedup_and_history_handoff() -> None:
     assert float(jnp.linalg.norm(hist_tiled.rotational.rolling_displacement)) > 0.0
 
 
-def test_triangle_wall_kinematics_rigid_fourier_conveyor_per_triangle_and_servo() -> None:
-    # 1. Rigid translation + rotation: analytical velocity == jax.jacfwd(x(t)).
-    wall = TriangleWallPlan(
+def _flat_triangle_wall() -> phx.discretization.PreparedTriangleWall:
+    return TriangleWallPlan(
         jnp.asarray(
             [[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]],
             dtype=jnp.float64,
@@ -835,12 +834,35 @@ def test_triangle_wall_kinematics_rigid_fourier_conveyor_per_triangle_and_servo(
         jnp.asarray([[0, 1, 2], [0, 2, 3]], dtype=jnp.int32),
         jnp.zeros((2,), dtype=jnp.int32),
     ).prepare()
-    rigid_motion = PrescribedTriangleWallMotion.rigid(
+
+
+def _moving_triangle_wall_motion() -> PrescribedTriangleWallMotion:
+    return PrescribedTriangleWallMotion.rigid(
         linear_velocity=[0.3, -0.2, 0.5],
         angular_velocity=[0.0, 0.0, 1.4],
         reference_point=[0.2, -0.1, 0.0],
         initial_displacement=[0.1, 0.0, -0.05],
     )
+
+
+def _single_wall_test_sphere() -> tuple[
+    phx.discretization.ParticleDiscretization, phx.discretization.PreparedRigidSphereSet
+]:
+    particles = phx.discretization.ParticleSetPlan(
+        jnp.asarray([0], dtype=jnp.int64),
+        jnp.asarray([1.0], dtype=jnp.float64),
+        ambient_dimension=3,
+    ).prepare()
+    spheres = phx.discretization.RigidSphereSetPlan(
+        jnp.asarray([0.5], dtype=jnp.float64),
+        jnp.asarray([0], dtype=jnp.int32),
+    ).prepare(particles)
+    return particles, spheres
+
+
+def test_rigid_and_fourier_wall_velocities_match_position_derivatives() -> None:
+    wall = _flat_triangle_wall()
+    rigid_motion = _moving_triangle_wall_motion()
     t_val = jnp.asarray(0.25, dtype=jnp.float64)
     vel_ad = jax.jacfwd(
         lambda t: rigid_motion.evaluate(wall, t).transform_points(wall.plan.vertices)
@@ -874,21 +896,16 @@ def test_triangle_wall_kinematics_rigid_fourier_conveyor_per_triangle_and_servo(
     )
     np.testing.assert_allclose(f_vel_ad, f_vel_formula, rtol=1.0e-12, atol=1.0e-12)
 
-    # Moving rigid wall broadphase parity on a >32 triangle mesh.
+
+def test_moving_triangle_wall_broadphase_matches_direct_contact() -> None:
+    rigid_motion = _moving_triangle_wall_motion()
+    t_val = jnp.asarray(0.25, dtype=jnp.float64)
     verts_bp, tris_bp, mats_bp = _tiled_floor_mesh(6, 6, lx=6.0, ly=6.0)
     moving_bp_wall = TriangleWallPlan(
         verts_bp, tris_bp, mats_bp, motion=rigid_motion
     ).prepare()
     assert moving_bp_wall.uses_broadphase
-    particles = phx.discretization.ParticleSetPlan(
-        jnp.asarray([0], dtype=jnp.int64),
-        jnp.asarray([1.0], dtype=jnp.float64),
-        ambient_dimension=3,
-    ).prepare()
-    spheres = phx.discretization.RigidSphereSetPlan(
-        jnp.asarray([0.5], dtype=jnp.float64),
-        jnp.asarray([0], dtype=jnp.int32),
-    ).prepare(particles)
+    _, spheres = _single_wall_test_sphere()
     # Place sphere right above moved wall center.
     center_world = rigid_motion.evaluate(moving_bp_wall, t_val).transform_points(
         jnp.asarray([[3.0, 3.0, 0.42]], dtype=jnp.float64)
@@ -925,10 +942,15 @@ def test_triangle_wall_kinematics_rigid_fourier_conveyor_per_triangle_and_servo(
         rtol=1.0e-12,
     )
 
-    # 3. Conveyor belt tangential surface velocity (normal component projected out!).
-    conveyor_motion = PrescribedTriangleWallMotion.conveyor(
-        [2.0, 0.0, 0.7], project_tangential=True
-    )
+
+def _sphere_wall_contact(
+    particles: phx.discretization.ParticleDiscretization,
+    spheres: phx.discretization.PreparedRigidSphereSet,
+) -> tuple[
+    phx.discretization.PreparedDEMContactModel,
+    phx.discretization.CompliantDEMBodyProperties,
+    phx.discretization.SuperquadricTriangleContactPlan,
+]:
     materials = phx.equations.DEMMaterialTable(
         jnp.asarray([2.0e5], dtype=jnp.float64),
         jnp.asarray([0.25], dtype=jnp.float64),
@@ -948,6 +970,16 @@ def test_triangle_wall_kinematics_rigid_fourier_conveyor_per_triangle_and_servo(
         spheres.shape_id,
     )
     sq_plan = phx.discretization.SuperquadricTriangleContactPlan()
+    return contact_model, props, sq_plan
+
+
+def test_conveyor_projects_tangential_velocity_and_injects_positive_power() -> None:
+    wall = _flat_triangle_wall()
+    particles, spheres = _single_wall_test_sphere()
+    contact_model, props, sq_plan = _sphere_wall_contact(particles, spheres)
+    conveyor_motion = PrescribedTriangleWallMotion.conveyor(
+        [2.0, 0.0, 0.7], project_tangential=True
+    )
     dt = jnp.asarray(1.0e-3, dtype=jnp.float64)
     rest_kin = spheres.bodies.kinematics(
         jnp.asarray([[0.0, 0.0, 0.45]], dtype=jnp.float64),
@@ -980,7 +1012,9 @@ def test_triangle_wall_kinematics_rigid_fourier_conveyor_per_triangle_and_servo(
     assert float(conv_resp.particle_force[0, 0]) > 0.0
     assert float(conv_resp.wall_power) > 0.0
 
-    # 4. Per-triangle velocity: distinct velocities on triangle 0 vs triangle 1.
+
+def test_triangle_wall_routes_contact_velocity_by_triangle() -> None:
+    wall = _flat_triangle_wall()
     per_tri_motion = PrescribedTriangleWallMotion.per_triangle(
         [[1.5, 0.0, 0.0], [-2.5, 0.0, 0.0]]
     )
@@ -1010,8 +1044,10 @@ def test_triangle_wall_kinematics_rigid_fourier_conveyor_per_triangle_and_servo(
         pt_geom.wall_contact_velocity[active_slots[1]], [-2.5, 0.0, 0.0], atol=1.0e-12
     )
 
-    # 5. Auto-servo force-controlled wall: top piston presses down (-z) onto a fixed sphere
-    # until compressive force converges to target_value = 50.0!
+
+def test_force_controlled_wall_servo_converges_to_requested_reaction() -> None:
+    particles, spheres = _single_wall_test_sphere()
+    contact_model, props, sq_plan = _sphere_wall_contact(particles, spheres)
     piston_wall = TriangleWallPlan(
         jnp.asarray(
             [[-1.0, -1.0, 0.52], [-1.0, 1.0, 0.52], [1.0, -1.0, 0.52]], dtype=jnp.float64

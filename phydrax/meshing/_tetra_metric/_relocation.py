@@ -24,6 +24,7 @@ from ..._meshcore import (
     MetricCarrierOrder,
     MetricRelocationCandidate,
     MetricRelocationEnd,
+    MetricRelocationSearch,
     MetricRelocationStar,
     relocated_tet_mesh_arrays,
     TetMeshArrays,
@@ -473,6 +474,418 @@ def _report_relocation_candidate(
     raise RuntimeError("A relocation candidate without a verdict raised no error.")
 
 
+def _admit_relocation_star_shape(
+    state: _NativeState,
+    prepared: _RelocationPreparation,
+    snapshot: TetMeshArrays,
+    vertex: int,
+    periodic: bool,
+    current_cell_ids: np.ndarray,
+    /,
+) -> (
+    tuple[
+        int,
+        bool,
+        tuple[tuple[int, ...], ...] | None,
+        np.ndarray,
+        tuple[int, ...],
+        set[int],
+        set[int],
+        tuple[int, ...],
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+    ]
+    | None
+):
+    """Admit one source carrier and one homogeneous target star before rebuilding cached incidence."""
+    topology, records = prepared.topology, prepared.records
+    dimensions = snapshot.vertex_dimensions
+    protected_vertices = snapshot.protected_vertices
+    cells = snapshot.tetrahedra
+    regions = snapshot.tetrahedron_regions
+    row = topology.vertex_row[vertex]
+    if vertex in state.fixed_vertices or protected_vertices[row]:
+        return None
+    implicit_only = _implicit_only_vertex(state, records, vertex)
+    simplices = None if implicit_only else _carrier_simplices(state, records, vertex)
+    if (periodic or (simplices is None and not implicit_only)) and dimensions[row] != 3:
+        return None
+    if simplices is not None and (periodic or not simplices):
+        return None
+    star = topology.vertex_cells[vertex]
+    if not star:
+        return None
+    star_shape = prepared.stars.get(vertex)
+    if star_shape is None:
+        star_rows = np.asarray(star, dtype=np.int64)
+        star_ids = tuple(int(current_cell_ids[cell]) for cell in star)
+    else:
+        star_rows, star_ids = star_shape.rows, star_shape.cell_ids
+    star_blocks = {state.cell_blocks[cell_id] for cell_id in star_ids}
+    star_regions = {int(regions[cell]) for cell in star}
+    if len(star_blocks) != 1 or len(star_regions) != 1:
+        return None
+    if star_shape is None:
+        neighbors = tuple(
+            sorted(
+                {
+                    int(other)
+                    for cell in star
+                    for other in topology.cell_vertex_ids[cell]
+                    if int(other) != vertex
+                }
+            )
+        )
+        # Star-local arrays: row 0 is the moving vertex.
+        local_rows = np.asarray(
+            [row, *(topology.vertex_row[neighbor] for neighbor in neighbors)],
+            dtype=np.int64,
+        )
+        local_index = {
+            int(global_row): index for index, global_row in enumerate(local_rows)
+        }
+        local_cells = np.asarray(
+            [[local_index[int(value)] for value in cell] for cell in cells[star_rows]],
+            dtype=np.int64,
+        ).reshape((-1, 4))
+        spokes = np.column_stack(
+            (
+                np.zeros((len(neighbors),), dtype=np.int64),
+                np.arange(1, len(neighbors) + 1, dtype=np.int64),
+            )
+        )
+        star_shape = _RelocationStar(
+            star_rows, star_ids, neighbors, local_rows, local_cells, spokes
+        )
+        prepared.stars[vertex] = star_shape
+    else:
+        neighbors = star_shape.neighbors
+        local_rows, local_cells, spokes = (
+            star_shape.local_rows,
+            star_shape.local_cells,
+            star_shape.spokes,
+        )
+    return (
+        row,
+        implicit_only,
+        simplices,
+        star_rows,
+        star_ids,
+        star_blocks,
+        star_regions,
+        neighbors,
+        local_rows,
+        local_cells,
+        spokes,
+    )
+
+
+def _varying_relocation_metric_jacobian(
+    state: _NativeState,
+    deep: bool,
+    outside: np.ndarray,
+    constant_metric: bool,
+    local_points: np.ndarray,
+    local_metrics: np.ndarray,
+    spokes: np.ndarray,
+    lengths: np.ndarray,
+    basis: np.ndarray,
+    points: np.ndarray,
+    row: int,
+    simplices: tuple[tuple[int, ...], ...] | None,
+    /,
+) -> np.ndarray | None:
+    """Estimate varying-metric pull directions from quantized carriers without claiming acceptance."""
+    jacobian = None
+    if deep and np.any(outside) and not constant_metric:
+        # A varying tensor changes with the vertex. Finite differences
+        # along the carrier's basis propose directions only; exact ancestry
+        # and the full objective below still decide whether a move is
+        # admissible.
+        scale = max(float(np.max(np.abs(local_points))), 1.0)
+        step = sqrt(np.finfo(np.float64).eps) * scale
+        derivatives = []
+        for direction in basis:
+            derivative = None
+            for sign in (1.0, -1.0):
+                trial = points[row] + sign * step * direction
+                located = _quantized_relocation(state, simplices, trial, points[row])
+                if located is None:
+                    continue
+                trial_stencil, carrier = located
+                moved = carrier - points[row]
+                displacement = float(
+                    moved[0] * direction[0]
+                    + moved[1] * direction[1]
+                    + moved[2] * direction[2]
+                )
+                if displacement == 0.0:
+                    continue
+                trial_metric = _source_metric_from_stencil(
+                    state.source_metric,
+                    state.source_vertex_rows,
+                    trial_stencil,
+                    source_metric_log=state.source_metric_log,
+                )
+                trial_points = local_points.copy()
+                trial_points[0] = carrier
+                trial_metrics = local_metrics.copy()
+                trial_metrics[0] = trial_metric
+                derivative = (
+                    metric_lengths(trial_points, trial_metrics, spokes) - lengths
+                ) / displacement
+                break
+            derivatives.append(derivative)
+        if derivatives and all(derivative is not None for derivative in derivatives):
+            jacobian = np.stack(
+                [value for value in derivatives if value is not None], axis=0
+            )
+    return jacobian
+
+
+def _iter_verified_relocation_candidates(
+    state: _NativeState,
+    search: MetricRelocationSearch,
+    bank: _SourceBank,
+    measured: np.ndarray,
+    periodic_star: tuple[np.ndarray, np.ndarray, dict[int, int]] | None,
+    local_points: np.ndarray,
+    local_cells: np.ndarray,
+    vertex: int,
+    star_ids: tuple[int, ...],
+    neighbors: tuple[int, ...],
+    before_quality: float,
+    lengths: np.ndarray,
+    star_blocks: set[int],
+    star_regions: set[int],
+    /,
+) -> Iterator[dict[str, Any]]:
+    """Resume the native candidate groups and bind the exact periodic current-carrier stencil."""
+    # The current periodic star is fixed for this search. Build its
+    # exact locator only if a carrier reaches this admission, then
+    # retain it across subsequent carriers and generator resumptions.
+    star_records: _SourceRecords | None = None
+    while True:
+        group, end = search.next()
+        if end is MetricRelocationEnd.EXHAUSTED:
+            return
+        if end is not MetricRelocationEnd.GROUP:
+            _report_relocation_candidate(state, bank, group[0], measured, end)
+        admitted: list[tuple[Any, dict[str, Any]]] = []
+        for candidate in group:
+            carrier = candidate.point
+            stencil = {
+                bank.identifiers[row]: Fraction(weight, 1 << candidate.bits)
+                for row, weight in zip(candidate.rows, candidate.weights, strict=True)
+            }
+            after_band = _band_violations(candidate.lengths[measured])
+            after_quality = candidate.quality
+            current_stencil = None
+            if periodic_star is not None:
+                # A host step of the sequence: the native candidates
+                # of a periodic star are filtered here.
+                if star_records is None:
+                    star_records = _source_tetra_inverse(
+                        local_points,
+                        local_cells,
+                        periodic_star[0],
+                        periodic_star[1],
+                    )
+                current_stencil = _current_star_stencil(
+                    local_points,
+                    local_cells,
+                    *periodic_star,
+                    carrier,
+                    star_records=star_records,
+                )
+                if current_stencil is None:
+                    continue
+            proposal = {
+                "vertex": int(vertex),
+                "point": carrier,
+                "metric": candidate.metric,
+                "stencil": stencil,
+                "current_stencil": current_stencil,
+                "star_cell_ids": star_ids,
+                "star_vertices": frozenset((vertex, *neighbors)),
+                "cavity": frozenset(star_ids),
+                "gain": after_quality - before_quality,
+                "badness": float(np.max(np.maximum(lengths, 1.0 / lengths))),
+                "block": next(iter(star_blocks)),
+                "region": next(iter(star_regions)),
+            }
+            admitted.append(((after_band, -after_quality), proposal))
+        # At most the finite binary64 dyadic resolutions for one goal.
+        # Stable sorting preserves the previous first-best proposal.
+        for _, proposal in sorted(admitted, key=lambda item: item[0]):
+            yield proposal
+
+
+def _search_single_relocation_star(
+    state: _NativeState,
+    snapshot: TetMeshArrays,
+    prepared: _RelocationPreparation,
+    vertex: int,
+    periodic: bool,
+    current_cell_ids: np.ndarray,
+    constant_metric: bool,
+    /,
+    *,
+    deep: bool,
+    refine: bool,
+    band_only: bool,
+) -> _RelocationSearch | None:
+    """Bind one admitted and unchanged star to its resumable native search lease."""
+    shape = _admit_relocation_star_shape(
+        state, prepared, snapshot, vertex, periodic, current_cell_ids
+    )
+    if shape is None:
+        return None
+    (
+        row,
+        implicit_only,
+        simplices,
+        star_rows,
+        star_ids,
+        star_blocks,
+        star_regions,
+        neighbors,
+        local_rows,
+        local_cells,
+        spokes,
+    ) = shape
+    points, metrics, edge_lengths = prepared.points, prepared.metrics, prepared.lengths
+    protected_edges = prepared.protected
+    source_coordinates = state.source_points
+    local_points = points[local_rows]
+    local_metrics = metrics[local_rows]
+    local_constant = constant_metric and bool(np.all(local_metrics == local_metrics[0]))
+    periodic_star = (
+        (
+            np.asarray((vertex, *neighbors), dtype=np.int64),
+            np.asarray(star_ids, dtype=np.int64),
+            {identifier: index for index, identifier in enumerate((vertex, *neighbors))},
+        )
+        if periodic
+        else None
+    )
+    measured = np.asarray(
+        [not protected_edges[_edge_key((vertex, other))] for other in neighbors],
+        dtype=np.bool_,
+    )
+    # Incidence follows lexicographic edge order, so its opposite endpoints
+    # have the same order as ``neighbors``. Equal endpoint tensors make
+    # the metric length independent of the edge's orientation.
+    lengths = (
+        np.take(edge_lengths, prepared.incident_edges[vertex])
+        if local_constant
+        else metric_lengths(local_points, local_metrics, spokes)
+    )
+    # Raises for a measured spoke without a finite length, before a search
+    # is made of the star.
+    _band_violations(lengths[measured])
+    outside = measured & ((lengths < _LOWER) | (lengths > _UPPER))
+    before = prepared.qualities[star_rows]
+    # The carrier simplices are coplanar (one facet) or collinear (one
+    # curve or segment): the first spans their affine hull.
+    corners = projection = None
+    basis = _AXES
+    if simplices is not None:
+        simplex = simplices[0]
+        frame = state.source_projections.get(simplex)
+        if frame is None:
+            corners = source_coordinates[[state.source_vertex_rows[v] for v in simplex]]
+            basis, projection = metric_hull_frame(corners)
+            for array in (corners, projection, basis):
+                array.setflags(write=False)
+            frame = corners, projection, basis
+            state.source_projections[simplex] = frame
+        corners, projection, basis = frame
+    jacobian = _varying_relocation_metric_jacobian(
+        state,
+        deep,
+        outside,
+        constant_metric,
+        local_points,
+        local_metrics,
+        spokes,
+        lengths,
+        basis,
+        points,
+        row,
+        simplices,
+    )
+    # Spring forces of the offending spokes and their mean (a mean spring
+    # can cancel at a non-unit equilibrium; the individual spokes still
+    # give descent directions), the coherent step and gradients of the
+    # measured lengths when the tensor varies, and for a deep search the
+    # tangents along the band constraints in the carrier's hull. They
+    # propose only: acceptance checks the entire star.
+    pulls = metric_relocation_pulls(
+        local_points,
+        local_metrics[0],
+        lengths,
+        measured,
+        deep=deep,
+        interior=corners is None,
+        basis=basis,
+        projector=projection,
+        jacobian=jacobian,
+    )
+    if implicit_only and not periodic:
+        tangent_pulls = _implicit_tangent_pulls(state, local_points[0], pulls)
+        if tangent_pulls.shape[0]:
+            # Retain every existing direction before this additional family.
+            # Quantization may leave the tangent plane; source-hull and
+            # native zero-set checks remain unchanged.
+            pulls = np.concatenate((pulls, tangent_pulls), axis=0)
+
+    # The candidate chain (goals, their screen, exact carriers, tensors
+    # and evaluation) is one native sequence on the star-local arrays
+    # above; the star, source carrier and metric field are fixed until
+    # the caller evicts this search.
+    before_quality = float(np.min(before))
+    bank = _source_bank(state)
+    search = bank.source.relocation_search(
+        MetricRelocationStar(
+            local_points,
+            local_metrics,
+            measured,
+            lengths,
+            before_quality,
+            local_cells,
+            _DETERMINANT_FLOOR,
+            _IMPROVEMENT,
+        ),
+        pulls,
+        None if corners is None or projection is None else (corners[0], projection),
+        _bank_simplices(state, bank, simplices),
+        deep=deep,
+        refine=refine,
+        band_only=band_only,
+        constant_field=constant_metric,
+    )
+    return _RelocationSearch(
+        _iter_verified_relocation_candidates(
+            state,
+            search,
+            bank,
+            measured,
+            periodic_star,
+            local_points,
+            local_cells,
+            vertex,
+            star_ids,
+            neighbors,
+            before_quality,
+            lengths,
+            star_blocks,
+            star_regions,
+        )
+    )
+
+
 def _relocation_proposals(
     state: _NativeState,
     cache: dict[int, _RelocationSearch | None],
@@ -505,8 +918,7 @@ def _relocation_proposals(
     if prepared is None:
         prepared = _prepare_relocation_geometry(state)
     topology = prepared.topology
-    points, metrics, edge_lengths = prepared.points, prepared.metrics, prepared.lengths
-    protected_edges, records = prepared.protected, prepared.records
+    edge_lengths, protected_edges = prepared.lengths, prepared.protected
     order = prepared.orders.get(active_only)
     if order is None:
         violating_vertices = (
@@ -529,291 +941,8 @@ def _relocation_proposals(
         )
         prepared.orders[active_only] = order
     periodic = state.target_mesh.periodic_topology is not None
-    dimensions = snapshot.vertex_dimensions
-    protected_vertices = snapshot.protected_vertices
-    cells = snapshot.tetrahedra
-    regions = snapshot.tetrahedron_regions
     current_cell_ids = np.asarray(snapshot.cell_ids, dtype=np.int64)
-    source_coordinates = state.source_points
     constant_metric = bool(np.all(state.source_metric == state.source_metric[0]))
-
-    def propose(vertex: int) -> _RelocationSearch | None:
-        row = topology.vertex_row[vertex]
-        if vertex in state.fixed_vertices or protected_vertices[row]:
-            return None
-        implicit_only = _implicit_only_vertex(state, records, vertex)
-        simplices = None if implicit_only else _carrier_simplices(state, records, vertex)
-        if (periodic or (simplices is None and not implicit_only)) and dimensions[
-            row
-        ] != 3:
-            return None
-        if simplices is not None and (periodic or not simplices):
-            return None
-        star = topology.vertex_cells[vertex]
-        if not star:
-            return None
-        star_shape = prepared.stars.get(vertex)
-        if star_shape is None:
-            star_rows = np.asarray(star, dtype=np.int64)
-            star_ids = tuple(int(current_cell_ids[cell]) for cell in star)
-        else:
-            star_rows, star_ids = star_shape.rows, star_shape.cell_ids
-        star_blocks = {state.cell_blocks[cell_id] for cell_id in star_ids}
-        star_regions = {int(regions[cell]) for cell in star}
-        if len(star_blocks) != 1 or len(star_regions) != 1:
-            return None
-        if star_shape is None:
-            neighbors = tuple(
-                sorted(
-                    {
-                        int(other)
-                        for cell in star
-                        for other in topology.cell_vertex_ids[cell]
-                        if int(other) != vertex
-                    }
-                )
-            )
-            # Star-local arrays: row 0 is the moving vertex.
-            local_rows = np.asarray(
-                [row, *(topology.vertex_row[neighbor] for neighbor in neighbors)],
-                dtype=np.int64,
-            )
-            local_index = {
-                int(global_row): index for index, global_row in enumerate(local_rows)
-            }
-            local_cells = np.asarray(
-                [
-                    [local_index[int(value)] for value in cell]
-                    for cell in cells[star_rows]
-                ],
-                dtype=np.int64,
-            ).reshape((-1, 4))
-            spokes = np.column_stack(
-                (
-                    np.zeros((len(neighbors),), dtype=np.int64),
-                    np.arange(1, len(neighbors) + 1, dtype=np.int64),
-                )
-            )
-            star_shape = _RelocationStar(
-                star_rows, star_ids, neighbors, local_rows, local_cells, spokes
-            )
-            prepared.stars[vertex] = star_shape
-        else:
-            neighbors = star_shape.neighbors
-            local_rows, local_cells, spokes = (
-                star_shape.local_rows,
-                star_shape.local_cells,
-                star_shape.spokes,
-            )
-        local_points = points[local_rows]
-        local_metrics = metrics[local_rows]
-        local_constant = constant_metric and bool(
-            np.all(local_metrics == local_metrics[0])
-        )
-        periodic_star = (
-            (
-                np.asarray((vertex, *neighbors), dtype=np.int64),
-                np.asarray(star_ids, dtype=np.int64),
-                {
-                    identifier: index
-                    for index, identifier in enumerate((vertex, *neighbors))
-                },
-            )
-            if periodic
-            else None
-        )
-        measured = np.asarray(
-            [not protected_edges[_edge_key((vertex, other))] for other in neighbors],
-            dtype=np.bool_,
-        )
-        # Incidence follows lexicographic edge order, so its opposite endpoints
-        # have the same order as ``neighbors``. Equal endpoint tensors make
-        # the metric length independent of the edge's orientation.
-        lengths = (
-            np.take(edge_lengths, prepared.incident_edges[vertex])
-            if local_constant
-            else metric_lengths(local_points, local_metrics, spokes)
-        )
-        # Raises for a measured spoke without a finite length, before a search
-        # is made of the star.
-        _band_violations(lengths[measured])
-        outside = measured & ((lengths < _LOWER) | (lengths > _UPPER))
-        before = prepared.qualities[star_rows]
-        # The carrier simplices are coplanar (one facet) or collinear (one
-        # curve or segment): the first spans their affine hull.
-        corners = projection = None
-        basis = _AXES
-        if simplices is not None:
-            simplex = simplices[0]
-            frame = state.source_projections.get(simplex)
-            if frame is None:
-                corners = source_coordinates[
-                    [state.source_vertex_rows[v] for v in simplex]
-                ]
-                basis, projection = metric_hull_frame(corners)
-                for array in (corners, projection, basis):
-                    array.setflags(write=False)
-                frame = corners, projection, basis
-                state.source_projections[simplex] = frame
-            corners, projection, basis = frame
-        jacobian = None
-        if deep and np.any(outside) and not constant_metric:
-            # A varying tensor changes with the vertex. Finite differences
-            # along the carrier's basis propose directions only; exact ancestry
-            # and the full objective below still decide whether a move is
-            # admissible.
-            scale = max(float(np.max(np.abs(local_points))), 1.0)
-            step = sqrt(np.finfo(np.float64).eps) * scale
-            derivatives = []
-            for direction in basis:
-                derivative = None
-                for sign in (1.0, -1.0):
-                    trial = points[row] + sign * step * direction
-                    located = _quantized_relocation(state, simplices, trial, points[row])
-                    if located is None:
-                        continue
-                    trial_stencil, carrier = located
-                    moved = carrier - points[row]
-                    displacement = float(
-                        moved[0] * direction[0]
-                        + moved[1] * direction[1]
-                        + moved[2] * direction[2]
-                    )
-                    if displacement == 0.0:
-                        continue
-                    trial_metric = _source_metric_from_stencil(
-                        state.source_metric,
-                        state.source_vertex_rows,
-                        trial_stencil,
-                        source_metric_log=state.source_metric_log,
-                    )
-                    trial_points = local_points.copy()
-                    trial_points[0] = carrier
-                    trial_metrics = local_metrics.copy()
-                    trial_metrics[0] = trial_metric
-                    derivative = (
-                        metric_lengths(trial_points, trial_metrics, spokes) - lengths
-                    ) / displacement
-                    break
-                derivatives.append(derivative)
-            if derivatives and all(derivative is not None for derivative in derivatives):
-                jacobian = np.stack(
-                    [value for value in derivatives if value is not None], axis=0
-                )
-        # Spring forces of the offending spokes and their mean (a mean spring
-        # can cancel at a non-unit equilibrium; the individual spokes still
-        # give descent directions), the coherent step and gradients of the
-        # measured lengths when the tensor varies, and for a deep search the
-        # tangents along the band constraints in the carrier's hull. They
-        # propose only: acceptance checks the entire star.
-        pulls = metric_relocation_pulls(
-            local_points,
-            local_metrics[0],
-            lengths,
-            measured,
-            deep=deep,
-            interior=corners is None,
-            basis=basis,
-            projector=projection,
-            jacobian=jacobian,
-        )
-        if implicit_only and not periodic:
-            tangent_pulls = _implicit_tangent_pulls(state, local_points[0], pulls)
-            if tangent_pulls.shape[0]:
-                # Retain every existing direction before this additional family.
-                # Quantization may leave the tangent plane; source-hull and
-                # native zero-set checks remain unchanged.
-                pulls = np.concatenate((pulls, tangent_pulls), axis=0)
-
-        # The candidate chain (goals, their screen, exact carriers, tensors
-        # and evaluation) is one native sequence on the star-local arrays
-        # above; the star, source carrier and metric field are fixed until
-        # the caller evicts this search.
-        before_quality = float(np.min(before))
-        bank = _source_bank(state)
-        search = bank.source.relocation_search(
-            MetricRelocationStar(
-                local_points,
-                local_metrics,
-                measured,
-                lengths,
-                before_quality,
-                local_cells,
-                _DETERMINANT_FLOOR,
-                _IMPROVEMENT,
-            ),
-            pulls,
-            None if corners is None or projection is None else (corners[0], projection),
-            _bank_simplices(state, bank, simplices),
-            deep=deep,
-            refine=refine,
-            band_only=band_only,
-            constant_field=constant_metric,
-        )
-
-        def candidate_search() -> Iterator[dict[str, Any]]:
-            # The current periodic star is fixed for this search. Build its
-            # exact locator only if a carrier reaches this admission, then
-            # retain it across subsequent carriers and generator resumptions.
-            star_records: _SourceRecords | None = None
-            while True:
-                group, end = search.next()
-                if end is MetricRelocationEnd.EXHAUSTED:
-                    return
-                if end is not MetricRelocationEnd.GROUP:
-                    _report_relocation_candidate(state, bank, group[0], measured, end)
-                admitted: list[tuple[Any, dict[str, Any]]] = []
-                for candidate in group:
-                    carrier = candidate.point
-                    stencil = {
-                        bank.identifiers[row]: Fraction(weight, 1 << candidate.bits)
-                        for row, weight in zip(
-                            candidate.rows, candidate.weights, strict=True
-                        )
-                    }
-                    after_band = _band_violations(candidate.lengths[measured])
-                    after_quality = candidate.quality
-                    current_stencil = None
-                    if periodic_star is not None:
-                        # A host step of the sequence: the native candidates
-                        # of a periodic star are filtered here.
-                        if star_records is None:
-                            star_records = _source_tetra_inverse(
-                                local_points,
-                                local_cells,
-                                periodic_star[0],
-                                periodic_star[1],
-                            )
-                        current_stencil = _current_star_stencil(
-                            local_points,
-                            local_cells,
-                            *periodic_star,
-                            carrier,
-                            star_records=star_records,
-                        )
-                        if current_stencil is None:
-                            continue
-                    proposal = {
-                        "vertex": int(vertex),
-                        "point": carrier,
-                        "metric": candidate.metric,
-                        "stencil": stencil,
-                        "current_stencil": current_stencil,
-                        "star_cell_ids": star_ids,
-                        "star_vertices": frozenset((vertex, *neighbors)),
-                        "cavity": frozenset(star_ids),
-                        "gain": after_quality - before_quality,
-                        "badness": float(np.max(np.maximum(lengths, 1.0 / lengths))),
-                        "block": next(iter(star_blocks)),
-                        "region": next(iter(star_regions)),
-                    }
-                    admitted.append(((after_band, -after_quality), proposal))
-                # At most the finite binary64 dyadic resolutions for one goal.
-                # Stable sorting preserves the previous first-best proposal.
-                for _, proposal in sorted(admitted, key=lambda item: item[0]):
-                    yield proposal
-
-        return _RelocationSearch(candidate_search())
 
     candidates: list[dict[str, Any]] = []
     occupied_cells: set[int] = set()
@@ -831,7 +960,18 @@ def _relocation_proposals(
             if not occupied_cells.isdisjoint(star_ids):
                 continue
         if vertex not in cache:
-            cache[vertex] = propose(vertex)
+            cache[vertex] = _search_single_relocation_star(
+                state,
+                snapshot,
+                prepared,
+                vertex,
+                periodic,
+                current_cell_ids,
+                constant_metric,
+                deep=deep,
+                refine=refine,
+                band_only=band_only,
+            )
         search = cache[vertex]
         if search is None:
             continue

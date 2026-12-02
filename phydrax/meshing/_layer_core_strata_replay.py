@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from fractions import Fraction
 from typing import cast, TYPE_CHECKING
 
@@ -1272,6 +1272,57 @@ def _shared_facet_vertex_stratum(
     return next(iter(strata))
 
 
+type _CoreVertexClass = tuple[
+    int, str, tuple[str, ...], Fraction | None, tuple[str | None, str | None]
+]
+
+
+def _install_core_edge_endpoint_classes(
+    authored: NativeLayerCoreSource,
+    matches: dict[
+        int, tuple[tuple[int, tuple[Fraction, Fraction], tuple[Fraction, Fraction]], ...]
+    ],
+    edges: dict[int, tuple[int, ...]],
+    active: frozenset[int],
+    derived_edge_vertices: set[int],
+    install: Callable[[int, _CoreVertexClass], None],
+) -> None:
+    complex_ = authored.complex
+    for edge_id, choices in matches.items():
+        key = edges.get(edge_id)
+        if key is None or len(key) != 2:
+            raise ValueError("A matched core edge has invalid target incidence.")
+        for row, (first, last), (target_first, target_last) in choices:
+            endpoints = complex_.plc_edge_vertices[row]
+            endpoint_values = (
+                (key[0], first) if target_first == 0 else None,
+                (key[1], last) if target_last == 1 else None,
+            )
+            for item in endpoint_values:
+                if item is None:
+                    continue
+                vertex, parameter = item
+                if parameter in (0, 1):
+                    source_vertex = endpoints[int(parameter)]
+                    identity, path = _core_source_identity(
+                        authored,
+                        0,
+                        str(complex_.vertex_ids[source_vertex]),
+                        tuple(complex_.vertex_occurrence_paths[source_vertex]),
+                    )
+                    install(vertex, (0, identity, path, None, (None, None)))
+                elif row in active and row >= len(complex_.segments):
+                    derived_edge_vertices.add(vertex)
+                elif row in active:
+                    identity, path = _core_source_identity(
+                        authored,
+                        1,
+                        str(complex_.plc_edge_ids[row]),
+                        tuple(complex_.plc_edge_occurrence_paths[row]),
+                    )
+                    install(vertex, (1, identity, path, parameter, (None, None)))
+
+
 def core_vertex_association_table(
     source: NativeLayerCoreSource,
     mesh: CellMesh,
@@ -1341,39 +1392,9 @@ def core_vertex_association_table(
                 "A core vertex has ambiguous occurrence-qualified source strata."
             )
 
-    for edge_id, choices in matches.items():
-        key = edges.get(edge_id)
-        if key is None or len(key) != 2:
-            raise ValueError("A matched core edge has invalid target incidence.")
-        for row, (first, last), (target_first, target_last) in choices:
-            endpoints = complex_.plc_edge_vertices[row]
-            endpoint_values = (
-                (key[0], first) if target_first == 0 else None,
-                (key[1], last) if target_last == 1 else None,
-            )
-            for item in endpoint_values:
-                if item is None:
-                    continue
-                vertex, parameter = item
-                if parameter in (0, 1):
-                    source_vertex = endpoints[int(parameter)]
-                    identity, path = _core_source_identity(
-                        authored,
-                        0,
-                        str(complex_.vertex_ids[source_vertex]),
-                        tuple(complex_.vertex_occurrence_paths[source_vertex]),
-                    )
-                    install(vertex, (0, identity, path, None, (None, None)))
-                elif row in active and row >= len(complex_.segments):
-                    derived_edge_vertices.add(vertex)
-                elif row in active:
-                    identity, path = _core_source_identity(
-                        authored,
-                        1,
-                        str(complex_.plc_edge_ids[row]),
-                        tuple(complex_.plc_edge_occurrence_paths[row]),
-                    )
-                    install(vertex, (1, identity, path, parameter, (None, None)))
+    _install_core_edge_endpoint_classes(
+        authored, matches, edges, active, derived_edge_vertices, install
+    )
     faces = {
         int(identifier): tuple(int(value) for value in key if value >= 0)
         for key, identifier in zip(

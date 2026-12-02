@@ -9,6 +9,7 @@ from typing import Any
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
+from numpy.typing import NDArray
 
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ...ml.metrics import (
@@ -250,69 +251,19 @@ def geophysical_forecast_metrics(
             )
     results = []
     for variable, quantity in enumerate(quantities):
-        observed = true[..., variable].reshape(nl, -1)
-        predicted = forecast[..., variable].reshape(nl, nm, -1)
-        active = included[..., variable].reshape(nl, -1)
-        # Native CRPS uses a trailing member axis. Explicitly neutralize excluded
-        # samples before member pair differences, including masked NaN storage.
-        safe_true = jnp.where(active, observed, 0)
-        safe_pred = jnp.where(active[:, None, :], predicted, 0)
-        repeated_true = jnp.broadcast_to(safe_true[:, None, :], safe_pred.shape)
-        rmse = root_mean_squared_error(
-            repeated_true,
-            safe_pred,
-            sample_weight=weights[:, None, :],
-            mask=active[:, None, :],
-        )
-        crps = crps_ensemble(
-            safe_true,
-            jnp.moveaxis(safe_pred, 1, -1),
-            sample_weight=weights,
-            mask=active,
-            member_weight=mw,
-        )
-        w = jnp.where(active, weights, 0)
-        mass = jnp.sum(w, axis=-1)
-        safe_mass = jnp.where(mass > 0, mass, 1)
-        bias_values = (
-            jnp.sum((safe_pred - repeated_true) * w[:, None, :], axis=-1)
-            / safe_mass[:, None]
-        )
-        bias = _diagnostic(bias_values, rmse)
-        acc = None
-        if climatology is not None:
-            climate = jnp.broadcast_to(
-                climatology.values[None, ..., variable], (nt, na, nz)
-            ).reshape(-1)
-            a = jnp.where(active, safe_true - climate, 0)
-            b = jnp.where(active[:, None, :], safe_pred - climate, 0)
-            numerator = jnp.sum(w[:, None, :] * a[:, None, :] * b, axis=-1)
-            denominator = jnp.sqrt(
-                jnp.sum(w * a * a, axis=-1)[:, None]
-                * jnp.sum(w[:, None, :] * b * b, axis=-1)
+        results.append(
+            _geophysical_field_metrics(
+                true,
+                forecast,
+                included,
+                weights,
+                mw,
+                climatology,
+                leads,
+                variable,
+                quantity,
             )
-            acc = _diagnostic(
-                numerator / jnp.where(denominator > 0, denominator, 1),
-                rmse,
-                defined=denominator > 0,
-            )
-        drift = None
-        if nl > 1:
-            # Endpoint physical bias trend, not a trend of squared errors.
-            drift_valid = bias.valid[-1] & bias.valid[0]
-            drift = MetricResult(
-                (bias.value[-1] - bias.value[0]) / (leads[-1] - leads[0]),
-                valid=drift_valid,
-                status=jnp.where(
-                    drift_valid,
-                    METRIC_SUCCESS,
-                    jnp.where(~bias.valid[0], bias.status[0], bias.status[-1]),
-                ),
-                effective_weight=jnp.minimum(
-                    bias.effective_weight[0], bias.effective_weight[-1]
-                ),
-            )
-        results.append(GeophysicalFieldMetrics(quantity, rmse, crps, bias, acc, drift))
+        )
     scales = None
     energy = None
     if multivariate_scales is not None:
@@ -346,6 +297,82 @@ def geophysical_forecast_metrics(
         energy,
         scales,
     )
+
+
+def _geophysical_field_metrics(
+    true: Array,
+    forecast: Array,
+    included: Array,
+    weights: Array,
+    member_weights: Array,
+    climatology: GeophysicalClimatology | None,
+    leads: NDArray[np.float64],
+    variable: int,
+    quantity: GeophysicalQuantity,
+) -> GeophysicalFieldMetrics:
+    nl, nt, na, nz, _ = true.shape
+    nm = forecast.shape[1]
+    observed = true[..., variable].reshape(nl, -1)
+    predicted = forecast[..., variable].reshape(nl, nm, -1)
+    active = included[..., variable].reshape(nl, -1)
+    # Native CRPS uses a trailing member axis. Neutralize excluded samples
+    # before member pair differences, including masked NaN storage.
+    safe_true = jnp.where(active, observed, 0)
+    safe_pred = jnp.where(active[:, None, :], predicted, 0)
+    repeated_true = jnp.broadcast_to(safe_true[:, None, :], safe_pred.shape)
+    rmse = root_mean_squared_error(
+        repeated_true,
+        safe_pred,
+        sample_weight=weights[:, None, :],
+        mask=active[:, None, :],
+    )
+    crps = crps_ensemble(
+        safe_true,
+        jnp.moveaxis(safe_pred, 1, -1),
+        sample_weight=weights,
+        mask=active,
+        member_weight=member_weights,
+    )
+    w = jnp.where(active, weights, 0)
+    mass = jnp.sum(w, axis=-1)
+    safe_mass = jnp.where(mass > 0, mass, 1)
+    bias_values = (
+        jnp.sum((safe_pred - repeated_true) * w[:, None, :], axis=-1) / safe_mass[:, None]
+    )
+    bias = _diagnostic(bias_values, rmse)
+    acc = None
+    if climatology is not None:
+        climate = jnp.broadcast_to(
+            climatology.values[None, ..., variable], (nt, na, nz)
+        ).reshape(-1)
+        a = jnp.where(active, safe_true - climate, 0)
+        b = jnp.where(active[:, None, :], safe_pred - climate, 0)
+        numerator = jnp.sum(w[:, None, :] * a[:, None, :] * b, axis=-1)
+        denominator = jnp.sqrt(
+            jnp.sum(w * a * a, axis=-1)[:, None] * jnp.sum(w[:, None, :] * b * b, axis=-1)
+        )
+        acc = _diagnostic(
+            numerator / jnp.where(denominator > 0, denominator, 1),
+            rmse,
+            defined=denominator > 0,
+        )
+    drift = None
+    if nl > 1:
+        # Endpoint physical bias trend, not a trend of squared errors.
+        drift_valid = bias.valid[-1] & bias.valid[0]
+        drift = MetricResult(
+            (bias.value[-1] - bias.value[0]) / (leads[-1] - leads[0]),
+            valid=drift_valid,
+            status=jnp.where(
+                drift_valid,
+                METRIC_SUCCESS,
+                jnp.where(~bias.valid[0], bias.status[0], bias.status[-1]),
+            ),
+            effective_weight=jnp.minimum(
+                bias.effective_weight[0], bias.effective_weight[-1]
+            ),
+        )
+    return GeophysicalFieldMetrics(quantity, rmse, crps, bias, acc, drift)
 
 
 @dataclass(frozen=True)

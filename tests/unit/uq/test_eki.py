@@ -42,7 +42,7 @@ def _linear_problem() -> Any:
     return problem, mean, covariance
 
 
-def test_eki_scenario_1() -> None:
+def test_tempered_eki_matches_linear_gaussian_mean_covariance_and_replays() -> None:
     problem, exact_mean, exact_covariance = _linear_problem()
     settings: dict[str, Any] = {
         "key": jr.key(950),
@@ -75,6 +75,9 @@ def test_eki_scenario_1() -> None:
     assert isinstance(prediction, phx.uq.PredictiveField)
     assert prediction.samples.dims == ("__phydra_uq_ensemble", "point")
     assert prediction.samples.shape == (512, 3)
+
+
+def test_eki_reports_collapse_and_rejects_invalid_residuals_and_configuration() -> None:
     problem, _, _ = _linear_problem()
     collapsed = phx.uq.fit_eki(
         problem,
@@ -115,6 +118,9 @@ def test_eki_scenario_1() -> None:
             raise_on_failure=True,
         )
     assert error.value.result.termination_reason == "max_steps"
+
+
+def test_eki_consumes_a_solver_objective_likelihood_without_derivatives() -> None:
     _, exact_mean, exact_covariance = _linear_problem()
     tree = phx.bind_component(
         _ObservedCoefficients(jnp.zeros(2)), phx.ComponentAuthority.MODEL

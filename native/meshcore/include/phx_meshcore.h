@@ -268,7 +268,8 @@ enum phx_mc_tet_edit_status {
   PHX_MC_TET_EDIT_UNCERTAIN_PREDICATE = 4,
   PHX_MC_TET_EDIT_STALE_GENERATION = 5,
   PHX_MC_TET_EDIT_ALLOCATION_FAILURE = 6,
-  PHX_MC_TET_EDIT_INDEX_OVERFLOW = 7
+  PHX_MC_TET_EDIT_INDEX_OVERFLOW = 7,
+  PHX_MC_TET_EDIT_WORKSPACE_REFUSED = 8
 };
 enum phx_mc_tet_unmet_criterion {
   PHX_MC_TET_UNMET_RADIUS_EDGE = 0,
@@ -815,7 +816,7 @@ PHX_MC_API int32_t phx_mc_tet_mesh_refine_circumcenters(
  * when the entire final mesh meets size and quality; failed trials leave the
  * state, IDs and history unchanged. Use only for an explicitly authorized
  * conforming boundary policy. */
-PHX_MC_API int32_t phx_mc_tet_mesh_improve_quality(
+PHX_MC_API int32_t phx_mc_tet_mesh_improve_bounded(
     phx_mc_tet_mesh* mesh, uint64_t expected_generation, int32_t identity_bound,
     const char* source_id, int64_t source_id_length,
     const char* source_revision, int64_t source_revision_length,
@@ -825,6 +826,7 @@ PHX_MC_API int32_t phx_mc_tet_mesh_improve_quality(
     double minimum_relative_determinant, int32_t boundary_collapse_quality,
     int64_t original_vertex_count, const uint64_t* original_vertex_ids,
     int64_t size_count, const double* sizes,
+    uint64_t max_ring_workspace_bytes, uint64_t* required_ring_workspace_bytes,
     int32_t* edit_status, int32_t* run_status, int64_t* inserted_vertices,
     int64_t* collapsed_vertices, int64_t* relocated_vertices, int64_t* unmet_cells,
     double* score_quantum);

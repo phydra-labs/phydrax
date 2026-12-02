@@ -14,11 +14,14 @@ import phydrax as phx
 import phydrax.axes as cx
 
 
-def test_discrepancy_scenario_1() -> None:
+def test_discrepancy_thresholds_reject_nonfinite_improvements() -> None:
     with pytest.raises(ValueError, match="finite"):
         phx.uq.DiscrepancyIdentifiabilityThresholds(min_nll_improvement=jnp.nan)
     with pytest.raises(ValueError, match="finite"):
         phx.uq.DiscrepancyIdentifiabilityThresholds(min_crps_improvement=jnp.inf)
+
+
+def test_exact_gp_discrepancy_marginalizes_and_conditions_coherent_functions() -> None:
     observation_x = jnp.linspace(0.0, 1.0, 9)
     physical_mean = 2.0 * observation_x
     discrepancy = 0.15 * jnp.sin(2.0 * jnp.pi * observation_x)
@@ -70,6 +73,9 @@ def test_discrepancy_scenario_1() -> None:
     )
     expected_discrepancy = 0.15 * jnp.sin(2.0 * jnp.pi * query_values)
     assert jnp.sqrt(jnp.mean((conditioned.mean - expected_discrepancy) ** 2)) < 0.02
+
+
+def test_exact_scalar_gp_supports_path_valued_kernel_inputs() -> None:
     observation_paths = jnp.cumsum(
         jr.normal(jr.key(30), (7, 5, 2)) * 0.25,
         axis=1,
@@ -113,6 +119,9 @@ def test_discrepancy_scenario_1() -> None:
     assert jnp.allclose(conditioned.mean, expected_projection @ residual)
     assert jnp.allclose(conditioned.covariance, expected_covariance)
     assert jnp.all(conditioned.variance >= 0.0)
+
+
+def test_gp_discrepancy_improves_a_misspecified_physical_model() -> None:
     truth = lambda x: 4.0 * 0.5 * x * (1.0 - x) + 0.03 * jnp.sin(2.0 * jnp.pi * x)
     observation_x = jnp.linspace(0.0, 1.0, 15)
     base_at_observations = 4.0 * 0.5 * observation_x * (1.0 - observation_x)
@@ -140,6 +149,9 @@ def test_discrepancy_scenario_1() -> None:
     corrected_rmse = jnp.sqrt(jnp.mean((base + conditioned.mean - truth(query)) ** 2))
 
     assert corrected_rmse < 0.1 * base_rmse
+
+
+def test_gp_discrepancy_rejects_misaligned_scalar_observations() -> None:
     with pytest.raises(ValueError, match="align"):
         phx.uq.ExactGaussianProcessDiscrepancy(
             jnp.linspace(0.0, 1.0, 4),

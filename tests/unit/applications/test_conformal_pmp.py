@@ -50,7 +50,7 @@ def _program() -> ConformalPolynomialMatrixProgram:
     )
 
 
-def test_conformal_pmp_scenario_1() -> None:
+def test_conformal_pmp_serialization_preserves_exact_decimal_payload() -> None:
     program = _program()
     record = json.loads(program.to_json_bytes())
     assert record["objective"] == ["0", "-1"]
@@ -68,6 +68,9 @@ def test_conformal_pmp_scenario_1() -> None:
         separators=(",", ":"),
     )
     assert program.pmp_id == sha256(source_payload.encode("ascii")).hexdigest()
+
+
+def test_conformal_pmp_rejects_nonsymmetric_blocks() -> None:
     prefactor = DampedRationalPrefactor("0.5", "1")
     with pytest.raises(ValueError, match="symmetric"):
         PolynomialMatrixBlock(
@@ -77,6 +80,9 @@ def test_conformal_pmp_scenario_1() -> None:
                 ((("3",),), (("1",),)),
             ),
         )
+
+
+def test_finite_pmp_audit_reports_only_sampled_positive_semidefiniteness() -> None:
     program = _program()
     # ty: ignore[invalid-argument-type]
     accepted = audit_pmp_samples(program, (1.0, 0.0), (0.0, 0.5, 1.0))
@@ -98,6 +104,9 @@ def test_conformal_pmp_scenario_1() -> None:
     summary = parse_sdpb_output(output)
     assert summary.terminate_reason == "found primal-dual optimal solution"
     assert summary.duality_gap == "3.5e-31"
+
+
+def test_sdpb_dual_vector_reconstructs_functional_and_refuses_incomplete_report() -> None:
     free = parse_sdpb_vector(b"1 1\n-1.840265763132049246688\n")
     functional = reconstruct_pmp_functional(_program(), free)
     assert functional == ("1", "-1.840265763132049246688")

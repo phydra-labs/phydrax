@@ -49,7 +49,7 @@ def _source_problem() -> Any:
     return harmonics, problem, policy
 
 
-def test_fourier_modal_sources_refresh_scenario_1() -> None:
+def test_internal_current_emits_to_both_ports_and_many_rhs_match() -> None:
     harmonics, problem, policy = _source_problem()
     prepared = fm.prepare_fourier_modal_maxwell(problem, policy)
     coefficient = fm.point_source_coefficients(
@@ -79,6 +79,9 @@ def test_fourier_modal_sources_refresh_scenario_1() -> None:
     loss = fm.evaluate_fourier_modal_loss(prepared, result, fm.FourierModalLossPolicy())
     assert not bool(loss.eligible)
     assert int(loss.status) == int(fm.FourierModalLossStatus.INELIGIBLE)
+
+
+def test_thickness_refresh_reuses_material_and_operator() -> None:
     _, problem, policy = _source_problem()
     prepared = fm.prepare_fourier_modal_maxwell(problem, policy)
     left, source, right = problem.elements
@@ -119,6 +122,9 @@ def test_fourier_modal_sources_refresh_scenario_1() -> None:
         np.asarray(old_layers[0].operator.matrix),
     )
     assert refreshed.refresh_count == 1
+
+
+def test_brillouin_field_and_power_reductions_are_explicit() -> None:
     harmonics, _, _ = _source_problem()
     rule = BrillouinZonePlan((3,)).prepare(harmonics)
     values = jnp.asarray(((1.0,), (2.0,), (4.0,)))
@@ -131,6 +137,9 @@ def test_fourier_modal_sources_refresh_scenario_1() -> None:
         np.asarray(fm.integrate_brillouin_power(values, rule)),
         np.asarray(expected),
     )
+
+
+def test_brillouin_case_batch_preserves_case_and_rhs_axes() -> None:
     harmonics, _, _ = _source_problem()
     vacuum = fm.FrequencyMaxwellMaterial(1.0, material_id="batch-vacuum")
     problem = fm.FourierModalMaxwellProblem(
@@ -228,7 +237,7 @@ def test_periodic_directional_bases_emit_consistent_surface_jump() -> None:
     )
 
 
-def test_fourier_modal_sources_refresh_scenario_2() -> None:
+def test_translation_refresh_reuses_shared_base_convolution() -> None:
     _, problem, policy = _source_problem()
     prepared = fm.prepare_fourier_modal_maxwell(problem, policy)
     old_layers = tuple(
@@ -275,6 +284,9 @@ def test_fourier_modal_sources_refresh_scenario_2() -> None:
         np.asarray(translated_layers[0].material.permittivity),
         np.asarray(expected.permittivity),
     )
+
+
+def test_same_material_slot_requires_equal_canonical_samples() -> None:
     harmonics, problem, policy = _source_problem()
     left, source, right = problem.elements
     assert isinstance(left, fm.FourierModalLayer)
@@ -295,6 +307,9 @@ def test_fourier_modal_sources_refresh_scenario_2() -> None:
     )
     with pytest.raises(ValueError, match="equal canonical samples"):
         fm.prepare_fourier_modal_maxwell(invalid, policy)
+
+
+def test_dishonest_refresh_hint_recomputes_material_and_primitive_values() -> None:
     harmonics = LatticeHarmonicPlan.parallelogramic((1,), (3,)).prepare(
         jnp.asarray(((1.0, 0.0),))
     )

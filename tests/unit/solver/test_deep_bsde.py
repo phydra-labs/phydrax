@@ -49,7 +49,7 @@ def _constant(domain: Any, value: Any) -> Any:
     return phx.domain.DomainFunction(domain=domain, deps=(), func=jnp.asarray(value))
 
 
-def test_deep_bsde_scenario_1() -> None:
+def test_deep_bsde_rollout_reproduces_linear_brownian_solution() -> None:
     paths = _brownian_paths()
     problem = _problem(paths)
     domain = phx.domain.Interval1d(-1.0, 1.0)
@@ -73,6 +73,9 @@ def test_deep_bsde_scenario_1() -> None:
     assert objective.diagnostics(
         {"initial": initial, "control": control}, batch=paths
     ).passed
+
+
+def test_solve_deep_bsde_trains_initial_value_and_removes_temporary_objective() -> None:
     paths = BSDEPathBatch(
         jnp.asarray([0.0, 0.5, 1.0]),
         jnp.zeros((8, 3, 1)),

@@ -177,7 +177,7 @@ def _reference_sampler(problem: Any, *, position: Any) -> Any:
     return problem.log_density(position)
 
 
-def test_state_space_estimation_scenario_1() -> None:
+def test_multi_experiment_likelihood_and_gradient_equal_separate_exact_terms() -> None:
     experiments = _experiments()
     likelihood = phx.uq.MultiExperimentStateSpaceLikelihood(experiments)
     parameters = {"offset": jnp.asarray(0.2)}
@@ -202,6 +202,9 @@ def test_state_space_estimation_scenario_1() -> None:
     )
     assert gradient["offset"] == pytest.approx(separate_gradient)
     assert jnp.isfinite(gradient["offset"])
+
+
+def test_experiment_diagnostics_preserve_cases_masks_status_and_backend() -> None:
     result = _estimation().evaluate_likelihood({"offset": jnp.asarray(0.0)})
     replicated = result.experiment("replicated")
     independent = result.experiment("independent")
@@ -238,6 +241,9 @@ def test_state_space_estimation_scenario_1() -> None:
     assert jnp.all(result.successful)
     with pytest.raises(KeyError, match="missing"):
         result.experiment("missing")
+
+
+def test_experiment_rejects_changed_case_semantics() -> None:
     template, _ = _templates()
     experiment = phx.uq.StateSpaceExperiment(
         lambda parameters: template,
@@ -249,6 +255,11 @@ def test_state_space_estimation_scenario_1() -> None:
 
     with pytest.raises(ValueError, match="different case IDs"):
         experiment.evaluate({"offset": jnp.asarray(0.0)})
+
+
+def test_approximate_experiment_composes_without_discarding_particle_diagnostics() -> (
+    None
+):
     experiment = _particle_experiment()
     result = phx.uq.MultiExperimentStateSpaceLikelihood((experiment,)).evaluate(
         {"offset": jnp.asarray(0.0)}
@@ -367,7 +378,7 @@ def test_bellman_and_rao_blackwellized_likelihood_backends_retain_diagnostics() 
         exact_only.evaluate(parameters)
 
 
-def test_state_space_estimation_scenario_2() -> None:
+def test_gradient_workflows_reject_custom_approximate_backend_before_tracing() -> None:
     for workflow in ("local_map", "global_then_local_map", "laplace"):
         parameter_space = phx.uq.ParameterSpace(
             {"offset": jnp.asarray(0.0)},
@@ -399,6 +410,9 @@ def test_state_space_estimation_scenario_2() -> None:
                 )
             else:
                 estimation.laplace(stationarity_tolerance=None)
+
+
+def test_local_global_map_laplace_and_sampler_composition_preserve_diagnostics() -> None:
     estimation = _estimation(initial=-0.75)
     local = estimation.local_map(max_steps=50, raise_on_failure=False)
     search = phx.optim.DifferentialEvolutionSearch(
@@ -448,6 +462,9 @@ def test_state_space_estimation_scenario_2() -> None:
         "replicated",
         "independent",
     )
+
+
+def test_state_space_global_then_local_map_accepts_gp_initializer() -> None:
     estimation = _estimation(initial=-0.75)
     search = phx.uq.GaussianProcessBayesianOptimization(
         8,

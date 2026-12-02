@@ -77,7 +77,7 @@ def _spatial_reduction(*, rod: Any = None, plan: Any = None) -> Any:
     return prepare_reduced_rod(source, reduction_plan)
 
 
-def test_reduced_rod_scenario_1() -> None:
+def test_basis_constructors_use_canonical_physical_component_scaling() -> None:
     scales = jnp.asarray((2.0, 3.0, 4.0, 5.0, 6.0, 7.0), dtype=jnp.float32)
     pcs = RodStrainBasisPlan.piecewise_constant(
         jnp.asarray((0.0, 0.5, 1.0), dtype=jnp.float32),
@@ -120,6 +120,9 @@ def test_reduced_rod_scenario_1() -> None:
     value = explicit.evaluate_normalized(jnp.asarray(0.25, dtype=jnp.float32))
     assert value[0, 0] == pytest.approx(2.0)
     assert value[5, 1] == pytest.approx(1.75)
+
+
+def test_prepared_basis_has_physical_worksets_rank_condition_and_dtype_evidence() -> None:
     rod = _spatial_rod()
     basis = RodStrainBasisPlan.piecewise_constant(
         jnp.asarray((0.0, 0.5, 1.0), dtype=jnp.float32),
@@ -142,6 +145,9 @@ def test_reduced_rod_scenario_1() -> None:
     assert prepared.evidence.condition_valid
     assert prepared.evidence.dtype_retained
     assert prepared.evidence.valid
+
+
+def test_weighted_rank_and_condition_failures_reject_preparation() -> None:
     rod = _spatial_rod()
     duplicate = jnp.zeros((1, 6, 2, 1), dtype=jnp.float32)
     duplicate = duplicate.at[0, 0, :, 0].set(1.0)
@@ -170,7 +176,7 @@ def test_reduced_rod_scenario_1() -> None:
         prepare_rod_strain_basis(ill_conditioned_plan, rod)
 
 
-def test_reduced_rod_scenario_2() -> None:
+def test_reduced_rod_shifted_legendre_basis_matches_reference() -> None:
     first_basis = _spatial_basis(label="first")
     renamed_basis = _spatial_basis(label="renamed")
     changed_basis = RodStrainBasisPlan.shifted_legendre(
@@ -213,6 +219,9 @@ def test_reduced_rod_scenario_2() -> None:
     repeated = prepare_reduced_rod(same_rod, renamed_plan)
     assert first.prepared_id == repeated.prepared_id
     assert prepare_reduced_rod(changed_rod, first_plan).prepared_id != first.prepared_id
+
+
+def test_reduced_rod_rejects_unsupported_route_and_state_contract() -> None:
     basis = _spatial_basis()
     with pytest.raises(ValueError, match="base_policy"):
         # ty: ignore[invalid-argument-type]
@@ -275,7 +284,7 @@ def test_reduced_rod_scenario_2() -> None:
         assert evaluation.strain_evidence.valid
 
 
-def test_reduced_rod_scenario_3() -> None:
+def test_mixed_spatial_strain_reconstructs_and_preserves_quaternion_charts() -> None:
     reduction = _spatial_reduction()
     coefficients = jnp.asarray((0.12, -0.08, 0.05, 0.11, -0.09, 0.07), dtype=jnp.float32)
     state = ReducedRodState(
@@ -289,6 +298,9 @@ def test_reduced_rod_scenario_3() -> None:
     assert evaluation.native_evaluation.orientation_valid
     assert evaluation.native_discrete_energy_valid
     assert evaluation.valid
+
+
+def test_velocity_jvp_and_effort_vjp_use_native_spaces_and_preserve_power() -> None:
     reduction = _spatial_reduction()
     coefficients = jnp.asarray((0.08, -0.05, 0.04, 0.06, -0.03, 0.02), dtype=jnp.float32)
     rates = jnp.asarray((-0.13, 0.17, -0.11, 0.19, -0.07, 0.05), dtype=jnp.float32)
@@ -309,6 +321,9 @@ def test_reduced_rod_scenario_3() -> None:
     native_power = reduction.rod.effort_space.pair(effort, velocity)
     reduced_power = reduction.reduced_effort_space.pair(generalized_effort, rates)
     assert reduced_power == pytest.approx(native_power, rel=2.0e-6, abs=2.0e-6)
+
+
+def test_planar_reduction_uses_the_same_basis_and_fixed_base_api() -> None:
     rod = _planar_rod()
     basis = RodStrainBasisPlan.shifted_legendre(
         0,

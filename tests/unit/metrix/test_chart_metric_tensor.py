@@ -29,7 +29,7 @@ def _polar_transition() -> Any:
     )
 
 
-def test_chart_metric_tensor_scenario_1() -> None:
+def test_chart_transition_batches_derivatives_inverse_and_composition() -> None:
     polar, cartesian, transition = _polar_transition()
     points = jnp.array([[2.0, 0.3], [1.5, -0.4]])
 
@@ -58,6 +58,9 @@ def test_chart_metric_tensor_scenario_1() -> None:
     )
     with pytest.raises(ValueError, match="mismatched intermediate charts"):
         transition.compose(incompatible)
+
+
+def test_tensor_index_operations_and_coordinate_transformation_laws() -> None:
     source = phx.metrix.CoordinateChart("source", ("x", "y"))
     target = phx.metrix.CoordinateChart("target", ("u", "v"))
     transition = phx.metrix.ChartTransition(
@@ -144,6 +147,9 @@ def test_chart_metric_tensor_scenario_1() -> None:
         ),
         40.0,
     )
+
+
+def test_tensor_contracts_reject_invalid_variance_and_shapes() -> None:
     chart = phx.metrix.CoordinateChart("plane", ("x", "y"))
     metric = phx.metrix.euclidean_metric(chart)
     point = jnp.zeros(2)

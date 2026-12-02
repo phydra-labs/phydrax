@@ -4,9 +4,12 @@
 
 from __future__ import annotations
 
+from math import isqrt
+from operator import index
 from typing import Any, Literal
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import jax.scipy as jsp
 from jax import Array
@@ -111,9 +114,46 @@ def _powered_euclidean_norm(difference: Array, exponent: float, /) -> Array:
     squared = jnp.sum(jnp.asarray(difference) ** 2, axis=-1)
     if exponent == 2.0:
         return squared
-    positive = squared > 0.0
-    safe_squared = jnp.where(positive, squared, jnp.ones_like(squared))
-    return jnp.where(positive, safe_squared ** (0.5 * exponent), 0.0)
+    zero = squared == 0.0
+    return jnp.where(zero, 0.0, jnp.where(zero, 1.0, squared) ** (0.5 * exponent))
+
+
+def _energy_tile(event_size: int, item_bytes: int, chunk_size: int | None, /) -> int:
+    if chunk_size is None:
+        # Bound the largest default difference tile to one MiB (or one event).
+        return max(1, min(128, isqrt((1 << 20) // max(1, event_size * item_bytes))))
+    side = index(chunk_size)
+    if side <= 0:
+        raise ValueError("chunk_size must be positive.")
+    return side
+
+
+def _pair_mean(first: Array, second: Array, exponent: float, side: int, /) -> Array:
+    height, width = min(side, first.shape[0]), min(side, second.shape[0])
+    rows, last_rows = divmod(first.shape[0], height)
+    columns, last_columns = divmod(second.shape[0], width)
+
+    def row(left: Array, total: Array) -> Array:
+        def tile_sum(right: Array) -> Array:
+            return jnp.sum(
+                _powered_euclidean_norm(left[:, None, :] - right[None, :, :], exponent)
+            )
+
+        def column(j: int, subtotal: Array) -> Array:
+            return subtotal + tile_sum(
+                jax.lax.dynamic_slice_in_dim(second, j * width, width)
+            )
+
+        total = jax.lax.fori_loop(0, columns, column, total)
+        return total + tile_sum(second[-last_columns:]) if last_columns else total
+
+    def complete_row(i: int, total: Array) -> Array:
+        return row(jax.lax.dynamic_slice_in_dim(first, i * height, height), total)
+
+    total = jax.lax.fori_loop(0, rows, complete_row, jnp.zeros((), dtype=first.dtype))
+    if last_rows:
+        total = row(first[-last_rows:], total)
+    return total / (first.shape[0] * second.shape[0])
 
 
 def energy_score(
@@ -137,21 +177,9 @@ def energy_score(
     target_flat = jnp.asarray(target, dtype=jnp.float64).reshape((-1,))
     if target_flat.shape[0] != flat.shape[1]:
         raise ValueError("target shape must match one sample's event shape.")
-    first = jnp.mean(_powered_euclidean_norm(flat - target_flat, exponent))
-    block = count if chunk_size is None else int(chunk_size)
-    if block <= 0:
-        raise ValueError("chunk_size must be positive.")
-    pair_sum = jnp.asarray(0.0, dtype=flat.dtype)
-    for start_i in range(0, count, block):
-        left = flat[start_i : start_i + block]
-        for start_j in range(0, count, block):
-            right = flat[start_j : start_j + block]
-            distances = _powered_euclidean_norm(
-                left[:, None, :] - right[None, :, :],
-                exponent,
-            )
-            pair_sum = pair_sum + jnp.sum(distances)
-    return first - 0.5 * pair_sum / float(count**2)
+    first = jnp.mean(_powered_euclidean_norm(flat - target_flat[None, :], exponent))
+    side = _energy_tile(flat.shape[1], flat.dtype.itemsize, chunk_size)
+    return first - 0.5 * _pair_mean(flat, flat, exponent, side)
 
 
 def energy_distance(
@@ -176,26 +204,10 @@ def energy_distance(
         raise ValueError("Energy-distance ensembles must be non-empty.")
     left_flat = left.reshape((left_count, -1))
     right_flat = right.reshape((right_count, -1))
-    block = max(left_count, right_count) if chunk_size is None else int(chunk_size)
-    if block <= 0:
-        raise ValueError("chunk_size must be positive.")
-
-    def pair_mean(first: Array, second: Array) -> Array:
-        total = jnp.asarray(0.0, dtype=first.dtype)
-        for start_i in range(0, first.shape[0], block):
-            first_block = first[start_i : start_i + block]
-            for start_j in range(0, second.shape[0], block):
-                second_block = second[start_j : start_j + block]
-                distances = _powered_euclidean_norm(
-                    first_block[:, None, :] - second_block[None, :, :],
-                    exponent,
-                )
-                total = total + jnp.sum(distances)
-        return total / float(first.shape[0] * second.shape[0])
-
-    cross = pair_mean(left_flat, right_flat)
-    within_left = pair_mean(left_flat, left_flat)
-    within_right = pair_mean(right_flat, right_flat)
+    side = _energy_tile(left_flat.shape[1], left_flat.dtype.itemsize, chunk_size)
+    cross = _pair_mean(left_flat, right_flat, exponent, side)
+    within_left = _pair_mean(left_flat, left_flat, exponent, side)
+    within_right = _pair_mean(right_flat, right_flat, exponent, side)
     return 2.0 * cross - within_left - within_right
 
 

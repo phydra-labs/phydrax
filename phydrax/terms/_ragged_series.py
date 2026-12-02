@@ -335,7 +335,8 @@ class RaggedSeriesSupervisedTerm(AbstractSamplingTerm):
             indices=self.indices,
         )
         layout = self.sampling.layout
-        assert layout is not None
+        if layout is None:
+            raise RuntimeError("Ragged series sampling requires a normalized layout.")
         if self.series_sampling == "full":
             points = domain.points_from_indices(indices, structure=layout)
         else:

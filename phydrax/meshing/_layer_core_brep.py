@@ -336,13 +336,112 @@ def _reversed_charts(
     return inward, vertices
 
 
+def _restrict_wall_association_rows(
+    charts: SurfaceSourceCharts,
+    wall: CellMesh,
+    edge_map: dict[int, tuple[int, int]],
+    signs: dict[int, int],
+    /,
+) -> list[association_owner.GeometryAssociation]:
+    """Rebind canonical strata and transform reversed edge support intervals."""
+    from ._association_routes import target_dimension
+
+    tables: list[association_owner.GeometryAssociation] = []
+    for parent in charts.associations:
+        if not isinstance(parent, association_owner.GeometryAssociation):
+            raise TypeError(
+                "Surface source charts require canonical GeometryAssociation values."
+            )
+        dimension = target_dimension(charts.mesh, parent)
+        parent_ids = np.asarray(parent.target_global_ids, dtype=np.int64)
+        target_ids = set(
+            np.asarray(wall.entity_set(dimension).entity_ids, dtype=np.int64).tolist()
+        )
+        chosen: list[tuple[int, int, int]] = []
+        for row, identifier in enumerate(parent_ids.tolist()):
+            if dimension == 1:
+                match = edge_map.get(int(identifier))
+                if match is not None:
+                    chosen.append((row, match[0], match[1]))
+            elif int(identifier) in target_ids:
+                chosen.append(
+                    (
+                        row,
+                        int(identifier),
+                        signs[int(identifier)] if dimension == 2 else 1,
+                    )
+                )
+        if not chosen:
+            continue
+        parent_rows = np.asarray([item[0] for item in chosen], dtype=np.int64)
+        ids = np.asarray([item[1] for item in chosen], dtype=np.int64)
+        if (
+            parent.target_entity_set_id == wall.entity_set(dimension).entity_set_id
+            and np.array_equal(ids, parent_ids)
+            and all(item[2] == 1 for item in chosen)
+        ):
+            tables.append(parent)
+            continue
+        if parent.source_boundary_witness_id is not None:
+            raise ValueError(
+                "Restricted face pieces require a source-bound target witness."
+            )
+        orientation = np.asarray(parent.orientations, dtype=np.int8)[
+            parent_rows
+        ] * np.asarray([item[2] for item in chosen], dtype=np.int8)
+        tables.append(
+            association_owner.GeometryAssociation(
+                parent.association_kind,
+                parent.source_id,
+                parent.source_revision,
+                wall.entity_set(dimension).entity_set_id,
+                ids,
+                tuple(parent.source_entity_ids[int(row)] for row in parent_rows),
+                np.asarray(parent.residuals)[parent_rows],
+                resolved=np.asarray(parent.resolved)[parent_rows],
+                ambiguous=np.asarray(parent.ambiguous)[parent_rows],
+                exact=parent.exact,
+                source_dimensions=np.asarray(parent.source_dimensions)[parent_rows],
+                source_indices=np.asarray(parent.source_indices)[parent_rows],
+                source_roles=tuple(parent.source_roles[int(row)] for row in parent_rows),
+                source_occurrence_paths=tuple(
+                    parent.source_occurrence_paths[int(row)] for row in parent_rows
+                ),
+                source_region_sides=tuple(
+                    parent.source_region_sides[int(row)] for row in parent_rows
+                ),
+                source_parameter_intervals=tuple(
+                    parent.source_parameter_intervals[int(row)] for row in parent_rows
+                ),
+                target_parameter_intervals=tuple(
+                    None
+                    if (interval := parent.target_parameter_intervals[int(row)]) is None
+                    else (
+                        interval
+                        if dimension != 1 or chosen[index][2] == 1
+                        else (1 - interval[1], 1 - interval[0])
+                    )
+                    for index, row in enumerate(parent_rows)
+                ),
+                source_parameter_points=tuple(
+                    parent.source_parameter_points[int(row)] for row in parent_rows
+                ),
+                parameters=np.asarray(parent.parameters)[parent_rows],
+                orientations=orientation,
+                parent_association_id=parent.association_id,
+                provenance=association_owner.GeometryAssociationProvenance.LINEAGE,
+            )
+        )
+    return tables
+
+
 @checked
 def restrict_wall_charts(
     charts: SurfaceSourceCharts, wall: CellMesh, /
 ) -> SurfaceSourceCharts:
     """Restrict accepted surface charts to an exactly incident oriented wall."""
     from ..geometry._domain_boundary import MeshingDomainBoundarySource
-    from ._association_routes import ordered_vertices, target_dimension
+    from ._association_routes import ordered_vertices
 
     charts.require_root(charts.mesh, charts.geometry)
     if any(block.cell_kind != "triangle" for block in wall.blocks):
@@ -448,92 +547,7 @@ def restrict_wall_charts(
         if parent is None:
             raise ValueError("A wall edge has no exact parent surface incidence.")
         edge_map[int(parent[0])] = (int(edge_id), 1 if ordered == parent[1] else -1)
-    tables: list[association_owner.GeometryAssociation] = []
-    for parent in charts.associations:
-        if not isinstance(parent, association_owner.GeometryAssociation):
-            raise TypeError(
-                "Surface source charts require canonical GeometryAssociation values."
-            )
-        dimension = target_dimension(charts.mesh, parent)
-        parent_ids = np.asarray(parent.target_global_ids, dtype=np.int64)
-        target_ids = set(
-            np.asarray(wall.entity_set(dimension).entity_ids, dtype=np.int64).tolist()
-        )
-        chosen: list[tuple[int, int, int]] = []
-        for row, identifier in enumerate(parent_ids.tolist()):
-            if dimension == 1:
-                match = edge_map.get(int(identifier))
-                if match is not None:
-                    chosen.append((row, match[0], match[1]))
-            elif int(identifier) in target_ids:
-                chosen.append(
-                    (
-                        row,
-                        int(identifier),
-                        signs[int(identifier)] if dimension == 2 else 1,
-                    )
-                )
-        if not chosen:
-            continue
-        parent_rows = np.asarray([item[0] for item in chosen], dtype=np.int64)
-        ids = np.asarray([item[1] for item in chosen], dtype=np.int64)
-        if (
-            parent.target_entity_set_id == wall.entity_set(dimension).entity_set_id
-            and np.array_equal(ids, parent_ids)
-            and all(item[2] == 1 for item in chosen)
-        ):
-            tables.append(parent)
-            continue
-        if parent.source_boundary_witness_id is not None:
-            raise ValueError(
-                "Restricted face pieces require a source-bound target witness."
-            )
-        orientation = np.asarray(parent.orientations, dtype=np.int8)[
-            parent_rows
-        ] * np.asarray([item[2] for item in chosen], dtype=np.int8)
-        tables.append(
-            association_owner.GeometryAssociation(
-                parent.association_kind,
-                parent.source_id,
-                parent.source_revision,
-                wall.entity_set(dimension).entity_set_id,
-                ids,
-                tuple(parent.source_entity_ids[int(row)] for row in parent_rows),
-                np.asarray(parent.residuals)[parent_rows],
-                resolved=np.asarray(parent.resolved)[parent_rows],
-                ambiguous=np.asarray(parent.ambiguous)[parent_rows],
-                exact=parent.exact,
-                source_dimensions=np.asarray(parent.source_dimensions)[parent_rows],
-                source_indices=np.asarray(parent.source_indices)[parent_rows],
-                source_roles=tuple(parent.source_roles[int(row)] for row in parent_rows),
-                source_occurrence_paths=tuple(
-                    parent.source_occurrence_paths[int(row)] for row in parent_rows
-                ),
-                source_region_sides=tuple(
-                    parent.source_region_sides[int(row)] for row in parent_rows
-                ),
-                source_parameter_intervals=tuple(
-                    parent.source_parameter_intervals[int(row)] for row in parent_rows
-                ),
-                target_parameter_intervals=tuple(
-                    None
-                    if (interval := parent.target_parameter_intervals[int(row)]) is None
-                    else (
-                        interval
-                        if dimension != 1 or chosen[index][2] == 1
-                        else (1 - interval[1], 1 - interval[0])
-                    )
-                    for index, row in enumerate(parent_rows)
-                ),
-                source_parameter_points=tuple(
-                    parent.source_parameter_points[int(row)] for row in parent_rows
-                ),
-                parameters=np.asarray(parent.parameters)[parent_rows],
-                orientations=orientation,
-                parent_association_id=parent.association_id,
-                provenance=association_owner.GeometryAssociationProvenance.LINEAGE,
-            )
-        )
+    tables = _restrict_wall_association_rows(charts, wall, edge_map, signs)
     return SurfaceSourceCharts(
         charts.domain,
         wall,

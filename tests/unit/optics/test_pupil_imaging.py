@@ -38,7 +38,7 @@ def _finite_space(count: Any, lower: Any, upper: Any, *, z: Any = 0.0) -> Any:
     )
 
 
-def test_pupil_imaging_scenario_1() -> None:
+def test_noll_mapping_and_modes_are_continuous_unit_rms() -> None:
     space = _finite_space(129, -1.05, 1.05)
     result = evaluate_noll_zernike_opd(
         space,
@@ -60,11 +60,17 @@ def test_pupil_imaging_scenario_1() -> None:
         atol=2.5e-2,
     )
     assert bool(result.evidence.adequate)
+
+
+def test_piston_and_tilt_have_exact_noll_normalization() -> None:
     coordinates = jnp.asarray(((0.0, 0.0), (0.25, 0.0), (0.0, -0.25)))
 
     np.testing.assert_allclose(noll_zernike(1, coordinates), (1.0, 1.0, 1.0))
     np.testing.assert_allclose(noll_zernike(2, coordinates), (0.0, 0.5, 0.0))
     np.testing.assert_allclose(noll_zernike(3, coordinates), (0.0, 0.0, -0.5))
+
+
+def test_fraunhofer_circular_pupil_has_airy_null_and_unit_power() -> None:
     _, image_space, _, field, prepared = _fraunhofer_case()
     result = fraunhofer_psf(prepared, field)
     axis = np.asarray(image_space.coordinate_axes[0])
@@ -78,6 +84,9 @@ def test_pupil_imaging_scenario_1() -> None:
     assert first_null / peak < 1.5e-2
     assert float(result.sampling.samples_per_airy_radius) > 2.0
     assert bool(result.valid)
+
+
+def test_fraunhofer_prepared_dft_matches_direct_quadrature() -> None:
     pupil = _finite_space(5, -0.5, 0.5)
     image = _finite_space(7, -0.4, 0.4, z=0.8)
     coordinates = pupil.transverse_coordinates
@@ -111,7 +120,7 @@ def _fraunhofer_case() -> Any:
     return pupil_space, image_space, aperture, field, prepared
 
 
-def test_pupil_imaging_scenario_2() -> None:
+def test_circular_pupil_mtf_matches_diffraction_limited_formula() -> None:
     _, _, _, field, prepared = _fraunhofer_case()
     transfer = normalized_otf_mtf(fraunhofer_psf(prepared, field).plane)
     frequencies = np.asarray(transfer.frequency_axes[0])
@@ -134,6 +143,9 @@ def test_pupil_imaging_scenario_2() -> None:
     )
     assert float(transfer.evidence.hermitian_error) < 1e-5
     assert bool(transfer.evidence.valid)
+
+
+def test_strehl_is_piston_invariant_and_detects_defocus() -> None:
     pupil_space, _, aperture, field, prepared = _fraunhofer_case()
     reference = fraunhofer_psf(prepared, field).plane
     piston = evaluate_noll_zernike_opd(

@@ -252,6 +252,55 @@ def _moved_spokes_splittable(
     return True
 
 
+def _collapse_constraint_images(
+    records: _BoundaryRecords,
+    removed: int,
+    kept: int,
+    /,
+) -> (
+    tuple[
+        list[int],
+        list[tuple[tuple[int, int, int], int, int]],
+        list[int],
+        list[tuple[tuple[int, int], int]],
+    ]
+    | None
+):
+    """Authorize oriented facet/segment images and refuse protected or duplicate constraints."""
+
+    def image(vertex: int) -> int:
+        return kept if vertex == removed else vertex
+
+    # Constrained facets and segments of the removed vertex map to their images.
+    removed_facets: list[int] = []
+    new_facets: list[tuple[tuple[int, int, int], int, int]] = []
+    for key in records.vertex_facets.get(removed, ()):
+        facet_id, group, ordered, orientation, is_protected = records.facets[key]
+        if is_protected:
+            return None
+        removed_facets.append(facet_id)
+        if kept in key:
+            continue
+        mapped = (image(ordered[0]), image(ordered[1]), image(ordered[2]))
+        if _face_key(mapped) in records.facets:
+            return None
+        new_facets.append((mapped, group, orientation))
+    removed_segments: list[int] = []
+    new_segments: list[tuple[tuple[int, int], int]] = []
+    for key in records.vertex_segments.get(removed, ()):
+        segment_id, group, ordered_segment, is_protected = records.segments[key]
+        if is_protected:
+            return None
+        removed_segments.append(segment_id)
+        if kept in key:
+            continue
+        mapped_segment = (image(ordered_segment[0]), image(ordered_segment[1]))
+        if _edge_key(mapped_segment) in records.segments:
+            return None
+        new_segments.append((mapped_segment, group))
+    return removed_facets, new_facets, removed_segments, new_segments
+
+
 def _directed_collapse(
     state: _NativeState,
     topology: _TetTopology,
@@ -298,33 +347,10 @@ def _directed_collapse(
     def image(vertex: int) -> int:
         return kept if vertex == removed else vertex
 
-    # Constrained facets and segments of the removed vertex map to their images.
-    removed_facets: list[int] = []
-    new_facets: list[tuple[tuple[int, int, int], int, int]] = []
-    for key in records.vertex_facets.get(removed, ()):
-        facet_id, group, ordered, orientation, is_protected = records.facets[key]
-        if is_protected:
-            return None
-        removed_facets.append(facet_id)
-        if kept in key:
-            continue
-        mapped = (image(ordered[0]), image(ordered[1]), image(ordered[2]))
-        if _face_key(mapped) in records.facets:
-            return None
-        new_facets.append((mapped, group, orientation))
-    removed_segments: list[int] = []
-    new_segments: list[tuple[tuple[int, int], int]] = []
-    for key in records.vertex_segments.get(removed, ()):
-        segment_id, group, ordered_segment, is_protected = records.segments[key]
-        if is_protected:
-            return None
-        removed_segments.append(segment_id)
-        if kept in key:
-            continue
-        mapped_segment = (image(ordered_segment[0]), image(ordered_segment[1]))
-        if _edge_key(mapped_segment) in records.segments:
-            return None
-        new_segments.append((mapped_segment, group))
+    boundary = _collapse_constraint_images(records, removed, kept)
+    if boundary is None:
+        return None
+    removed_facets, new_facets, removed_segments, new_segments = boundary
 
     vertex_ids = np.asarray(snapshot.vertex_ids, dtype=np.int64)
     # Star-local arrays over both stars: row 0 is the survivor, row 1 the

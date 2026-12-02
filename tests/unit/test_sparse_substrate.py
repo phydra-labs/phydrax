@@ -18,7 +18,9 @@ import phydrax as phx
 from phydrax.linalg import ArraySpace, DiagonalPairing
 
 
-def test_sparse_substrate_scenario_1() -> None:
+def test_edge_relation_sparse_action_masks_inactive_sources_and_matches_dense_adjoint() -> (
+    None
+):
     relation = phx.sparse.EdgeRelation(
         jnp.asarray([0, 1, 2, 0], dtype=jnp.int32),
         jnp.asarray([0, 0, 1, 1], dtype=jnp.int32),
@@ -40,6 +42,9 @@ def test_sparse_substrate_scenario_1() -> None:
     assert jnp.allclose(forward, dense @ source.at[1].set(0.0))
     assert jnp.allclose(transpose, dense.T @ target)
     assert jnp.allclose(adjoint, jnp.conj(dense).T @ target)
+
+
+def test_batched_edge_relation_preserves_sparse_storage_and_dense_actions() -> None:
     relation = phx.sparse.EdgeRelation(
         jnp.asarray([0, 1, 2, 0], dtype=jnp.int32),
         jnp.asarray([0, 0, 1, 1], dtype=jnp.int32),
@@ -65,6 +70,9 @@ def test_sparse_substrate_scenario_1() -> None:
     assert jnp.allclose(forward, oe.contract("bij,bj->bi", dense, source))
     assert jnp.allclose(transpose, oe.contract("bji,bj->bi", dense, target))
     assert jnp.allclose(adjoint, transpose)
+
+
+def test_row_relation_sparse_action_matches_dense_adjoint_under_padding() -> None:
     relation = phx.sparse.RowRelation(
         jnp.asarray(
             [
@@ -120,7 +128,7 @@ def test_sparse_substrate_scenario_1() -> None:
     )
 
 
-def test_sparse_substrate_scenario_2() -> None:
+def test_edge_relation_reduction_resolves_duplicate_routes() -> None:
     relation = phx.sparse.EdgeRelation(
         jnp.asarray([0, 1, 2], dtype=jnp.int32),
         jnp.asarray([0, 0, 1], dtype=jnp.int32),
@@ -136,6 +144,9 @@ def test_sparse_substrate_scenario_2() -> None:
     expected = jnp.asarray([[2.0, 4.0], [-1.0, 5.0], [0.0, 0.0]])
     assert jnp.array_equal(summed, expected)
     assert jnp.array_equal(maximum, expected)
+
+
+def test_oriented_incidence_sparse_actions_match_boundary_matrix_and_transpose() -> None:
     boundary = jnp.asarray(
         [
             [-1.0, 0.0],
@@ -165,6 +176,9 @@ def test_sparse_substrate_scenario_2() -> None:
     assert jnp.allclose(boundary_action(upper), boundary @ upper)
     assert jnp.array_equal(derivative_action.as_dense(), boundary.T)
     assert jnp.array_equal(boundary_action.as_dense(), boundary)
+
+
+def test_sparse_coordinate_operator_honors_weighted_adjoint_pairing() -> None:
     source = ArraySpace(
         (3,),
         dtype=jnp.complex128,
@@ -288,7 +302,7 @@ def test_sparse_plans_reuse_global_structural_jacobian_and_hessian_patterns() ->
     assert jnp.allclose(result.value, jnp.linalg.solve(hessian_matrix, rhs))
 
 
-def test_sparse_substrate_scenario_3() -> None:
+def test_sparse_hessian_linearization_preserves_riesz_contract() -> None:
     space = ArraySpace(
         (2,),
         dtype=jnp.float64,
@@ -318,6 +332,9 @@ def test_sparse_substrate_scenario_3() -> None:
         prepared.linearization.primal,
         jnp.asarray([point[0] / 2.0, 3.0 * point[1] / 4.0]),
     )
+
+
+def test_relation_execution_deterministic_and_compensated_routes_match_expected() -> None:
     relation = phx.sparse.EdgeRelation(
         jnp.arange(5, dtype=jnp.int32),
         jnp.asarray([2, 0, 2, 0, 1], dtype=jnp.int32),
@@ -338,6 +355,9 @@ def test_sparse_substrate_scenario_3() -> None:
     assert jnp.array_equal(deterministic, expected)
     assert jnp.array_equal(compensated, expected)
     assert bool(evidence.successful)
+
+
+def test_element_tensor_identity_tracks_route_mask_and_rank() -> None:
     matrices = jnp.asarray([[[2.0, -1.0], [-1.0, 2.0]]])
     inputs = jnp.asarray([[0, 1]], dtype=jnp.int32)
     outputs = jnp.asarray([[1, 2]], dtype=jnp.int32)
@@ -380,6 +400,9 @@ def test_sparse_substrate_scenario_3() -> None:
         )
         == 4
     )
+
+
+def test_key_group_overflow_refuses_partial_lookup_for_failed_batch() -> None:
     plan = phx.sparse.KeyGroupPlan(
         5,
         3,

@@ -24,7 +24,7 @@ def _set_polynomial(potential: Any, real: Any, imaginary: Any = None) -> Any:
     )
 
 
-def test_holomorphic_scenario_1() -> None:
+def test_complex_linear_uses_real_leaves_and_matches_dense_complex_oracle() -> None:
     layer = phx.nn.layers.ComplexLinear(in_size=2, out_size=2, key=jr.key(0))
     layer = eqx.tree_at(
         lambda value: (
@@ -46,6 +46,9 @@ def test_holomorphic_scenario_1() -> None:
     assert jnp.allclose(layer(point), expected)
     parameters = jax.tree_util.tree_leaves(phx.partition_parameters(layer)[0])
     assert parameters and all(not jnp.iscomplexobj(leaf) for leaf in parameters)
+
+
+def test_complex_normalization_preserves_nonreal_data_for_real_coordinates() -> None:
     normalization = phx.equations.ComplexAffineNormalization.scalar(
         center=1.0 + 2.0j,
         scale=2.0j,
@@ -54,6 +57,9 @@ def test_holomorphic_scenario_1() -> None:
     expected = (3.0 - (1.0 + 2.0j)) / (2.0j)
     assert jnp.iscomplexobj(value)
     assert jnp.allclose(value, expected)
+
+
+def test_holomorphic_polynomial_horner_jets_match_closed_form() -> None:
     potential = phx.equations.HolomorphicPolynomialPotential(1, 3)
     potential = _set_polynomial(
         potential,
@@ -71,6 +77,9 @@ def test_holomorphic_scenario_1() -> None:
     assert jnp.allclose(jet.derivative(2)[0], second)
     assert potential.holomorphic_certificate().linear_in_parameters
     assert potential.holomorphic_certificate().parameter_coverage == "finite-subspace"
+
+
+def test_plane_elasticity_potential_satisfies_equilibrium_for_both_hypotheses() -> None:
     potential = _set_polynomial(
         phx.equations.HolomorphicPolynomialPotential(2, 3),
         [

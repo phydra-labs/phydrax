@@ -379,55 +379,8 @@ class ScientificClaimProfile(StrictModule, NonTrainableState):
                     "Matched prerequisite evidence must remain current after derived issuance."
                 )
 
-        failed_metrics: list[str] = []
-        inconclusive_metrics: list[str] = []
-        metric_evaluation_records: list[dict[str, object]] = []
-        for criterion in self.criteria:
-            metric_id = criterion.metric_id
-            value_present = metric_id in metric_values
-            unit_present = metric_id in metric_units
-            aggregation_present = metric_id in metric_aggregations
-            raw_value = metric_values[metric_id] if value_present else None
-            unit = metric_units[metric_id] if unit_present else None
-            aggregation = metric_aggregations[metric_id] if aggregation_present else None
-            value: float | None = None
-            if not isinstance(raw_value, bool) and isinstance(raw_value, Real):
-                candidate = float(raw_value)
-                if math.isfinite(candidate):
-                    value = candidate
-            metric_evaluation_records.append(
-                {
-                    "metric_id": metric_id,
-                    "value_present": value_present,
-                    "value": value,
-                    "unit_present": unit_present,
-                    "unit": unit if isinstance(unit, str) else None,
-                    "aggregation_present": aggregation_present,
-                    "aggregation": (
-                        aggregation if isinstance(aggregation, str) else None
-                    ),
-                }
-            )
-            if not value_present or not unit_present or not aggregation_present:
-                inconclusive_metrics.append(metric_id)
-                continue
-            if not isinstance(unit, str) or not isinstance(aggregation, str):
-                inconclusive_metrics.append(metric_id)
-                continue
-            if unit != criterion.unit_id or aggregation != criterion.aggregation:
-                inconclusive_metrics.append(metric_id)
-                continue
-            if value is None:
-                inconclusive_metrics.append(metric_id)
-                continue
-            if not criterion.passes(value):
-                failed_metrics.append(metric_id)
-        metric_evaluation_id = canonical_fingerprint(
-            {
-                "kind": "scientific-claim-metric-evaluation",
-                "claim_id": self.claim_id,
-                "metrics": metric_evaluation_records,
-            }
+        failed_metrics, inconclusive_metrics, metric_evaluation_id = (
+            self._evaluate_metrics(metric_values, metric_units, metric_aggregations)
         )
 
         failed_ids = tuple(sorted((*stage_report.failed_predicate_ids, *failed_metrics)))
@@ -480,6 +433,64 @@ class ScientificClaimProfile(StrictModule, NonTrainableState):
             campaign_start_record_ids=(),
             campaign_observation_record_ids=(),
         )
+
+    def _evaluate_metrics(
+        self,
+        metric_values: Mapping[str, float],
+        metric_units: Mapping[str, str],
+        metric_aggregations: Mapping[str, str],
+    ) -> tuple[list[str], list[str], str]:
+        failed_metrics: list[str] = []
+        inconclusive_metrics: list[str] = []
+        metric_evaluation_records: list[dict[str, object]] = []
+        for criterion in self.criteria:
+            metric_id = criterion.metric_id
+            value_present = metric_id in metric_values
+            unit_present = metric_id in metric_units
+            aggregation_present = metric_id in metric_aggregations
+            raw_value = metric_values[metric_id] if value_present else None
+            unit = metric_units[metric_id] if unit_present else None
+            aggregation = metric_aggregations[metric_id] if aggregation_present else None
+            value: float | None = None
+            if not isinstance(raw_value, bool) and isinstance(raw_value, Real):
+                candidate = float(raw_value)
+                if math.isfinite(candidate):
+                    value = candidate
+            metric_evaluation_records.append(
+                {
+                    "metric_id": metric_id,
+                    "value_present": value_present,
+                    "value": value,
+                    "unit_present": unit_present,
+                    "unit": unit if isinstance(unit, str) else None,
+                    "aggregation_present": aggregation_present,
+                    "aggregation": (
+                        aggregation if isinstance(aggregation, str) else None
+                    ),
+                }
+            )
+            if not value_present or not unit_present or not aggregation_present:
+                inconclusive_metrics.append(metric_id)
+                continue
+            if not isinstance(unit, str) or not isinstance(aggregation, str):
+                inconclusive_metrics.append(metric_id)
+                continue
+            if unit != criterion.unit_id or aggregation != criterion.aggregation:
+                inconclusive_metrics.append(metric_id)
+                continue
+            if value is None:
+                inconclusive_metrics.append(metric_id)
+                continue
+            if not criterion.passes(value):
+                failed_metrics.append(metric_id)
+        metric_evaluation_id = canonical_fingerprint(
+            {
+                "kind": "scientific-claim-metric-evaluation",
+                "claim_id": self.claim_id,
+                "metrics": metric_evaluation_records,
+            }
+        )
+        return failed_metrics, inconclusive_metrics, metric_evaluation_id
 
 
 __all__ = [

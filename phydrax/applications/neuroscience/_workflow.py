@@ -94,8 +94,10 @@ def _regional_rhs(
     )
     if context.balloon is None:
         return neural_rate
-    assert context.bold_drive is not None
-    balloon_rate = context.balloon(state[:, 2:], context.bold_drive(neural))
+    bold_drive = context.bold_drive
+    if bold_drive is None:
+        raise RuntimeError("Regional balloon dynamics require a neural BOLD drive.")
+    balloon_rate = context.balloon(state[:, 2:], bold_drive(neural))
     return jnp.concatenate((neural_rate, balloon_rate), axis=-1)
 
 

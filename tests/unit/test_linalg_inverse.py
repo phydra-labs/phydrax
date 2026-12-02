@@ -27,7 +27,7 @@ def _positive_definite_properties() -> Any:
     )
 
 
-def test_linalg_inverse_scenario_1() -> None:
+def test_inverse_materializes_batched_lu_with_matrix_level_evidence() -> None:
     matrices = jnp.asarray(
         (
             ((3.0, 1.0), (0.5, 2.0)),
@@ -46,6 +46,9 @@ def test_linalg_inverse_scenario_1() -> None:
     assert result.diagnostics.rank.shape == (2,)
     assert jnp.all(result.diagnostics.rank == 2)
     assert jnp.all(jnp.isfinite(result.diagnostics.condition_estimate))
+
+
+def test_inverse_cholesky_is_jittable_and_has_mathematical_jvp() -> None:
     matrix = jnp.asarray(((4.0, 1.0), (1.0, 3.0)))
     tangent = jnp.asarray(((0.2, -0.1), (-0.1, 0.3)))
     policy = la.FactorizationPolicy("cholesky")
@@ -63,18 +66,27 @@ def test_linalg_inverse_scenario_1() -> None:
         rtol=1e-9,
         atol=1e-9,
     )
+
+
+def test_inverse_reports_singular_without_pseudoinverse_fallback() -> None:
     matrix = jnp.asarray(((1.0, 2.0), (2.0, 4.0)))
 
     result = la.inverse(matrix)
 
     assert not bool(result.successful)
     assert int(result.status) == int(la.LinearSolveStatus.SINGULAR)
+
+
+def test_inverse_and_pseudoinverse_reject_incompatible_methods() -> None:
     matrix = jnp.eye(2)
 
     with pytest.raises(ValueError, match="inverse requires"):
         la.inverse(matrix, la.FactorizationPolicy("svd"))
     with pytest.raises(ValueError, match="pseudoinverse requires"):
         la.pseudoinverse(matrix, la.FactorizationPolicy("lu"))
+
+
+def test_pseudoinverse_handles_tall_wide_and_rank_deficient_batches() -> None:
     matrices = (
         jnp.asarray(((1.0, 0.0), (0.0, 2.0), (1.0, 1.0))),
         jnp.asarray(((1.0, 0.0, 1.0), (0.0, 2.0, 1.0))),
@@ -110,6 +122,9 @@ def test_linalg_inverse_scenario_1() -> None:
             rtol=1e-9,
             atol=1e-9,
         )
+
+
+def test_pseudoinverse_combines_absolute_and_relative_rank_cutoffs() -> None:
     matrix = jnp.diag(jnp.asarray((10.0, 1.0e-3, 1.0e-7)))
     policy = la.FactorizationPolicy(
         "svd",
@@ -122,6 +137,9 @@ def test_linalg_inverse_scenario_1() -> None:
     assert int(result.diagnostics.rank) == 2
     assert jnp.allclose(result.diagnostics.rank_cutoff, 6.0e-4)
     assert jnp.allclose(jnp.diag(result.value), jnp.asarray((0.1, 1.0e3, 0.0)))
+
+
+def test_pseudoinverse_full_rank_requirement_changes_status_only() -> None:
     matrix = jnp.asarray(((1.0, 0.0), (0.0, 0.0)))
     permissive = la.pseudoinverse(matrix)
     strict = la.pseudoinverse(
@@ -135,6 +153,9 @@ def test_linalg_inverse_scenario_1() -> None:
     assert bool(permissive.successful)
     assert int(strict.status) == int(la.LinearSolveStatus.RANK_DEFICIENT)
     assert jnp.allclose(strict.value, permissive.value)
+
+
+def test_operator_pseudoinverse_respects_both_diagonal_pairings() -> None:
     matrix = jnp.asarray(((1.0, 2.0, 0.0), (0.0, 1.0, 1.0)))
     source_weights = jnp.asarray((2.0, 3.0, 5.0))
     target_weights = jnp.asarray((7.0, 11.0))
@@ -249,7 +270,7 @@ def test_complex_rank_deficient_rectangular_pseudoinverse_jvp_matches_difference
         assert jnp.allclose(derivative, finite_difference, rtol=3e-9, atol=3e-10)
 
 
-def test_linalg_inverse_scenario_2() -> None:
+def test_hermitian_pseudoinverse_and_fixed_rank_jvp_are_finite() -> None:
     matrix = jnp.asarray(((2.0, 1.0j), (-1.0j, 0.5)), dtype=jnp.complex128)
     tangent = jnp.asarray(((0.2, 0.1j), (-0.1j, -0.3)), dtype=jnp.complex128)
     properties = la.OperatorProperties(
@@ -266,6 +287,9 @@ def test_linalg_inverse_scenario_2() -> None:
     assert jnp.all(jnp.isfinite(value))
     assert jnp.all(jnp.isfinite(derivative))
     assert jnp.allclose(value, jnp.conj(value.T), rtol=1e-9, atol=1e-9)
+
+
+def test_small_inverse_scales_extreme_complex_matrices() -> None:
     matrix = jnp.asarray(
         (
             (2.0e100 + 1.0e99j, 1.0e100),
@@ -279,6 +303,9 @@ def test_linalg_inverse_scenario_2() -> None:
     assert bool(result.successful)
     assert jnp.all(jnp.isfinite(result.value))
     assert jnp.allclose(matrix @ result.value, jnp.eye(2), rtol=1e-10, atol=1e-10)
+
+
+def test_small_determinant_is_scaled_and_batched() -> None:
     matrices = jnp.asarray(
         (
             ((2.0e100, 1.0e100), (1.0e100, 3.0e100)),
@@ -298,6 +325,9 @@ def test_linalg_inverse_scenario_2() -> None:
         rtol=1e-12,
         atol=1e-12,
     )
+
+
+def test_four_dimensional_small_solve_uses_batched_pivoted_lu() -> None:
     matrices = jnp.asarray(
         (
             (

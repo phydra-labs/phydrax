@@ -11,7 +11,7 @@ import pytest
 import phydrax as phx
 
 
-def test_information_geometry_scenario_1() -> None:
+def test_bernoulli_information_geometry_matches_analytic_fisher_and_duality() -> None:
     family = phx.uq.BernoulliFamily()
     geometry = phx.uq.ExponentialFamilyInformationGeometry(family)
     natural = family.natural(jnp.asarray([0.0]))
@@ -28,11 +28,17 @@ def test_information_geometry_scenario_1() -> None:
     assert jnp.allclose(midpoint.values, jnp.asarray([0.2]))
     assert bool(mixture.valid)
     assert geometry.kl_divergence(natural, right) >= 0.0
+
+
+def test_information_geometry_rejects_coordinates_from_another_family() -> None:
     geometry = phx.uq.ExponentialFamilyInformationGeometry(phx.uq.BernoulliFamily())
     natural = phx.uq.PoissonFamily().natural(jnp.asarray([0.0]))
 
     with pytest.raises(ValueError, match="signature"):
         geometry.fisher_action(natural, jnp.asarray([1.0]))
+
+
+def test_exponential_family_kl_has_documented_bregman_orientation() -> None:
     cases = (
         (
             phx.uq.BernoulliFamily(),

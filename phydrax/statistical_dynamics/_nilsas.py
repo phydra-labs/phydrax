@@ -301,6 +301,115 @@ class PreparedNILSAS(StrictModule, NonTrainableState):
             }
         )
 
+    def _parameter_sensitivity(
+        self,
+        weights: Array,
+        coefficients: Array,
+        terminal_basis_seeds: Array,
+        terminal_inhomogeneous_seeds: Array,
+        endpoint_bases: Array,
+        endpoint_inhomogeneous: Array,
+        node_bases: Array,
+        node_inhomogeneous: Array,
+        /,
+    ) -> tuple[PyTree[Array], Array]:
+        """Accumulate the observable and evolution pullbacks in their owned order."""
+        plan, problem, trajectory = self.plan, self.problem, self.trajectory
+        dtype = trajectory.states.dtype
+        horizon, segments = plan.horizon_steps, plan.segment_count
+        n, m = plan.state_dimension, plan.basis_dimension
+        parameter_gradient = jax.tree.map(jnp.zeros_like, self.args)
+        for index in range(horizon + 1):
+            direct = _observable_parameter_pullback(
+                problem,
+                trajectory.grid.coordinates[index],
+                trajectory.states[index],
+                self.args,
+                weights[index],
+            )
+            parameter_gradient = _tree_add(parameter_gradient, direct)
+
+        if plan.memory_mode == "store":
+            shadowing_path = jnp.zeros((horizon + 1, n), dtype=dtype)
+            for index in range(horizon):
+                segment = min(index // plan.segment_steps, segments - 1)
+                coefficient = coefficients[segment]
+                shadowing_path = shadowing_path.at[index].set(
+                    node_inhomogeneous[index]
+                    + (
+                        ein.contract("ia,a->i", node_bases[index], coefficient)
+                        if m
+                        else jnp.zeros((n,), dtype=dtype)
+                    )
+                )
+                endpoint = endpoint_inhomogeneous[index] + (
+                    ein.contract("ia,a->i", endpoint_bases[index], coefficient)
+                    if m
+                    else jnp.zeros((n,), dtype=dtype)
+                )
+                parameter_action = EvolutionArgumentJacobianAction(
+                    problem.evolution,
+                    trajectory.states[index],
+                    trajectory.grid.coordinates[index],
+                    trajectory.grid.coordinates[index + 1],
+                    self.args,
+                )
+                parameter_gradient = _tree_add(
+                    parameter_gradient,
+                    parameter_action.transpose_mv(endpoint),
+                )
+            final_coefficient = coefficients[-1]
+            shadowing_path = shadowing_path.at[-1].set(
+                terminal_inhomogeneous_seeds[-1]
+                + (
+                    ein.contract("ia,a->i", terminal_basis_seeds[-1], final_coefficient)
+                    if m
+                    else jnp.zeros((n,), dtype=dtype)
+                )
+            )
+        else:
+            shadowing_path = jnp.zeros((0, n), dtype=dtype)
+            for segment in range(segments - 1, -1, -1):
+                basis = terminal_basis_seeds[segment]
+                inhomogeneous = terminal_inhomogeneous_seeds[segment]
+                coefficient = coefficients[segment]
+                start = segment * plan.segment_steps
+                stop = (segment + 1) * plan.segment_steps
+                for index in range(stop - 1, start - 1, -1):
+                    endpoint = inhomogeneous + (
+                        ein.contract("ia,a->i", basis, coefficient)
+                        if m
+                        else jnp.zeros((n,), dtype=dtype)
+                    )
+                    parameter_action = EvolutionArgumentJacobianAction(
+                        problem.evolution,
+                        trajectory.states[index],
+                        trajectory.grid.coordinates[index],
+                        trajectory.grid.coordinates[index + 1],
+                        self.args,
+                    )
+                    parameter_gradient = _tree_add(
+                        parameter_gradient,
+                        parameter_action.transpose_mv(endpoint),
+                    )
+                    action = EvolutionJacobianAction(
+                        problem.evolution,
+                        trajectory.states[index],
+                        trajectory.grid.coordinates[index],
+                        trajectory.grid.coordinates[index + 1],
+                        args=self.args,
+                    )
+                    basis = _transpose_columns(action, basis)
+                    inhomogeneous = action.transpose_mv(inhomogeneous) + weights[
+                        index
+                    ] * _observable_state_gradient(
+                        problem,
+                        trajectory.grid.coordinates[index],
+                        trajectory.states[index],
+                        self.args,
+                    )
+        return parameter_gradient, shadowing_path
+
     @eqx.filter_jit
     def solve(self, /) -> "NILSASResult":
         plan = self.plan
@@ -369,7 +478,10 @@ class PreparedNILSAS(StrictModule, NonTrainableState):
                     * ein.contract("ia,i->a", jnp.conj(basis), inhomogeneous).real
                 )
                 if problem.time_dilation == "flow":
-                    assert problem.neutral_direction is not None
+                    if problem.neutral_direction is None:
+                        raise RuntimeError(
+                            "NILSAS flow dilation requires a neutral direction."
+                        )
                     neutral = jnp.asarray(
                         problem.neutral_direction(
                             trajectory.grid.coordinates[-1],
@@ -438,7 +550,10 @@ class PreparedNILSAS(StrictModule, NonTrainableState):
                     & jnp.all(jnp.isfinite(state_gradient))
                 )
                 if problem.time_dilation == "flow":
-                    assert problem.neutral_direction is not None
+                    if problem.neutral_direction is None:
+                        raise RuntimeError(
+                            "NILSAS flow dilation requires a neutral direction."
+                        )
                     neutral = jnp.asarray(
                         problem.neutral_direction(
                             trajectory.grid.coordinates[index],
@@ -498,96 +613,16 @@ class PreparedNILSAS(StrictModule, NonTrainableState):
             solve_id=self.prepared_id,
         )
 
-        parameter_gradient = jax.tree.map(jnp.zeros_like, self.args)
-        for index in range(horizon + 1):
-            direct = _observable_parameter_pullback(
-                problem,
-                trajectory.grid.coordinates[index],
-                trajectory.states[index],
-                self.args,
-                weights[index],
-            )
-            parameter_gradient = _tree_add(parameter_gradient, direct)
-
-        if plan.memory_mode == "store":
-            shadowing_path = jnp.zeros((horizon + 1, n), dtype=dtype)
-            for index in range(horizon):
-                segment = min(index // plan.segment_steps, segments - 1)
-                coefficient = reduced.coefficients[segment]
-                shadowing_path = shadowing_path.at[index].set(
-                    node_inhomogeneous[index]
-                    + (
-                        ein.contract("ia,a->i", node_bases[index], coefficient)
-                        if m
-                        else jnp.zeros((n,), dtype=dtype)
-                    )
-                )
-                endpoint = endpoint_inhomogeneous[index] + (
-                    ein.contract("ia,a->i", endpoint_bases[index], coefficient)
-                    if m
-                    else jnp.zeros((n,), dtype=dtype)
-                )
-                parameter_action = EvolutionArgumentJacobianAction(
-                    problem.evolution,
-                    trajectory.states[index],
-                    trajectory.grid.coordinates[index],
-                    trajectory.grid.coordinates[index + 1],
-                    self.args,
-                )
-                parameter_gradient = _tree_add(
-                    parameter_gradient,
-                    parameter_action.transpose_mv(endpoint),
-                )
-            final_coefficient = reduced.coefficients[-1]
-            shadowing_path = shadowing_path.at[-1].set(
-                terminal_inhomogeneous_seeds[-1]
-                + (
-                    ein.contract("ia,a->i", terminal_basis_seeds[-1], final_coefficient)
-                    if m
-                    else jnp.zeros((n,), dtype=dtype)
-                )
-            )
-        else:
-            shadowing_path = jnp.zeros((0, n), dtype=dtype)
-            for segment in range(segments - 1, -1, -1):
-                basis = terminal_basis_seeds[segment]
-                inhomogeneous = terminal_inhomogeneous_seeds[segment]
-                coefficient = reduced.coefficients[segment]
-                start = segment * plan.segment_steps
-                stop = (segment + 1) * plan.segment_steps
-                for index in range(stop - 1, start - 1, -1):
-                    endpoint = inhomogeneous + (
-                        ein.contract("ia,a->i", basis, coefficient)
-                        if m
-                        else jnp.zeros((n,), dtype=dtype)
-                    )
-                    parameter_action = EvolutionArgumentJacobianAction(
-                        problem.evolution,
-                        trajectory.states[index],
-                        trajectory.grid.coordinates[index],
-                        trajectory.grid.coordinates[index + 1],
-                        self.args,
-                    )
-                    parameter_gradient = _tree_add(
-                        parameter_gradient,
-                        parameter_action.transpose_mv(endpoint),
-                    )
-                    action = EvolutionJacobianAction(
-                        problem.evolution,
-                        trajectory.states[index],
-                        trajectory.grid.coordinates[index],
-                        trajectory.grid.coordinates[index + 1],
-                        args=self.args,
-                    )
-                    basis = _transpose_columns(action, basis)
-                    inhomogeneous = action.transpose_mv(inhomogeneous) + weights[
-                        index
-                    ] * _observable_state_gradient(
-                        problem,
-                        trajectory.grid.coordinates[index],
-                        trajectory.states[index],
-                        self.args,
-                    )
+        parameter_gradient, shadowing_path = self._parameter_sensitivity(
+            weights,
+            reduced.coefficients,
+            terminal_basis_seeds,
+            terminal_inhomogeneous_seeds,
+            endpoint_bases,
+            endpoint_inhomogeneous,
+            node_bases,
+            node_inhomogeneous,
+        )
 
         maximum_orthogonality_defect = jnp.max(
             jnp.stack(tuple(orthogonality_defects)), initial=0.0

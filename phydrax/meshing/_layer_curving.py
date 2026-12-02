@@ -8,6 +8,7 @@ from typing import final
 
 import equinox as eqx
 import numpy as np
+from jax import Array
 from jax.typing import ArrayLike
 from numpy.typing import NDArray
 
@@ -19,6 +20,7 @@ from ..discretization import (
     CellMesh,
     CellValidityCertificate,
 )
+from ..discretization._cell_geometry import CellGeometryElement
 from ..discretization._cell_geometry_validity import (
     cell_geometry_id,
     ComputedCellValidity,
@@ -62,6 +64,7 @@ from ..geometry._source_identity import source_entity_id
 from ..geometry._source_interpolation import exact_surface_coordinate_expressions
 from ..geometry._surface_source_support import SurfaceSourceCharts
 from ..geometry.implicit._source_charts import (
+    AdaptiveImplicitRootChartMap,
     AdaptiveImplicitSourceQuery,
     ImplicitRootChartEvidence,
     prepare_adaptive_implicit_root_charts,
@@ -547,6 +550,53 @@ def layer_wall_boundary_query(
     )
 
 
+def _require_retained_layer_vertex_prefix(
+    mesh: CellMesh,
+    layers: BoundaryLayerMesh,
+    /,
+) -> None:
+    """Require bitwise coordinates and global IDs for every retained layer prefix vertex."""
+    layer_count = layers.mesh.coordinates.shape[0]
+    if (
+        mesh.coordinates.shape[0] < layer_count
+        or not np.array_equal(
+            np.asarray(mesh.vertex_global_ids, dtype=np.int64)[:layer_count],
+            np.asarray(layers.mesh.vertex_global_ids, dtype=np.int64),
+        )
+        or not np.array_equal(
+            np.asarray(mesh.coordinates, dtype=np.float64)[:layer_count].view(np.uint64),
+            np.asarray(layers.mesh.coordinates, dtype=np.float64).view(np.uint64),
+        )
+    ):
+        raise ValueError(
+            "Layer/core composition changed exact layer vertex identity or coordinates."
+        )
+
+
+def _layer_front_rows_by_cell_id(
+    layers: BoundaryLayerMesh,
+    /,
+) -> dict[int, int]:
+    """Bind cell IDs, schedule entries and front-column routes before consuming wall chart rows."""
+    layer_cell_ids = np.concatenate(
+        tuple(
+            np.asarray(block.global_ids, dtype=np.int64) for block in layers.mesh.blocks
+        )
+    )
+    if (
+        not np.array_equal(layer_cell_ids, np.sort(layer_cell_ids))
+        or np.asarray(layers.layer_index).shape != layer_cell_ids.shape
+        or np.asarray(layers.column_index).shape != layer_cell_ids.shape
+    ):
+        raise ValueError(
+            "Layer cell, schedule, and front-column identities are not aligned."
+        )
+    layer_row_by_cell_id = {
+        int(identifier): row for row, identifier in enumerate(layer_cell_ids)
+    }
+    return layer_row_by_cell_id
+
+
 def _source_faces(
     construction: LayerCoreConstruction,
     layers: BoundaryLayerMesh,
@@ -563,23 +613,7 @@ def _source_faces(
         raise ValueError(
             "Layer construction and exact source charts bind different revisions."
         )
-    layer_count = layers.mesh.coordinates.shape[0]
-    if (
-        construction.mesh.coordinates.shape[0] < layer_count
-        or not np.array_equal(
-            np.asarray(construction.mesh.vertex_global_ids, dtype=np.int64)[:layer_count],
-            np.asarray(layers.mesh.vertex_global_ids, dtype=np.int64),
-        )
-        or not np.array_equal(
-            np.asarray(construction.mesh.coordinates, dtype=np.float64)[
-                :layer_count
-            ].view(np.uint64),
-            np.asarray(layers.mesh.coordinates, dtype=np.float64).view(np.uint64),
-        )
-    ):
-        raise ValueError(
-            "Layer/core composition changed exact layer vertex identity or coordinates."
-        )
+    _require_retained_layer_vertex_prefix(construction.mesh, layers)
     from ..geometry._source_fidelity import reprove_actual_planar_chart_rows
 
     actual_chart_rows = reprove_actual_planar_chart_rows(charts)
@@ -603,22 +637,7 @@ def _source_faces(
                 _int3(np.asarray(block.vertices[row], dtype=np.int64)),
             )
     target_faces, target_face_ids = _face_table(construction.mesh)
-    layer_cell_ids = np.concatenate(
-        tuple(
-            np.asarray(block.global_ids, dtype=np.int64) for block in layers.mesh.blocks
-        )
-    )
-    if (
-        not np.array_equal(layer_cell_ids, np.sort(layer_cell_ids))
-        or np.asarray(layers.layer_index).shape != layer_cell_ids.shape
-        or np.asarray(layers.column_index).shape != layer_cell_ids.shape
-    ):
-        raise ValueError(
-            "Layer cell, schedule, and front-column identities are not aligned."
-        )
-    layer_row_by_cell_id = {
-        int(identifier): row for row, identifier in enumerate(layer_cell_ids)
-    }
+    layer_row_by_cell_id = _layer_front_rows_by_cell_id(layers)
     rows_by_cell_id = {
         int(identifier): row for row, identifier in enumerate(charts.cell_global_ids)
     }
@@ -819,21 +838,7 @@ def _implicit_source_faces(
         raise ValueError(
             "Adaptive implicit parameters must retain the canonical standard root triangle."
         )
-    layer_count = layers.mesh.coordinates.shape[0]
-    if (
-        mesh.coordinates.shape[0] < layer_count
-        or not np.array_equal(
-            np.asarray(mesh.vertex_global_ids, dtype=np.int64)[:layer_count],
-            np.asarray(layers.mesh.vertex_global_ids, dtype=np.int64),
-        )
-        or not np.array_equal(
-            np.asarray(mesh.coordinates, dtype=np.float64)[:layer_count].view(np.uint64),
-            np.asarray(layers.mesh.coordinates, dtype=np.float64).view(np.uint64),
-        )
-    ):
-        raise ValueError(
-            "Layer/core composition changed exact layer vertex identity or coordinates."
-        )
+    _require_retained_layer_vertex_prefix(mesh, layers)
     wall_map = np.asarray(layers.wall_vertices, dtype=np.int64)
     if wall_map.shape != (wall.coordinates.shape[0],) or np.any(wall_map < 0):
         raise ValueError(
@@ -861,22 +866,7 @@ def _implicit_source_faces(
             "Adaptive root witness does not cover each source-wall triangle exactly once."
         )
     target_faces, target_face_ids = _face_table(mesh)
-    layer_cell_ids = np.concatenate(
-        tuple(
-            np.asarray(block.global_ids, dtype=np.int64) for block in layers.mesh.blocks
-        )
-    )
-    if (
-        not np.array_equal(layer_cell_ids, np.sort(layer_cell_ids))
-        or np.asarray(layers.layer_index).shape != layer_cell_ids.shape
-        or np.asarray(layers.column_index).shape != layer_cell_ids.shape
-    ):
-        raise ValueError(
-            "Layer cell, schedule, and front-column identities are not aligned."
-        )
-    layer_row_by_cell_id = {
-        int(identifier): row for row, identifier in enumerate(layer_cell_ids)
-    }
+    layer_row_by_cell_id = _layer_front_rows_by_cell_id(layers)
     layer_values = np.asarray(layers.layer_index, dtype=np.int64)
     front_rows = np.asarray(layers.column_index, dtype=np.int64)
     front_columns = np.asarray(layers.front_row_column_ids, dtype=np.int64)
@@ -1245,6 +1235,176 @@ def _rollback(
     )
 
 
+type _ImplicitNodeRecord = tuple[
+    int, int, int, int, _SourceFace, tuple[ExactScalar, ExactScalar, ExactScalar]
+]
+
+
+def _trace_prepared_implicit_nodes(
+    source_query: AdaptiveImplicitSourceQuery,
+    frame_id: str,
+    final_map: AdaptiveImplicitRootChartMap,
+    final_map_id: str,
+    final_chart_evidence: tuple[ImplicitRootChartEvidence, ...],
+    witness: SourceBoundaryChartWitness,
+    node_records: list[_ImplicitNodeRecord],
+    candidate_coordinates: np.ndarray,
+) -> LayerCurvingImplicitRootTrace:
+    geometry_rows: list[int] = []
+    target_cells: list[int] = []
+    local_dofs: list[int] = []
+    chart_rows: list[int] = []
+    reference_points: list[tuple[ExactScalar, ExactScalar, ExactScalar]] = []
+    target_points: list[np.ndarray] = []
+    source_points: list[np.ndarray] = []
+    displacement_upper: list[float] = []
+    root_error: list[float] = []
+    cell_keys: list[_ImplicitCellKey] = []
+    root_edges: list[_ImplicitRootEdgeRow] = []
+    statuses: list[str] = []
+    layer_indices: list[int] = []
+    source_wall_cell_ids: list[int] = []
+    front_row_ids: list[int] = []
+    front_row_identities: list[str] = []
+    source_column_ids: list[tuple[int, ...]] = []
+    source_column_identities: list[tuple[str, ...]] = []
+    source_column_root_vertex_ids: list[tuple[int, ...]] = []
+    final_points = final_map.project_targets(
+        tuple(record[3] for record in node_records),
+        tuple(record[5] for record in node_records),
+    )
+    for (geometry_row, cell_id, local_dof, chart_row, face, reference), point in zip(
+        node_records, final_points, strict=True
+    ):
+        geometry_rows.append(geometry_row)
+        target_cells.append(cell_id)
+        local_dofs.append(local_dof)
+        chart_rows.append(chart_row)
+        reference_points.append(reference)
+        target_points.append(
+            np.asarray(candidate_coordinates[geometry_row], dtype=np.float64)
+        )
+        source_points.append(np.asarray(point.point, dtype=np.float64))
+        displacement_upper.append(point.displacement_upper)
+        root_error.append(point.root_error)
+        cell_keys.append(_implicit_cell_key(point.source_cell_key))
+        root_edges.append(_implicit_root_edge_row(point.root_edge_keys))
+        statuses.append(point.status)
+        layer_indices.append(face.layer_index)
+        source_wall_cell_ids.append(face.source_cell_id)
+        front_row_ids.append(face.layer_column_id)
+        front_row_identities.append(face.layer_front_row_identity)
+        source_column_ids.append(face.source_column_ids)
+        source_column_identities.append(face.source_column_identities)
+        source_column_root_vertex_ids.append(face.source_column_root_vertex_ids)
+    column_identity = LayerColumnProjectionIdentity(
+        np.asarray(layer_indices, dtype=np.int64),
+        np.asarray(source_wall_cell_ids, dtype=np.int64),
+        np.asarray(front_row_ids, dtype=np.int64),
+        tuple(front_row_identities),
+        tuple(source_column_ids),
+        tuple(source_column_identities),
+        tuple(source_column_root_vertex_ids),
+    )
+    return LayerCurvingImplicitRootTrace(
+        source_query.source_id,
+        source_query.source_revision,
+        frame_id,
+        final_map_id,
+        witness.witness_id,
+        np.asarray(geometry_rows, dtype=np.int64),
+        np.asarray(target_cells, dtype=np.int64),
+        np.asarray(local_dofs, dtype=np.int32),
+        np.asarray(chart_rows, dtype=np.int64),
+        tuple(reference_points),
+        np.asarray(target_points, dtype=np.float64),
+        np.asarray(source_points, dtype=np.float64),
+        np.asarray(displacement_upper, dtype=np.float64),
+        np.asarray(root_error, dtype=np.float64),
+        tuple(cell_keys),
+        tuple(root_edges),
+        tuple(statuses),
+        final_chart_evidence,
+        column_identity,
+    )
+
+
+def _stage_adaptive_implicit_layer_nodes(
+    construction: LayerCoreConstruction,
+    root_map: AdaptiveImplicitRootChartMap,
+    faces: tuple[_SourceFace, ...],
+    elements: tuple[CellGeometryElement, ...],
+    routes: tuple[Array, ...],
+    coordinates: Array,
+) -> tuple[np.ndarray, list[_ImplicitNodeRecord]]:
+    candidate_coordinates = np.array(coordinates, dtype=np.float64, copy=True)
+    assigned: dict[int, np.ndarray] = {}
+    node_records: list[
+        tuple[
+            int,
+            int,
+            int,
+            int,
+            _SourceFace,
+            tuple[ExactScalar, ExactScalar, ExactScalar],
+        ]
+    ] = []
+    pending: list[
+        tuple[int, _SourceFace, int, tuple[ExactScalar, ExactScalar, ExactScalar]]
+    ] = []
+    for face in faces:
+        element = _face_reference_element(
+            elements[face.target_block_row],
+            construction.mesh.blocks[face.target_block_row].cell_kind,
+        )
+        route = np.asarray(routes[face.target_block_row], dtype=np.int64)
+        face_nodes = _reference_face_dofs(element, face.target_reference_corners)
+        for local_dof, reference in face_nodes:
+            geometry_row = int(route[face.target_cell_row, local_dof])
+            if geometry_row < 0:
+                raise ValueError(
+                    "An implicit source-bound reference node has no map row."
+                )
+            if geometry_row < construction.mesh.coordinates.shape[0]:
+                # Layer/core mesh vertices are immutable. A remeshed carrier's
+                # vertices are near-roots, not scaffold roots; the final
+                # chart proofs bound every face point, corners included.
+                continue
+            pending.append((geometry_row, face, local_dof, reference))
+    # One batched lift; each point is exactly its single-point lift.
+    lifted = root_map.project_targets(
+        tuple(face.chart_row for _, face, _, _ in pending),
+        tuple(reference for _, _, _, reference in pending),
+    )
+    for (geometry_row, face, local_dof, reference), point in zip(
+        pending, lifted, strict=True
+    ):
+        previous = assigned.get(geometry_row)
+        if previous is not None and not np.array_equal(
+            previous.view(np.uint64), point.point.view(np.uint64)
+        ):
+            raise ValueError(
+                "Adjacent implicit root charts disagree on a shared geometry node."
+            )
+        assigned[geometry_row] = np.array(point.point, copy=True)
+        candidate_coordinates[geometry_row] = point.point
+        node_records.append(
+            (
+                geometry_row,
+                face.target_cell_id,
+                local_dof,
+                face.chart_row,
+                face,
+                reference,
+            )
+        )
+    if not node_records:
+        raise ValueError(
+            "Adaptive implicit charts constrain no high-order layer boundary DOFs."
+        )
+    return candidate_coordinates, node_records
+
+
 def _curve_adaptive_implicit_layer_core(
     construction: LayerCoreConstruction,
     layers: BoundaryLayerMesh,
@@ -1312,71 +1472,9 @@ def _curve_adaptive_implicit_layer_core(
     final_chart_evidence = root_evidence
     try:
         elements, routes, coordinates = straight.resolve(construction.mesh)
-        candidate_coordinates = np.array(coordinates, dtype=np.float64, copy=True)
-        assigned: dict[int, np.ndarray] = {}
-        node_records: list[
-            tuple[
-                int,
-                int,
-                int,
-                int,
-                _SourceFace,
-                tuple[ExactScalar, ExactScalar, ExactScalar],
-            ]
-        ] = []
-        pending: list[
-            tuple[int, _SourceFace, int, tuple[ExactScalar, ExactScalar, ExactScalar]]
-        ] = []
-        for face in faces:
-            element = _face_reference_element(
-                elements[face.target_block_row],
-                construction.mesh.blocks[face.target_block_row].cell_kind,
-            )
-            route = np.asarray(routes[face.target_block_row], dtype=np.int64)
-            face_nodes = _reference_face_dofs(element, face.target_reference_corners)
-            for local_dof, reference in face_nodes:
-                geometry_row = int(route[face.target_cell_row, local_dof])
-                if geometry_row < 0:
-                    raise ValueError(
-                        "An implicit source-bound reference node has no map row."
-                    )
-                if geometry_row < construction.mesh.coordinates.shape[0]:
-                    # Layer/core mesh vertices are immutable. A remeshed carrier's
-                    # vertices are near-roots, not scaffold roots; the final
-                    # chart proofs bound every face point, corners included.
-                    continue
-                pending.append((geometry_row, face, local_dof, reference))
-        # One batched lift; each point is exactly its single-point lift.
-        lifted = root_map.project_targets(
-            tuple(face.chart_row for _, face, _, _ in pending),
-            tuple(reference for _, _, _, reference in pending),
+        candidate_coordinates, node_records = _stage_adaptive_implicit_layer_nodes(
+            construction, root_map, faces, elements, routes, coordinates
         )
-        for (geometry_row, face, local_dof, reference), point in zip(
-            pending, lifted, strict=True
-        ):
-            previous = assigned.get(geometry_row)
-            if previous is not None and not np.array_equal(
-                previous.view(np.uint64), point.point.view(np.uint64)
-            ):
-                raise ValueError(
-                    "Adjacent implicit root charts disagree on a shared geometry node."
-                )
-            assigned[geometry_row] = np.array(point.point, copy=True)
-            candidate_coordinates[geometry_row] = point.point
-            node_records.append(
-                (
-                    geometry_row,
-                    face.target_cell_id,
-                    local_dof,
-                    face.chart_row,
-                    face,
-                    reference,
-                )
-            )
-        if not node_records:
-            raise ValueError(
-                "Adaptive implicit charts constrain no high-order layer boundary DOFs."
-            )
         layout = (
             {
                 block.name: element
@@ -1426,82 +1524,15 @@ def _curve_adaptive_implicit_layer_core(
                 chart_witness=witness,
             )
         final_map_id = final_map.witness_id
-        geometry_rows: list[int] = []
-        target_cells: list[int] = []
-        local_dofs: list[int] = []
-        chart_rows: list[int] = []
-        reference_points: list[tuple[ExactScalar, ExactScalar, ExactScalar]] = []
-        target_points: list[np.ndarray] = []
-        source_points: list[np.ndarray] = []
-        displacement_upper: list[float] = []
-        root_error: list[float] = []
-        cell_keys: list[_ImplicitCellKey] = []
-        root_edges: list[_ImplicitRootEdgeRow] = []
-        statuses: list[str] = []
-        layer_indices: list[int] = []
-        source_wall_cell_ids: list[int] = []
-        front_row_ids: list[int] = []
-        front_row_identities: list[str] = []
-        source_column_ids: list[tuple[int, ...]] = []
-        source_column_identities: list[tuple[str, ...]] = []
-        source_column_root_vertex_ids: list[tuple[int, ...]] = []
-        final_points = final_map.project_targets(
-            tuple(record[3] for record in node_records),
-            tuple(record[5] for record in node_records),
-        )
-        for (geometry_row, cell_id, local_dof, chart_row, face, reference), point in zip(
-            node_records, final_points, strict=True
-        ):
-            geometry_rows.append(geometry_row)
-            target_cells.append(cell_id)
-            local_dofs.append(local_dof)
-            chart_rows.append(chart_row)
-            reference_points.append(reference)
-            target_points.append(
-                np.asarray(candidate_coordinates[geometry_row], dtype=np.float64)
-            )
-            source_points.append(np.asarray(point.point, dtype=np.float64))
-            displacement_upper.append(point.displacement_upper)
-            root_error.append(point.root_error)
-            cell_keys.append(_implicit_cell_key(point.source_cell_key))
-            root_edges.append(_implicit_root_edge_row(point.root_edge_keys))
-            statuses.append(point.status)
-            layer_indices.append(face.layer_index)
-            source_wall_cell_ids.append(face.source_cell_id)
-            front_row_ids.append(face.layer_column_id)
-            front_row_identities.append(face.layer_front_row_identity)
-            source_column_ids.append(face.source_column_ids)
-            source_column_identities.append(face.source_column_identities)
-            source_column_root_vertex_ids.append(face.source_column_root_vertex_ids)
-        column_identity = LayerColumnProjectionIdentity(
-            np.asarray(layer_indices, dtype=np.int64),
-            np.asarray(source_wall_cell_ids, dtype=np.int64),
-            np.asarray(front_row_ids, dtype=np.int64),
-            tuple(front_row_identities),
-            tuple(source_column_ids),
-            tuple(source_column_identities),
-            tuple(source_column_root_vertex_ids),
-        )
-        root_trace = LayerCurvingImplicitRootTrace(
-            source_query.source_id,
-            source_query.source_revision,
+        root_trace = _trace_prepared_implicit_nodes(
+            source_query,
             frame_id,
+            final_map,
             final_map_id,
-            witness.witness_id,
-            np.asarray(geometry_rows, dtype=np.int64),
-            np.asarray(target_cells, dtype=np.int64),
-            np.asarray(local_dofs, dtype=np.int32),
-            np.asarray(chart_rows, dtype=np.int64),
-            tuple(reference_points),
-            np.asarray(target_points, dtype=np.float64),
-            np.asarray(source_points, dtype=np.float64),
-            np.asarray(displacement_upper, dtype=np.float64),
-            np.asarray(root_error, dtype=np.float64),
-            tuple(cell_keys),
-            tuple(root_edges),
-            tuple(statuses),
             final_chart_evidence,
-            column_identity,
+            witness,
+            node_records,
+            candidate_coordinates,
         )
     except (ArithmeticError, IndexError, TypeError, ValueError) as error:
         return _rollback(
@@ -1929,6 +1960,218 @@ def _rebind_chart_witness_geometry(
     )
 
 
+def _trace_mapped_layer_nodes(
+    query: MappedReferenceBoundarySource,
+    witness: SourceBoundaryChartWitness,
+    frame_id: str,
+    records: list[_MappedLayerNodeRecord],
+    chart_identity: LayerColumnProjectionIdentity,
+    mapped_rows: tuple[tuple[int, int, int, int, NestedCellReferenceMap], ...],
+) -> LayerCurvingMappedChartTrace:
+    trace_chart_rows = np.asarray(
+        [record.chart_row for record in records], dtype=np.int64
+    )
+    trace_columns = _select_column_identity(
+        chart_identity, tuple(int(row) for row in trace_chart_rows)
+    )
+    physical_distance_bounds = tuple(
+        _mapped_physical_distance_bounds(
+            query,
+            witness.source_chart_ids[record.chart_row],
+            record.source_parameter,
+            record.target_point,
+        )
+        for record in records
+    )
+    return LayerCurvingMappedChartTrace(
+        query.source_id,
+        query.source_revision,
+        frame_id,
+        query.source_query_id,
+        np.asarray([record.geometry_node_row for record in records], dtype=np.int64),
+        np.asarray([record.target_cell_id for record in records], dtype=np.int64),
+        np.asarray([record.local_dof for record in records], dtype=np.int32),
+        trace_chart_rows,
+        tuple(record.target_reference for record in records),
+        tuple(record.root_reference for record in records),
+        tuple(record.source_parameter for record in records),
+        tuple(witness.source_chart_ids[record.chart_row] for record in records),
+        tuple(witness.source_entity_ids[record.chart_row] for record in records),
+        tuple(witness.occurrence_paths[record.chart_row] for record in records),
+        np.asarray(
+            [mapped_rows[record.chart_row][1] for record in records],
+            dtype=np.int64,
+        ),
+        np.asarray(
+            [mapped_rows[record.chart_row][2] for record in records],
+            dtype=np.int64,
+        ),
+        np.asarray(
+            [mapped_rows[record.chart_row][3] for record in records],
+            dtype=np.int32,
+        ),
+        np.asarray([record.target_point for record in records], dtype=np.float64),
+        np.asarray([record.target_point for record in records], dtype=np.float64),
+        np.asarray([bounds[0] for bounds in physical_distance_bounds], dtype=np.float64),
+        np.asarray([bounds[1] for bounds in physical_distance_bounds], dtype=np.float64),
+        np.asarray([record.normal for record in records], dtype=np.float64),
+        np.asarray([record.tangents for record in records], dtype=np.float64),
+        trace_columns,
+    )
+
+
+def _stage_mapped_layer_nodes(
+    construction: LayerCoreConstruction,
+    query: MappedReferenceBoundarySource,
+    witness: SourceBoundaryChartWitness,
+    mapped_rows: tuple[tuple[int, int, int, int, NestedCellReferenceMap], ...],
+    elements: tuple[CellGeometryElement, ...],
+    routes: tuple[Array, ...],
+    coordinates: Array,
+) -> tuple[np.ndarray, dict[int, tuple[ExactScalar, ...]], list[_MappedLayerNodeRecord]]:
+    candidate_coordinates = np.array(coordinates, dtype=np.float64, copy=True)
+    from phydrax.discretization.fem import FiniteElementSpec
+    from phydrax.discretization.fem._reference import lagrange_reference_node_data
+
+    exact_nodes: dict[int, tuple[ExactScalar, ...]] = {}
+    for block, element, route in zip(
+        construction.mesh.blocks, elements, routes, strict=True
+    ):
+        if not isinstance(element, FiniteElementSpec):
+            raise TypeError("Mapped layer realization needs nodal coordinate elements.")
+        nodes = lagrange_reference_node_data(element)
+        points = tuple(point for node in nodes if (point := node.exact_point) is not None)
+        if len(points) != len(nodes):
+            raise ValueError(
+                "Mapped layer coordinate nodes require exact reference points."
+            )
+        values = construction.geometry.evaluate_exact(
+            construction.mesh,
+            np.asarray(block.global_ids, dtype=np.int64),
+            tuple(points for _ in range(block.cell_count)),
+        )
+        for cell_row, cell_values in enumerate(values):
+            for local_row, point in enumerate(cell_values):
+                geometry_row = int(np.asarray(route)[cell_row, local_row])
+                old = exact_nodes.setdefault(geometry_row, point)
+                if old != point:
+                    raise ValueError(
+                        "Mapped source cells disagree at a shared coordinate node."
+                    )
+                execution = np.asarray(tuple(float(value) for value in point))
+                if geometry_row < construction.mesh.coordinates.shape[
+                    0
+                ] and not np.array_equal(
+                    candidate_coordinates[geometry_row].view(np.uint64),
+                    execution.view(np.uint64),
+                ):
+                    raise ValueError("Mapped source changes an immutable mesh vertex.")
+                candidate_coordinates[geometry_row] = execution
+    block_rows_by_cell = {
+        int(identifier): (block_row, cell_row)
+        for block_row, block in enumerate(construction.mesh.blocks)
+        for cell_row, identifier in enumerate(
+            np.asarray(block.global_ids, dtype=np.int64)
+        )
+    }
+    assigned: dict[int, np.ndarray] = {
+        row: candidate_coordinates[row].copy() for row in exact_nodes
+    }
+    records: list[_MappedLayerNodeRecord] = []
+    covered: dict[tuple[int, int], set[int]] = {}
+    face_dofs: dict[tuple[int, int], set[int]] = {}
+    for chart_row, (_, _, _, _, mapping) in enumerate(mapped_rows):
+        cell_id = int(witness.cell_global_ids[chart_row])
+        block_row, cell_row = block_rows_by_cell[cell_id]
+        element = _face_reference_element(
+            elements[block_row], construction.mesh.blocks[block_row].cell_kind
+        )
+        local_face = int(witness.local_entity_indices[chart_row])
+        face_key = (cell_id, local_face)
+        route = np.asarray(routes[block_row], dtype=np.int64)
+        target_corners = _fraction_chart3(witness.target_reference_chart(chart_row))
+        face_nodes = _reference_face_dofs(element, target_corners)
+        dofs = tuple(local_dof for local_dof, _ in face_nodes)
+        face_dofs.setdefault(face_key, set()).update(dofs)
+        covered.setdefault(face_key, set())
+        contexts = _mapped_chart_reference_contexts(
+            query,
+            witness,
+            chart_row,
+            mapping,
+            tuple(reference for _, reference in face_nodes),
+        )
+        for (local_dof, reference), (
+            root_reference,
+            source_parameter,
+            source_chart_uv,
+            source_chart_solver,
+        ) in zip(face_nodes, contexts, strict=True):
+            covered[face_key].add(local_dof)
+            root_reference, source_parameter, point, tangents, normal = (
+                _evaluate_mapped_chart_point(
+                    query,
+                    witness,
+                    chart_row,
+                    reference,
+                    mapping,
+                    root_reference,
+                    source_parameter,
+                    source_chart_uv,
+                    source_chart_solver,
+                )
+            )
+            geometry_row = int(route[cell_row, local_dof])
+            if geometry_row < 0:
+                raise ValueError(
+                    "Mapped high-order source chart has no coordinate-map node."
+                )
+            previous = assigned.get(geometry_row)
+            if previous is not None and not np.array_equal(
+                previous.view(np.uint64), point.view(np.uint64)
+            ):
+                raise ValueError(
+                    "Adjacent mapped source charts disagree at a shared high-order node."
+                )
+            assigned[geometry_row] = np.array(point, copy=True)
+            if geometry_row < construction.mesh.coordinates.shape[0]:
+                physical_vertex = np.asarray(
+                    construction.mesh.coordinates, dtype=np.float64
+                )[geometry_row]
+                if not np.array_equal(
+                    physical_vertex.view(np.uint64), point.view(np.uint64)
+                ):
+                    raise ValueError(
+                        "Mapped source root changes an immutable layer/core physical vertex."
+                    )
+            else:
+                candidate_coordinates[geometry_row] = point
+            records.append(
+                _MappedLayerNodeRecord(
+                    geometry_row,
+                    cell_id,
+                    local_dof,
+                    chart_row,
+                    reference,
+                    root_reference,
+                    source_parameter,
+                    point,
+                    tangents,
+                    normal,
+                )
+            )
+    if not records:
+        raise ValueError(
+            "Mapped source charts constrain no mixed-cell high-order layer DOFs."
+        )
+    for face_key, expected_dofs in face_dofs.items():
+        if covered.get(face_key, set()) != expected_dofs:
+            raise ValueError(
+                "Mapped source chart partition omits a target boundary reference DOF."
+            )
+    return candidate_coordinates, exact_nodes, records
+
+
 def _curve_mapped_layer_core(
     construction: LayerCoreConstruction,
     layers: BoundaryLayerMesh,
@@ -1971,152 +2214,9 @@ def _curve_mapped_layer_core(
             construction.mesh, policy.degree, source_geometry=construction.geometry
         )
         elements, routes, coordinates = straight.resolve(construction.mesh)
-        candidate_coordinates = np.array(coordinates, dtype=np.float64, copy=True)
-        from phydrax.discretization.fem import FiniteElementSpec
-        from phydrax.discretization.fem._reference import lagrange_reference_node_data
-
-        exact_nodes: dict[int, tuple[ExactScalar, ...]] = {}
-        for block, element, route in zip(
-            construction.mesh.blocks, elements, routes, strict=True
-        ):
-            if not isinstance(element, FiniteElementSpec):
-                raise TypeError(
-                    "Mapped layer realization needs nodal coordinate elements."
-                )
-            nodes = lagrange_reference_node_data(element)
-            points = tuple(
-                point for node in nodes if (point := node.exact_point) is not None
-            )
-            if len(points) != len(nodes):
-                raise ValueError(
-                    "Mapped layer coordinate nodes require exact reference points."
-                )
-            values = construction.geometry.evaluate_exact(
-                construction.mesh,
-                np.asarray(block.global_ids, dtype=np.int64),
-                tuple(points for _ in range(block.cell_count)),
-            )
-            for cell_row, cell_values in enumerate(values):
-                for local_row, point in enumerate(cell_values):
-                    geometry_row = int(np.asarray(route)[cell_row, local_row])
-                    old = exact_nodes.setdefault(geometry_row, point)
-                    if old != point:
-                        raise ValueError(
-                            "Mapped source cells disagree at a shared coordinate node."
-                        )
-                    execution = np.asarray(tuple(float(value) for value in point))
-                    if geometry_row < construction.mesh.coordinates.shape[
-                        0
-                    ] and not np.array_equal(
-                        candidate_coordinates[geometry_row].view(np.uint64),
-                        execution.view(np.uint64),
-                    ):
-                        raise ValueError(
-                            "Mapped source changes an immutable mesh vertex."
-                        )
-                    candidate_coordinates[geometry_row] = execution
-        block_rows_by_cell = {
-            int(identifier): (block_row, cell_row)
-            for block_row, block in enumerate(construction.mesh.blocks)
-            for cell_row, identifier in enumerate(
-                np.asarray(block.global_ids, dtype=np.int64)
-            )
-        }
-        assigned: dict[int, np.ndarray] = {
-            row: candidate_coordinates[row].copy() for row in exact_nodes
-        }
-        records: list[_MappedLayerNodeRecord] = []
-        covered: dict[tuple[int, int], set[int]] = {}
-        face_dofs: dict[tuple[int, int], set[int]] = {}
-        for chart_row, (_, _, _, _, mapping) in enumerate(mapped_rows):
-            cell_id = int(witness.cell_global_ids[chart_row])
-            block_row, cell_row = block_rows_by_cell[cell_id]
-            element = _face_reference_element(
-                elements[block_row], construction.mesh.blocks[block_row].cell_kind
-            )
-            local_face = int(witness.local_entity_indices[chart_row])
-            face_key = (cell_id, local_face)
-            route = np.asarray(routes[block_row], dtype=np.int64)
-            target_corners = _fraction_chart3(witness.target_reference_chart(chart_row))
-            face_nodes = _reference_face_dofs(element, target_corners)
-            dofs = tuple(local_dof for local_dof, _ in face_nodes)
-            face_dofs.setdefault(face_key, set()).update(dofs)
-            covered.setdefault(face_key, set())
-            contexts = _mapped_chart_reference_contexts(
-                query,
-                witness,
-                chart_row,
-                mapping,
-                tuple(reference for _, reference in face_nodes),
-            )
-            for (local_dof, reference), (
-                root_reference,
-                source_parameter,
-                source_chart_uv,
-                source_chart_solver,
-            ) in zip(face_nodes, contexts, strict=True):
-                covered[face_key].add(local_dof)
-                root_reference, source_parameter, point, tangents, normal = (
-                    _evaluate_mapped_chart_point(
-                        query,
-                        witness,
-                        chart_row,
-                        reference,
-                        mapping,
-                        root_reference,
-                        source_parameter,
-                        source_chart_uv,
-                        source_chart_solver,
-                    )
-                )
-                geometry_row = int(route[cell_row, local_dof])
-                if geometry_row < 0:
-                    raise ValueError(
-                        "Mapped high-order source chart has no coordinate-map node."
-                    )
-                previous = assigned.get(geometry_row)
-                if previous is not None and not np.array_equal(
-                    previous.view(np.uint64), point.view(np.uint64)
-                ):
-                    raise ValueError(
-                        "Adjacent mapped source charts disagree at a shared high-order node."
-                    )
-                assigned[geometry_row] = np.array(point, copy=True)
-                if geometry_row < construction.mesh.coordinates.shape[0]:
-                    physical_vertex = np.asarray(
-                        construction.mesh.coordinates, dtype=np.float64
-                    )[geometry_row]
-                    if not np.array_equal(
-                        physical_vertex.view(np.uint64), point.view(np.uint64)
-                    ):
-                        raise ValueError(
-                            "Mapped source root changes an immutable layer/core physical vertex."
-                        )
-                else:
-                    candidate_coordinates[geometry_row] = point
-                records.append(
-                    _MappedLayerNodeRecord(
-                        geometry_row,
-                        cell_id,
-                        local_dof,
-                        chart_row,
-                        reference,
-                        root_reference,
-                        source_parameter,
-                        point,
-                        tangents,
-                        normal,
-                    )
-                )
-        if not records:
-            raise ValueError(
-                "Mapped source charts constrain no mixed-cell high-order layer DOFs."
-            )
-        for face_key, expected_dofs in face_dofs.items():
-            if covered.get(face_key, set()) != expected_dofs:
-                raise ValueError(
-                    "Mapped source chart partition omits a target boundary reference DOF."
-                )
+        candidate_coordinates, exact_nodes, records = _stage_mapped_layer_nodes(
+            construction, query, witness, mapped_rows, elements, routes, coordinates
+        )
         layout = (
             {
                 block.name: element
@@ -2170,59 +2270,8 @@ def _curve_mapped_layer_core(
         )
         target_witness = _rebind_chart_witness_geometry(witness, candidate)
         reference_maps = tuple(construction.reference_maps)
-        trace_chart_rows = np.asarray(
-            [record.chart_row for record in records], dtype=np.int64
-        )
-        trace_columns = _select_column_identity(
-            chart_identity, tuple(int(row) for row in trace_chart_rows)
-        )
-        physical_distance_bounds = tuple(
-            _mapped_physical_distance_bounds(
-                query,
-                witness.source_chart_ids[record.chart_row],
-                record.source_parameter,
-                record.target_point,
-            )
-            for record in records
-        )
-        trace = LayerCurvingMappedChartTrace(
-            query.source_id,
-            query.source_revision,
-            frame_id,
-            query.source_query_id,
-            np.asarray([record.geometry_node_row for record in records], dtype=np.int64),
-            np.asarray([record.target_cell_id for record in records], dtype=np.int64),
-            np.asarray([record.local_dof for record in records], dtype=np.int32),
-            trace_chart_rows,
-            tuple(record.target_reference for record in records),
-            tuple(record.root_reference for record in records),
-            tuple(record.source_parameter for record in records),
-            tuple(witness.source_chart_ids[record.chart_row] for record in records),
-            tuple(witness.source_entity_ids[record.chart_row] for record in records),
-            tuple(witness.occurrence_paths[record.chart_row] for record in records),
-            np.asarray(
-                [mapped_rows[record.chart_row][1] for record in records],
-                dtype=np.int64,
-            ),
-            np.asarray(
-                [mapped_rows[record.chart_row][2] for record in records],
-                dtype=np.int64,
-            ),
-            np.asarray(
-                [mapped_rows[record.chart_row][3] for record in records],
-                dtype=np.int32,
-            ),
-            np.asarray([record.target_point for record in records], dtype=np.float64),
-            np.asarray([record.target_point for record in records], dtype=np.float64),
-            np.asarray(
-                [bounds[0] for bounds in physical_distance_bounds], dtype=np.float64
-            ),
-            np.asarray(
-                [bounds[1] for bounds in physical_distance_bounds], dtype=np.float64
-            ),
-            np.asarray([record.normal for record in records], dtype=np.float64),
-            np.asarray([record.tangents for record in records], dtype=np.float64),
-            trace_columns,
+        trace = _trace_mapped_layer_nodes(
+            query, witness, frame_id, records, chart_identity, mapped_rows
         )
     except (ArithmeticError, IndexError, TypeError, ValueError) as error:
         return _rollback(
@@ -2392,156 +2441,15 @@ def _curve_mapped_layer_core(
     )
 
 
-def curve_layer_core_construction(
+def _curve_parametric_layer_core(
     construction: LayerCoreConstruction,
     layers: BoundaryLayerMesh,
-    source_surface_charts: SurfaceSourceCharts | None,
-    /,
-    *,
+    source_surface_charts: SurfaceSourceCharts,
     policy: HighOrderCurvingPolicy,
-    fidelity_tolerance: float | None = None,
-    maximum_normal_deviation: float | None = None,
-    fidelity_source: SourceBoundaryQuery | None = None,
-    implicit_root_witness: SourceBoundaryChartWitness | None = None,
-    mapped_chart_witness: SourceBoundaryChartWitness | None = None,
-    frame_id: str | None = None,
-    _embedding_proofs: list[ValidatedGlobalEmbedding] | None = None,
+    fidelity_tolerance: float | None,
+    maximum_normal_deviation: float | None,
+    _embedding_proofs: list[ValidatedGlobalEmbedding] | None,
 ) -> LayerCurvingConstructionResult:
-    """Build and certify a full mixed-cell high-order layer/core coordinate map.
-
-    Parametric sources evaluate exact retained root charts at every source-wall
-    face DOF and retain source/column ancestry without point-projection traces.
-    Adaptive implicit sources retain exact root-cell/edge identity and certified root
-    lifts. Mapped-reference sources evaluate their exact original root-cell map and
-    chart derivatives.
-    Every route certifies the complete mixed-cell map, source fidelity, validity,
-    and global embedding without treating mapped sources as projection queries.
-    """
-    if not isinstance(construction, LayerCoreConstruction):
-        raise TypeError("construction must be LayerCoreConstruction.")
-    if not isinstance(layers, BoundaryLayerMesh):
-        raise TypeError("layers must be BoundaryLayerMesh.")
-    if not isinstance(policy, HighOrderCurvingPolicy):
-        raise TypeError("policy must be HighOrderCurvingPolicy.")
-    if policy.relaxation_rounds != 0:
-        raise ValueError("Exact source-bound layer maps do not admit relaxation rounds.")
-    if policy.degree < 2:
-        raise ValueError("Layer curving requires geometry degree two or higher.")
-    if fidelity_tolerance is not None and (
-        not np.isfinite(float(fidelity_tolerance)) or float(fidelity_tolerance) < 0.0
-    ):
-        raise ValueError("fidelity_tolerance must be None or finite and nonnegative.")
-    if maximum_normal_deviation is not None and (
-        not np.isfinite(float(maximum_normal_deviation))
-        or not 0.0 <= float(maximum_normal_deviation) <= np.pi
-    ):
-        raise ValueError("maximum_normal_deviation must be None or radians in [0, pi].")
-    if source_surface_charts is None and isinstance(
-        fidelity_source, MappedReferenceBoundarySource
-    ):
-        if mapped_chart_witness is None or implicit_root_witness is not None:
-            return _rollback(
-                LayerCurvingStatus.UNRESOLVED_SOURCE_MAP,
-                construction,
-                "Mapped high-order layer curving requires its exact target-local source chart witness.",
-                chart_witness=mapped_chart_witness,
-            )
-        selected_frame = frame_id or fidelity_source.coordinate_contract.spatial_id
-        if selected_frame != fidelity_source.coordinate_contract.spatial_id:
-            return _rollback(
-                LayerCurvingStatus.UNRESOLVED_SOURCE_MAP,
-                construction,
-                "Mapped layer source and exact target map use different physical frames.",
-                chart_witness=mapped_chart_witness,
-            )
-        # Zero tolerance certifies exactly: the exact target/root chart
-        # difference must vanish identically, which holds when the layer map is
-        # an exact restriction of the root map; otherwise fidelity rolls back.
-        selected_tolerance = (
-            policy.residual_tolerance
-            if fidelity_tolerance is None
-            else float(fidelity_tolerance)
-        )
-        return _curve_mapped_layer_core(
-            construction,
-            layers,
-            fidelity_source,
-            mapped_chart_witness,
-            policy,
-            selected_frame,
-            selected_tolerance,
-            maximum_normal_deviation,
-            _embedding_proofs,
-        )
-    if source_surface_charts is None:
-        if mapped_chart_witness is not None:
-            return _rollback(
-                LayerCurvingStatus.UNRESOLVED_SOURCE_MAP,
-                construction,
-                "Mapped source chart witness requires MappedReferenceBoundarySource authority.",
-                chart_witness=mapped_chart_witness,
-            )
-        if fidelity_source is None or implicit_root_witness is None:
-            return _rollback(
-                LayerCurvingStatus.UNRESOLVED_SOURCE_MAP,
-                construction,
-                "High-order curving has no exact source-reference map and continuous source-fidelity witness.",
-                implicit_root_chart_witness=implicit_root_witness,
-            )
-        if not isinstance(fidelity_source, SourceBoundaryProjectionQuery):
-            raise TypeError(
-                "fidelity_source must implement SourceBoundaryProjectionQuery."
-            )
-        try:
-            adaptive_source = _adaptive_implicit_source_query(fidelity_source)
-        except TypeError as error:
-            return _rollback(
-                LayerCurvingStatus.UNRESOLVED_SOURCE_MAP,
-                construction,
-                str(error),
-                implicit_root_chart_witness=implicit_root_witness,
-            )
-        selected_frame = frame_id or adaptive_source.frame_id
-        if not selected_frame or selected_frame != adaptive_source.frame_id:
-            return _rollback(
-                LayerCurvingStatus.UNRESOLVED_SOURCE_MAP,
-                construction,
-                "Adaptive implicit curving requires the exact source-bound spatial frame.",
-                implicit_root_chart_witness=implicit_root_witness,
-            )
-        selected_tolerance = (
-            policy.residual_tolerance
-            if fidelity_tolerance is None
-            else float(fidelity_tolerance)
-        )
-        if selected_tolerance <= 0.0:
-            return _rollback(
-                LayerCurvingStatus.UNRESOLVED_SOURCE_MAP,
-                construction,
-                "Adaptive implicit fidelity requires a positive physical tolerance.",
-                implicit_root_chart_witness=implicit_root_witness,
-            )
-        return _curve_adaptive_implicit_layer_core(
-            construction,
-            layers,
-            adaptive_source,
-            implicit_root_witness,
-            policy,
-            selected_frame,
-            selected_tolerance,
-            maximum_normal_deviation,
-            _embedding_proofs,
-        )
-    if not isinstance(source_surface_charts, SurfaceSourceCharts):
-        raise TypeError("source_surface_charts must be SurfaceSourceCharts or None.")
-    if (
-        fidelity_source is not None
-        or implicit_root_witness is not None
-        or frame_id is not None
-    ):
-        raise ValueError(
-            "Parametric source charts cannot be combined with implicit root operands."
-        )
     candidate: CellGeometrySpec | None = None
     witness: SourceBoundaryChartWitness | None = None
     projection_trace: LayerCurvingProjectionTrace | None = None
@@ -2854,6 +2762,167 @@ def curve_layer_core_construction(
         projection_trace=projection_trace,
         chart_witness=witness,
         source_fidelity=fidelity,
+    )
+
+
+def curve_layer_core_construction(
+    construction: LayerCoreConstruction,
+    layers: BoundaryLayerMesh,
+    source_surface_charts: SurfaceSourceCharts | None,
+    /,
+    *,
+    policy: HighOrderCurvingPolicy,
+    fidelity_tolerance: float | None = None,
+    maximum_normal_deviation: float | None = None,
+    fidelity_source: SourceBoundaryQuery | None = None,
+    implicit_root_witness: SourceBoundaryChartWitness | None = None,
+    mapped_chart_witness: SourceBoundaryChartWitness | None = None,
+    frame_id: str | None = None,
+    _embedding_proofs: list[ValidatedGlobalEmbedding] | None = None,
+) -> LayerCurvingConstructionResult:
+    """Build and certify a full mixed-cell high-order layer/core coordinate map.
+
+    Parametric sources evaluate exact retained root charts at every source-wall
+    face DOF and retain source/column ancestry without point-projection traces.
+    Adaptive implicit sources retain exact root-cell/edge identity and certified root
+    lifts. Mapped-reference sources evaluate their exact original root-cell map and
+    chart derivatives.
+    Every route certifies the complete mixed-cell map, source fidelity, validity,
+    and global embedding without treating mapped sources as projection queries.
+    """
+    if not isinstance(construction, LayerCoreConstruction):
+        raise TypeError("construction must be LayerCoreConstruction.")
+    if not isinstance(layers, BoundaryLayerMesh):
+        raise TypeError("layers must be BoundaryLayerMesh.")
+    if not isinstance(policy, HighOrderCurvingPolicy):
+        raise TypeError("policy must be HighOrderCurvingPolicy.")
+    if policy.relaxation_rounds != 0:
+        raise ValueError("Exact source-bound layer maps do not admit relaxation rounds.")
+    if policy.degree < 2:
+        raise ValueError("Layer curving requires geometry degree two or higher.")
+    if fidelity_tolerance is not None and (
+        not np.isfinite(float(fidelity_tolerance)) or float(fidelity_tolerance) < 0.0
+    ):
+        raise ValueError("fidelity_tolerance must be None or finite and nonnegative.")
+    if maximum_normal_deviation is not None and (
+        not np.isfinite(float(maximum_normal_deviation))
+        or not 0.0 <= float(maximum_normal_deviation) <= np.pi
+    ):
+        raise ValueError("maximum_normal_deviation must be None or radians in [0, pi].")
+    if source_surface_charts is None and isinstance(
+        fidelity_source, MappedReferenceBoundarySource
+    ):
+        if mapped_chart_witness is None or implicit_root_witness is not None:
+            return _rollback(
+                LayerCurvingStatus.UNRESOLVED_SOURCE_MAP,
+                construction,
+                "Mapped high-order layer curving requires its exact target-local source chart witness.",
+                chart_witness=mapped_chart_witness,
+            )
+        selected_frame = frame_id or fidelity_source.coordinate_contract.spatial_id
+        if selected_frame != fidelity_source.coordinate_contract.spatial_id:
+            return _rollback(
+                LayerCurvingStatus.UNRESOLVED_SOURCE_MAP,
+                construction,
+                "Mapped layer source and exact target map use different physical frames.",
+                chart_witness=mapped_chart_witness,
+            )
+        # Zero tolerance certifies exactly: the exact target/root chart
+        # difference must vanish identically, which holds when the layer map is
+        # an exact restriction of the root map; otherwise fidelity rolls back.
+        selected_tolerance = (
+            policy.residual_tolerance
+            if fidelity_tolerance is None
+            else float(fidelity_tolerance)
+        )
+        return _curve_mapped_layer_core(
+            construction,
+            layers,
+            fidelity_source,
+            mapped_chart_witness,
+            policy,
+            selected_frame,
+            selected_tolerance,
+            maximum_normal_deviation,
+            _embedding_proofs,
+        )
+    if source_surface_charts is None:
+        if mapped_chart_witness is not None:
+            return _rollback(
+                LayerCurvingStatus.UNRESOLVED_SOURCE_MAP,
+                construction,
+                "Mapped source chart witness requires MappedReferenceBoundarySource authority.",
+                chart_witness=mapped_chart_witness,
+            )
+        if fidelity_source is None or implicit_root_witness is None:
+            return _rollback(
+                LayerCurvingStatus.UNRESOLVED_SOURCE_MAP,
+                construction,
+                "High-order curving has no exact source-reference map and continuous source-fidelity witness.",
+                implicit_root_chart_witness=implicit_root_witness,
+            )
+        if not isinstance(fidelity_source, SourceBoundaryProjectionQuery):
+            raise TypeError(
+                "fidelity_source must implement SourceBoundaryProjectionQuery."
+            )
+        try:
+            adaptive_source = _adaptive_implicit_source_query(fidelity_source)
+        except TypeError as error:
+            return _rollback(
+                LayerCurvingStatus.UNRESOLVED_SOURCE_MAP,
+                construction,
+                str(error),
+                implicit_root_chart_witness=implicit_root_witness,
+            )
+        selected_frame = frame_id or adaptive_source.frame_id
+        if not selected_frame or selected_frame != adaptive_source.frame_id:
+            return _rollback(
+                LayerCurvingStatus.UNRESOLVED_SOURCE_MAP,
+                construction,
+                "Adaptive implicit curving requires the exact source-bound spatial frame.",
+                implicit_root_chart_witness=implicit_root_witness,
+            )
+        selected_tolerance = (
+            policy.residual_tolerance
+            if fidelity_tolerance is None
+            else float(fidelity_tolerance)
+        )
+        if selected_tolerance <= 0.0:
+            return _rollback(
+                LayerCurvingStatus.UNRESOLVED_SOURCE_MAP,
+                construction,
+                "Adaptive implicit fidelity requires a positive physical tolerance.",
+                implicit_root_chart_witness=implicit_root_witness,
+            )
+        return _curve_adaptive_implicit_layer_core(
+            construction,
+            layers,
+            adaptive_source,
+            implicit_root_witness,
+            policy,
+            selected_frame,
+            selected_tolerance,
+            maximum_normal_deviation,
+            _embedding_proofs,
+        )
+    if not isinstance(source_surface_charts, SurfaceSourceCharts):
+        raise TypeError("source_surface_charts must be SurfaceSourceCharts or None.")
+    if (
+        fidelity_source is not None
+        or implicit_root_witness is not None
+        or frame_id is not None
+    ):
+        raise ValueError(
+            "Parametric source charts cannot be combined with implicit root operands."
+        )
+    return _curve_parametric_layer_core(
+        construction,
+        layers,
+        source_surface_charts,
+        policy,
+        fidelity_tolerance,
+        maximum_normal_deviation,
+        _embedding_proofs,
     )
 
 
@@ -3745,6 +3814,113 @@ def _renew_mapped_layer_source_evidence(
     )
 
 
+def _renew_implicit_root_trace(
+    source_evidence: LayerCurvingSourceEvidence,
+    target_mesh: CellMesh,
+    target_geometry: CellGeometrySpec,
+    target_chart_witness: SourceBoundaryChartWitness,
+    implicit_records: list[_ImplicitNodeRecord],
+    elements: tuple[CellGeometryElement, ...],
+    routes: tuple[Array, ...],
+    coordinates: Array,
+) -> tuple[LayerCurvingImplicitRootTrace, str, tuple[ImplicitRootChartEvidence, ...]]:
+    if not isinstance(source_evidence.source_query, SourceBoundaryProjectionQuery):
+        raise ValueError(
+            "Implicit source transition requires its native projection query."
+        )
+    adaptive_source = _adaptive_implicit_source_query(source_evidence.source_query)
+    root_map = prepare_adaptive_implicit_root_charts(
+        target_mesh,
+        target_geometry,
+        adaptive_source,
+        target_chart_witness,
+        frame_id=source_evidence.frame_id,
+        tolerance=source_evidence.fidelity.tolerance,
+        maximum_normal_deviation=source_evidence.fidelity.maximum_normal_deviation,
+    )
+    if root_map.status != "certified" or root_map.witness_id is None:
+        details = tuple(
+            item.detail for item in root_map.chart_evidence if item.status != "certified"
+        )
+        raise ValueError(
+            "; ".join(details)
+            or "Transitioned adaptive implicit root charts are unresolved."
+        )
+    implicit_chart_evidence = tuple(root_map.chart_evidence)
+    node_rows: list[int] = []
+    cell_ids: list[int] = []
+    local_dofs: list[int] = []
+    chart_rows: list[int] = []
+    reference_points: list[tuple[ExactScalar, ExactScalar, ExactScalar]] = []
+    target_points: list[np.ndarray] = []
+    source_points: list[np.ndarray] = []
+    displacement: list[float] = []
+    root_errors: list[float] = []
+    source_cell_keys: list[tuple[int, ...]] = []
+    root_edges: list[tuple[tuple[tuple[int, ...], tuple[int, ...]], ...]] = []
+    statuses: list[str] = []
+    row_faces: list[_SourceFace] = []
+    for (
+        geometry_row,
+        cell_id,
+        local_dof,
+        chart_row,
+        face,
+        reference,
+    ) in implicit_records:
+        point = root_map.project_target(chart_row, reference)
+        node_rows.append(geometry_row)
+        cell_ids.append(cell_id)
+        local_dofs.append(local_dof)
+        chart_rows.append(chart_row)
+        reference_points.append(reference)
+        target_point = (
+            np.asarray(coordinates[geometry_row], dtype=np.float64)
+            if geometry_row >= 0
+            else _evaluate_cell_geometry_point(
+                elements,
+                routes,
+                coordinates,
+                target_geometry.exact_coordinate_bank,
+                face.target_block_row,
+                face.target_cell_row,
+                reference,
+            )
+        )
+        target_points.append(target_point)
+        source_points.append(np.asarray(point.point, dtype=np.float64))
+        displacement.append(point.displacement_upper)
+        root_errors.append(point.root_error)
+        source_cell_keys.append(point.source_cell_key)
+        root_edges.append(point.root_edge_keys)
+        statuses.append(point.status)
+        row_faces.append(face)
+    implicit_root_trace = LayerCurvingImplicitRootTrace(
+        source_evidence.source_id,
+        source_evidence.source_revision,
+        source_evidence.frame_id,
+        root_map.witness_id,
+        target_chart_witness.witness_id,
+        np.asarray(node_rows, dtype=np.int64),
+        np.asarray(cell_ids, dtype=np.int64),
+        np.asarray(local_dofs, dtype=np.int32),
+        np.asarray(chart_rows, dtype=np.int64),
+        tuple(reference_points),
+        np.asarray(target_points, dtype=np.float64),
+        np.asarray(source_points, dtype=np.float64),
+        np.asarray(displacement, dtype=np.float64),
+        np.asarray(root_errors, dtype=np.float64),
+        tuple(source_cell_keys),
+        tuple(root_edges),
+        tuple(statuses),
+        implicit_chart_evidence,
+        _column_identity_for_faces(tuple(row_faces)),
+    )
+    if not implicit_root_trace.resolved:
+        raise ValueError("Transitioned adaptive implicit root trace is unresolved.")
+    return implicit_root_trace, root_map.witness_id, implicit_chart_evidence
+
+
 def renew_layer_curving_source_evidence(
     source_evidence: LayerCurvingSourceEvidence,
     source_mesh: CellMesh,
@@ -3892,103 +4068,18 @@ def renew_layer_curving_source_evidence(
     else:
         if implicit_root_chart_witness is None or implicit_root_vertices is None:
             raise ValueError("Implicit transition lost source-wall root chart authority.")
-        if not isinstance(source_evidence.source_query, SourceBoundaryProjectionQuery):
-            raise ValueError(
-                "Implicit source transition requires its native projection query."
+        implicit_root_trace, implicit_map_witness_id, implicit_chart_evidence = (
+            _renew_implicit_root_trace(
+                source_evidence,
+                target_mesh,
+                target_geometry,
+                target_chart_witness,
+                implicit_records,
+                elements,
+                routes,
+                coordinates,
             )
-        adaptive_source = _adaptive_implicit_source_query(source_evidence.source_query)
-        root_map = prepare_adaptive_implicit_root_charts(
-            target_mesh,
-            target_geometry,
-            adaptive_source,
-            target_chart_witness,
-            frame_id=source_evidence.frame_id,
-            tolerance=source_evidence.fidelity.tolerance,
-            maximum_normal_deviation=source_evidence.fidelity.maximum_normal_deviation,
         )
-        if root_map.status != "certified" or root_map.witness_id is None:
-            details = tuple(
-                item.detail
-                for item in root_map.chart_evidence
-                if item.status != "certified"
-            )
-            raise ValueError(
-                "; ".join(details)
-                or "Transitioned adaptive implicit root charts are unresolved."
-            )
-        implicit_chart_evidence = tuple(root_map.chart_evidence)
-        node_rows: list[int] = []
-        cell_ids: list[int] = []
-        local_dofs: list[int] = []
-        chart_rows: list[int] = []
-        reference_points: list[tuple[ExactScalar, ExactScalar, ExactScalar]] = []
-        target_points: list[np.ndarray] = []
-        source_points: list[np.ndarray] = []
-        displacement: list[float] = []
-        root_errors: list[float] = []
-        source_cell_keys: list[tuple[int, ...]] = []
-        root_edges: list[tuple[tuple[tuple[int, ...], tuple[int, ...]], ...]] = []
-        statuses: list[str] = []
-        row_faces: list[_SourceFace] = []
-        for (
-            geometry_row,
-            cell_id,
-            local_dof,
-            chart_row,
-            face,
-            reference,
-        ) in implicit_records:
-            point = root_map.project_target(chart_row, reference)
-            node_rows.append(geometry_row)
-            cell_ids.append(cell_id)
-            local_dofs.append(local_dof)
-            chart_rows.append(chart_row)
-            reference_points.append(reference)
-            target_point = (
-                np.asarray(coordinates[geometry_row], dtype=np.float64)
-                if geometry_row >= 0
-                else _evaluate_cell_geometry_point(
-                    elements,
-                    routes,
-                    coordinates,
-                    target_geometry.exact_coordinate_bank,
-                    face.target_block_row,
-                    face.target_cell_row,
-                    reference,
-                )
-            )
-            target_points.append(target_point)
-            source_points.append(np.asarray(point.point, dtype=np.float64))
-            displacement.append(point.displacement_upper)
-            root_errors.append(point.root_error)
-            source_cell_keys.append(point.source_cell_key)
-            root_edges.append(point.root_edge_keys)
-            statuses.append(point.status)
-            row_faces.append(face)
-        implicit_root_trace = LayerCurvingImplicitRootTrace(
-            source_evidence.source_id,
-            source_evidence.source_revision,
-            source_evidence.frame_id,
-            root_map.witness_id,
-            target_chart_witness.witness_id,
-            np.asarray(node_rows, dtype=np.int64),
-            np.asarray(cell_ids, dtype=np.int64),
-            np.asarray(local_dofs, dtype=np.int32),
-            np.asarray(chart_rows, dtype=np.int64),
-            tuple(reference_points),
-            np.asarray(target_points, dtype=np.float64),
-            np.asarray(source_points, dtype=np.float64),
-            np.asarray(displacement, dtype=np.float64),
-            np.asarray(root_errors, dtype=np.float64),
-            tuple(source_cell_keys),
-            tuple(root_edges),
-            tuple(statuses),
-            implicit_chart_evidence,
-            _column_identity_for_faces(tuple(row_faces)),
-        )
-        if not implicit_root_trace.resolved:
-            raise ValueError("Transitioned adaptive implicit root trace is unresolved.")
-        implicit_map_witness_id = root_map.witness_id
     fidelity = certify_source_fidelity(
         target_mesh,
         target_geometry,

@@ -11,6 +11,7 @@ import ast
 import csv
 import json
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -91,18 +92,7 @@ def _broadcast(node: ast.expr, /) -> tuple[str, tuple[int, ...]] | None:
 def scan_source(source: str, path: str, /) -> list[Finding]:
     """Scan one source without importing it; paths are repository-relative POSIX paths."""
     tree = ast.parse(source, filename=path)
-    aliases: dict[str, str] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                aliases[alias.asname or alias.name.split(".")[0]] = (
-                    alias.name if alias.asname else alias.name.split(".")[0]
-                )
-        elif isinstance(node, ast.ImportFrom):
-            for alias in node.names:
-                aliases[alias.asname or alias.name] = (
-                    f"{node.module or ''}.{alias.name}".lstrip(".")
-                )
+    aliases = _source_import_aliases(tree)
     findings: list[Finding] = []
     payload_path = any(
         part in path
@@ -116,89 +106,14 @@ def scan_source(source: str, path: str, /) -> list[Finding]:
             "_execution_workset",
         )
     )
-    parents = {
-        child: parent
-        for parent in ast.walk(tree)
-        for child in ast.iter_child_nodes(parent)
-    }
-    owners: dict[ast.AST, ast.AST] = {}
-
-    def owner(node: ast.AST) -> ast.AST:
-        trail: list[ast.AST] = []
-        resolved: ast.AST = tree
-        while node in parents:
-            if node in owners:
-                resolved = owners[node]
-                break
-            trail.append(node)
-            node = parents[node]
-            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-                resolved = node
-                break
-        for child in trail:
-            owners[child] = resolved
-        return resolved
-
-    loads: dict[tuple[ast.AST, str], list[ast.AST]] = {}
-    scans: dict[tuple[ast.AST, str], int] = {}
-    for child in ast.walk(tree):
-        if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load):
-            loads.setdefault((owner(child), child.id), []).append(parents[child])
-        scan_target, scan_value = _assigned(child)
-        if (
-            isinstance(scan_target, ast.Tuple)
-            and len(scan_target.elts) == 2
-            and isinstance(scan_target.elts[1], ast.Name)
-            and isinstance(scan_value, ast.Call)
-            and _name(scan_value.func, aliases) in {"jax.lax.scan", "lax.scan"}
-        ):
-            scans[owner(child), scan_target.elts[1].id] = scan_value.lineno
-
-    def consumers(node: ast.AST) -> list[ast.AST]:
-        parent = parents.get(node)
-        target, value = _assigned(parent) if parent is not None else (None, None)
-        if value is node and isinstance(target, ast.Name):
-            return loads.get((owner(node), target.id), [])
-        return [parent] if parent is not None else []
+    usage = _UsageIndex(tree, aliases)
+    parents, scans, owner = usage.parents, usage.scans, usage.owner
 
     def reduced(node: ast.AST, derivative: bool) -> bool:
-        uses = consumers(node)
-        if not uses:
-            return False
-
-        def accepted(use: ast.AST) -> bool:
-            if (
-                derivative
-                and isinstance(use, ast.BinOp)
-                and isinstance(use.op, ast.MatMult)
-            ):
-                return True
-            if derivative and isinstance(use, ast.Subscript):
-                items = (
-                    use.slice.elts if isinstance(use.slice, ast.Tuple) else [use.slice]
-                )
-                return any(
-                    isinstance(item, ast.Constant) and isinstance(item.value, int)
-                    for item in items
-                )
-            if isinstance(use, ast.Attribute):
-                use = parents.get(use, use)
-            if isinstance(use, ast.Call):
-                tail = _name(use.func, aliases).rsplit(".", 1)[-1]
-                if derivative and tail in {"einsum", "contract"}:
-                    return bool(
-                        use.args
-                        and isinstance(use.args[0], ast.Constant)
-                        and use.args[0].value in {"ij,j->i", "ij,i->j", "ij,j", "ij,i"}
-                    )
-                return tail in (
-                    {"dot", "vdot", "diag", "diagonal", "trace"}
-                    if derivative
-                    else _REDUCTIONS
-                )
-            return False
-
-        return all(accepted(use) for use in uses)
+        uses = usage.consumers(node)
+        return bool(uses) and all(
+            _is_reduced_consumer(use, derivative, parents, aliases) for use in uses
+        )
 
     def add(node: ast.AST, scope: tuple[str, ...], rule: str, detail: str) -> None:
         if not isinstance(node, ast.expr | ast.stmt):
@@ -215,198 +130,368 @@ def scan_source(source: str, path: str, /) -> list[Finding]:
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
             scope = (*scope, node.name)
             bindings = {}
-        target, value = _assigned(node)
-        if isinstance(target, ast.Name) and value is not None:
-            bindings[target.id] = value
-            array_dictionary = (
-                isinstance(node, ast.AnnAssign)
-                and (
-                    isinstance(value, ast.Dict)
-                    and not value.keys
-                    or isinstance(value, ast.Call)
-                    and not value.args
-                    and not value.keywords
-                )
-                and any(
-                    isinstance(part, ast.Name)
-                    and "Array" in part.id
-                    or isinstance(part, ast.Attribute)
-                    and part.attr in {"ndarray", "Array"}
-                    for part in ast.walk(node.annotation)
-                )
-            )
-            if (
-                not scope
-                and ("cache" in target.id.lower() or array_dictionary)
-                and (
-                    isinstance(value, ast.Dict)
-                    or isinstance(value, ast.Call)
-                    and _name(value.func, aliases) in {"dict", "typing.Dict"}
-                )
-            ):
-                add(
-                    node,
-                    (target.id,),
-                    "array-cache",
-                    "module-level dictionary cache requires payload/ownership review",
-                )
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and len(scope) == 1:
-            for decorator in node.decorator_list:
-                head = decorator.func if isinstance(decorator, ast.Call) else decorator
-                name = _name(head, aliases)
-                if name in {
-                    "cache",
-                    "functools.cache",
-                    "lru_cache",
-                    "functools.lru_cache",
-                }:
-                    add(decorator, scope, "array-cache", ast.unparse(decorator))
+        _scan_scope_caches(node, scope, bindings, aliases, add)
         if isinstance(node, ast.Call):
             name = _name(node.func, aliases)
             tail = name.rsplit(".", 1)[-1]
-            if (
-                tail == "solve"
-                and (
-                    any(_eye(arg, bindings, aliases) for arg in node.args[1:])
-                    or any(
-                        keyword.arg in {"b", "rhs"}
-                        and _eye(keyword.value, bindings, aliases)
-                        for keyword in node.keywords
-                    )
-                )
-                or name
-                in {
-                    "numpy.linalg.inv",
-                    "np.linalg.inv",
-                    "jax.numpy.linalg.inv",
-                    "jnp.linalg.inv",
-                }
-            ) and reduced(node, True):
-                add(node, scope, "inverse-by-identity", ast.unparse(node.func))
-            mapped = _expanded(node.func, bindings)
-            if (
-                isinstance(mapped, ast.Call)
-                and _name(mapped.func, aliases).rsplit(".", 1)[-1] == "vmap"
-                and any(_eye(arg, bindings, aliases) for arg in node.args)
-                and reduced(node, True)
-            ):
-                add(node, scope, "vmap-identity", "mapped action over a dense identity")
-            if name in {"jax.jacfwd", "jax.jacrev", "jax.hessian", "jax.jacobian"}:
-                materialized = parents.get(node)
-                if (
-                    isinstance(materialized, ast.Call)
-                    and materialized.func is node
-                    and reduced(materialized, True)
-                ):
-                    add(node, scope, "dense-derivative", name)
-            if tail == "tobytes" and payload_path:
-                add(node, scope, "payload-tobytes", ast.unparse(node.func))
-            if tail == "read_bytes" and payload_path:
-                add(node, scope, "payload-read-bytes", ast.unparse(node.func))
-            if tail == "getvalue" and payload_path:
-                add(node, scope, "whole-buffer", ast.unparse(node.func))
-            if (
-                tail == "tolist"
-                and payload_path
-                and any(
-                    word in ".".join(scope).lower()
-                    for word in (
-                        "identity",
-                        "fingerprint",
-                        "digest",
-                        "payload",
-                        "canonical",
-                    )
-                )
-            ):
-                add(node, scope, "identity-tolist", ast.unparse(node.func))
-            if tail in _REDUCTIONS:
-                operands = list(node.args)
-                if isinstance(node.func, ast.Attribute):
-                    operands.append(node.func.value)
-                for operand in operands:
-                    expanded = _expanded(operand, bindings)
-                    if (
-                        isinstance(expanded, ast.Subscript)
-                        and isinstance(expanded.value, ast.Call)
-                        and _name(expanded.value.func, aliases)
-                        in {"jax.lax.scan", "lax.scan"}
-                    ):
-                        add(node, scope, "scan-reduce", "scan output immediately reduced")
-                    if (
-                        isinstance(operand, ast.Name)
-                        and scans.get((owner(node), operand.id), node.lineno)
-                        < node.lineno
-                    ):
-                        add(
-                            node,
-                            scope,
-                            "scan-reduce",
-                            f"scan output {operand.id} reduced",
-                        )
-                if payload_path and tail == "sum":
-                    ancestor: ast.AST | None = parents.get(node)
-                    while ancestor is not None and not isinstance(
-                        ancestor, ast.FunctionDef | ast.AsyncFunctionDef
-                    ):
-                        if isinstance(ancestor, ast.For | ast.AsyncFor | ast.While):
-                            if any(
-                                isinstance(child, ast.Subscript)
-                                and isinstance(child.slice, ast.Slice)
-                                and child.slice.lower is None
-                                and isinstance(child.slice.upper, ast.Name)
-                                for argument in node.args
-                                for child in ast.walk(argument)
-                            ):
-                                add(
-                                    node,
-                                    scope,
-                                    "quadratic-prefix",
-                                    "prefix sum recomputed inside a loop",
-                                )
-                            break
-                        ancestor = parents.get(ancestor)
-            if tail in {"nonzero", "argwhere", "csr_matrix", "coo_matrix", "csc_matrix"}:
-                operands = list(node.args)
-                if isinstance(node.func, ast.Attribute):
-                    operands.append(node.func.value)
-                for operand in operands:
-                    expanded = _expanded(operand, bindings)
-                    if (
-                        isinstance(expanded, ast.Call)
-                        and _name(expanded.func, aliases) in {"np.zeros", "numpy.zeros"}
-                        and expanded.args
-                        and isinstance(expanded.args[0], ast.Tuple)
-                        and len(expanded.args[0].elts) == 2
-                    ):
-                        add(
-                            node,
-                            scope,
-                            "dense-zero-sparse",
-                            "dense two-axis zero allocation followed by sparse extraction",
-                        )
-                        break
-        if isinstance(node, ast.BinOp | ast.Compare):
-            operands = (
-                [node.left, node.right]
-                if isinstance(node, ast.BinOp)
-                else [node.left, *node.comparators]
+            _scan_derivative_call(
+                node, name, tail, scope, bindings, aliases, parents, reduced, add
             )
-            if len(operands) == 2:
-                left, right = (_broadcast(operand) for operand in operands)
-                if (
-                    left is not None
-                    and right is not None
-                    and left[0] == right[0]
-                    and left[1] != right[1]
-                    and reduced(node, False)
-                ):
-                    add(node, scope, "pairwise-broadcast", ast.unparse(node))
+            if payload_path:
+                _scan_payload_call(node, tail, scope, add)
+            if tail in _REDUCTIONS:
+                _scan_reduction(
+                    node,
+                    tail,
+                    scope,
+                    bindings,
+                    aliases,
+                    parents,
+                    scans,
+                    owner,
+                    payload_path,
+                    add,
+                )
+            if tail in {"nonzero", "argwhere", "csr_matrix", "coo_matrix", "csc_matrix"}:
+                _scan_sparse_extraction(node, scope, bindings, aliases, add)
+        if isinstance(node, ast.BinOp | ast.Compare):
+            _scan_pairwise_broadcast(node, scope, reduced, add)
         for child in ast.iter_child_nodes(node):
             visit(child, scope, bindings)
 
     visit(tree, (), {})
     return sorted(set(findings))
+
+
+def _source_import_aliases(tree: ast.AST) -> dict[str, str]:
+    aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                aliases[alias.asname or alias.name.split(".")[0]] = (
+                    alias.name if alias.asname else alias.name.split(".")[0]
+                )
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                aliases[alias.asname or alias.name] = (
+                    f"{node.module or ''}.{alias.name}".lstrip(".")
+                )
+    return aliases
+
+
+class _UsageIndex:
+    def __init__(self, tree: ast.AST, aliases: dict[str, str]) -> None:
+        self.tree = tree
+        self.parents = {
+            child: parent
+            for parent in ast.walk(tree)
+            for child in ast.iter_child_nodes(parent)
+        }
+        self.owners: dict[ast.AST, ast.AST] = {}
+        self.loads: dict[tuple[ast.AST, str], list[ast.AST]] = {}
+        self.scans: dict[tuple[ast.AST, str], int] = {}
+        for child in ast.walk(tree):
+            if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load):
+                self.loads.setdefault((self.owner(child), child.id), []).append(
+                    self.parents[child]
+                )
+            scan_target, scan_value = _assigned(child)
+            if (
+                isinstance(scan_target, ast.Tuple)
+                and len(scan_target.elts) == 2
+                and isinstance(scan_target.elts[1], ast.Name)
+                and isinstance(scan_value, ast.Call)
+                and _name(scan_value.func, aliases) in {"jax.lax.scan", "lax.scan"}
+            ):
+                self.scans[self.owner(child), scan_target.elts[1].id] = scan_value.lineno
+
+    def owner(self, node: ast.AST) -> ast.AST:
+        trail: list[ast.AST] = []
+        resolved: ast.AST = self.tree
+        while node in self.parents:
+            if node in self.owners:
+                resolved = self.owners[node]
+                break
+            trail.append(node)
+            node = self.parents[node]
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                resolved = node
+                break
+        for child in trail:
+            self.owners[child] = resolved
+        return resolved
+
+    def consumers(self, node: ast.AST) -> list[ast.AST]:
+        parent = self.parents.get(node)
+        target, value = _assigned(parent) if parent is not None else (None, None)
+        if value is node and isinstance(target, ast.Name):
+            return self.loads.get((self.owner(node), target.id), [])
+        return [parent] if parent is not None else []
+
+
+def _is_reduced_consumer(
+    use: ast.AST,
+    derivative: bool,
+    parents: dict[ast.AST, ast.AST],
+    aliases: dict[str, str],
+) -> bool:
+    if derivative and isinstance(use, ast.BinOp) and isinstance(use.op, ast.MatMult):
+        return True
+    if derivative and isinstance(use, ast.Subscript):
+        items = use.slice.elts if isinstance(use.slice, ast.Tuple) else [use.slice]
+        return any(
+            isinstance(item, ast.Constant) and isinstance(item.value, int)
+            for item in items
+        )
+    if isinstance(use, ast.Attribute):
+        use = parents.get(use, use)
+    if isinstance(use, ast.Call):
+        tail = _name(use.func, aliases).rsplit(".", 1)[-1]
+        if derivative and tail in {"einsum", "contract"}:
+            return bool(
+                use.args
+                and isinstance(use.args[0], ast.Constant)
+                and use.args[0].value in {"ij,j->i", "ij,i->j", "ij,j", "ij,i"}
+            )
+        return tail in (
+            {"dot", "vdot", "diag", "diagonal", "trace"} if derivative else _REDUCTIONS
+        )
+    return False
+
+
+type _FindingSink = Callable[[ast.AST, tuple[str, ...], str, str], None]
+
+
+def _scan_scope_caches(
+    node: ast.AST,
+    scope: tuple[str, ...],
+    bindings: dict[str, ast.expr],
+    aliases: dict[str, str],
+    add: _FindingSink,
+) -> None:
+    target, value = _assigned(node)
+    if isinstance(target, ast.Name) and value is not None:
+        bindings[target.id] = value
+        array_dictionary = (
+            isinstance(node, ast.AnnAssign)
+            and (
+                isinstance(value, ast.Dict)
+                and not value.keys
+                or isinstance(value, ast.Call)
+                and not value.args
+                and not value.keywords
+            )
+            and any(
+                isinstance(part, ast.Name)
+                and "Array" in part.id
+                or isinstance(part, ast.Attribute)
+                and part.attr in {"ndarray", "Array"}
+                for part in ast.walk(node.annotation)
+            )
+        )
+        if (
+            not scope
+            and ("cache" in target.id.lower() or array_dictionary)
+            and (
+                isinstance(value, ast.Dict)
+                or isinstance(value, ast.Call)
+                and _name(value.func, aliases) in {"dict", "typing.Dict"}
+            )
+        ):
+            add(
+                node,
+                (target.id,),
+                "array-cache",
+                "module-level dictionary cache requires payload/ownership review",
+            )
+    if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and len(scope) == 1:
+        for decorator in node.decorator_list:
+            head = decorator.func if isinstance(decorator, ast.Call) else decorator
+            name = _name(head, aliases)
+            if name in {
+                "cache",
+                "functools.cache",
+                "lru_cache",
+                "functools.lru_cache",
+            }:
+                add(decorator, scope, "array-cache", ast.unparse(decorator))
+
+
+def _scan_derivative_call(
+    node: ast.Call,
+    name: str,
+    tail: str,
+    scope: tuple[str, ...],
+    bindings: dict[str, ast.expr],
+    aliases: dict[str, str],
+    parents: dict[ast.AST, ast.AST],
+    reduced: Callable[[ast.AST, bool], bool],
+    add: _FindingSink,
+) -> None:
+    if (
+        tail == "solve"
+        and (
+            any(_eye(arg, bindings, aliases) for arg in node.args[1:])
+            or any(
+                keyword.arg in {"b", "rhs"} and _eye(keyword.value, bindings, aliases)
+                for keyword in node.keywords
+            )
+        )
+        or name
+        in {
+            "numpy.linalg.inv",
+            "np.linalg.inv",
+            "jax.numpy.linalg.inv",
+            "jnp.linalg.inv",
+        }
+    ) and reduced(node, True):
+        add(node, scope, "inverse-by-identity", ast.unparse(node.func))
+    mapped = _expanded(node.func, bindings)
+    if (
+        isinstance(mapped, ast.Call)
+        and _name(mapped.func, aliases).rsplit(".", 1)[-1] == "vmap"
+        and any(_eye(arg, bindings, aliases) for arg in node.args)
+        and reduced(node, True)
+    ):
+        add(node, scope, "vmap-identity", "mapped action over a dense identity")
+    if name in {"jax.jacfwd", "jax.jacrev", "jax.hessian", "jax.jacobian"}:
+        materialized = parents.get(node)
+        if (
+            isinstance(materialized, ast.Call)
+            and materialized.func is node
+            and reduced(materialized, True)
+        ):
+            add(node, scope, "dense-derivative", name)
+
+
+def _scan_payload_call(
+    node: ast.Call, tail: str, scope: tuple[str, ...], add: _FindingSink
+) -> None:
+    if tail == "tobytes":
+        add(node, scope, "payload-tobytes", ast.unparse(node.func))
+    if tail == "read_bytes":
+        add(node, scope, "payload-read-bytes", ast.unparse(node.func))
+    if tail == "getvalue":
+        add(node, scope, "whole-buffer", ast.unparse(node.func))
+    if tail == "tolist" and any(
+        word in ".".join(scope).lower()
+        for word in (
+            "identity",
+            "fingerprint",
+            "digest",
+            "payload",
+            "canonical",
+        )
+    ):
+        add(node, scope, "identity-tolist", ast.unparse(node.func))
+
+
+def _scan_reduction(
+    node: ast.Call,
+    tail: str,
+    scope: tuple[str, ...],
+    bindings: dict[str, ast.expr],
+    aliases: dict[str, str],
+    parents: dict[ast.AST, ast.AST],
+    scans: dict[tuple[ast.AST, str], int],
+    owner: Callable[[ast.AST], ast.AST],
+    payload_path: bool,
+    add: _FindingSink,
+) -> None:
+    operands = list(node.args)
+    if isinstance(node.func, ast.Attribute):
+        operands.append(node.func.value)
+    for operand in operands:
+        expanded = _expanded(operand, bindings)
+        if (
+            isinstance(expanded, ast.Subscript)
+            and isinstance(expanded.value, ast.Call)
+            and _name(expanded.value.func, aliases) in {"jax.lax.scan", "lax.scan"}
+        ):
+            add(node, scope, "scan-reduce", "scan output immediately reduced")
+        if (
+            isinstance(operand, ast.Name)
+            and scans.get((owner(node), operand.id), node.lineno) < node.lineno
+        ):
+            add(
+                node,
+                scope,
+                "scan-reduce",
+                f"scan output {operand.id} reduced",
+            )
+    if payload_path and tail == "sum":
+        ancestor: ast.AST | None = parents.get(node)
+        while ancestor is not None and not isinstance(
+            ancestor, ast.FunctionDef | ast.AsyncFunctionDef
+        ):
+            if isinstance(ancestor, ast.For | ast.AsyncFor | ast.While):
+                if any(
+                    isinstance(child, ast.Subscript)
+                    and isinstance(child.slice, ast.Slice)
+                    and child.slice.lower is None
+                    and isinstance(child.slice.upper, ast.Name)
+                    for argument in node.args
+                    for child in ast.walk(argument)
+                ):
+                    add(
+                        node,
+                        scope,
+                        "quadratic-prefix",
+                        "prefix sum recomputed inside a loop",
+                    )
+                break
+            ancestor = parents.get(ancestor)
+
+
+def _scan_sparse_extraction(
+    node: ast.Call,
+    scope: tuple[str, ...],
+    bindings: dict[str, ast.expr],
+    aliases: dict[str, str],
+    add: _FindingSink,
+) -> None:
+    operands = list(node.args)
+    if isinstance(node.func, ast.Attribute):
+        operands.append(node.func.value)
+    for operand in operands:
+        expanded = _expanded(operand, bindings)
+        if (
+            isinstance(expanded, ast.Call)
+            and _name(expanded.func, aliases) in {"np.zeros", "numpy.zeros"}
+            and expanded.args
+            and isinstance(expanded.args[0], ast.Tuple)
+            and len(expanded.args[0].elts) == 2
+        ):
+            add(
+                node,
+                scope,
+                "dense-zero-sparse",
+                "dense two-axis zero allocation followed by sparse extraction",
+            )
+            break
+
+
+def _scan_pairwise_broadcast(
+    node: ast.BinOp | ast.Compare,
+    scope: tuple[str, ...],
+    reduced: Callable[[ast.AST, bool], bool],
+    add: _FindingSink,
+) -> None:
+    operands = (
+        [node.left, node.right]
+        if isinstance(node, ast.BinOp)
+        else [node.left, *node.comparators]
+    )
+    if len(operands) == 2:
+        left, right = (_broadcast(operand) for operand in operands)
+        if (
+            left is not None
+            and right is not None
+            and left[0] == right[0]
+            and left[1] != right[1]
+            and reduced(node, False)
+        ):
+            add(node, scope, "pairwise-broadcast", ast.unparse(node))
 
 
 def audit(root: Path, /) -> list[Finding]:

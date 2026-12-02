@@ -9,7 +9,7 @@ from phydrax.nn.layers import SineLayer
 from phydrax.nn.models import SIREN
 
 
-def test_siren_scenario_1() -> None:
+def test_sine_layer_uses_distinct_first_and_hidden_initialization_bounds() -> None:
     first = SineLayer(
         in_size=4,
         out_size=7,
@@ -27,6 +27,9 @@ def test_siren_scenario_1() -> None:
 
     assert jnp.max(jnp.abs(first.weight)) <= 1.0 / 4.0
     assert jnp.max(jnp.abs(hidden.weight)) <= math.sqrt(6.0 / 7.0) / 2.0
+
+
+def test_siren_vector_output_and_projection_follow_hidden_frequency_bound() -> None:
     model = SIREN(
         in_size=3,
         out_size=2,

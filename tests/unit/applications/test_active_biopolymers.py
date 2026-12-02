@@ -159,7 +159,7 @@ def test_chromatin_contracts() -> None:
         prepared.restore(forged)
 
 
-def test_active_biopolymers_scenario_1() -> None:
+def test_actin_growth_turnover_and_severing_conserve_mass_and_lineage() -> None:
     runtime = ActinNetworkPlan(
         6,
         6,
@@ -202,6 +202,9 @@ def test_active_biopolymers_scenario_1() -> None:
     np.testing.assert_allclose(runtime.total_mass(depolymerized.accepted_state), total)
     assert int(jnp.sum(depolymerized.accepted_state.node_active)) == 2
     np.testing.assert_allclose(depolymerized.evidence.mass_residual, 0.0, atol=1.0e-6)
+
+
+def test_motor_endpoint_step_preserves_left_foot_and_moves_right_foot() -> None:
     runtime = MotorCrosslinkerPlan(
         4,
         1,
@@ -245,6 +248,9 @@ def test_active_biopolymers_scenario_1() -> None:
             jnp.arange(4, dtype=jnp.float32)[:, None],
             jnp.asarray([1, 2, 3, -1]),
         )
+
+
+def test_focal_adhesion_traction_is_energy_derived_and_balanced() -> None:
     runtime = FocalAdhesionPlan(
         2,
         2,

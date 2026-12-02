@@ -30,6 +30,7 @@ from ._core import (
     BlockLevelState,
 )
 from ._fd_halo import (
+    _fill_patch_time_fraction,
     FDAMRFillPatchPlan,
     FDAMRFillPatchResult,
     FDAMRFillPatchWorkspace,
@@ -763,37 +764,7 @@ def _execute_fill_local(
         )
         old_donors = jnp.where(donor_valid, old_donors, 0)
         new_donors = jnp.where(donor_valid, new_donors, 0)
-        dtype = jnp.result_type(coarse_old_time, coarse_new_time, fill_time, 1.0)
-        old_time = jnp.asarray(coarse_old_time, dtype=dtype)
-        new_time = jnp.asarray(coarse_new_time, dtype=dtype)
-        target_time = jnp.asarray(fill_time, dtype=dtype)
-        scale = jnp.maximum(
-            1.0,
-            jnp.maximum(
-                jnp.abs(old_time),
-                jnp.maximum(jnp.abs(new_time), jnp.abs(target_time)),
-            ),
-        )
-        tolerance = 16.0 * jnp.finfo(dtype).eps * scale
-        span = new_time - old_time
-        same_time = jnp.abs(span) <= tolerance
-        denominator = jnp.where(same_time, 1.0, span)
-        alpha = jnp.where(same_time, 0.0, (target_time - old_time) / denominator)
-        invalid_time = (
-            ~jnp.isfinite(old_time)
-            | ~jnp.isfinite(new_time)
-            | ~jnp.isfinite(target_time)
-            | (span < -tolerance)
-            | (target_time < old_time - tolerance)
-            | (target_time > new_time + tolerance)
-            | (same_time & (jnp.abs(target_time - old_time) > tolerance))
-        )
-        alpha = eqx.error_if(
-            alpha,
-            invalid_time,
-            "FillPatch time must lie within the coarse old/new interval.",
-        )
-        alpha = jnp.clip(alpha, 0.0, 1.0)
+        alpha = _fill_patch_time_fraction(coarse_old_time, coarse_new_time, fill_time)
         donors = old_donors + alpha * (new_donors - old_donors)
         dimension = coarse_child_indices.shape[-1]
         component_shape = donors.shape[coarse_donor_valid.ndim :]

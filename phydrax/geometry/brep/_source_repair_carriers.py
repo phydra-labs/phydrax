@@ -23,7 +23,7 @@ from jax import Array
 from ...discretization._exact_algebraic_geometry import ExactScalar
 from ._boolean_core import pcurve_periodic_source, PeriodicPCurve
 from ._correspondence import _affine_bspline_pcurve, torus_rooted_circle_pcurve
-from ._model import BRepModel
+from ._model import BRepGeometry, BRepModel
 from ._patches import (
     _validate_source_shadows,
     AbstractCurve,
@@ -347,29 +347,14 @@ def _cylinder_line_chart(
     )
 
 
-def build_target_carriers(model: BRepModel, /) -> TargetCarriers:
-    """Reconstruct shared analytic carriers in authored face/edge/use order.
-
-    Only unambiguous plane/cylinder/torus incidence is supported.  Each torus
-    is fitted exactly through its cylinder seam and the authored top ring.
-    """
-    geometry = model.geometry
-    patches = list(model.patches)
-    face_uses = [[] for _ in geometry.edge_curves]
-    coedge_face = [None] * len(geometry.coedge_edges)
-    for face, loops in enumerate(geometry.face_loops):
-        for loop in loops:
-            for coedge in loop:
-                if coedge_face[coedge] is not None:
-                    raise ValueError("A coedge has ambiguous face ownership.")
-                coedge_face[coedge] = face
-                face_uses[geometry.coedge_edges[coedge]].append(face)
-    if any(face is None for face in coedge_face) or any(
-        len(uses) != 2 for uses in face_uses
-    ):
-        raise ValueError("Repair requires exactly two authored uses of every edge.")
-    source_curves = tuple(geometry.curves[index] for index in geometry.edge_curves)
-    torus_data = {}
+def _fit_repair_tori(
+    patches: list[AbstractSurfacePatch],
+    source_curves: tuple[AbstractCurve, ...],
+    face_uses: list[list[int]],
+    /,
+) -> dict[int, tuple[ExactScalar, ...]]:
+    """Fit each torus against its unique authored cylinder and top ring."""
+    torus_tops: dict[int, tuple[ExactScalar, ...]] = {}
     for face, patch in enumerate(patches):
         if not isinstance(patch, TorusPatch):
             continue
@@ -450,13 +435,23 @@ def build_target_carriers(model: BRepModel, /) -> TargetCarriers:
             minor_radius_exact=minor,
         )
         patches[face] = target
-        torus_data[face] = (cylinder, plane, top)
-    curves = []
-    for edge, (source, uses) in enumerate(zip(source_curves, face_uses, strict=True)):
+        torus_tops[face] = top
+    return torus_tops
+
+
+def _rebuild_repair_edges(
+    patches: list[AbstractSurfacePatch],
+    source_curves: tuple[AbstractCurve, ...],
+    face_uses: list[list[int]],
+    torus_tops: dict[int, tuple[ExactScalar, ...]],
+    /,
+) -> list[AbstractCurve]:
+    """Build one analytic carrier per edge from the repaired incident faces."""
+    curves: list[AbstractCurve] = []
+    for source, uses in zip(source_curves, face_uses, strict=True):
         unique = set(uses)
         if isinstance(source, CircleCurve):
-            if len(unique) == 1 and isinstance(patches[uses[0]], TorusPatch):
-                patch = patches[uses[0]]
+            if len(unique) == 1 and isinstance(patch := patches[uses[0]], TorusPatch):
                 center = _add(
                     patch.center_exact,
                     _scale(patch.first_axis_exact, patch.major_radius_exact),
@@ -478,10 +473,12 @@ def build_target_carriers(model: BRepModel, /) -> TargetCarriers:
                 )
                 continue
             cylinders = [
-                patches[f] for f in unique if isinstance(patches[f], CylinderPatch)
+                patch for f in unique if isinstance(patch := patches[f], CylinderPatch)
             ]
-            tori = [patches[f] for f in unique if isinstance(patches[f], TorusPatch)]
-            planes = [patches[f] for f in unique if isinstance(patches[f], PlanePatch)]
+            tori = [patch for f in unique if isinstance(patch := patches[f], TorusPatch)]
+            planes = [
+                patch for f in unique if isinstance(patch := patches[f], PlanePatch)
+            ]
             if len(cylinders) == 1 and len(planes) == 1:
                 center, radius = (
                     _axis_plane_point(cylinders[0], planes[0]),
@@ -491,7 +488,7 @@ def build_target_carriers(model: BRepModel, /) -> TargetCarriers:
                 center, radius = tori[0].center_exact, cylinders[0].radius_exact
             elif len(tori) == 1 and len(planes) == 1:
                 torus_face = next(f for f in unique if isinstance(patches[f], TorusPatch))
-                center, radius = torus_data[torus_face][2], source.radius_exact
+                center, radius = torus_tops[torus_face], source.radius_exact
             else:
                 raise ValueError("Circular edge has ambiguous analytic incidence.")
             curves.append(
@@ -500,9 +497,8 @@ def build_target_carriers(model: BRepModel, /) -> TargetCarriers:
         elif (
             isinstance(source, LineCurve)
             and len(unique) == 1
-            and isinstance(patches[uses[0]], CylinderPatch)
+            and isinstance(patch := patches[uses[0]], CylinderPatch)
         ):
-            patch = patches[uses[0]]
             offset = _sub(source.origin_exact, patch.origin_exact)
             height = _dot(offset, patch.axis_exact)
             radial = _sub(offset, _scale(patch.axis_exact, height))
@@ -519,7 +515,19 @@ def build_target_carriers(model: BRepModel, /) -> TargetCarriers:
             curves.append(_line(origin, source.direction_exact))
         else:
             raise ValueError("Unsupported authored repair edge carrier or incidence.")
-    pcurves = []
+    return curves
+
+
+def _rebuild_repair_pcurves(
+    geometry: BRepGeometry,
+    patches: list[AbstractSurfacePatch],
+    curves: list[AbstractCurve],
+    face_uses: list[list[int]],
+    coedge_face: list[int | None],
+    /,
+) -> list[AbstractCurve]:
+    """Bind each authored use in its own chart and periodic gauge."""
+    pcurves: list[AbstractCurve] = []
     for coedge, edge in enumerate(geometry.coedge_edges):
         face = cast(int, coedge_face[coedge])
         patch, curve = patches[face], curves[edge]
@@ -548,6 +556,34 @@ def build_target_carriers(model: BRepModel, /) -> TargetCarriers:
             ):
                 chart = PeriodicPCurve(chart, patch, source_chart.period_shifts)
         pcurves.append(chart)
+    return pcurves
+
+
+def build_target_carriers(model: BRepModel, /) -> TargetCarriers:
+    """Reconstruct shared analytic carriers in authored face/edge/use order.
+
+    Only unambiguous plane/cylinder/torus incidence is supported.  Each torus
+    is fitted exactly through its cylinder seam and the authored top ring.
+    """
+    geometry = model.geometry
+    patches = list(model.patches)
+    face_uses = [[] for _ in geometry.edge_curves]
+    coedge_face = [None] * len(geometry.coedge_edges)
+    for face, loops in enumerate(geometry.face_loops):
+        for loop in loops:
+            for coedge in loop:
+                if coedge_face[coedge] is not None:
+                    raise ValueError("A coedge has ambiguous face ownership.")
+                coedge_face[coedge] = face
+                face_uses[geometry.coedge_edges[coedge]].append(face)
+    if any(face is None for face in coedge_face) or any(
+        len(uses) != 2 for uses in face_uses
+    ):
+        raise ValueError("Repair requires exactly two authored uses of every edge.")
+    source_curves = tuple(geometry.curves[index] for index in geometry.edge_curves)
+    torus_tops = _fit_repair_tori(patches, source_curves, face_uses)
+    curves = _rebuild_repair_edges(patches, source_curves, face_uses, torus_tops)
+    pcurves = _rebuild_repair_pcurves(geometry, patches, curves, face_uses, coedge_face)
     return TargetCarriers(
         tuple(patches), tuple(curves), tuple(range(len(curves))), tuple(pcurves)
     )

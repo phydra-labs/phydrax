@@ -134,7 +134,8 @@ def prepare_moment_geometry(
         preconditioner_diagnostics = covariance_spectrum.diagnostics
         preconditioner_finite = covariance_spectrum.diagnostics.finite
     else:
-        assert isinstance(problem.target, QuadraticMoments)
+        if not isinstance(problem.target, QuadraticMoments):
+            raise TypeError("Moment targets must be exact or quadratic.")
         if not problem.target.covariance.capabilities.materialize:
             raise ValueError(
                 "Dual calibration preconditioning requires materializable covariance."

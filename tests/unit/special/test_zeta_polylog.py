@@ -12,7 +12,7 @@ import phydrax as phx
 mpmath.mp.dps = 60
 
 
-def test_zeta_polylog_scenario_1() -> None:
+def test_riemann_zeta_values_and_trivial_zero_derivative() -> None:
     arguments = jnp.asarray([-7.0, -4.0, -3.0, -2.0, 0.0, 0.5, 2.0, 10.0])
     actual = phx.special.zeta(arguments)
     expected = scipy.special.zeta(np.asarray(arguments))
@@ -22,6 +22,9 @@ def test_zeta_polylog_scenario_1() -> None:
     assert derivative != 0.0
     np.testing.assert_allclose(derivative, expected_derivative, rtol=2e-10, atol=2e-13)
     assert jnp.isposinf(phx.special.zeta(1.0))
+
+
+def test_hurwitz_zeta_values_shift_and_parameter_derivative() -> None:
     orders = jnp.asarray([2.0, 3.5, -1.0])
     parameters = jnp.asarray([1.25, 2.5, 0.75])
     actual = phx.special.hurwitz_zeta(orders, parameters)
@@ -46,6 +49,9 @@ def test_zeta_polylog_scenario_1() -> None:
         rtol=2e-11,
         atol=2e-12,
     )
+
+
+def test_principal_dilog_spence_and_cut_lips() -> None:
     arguments = np.asarray([0.0, 0.2 + 0.3j, -1.0, 0.7 - 0.4j])
     actual = np.asarray(phx.special.dilog(jnp.asarray(arguments)))
     expected = np.asarray([_mp_polylog(2.0, value) for value in arguments])

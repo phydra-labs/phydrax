@@ -23,7 +23,7 @@ def _linear_case() -> Any:
     return mean, phx.uq.GaussianFactor(root), matrix, offset
 
 
-def test_nonlinear_gaussian_scenario_1() -> None:
+def test_all_transforms_recover_affine_moments_and_cross_covariance() -> None:
     mean, factor, matrix, offset = _linear_case()
     covariance = factor.covariance
     expected_mean = matrix @ mean + offset
@@ -46,6 +46,9 @@ def test_nonlinear_gaussian_scenario_1() -> None:
         assert jnp.allclose(result.cross_covariance, expected_cross, atol=2e-6)
         assert result.input_dimension == 2
         assert result.output_dimension == 3
+
+
+def test_quadratic_moments_distinguish_exact_and_first_order_rules() -> None:
     mean = jnp.asarray(0.3)
     variance = 0.7
     factor = phx.uq.GaussianFactor(jnp.asarray([[jnp.sqrt(variance)]]))
@@ -68,6 +71,9 @@ def test_nonlinear_gaussian_scenario_1() -> None:
     assert jnp.allclose(first_order.mean, mean**2)
     assert jnp.allclose(first_order.factor.covariance[0, 0], 4.0 * mean**2 * variance)
     assert jnp.allclose(first_order.cross_covariance[0, 0], exact_cross, atol=2e-6)
+
+
+def test_singular_and_zero_rank_factors_remain_observable_and_valid() -> None:
     singular = phx.uq.GaussianFactor(jnp.asarray([[1.0], [2.0]]))
     matrix = jnp.asarray([[0.5, -0.25], [1.0, 0.5]])
     transformed = phx.uq.spherical_radial_cubature(
@@ -188,7 +194,7 @@ def test_high_order_hermite_matches_a_deterministic_particle_reference() -> None
     assert jnp.allclose(result.cross_covariance[0], reference_cross, atol=4e-5)
 
 
-def test_nonlinear_gaussian_scenario_2() -> None:
+def test_dimension_and_tensor_point_guards_are_explicit() -> None:
     factor = phx.uq.GaussianFactor(jnp.eye(6))
     with pytest.raises(ValueError, match="got 6, cap 5"):
         phx.uq.gauss_hermite_transform(lambda value: value, jnp.zeros(6), factor)
@@ -209,6 +215,9 @@ def test_nonlinear_gaussian_scenario_2() -> None:
             scalar_factor,
             beta=-2.0,
         )
+
+
+def test_invalid_unscented_covariance_is_reported_without_repair() -> None:
     factor = phx.uq.GaussianFactor(jnp.ones((1, 1)))
     result = phx.uq.scaled_unscented_transform(
         lambda value: value**2,
@@ -221,6 +230,9 @@ def test_nonlinear_gaussian_scenario_2() -> None:
     assert result.status == phx.uq.NONLINEAR_GAUSSIAN_OUTPUT_FACTOR_INVALID
     assert not result.factor.valid
     assert jnp.any(~jnp.isfinite(result.factor.factor))
+
+
+def test_regularization_is_applied_and_recorded_explicitly() -> None:
     factor = phx.uq.GaussianFactor(jnp.ones((1, 1)))
     result = phx.uq.spherical_radial_cubature(
         lambda value: jnp.asarray([2.0, -1.0]),
@@ -235,7 +247,7 @@ def test_nonlinear_gaussian_scenario_2() -> None:
     assert jnp.array_equal(result.cross_covariance, jnp.zeros((1, 2)))
 
 
-def test_nonlinear_gaussian_scenario_3() -> None:
+def test_method_and_parameter_provenance_are_stable() -> None:
     factor = phx.uq.GaussianFactor(jnp.eye(2))
     mean = jnp.zeros(2)
     cubature = phx.uq.spherical_radial_cubature(lambda value: value, mean, factor)
@@ -276,6 +288,9 @@ def test_nonlinear_gaussian_scenario_3() -> None:
         "first-order-jvp-vjp",
         1,
     )
+
+
+def test_gaussian_expectation_monte_carlo_is_keyed_and_zero_rank_is_exact() -> None:
     factor = phx.uq.GaussianFactor(jnp.asarray([[0.7]]))
     first = phx.uq.gaussian_expectation(
         lambda value: value**2,
@@ -315,6 +330,9 @@ def test_nonlinear_gaussian_scenario_3() -> None:
     )
     assert deterministic.point_count == 1
     assert jnp.array_equal(deterministic.value["value"], jnp.asarray([-0.25, -2.5]))
+
+
+def test_gaussian_expectation_preserves_guards_and_nonfinite_status() -> None:
     factor = phx.uq.GaussianFactor(jnp.eye(2))
     with pytest.raises(ValueError, match="exceeds max_dimension"):
         phx.uq.gaussian_expectation(

@@ -11,6 +11,7 @@ from typing import Any, cast, TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
+import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
@@ -329,6 +330,129 @@ class _TendonMidpointResidual(StrictModule):
         return (kinematic, inverse.residual), inverse
 
 
+def _admit_tendon_routes(
+    base_plant: PreparedReducedRodPlant,
+    tendons: Sequence[PreparedFrictionlessElasticTendon],
+    initial_free_lengths: Sequence[ArrayLike],
+    /,
+) -> tuple[
+    tuple[PreparedFrictionlessElasticTendon, ...],
+    tuple[ArrayLike, ...],
+    str,
+    tuple[str, ...],
+]:
+    if not isinstance(base_plant, PreparedReducedRodPlant):
+        raise TypeError("base_plant must be PreparedReducedRodPlant.")
+    tendon_values = tuple(tendons)
+    lengths = tuple(initial_free_lengths)
+    if not tendon_values or any(
+        not isinstance(value, PreparedFrictionlessElasticTendon)
+        for value in tendon_values
+    ):
+        raise TypeError("tendons must be a nonempty prepared tendon sequence.")
+    if len(lengths) != len(tendon_values):
+        raise ValueError("initial_free_lengths must contain one value per tendon.")
+    if not isinstance(
+        base_plant.policy,
+        (ReducedRodSemiImplicitVelocityEuler, ReducedRodImplicitMidpoint),
+    ):
+        raise TypeError("The tendon plant requires one reduced integrator route.")
+    reduction_id = base_plant.dynamics.reduction.prepared_id
+    if any(
+        tendon.route.reduction is None
+        or tendon.route.reduction.prepared_id != reduction_id
+        for tendon in tendon_values
+    ):
+        raise ValueError("Every tendon must use the base plant reduction.")
+    tendon_ids = tuple(tendon.tendon_id for tendon in tendon_values)
+    if len(set(tendon_ids)) != len(tendon_ids):
+        raise ValueError("Every tendon_id must be unique.")
+    return tendon_values, lengths, reduction_id, tendon_ids
+
+
+def _tendon_plant_bindings(
+    base_plant: PreparedReducedRodPlant,
+    initial: TendonDrivenRodPlantState,
+    bounds: TendonDrivenRodCommandBounds,
+    state_schema: ArrayPyTreeSchema,
+    control_schema: ArrayPyTreeSchema,
+    /,
+    *,
+    reduction_id: str,
+    tendon_ids: tuple[str, ...],
+    observation_plan: PreparedSoftObservationPlan | None,
+    coordinate_count: int,
+    dtype: np.dtype,
+) -> tuple[
+    SemanticProvenance, NumericRevision, ExecutableSignature, PlantStateVectorCodec, str
+]:
+    semantic = SemanticProvenance(
+        {
+            "kind": "contact-free-tendon-driven-reduced-rod-plant",
+            "base": base_plant.semantic_provenance.semantic_id,
+            "reduction": reduction_id,
+            "tendons": tendon_ids,
+            "state_schema": state_schema.content_id,
+            "control_schema": control_schema.content_id,
+            "observation": (
+                None if observation_plan is None else observation_plan.observation_plan_id
+            ),
+            "contact": "none",
+        }
+    )
+    numeric = NumericRevision(
+        semantic,
+        {
+            "base": base_plant.numeric_revision.revision_id,
+            "initial": initial,
+            "bounds": bounds,
+        },
+    )
+    signature = ExecutableSignature(
+        shapes=tuple((f"state:{leaf.path}", leaf.shape) for leaf in state_schema.leaves)
+        + tuple((f"control:{leaf.path}", leaf.shape) for leaf in control_schema.leaves),
+        dtypes=tuple((f"state:{leaf.path}", leaf.dtype) for leaf in state_schema.leaves)
+        + tuple((f"control:{leaf.path}", leaf.dtype) for leaf in control_schema.leaves),
+        space_ids={
+            "configuration": base_plant.dynamics.reduction.coefficient_space.space_id,
+            "effort": base_plant.dynamics.reduction.reduced_effort_space.space_id,
+        },
+        topology_ids={
+            "native_rod": base_plant.dynamics.reduction.rod.prepared_id,
+            "reduction": reduction_id,
+            **{f"tendon_{index}": value for index, value in enumerate(tendon_ids)},
+        },
+        capacities={"coordinates": coordinate_count, "tendons": len(tendon_ids)},
+        algorithm_facts={"integrator": base_plant.policy.route, "contact": "none"},
+    )
+    immutable_mode_paths: tuple[str, ...] = ()
+    dynamic_size = sum(
+        prod(leaf.shape) for leaf in state_schema.leaves if leaf.dtype.kind in "fc"
+    )
+    state_codec = PlantStateVectorCodec(
+        state_schema,
+        StateLayout(
+            (dynamic_size,),
+            axes=("coordinate",),
+            local_space=ArraySpace((dynamic_size,), dtype=dtype),
+            tangent_space=ArraySpace((dynamic_size,), dtype=dtype),
+        ),
+        initial,
+        immutable_mode_paths,
+        semantic_provenance=semantic,
+        numeric_revision=numeric,
+        executable_signature=signature,
+    )
+    plant_id = canonical_fingerprint(
+        {
+            "kind": "prepared-tendon-driven-rod-plant",
+            "numeric": numeric.revision_id,
+            "execution": signature.signature_id,
+        }
+    )
+    return semantic, numeric, signature, state_codec, plant_id
+
+
 class PreparedTendonDrivenRodPlant(AbstractDiscretePlant, NonTrainableState):
     """Contact-free reduced rod with atomic payout and mechanical acceptance."""
 
@@ -368,32 +492,9 @@ class PreparedTendonDrivenRodPlant(AbstractDiscretePlant, NonTrainableState):
             PreparedSoftObservationPlan,
         )
 
-        if not isinstance(base_plant, PreparedReducedRodPlant):
-            raise TypeError("base_plant must be PreparedReducedRodPlant.")
-        tendon_values = tuple(tendons)
-        lengths = tuple(initial_free_lengths)
-        if not tendon_values or any(
-            not isinstance(value, PreparedFrictionlessElasticTendon)
-            for value in tendon_values
-        ):
-            raise TypeError("tendons must be a nonempty prepared tendon sequence.")
-        if len(lengths) != len(tendon_values):
-            raise ValueError("initial_free_lengths must contain one value per tendon.")
-        if not isinstance(
-            base_plant.policy,
-            (ReducedRodSemiImplicitVelocityEuler, ReducedRodImplicitMidpoint),
-        ):
-            raise TypeError("The tendon plant requires one reduced integrator route.")
-        reduction_id = base_plant.dynamics.reduction.prepared_id
-        if any(
-            tendon.route.reduction is None
-            or tendon.route.reduction.prepared_id != reduction_id
-            for tendon in tendon_values
-        ):
-            raise ValueError("Every tendon must use the base plant reduction.")
-        tendon_ids = tuple(tendon.tendon_id for tendon in tendon_values)
-        if len(set(tendon_ids)) != len(tendon_ids):
-            raise ValueError("Every tendon_id must be unique.")
+        tendon_values, lengths, reduction_id, tendon_ids = _admit_tendon_routes(
+            base_plant, tendons, initial_free_lengths
+        )
         dtype = base_plant.initial_state.reduced_state.values.dtype
         actuator = TendonActuatorStateBank(
             tuple(
@@ -495,79 +596,17 @@ class PreparedTendonDrivenRodPlant(AbstractDiscretePlant, NonTrainableState):
                 }
             ),
         )
-        semantic = SemanticProvenance(
-            {
-                "kind": "contact-free-tendon-driven-reduced-rod-plant",
-                "base": base_plant.semantic_provenance.semantic_id,
-                "reduction": reduction_id,
-                "tendons": tendon_ids,
-                "state_schema": state_schema.content_id,
-                "control_schema": control_schema.content_id,
-                "observation": (
-                    None
-                    if observation_plan is None
-                    else observation_plan.observation_plan_id
-                ),
-                "contact": "none",
-            }
-        )
-        numeric = NumericRevision(
-            semantic,
-            {
-                "base": base_plant.numeric_revision.revision_id,
-                "initial": initial,
-                "bounds": bounds,
-            },
-        )
-        signature = ExecutableSignature(
-            shapes=tuple(
-                (f"state:{leaf.path}", leaf.shape) for leaf in state_schema.leaves
-            )
-            + tuple(
-                (f"control:{leaf.path}", leaf.shape) for leaf in control_schema.leaves
-            ),
-            dtypes=tuple(
-                (f"state:{leaf.path}", leaf.dtype) for leaf in state_schema.leaves
-            )
-            + tuple(
-                (f"control:{leaf.path}", leaf.dtype) for leaf in control_schema.leaves
-            ),
-            space_ids={
-                "configuration": base_plant.dynamics.reduction.coefficient_space.space_id,
-                "effort": base_plant.dynamics.reduction.reduced_effort_space.space_id,
-            },
-            topology_ids={
-                "native_rod": base_plant.dynamics.reduction.rod.prepared_id,
-                "reduction": reduction_id,
-                **{f"tendon_{index}": value for index, value in enumerate(tendon_ids)},
-            },
-            capacities={"coordinates": coordinate_count, "tendons": len(tendon_values)},
-            algorithm_facts={"integrator": base_plant.policy.route, "contact": "none"},
-        )
-        immutable_mode_paths: tuple[str, ...] = ()
-        dynamic_size = sum(
-            prod(leaf.shape) for leaf in state_schema.leaves if leaf.dtype.kind in "fc"
-        )
-        state_codec = PlantStateVectorCodec(
-            state_schema,
-            StateLayout(
-                (dynamic_size,),
-                axes=("coordinate",),
-                local_space=ArraySpace((dynamic_size,), dtype=dtype),
-                tangent_space=ArraySpace((dynamic_size,), dtype=dtype),
-            ),
+        semantic, numeric, signature, state_codec, plant_id = _tendon_plant_bindings(
+            base_plant,
             initial,
-            immutable_mode_paths,
-            semantic_provenance=semantic,
-            numeric_revision=numeric,
-            executable_signature=signature,
-        )
-        plant_id = canonical_fingerprint(
-            {
-                "kind": "prepared-tendon-driven-rod-plant",
-                "numeric": numeric.revision_id,
-                "execution": signature.signature_id,
-            }
+            bounds,
+            state_schema,
+            control_schema,
+            reduction_id=reduction_id,
+            tendon_ids=tendon_ids,
+            observation_plan=observation_plan,
+            coordinate_count=coordinate_count,
+            dtype=dtype,
         )
         self.base_plant = base_plant
         self.tendons = tendon_values

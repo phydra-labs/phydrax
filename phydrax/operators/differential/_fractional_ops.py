@@ -225,9 +225,10 @@ def fractional_derivative_gl_mc(
 
     if side not in ("left", "right"):
         raise ValueError("side must be 'left' or 'right'.")
-    if side == "right" and x_ub is None:
-        raise ValueError("x_ub is required for right-sided GMC derivative.")
-    if side == "left" and x_lb is None:
+    bound = x_ub if side == "right" else x_lb
+    if bound is None:
+        if side == "right":
+            raise ValueError("x_ub is required for right-sided GMC derivative.")
         raise ValueError("x_lb is required for left-sided GMC derivative.")
 
     var = _resolve_var(u, var)
@@ -254,15 +255,6 @@ def fractional_derivative_gl_mc(
     if not (0 <= axis_i < int(var_dim)):
         raise ValueError(f"axis must be in [0,{int(var_dim)}).")
 
-    use_time = (time_var is not None) and (time_var in u.domain.labels)
-    if use_time and time_var is None:
-        raise ValueError("time_var cannot be None when use_time is True.")
-    if use_time and time_var not in u.domain.labels:
-        raise ValueError(f"time_var {time_var!r} not in domain.")
-
-    if use_time and time_var not in u.deps:
-        use_time = False
-
     E = _gmc_cdf(a)
 
     def map_F_to_Y(F: Array) -> Array:
@@ -271,7 +263,11 @@ def fractional_derivative_gl_mc(
         return idx + 1
 
     idx_x = u.deps.index(var)
-    idx_t = u.deps.index(time_var) if use_time else None
+    idx_t = (
+        u.deps.index(time_var)
+        if time_var is not None and time_var in u.domain.labels and time_var in u.deps
+        else None
+    )
 
     total_samples = int(N) * max(int(K), 1)
 
@@ -283,18 +279,15 @@ def fractional_derivative_gl_mc(
             )
         x = jnp.asarray(x, dtype=jnp.float64)
 
-        if use_time:
-            assert idx_t is not None
+        if idx_t is not None:
             jnp.asarray(args[idx_t], dtype=jnp.float64).reshape(())
 
         xi = x[axis_i]
         if side == "right":
-            assert x_ub is not None
-            h = (float(x_ub) - xi) / float(N)
+            h = (float(bound) - xi) / float(N)
             sgn = 1.0
         else:
-            assert x_lb is not None
-            h = (xi - float(x_lb)) / float(N)
+            h = (xi - float(bound)) / float(N)
             sgn = -1.0
 
         fx0 = u.func(*args, key=key, **kwargs)

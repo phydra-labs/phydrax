@@ -7,6 +7,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast, Literal, NamedTuple, Protocol, TypeAlias, TypeVar
 
@@ -566,9 +567,116 @@ def _sample_mcmc(
     )
     algorithm_factory = blackjax.nuts if algorithm == "nuts" else blackjax.hmc
     logdensity_fn = lambda current: problem.log_density(current)
-    advance_mcmc = None
     started = time.perf_counter()
 
+    progress = _prepare_mcmc_run(
+        resume_from,
+        destination,
+        compatibility,
+        started,
+        algorithm_factory,
+        logdensity_fn,
+        position,
+        chain_positions,
+        warmup_keys,
+        chains,
+        warmup_steps,
+        draws,
+        target,
+        initial_step,
+        kinetic_plan,
+        extra_parameters,
+        method,
+    )
+
+    prepared_kinetics = tuple(
+        _prepare_warmup_kinetic(
+            position,
+            kinetic_plan,
+            progress.inverse_mass_matrices[index],
+        )
+        for index in range(chains)
+    )
+    advance_mcmc = _build_prepared_mcmc_advancer(
+        logdensity_fn,
+        prepared_kinetics,
+        algorithm=algorithm,
+        extra_parameters=extra_parameters,
+        trajectory_method=trajectory_method,
+        causal_config=causal_config,
+        chain_method=method,
+    )
+    _advance_mcmc_draws(
+        progress,
+        advance_mcmc,
+        sample_keys,
+        interval,
+        draws,
+        started,
+        destination,
+        compatibility,
+    )
+    return _mcmc_run_result(
+        progress,
+        problem,
+        chains,
+        root_key,
+        chain_keys,
+        started,
+        algorithm,
+        extra_parameters,
+        method,
+        trajectory_method,
+        causal_config,
+    )
+
+
+@dataclass(slots=True)
+class _MCMCRunState:
+    completed: int
+    current_states: _HMCState
+    warmup_states: _HMCState
+    step_sizes: Array
+    inverse_mass_matrices: Array
+    warmup_durations: Array
+    unconstrained_samples: PyTree[Array]
+    log_density: Array
+    acceptance_rate: Array
+    divergent: Array
+    energy: Array
+    num_integration_steps_array: Array
+    num_trajectory_expansions_array: Array
+    causal_converged: Array
+    causal_fallback_used: Array
+    causal_outer_iterations: Array
+    causal_maximum_residual: Array
+    causal_accepted_steps: Array
+    causal_rejected_steps: Array
+    causal_transition_evaluations: Array
+    adaptation_duration: float
+    sampling_duration: float
+    previous_duration: float
+
+
+def _prepare_mcmc_run(
+    resume_from: str | Path | None,
+    destination: Path | None,
+    compatibility: Mapping[str, Any] | None,
+    started: float,
+    algorithm_factory: _MCMCAlgorithm,
+    logdensity_fn: _LogDensity,
+    position: PyTree[Array],
+    chain_positions: PyTree[Array],
+    warmup_keys: Array,
+    chains: int,
+    warmup_steps: int,
+    draws: int,
+    target: float,
+    initial_step: float,
+    kinetic_plan: MCMCMassAdaptationPlan,
+    extra_parameters: dict[str, Any],
+    method: NUTSChainMethod,
+) -> _MCMCRunState:
     if resume_from is None:
         (
             current_states,
@@ -606,62 +714,36 @@ def _sample_mcmc(
         causal_transition_evaluations = jnp.empty((chains, 0), dtype=jnp.int32)
         sampling_duration = 0.0
         previous_duration = 0.0
-        if destination is not None and compatibility is not None:
-            _write_mcmc_checkpoint(
-                destination,
-                compatibility=compatibility,
-                completed=completed,
-                current_states=current_states,
-                warmup_states=warmup_states,
-                step_sizes=step_sizes,
-                inverse_mass_matrices=inverse_mass_matrices,
-                warmup_durations=warmup_durations,
-                unconstrained_samples=unconstrained_samples,
-                log_density=log_density,
-                acceptance_rate=acceptance_rate,
-                divergent=divergent,
-                energy=energy,
-                num_integration_steps=num_integration_steps_array,
-                num_trajectory_expansions=num_trajectory_expansions_array,
-                causal_converged=causal_converged,
-                causal_fallback_used=causal_fallback_used,
-                causal_outer_iterations=causal_outer_iterations,
-                causal_maximum_residual=causal_maximum_residual,
-                causal_accepted_steps=causal_accepted_steps,
-                causal_rejected_steps=causal_rejected_steps,
-                causal_transition_evaluations=causal_transition_evaluations,
-                adaptation_duration=adaptation_duration,
-                sampling_duration=sampling_duration,
-                duration_seconds=time.perf_counter() - started,
-            )
+        progress = _MCMCRunState(
+            completed=completed,
+            current_states=current_states,
+            warmup_states=warmup_states,
+            step_sizes=step_sizes,
+            inverse_mass_matrices=inverse_mass_matrices,
+            warmup_durations=warmup_durations,
+            unconstrained_samples=unconstrained_samples,
+            log_density=log_density,
+            acceptance_rate=acceptance_rate,
+            divergent=divergent,
+            energy=energy,
+            num_integration_steps_array=num_integration_steps_array,
+            num_trajectory_expansions_array=num_trajectory_expansions_array,
+            causal_converged=causal_converged,
+            causal_fallback_used=causal_fallback_used,
+            causal_outer_iterations=causal_outer_iterations,
+            causal_maximum_residual=causal_maximum_residual,
+            causal_accepted_steps=causal_accepted_steps,
+            causal_rejected_steps=causal_rejected_steps,
+            causal_transition_evaluations=causal_transition_evaluations,
+            adaptation_duration=adaptation_duration,
+            sampling_duration=sampling_duration,
+            previous_duration=previous_duration,
+        )
+        _publish_mcmc_run_checkpoint(destination, compatibility, progress, started)
     else:
         if compatibility is None:
             raise RuntimeError("MCMC resume compatibility was not initialized.")
-        (
-            completed,
-            current_states,
-            warmup_states,
-            step_sizes,
-            inverse_mass_matrices,
-            warmup_durations,
-            unconstrained_samples,
-            log_density,
-            acceptance_rate,
-            divergent,
-            energy,
-            num_integration_steps_array,
-            num_trajectory_expansions_array,
-            causal_converged,
-            causal_fallback_used,
-            causal_outer_iterations,
-            causal_maximum_residual,
-            causal_accepted_steps,
-            causal_rejected_steps,
-            causal_transition_evaluations,
-            adaptation_duration,
-            sampling_duration,
-            previous_duration,
-        ) = _read_mcmc_checkpoint(
+        progress = _read_mcmc_checkpoint(
             Path(resume_from),
             compatibility=compatibility,
             algorithm_factory=algorithm_factory,
@@ -669,170 +751,196 @@ def _sample_mcmc(
             position=position,
             chains=chains,
         )
-        if completed > draws:
+        if progress.completed > draws:
             raise ValueError(
                 "num_samples cannot be smaller than completed checkpoint draws."
             )
+    return progress
 
-    prepared_kinetics = tuple(
-        _prepare_warmup_kinetic(
-            position,
-            kinetic_plan,
-            inverse_mass_matrices[index],
+
+def _publish_mcmc_run_checkpoint(
+    destination: Path | None,
+    compatibility: Mapping[str, Any] | None,
+    progress: _MCMCRunState,
+    started: float,
+) -> None:
+    if destination is not None and compatibility is not None:
+        _write_mcmc_checkpoint(
+            destination,
+            compatibility=compatibility,
+            completed=progress.completed,
+            current_states=progress.current_states,
+            warmup_states=progress.warmup_states,
+            step_sizes=progress.step_sizes,
+            inverse_mass_matrices=progress.inverse_mass_matrices,
+            warmup_durations=progress.warmup_durations,
+            unconstrained_samples=progress.unconstrained_samples,
+            log_density=progress.log_density,
+            acceptance_rate=progress.acceptance_rate,
+            divergent=progress.divergent,
+            energy=progress.energy,
+            num_integration_steps=progress.num_integration_steps_array,
+            num_trajectory_expansions=progress.num_trajectory_expansions_array,
+            causal_converged=progress.causal_converged,
+            causal_fallback_used=progress.causal_fallback_used,
+            causal_outer_iterations=progress.causal_outer_iterations,
+            causal_maximum_residual=progress.causal_maximum_residual,
+            causal_accepted_steps=progress.causal_accepted_steps,
+            causal_rejected_steps=progress.causal_rejected_steps,
+            causal_transition_evaluations=progress.causal_transition_evaluations,
+            adaptation_duration=progress.adaptation_duration,
+            sampling_duration=progress.sampling_duration,
+            duration_seconds=progress.previous_duration + time.perf_counter() - started,
         )
-        for index in range(chains)
-    )
-    advance_mcmc = _build_prepared_mcmc_advancer(
-        logdensity_fn,
-        prepared_kinetics,
-        algorithm=algorithm,
-        extra_parameters=extra_parameters,
-        trajectory_method=trajectory_method,
-        causal_config=causal_config,
-        chain_method=method,
-    )
-    while completed < draws:
-        chunk = min(interval, draws - completed)
+
+
+def _advance_mcmc_draws(
+    progress: _MCMCRunState,
+    advance_mcmc: _MCMCAdvancer,
+    sample_keys: Array,
+    interval: int,
+    draws: int,
+    started: float,
+    destination: Path | None,
+    compatibility: Mapping[str, Any] | None,
+) -> None:
+    while progress.completed < draws:
+        chunk = min(interval, draws - progress.completed)
         sampling_started = time.perf_counter()
-        current_states, chunk_samples, chunk_metrics = advance_mcmc(
-            current_states,
-            step_sizes,
-            inverse_mass_matrices,
+        progress.current_states, chunk_samples, chunk_metrics = advance_mcmc(
+            progress.current_states,
+            progress.step_sizes,
+            progress.inverse_mass_matrices,
             sample_keys,
-            start=completed,
+            start=progress.completed,
             count=chunk,
         )
         jax.block_until_ready(chunk_metrics["log_density"])
-        sampling_duration += time.perf_counter() - sampling_started
-        unconstrained_samples = jax.tree_util.tree_map(
+        progress.sampling_duration += time.perf_counter() - sampling_started
+        progress.unconstrained_samples = jax.tree_util.tree_map(
             lambda previous, new: jnp.concatenate((previous, new), axis=1),
-            unconstrained_samples,
+            progress.unconstrained_samples,
             chunk_samples,
         )
-        log_density = jnp.concatenate((log_density, chunk_metrics["log_density"]), axis=1)
-        acceptance_rate = jnp.concatenate(
-            (acceptance_rate, chunk_metrics["acceptance_rate"]), axis=1
+        progress.log_density = jnp.concatenate(
+            (progress.log_density, chunk_metrics["log_density"]), axis=1
         )
-        divergent = jnp.concatenate((divergent, chunk_metrics["divergent"]), axis=1)
-        energy = jnp.concatenate((energy, chunk_metrics["energy"]), axis=1)
-        num_integration_steps_array = jnp.concatenate(
+        progress.acceptance_rate = jnp.concatenate(
+            (progress.acceptance_rate, chunk_metrics["acceptance_rate"]), axis=1
+        )
+        progress.divergent = jnp.concatenate(
+            (progress.divergent, chunk_metrics["divergent"]), axis=1
+        )
+        progress.energy = jnp.concatenate(
+            (progress.energy, chunk_metrics["energy"]), axis=1
+        )
+        progress.num_integration_steps_array = jnp.concatenate(
             (
-                num_integration_steps_array,
+                progress.num_integration_steps_array,
                 chunk_metrics["num_integration_steps"],
             ),
             axis=1,
         )
-        num_trajectory_expansions_array = jnp.concatenate(
+        progress.num_trajectory_expansions_array = jnp.concatenate(
             (
-                num_trajectory_expansions_array,
+                progress.num_trajectory_expansions_array,
                 chunk_metrics["num_trajectory_expansions"],
             ),
             axis=1,
         )
-        causal_converged = jnp.concatenate(
-            (causal_converged, chunk_metrics["causal_converged"]), axis=1
+        progress.causal_converged = jnp.concatenate(
+            (progress.causal_converged, chunk_metrics["causal_converged"]), axis=1
         )
-        causal_fallback_used = jnp.concatenate(
-            (causal_fallback_used, chunk_metrics["causal_fallback_used"]), axis=1
+        progress.causal_fallback_used = jnp.concatenate(
+            (progress.causal_fallback_used, chunk_metrics["causal_fallback_used"]), axis=1
         )
-        causal_outer_iterations = jnp.concatenate(
-            (causal_outer_iterations, chunk_metrics["causal_outer_iterations"]),
+        progress.causal_outer_iterations = jnp.concatenate(
+            (progress.causal_outer_iterations, chunk_metrics["causal_outer_iterations"]),
             axis=1,
         )
-        causal_maximum_residual = jnp.concatenate(
-            (causal_maximum_residual, chunk_metrics["causal_maximum_residual"]),
+        progress.causal_maximum_residual = jnp.concatenate(
+            (progress.causal_maximum_residual, chunk_metrics["causal_maximum_residual"]),
             axis=1,
         )
-        causal_accepted_steps = jnp.concatenate(
-            (causal_accepted_steps, chunk_metrics["causal_accepted_steps"]), axis=1
+        progress.causal_accepted_steps = jnp.concatenate(
+            (progress.causal_accepted_steps, chunk_metrics["causal_accepted_steps"]),
+            axis=1,
         )
-        causal_rejected_steps = jnp.concatenate(
-            (causal_rejected_steps, chunk_metrics["causal_rejected_steps"]), axis=1
+        progress.causal_rejected_steps = jnp.concatenate(
+            (progress.causal_rejected_steps, chunk_metrics["causal_rejected_steps"]),
+            axis=1,
         )
-        causal_transition_evaluations = jnp.concatenate(
+        progress.causal_transition_evaluations = jnp.concatenate(
             (
-                causal_transition_evaluations,
+                progress.causal_transition_evaluations,
                 chunk_metrics["causal_transition_evaluations"],
             ),
             axis=1,
         )
-        completed += chunk
-        if destination is not None and compatibility is not None:
-            _write_mcmc_checkpoint(
-                destination,
-                compatibility=compatibility,
-                completed=completed,
-                current_states=current_states,
-                warmup_states=warmup_states,
-                step_sizes=step_sizes,
-                inverse_mass_matrices=inverse_mass_matrices,
-                warmup_durations=warmup_durations,
-                unconstrained_samples=unconstrained_samples,
-                log_density=log_density,
-                acceptance_rate=acceptance_rate,
-                divergent=divergent,
-                energy=energy,
-                num_integration_steps=num_integration_steps_array,
-                num_trajectory_expansions=num_trajectory_expansions_array,
-                causal_converged=causal_converged,
-                causal_fallback_used=causal_fallback_used,
-                causal_outer_iterations=causal_outer_iterations,
-                causal_maximum_residual=causal_maximum_residual,
-                causal_accepted_steps=causal_accepted_steps,
-                causal_rejected_steps=causal_rejected_steps,
-                causal_transition_evaluations=causal_transition_evaluations,
-                adaptation_duration=adaptation_duration,
-                sampling_duration=sampling_duration,
-                duration_seconds=previous_duration + time.perf_counter() - started,
-            )
+        progress.completed += chunk
+        _publish_mcmc_run_checkpoint(destination, compatibility, progress, started)
 
-    samples = problem.parameter_space.constrain(unconstrained_samples)
+
+def _mcmc_run_result(
+    progress: _MCMCRunState,
+    problem: PosteriorProblem,
+    chains: int,
+    root_key: Array,
+    chain_keys: Array,
+    started: float,
+    algorithm: Literal["nuts", "hmc"],
+    extra_parameters: dict[str, Any],
+    method: NUTSChainMethod,
+    trajectory_method: Literal["sequential", "causal"],
+    causal_config: CausalHMCConfig | CausalNUTSConfig | None,
+) -> MCMCResult:
+    samples = problem.parameter_space.constrain(progress.unconstrained_samples)
     diagnostics = mcmc_diagnostics(
         samples,
-        acceptance_rate=acceptance_rate,
-        divergent=divergent,
+        acceptance_rate=progress.acceptance_rate,
+        divergent=progress.divergent,
     )
     jax.block_until_ready(diagnostics.max_rhat)
-    final_states = _unstack_tree(current_states, chains)
-    warmup_state_tuple = _unstack_tree(warmup_states, chains)
+    final_states = _unstack_tree(progress.current_states, chains)
+    warmup_state_tuple = _unstack_tree(progress.warmup_states, chains)
     warmups = tuple(
         MCMCChainWarmup(
             state=warmup_state_tuple[index],
-            step_size=step_sizes[index],
-            inverse_mass_matrix=inverse_mass_matrices[index],
+            step_size=progress.step_sizes[index],
+            inverse_mass_matrix=progress.inverse_mass_matrices[index],
             num_integration_steps=(
                 int(extra_parameters["num_integration_steps"])
                 if algorithm == "hmc"
                 else None
             ),
-            duration_seconds=float(warmup_durations[index]),
+            duration_seconds=float(progress.warmup_durations[index]),
         )
         for index in range(chains)
     )
     causal_diagnostics = (
         CausalHMCDiagnostics(
-            converged=causal_converged,
-            fallback_used=causal_fallback_used,
-            outer_iterations=causal_outer_iterations,
-            maximum_residual=causal_maximum_residual,
-            accepted_nonlinear_steps=causal_accepted_steps,
-            rejected_nonlinear_steps=causal_rejected_steps,
-            transition_evaluations=causal_transition_evaluations,
+            converged=progress.causal_converged,
+            fallback_used=progress.causal_fallback_used,
+            outer_iterations=progress.causal_outer_iterations,
+            maximum_residual=progress.causal_maximum_residual,
+            accepted_nonlinear_steps=progress.causal_accepted_steps,
+            rejected_nonlinear_steps=progress.causal_rejected_steps,
+            transition_evaluations=progress.causal_transition_evaluations,
         )
         if trajectory_method == "causal"
         else None
     )
-    duration = previous_duration + time.perf_counter() - started
+    duration = progress.previous_duration + time.perf_counter() - started
     return MCMCResult(
         problem=problem,
         samples=samples,
-        unconstrained_samples=unconstrained_samples,
-        log_density=log_density,
-        acceptance_rate=acceptance_rate,
-        divergent=divergent,
-        energy=energy,
-        num_integration_steps=num_integration_steps_array,
-        num_trajectory_expansions=num_trajectory_expansions_array,
+        unconstrained_samples=progress.unconstrained_samples,
+        log_density=progress.log_density,
+        acceptance_rate=progress.acceptance_rate,
+        divergent=progress.divergent,
+        energy=progress.energy,
+        num_integration_steps=progress.num_integration_steps_array,
+        num_trajectory_expansions=progress.num_trajectory_expansions_array,
         final_states=final_states,
         warmup=warmups,
         diagnostics=diagnostics,
@@ -843,8 +951,8 @@ def _sample_mcmc(
         max_num_doublings=(
             int(extra_parameters["max_num_doublings"]) if algorithm == "nuts" else None
         ),
-        adaptation_duration_seconds=adaptation_duration,
-        sampling_duration_seconds=sampling_duration,
+        adaptation_duration_seconds=progress.adaptation_duration,
+        sampling_duration_seconds=progress.sampling_duration,
         chain_method=method,
         trajectory_method=trajectory_method,
         causal_diagnostics=causal_diagnostics,
@@ -1014,33 +1122,6 @@ _MCMCChunk: TypeAlias = tuple[_HMCState, PyTree[Array], _MCMCMetrics]
 _PreparedInfo: TypeAlias = _PreparedNUTSInfo | _PreparedHMCInfo
 # (current, warmup, step sizes, inverse masses, per-chain durations, total duration).
 _MCMCWarmup: TypeAlias = tuple[_HMCState, _HMCState, Array, Array, Array, float]
-# Restored checkpoint: completed draws, chain states, tuning, retained draws and
-# metrics, then adaptation, sampling, and total durations.
-_MCMCCheckpoint: TypeAlias = tuple[
-    int,
-    _HMCState,
-    _HMCState,
-    Array,
-    Array,
-    Array,
-    PyTree[Array],
-    Array,
-    Array,
-    Array,
-    Array,
-    Array,
-    Array,
-    Array,
-    Array,
-    Array,
-    Array,
-    Array,
-    Array,
-    Array,
-    float,
-    float,
-    float,
-]
 
 
 class _MCMCAlgorithm(Protocol):
@@ -1985,7 +2066,7 @@ def _read_mcmc_checkpoint(
     logdensity_fn: _LogDensity,
     position: PyTree[Array],
     chains: int,
-) -> _MCMCCheckpoint:
+) -> _MCMCRunState:
     state, arrays = read_checkpoint_archive(
         source,
         kind="mcmc",
@@ -2049,7 +2130,7 @@ def _read_mcmc_checkpoint(
     causal_transition_evaluations = _checkpoint_array(
         arrays, "causal_transition_evaluations", shape=expected_draw_shape
     )
-    return (
+    return _MCMCRunState(
         completed,
         current_states,
         warmup_states,

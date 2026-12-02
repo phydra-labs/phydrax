@@ -2187,7 +2187,7 @@ class _SupernodalFactorCallback:
         replaced = np.empty(batch, dtype=np.int32)
         rejected = np.empty(batch, dtype=np.int32)
         nonzeros = np.empty(batch, dtype=np.int32)
-        finite = np.empty(batch, dtype=bool)
+        finite = np.empty(batch, dtype=np.bool_)
         position = np.empty(batch, dtype=np.int32)
         kinds = np.empty(batch + (self.analysis.size,), dtype=np.int8)
         for index in np.ndindex(*batch):
@@ -2267,7 +2267,7 @@ class _SupernodalAdmissionCallback:
         minimum_pivot = np.empty(batch, dtype=np.finfo(values.dtype).dtype)
         replaced = np.empty(batch, dtype=np.int32)
         rejected = np.empty(batch, dtype=np.int32)
-        finite = np.empty(batch, dtype=bool)
+        finite = np.empty(batch, dtype=np.bool_)
         for index in np.ndindex(*batch):
             result = _supernodal.factor_values(
                 self.analysis,

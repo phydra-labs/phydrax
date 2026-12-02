@@ -37,7 +37,7 @@ from ..stochastic import (
     StochasticPathEnsembleResult,
 )
 from ..terms import ResidualPenalty
-from ..typing import checked, parse
+from ..typing import checked, parse, PRNGKey
 from ._differential import DifferentialProblem, DifferentialSolution
 from ._diffrax_backend import solve_diffrax
 from ._functional_solver import FunctionalSolver
@@ -509,6 +509,57 @@ def _replace_coordinate_batch(
     return PointBatch(frozendict(points), batch.structure, metadata=batch.metadata)
 
 
+def _sample_characteristic_projection_batch(
+    problem: CharacteristicProjectionProblem,
+    key: PRNGKey,
+    /,
+) -> tuple[PointBatch, Array]:
+    """Bind terminal coordinates to the sampled projection support."""
+    batch = problem.component.sample(
+        problem.sampling,
+        key=key,
+    )
+    if not isinstance(batch, PointBatch):
+        raise TypeError("Characteristic projection requires a PointBatch.")
+    coordinate_field = batch.points[problem.coordinate_label]
+    if not isinstance(coordinate_field, cx.AxisArray):
+        raise TypeError("Characteristic coordinates must be a phydrax.axes.AxisArray.")
+    terminal_coordinates = jnp.asarray(coordinate_field.data)
+    return batch, terminal_coordinates
+
+
+def _prepare_characteristic_pullback(
+    problem: CharacteristicProjectionProblem,
+    working: FunctionalSolver,
+    batch: PointBatch,
+    trace: CharacteristicTraceResult,
+    key: PRNGKey,
+    /,
+) -> DomainFunction:
+    """Freeze the previous field evaluated at certified characteristic foot points."""
+    foot_batch = _replace_coordinate_batch(
+        batch,
+        problem.coordinate_label,
+        trace.foot_points,
+    )
+    previous = working[problem.field]
+    target_values = previous(
+        foot_batch,
+        key=key,
+    )
+    if not isinstance(target_values, cx.AxisArray):
+        raise TypeError("Characteristic target field must return phydrax.axes.AxisArray.")
+    target_values = cx.AxisArray(
+        jax.lax.stop_gradient(jnp.asarray(target_values.data)),
+        dims=target_values.dims,
+    )
+    return DomainFunction(
+        domain=problem.component.domain,
+        deps=problem.component.domain.labels,
+        func=_StoredBatchTarget(target_values),
+    )
+
+
 def solve_characteristic_projection(
     solver: FunctionalSolver,
     problem: CharacteristicProjectionProblem,
@@ -562,18 +613,9 @@ def solve_characteristic_projection(
     for index, (left, right) in enumerate(
         zip(tuple(time_grid.times[:-1]), tuple(time_grid.times[1:]), strict=True)
     ):
-        batch = problem.component.sample(
-            problem.sampling,
-            key=jr.fold_in(root_key, 1000 + index),
+        batch, terminal_coordinates = _sample_characteristic_projection_batch(
+            problem, jr.fold_in(root_key, 1000 + index)
         )
-        if not isinstance(batch, PointBatch):
-            raise TypeError("Characteristic projection requires a PointBatch.")
-        coordinate_field = batch.points[problem.coordinate_label]
-        if not isinstance(coordinate_field, cx.AxisArray):
-            raise TypeError(
-                "Characteristic coordinates must be a phydrax.axes.AxisArray."
-            )
-        terminal_coordinates = jnp.asarray(coordinate_field.data)
         trace = trace_characteristics(
             problem.velocity,
             terminal_coordinates,
@@ -596,28 +638,8 @@ def solve_characteristic_projection(
         traces.append(trace)
         if not bool(trace.successful):
             break
-        foot_batch = _replace_coordinate_batch(
-            batch,
-            problem.coordinate_label,
-            trace.foot_points,
-        )
-        previous = working[problem.field]
-        target_values = previous(
-            foot_batch,
-            key=jr.fold_in(root_key, 2000 + index),
-        )
-        if not isinstance(target_values, cx.AxisArray):
-            raise TypeError(
-                "Characteristic target field must return phydrax.axes.AxisArray."
-            )
-        target_values = cx.AxisArray(
-            jax.lax.stop_gradient(jnp.asarray(target_values.data)),
-            dims=target_values.dims,
-        )
-        target = DomainFunction(
-            domain=problem.component.domain,
-            deps=problem.component.domain.labels,
-            func=_StoredBatchTarget(target_values),
+        target = _prepare_characteristic_pullback(
+            problem, working, batch, trace, jr.fold_in(root_key, 2000 + index)
         )
         condition = Residual(
             problem.field,

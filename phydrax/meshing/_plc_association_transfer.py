@@ -1344,6 +1344,149 @@ class _WitnessTables:
         return ((r1 * g22 - r2 * g12) / determinant, (r2 * g11 - r1 * g12) / determinant)
 
 
+def _rounded_plc_chart_parameters(
+    tables: _WitnessTables,
+    space: _Space,
+    combined: tuple[Fraction, ...],
+    carrier: tuple[Fraction, ...],
+    /,
+) -> tuple[float, float] | None:
+    """Return the first admissible binary64 parameter pair that rounds to the exact carrier."""
+    bases = [
+        value
+        for value in (
+            tables.projection(space, combined),
+            tables.projection(space, carrier),
+        )
+        if value is not None
+    ]
+    for base in bases:
+        for first in _float_neighbors(base[0]):
+            seconds = (0.0,) if space[0] == 1 else _float_neighbors(base[1])
+            for second in seconds:
+                candidate = (Fraction(first), Fraction(second))
+                if not tables.admissible(space, candidate):
+                    continue
+                exact = tables.point(space, candidate)
+                if (
+                    exact == carrier
+                    or tuple(Fraction(float(value)) for value in exact) == carrier
+                ):
+                    return first, second
+    return None
+
+
+def _renew_created_plc_boundary_point(
+    witness: PlcSourcePointWitness,
+    tables: _WitnessTables,
+    groups: np.ndarray,
+    faces: np.ndarray,
+    coordinate: np.ndarray,
+    source_rows: dict[int, int],
+    terms: list[tuple[int, Fraction]],
+    /,
+) -> tuple[tuple[_Space, tuple[float, float]], float | None] | None:
+    """Bind the lowest shared chart or refuse if the inherited outward deviation fails."""
+    source_deviations = witness.vertex_deviations
+
+    def parent_bound(parent_row: int, point: tuple[Fraction, ...], /) -> Fraction:
+        if source_deviations is not None:
+            return Fraction(float(source_deviations[parent_row]))
+        return Fraction(_rounding_bound(tuple(float(value) for value in point)))
+
+    charts: list[dict[_Space, _Parameters]] = []
+    points: list[tuple[Fraction, ...]] = []
+    for parent, _ in terms:
+        parent_row = source_rows.get(parent)
+        if parent_row is None or int(witness.vertex_kinds[parent_row]) < 0:
+            charts = []
+            break
+        kind = int(witness.vertex_kinds[parent_row])
+        entity = int(witness.vertex_entities[parent_row])
+        first, second = (
+            Fraction(float(value)) for value in witness.vertex_parameters[parent_row]
+        )
+        charts.append(tables.spaces(kind, entity, (first, second)))
+        points.append(
+            tables.vertices[entity]
+            if kind == 0
+            else tables.point((kind, entity), (first, second))
+        )
+    if not charts:
+        return None
+    # One source facet may be several coplanar source triangles: a point
+    # combined from parents on one facet lies in one of its triangles.
+    common_groups = set.intersection(
+        *({int(groups[face]) for kind, face in chart if kind == 2} for chart in charts)
+    )
+    candidates = set.intersection(*(set(chart) for chart in charts)) | {
+        (2, face) for face in range(faces.shape[0]) if int(groups[face]) in common_groups
+    }
+    combined = tuple(
+        sum(
+            (
+                weight * point[axis]
+                for (_, weight), point in zip(terms, points, strict=True)
+            ),
+            Fraction(0),
+        )
+        for axis in range(len(points[0]))
+    )
+    carrier = tuple(Fraction(float(value)) for value in coordinate)
+    chosen: tuple[_Space, tuple[float, float]] | None = None
+    rounded = False
+    for space in sorted(candidates):
+        rounded_parameters = _rounded_plc_chart_parameters(
+            tables, space, combined, carrier
+        )
+        if rounded_parameters is not None:
+            chosen = (space, rounded_parameters)
+            rounded = True
+            break
+        # The lowest chart holding the exact parent combination wins over
+        # an exactly rounded point of a higher chart.
+        nested = _nested_source_point(tables, (space,), combined)
+        if nested is not None:
+            chosen = (nested[0], nested[1])
+            break
+    if chosen is None:
+        return None
+    point = tables.point(chosen[0], (Fraction(chosen[1][0]), Fraction(chosen[1][1])))
+    # The exact nested geometry corner of a created vertex is the stencil
+    # combination of its parents' exact corners. Parents of a correctly
+    # rounded witness have binary64 corners, the rounded source points.
+    corner = (
+        None
+        if source_deviations is not None
+        else tuple(
+            sum(
+                (
+                    weight * Fraction(float(parent_point[axis]))
+                    for (_, weight), parent_point in zip(terms, points, strict=True)
+                ),
+                Fraction(0),
+            )
+            for axis in range(3)
+        )
+    )
+    bound = None
+    if not rounded or corner != carrier:
+        total = sum(
+            (
+                abs(weight) * parent_bound(source_rows[parent], parent_point)
+                for (parent, weight), parent_point in zip(terms, points, strict=True)
+            ),
+            Fraction(0),
+        ) + Fraction(_rounding_bound(tuple(coordinate.tolist())))
+        offset = _subtract(combined, point)
+        total += Fraction(_sqrt_upper(_dot(offset, offset)))
+        bound = _float_upper(total)
+        carrier_offset = _subtract(carrier, point)
+        if _dot(carrier_offset, carrier_offset) > Fraction(bound) ** 2:
+            return None
+    return chosen, bound
+
+
 def renew_plc_source_point_witness(
     witness: PlcSourcePointWitness,
     domain: PiecewiseLinearDomain | AffinePlcDomain,
@@ -1424,11 +1567,6 @@ def renew_plc_source_point_witness(
     refused: list[int] = []
     bounded: dict[int, float] = {}
 
-    def parent_bound(parent_row: int, point: tuple[Fraction, ...], /) -> Fraction:
-        if source_deviations is not None:
-            return Fraction(float(source_deviations[parent_row]))
-        return Fraction(_rounding_bound(tuple(float(value) for value in point)))
-
     for row, identifier in enumerate(identifiers.tolist()):
         source_row = source_rows.get(identifier)
         if source_row is not None:
@@ -1438,131 +1576,20 @@ def renew_plc_source_point_witness(
             continue
         if not on_boundary[row]:
             continue
-        terms = parents.get(identifier, [])
+        terms = parents.get(identifier)
         if not terms or sum(weight for _, weight in terms) != 1:
             refused.append(identifier)
             continue
-        charts: list[dict[_Space, _Parameters]] = []
-        points: list[tuple[Fraction, ...]] = []
-        for parent, _ in terms:
-            parent_row = source_rows.get(parent)
-            if parent_row is None or int(witness.vertex_kinds[parent_row]) < 0:
-                charts = []
-                break
-            kind = int(witness.vertex_kinds[parent_row])
-            entity = int(witness.vertex_entities[parent_row])
-            first, second = (
-                Fraction(float(value)) for value in witness.vertex_parameters[parent_row]
-            )
-            charts.append(tables.spaces(kind, entity, (first, second)))
-            points.append(
-                tables.vertices[entity]
-                if kind == 0
-                else tables.point((kind, entity), (first, second))
-            )
-        if not charts:
+        renewed = _renew_created_plc_boundary_point(
+            witness, tables, groups, faces, coordinates[row], source_rows, terms
+        )
+        if renewed is None:
             refused.append(identifier)
             continue
-        # One source facet may be several coplanar source triangles: a point
-        # combined from parents on one facet lies in one of its triangles.
-        common_groups = set.intersection(
-            *(
-                {int(groups[face]) for kind, face in chart if kind == 2}
-                for chart in charts
-            )
-        )
-        candidates = set.intersection(*(set(chart) for chart in charts)) | {
-            (2, face)
-            for face in range(faces.shape[0])
-            if int(groups[face]) in common_groups
-        }
-        combined = tuple(
-            sum(
-                (
-                    weight * point[axis]
-                    for (_, weight), point in zip(terms, points, strict=True)
-                ),
-                Fraction(0),
-            )
-            for axis in range(len(points[0]))
-        )
-        carrier = tuple(Fraction(float(value)) for value in coordinates[row])
-        chosen: tuple[_Space, tuple[float, float]] | None = None
-        rounded = False
-        for space in sorted(candidates):
-            bases = [
-                value
-                for value in (
-                    tables.projection(space, combined),
-                    tables.projection(space, carrier),
-                )
-                if value is not None
-            ]
-            for base in bases:
-                for first in _float_neighbors(base[0]):
-                    seconds = (0.0,) if space[0] == 1 else _float_neighbors(base[1])
-                    for second in seconds:
-                        candidate = (Fraction(first), Fraction(second))
-                        if not tables.admissible(space, candidate):
-                            continue
-                        exact = tables.point(space, candidate)
-                        if (
-                            exact == carrier
-                            or tuple(Fraction(float(value)) for value in exact) == carrier
-                        ):
-                            chosen = (space, (first, second))
-                            break
-                    if chosen is not None:
-                        break
-                if chosen is not None:
-                    break
-            if chosen is not None:
-                rounded = True
-                break
-            # The lowest chart holding the exact parent combination wins over
-            # an exactly rounded point of a higher chart.
-            nested = _nested_source_point(tables, (space,), combined)
-            if nested is not None:
-                chosen = (nested[0], nested[1])
-                break
-        if chosen is None:
-            refused.append(identifier)
-            continue
-        point = tables.point(chosen[0], (Fraction(chosen[1][0]), Fraction(chosen[1][1])))
-        # The exact nested geometry corner of a created vertex is the stencil
-        # combination of its parents' exact corners. Parents of a correctly
-        # rounded witness have binary64 corners, the rounded source points.
-        corner = (
-            None
-            if source_deviations is not None
-            else tuple(
-                sum(
-                    (
-                        weight * Fraction(float(parent_point[axis]))
-                        for (_, weight), parent_point in zip(terms, points, strict=True)
-                    ),
-                    Fraction(0),
-                )
-                for axis in range(3)
-            )
-        )
-        if not rounded or corner != carrier:
-            total = sum(
-                (
-                    abs(weight) * parent_bound(source_rows[parent], parent_point)
-                    for (parent, weight), parent_point in zip(terms, points, strict=True)
-                ),
-                Fraction(0),
-            ) + Fraction(_rounding_bound(tuple(coordinates[row].tolist())))
-            offset = _subtract(combined, point)
-            total += Fraction(_sqrt_upper(_dot(offset, offset)))
-            bound = _float_upper(total)
-            carrier_offset = _subtract(carrier, point)
-            if _dot(carrier_offset, carrier_offset) > Fraction(bound) ** 2:
-                refused.append(identifier)
-                continue
+        chosen, bound = renewed
+        if bound is not None:
             bounded[row] = bound
-        (kinds[row], entities[row]), parameters[row] = chosen[0], chosen[1]
+        (kinds[row], entities[row]), parameters[row] = chosen
     if refused:
         raise AssociationPropagationError(
             "Refined PLC boundary vertices have no exactly rounded or bounded source point.",

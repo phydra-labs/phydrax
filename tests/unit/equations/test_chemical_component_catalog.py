@@ -29,14 +29,22 @@ def _catalog(**overrides: Any) -> Any:
 _CATALOG_ID = "442b8c4f9b35c0d8c217ffd9d8829587b4e1504a3295887b1808b0243527dadf"
 
 
-def test_chemical_component_catalog_scenario_1() -> None:
+def test_noninteger_charges_are_a_wrong_kind() -> None:
     with pytest.raises(TypeError):
         _catalog(charges=np.asarray((0.0, 0.0, 0.0)))
+
+
+def test_noninteger_composition_is_a_wrong_kind() -> None:
     with pytest.raises(TypeError):
         _catalog(element_composition=np.asarray(((2.0, 0.0, 2.0), (0.0, 2.0, 1.0))))
+
+
+def test_charge_shape_is_validated_before_charge_dtype() -> None:
     with pytest.raises(ValueError):
         _catalog(charges=np.asarray((0.0, 0.0)))
 
+
+def test_catalog_canonicalizes_scientific_data_and_pytree_identity() -> None:
     catalog = _catalog(charges=np.asarray((0, 0, -1), dtype=np.int64))
     reference = _catalog()
     assert reference.catalog_id == _CATALOG_ID
@@ -55,6 +63,11 @@ def test_chemical_component_catalog_scenario_1() -> None:
     leaves, treedef = jax.tree_util.tree_flatten(reference)
     assert [leaf.shape for leaf in leaves] == [(3,), (2, 3), (3,)]
     assert treedef == jax.tree_util.tree_structure(_catalog())
+
+
+def test_catalog_preserves_names_and_accepts_valid_empty_elements_and_numeric_masses() -> (
+    None
+):
     padded = _catalog(component_names=(" H2", "O2", "H2O"))
     empty = _catalog(
         element_names=(),
@@ -67,6 +80,9 @@ def test_chemical_component_catalog_scenario_1() -> None:
     np.testing.assert_array_equal(parsed.molar_masses, (2.0, 32.0, 18.0))
     with pytest.raises(TypeError):
         _catalog(molar_masses=[2.0 + 1.0j, 32.0, 18.0])
+
+
+def test_invalid_catalog_values_raise_value_errors() -> None:
     cases = (
         {"component_names": ()},
         {"component_names": ("H2", "", "H2O")},
@@ -90,6 +106,9 @@ def test_chemical_component_catalog_scenario_1() -> None:
     for overrides in cases:
         with pytest.raises(ValueError):
             _catalog(**overrides)
+
+
+def test_empty_provenance_is_refused() -> None:
     with pytest.raises(ValueError):
         ChemicalComponentCatalog(
             ("H2",), np.asarray((2.016,)), ("H",), np.asarray(((2,),)), provenance=""

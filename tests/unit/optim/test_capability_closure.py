@@ -11,7 +11,7 @@ import jax.random as jr
 import phydrax as phx
 
 
-def test_capability_closure_scenario_1() -> None:
+def test_finite_top_k_pareto_and_landscape_are_index_stable() -> None:
     space = phx.optim.FiniteProductSpace(
         phx.optim.FiniteAxis(jnp.asarray([3.0, 1.0, 1.0, 2.0]))
     )
@@ -36,6 +36,9 @@ def test_capability_closure_scenario_1() -> None:
         direct[:, None] < direct[None, :], axis=-1
     )
     assert not jnp.any(dominates)
+
+
+def test_sparse_conic_program_retains_relation_and_native_method_capability() -> None:
     relation = phx.sparse.EdgeRelation(
         jnp.asarray([0, 1], dtype=jnp.int32),
         jnp.asarray([0, 1], dtype=jnp.int32),
@@ -55,6 +58,9 @@ def test_capability_closure_scenario_1() -> None:
     assert method.capabilities.sparse
     # ty: ignore[unresolved-attribute]
     assert program.constraint_matrix.sparse_storage().nnz == 2
+
+
+def test_bounded_mixed_integer_program_rejects_unbounded_discrete_roles() -> None:
     relaxation = phx.optim.LinearProgram(jnp.asarray([1.0, 0.0]))
     try:
         phx.optim.MixedIntegerProgram(relaxation, integer_indices=(0,))

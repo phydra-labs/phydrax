@@ -1488,11 +1488,6 @@ def _unit(topology: _Topology, /) -> bool:
     return bool(np.all((lengths >= _LOWER) & (lengths <= _UPPER)))
 
 
-def _band_excess(lengths: np.ndarray, /) -> np.ndarray:
-    """Distance of ``ln L`` from the unit band ``[-ln sqrt(2), ln sqrt(2)]``."""
-    return np.maximum(np.abs(np.log(lengths)) - np.log(_UPPER), 0.0)
-
-
 def _stall_potential(topology: _Topology, /) -> tuple[int, int]:
     """Well-founded stall measure: out-of-band edges, then quantized band excess.
 

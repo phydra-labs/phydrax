@@ -100,7 +100,7 @@ def _implicit_policy(*, maximum_steps: Any = 40, absolute: Any = 1e-10) -> Any:
     )
 
 
-def test_partitioned_coupling_scenario_1() -> None:
+def test_graph_identity_is_declaration_order_invariant_and_compiles_one_scc() -> None:
     graph, states, values = _linear_graph()
     reordered = cpl.CouplingGraph(
         tuple(reversed(graph.subsystems)),
@@ -119,6 +119,9 @@ def test_partitioned_coupling_scenario_1() -> None:
     assert len(prepared.stages) == 1
     assert prepared.stages[0].cyclic
     assert prepared.report.resources.interface_size == 2
+
+
+def test_graph_rejects_mismatched_direct_spaces_and_missing_driver() -> None:
     first = phx.linalg.ArraySpace((1,), space_id="first")
     second = phx.linalg.ArraySpace((1,), space_id="second")
     output = cpl.CouplingPort("output", "output", first, reference_scale=1.0)
@@ -150,6 +153,9 @@ def test_partitioned_coupling_scenario_1() -> None:
             (jnp.zeros(1),),
             policy=cpl.ExplicitCouplingPolicy(cpl.CouplingSweep("jacobi")),
         )
+
+
+def test_explicit_jacobi_completes_without_claiming_convergence() -> None:
     graph, states, values = _linear_graph()
     prepared = cpl.prepare_coupling(
         graph,
@@ -170,6 +176,9 @@ def test_partitioned_coupling_scenario_1() -> None:
         result.diagnostics.exchange_residual_norms,
         jnp.asarray([0.0, 0.5]),
     )
+
+
+def test_explicit_gauss_seidel_order_changes_the_single_sweep() -> None:
     graph, states, values = _linear_graph()
     policy = cpl.ExplicitCouplingPolicy(
         cpl.CouplingSweep("gauss-seidel", subsystem_order=("b", "a"))
@@ -181,6 +190,9 @@ def test_partitioned_coupling_scenario_1() -> None:
     assert bool(result.successful)
     assert jnp.allclose(result.accepted_state.exchange_values[0], 0.25)
     assert jnp.allclose(result.accepted_state.exchange_values[1], 0.5)
+
+
+def test_implicit_anderson_certifies_the_physical_interface_root_under_jit() -> None:
     graph, states, values = _linear_graph()
     prepared = cpl.prepare_coupling(graph, states, values, policy=_implicit_policy())
 
@@ -196,6 +208,11 @@ def test_partitioned_coupling_scenario_1() -> None:
         result.accepted_state.exchange_values[1], jnp.asarray([2.0 / 3.0]), atol=1e-8
     )
     assert jnp.all(result.diagnostics.exchange_certified)
+
+
+def test_implicit_iterations_replay_the_window_checkpoint_instead_of_chaining_state() -> (
+    None
+):
     graph, states, values = _linear_graph(count_state=True)
     prepared = cpl.prepare_coupling(graph, states, values, policy=_implicit_policy())
 
@@ -208,7 +225,7 @@ def test_partitioned_coupling_scenario_1() -> None:
     assert int(result.diagnostics.participant_evaluations[0]) > 1
 
 
-def test_partitioned_coupling_scenario_2() -> None:
+def test_iteration_exhaustion_keeps_the_window_checkpoint() -> None:
     graph, states, values = _linear_graph()
     prepared = cpl.prepare_coupling(
         graph,
@@ -225,6 +242,9 @@ def test_partitioned_coupling_scenario_2() -> None:
     assert float(result.accepted_state.time) == pytest.approx(0.0)
     assert jnp.allclose(result.accepted_state.exchange_values[0], 0.0)
     assert not jnp.allclose(result.candidate_state.exchange_values[1], 0.0)
+
+
+def test_participant_failure_rolls_back_the_entire_window_and_rollout_stops() -> None:
     graph, states, values = _linear_graph(fail_b=True)
     problem = cpl.CouplingProblem(
         graph,
@@ -247,6 +267,9 @@ def test_partitioned_coupling_scenario_2() -> None:
     assert solution.retained_valid.tolist() == [True, True, False, False]
     assert int(solution.statuses[1]) == int(cpl.CouplingStatus.PARTICIPANT_FAILURE)
     assert jnp.all(solution.participant_evaluations[2] == 0)
+
+
+def test_final_physical_certification_can_reject_a_loose_nonlinear_success() -> None:
     graph, states, values = _linear_graph()
     policy = cpl.ImplicitCouplingPolicy(
         phx.nonlinear.FixedPointIteration(),
@@ -270,7 +293,7 @@ def test_partitioned_coupling_scenario_2() -> None:
     assert float(result.accepted_state.time) == pytest.approx(0.0)
 
 
-def test_partitioned_coupling_scenario_3() -> None:
+def test_numeric_refresh_preserves_plan_identity_and_increments_version() -> None:
     graph, states, values = _linear_graph()
     prepared = cpl.prepare_coupling(
         graph,
@@ -291,6 +314,9 @@ def test_partitioned_coupling_scenario_3() -> None:
     assert refreshed.plan_id == prepared.plan_id
     assert int(refreshed.numeric_version) == 1
     assert jnp.allclose(result.accepted_state.exchange_values[1], 1.0)
+
+
+def test_forward_and_paired_adjoint_field_exchanges_preserve_virtual_work() -> None:
     source_space = _field_space("source")
     target_space = _field_space("target")
     matrix = jnp.asarray([[1.0, 0.0, 0.0], [0.25, 0.5, 0.25], [0.0, 0.0, 1.0]])

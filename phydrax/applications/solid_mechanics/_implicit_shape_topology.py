@@ -1310,15 +1310,19 @@ def _warm_start_state(
             return current_state, True
         _validate_forest_transition_state(state_transition, current_state)
         leaves, treedef = jax.tree.flatten(current_state)
-        transferred_leaves: list[Array] = []
-        for leaf in leaves:
-            result = state_transition.routes.apply(leaf)
-            if not jax.device_get(result.successful):
-                raise ValueError(
-                    "ForestFieldTransition failed conservation or finiteness validation."
-                )
-            transferred_leaves.append(result.values)
-        return jax.tree.unflatten(treedef, transferred_leaves), True
+        transferred = tuple(state_transition.routes.apply(leaf) for leaf in leaves)
+        successful = jax.tree.reduce(
+            jnp.logical_and,
+            tuple(result.successful for result in transferred),
+            initializer=jnp.asarray(True),
+        )
+        if not bool(jax.device_get(successful)):
+            raise ValueError(
+                "ForestFieldTransition failed conservation or finiteness validation."
+            )
+        return jax.tree.unflatten(
+            treedef, [result.values for result in transferred]
+        ), True
     warm = state_transition(current_state, prev_full_sdf, cand_full_sdf)
     if jax.tree.structure(warm) != jax.tree.structure(current_state):
         raise ValueError(

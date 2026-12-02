@@ -26,7 +26,7 @@ def _prepared() -> Any:
     ).prepare()
 
 
-def test_multipole_layer_adapters_scenario_1() -> None:
+def test_weighted_single_and_double_layer_adapters_match_direct_kernels() -> None:
     prepared = _prepared()
     strengths = DENSITY * WEIGHTS
     single = phx.operators.evaluate_laplace_layer_multipole_3d(
@@ -53,6 +53,9 @@ def test_multipole_layer_adapters_scenario_1() -> None:
         axis=1,
     )
     np.testing.assert_allclose(double.values, expected_double, rtol=3.5e-2, atol=1e-3)
+
+
+def test_qbx_adapter_far_locals_reproduce_far_field_at_centers() -> None:
     sources, targets, density, weights = _clustered_layer()
     prepared = phx.operators.LaplaceMultipolePlan3D(
         sources,
@@ -75,6 +78,9 @@ def test_multipole_layer_adapters_scenario_1() -> None:
     assert int(evaluation.m2p_count) > 0
     assert float(jnp.max(jnp.abs(evaluation.far_values))) > 1e-3
     np.testing.assert_allclose(local_values, evaluation.far_values, rtol=1e-9, atol=1e-11)
+
+
+def test_layer_and_qbx_adapters_accept_plane_far_execution() -> None:
     prepared = phx.operators.LaplaceMultipolePlan3D(
         SOURCES,
         [-1.0, -1.0, -1.0],

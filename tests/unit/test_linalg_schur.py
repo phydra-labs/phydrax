@@ -28,7 +28,7 @@ def _problem(matrix: Any, *, operator_id: Any = "general-schur") -> Any:
 
 
 @cpu_schur
-def test_linalg_schur_scenario_1() -> None:
+def test_complex_schur_reconstructs_nonnormal_operator_and_reports_spectrum() -> None:
     matrix = jnp.asarray(
         [
             [1.0, 8.0, 0.0],
@@ -54,6 +54,10 @@ def test_linalg_schur_scenario_1() -> None:
     )
     assert result.diagnostics.departure_from_normality > 0.5
     assert result.provenance.ordering == "backend Schur order; no eigenvalue reordering"
+
+
+@cpu_schur
+def test_schur_relation_and_column_diagnostics_hold_for_complex_operator() -> None:
     matrix = jnp.asarray(
         [
             [1.0 + 2.0j, 3.0 - 1.0j, 0.5j],
@@ -73,6 +77,10 @@ def test_linalg_schur_scenario_1() -> None:
         float(jnp.linalg.norm(relation))
     )
     assert result.diagnostics.unitarity_error < 1e-12
+
+
+@cpu_schur
+def test_schur_planning_enforces_materialization_and_resource_budgets() -> None:
     problem = _problem(jnp.eye(4), operator_id="budgeted-schur")
     materialization_policy = eig.SchurSolvePolicy(
         materialization=la.MaterializationPolicy(max_entries=15)
@@ -86,6 +94,10 @@ def test_linalg_schur_scenario_1() -> None:
     )
     with pytest.raises(ValueError, match="preparation estimate"):
         eig.plan_schur_eigensolve(problem, resource_policy)
+
+
+@cpu_schur
+def test_schur_status_reports_an_unsatisfied_zero_tolerance() -> None:
     matrix = jnp.asarray(
         [
             [1.0, 8.0, 0.0],
@@ -103,6 +115,10 @@ def test_linalg_schur_scenario_1() -> None:
     assert result.status == int(eig.SchurSolveStatus.RESIDUAL_TOLERANCE_NOT_MET)
     assert not result.successful
     assert not result.diagnostics.converged
+
+
+@cpu_schur
+def test_schur_rejects_nonfinite_inputs_and_incompatible_refreshes() -> None:
     with pytest.raises(ValueError, match="finite"):
         eig.prepare_schur_eigensolve(
             _problem(jnp.asarray([[1.0, jnp.nan], [0.0, 2.0]]), operator_id="nan-schur")
@@ -116,6 +132,10 @@ def test_linalg_schur_scenario_1() -> None:
             prepared,
             _problem(2.0 * jnp.eye(2), operator_id="second-schur"),
         )
+
+
+@cpu_schur
+def test_defective_jordan_block_preserves_schur_semantics_without_eigenvectors() -> None:
     matrix = jnp.asarray(
         [
             [2.0, 1.0, 0.0],

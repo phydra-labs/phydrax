@@ -179,7 +179,7 @@ def test_complex_pfaffian_phase_and_jastrow_log_compose_without_phase_loss() -> 
     assert jnp.allclose(value.phase, jnp.exp(0.55j))
 
 
-def test_pfaffian_jastrow_scenario_1() -> None:
+def test_constructor_and_callable_outputs_require_exact_finite_shapes() -> None:
     with pytest.raises(ValueError, match="positive and even"):
         PfaffianJastrowAmplitude(
             _two_particle_pairing,
@@ -207,6 +207,9 @@ def test_pfaffian_jastrow_scenario_1() -> None:
     wrong_jastrow = _amplitude(_two_particle_pairing, lambda coordinates: jnp.zeros((1,)))
     with pytest.raises(ValueError, match="jastrow"):
         wrong_jastrow(jnp.asarray([[0.0], [1.0]]))
+
+
+def test_incremental_target_rejects_unsupported_mixed_precision_lu() -> None:
     status = FailurePolicy("status")
     update_policy = LowRankSolvePolicy(
         LinearSolvePolicy(
@@ -228,6 +231,11 @@ def test_pfaffian_jastrow_scenario_1() -> None:
             update_policy=update_policy,
             maximum_chains=1,
         )
+
+
+def test_incremental_target_rejects_a_pfaffian_node_without_singular_solve_state() -> (
+    None
+):
     model = _amplitude(_two_particle_pairing)
     target = pfaffian_jastrow_incremental_target(
         model,
@@ -245,6 +253,11 @@ def test_pfaffian_jastrow_scenario_1() -> None:
     assert not proposal.proposed_cache.native_valid
     assert not proposal.proposed_cache.compact_eligible
     assert jnp.isneginf(proposal.proposed_cache.log_abs)
+
+
+def test_incremental_target_compact_ratio_phase_and_acceptance_selection_are_exact() -> (
+    None
+):
     model = _incremental_amplitude()
     target = _incremental_target(model)
     current = _coordinates()
@@ -280,6 +293,9 @@ def test_pfaffian_jastrow_scenario_1() -> None:
     assert jnp.array_equal(accepted.position, proposed)
     assert accepted.cache.sequence.active_rank == 2
     assert jnp.allclose(accepted.log_target, 2.0 * exact_proposed.log_abs)
+
+
+def test_incremental_target_rebases_when_fixed_capacity_is_exhausted() -> None:
     model = _incremental_amplitude()
     target = _incremental_target(model, capacity=2)
     current = _coordinates()
@@ -303,6 +319,9 @@ def test_pfaffian_jastrow_scenario_1() -> None:
         atol=2e-6,
     )
     assert jnp.allclose(second.proposed_cache.phase, exact.phase)
+
+
+def test_incremental_target_scheduled_exact_refresh_rebases_compact_history() -> None:
     model = _incremental_amplitude()
     target = _incremental_target(model, capacity=4, refresh_cadence=2)
     current = _coordinates()
@@ -319,6 +338,9 @@ def test_pfaffian_jastrow_scenario_1() -> None:
     assert refreshed.cache.sequence.active_rank == 0
     assert jnp.allclose(refreshed.log_target, 2.0 * model(proposed).log_abs)
     assert jnp.allclose(refreshed.cache.phase, model(proposed).phase)
+
+
+def test_pfaffian_node_is_an_invalid_zero_amplitude() -> None:
     amplitude = _amplitude(lambda coordinates: jnp.zeros((2, 2)))
     value = amplitude(jnp.asarray([[0.0], [1.0]]))
 
@@ -348,7 +370,7 @@ def test_required_skew_policy_failure_propagates_to_amplitude_validity() -> None
     assert not value.nonzero
 
 
-def test_pfaffian_jastrow_scenario_2() -> None:
+def test_external_vmap_and_jit_preserve_canonical_batch_shape() -> None:
     amplitude = _amplitude(
         _two_particle_pairing,
         lambda coordinates: 0.1 * jnp.sum(coordinates),
@@ -370,6 +392,11 @@ def test_pfaffian_jastrow_scenario_2() -> None:
     assert jnp.all(values.valid)
     assert jnp.allclose(values.log_abs, expected)
     assert jnp.allclose(values.phase, jnp.ones((3,), dtype=values.phase.dtype))
+
+
+def test_model_bound_target_factory_rebinds_parameter_changes_with_stable_identity() -> (
+    None
+):
     policy = _update_policy()
     factory = eqx.Partial(
         pfaffian_jastrow_incremental_target,

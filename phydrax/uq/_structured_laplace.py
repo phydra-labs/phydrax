@@ -323,103 +323,31 @@ def fit_structured_laplace(
         def curvature_mv(vector: Array) -> Array:
             return residual_linearization.vjp(residual_linearization.jvp(vector))
 
-    retained_rank: int | None = None
-    if curvature in ("lanczos", "lobpcg"):
-        retained_rank = rank_
-        space = la.ArraySpace((dimension,), dtype=flat_position.dtype)
-        operator = la.FunctionLinearOperator(
-            curvature_mv,
-            source=space,
-            target=space,
-            properties=la.OperatorProperties(
-                self_adjoint=True,
-                evidence={"self_adjoint": "construction"},
-            ),
-            operator_id="structured-curvature-action",
-        )
-        method = (
-            eigen_api.RestartedLanczos(
-                subspace_dimension=min(dimension, max(2 * rank_ + 4, rank_ + 2)),
-                restart_dimension=rank_,
-            )
-            if curvature == "lanczos"
-            else eigen_api.LOBPCG(block_dimension=rank_)
-        )
-        spectrum = eigen_api.eigensolve(
-            eigen_api.Eigenproblem(
-                operator,
-                problem_id="structured-curvature-low-rank",
-            ),
-            policy=eigen_api.EigenSolvePolicy(
-                method,
-                count=rank_,
-                which="largest-magnitude",
-                max_steps=max(32, 4 * dimension),
-                tolerance=eigen_api.EigenTolerancePolicy(
-                    relative=tolerance_,
-                    absolute=tolerance_,
-                    orthogonality=max(tolerance_, 1e-6),
-                ),
-                key=key,
-            ),
-        )
-        retained_values = spectrum.eigenvalues
-        retained_vectors = spectrum.eigenvectors
-        full_successful = spectrum.successful
-        matrix = None
-        diagonal = None
-    elif curvature == "diagonal":
-
-        def diagonal_entry(index: Array) -> Array:
-            unit = jnp.zeros_like(flat_position).at[index].set(1)
-            return jnp.real(curvature_mv(unit)[index])
-
-        diagonal = jax.lax.map(diagonal_entry, jnp.arange(dimension, dtype=jnp.int32))
-        matrix = None
-        retained_values = None
-        retained_vectors = None
-        full_successful = jnp.all(jnp.isfinite(diagonal))
-    else:
-        basis = jnp.eye(dimension, dtype=flat_position.dtype)
-        matrix = jax.vmap(curvature_mv)(basis).T
-        matrix = 0.5 * (matrix + jnp.conj(matrix.T))
-        diagonal = None
-        retained_values, retained_vectors, full_successful = _native_eigh(matrix)
+    (
+        matrix,
+        diagonal,
+        retained_values,
+        retained_vectors,
+        full_successful,
+        retained_rank,
+    ) = _estimate_structured_curvature(
+        curvature, flat_position, curvature_mv, rank_, key, tolerance_
+    )
 
     baseline_precision = jnp.asarray(prior_value, dtype=jnp.real(flat_position).dtype)
-    precision = None
-    diagonal_precision = None
-    precision_values = None
-    if curvature == "diagonal":
-        if diagonal is None:
-            raise RuntimeError("Diagonal curvature state is missing.")
-        diagonal_precision = diagonal + baseline_precision
-        positive = jnp.all(diagonal_precision > tolerance_)
-        precision_successful = full_successful & jnp.all(jnp.isfinite(diagonal_precision))
-        diagonal_precision = eqx.error_if(
-            diagonal_precision,
-            ~(precision_successful & positive),
-            "Structured Laplace posterior precision is not positive definite.",
+    precision, diagonal_precision, precision_values, precision_successful, positive = (
+        _prepare_structured_precision(
+            curvature,
+            baseline_precision,
+            tolerance_,
+            dimension,
+            matrix,
+            diagonal,
+            retained_values,
+            retained_vectors,
+            full_successful,
         )
-    else:
-        if retained_values is None or retained_vectors is None:
-            raise RuntimeError("Spectral curvature state is missing.")
-        precision_values = retained_values + baseline_precision
-        positive = jnp.all(precision_values > tolerance_)
-        if curvature != "full":
-            positive = positive & (baseline_precision > tolerance_)
-        precision_successful = full_successful & jnp.all(jnp.isfinite(precision_values))
-        precision_values = eqx.error_if(
-            precision_values,
-            ~(precision_successful & positive),
-            "Structured Laplace posterior precision is not positive definite.",
-        )
-        if curvature == "full":
-            if matrix is None:
-                raise RuntimeError("Full curvature state is missing.")
-            precision = matrix + baseline_precision * jnp.eye(
-                dimension, dtype=matrix.dtype
-            )
+    )
 
     def apply_spectral(vector: Array, power: float) -> Array:
         if diagonal_precision is not None:
@@ -501,6 +429,134 @@ def fit_structured_laplace(
         likelihood_curvature=likelihood_curvature,
         approximate_memory_bytes=memory,
     )
+
+
+def _estimate_structured_curvature(
+    curvature: StructuredCurvature,
+    flat_position: Array,
+    curvature_mv: Callable[[Array], Array],
+    rank_: int,
+    key: Array | None,
+    tolerance_: float,
+) -> tuple[Array | None, Array | None, Array | None, Array | None, Array, int | None]:
+    dimension = flat_position.size
+    retained_rank: int | None = None
+    if curvature in ("lanczos", "lobpcg"):
+        retained_rank = rank_
+        space = la.ArraySpace((dimension,), dtype=flat_position.dtype)
+        operator = la.FunctionLinearOperator(
+            curvature_mv,
+            source=space,
+            target=space,
+            properties=la.OperatorProperties(
+                self_adjoint=True,
+                evidence={"self_adjoint": "construction"},
+            ),
+            operator_id="structured-curvature-action",
+        )
+        method = (
+            eigen_api.RestartedLanczos(
+                subspace_dimension=min(dimension, max(2 * rank_ + 4, rank_ + 2)),
+                restart_dimension=rank_,
+            )
+            if curvature == "lanczos"
+            else eigen_api.LOBPCG(block_dimension=rank_)
+        )
+        spectrum = eigen_api.eigensolve(
+            eigen_api.Eigenproblem(
+                operator,
+                problem_id="structured-curvature-low-rank",
+            ),
+            policy=eigen_api.EigenSolvePolicy(
+                method,
+                count=rank_,
+                which="largest-magnitude",
+                max_steps=max(32, 4 * dimension),
+                tolerance=eigen_api.EigenTolerancePolicy(
+                    relative=tolerance_,
+                    absolute=tolerance_,
+                    orthogonality=max(tolerance_, 1e-6),
+                ),
+                key=key,
+            ),
+        )
+        retained_values = spectrum.eigenvalues
+        retained_vectors = spectrum.eigenvectors
+        full_successful = spectrum.successful
+        matrix = None
+        diagonal = None
+    elif curvature == "diagonal":
+
+        def diagonal_entry(index: Array) -> Array:
+            unit = jnp.zeros_like(flat_position).at[index].set(1)
+            return jnp.real(curvature_mv(unit)[index])
+
+        diagonal = jax.lax.map(diagonal_entry, jnp.arange(dimension, dtype=jnp.int32))
+        matrix = None
+        retained_values = None
+        retained_vectors = None
+        full_successful = jnp.all(jnp.isfinite(diagonal))
+    else:
+        basis = jnp.eye(dimension, dtype=flat_position.dtype)
+        matrix = jax.vmap(curvature_mv)(basis).T
+        matrix = 0.5 * (matrix + jnp.conj(matrix.T))
+        diagonal = None
+        retained_values, retained_vectors, full_successful = _native_eigh(matrix)
+    return (
+        matrix,
+        diagonal,
+        retained_values,
+        retained_vectors,
+        full_successful,
+        retained_rank,
+    )
+
+
+def _prepare_structured_precision(
+    curvature: StructuredCurvature,
+    baseline_precision: Array,
+    tolerance_: float,
+    dimension: int,
+    matrix: Array | None,
+    diagonal: Array | None,
+    retained_values: Array | None,
+    retained_vectors: Array | None,
+    full_successful: Array,
+) -> tuple[Array | None, Array | None, Array | None, Array, Array]:
+    precision = None
+    diagonal_precision = None
+    precision_values = None
+    if curvature == "diagonal":
+        if diagonal is None:
+            raise RuntimeError("Diagonal curvature state is missing.")
+        diagonal_precision = diagonal + baseline_precision
+        positive = jnp.all(diagonal_precision > tolerance_)
+        precision_successful = full_successful & jnp.all(jnp.isfinite(diagonal_precision))
+        diagonal_precision = eqx.error_if(
+            diagonal_precision,
+            ~(precision_successful & positive),
+            "Structured Laplace posterior precision is not positive definite.",
+        )
+    else:
+        if retained_values is None or retained_vectors is None:
+            raise RuntimeError("Spectral curvature state is missing.")
+        precision_values = retained_values + baseline_precision
+        positive = jnp.all(precision_values > tolerance_)
+        if curvature != "full":
+            positive = positive & (baseline_precision > tolerance_)
+        precision_successful = full_successful & jnp.all(jnp.isfinite(precision_values))
+        precision_values = eqx.error_if(
+            precision_values,
+            ~(precision_successful & positive),
+            "Structured Laplace posterior precision is not positive definite.",
+        )
+        if curvature == "full":
+            if matrix is None:
+                raise RuntimeError("Full curvature state is missing.")
+            precision = matrix + baseline_precision * jnp.eye(
+                dimension, dtype=matrix.dtype
+            )
+    return precision, diagonal_precision, precision_values, precision_successful, positive
 
 
 def _tree_nbytes(tree: PyTree[Any], /) -> int:

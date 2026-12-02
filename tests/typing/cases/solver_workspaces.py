@@ -15,6 +15,7 @@ from phydrax.nonlinear import CausalAdjointPolicy, CausalAdjointRoute
 from phydrax.optim import (
     ResidualGraphLinearization,
     SchurComplementPlan,
+    SchurSolveResult,
     solve_schur_system,
 )
 
@@ -27,7 +28,7 @@ def operator_curvature(
 ) -> None:
     assert_type(model.curvature, AbstractLinearOperator)
     assert_type(model.curvature.target.flatten(model.curvature.mv(gradient)), Array)
-    assert_type(solve_schur_system(model.curvature, gradient, schur), Array)
+    assert_type(solve_schur_system(model.curvature, gradient, schur), SchurSolveResult)
     certificate = inverse_residual_certificate(model.curvature, inverse_action)
     assert_type(certificate, InverseResidualCertificate)
     assert_type(certificate.condition_upper_bound, Array)

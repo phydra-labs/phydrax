@@ -68,7 +68,7 @@ def _constant_kernel_transfer(*, reduction: Any) -> Any:
     )
 
 
-def test_geometry_neural_operators_scenario_1() -> None:
+def test_tensor_grid_latent_geometry_tracks_case_bounds_and_measure() -> None:
     source = jnp.array(
         [
             [[0.0, -1.0], [2.0, -1.0], [0.0, 3.0], [2.0, 3.0]],
@@ -87,6 +87,9 @@ def test_geometry_neural_operators_scenario_1() -> None:
     assert coordinates.shape == (2, 12, 2)
     assert jnp.allclose(jnp.sum(weights, axis=-1), jnp.array([8.0, 2.0]))
     assert tuple(axis.size for axis in geometry.axes()) == (4, 3)
+
+
+def test_regional_farthest_points_are_deterministic_case_local_and_masked() -> None:
     source = jnp.array(
         [
             [[0.0], [1.0], [2.0], [100.0]],
@@ -104,6 +107,9 @@ def test_geometry_neural_operators_scenario_1() -> None:
     assert jnp.all(first[0] <= 2.0)
     assert jnp.all(first[1] >= 10.0)
     assert jnp.all(first[1] <= 12.0)
+
+
+def test_regional_graph_processor_is_measure_scale_invariant_and_jittable() -> None:
     processor = RegionalGraphProcessor(
         3,
         1,
@@ -142,6 +148,9 @@ def test_geometry_neural_operators_scenario_1() -> None:
     assert reference.shape == values.shape
     assert jnp.all(jnp.isfinite(reference))
     assert jnp.allclose(reference, rescaled, rtol=1e-10, atol=1e-10)
+
+
+def test_kernel_transfer_distinguishes_integral_and_normalized_measure() -> None:
     source = (jnp.arange(8, dtype="float64") + 0.5)[:, None] / 8.0
     target = jnp.array([[0.25], [0.75]])
     values = jnp.arange(8, dtype="float64")
@@ -162,6 +171,9 @@ def test_geometry_neural_operators_scenario_1() -> None:
 
     assert jnp.allclose(integral[:, 0], 2.0)
     assert jnp.allclose(normalized[:, 0], 1.0)
+
+
+def test_kernel_and_attention_transfers_are_jittable_and_differentiable() -> None:
     source = jnp.array([[[0.0], [0.5], [1.0]]])
     target = jnp.array([[[0.2], [0.8]]])
     values = jnp.array([[1.0, 2.0, 3.0]])
@@ -211,7 +223,7 @@ def test_geometry_neural_operators_scenario_1() -> None:
         assert all(jnp.all(jnp.isfinite(leaf)) for leaf in gradient_leaves)
 
 
-def test_geometry_neural_operators_scenario_2() -> None:
+def test_integral_transfer_rejects_implicit_point_cloud_measure() -> None:
     transfer = GraphKernelTransfer(
         in_channels=1,
         out_channels=2,
@@ -228,6 +240,9 @@ def test_geometry_neural_operators_scenario_2() -> None:
             coordinates,
             source_measure=None,
         )
+
+
+def test_multiscale_gates_form_a_partition_of_unity() -> None:
     transfers = tuple(
         GraphKernelTransfer(
             in_channels=1,
@@ -265,6 +280,9 @@ def test_geometry_neural_operators_scenario_2() -> None:
     assert jnp.allclose(jnp.sum(gates, axis=-1), 1.0)
     assert output.shape == (1, 2, 3)
     assert jnp.all(jnp.isfinite(output))
+
+
+def test_gino_supports_per_case_geometry_independent_queries_and_masks() -> None:
     model = _gino()
     batch = _gino_batch()
 
@@ -273,6 +291,9 @@ def test_geometry_neural_operators_scenario_2() -> None:
     assert output.shape == (2, 5)
     assert jnp.all(jnp.isfinite(output))
     assert jnp.allclose(output[1, 3:], 0.0)
+
+
+def test_gino_supports_query_covariates_and_source_permutation() -> None:
     model = _gino(query_channels=1)
     batch = _gino_batch(query_covariates=True)
     reference = model(batch)
@@ -291,6 +312,9 @@ def test_geometry_neural_operators_scenario_2() -> None:
     )
 
     assert jnp.allclose(model(permuted), reference, rtol=1e-10, atol=1e-10)
+
+
+def test_gino_fuses_independently_sampled_multiple_sources() -> None:
     first_coordinates = jnp.linspace(0.0, 1.0, 8)[:, None]
     second_coordinates = jnp.linspace(0.05, 0.95, 9)[:, None]
     query = jnp.linspace(0.1, 0.9, 4)[:, None]
@@ -506,7 +530,7 @@ def _rigno(*, key: Any = jr.key(30)) -> Any:
     )
 
 
-def test_geometry_neural_operators_scenario_3() -> None:
+def test_rigno_supports_case_geometry_query_masks_and_graph_isolation() -> None:
     model = _rigno()
     batch = _gino_batch()
     source = batch.input("u")
@@ -531,6 +555,9 @@ def test_geometry_neural_operators_scenario_3() -> None:
     assert jnp.allclose(reference[1, 3:], 0.0)
     assert jnp.allclose(reference[0], modified[0], rtol=1e-12, atol=1e-12)
     assert not jnp.allclose(reference[1, :3], modified[1, :3])
+
+
+def test_operator_transformer_patch_roundtrip_measure_scaling_and_masks() -> None:
     processor = OperatorTransformerProcessor(
         (4, 4),
         2,
@@ -571,6 +598,9 @@ def test_geometry_neural_operators_scenario_3() -> None:
     assert jnp.all(jnp.isfinite(reference))
     assert jnp.allclose(reference, rescaled, rtol=1e-10, atol=1e-10)
     assert jnp.allclose(reference[1, 10:], 0.0)
+
+
+def test_operator_transformer_has_finite_parameter_gradients() -> None:
     processor = OperatorTransformerProcessor(
         (4, 4),
         2,
@@ -603,6 +633,9 @@ def test_geometry_neural_operators_scenario_3() -> None:
     assert jnp.isfinite(loss)
     assert leaves
     assert all(jnp.all(jnp.isfinite(leaf)) for leaf in leaves)
+
+
+def test_gaot_supports_case_geometry_query_masks_and_graph_isolation() -> None:
     model = _gaot()
     batch = _gaot_batch()
     source = batch.input("u")

@@ -194,7 +194,7 @@ def _fixed_smoothing_transition_objective(value: Any, result: Any, smoother: Any
     return total
 
 
-def test_particle_smoothing_scenario_1() -> None:
+def test_resampling_ancestry_is_the_exact_post_resampling_genealogy() -> None:
     for method in ["systematic", "multinomial"]:
         result = phx.uq.bootstrap_particle_filter(
             jr.key(1),
@@ -227,6 +227,9 @@ def test_particle_smoothing_scenario_1() -> None:
         expected = expected - jax.scipy.special.logsumexp(expected)
         assert jnp.allclose(smoother.log_weights[0], expected)
         assert smoother.ancestry_gradient == "stop"
+
+
+def test_resampling_indices_have_zero_forward_sensitivity() -> None:
     weights = jnp.log(jnp.asarray([0.6, 0.3, 0.1]))
     for method in ("systematic", "multinomial"):
         _, tangent = jax.jvp(
@@ -237,6 +240,9 @@ def test_particle_smoothing_scenario_1() -> None:
             (jnp.ones_like(weights),),
         )
         assert jnp.array_equal(tangent, jnp.zeros_like(tangent))
+
+
+def test_no_resampling_paths_keep_identity_genealogy() -> None:
     result = phx.uq.bootstrap_particle_filter(
         jr.key(2),
         _problem(),
@@ -265,6 +271,9 @@ def test_particle_smoothing_scenario_1() -> None:
     for path in paths:
         candidate = jnp.all(result.particles == path[:, None, :], axis=(0, 2))
         assert jnp.any(candidate)
+
+
+def test_backward_probabilities_match_direct_enumeration() -> None:
     result = phx.uq.bootstrap_particle_filter(
         jr.key(4),
         _problem(),
@@ -310,7 +319,7 @@ def test_particle_smoothing_scenario_1() -> None:
     assert simulation.ancestry_gradient == "stop"
 
 
-def test_particle_smoothing_scenario_2() -> None:
+def test_full_smoothing_is_not_the_fixed_lag_zero_approximation() -> None:
     result = phx.uq.bootstrap_particle_filter(
         jr.key(6),
         _problem(),
@@ -324,6 +333,9 @@ def test_particle_smoothing_scenario_2() -> None:
     assert jnp.array_equal(fixed.horizons, jnp.arange(3, dtype=jnp.int32))
     assert not jnp.allclose(full.log_weights[0], fixed.log_weights[0])
     assert full.method_id == "full-particle-ancestry"
+
+
+def test_density_methods_reject_density_free_transitions_without_fallback() -> None:
     result = phx.uq.bootstrap_particle_filter(
         jr.key(7),
         _problem(has_density=False),
@@ -339,6 +351,9 @@ def test_particle_smoothing_scenario_2() -> None:
         phx.uq.particle_backward_simulation(jr.key(8), result)
     with pytest.raises(ValueError, match="normalized transition density"):
         phx.uq.sample_particle_backward_paths(jr.key(8), result)
+
+
+def test_one_observation_fisher_score_counts_initial_transition_once() -> None:
     result = phx.uq.bootstrap_particle_filter(
         jr.key(91),
         _problem(num_steps=1, transition_value=0.8),
@@ -428,7 +443,7 @@ class _ScaledRandomWalk(phx.stochastic.AbstractTransitionKernel):
         )
 
 
-def test_particle_smoothing_scenario_3() -> None:
+def test_particle_fisher_score_excludes_fixed_transition_leaves() -> None:
     problem = _problem()
     walk = phx.stochastic.StateSpaceModel(
         problem.model.prior,
@@ -452,6 +467,9 @@ def test_particle_smoothing_scenario_3() -> None:
     assert score.transition_score.noise_scale is None
     assert score.flat_score.shape == (1,)
     assert jnp.all(jnp.isfinite(score.flat_score))
+
+
+def test_zero_mass_singular_transition_pairs_have_finite_fisher_score() -> None:
     observations = phx.stochastic.ObservationSequence(
         jnp.asarray([0.5, 1.0]),
         jnp.asarray([[0.4], [0.8]]),

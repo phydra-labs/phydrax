@@ -43,9 +43,12 @@ INTENSITY = derived_unit("Jy/sr", ((JANSKY, 1), (STERADIAN, -1)))
 FREQUENCY = 230.0e9
 
 
-def test_gr_products_scenario_1() -> None:
+def test_jansky_has_exact_physical_si_contract() -> None:
     assert JANSKY.dimension == MASS / TIME**2
     assert JANSKY.scale_to_reference == Fraction(1, 10**26)
+
+
+def test_direct_point_source_has_exact_flux_and_fourier_phase() -> None:
     position = np.asarray([0.125, -0.25])
     solid_angle = np.asarray([[0.2]])
     flux = 3.5
@@ -63,6 +66,9 @@ def test_gr_products_scenario_1() -> None:
     np.testing.assert_allclose(result.visibilities[1], 0.5 * phase, rtol=2.0e-6)
     np.testing.assert_array_equal(result.visibilities[2:], 0.0)
     assert result.parent_product_ids == (image.content_id,)
+
+
+def test_direct_centered_gaussian_matches_analytic_fourier_transform() -> None:
     sigma = 0.02
     flux = 2.75
     axis = np.linspace(-0.2, 0.2, 201)
@@ -83,6 +89,9 @@ def test_gr_products_scenario_1() -> None:
     expected = flux * np.exp(-2.0 * np.pi**2 * sigma**2 * np.sum(uv**2, axis=1))
     np.testing.assert_allclose(result.total_intensity.real, expected, rtol=2.0e-5)
     np.testing.assert_allclose(result.total_intensity.imag, 0.0, atol=1.0e-6)
+
+
+def test_bispectrum_and_closures_are_exact_and_station_gain_invariant() -> None:
     data, topology = _closure_fixture()
     result = closure_products(data, topology)
     intensity = np.asarray(data.total_intensity)
@@ -192,7 +201,7 @@ def _closure_fixture() -> Any:
     return data, topology
 
 
-def test_gr_products_scenario_2() -> None:
+def test_zero_visibility_has_explicit_safe_failure_status() -> None:
     data, topology = _closure_fixture()
     values = np.asarray(data.visibilities).copy()
     values[0, 0] = 0.0
@@ -215,6 +224,9 @@ def test_gr_products_scenario_2() -> None:
     np.testing.assert_array_equal(result.closure_amplitude, 0.0)
     np.testing.assert_array_equal(result.log_closure_amplitude, 0.0)
     assert bool(jnp.all(jnp.isfinite(result.bispectrum)))
+
+
+def test_polarization_products_use_physical_stokes_correlations_and_safe_ratios() -> None:
     sampling = _sampling([[0.0, 0.0]], [[0, 1]], ("A", "B"))
     values = np.asarray([[2.0], [0.5], [0.25], [0.1]], dtype="complex128")
     data = StokesVisibilityData(
@@ -249,6 +261,9 @@ def test_gr_products_scenario_2() -> None:
     assert int(undefined.status[0]) == int(InterferometryStatus.ZERO_AMPLITUDE)
     np.testing.assert_array_equal(undefined.fractional_linear_polarization, 0.0)
     np.testing.assert_array_equal(undefined.fractional_circular_polarization, 0.0)
+
+
+def test_content_identities_bind_units_provenance_and_fixed_topology() -> None:
     coordinates = np.zeros((1, 1, 2))
     stokes = np.asarray([[[1.0]], [[0.0]], [[0.0]], [[0.0]]])
     image = _image(stokes, coordinates, np.ones((1, 1)))

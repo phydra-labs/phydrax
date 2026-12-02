@@ -1400,7 +1400,18 @@ def _mj_l_prism_mesh() -> tuple[np.ndarray, np.ndarray]:
     return verts, np.asarray(tris, dtype=np.int32)
 
 
-def test_mujoco_convex_box_cylinder_ellipsoid_mesh_hfield_and_condim_lowering() -> None:
+type _MujocoCollisionInput = tuple[
+    SimpleNamespace,
+    _BodyFrames,
+    _SourceNames,
+    _GeomPairAdmission,
+    tuple[str, ...],
+    MujocoNativeContactTransformation,
+]
+
+
+@pytest.fixture(scope="module")
+def synthetic_mujoco_collision_input() -> _MujocoCollisionInput:
     q_z90 = np.asarray([np.sqrt(0.5), 0.0, 0.0, np.sqrt(0.5)], dtype=np.float64)
     q_id = np.asarray([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
     base_frames = _synthetic_frames(
@@ -1516,6 +1527,15 @@ def test_mujoco_convex_box_cylinder_ellipsoid_mesh_hfield_and_condim_lowering() 
         mesh_collision="auto",
         subgrid_sdf_plan=sdf_plan,
     )
+    return fake_model, frames, names, admission, geom_types, auto_policy
+
+
+def test_mujoco_auto_collision_lowering_preserves_geometry_frames_and_condim(
+    synthetic_mujoco_collision_input: _MujocoCollisionInput,
+) -> None:
+    fake_model, frames, names, admission, geom_types, auto_policy = (
+        synthetic_mujoco_collision_input
+    )
     roles: dict[int, tuple[MujocoGeomRole, str]] = {
         idx: ("non-colliding", "") for idx in range(6)
     }
@@ -1570,7 +1590,11 @@ def test_mujoco_convex_box_cylinder_ellipsoid_mesh_hfield_and_condim_lowering() 
     np.testing.assert_allclose(np.asarray(plan.materials.torsional_friction), [0.06])
     np.testing.assert_allclose(np.asarray(plan.materials.rolling_friction), [0.015])
 
-    # Convex-hull mode on concave mesh records explicit AdapterLoss.
+
+def test_mujoco_convex_hull_lowering_declares_loss_for_concave_mesh(
+    synthetic_mujoco_collision_input: _MujocoCollisionInput,
+) -> None:
+    fake_model, frames, names, admission, geom_types, _ = synthetic_mujoco_collision_input
     hull_policy = MujocoNativeContactTransformation(
         _materials(),
         "hull approximation",
@@ -1593,7 +1617,11 @@ def test_mujoco_convex_box_cylinder_ellipsoid_mesh_hfield_and_condim_lowering() 
     assert hull_plan.kinds[4] == ArticulatedPrimitiveKind.CONVEX_POLYTOPE
     assert any(loss.path == "/geoms/5/mesh" for loss in hull_losses)
 
-    # Explicit caller torsional friction is preserved untouched; invalid condim=5 refuses.
+
+def test_mujoco_condim_preserves_explicit_friction_and_rejects_invalid_dimension(
+    synthetic_mujoco_collision_input: _MujocoCollisionInput,
+) -> None:
+    fake_model, _, names, _, _, auto_policy = synthetic_mujoco_collision_input
     explicit_mats = RobotContactMaterialTable(
         np.asarray([[0, 0]], dtype=np.int64),
         np.asarray([0.8]),

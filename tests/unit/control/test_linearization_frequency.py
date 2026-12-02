@@ -47,7 +47,9 @@ from tests._control_systems import (
 DENSE = MaterializationPolicy(max_entries=4096, max_bytes=32_768)
 
 
-def test_linearization_frequency_scenario_1() -> None:
+def test_quaternion_pose_discrete_linearization_is_six_dimensional_and_sign_invariant() -> (
+    None
+):
     geometry = QuaternionPoseStateGeometry()
     local_space = ArraySpace((6,), dtype=jnp.float32)
     state_layout = StateLayout(
@@ -98,6 +100,9 @@ def test_linearization_frequency_scenario_1() -> None:
     assert jnp.all(jnp.isfinite(negative.state_matrix))
     assert bool(positive.valid)
     assert bool(negative.valid)
+
+
+def test_linearization_marks_nonfinite_operating_time_invalid() -> None:
     dynamics = make_differential_control_dynamics(
         lambda time, state, control, args: jnp.ones((1,)),
         state_shape=(1,),
@@ -114,6 +119,9 @@ def test_linearization_frequency_scenario_1() -> None:
     )
 
     assert not bool(result.valid)
+
+
+def test_scalar_state_and_control_linearization_preserves_case_axes() -> None:
     discrete = make_discrete_control_dynamics(
         lambda context, state, control, args: state**2 + 3.0 * control + context.source,
         state_shape=(),
@@ -509,7 +517,7 @@ def test_discrete_bridge_refuses_failed_transitions_and_manifold_states() -> Non
         )
 
 
-def test_linearization_frequency_scenario_2() -> None:
+def test_known_siso_continuous_and_discrete_resolvents() -> None:
     a = jnp.array([[-2.0]])
     b = jnp.array([[3.0]])
     c = jnp.array([[4.0]])
@@ -526,6 +534,9 @@ def test_linearization_frequency_scenario_2() -> None:
     discrete = discrete_transfer_function(ad, b, c, d, z)
     np.testing.assert_allclose(discrete.response[:, 0, 0], 12.0 / (z - 0.5) + 0.5)
     assert bool(jnp.all(discrete.valid))
+
+
+def test_descriptor_frequency_uses_i_omega_e_minus_a_resolvent() -> None:
     system = LinearDescriptorSystem(
         jnp.asarray([[2.0]]),
         jnp.asarray([[-3.0]]),
@@ -540,6 +551,9 @@ def test_linearization_frequency_scenario_2() -> None:
     np.testing.assert_allclose(result.state_response[0, 0], expected_state)
     np.testing.assert_allclose(result.response[0, 0], 5.0 * expected_state + 0.25)
     assert bool(result.successful)
+
+
+def test_unstable_and_singular_statuses_are_explicit() -> None:
     one = jnp.ones((1, 1))
     zero = jnp.zeros((1, 1))
     unstable = frequency_response(jnp.array([[0.25]]), one, one, zero, jnp.asarray(1.0))

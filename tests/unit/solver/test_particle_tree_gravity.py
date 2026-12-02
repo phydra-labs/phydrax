@@ -29,7 +29,7 @@ def _cloud(count: Any = 32) -> Any:
     return 0.05 + 0.9 * jax.random.uniform(key, (count, 3))
 
 
-def test_particle_tree_gravity_scenario_1() -> None:
+def test_zero_opening_tree_matches_direct_without_dense_tree_storage() -> None:
     positions = _cloud()
     masses = jnp.linspace(0.5, 1.5, positions.shape[0])
     tree = cosmology.ParticleOctreePlan3D(
@@ -51,6 +51,9 @@ def test_particle_tree_gravity_scenario_1() -> None:
     assert int(result.evidence.direct_particle_interactions) == 32 * 31
     assert tree.leaf_mass.size == (tree.depth + 1) * positions.shape[0]
     assert tree.leaf_mass.size < 8**tree.depth
+
+
+def test_barnes_hut_accepts_far_nodes_and_jits() -> None:
     positions = _cloud(64)
     masses = jnp.ones((64,))
     tree = cosmology.ParticleOctreePlan3D(
@@ -73,6 +76,9 @@ def test_particle_tree_gravity_scenario_1() -> None:
         reference
     )
     assert relative_error < 0.15
+
+
+def test_inactive_nonfinite_particles_are_ignored() -> None:
     positions = _cloud(8).at[-1].set(jnp.asarray((jnp.nan, jnp.nan, jnp.nan)))
     masses = jnp.ones((8,)).at[-1].set(jnp.nan)
     active = jnp.arange(8) < 7

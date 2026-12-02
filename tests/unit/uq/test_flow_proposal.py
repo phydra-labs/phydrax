@@ -24,7 +24,7 @@ def _normal_log_density(value: Any, *, location: Any = 0.0) -> Any:
     return -0.5 * (value - location) ** 2 - 0.5 * jnp.log(2.0 * jnp.pi)
 
 
-def test_flow_proposal_scenario_1() -> None:
+def test_independence_mh_uses_both_proposal_density_terms_and_rejects_nonfinite() -> None:
     current = jnp.asarray([0.25])
     proposal = jnp.asarray([[1.5], [jnp.nan]])
     current_target = _normal_log_density(current[0])
@@ -49,6 +49,9 @@ def test_flow_proposal_scenario_1() -> None:
     assert not info.accepted[1]
     assert info.nonfinite[1]
     assert jnp.array_equal(final.position, proposal[0])
+
+
+def test_chain_stratified_reservoir_is_bounded_and_reproducible() -> None:
     replay = _initialize_replay(
         num_chains=2,
         capacity_per_chain=3,
@@ -65,6 +68,9 @@ def test_flow_proposal_scenario_1() -> None:
     assert jnp.array_equal(first.size, jnp.asarray([3, 3]))
     assert jnp.array_equal(first.seen, jnp.asarray([5, 5]))
     assert _replay_data(first).shape == (6, 1)
+
+
+def test_default_flow_supports_scalar_and_vector_events() -> None:
     scalar_data = jnp.linspace(-2.0, 2.0, 16)[:, None]
     vector_data = jnp.stack((scalar_data[:, 0], scalar_data[:, 0] ** 2), axis=1)
     scalar = _build_default_flow(

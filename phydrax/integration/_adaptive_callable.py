@@ -10,6 +10,7 @@ from typing import TypeAlias
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import Array
 
 from .._numerics import QuadratureRuleData
@@ -72,10 +73,6 @@ def _local_rule(
     )
 
 
-def _error_norm(value: Array, /) -> Array:
-    return jnp.max(jnp.abs(jnp.asarray(value)))
-
-
 def _meets_plan_tolerance(
     value: Array,
     error: Array,
@@ -122,6 +119,73 @@ def adaptive_interval_callable(
     bounds_ = jnp.asarray(bounds)
     if bounds_.shape != (2,):
         raise ValueError("Adaptive callable bounds must have shape (2,).")
+    if jnp.issubdtype(bounds_.dtype, jnp.integer):
+        bounds_ = bounds_.astype(jax.dtypes.canonicalize_dtype(jnp.float64))
+    if not jnp.issubdtype(bounds_.dtype, jnp.floating):
+        raise TypeError("Adaptive interval bounds must be real coordinates.")
+    valid_bounds = jnp.all(jnp.isfinite(bounds_)) & (bounds_[0] < bounds_[1])
+    admitted = valid_bounds
+    # Compare sorted host breakpoints to representable endpoints without first
+    # rounding a just-outside breakpoint onto a float32 endpoint.
+    with np.errstate(over="ignore", under="ignore"):
+        declared_host = np.asarray(plan.breakpoints, dtype=bounds_.dtype)
+        if plan.breakpoints:
+            left, right = declared_host[0], declared_host[-1]
+            if float(left) > plan.breakpoints[0]:
+                left = np.nextafter(left, np.asarray(-np.inf, dtype=bounds_.dtype))
+            if float(right) < plan.breakpoints[-1]:
+                right = np.nextafter(right, np.asarray(np.inf, dtype=bounds_.dtype))
+            admitted = admitted & (bounds_[0] <= left) & (bounds_[1] >= right)
+    declared = jnp.asarray(declared_host)
+    # A batched cond may evaluate both arms. Never hand the speculative arm
+    # a breakpoint outside the requested support; its result is discarded.
+    safe_bounds = jnp.where(valid_bounds, bounds_, jnp.zeros_like(bounds_))
+    splits = jnp.where(admitted, declared, safe_bounds[0]).astype(bounds_.dtype)
+
+    def integrate(interval: Array) -> IntegrationEstimate:
+        return _integrate_admitted_interval(integrand, interval, splits, plan, precision_)
+
+    def refuse(interval: Array) -> IntegrationEstimate:
+        shape = eqx.filter_eval_shape(integrate, interval)
+        empty = jax.tree.map(lambda leaf: jnp.zeros(leaf.shape, leaf.dtype), shape)
+        status = jnp.asarray(int(IntegrationStatus.INVALID_BOUNDS), dtype=jnp.int32)
+        error = jnp.full_like(empty.error_estimate, jnp.inf)
+        empty = eqx.tree_at(
+            lambda x: (
+                x.status,
+                x.diagnostics.status,
+                x.error_estimate,
+                x.diagnostics.estimated_error,
+            ),
+            empty,
+            (status, status, error, error),
+        )
+        if empty.diagnostics.discovery is not None:
+            empty = eqx.tree_at(lambda x: x.diagnostics.discovery.status, empty, status)
+        return empty
+
+    result = jax.lax.cond(admitted, integrate, refuse, safe_bounds)
+    if plan.throw:
+        result = eqx.tree_at(
+            lambda x: x.value,
+            result,
+            eqx.error_if(
+                result.value,
+                ~result.successful,
+                "Adaptive quadrature failed to meet its numerical contract.",
+            ),
+        )
+    return result
+
+
+def _integrate_admitted_interval(
+    integrand: Callable[[Array], Array],
+    bounds_: Array,
+    splits: Array,
+    plan: AdaptiveQuadraturePlan,
+    precision_: IntegrationPrecisionPolicy,
+    /,
+) -> IntegrationEstimate:
 
     def evaluate_points(points: Array) -> Array:
         values = precision_.evaluation(jnp.asarray(integrand(points)))
@@ -146,7 +210,7 @@ def adaptive_interval_callable(
             "max_evaluations cannot fund breakpoint discovery and its output prototype."
         )
 
-    prototype = evaluate_points(jnp.asarray([0.5 * (bounds_[0] + bounds_[1])]))
+    prototype = evaluate_points(jnp.asarray([0.5 * bounds_[0] + 0.5 * bounds_[1]]))
     output_shape = prototype.shape[1:]
     discovery = None
     discovery_cost = jnp.asarray(0, dtype=jnp.int32)
@@ -168,7 +232,7 @@ def adaptive_interval_callable(
             jnp.concatenate(
                 (
                     bounds_[:1],
-                    jnp.asarray(plan.breakpoints, dtype=bounds_.dtype),
+                    splits,
                     discovered_points,
                     bounds_[1:],
                 )
@@ -197,12 +261,6 @@ def adaptive_interval_callable(
             int(IntegrationStatus.NONFINITE_INTEGRAND),
         )
         value_data = jnp.zeros(output_shape, dtype=prototype.dtype)
-        if plan.throw:
-            value_data = eqx.error_if(
-                value_data,
-                status != int(IntegrationStatus.CONVERGED),
-                "Adaptive quadrature failed to meet its numerical contract.",
-            )
         error = precision_.decision(jnp.asarray(jnp.inf))
         diagnostics = AdaptiveQuadratureDiagnostics(
             status=status,
@@ -235,11 +293,11 @@ def adaptive_interval_callable(
 
     def evaluate_interval(lower: Array, upper: Array) -> tuple[Array, Array, Array]:
         def evaluate(_: None) -> tuple[Array, Array, Array]:
-            half = 0.5 * (upper - lower)
-            center = 0.5 * (upper + lower)
+            half = 0.5 * upper - 0.5 * lower
+            center = 0.5 * upper + 0.5 * lower
             high_nodes = precision_.accumulation(high.nodes)
             high_weights = precision_.accumulation(high.weights)
-            high_points = center + half * high_nodes
+            high_points = jnp.clip(center + half * high_nodes, lower, upper)
             high_values = precision_.accumulation(evaluate_points(high_points))
             high_estimate = precision_.accumulation(
                 half * jnp.tensordot(high_weights, high_values, axes=(0, 0))
@@ -257,7 +315,9 @@ def adaptive_interval_callable(
             else:
                 if low is None:
                     raise RuntimeError("Nested adaptive rule is missing its low rule.")
-                low_points = center + half * precision_.accumulation(low.nodes)
+                low_points = jnp.clip(
+                    center + half * precision_.accumulation(low.nodes), lower, upper
+                )
                 low_values = precision_.accumulation(evaluate_points(low_points))
                 low_estimate = precision_.accumulation(
                     half
@@ -278,14 +338,20 @@ def adaptive_interval_callable(
             )
             return high_estimate, error, finite
 
+        def empty(_: None) -> tuple[Array, Array, Array]:
+            # Rule weights and the integrand can have different dtypes. The
+            # numerical arm, not the coordinate prototype, owns the result dtype.
+            estimate, error, _finite = eqx.filter_eval_shape(evaluate, None)
+            return (
+                jnp.zeros(estimate.shape, estimate.dtype),
+                jnp.zeros(error.shape, error.dtype),
+                jnp.asarray(True),
+            )
+
         return jax.lax.cond(
             upper > lower,
             evaluate,
-            lambda _: (
-                precision_.accumulation(jnp.zeros(output_shape, dtype=prototype.dtype)),
-                precision_.decision(jnp.asarray(0.0)),
-                jnp.asarray(True),
-            ),
+            empty,
             operand=None,
         )
 
@@ -418,7 +484,7 @@ def adaptive_interval_callable(
                 selected = jnp.argmax(jnp.where(active_values, error_values, -jnp.inf))
                 lower = lower_values[selected]
                 upper = upper_values[selected]
-                midpoint = 0.5 * (lower + upper)
+                midpoint = 0.5 * lower + 0.5 * upper
                 stagnated = (midpoint == lower) | (midpoint == upper)
                 left_estimate, left_error, left_finite = evaluate_interval(
                     lower, midpoint
@@ -508,12 +574,6 @@ def adaptive_interval_callable(
             status,
         )
     value_data = global_estimate
-    if plan.throw:
-        value_data = eqx.error_if(
-            value_data,
-            status != int(IntegrationStatus.CONVERGED),
-            "Adaptive quadrature failed to meet its numerical contract.",
-        )
     partition = None
     if plan.collect_partition:
         partition = AdaptivePartition(

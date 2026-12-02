@@ -12,6 +12,7 @@ import opt_einsum as oe
 import pytest
 
 import phydrax as phx
+from phydrax._numerics._quadrature_rules import QuadratureRuleData
 from phydrax.discretization.fem._high_order import (
     ReferenceNodalFamily,
     SumFactorizationPlan,
@@ -76,6 +77,35 @@ def _prepared(cell: Any, order: Any) -> Any:
     return family, reference
 
 
+@pytest.mark.parametrize("variant", ["perturbed", "permuted"])
+def test_collocation_uses_actual_rule_before_geometry_rounding(
+    variant: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    family = ReferenceNodalFamily("quadrilateral", 2)
+    rule = GaussLobattoLegendreRule(3)
+    authoritative = GaussLobattoLegendreRule.data
+
+    def supplied_rule(bound: GaussLobattoLegendreRule) -> QuadratureRuleData:
+        data = authoritative(bound)
+        if bound is not rule:
+            return data
+        if variant == "perturbed":
+            return data._replace(nodes=data.nodes.at[1].add(2.0**-40))
+        return data._replace(nodes=data.nodes[::-1], weights=data.weights[::-1])
+
+    monkeypatch.setattr(GaussLobattoLegendreRule, "data", supplied_rule)
+    ref = PreparedFiniteElementReference(
+        family.finite_element(),
+        ReferenceQuadrilateralRule(rule),
+        (ReferenceIntervalRule(GaussLobattoLegendreRule(3)),) * 4,
+        ("interpolate",),
+        FiniteElementPrecisionPolicy(geometry_dtype="float32"),
+        tensor_family=family,
+    )
+    assert not ref.collocated
+    assert _prepared("quadrilateral", 2)[1].collocated
+
+
 def _affine_metric(cell: Any, reference: Any) -> Any:
     coordinate_element = phx.discretization.lagrange_element(cell, 1)
     basis, gradients = coordinate_element.tabulate(reference.volume_rule.points)
@@ -88,7 +118,7 @@ def _affine_metric(cell: Any, reference: Any) -> Any:
     )
 
 
-def test_fem_tensor_compiler_scenario_1() -> None:
+def test_quad_and_hex_dense_factorized_mass_diffusion_jvp_vjp_agree() -> None:
     for cell, order in (("quadrilateral", 3), ("hexahedron", 2)):
         family, reference = _prepared(cell, order)
         metric = _affine_metric(cell, reference)
@@ -130,6 +160,9 @@ def test_fem_tensor_compiler_scenario_1() -> None:
             assert jnp.allclose(
                 pullback(cotangent)[0], matrix.T @ cotangent, atol=2.0e-11
             )
+
+
+def test_prepared_quad_and_hex_trace_lift_are_exact_adjoints_for_permutations() -> None:
     for cell, order in (("quadrilateral", 4), ("hexahedron", 2)):
         _, reference = _prepared(cell, order)
         for facet in reference.facets:
@@ -143,6 +176,9 @@ def test_fem_tensor_compiler_scenario_1() -> None:
                 jnp.vdot(coefficients, trace.lift(facet_values)),
                 atol=2.0e-12,
             )
+
+
+def test_curved_facet_metric_uses_pointwise_normals_and_weights() -> None:
     _, reference = _prepared("quadrilateral", 3)
     facet = reference.facets[1]
     coordinate_family = ReferenceNodalFamily("quadrilateral", 2)
@@ -198,7 +234,7 @@ def _single_quad_discretization() -> Any:
     return _single_tensor_discretization("quadrilateral", 2)
 
 
-def test_fem_tensor_compiler_scenario_2() -> None:
+def test_high_order_quadrilateral_dirichlet_constraint_routes_boundary_dofs() -> None:
     discretization = _single_tensor_discretization("quadrilateral", 3)
     constraint = phx.discretization.dirichlet_constraint(discretization, "u")
     points = np.asarray(discretization.dof_maps[0].dof_coordinates)
@@ -211,6 +247,9 @@ def test_fem_tensor_compiler_scenario_2() -> None:
 
     assert np.array_equal(np.asarray(constraint.constrained_dofs), expected)
     assert constraint.free_dofs.shape == (4,)
+
+
+def test_high_order_quad_and_hex_boundary_loads_use_tensor_trace_lifts() -> None:
     for cell, order, expected_measure in (
         ("quadrilateral", 3, 4.0),
         ("hexahedron", 2, 6.0),
@@ -232,6 +271,9 @@ def test_fem_tensor_compiler_scenario_2() -> None:
         load = -compiled.full_residual(state, None)
 
         assert jnp.allclose(jnp.sum(load), expected_measure, atol=2.0e-12)
+
+
+def test_exact_and_lumped_mass_integrate_high_order_tensor_polynomials() -> None:
     discretization = _single_tensor_discretization("quadrilateral", 4)
     form = FiniteElementForm(
         "mass-carrier",
@@ -258,6 +300,11 @@ def test_fem_tensor_compiler_scenario_2() -> None:
             0.2,
             atol=2.0e-12,
         )
+
+
+def test_compiler_keys_bind_reference_layout_and_semantics_not_coefficient_values() -> (
+    None
+):
     discretization = _single_quad_discretization()
     field_space_id = discretization.field_spaces[0].field_space_id
     rule = ReferenceQuadrilateralRule(GaussLobattoLegendreRule(3))
@@ -314,7 +361,7 @@ def test_fem_tensor_compiler_scenario_2() -> None:
     assert tables[0].bindings[0].ir_semantics_id == programs[0].ir.actions[0].action_id
 
 
-def test_fem_tensor_compiler_scenario_3() -> None:
+def test_mass_policy_identities_distinguish_exact_collocated_and_lumped() -> None:
     policies = tuple(
         FiniteElementMassPolicy(kind)
         for kind in ("exact", "collocated_diagonal", "lumped")
@@ -325,6 +372,9 @@ def test_fem_tensor_compiler_scenario_3() -> None:
         "lumped",
     )
     assert len({policy.policy_id for policy in policies}) == 3
+
+
+def test_sum_factorized_tensor_diffusion_matches_dense_kernel() -> None:
     discretization = _single_tensor_discretization("quadrilateral", 3)
     tensor = jnp.asarray(((2.0, 0.3), (0.3, 1.0)))
     rule = ReferenceQuadrilateralRule(GaussLobattoLegendreRule(5))

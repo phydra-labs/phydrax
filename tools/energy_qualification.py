@@ -24,7 +24,15 @@ from examples.energy._artifacts import (
 from examples.energy.building_dispatch import run_building_dispatch
 from examples.energy.power_fault import run_power_fault
 from phydrax import lifecycle
-from phydrax.qualification import QualificationEvidence, QualificationMatrix
+from phydrax.qualification import (
+    CampaignObservationRecord,
+    CampaignStartRecord,
+    QualificationCriterion,
+    QualificationEvidence,
+    QualificationMatrix,
+    SupportTuple,
+    validate_qualification_causality,
+)
 
 
 SCENARIOS = (
@@ -167,8 +175,7 @@ def run_helics_reference(version: Any, license_id: Any) -> Any:
 
 
 def run_opendss_reference(version: Any, license_id: Any) -> Any:
-    # ty: ignore[unresolved-import]
-    from phydrax.interchange.energy_runtime import run_opendss
+    from phydrax._external_runtime import run_opendss
 
     commands = (
         "Clear",
@@ -322,9 +329,60 @@ def qualify(args: Any) -> Any:
             )
     execution = execution_identity()
     args.output.mkdir(parents=True, exist_ok=True)
-    issued = int(time.time())
+    # Preserve Unix-second evidence deadlines. All acceptance criteria are
+    # fixed before any scenario starts, including criteria for failed runs.
+    declared_at = int(time.time())
+    supports = {
+        name: SupportTuple("energy.workflow", {"scenario": name}) for name in selected
+    }
+    criteria = {
+        name: QualificationCriterion(
+            support_tuple_id=supports[name].support_tuple_id,
+            metric="failed-physical-acceptance",
+            unit="count",
+            comparison="equal",
+            target=0,
+            aggregation="all",
+            uncertainty="as-declared-by-scenario",
+            applicability=name,
+            approval_id=execution["build_id"],
+            issued_at=declared_at,
+        )
+        for name in selected
+    }
+    campaign = identity(
+        {
+            "build": execution["build_id"],
+            "criteria": [criteria[n].criterion_id for n in selected],
+        }
+    )
+    # Causality requires strict criterion-before-start ordering at the
+    # persisted clock's resolution, not manufactured timestamps.
+    while int(time.time()) <= declared_at:
+        time.sleep(max(0.0, declared_at + 1 - time.time()))
     rows, evidence, predicates = {}, [], {}
     for name in selected:
+        criterion = criteria[name]
+        settings = {
+            key: str(value) if isinstance(value, Path) else value
+            for key, value in vars(args).items()
+            if key not in ("output", "reviewer", "valid_for_seconds", "scenario")
+        }
+        replay_id = identity(
+            {
+                "scenario": name,
+                "build": execution["build_id"],
+                "environment": execution["environment_id"],
+                "settings": settings,
+            }
+        )
+        start = CampaignStartRecord(
+            campaign_spec_id=campaign,
+            criterion_id=criterion.criterion_id,
+            resolved_run_spec_id=replay_id,
+            support_tuple_id=criterion.support_tuple_id,
+            started_at=int(time.time()),
+        )
         started = time.perf_counter()
         try:
             row = run_scenario(name, args, execution)
@@ -341,7 +399,6 @@ def qualify(args: Any) -> Any:
         # ty: ignore[invalid-assignment]
         row["elapsed_seconds"] = time.perf_counter() - started
         raw = np.frombuffer(json_bytes(row), dtype=np.uint8)
-        raw_id = identity(row)
         raw_manifest = lifecycle.ResultManifest(
             name + ":raw-metrics",
             execution["build_id"],
@@ -357,12 +414,20 @@ def qualify(args: Any) -> Any:
         if not np.array_equal(raw, reopened.arrays["metrics"]):
             raise RuntimeError("Qualification metric archive failed exact reopen.")
         kind = "reference" if name in EXTERNAL else "scientific"
-        criterion = name + ":predeclared-physical-acceptance"
-        # ty: ignore[missing-argument]
+        observation = CampaignObservationRecord(
+            start_record_id=start.start_record_id,
+            campaign_spec_id=campaign,
+            criterion_id=criterion.criterion_id,
+            resolved_run_spec_id=replay_id,
+            support_tuple_id=criterion.support_tuple_id,
+            raw_artifact_ids=(raw_archive.archive_id,),
+            observed_at=int(time.time()),
+        )
+        issued = int(time.time())
         item = QualificationEvidence(
             kind,
             "passed" if row["passed"] else "failed",
-            (name,),
+            (criterion.support_tuple_id,),
             build_id=execution["build_id"],
             environment_id=execution["environment_id"],
             backend="external-host"
@@ -378,9 +443,11 @@ def qualify(args: Any) -> Any:
             ),
             # ty: ignore[invalid-argument-type]
             reduction=row["scope"],
-            replay_id=row.get("result_archive_id", raw_id),
-            criteria_ids=(criterion,),
+            replay_id=replay_id,
+            criteria_ids=(criterion.criterion_id,),
             raw_artifact_ids=(raw_archive.archive_id,),
+            campaign_start_record_ids=(start.start_record_id,),
+            campaign_observation_record_ids=(observation.observation_record_id,),
             reviewer_id=args.reviewer,
             issued_at=issued,
             expires_at=issued + args.valid_for_seconds,
@@ -393,22 +460,26 @@ def qualify(args: Any) -> Any:
                 "model-or-input-change",
             ),
         )
+        validate_qualification_causality(criterion, start, observation, item)
         predicates[name] = {
             "evidence_kind": kind,
-            "subject_id": name,
+            "subject_id": criterion.support_tuple_id,
             "build_id": execution["build_id"],
             "environment_id": execution["environment_id"],
-            "criterion_id": criterion,
+            "criterion_id": criterion.criterion_id,
             "raw_artifact_id": raw_archive.archive_id,
         }
         evidence.append(item)
         rows[name] = {
             **row,
+            "criterion": criterion.to_record(),
+            "campaign_start": start.to_record(),
+            "campaign_observation": observation.to_record(),
             "raw_archive_id": raw_archive.archive_id,
             "raw_archive_path": str(raw_archive.path),
         }
     matrix = QualificationMatrix(predicates)
-    coverage = matrix.evaluate(tuple(evidence), at_time=issued)
+    coverage = matrix.evaluate(tuple(evidence), at_time=int(time.time()))
     record = {
         "execution": execution,
         "selected_scenarios": list(selected),

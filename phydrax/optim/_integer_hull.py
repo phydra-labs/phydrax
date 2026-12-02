@@ -458,7 +458,9 @@ class _IntegerHullBranchProblem(AbstractBranchAndBoundProblem):
             certificate_id=atom.atom_id,
         )
 
-    def evaluate(self, node: _IntegerHullNode, /) -> BranchNodeEvaluation:
+    def _admit_node_atoms(
+        self, node: _IntegerHullNode, /
+    ) -> tuple[list[_Atom], np.ndarray, BranchCandidate | None] | BranchNodeEvaluation:
         atoms = list(node.atoms)
         weights = np.asarray(node.weights, dtype=np.float64).copy()
         best_candidate = None
@@ -494,6 +496,56 @@ class _IntegerHullBranchProblem(AbstractBranchAndBoundProblem):
                 best_candidate is None or candidate.objective < best_candidate.objective
             ):
                 best_candidate = candidate
+        return atoms, weights, best_candidate
+
+    def _reconstruct_candidate(
+        self, node: _IntegerHullNode, flat: Array, mask: Array, /
+    ) -> BranchCandidate | BranchNodeEvaluation:
+        lower_flat, lower_unravel = ravel_pytree(node.restriction.lower)
+        upper_flat, upper_unravel = ravel_pytree(node.restriction.upper)
+        fixed = jnp.rint(flat)
+        fixed_lower = jnp.where(mask.astype("bool"), fixed, lower_flat)
+        fixed_upper = jnp.where(mask.astype("bool"), fixed, upper_flat)
+        fixed_restriction = CombinatorialFeatureRestriction(
+            self.problem.space,
+            lower=lower_unravel(fixed_lower),
+            upper=upper_unravel(fixed_upper),
+        )
+        zero_costs = jax.tree.map(
+            lambda value: jnp.zeros_like(value),
+            fixed_restriction.lower,
+        )
+        reconstructed = self._oracle(zero_costs, fixed_restriction)
+        if not bool(
+            np.asarray(
+                reconstructed.valid & reconstructed.result.certificate.optimality_proven
+            )
+        ):
+            return BranchNodeEvaluation.failed(
+                "integer-hull-reconstruction",
+                "An integral hull point could not be reconstructed by its oracle.",
+                state=reconstructed,
+            )
+        reconstructed_atom = _atom(
+            reconstructed.result.features,
+            reconstructed.result.decision,
+        )
+        candidate = self._candidate(
+            reconstructed_atom,
+            fixed_restriction.restriction_id,
+        )
+        if candidate is None:
+            return BranchNodeEvaluation.failed(
+                "integer-hull-candidate-objective",
+                "Reconstructed integer candidate had a nonfinite objective.",
+            )
+        return candidate
+
+    def evaluate(self, node: _IntegerHullNode, /) -> BranchNodeEvaluation:
+        admitted = self._admit_node_atoms(node)
+        if isinstance(admitted, BranchNodeEvaluation):
+            return admitted
+        atoms, weights, best_candidate = admitted
 
         relaxation = _active_combination(atoms, weights)
         final_gap = float("inf")
@@ -599,45 +651,9 @@ class _IntegerHullBranchProblem(AbstractBranchAndBoundProblem):
             np.max(fractionality, initial=0.0) <= self.policy.integrality_tolerance
         )
         if terminal:
-            lower_flat, lower_unravel = ravel_pytree(node.restriction.lower)
-            upper_flat, upper_unravel = ravel_pytree(node.restriction.upper)
-            fixed = jnp.rint(flat)
-            fixed_lower = jnp.where(mask.astype("bool"), fixed, lower_flat)
-            fixed_upper = jnp.where(mask.astype("bool"), fixed, upper_flat)
-            fixed_restriction = CombinatorialFeatureRestriction(
-                self.problem.space,
-                lower=lower_unravel(fixed_lower),
-                upper=upper_unravel(fixed_upper),
-            )
-            zero_costs = jax.tree.map(
-                lambda value: jnp.zeros_like(value),
-                fixed_restriction.lower,
-            )
-            reconstructed = self._oracle(zero_costs, fixed_restriction)
-            if not bool(
-                np.asarray(
-                    reconstructed.valid
-                    & reconstructed.result.certificate.optimality_proven
-                )
-            ):
-                return BranchNodeEvaluation.failed(
-                    "integer-hull-reconstruction",
-                    "An integral hull point could not be reconstructed by its oracle.",
-                    state=reconstructed,
-                )
-            reconstructed_atom = _atom(
-                reconstructed.result.features,
-                reconstructed.result.decision,
-            )
-            candidate = self._candidate(
-                reconstructed_atom,
-                fixed_restriction.restriction_id,
-            )
-            if candidate is None:
-                return BranchNodeEvaluation.failed(
-                    "integer-hull-candidate-objective",
-                    "Reconstructed integer candidate had a nonfinite objective.",
-                )
+            candidate = self._reconstruct_candidate(node, flat, mask)
+            if isinstance(candidate, BranchNodeEvaluation):
+                return candidate
             if best_candidate is None or candidate.objective < best_candidate.objective:
                 best_candidate = candidate
 

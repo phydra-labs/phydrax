@@ -957,11 +957,11 @@ def test_lubrication_composition_double_count_refusal_background_and_step() -> N
 
 
 @pytest.mark.strict_jax
-def test_differentiability_and_end_to_end_leakage_safe_training() -> None:
+def test_resistance_surrogate_pose_derivatives_match_finite_differences() -> None:
     tube_r = 2.0e-3
     l_ref = 3.0e-4
     mu = 1.0e-3
-    plan, prepared, model, extractor, _ = _build_tube_surrogate_fixture(
+    _, prepared, _, _, _ = _build_tube_surrogate_fixture(
         tube_radius_m=tube_r,
         reference_length_m=l_ref,
         viscosity_pa_s=mu,
@@ -969,7 +969,6 @@ def test_differentiability_and_end_to_end_leakage_safe_training() -> None:
         static_shape_feature_names=(),
     )
 
-    # 1. Forward & reverse AD wrt position, orientation, and model weights vs FD
     pos0 = jnp.asarray((5.0e-4, -3.5e-4, 2.0e-4), dtype=jnp.float64)
     quat0 = _axis_angle_quaternion(np.asarray((0.4, -0.5, 0.7)), 0.8)
 
@@ -1010,7 +1009,15 @@ def test_differentiability_and_end_to_end_leakage_safe_training() -> None:
     assert bool(jnp.all(jnp.isfinite(grad_axis_p)))
     assert bool(jnp.all(jnp.isfinite(grad_axis_q)))
 
-    # 2. End-to-end leakage-safe Cholesky target training with cholesky_output_normalizer
+
+@pytest.mark.strict_jax
+def test_resistance_surrogate_cholesky_training_preserves_partition_provenance() -> None:
+    tube_r = 2.0e-3
+    l_ref = 3.0e-4
+    mu = 1.0e-3
+    extractor = TubeBodyResistanceFeatures(
+        tube_r, static_shape_features=(), static_shape_feature_names=()
+    )
     spheroid = AnalyticalStokesResistancePlan(
         "spheroid",
         viscosity=mu,

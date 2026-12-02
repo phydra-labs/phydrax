@@ -12,7 +12,7 @@ import pytest
 from phydrax.ml import metrics
 
 
-def test_ranking_clustering_scenario_1() -> None:
+def test_exact_ranking_metrics_use_hard_order_and_weighted_masks() -> None:
     relevance = jnp.array([1.0, 0.0, 1.0, 1.0])
     score = jnp.array([4.0, 3.0, 2.0, 100.0])
     mask = jnp.array([True, True, True, False])
@@ -34,6 +34,9 @@ def test_ranking_clustering_scenario_1() -> None:
     assert jnp.allclose(reciprocal.value, 1.0)
     assert jnp.allclose(average_precision.value, 5.0 / 6.0)
     assert jnp.allclose(precision.effective_weight, 3.0)
+
+
+def test_dcg_ndcg_exact_and_smooth_rank_semantics() -> None:
     relevance = jnp.array([3.0, 2.0, 0.0])
     ideal_score = jnp.array([3.0, 2.0, 0.0])
     reversed_score = -ideal_score
@@ -55,9 +58,15 @@ def test_ranking_clustering_scenario_1() -> None:
     assert jnp.allclose(exact_gradient, 0.0)
     assert jnp.any(jnp.abs(smooth_gradient) > 0.0)
     assert jnp.all(jnp.isfinite(smooth_gradient))
+
+
+def test_ranking_zero_relevance_has_explicit_denominator_status() -> None:
     result = metrics.average_precision_score(jnp.zeros(3), jnp.arange(3.0))
     assert not bool(result.valid)
     assert int(result.status) == metrics.METRIC_ZERO_DENOMINATOR
+
+
+def test_ranking_ties_case_axes_jit_and_vmap_are_deterministic() -> None:
     tied = metrics.discounted_cumulative_gain(
         jnp.array([3.0, 1.0, 2.0]),
         jnp.zeros(3),
@@ -82,6 +91,9 @@ def test_ranking_clustering_scenario_1() -> None:
     assert batched.value.shape == (2,)
     assert jnp.allclose(batched.value, mapped)
     assert jnp.allclose(compiled, mapped)
+
+
+def test_ranking_invalid_empty_and_zero_denominator_states() -> None:
     relevance = jnp.array([1.0, 0.0, 0.0])
     score = jnp.array([1.0, 3.0, 2.0])
 
@@ -108,7 +120,7 @@ def test_ranking_clustering_scenario_1() -> None:
         metrics.precision_at_k(relevance, score, k=0)
 
 
-def test_ranking_clustering_scenario_2() -> None:
+def test_hard_clustering_scores_match_separated_partition() -> None:
     features = jnp.array([[0.0], [1.0], [10.0], [11.0]])
     labels = jnp.array([0, 0, 1, 1])
 
@@ -134,6 +146,9 @@ def test_ranking_clustering_scenario_2() -> None:
     assert float(calinski.value) > 100.0
     assert jnp.allclose(adjusted_rand.value, 1.0)
     assert jnp.allclose(mutual_information.value, 1.0)
+
+
+def test_soft_clustering_scores_are_differentiable_in_membership_logits() -> None:
     features = jnp.array([[0.0], [1.0], [10.0], [11.0]])
     logits = jnp.array([[5.0, -5.0], [4.0, -4.0], [-4.0, 4.0], [-5.0, 5.0]])
 
@@ -159,6 +174,9 @@ def test_ranking_clustering_scenario_2() -> None:
     assert jnp.any(jnp.abs(silhouette_gradient) > 0.0)
     assert jnp.all(jnp.isfinite(calinski_gradient))
     assert jnp.any(jnp.abs(calinski_gradient) > 0.0)
+
+
+def test_clustering_single_cluster_and_complex_feature_policies() -> None:
     real_features = jnp.arange(4.0)[:, None]
     single = metrics.silhouette_score(
         real_features, jnp.zeros(4, dtype=jnp.int32), num_clusters=2
@@ -174,6 +192,9 @@ def test_ranking_clustering_scenario_2() -> None:
     )
     assert bool(complex_result.valid)
     assert jnp.isfinite(complex_result.value)
+
+
+def test_clustering_weights_masks_case_axes_jit_and_vmap() -> None:
     features = jnp.array([[0.0], [1.0], [10.0], [11.0], [jnp.nan]])
     labels = jnp.array([0, 0, 1, 1, 0])
     weight = jnp.array([1.0, 2.0, 1.0, 2.0, 9.0])
@@ -212,6 +233,9 @@ def test_ranking_clustering_scenario_2() -> None:
     assert batched.value.shape == (2,)
     assert jnp.allclose(batched.value, mapped)
     assert jnp.allclose(compiled, mapped)
+
+
+def test_clustering_zero_denominator_empty_and_invalid_states() -> None:
     coincident = jnp.zeros((4, 1))
     labels = jnp.array([0, 0, 1, 1])
     davies = metrics.davies_bouldin_score(coincident, labels, num_clusters=2)

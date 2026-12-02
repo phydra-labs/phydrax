@@ -2522,69 +2522,9 @@ def _layer_form_transition(
             or np.max(commuting + bounds, initial=0.0) > 3.0e-11
         ):
             raise ValueError(f"{name} compatible transfer did not commute.")
-        physical_defect = None
-        partition = transition.coarsening_partition
-
-        def physical_space(endpoint: Any, spec: Any) -> Any:
-            space = phx.discretization.FiniteElementPlan(
-                endpoint.mesh, (spec,), coordinate_spec=endpoint.geometry
-            ).prepare()
-            elements = spec.resolve(endpoint.mesh)
-            canonical = phx.discretization.FiniteElementDofMap(
-                endpoint.mesh,
-                elements,
-                component_shape=spec.component_shape,
-                coordinate_spec=endpoint.geometry,
-            )
-            if not _same_tree_content(
-                space.dof_maps[0], canonical
-            ) or not _same_tree_content(space.elements[0], elements):
-                raise ValueError(f"{name} physical check changed its actual DOF layout.")
-            return space
-
-        if name == "Hdiv":
-            probe = (
-                source_values
-                if partition is None
-                else np.random.default_rng(47).standard_normal(
-                    size=(source_values.size, 2)
-                )
-            )
-            mapped_probe = np.asarray(
-                action.mv(jnp.asarray(probe))
-                if probe.ndim == 1
-                else action.mv_block(jnp.asarray(probe))
-            )
-            source_physical = physical_space(adaptation.source, source_spec)
-            target_physical = physical_space(adaptation.target, target_spec)
-            physical_defect = float(
-                np.max(
-                    np.abs(
-                        _layer_divergence_content(target_physical, 0, mapped_probe)
-                        - _layer_divergence_content(source_physical, 0, probe)
-                    )
-                )
-            )
-        elif partition is not None:
-            probe = np.random.default_rng(47).standard_normal(
-                size=(source_values.size, 2)
-            )
-            mapped_probe = np.asarray(action.mv_block(jnp.asarray(probe)))
-            source_physical = physical_space(adaptation.source, source_spec)
-            target_physical = physical_space(adaptation.target, target_spec)
-            physical_defect = _layer_edge_circulation_defect(
-                source_physical,
-                target_physical,
-                0,
-                0,
-                probe,
-                mapped_probe,
-                partition,
-            )
-        if physical_defect is not None and (
-            not np.isfinite(physical_defect) or physical_defect > 3.0e-11
-        ):
-            raise ValueError(f"{name} physical compatible content changed.")
+        physical_defect = _check_layer_physical_content(
+            name, adaptation, transition, action, source_spec, target_spec, source_values
+        )
         record = {
             "field_space": "lifted-canonical-dofs"
             if source_periodic
@@ -2605,6 +2545,79 @@ def _layer_form_transition(
         if on_field is not None:
             on_field(name, output[name], records[name])
     return output, records
+
+
+def _check_layer_physical_content(
+    name: str,
+    adaptation: Any,
+    transition: Any,
+    action: phx.linalg.AbstractLinearOperator,
+    source_spec: phx.discretization.FiniteElementFieldSpec,
+    target_spec: phx.discretization.FiniteElementFieldSpec,
+    source_values: np.ndarray,
+) -> float | None:
+    from phydrax.geometry._mesh_certificates import _same_tree_content
+
+    physical_defect = None
+    partition = transition.coarsening_partition
+
+    def physical_space(endpoint: Any, spec: Any) -> Any:
+        space = phx.discretization.FiniteElementPlan(
+            endpoint.mesh, (spec,), coordinate_spec=endpoint.geometry
+        ).prepare()
+        elements = spec.resolve(endpoint.mesh)
+        canonical = phx.discretization.FiniteElementDofMap(
+            endpoint.mesh,
+            elements,
+            component_shape=spec.component_shape,
+            coordinate_spec=endpoint.geometry,
+        )
+        if not _same_tree_content(space.dof_maps[0], canonical) or not _same_tree_content(
+            space.elements[0], elements
+        ):
+            raise ValueError(f"{name} physical check changed its actual DOF layout.")
+        return space
+
+    if name == "Hdiv":
+        probe = (
+            source_values
+            if partition is None
+            else np.random.default_rng(47).standard_normal(size=(source_values.size, 2))
+        )
+        mapped_probe = np.asarray(
+            action.mv(jnp.asarray(probe))
+            if probe.ndim == 1
+            else action.mv_block(jnp.asarray(probe))
+        )
+        source_physical = physical_space(adaptation.source, source_spec)
+        target_physical = physical_space(adaptation.target, target_spec)
+        physical_defect = float(
+            np.max(
+                np.abs(
+                    _layer_divergence_content(target_physical, 0, mapped_probe)
+                    - _layer_divergence_content(source_physical, 0, probe)
+                )
+            )
+        )
+    elif partition is not None:
+        probe = np.random.default_rng(47).standard_normal(size=(source_values.size, 2))
+        mapped_probe = np.asarray(action.mv_block(jnp.asarray(probe)))
+        source_physical = physical_space(adaptation.source, source_spec)
+        target_physical = physical_space(adaptation.target, target_spec)
+        physical_defect = _layer_edge_circulation_defect(
+            source_physical,
+            target_physical,
+            0,
+            0,
+            probe,
+            mapped_probe,
+            partition,
+        )
+    if physical_defect is not None and (
+        not np.isfinite(physical_defect) or physical_defect > 3.0e-11
+    ):
+        raise ValueError(f"{name} physical compatible content changed.")
+    return physical_defect
 
 
 def _curved_periodic_wall() -> tuple[Any, dict[str, object]]:
@@ -3641,366 +3654,7 @@ def _run_wall_profile(
         )
         expected_closed = periodicity == "translation"
     elif name.startswith("curved-periodic-layer-core"):
-        if mapped_archive_dir is None:
-            raise ValueError("Mapped lifecycle requires its independent cold supervisor.")
-        wall, metadata = _curved_periodic_wall()
-        metadata["source_profile"] = name
-        metadata["physical_input"] = (
-            "exact-x-orbit fundamental wall carrier; source quadratic profile points retained"
-        )
-        metadata["original_resolution_scale"] = 2 if name.endswith(":larger") else 1
-        metadata["minimum_adaptation_rounds"] = 2 if name.endswith(":larger") else 0
-        schedule = phx.meshing.LayerSchedule.geometric(2, 0.01, growth_rate=1.0)
-        growth = 1.0
-        control = _control(
-            wall,
-            schedule,
-            corner=phx.meshing.BoundaryLayerCornerPolicy.SMOOTH,
-            feature_angle=0.1,
-            growth_rate_bounds=(0.9999999999, 1.001),
-        )
-        layer_policy = phx.meshing.BoundaryLayerPolicy()
-        layers = phx.meshing.prepare_boundary_layers(wall, control, policy=layer_policy)
-        wall_attempt = _complete_wall_attempt(
-            name,
-            wall,
-            control,
-            schedule,
-            metadata,
-            False,
-            True,
-            growth,
-            periodic_area=1.0,
-            prepared_layers=layers,
-        )
-        root, geometry, coefficient_orbits = _curved_periodic_root_geometry(wall, layers)
-        from phydrax.geometry._mapped_reference_domain import MappedReferenceDomain
-
-        complex_, domain, vertex_map, cap_ids, roots, shifts, seams = (
-            _curved_periodic_reference_core(wall, layers, root)
-        )
-        revision = canonical_fingerprint(
-            {
-                "kind": "curved-periodic-layer-core",
-                "coordinate_contract": SpatialCoordinateContract.si().spatial_id,
-                "wall_coordinates": phx.array_tree_fingerprint(
-                    np.asarray(wall.coordinates, dtype=np.float64)
-                ),
-                "wall_triangles": phx.array_tree_fingerprint(
-                    np.asarray(wall.blocks[0].vertices, dtype=np.int64)
-                ),
-                "layer_thicknesses": schedule.thicknesses,
-                "profile_height": 3.0 / 16.0,
-                "profile_gap": 1.0 / 16.0,
-                "period": (1.0, 0.0, 0.0),
-                "regions": ("wall-material", "core-material"),
-            }
-        )
-        mapped = MappedReferenceDomain(
-            domain,
-            root,
-            geometry,
-            np.concatenate(
-                (
-                    np.zeros(_count_cells(layers.mesh), dtype=np.int64),
-                    np.ones(len(cap_ids), dtype=np.int64),
-                )
-            ),
-            source_id=domain.source_id,
-            source_revision=revision,
-            reference_domain_vertex_root_ids=np.asarray(root.vertex_global_ids),
-            coordinate_contract=SpatialCoordinateContract.si(),
-        )
-        authority, query, source_ids, source_paths = _curved_periodic_full_authority(
-            wall, schedule, layers, complex_, vertex_map, cap_ids, mapped
-        )
-        reference = NativeLayerCoreSource(
-            layers,
-            complex_,
-            domain.source_id,
-            revision,
-            vertex_layer_ids=vertex_map,
-            cap_polygon_ids=cap_ids,
-            cap_refinement="conforming",
-            noncap_refinement="conforming",
-            layer_control=control,
-            layer_policy=layer_policy,
-            layer_regions=np.zeros(_count_cells(layers.mesh), dtype=np.int64),
-            region_entity_ids=np.arange(2, dtype=np.int64),
-            region_occurrence_paths=((), ()),
-            region_ids=domain.region_ids,
-            core_region_map=np.asarray((1,), dtype=np.int64),
-            core_facet_source_ids=source_ids,
-            core_facet_source_occurrence_paths=source_paths,
-            core_vertex_representatives=roots,
-            core_vertex_shifts=shifts,
-            core_seam_polygon_pairs=seams,
-        )
-        source = NativeLayerCoreSource(
-            layers,
-            complex_,
-            domain.source_id,
-            revision,
-            vertex_layer_ids=vertex_map,
-            cap_polygon_ids=cap_ids,
-            cap_refinement="conforming",
-            noncap_refinement="conforming",
-            layer_control=control,
-            layer_policy=layer_policy,
-            layer_regions=np.zeros(_count_cells(layers.mesh), dtype=np.int64),
-            region_entity_ids=np.arange(2, dtype=np.int64),
-            region_occurrence_paths=((), ()),
-            region_ids=domain.region_ids,
-            core_region_map=np.asarray((1,), dtype=np.int64),
-            core_facet_source_ids=source_ids,
-            core_facet_source_occurrence_paths=source_paths,
-            core_vertex_representatives=roots,
-            core_vertex_shifts=shifts,
-            core_seam_polygon_pairs=seams,
-            fidelity_source=query,
-            maximum_deviation=0.0,
-            reference_source=reference,
-            mapped_domain=mapped,
-        )
-        from phydrax.meshing.providers._native_sources import (
-            _mapped_layer_core_facet_relation,
-        )
-
-        core_facet_relation = _mapped_layer_core_facet_relation(source, authority)
-        base = _periodic_layer_core_specification(source, tolerance=0.0)
-        from phydrax.meshing._layer_core_controls import mapped_wall_source_scope
-
-        volume_scope = phx.meshing.MeshingScope(
-            source.source_id,
-            source.source_revision,
-            phx.meshing.MeshingEntityKind.GEOMETRY,
-            3,
-            source.scope_entity_set_id(3),
-            source.scope_entity_ids(3),
-        )
-        layer_volume_scope = phx.meshing.MeshingScope(
-            source.source_id,
-            source.source_revision,
-            phx.meshing.MeshingEntityKind.GEOMETRY,
-            3,
-            source.scope_entity_set_id(3),
-            np.asarray(source.region_entity_ids, dtype=np.int64)[
-                np.unique(np.asarray(source.layer_regions, dtype=np.int64))
-            ],
-        )
-        source_control = phx.meshing.BoundaryLayerControl(
-            mapped_wall_source_scope(source),
-            control.schedule,
-            route=control.route,
-            volume_scope=layer_volume_scope,
-            collision=control.collision,
-            corner=control.corner,
-            feature_angle=control.feature_angle,
-            minimum_thickness_fraction=control.minimum_thickness_fraction,
-            growth_rate_bounds=control.growth_rate_bounds,
-            maximum_corner_stretch=control.maximum_corner_stretch,
-            smoothing_iterations=control.smoothing_iterations,
-            core_maximum_size=control.core_maximum_size,
-        )
-        specification = phx.meshing.VolumeMeshingSpec(
-            phx.meshing.CellMeshingTarget(
-                3, 3, base.target.cell_families, geometry_order=2
-            ),
-            volume_scope,
-            base.fill_strategy,
-            size_controls=(
-                phx.meshing.UniformSizeControl(
-                    volume_scope, 2.0, strength=phx.meshing.SizeControlStrength.SOFT
-                ),
-            ),
-            region_controls=base.region_controls,
-            layer_controls=(source_control,),
-            periodic_constraints=base.periodic_constraints,
-            maximum_deviation=0.0,
-        )
-        options = NativeMeshingOptions("layer_core")
-        generation_plan = phx.meshing.NativeMeshingProvider(options).plan(
-            source, specification, coordinate_contract=SpatialCoordinateContract.si()
-        )
-        result = generation_plan.execute(prove=True)
-        certificate = result.certification
-        if (
-            certificate is None
-            or not certificate.passed
-            or not result.audit.passed
-            or not result.compliance.passed
-            or certificate.embedding.status != "certified"
-            or certificate.fidelity is None
-            or certificate.fidelity.status != "certified"
-        ):
-            raise _ProfileFailure(
-                "curved-periodic-certification",
-                "The original mapped periodic layer/core was not independently certified.",
-                {"source_binding_id": source.binding_id, "result_id": result.result_id},
-            )
-        periodic = result.mesh.periodic_topology
-        if periodic is None or identification_id(periodic.cell) != identification_id(
-            wall.periodic_topology.cell
-        ):
-            raise ValueError("The accepted core lost the original periodic group.")
-        incidences = tuple(
-            incidence.scipy_boundary().toarray()
-            for incidence in periodic.quotient.incidences
-        )
-        if any(
-            np.any(left @ right)
-            for left, right in zip(incidences[:-1], incidences[1:], strict=True)
-        ):
-            raise ValueError("The accepted periodic quotient is not a chain complex.")
-        measured_volume = float(
-            np.sum(np.asarray(result.quality.evaluation.measures, dtype=np.float64))
-        )
-        if abs(measured_volume - 1.0 / 16.0) > _VOLUME_TOLERANCE / 16.0:
-            raise _ProfileFailure(
-                "curved-periodic-volume",
-                "The mapped layer/core does not close to its original 1/16 gap volume.",
-                {"measured_volume": measured_volume, "expected_volume": 1.0 / 16.0},
-            )
-        columns = _accepted_layer_columns(result)
-        from phydrax.meshing._layer_core_association_transfer import (
-            NativeLayerCoreAssociationTransfer,
-        )
-
-        association_transfer = NativeLayerCoreAssociationTransfer(source, specification)
-        _, form_space, initial_fields = _layer_initial_field_banks(result)
-        form_banks = {name: initial_fields[name] for name in ("Hcurl", "Hdiv")}
-        source_form_fields = _layer_form_fields(result, form_space)
-        del form_space
-        scalar_space = _layer_scalar_space(result)
-        scalar_banks = {}
-        for index, field_name in enumerate(("H1", "DG")):
-            coordinates = np.asarray(
-                scalar_space.dof_maps[index].dof_coordinates, dtype=np.float64
-            )
-            scalar_banks[field_name] = 1.0 + coordinates[:, 1] + coordinates[:, 2]
-        accepted = result
-        hierarchy = None
-        cycles = []
-        for cycle_index in range(2 if name.endswith(":larger") else 1):
-            prepared_refinement, refinement, mixed_policy = _periodic_mixed_refinement(
-                accepted, columns, association_transfer, hierarchy
-            )
-            refined_space, refined_banks, forward_transfer = _layer_scalar_transition(
-                refinement, scalar_space, scalar_banks
-            )
-            target_form_fields = _layer_field_plan(refinement.target).fields
-            del scalar_space, refined_space
-            refined_forms, forward_forms = _layer_form_transition(
-                refinement,
-                source_form_fields,
-                target_form_fields,
-                form_banks,
-                hodge_resources=None,
-                hodge_admission=None,
-            )
-            form_space = _layer_field_plan(accepted).prepare()
-            refined_form_space = _layer_field_plan(refinement.target).prepare()
-            scalar_space = _layer_scalar_space(accepted)
-            refined_space = _layer_scalar_space(refinement.target)
-            for scalar, combined in (
-                (scalar_space, form_space),
-                (refined_space, refined_form_space),
-            ):
-                if any(
-                    scalar.dof_maps[index].dof_map_id
-                    != combined.dof_maps[index].dof_map_id
-                    for index in range(2)
-                ):
-                    raise ValueError(
-                        "Mapped scalar banks do not bind the retained combined FE layouts."
-                    )
-            del scalar, combined, scalar_space, refined_space
-            archive_path = mapped_archive_dir / f"mapped-refinement-{cycle_index}.npz"
-            archive_id = _write_mapped_refinement_archive(
-                archive_path,
-                source,
-                specification,
-                options,
-                accepted,
-                prepared_refinement,
-                refinement,
-                form_space,
-                {**scalar_banks, **form_banks},
-                refined_form_space,
-                {**refined_banks, **refined_forms},
-            )
-            del form_space, refined_form_space
-            refined_space = _layer_scalar_space(refinement.target)
-            prepared_coarsening, coarsening = _periodic_mixed_coarsening(
-                accepted, refinement, mixed_policy
-            )
-            restored_space, restored_banks, backward_transfer = _layer_scalar_transition(
-                coarsening, refined_space, refined_banks
-            )
-            inverse_form_fields = _layer_field_plan(coarsening.target).fields
-            del refined_space, restored_space
-            restored_forms, backward_forms = _layer_form_transition(
-                coarsening,
-                target_form_fields,
-                inverse_form_fields,
-                refined_forms,
-                hodge_resources=None,
-                hodge_admission=None,
-            )
-            for field_name in ("H1", "DG"):
-                if not np.allclose(
-                    restored_banks[field_name],
-                    scalar_banks[field_name],
-                    rtol=2.0e-11,
-                    atol=2.0e-11,
-                ):
-                    raise ValueError(
-                        f"Inverse coarsening did not restore the original {field_name} field."
-                    )
-            for field_name in ("Hcurl", "Hdiv"):
-                if not np.allclose(
-                    restored_forms[field_name],
-                    form_banks[field_name],
-                    rtol=2.0e-11,
-                    atol=2.0e-11,
-                ):
-                    raise ValueError(
-                        f"Inverse coarsening did not restore the original {field_name} field."
-                    )
-            cycles.append(
-                {
-                    "refinement_request_id": prepared_refinement.request.request_id,
-                    "coarsening_request_id": prepared_coarsening.request.request_id,
-                    "refinement_id": refinement.result_id,
-                    "coarsening_id": coarsening.result_id,
-                    "archive_path": str(archive_path),
-                    "archive_content_id": archive_id,
-                    "forward_scalar_transfer": forward_transfer,
-                    "backward_scalar_transfer": backward_transfer,
-                    "forward_compatible_transfer": forward_forms,
-                    "backward_compatible_transfer": backward_forms,
-                }
-            )
-            accepted = coarsening.target
-            hierarchy = coarsening.hierarchy
-            scalar_space, scalar_banks = _layer_scalar_space(accepted), restored_banks
-            source_form_fields, form_banks = inverse_form_fields, restored_forms
-        return {
-            "status": "writer-complete",
-            "wall_attempt": wall_attempt,
-            "reference_root_topology_id": root.topology_id,
-            "root_geometry_layout_id": geometry.geometry_layout_id,
-            "mapped_domain_id": mapped.domain_id,
-            "reference_source_binding_id": reference.binding_id,
-            "source_binding_id": source.binding_id,
-            "result_id": result.result_id,
-            "layer_columns_id": columns.columns_id,
-            "topology_cycles": cycles,
-            "core_facet_relation": list(core_facet_relation),
-            "measured_volume": measured_volume,
-            "coefficient_orbits": list(coefficient_orbits),
-            "profile_gap": 1.0 / 16.0,
-        }
+        return _run_curved_periodic_wall_profile(name, mapped_archive_dir)
     else:
         raise ValueError(f"No original wall constructor is registered for {name!r}.")
     if name == "plate5":
@@ -4036,6 +3690,416 @@ def _run_wall_profile(
     )
 
 
+def _run_curved_periodic_wall_profile(
+    name: str, mapped_archive_dir: Path | None
+) -> dict[str, object]:
+    if mapped_archive_dir is None:
+        raise ValueError("Mapped lifecycle requires its independent cold supervisor.")
+    wall, metadata = _curved_periodic_wall()
+    metadata["source_profile"] = name
+    metadata["physical_input"] = (
+        "exact-x-orbit fundamental wall carrier; source quadratic profile points retained"
+    )
+    metadata["original_resolution_scale"] = 2 if name.endswith(":larger") else 1
+    metadata["minimum_adaptation_rounds"] = 2 if name.endswith(":larger") else 0
+    schedule = phx.meshing.LayerSchedule.geometric(2, 0.01, growth_rate=1.0)
+    growth = 1.0
+    control = _control(
+        wall,
+        schedule,
+        corner=phx.meshing.BoundaryLayerCornerPolicy.SMOOTH,
+        feature_angle=0.1,
+        growth_rate_bounds=(0.9999999999, 1.001),
+    )
+    layer_policy = phx.meshing.BoundaryLayerPolicy()
+    layers = phx.meshing.prepare_boundary_layers(wall, control, policy=layer_policy)
+    wall_attempt = _complete_wall_attempt(
+        name,
+        wall,
+        control,
+        schedule,
+        metadata,
+        False,
+        True,
+        growth,
+        periodic_area=1.0,
+        prepared_layers=layers,
+    )
+    root, geometry, coefficient_orbits = _curved_periodic_root_geometry(wall, layers)
+    mapped, reference, source, core_facet_relation, specification, options, result = (
+        _prepare_curved_periodic_core(
+            wall, layers, layer_policy, schedule, control, root, geometry
+        )
+    )
+    measured_volume = _certify_curved_periodic_core(wall, source, result)
+    columns = _accepted_layer_columns(result)
+    cycles = _write_curved_periodic_cycles(
+        name, mapped_archive_dir, source, specification, options, result, columns
+    )
+    return {
+        "status": "writer-complete",
+        "wall_attempt": wall_attempt,
+        "reference_root_topology_id": root.topology_id,
+        "root_geometry_layout_id": geometry.geometry_layout_id,
+        "mapped_domain_id": mapped.domain_id,
+        "reference_source_binding_id": reference.binding_id,
+        "source_binding_id": source.binding_id,
+        "result_id": result.result_id,
+        "layer_columns_id": columns.columns_id,
+        "topology_cycles": cycles,
+        "core_facet_relation": list(core_facet_relation),
+        "measured_volume": measured_volume,
+        "coefficient_orbits": list(coefficient_orbits),
+        "profile_gap": 1.0 / 16.0,
+    }
+
+
+def _prepare_curved_periodic_core(
+    wall: Any,
+    layers: BoundaryLayerMesh,
+    layer_policy: Any,
+    schedule: Any,
+    control: Any,
+    root: Any,
+    geometry: Any,
+) -> tuple[
+    Any,
+    NativeLayerCoreSource,
+    NativeLayerCoreSource,
+    Any,
+    phx.meshing.VolumeMeshingSpec,
+    NativeMeshingOptions,
+    phx.meshing.CellMeshingResult,
+]:
+    from phydrax.geometry._mapped_reference_domain import MappedReferenceDomain
+
+    complex_, domain, vertex_map, cap_ids, roots, shifts, seams = (
+        _curved_periodic_reference_core(wall, layers, root)
+    )
+    revision = canonical_fingerprint(
+        {
+            "kind": "curved-periodic-layer-core",
+            "coordinate_contract": SpatialCoordinateContract.si().spatial_id,
+            "wall_coordinates": phx.array_tree_fingerprint(
+                np.asarray(wall.coordinates, dtype=np.float64)
+            ),
+            "wall_triangles": phx.array_tree_fingerprint(
+                np.asarray(wall.blocks[0].vertices, dtype=np.int64)
+            ),
+            "layer_thicknesses": schedule.thicknesses,
+            "profile_height": 3.0 / 16.0,
+            "profile_gap": 1.0 / 16.0,
+            "period": (1.0, 0.0, 0.0),
+            "regions": ("wall-material", "core-material"),
+        }
+    )
+    mapped = MappedReferenceDomain(
+        domain,
+        root,
+        geometry,
+        np.concatenate(
+            (
+                np.zeros(_count_cells(layers.mesh), dtype=np.int64),
+                np.ones(len(cap_ids), dtype=np.int64),
+            )
+        ),
+        source_id=domain.source_id,
+        source_revision=revision,
+        reference_domain_vertex_root_ids=np.asarray(root.vertex_global_ids),
+        coordinate_contract=SpatialCoordinateContract.si(),
+    )
+    authority, query, source_ids, source_paths = _curved_periodic_full_authority(
+        wall, schedule, layers, complex_, vertex_map, cap_ids, mapped
+    )
+    reference = NativeLayerCoreSource(
+        layers,
+        complex_,
+        domain.source_id,
+        revision,
+        vertex_layer_ids=vertex_map,
+        cap_polygon_ids=cap_ids,
+        cap_refinement="conforming",
+        noncap_refinement="conforming",
+        layer_control=control,
+        layer_policy=layer_policy,
+        layer_regions=np.zeros(_count_cells(layers.mesh), dtype=np.int64),
+        region_entity_ids=np.arange(2, dtype=np.int64),
+        region_occurrence_paths=((), ()),
+        region_ids=domain.region_ids,
+        core_region_map=np.asarray((1,), dtype=np.int64),
+        core_facet_source_ids=source_ids,
+        core_facet_source_occurrence_paths=source_paths,
+        core_vertex_representatives=roots,
+        core_vertex_shifts=shifts,
+        core_seam_polygon_pairs=seams,
+    )
+    source = NativeLayerCoreSource(
+        layers,
+        complex_,
+        domain.source_id,
+        revision,
+        vertex_layer_ids=vertex_map,
+        cap_polygon_ids=cap_ids,
+        cap_refinement="conforming",
+        noncap_refinement="conforming",
+        layer_control=control,
+        layer_policy=layer_policy,
+        layer_regions=np.zeros(_count_cells(layers.mesh), dtype=np.int64),
+        region_entity_ids=np.arange(2, dtype=np.int64),
+        region_occurrence_paths=((), ()),
+        region_ids=domain.region_ids,
+        core_region_map=np.asarray((1,), dtype=np.int64),
+        core_facet_source_ids=source_ids,
+        core_facet_source_occurrence_paths=source_paths,
+        core_vertex_representatives=roots,
+        core_vertex_shifts=shifts,
+        core_seam_polygon_pairs=seams,
+        fidelity_source=query,
+        maximum_deviation=0.0,
+        reference_source=reference,
+        mapped_domain=mapped,
+    )
+    from phydrax.meshing.providers._native_sources import (
+        _mapped_layer_core_facet_relation,
+    )
+
+    core_facet_relation = _mapped_layer_core_facet_relation(source, authority)
+    base = _periodic_layer_core_specification(source, tolerance=0.0)
+    from phydrax.meshing._layer_core_controls import mapped_wall_source_scope
+
+    volume_scope = phx.meshing.MeshingScope(
+        source.source_id,
+        source.source_revision,
+        phx.meshing.MeshingEntityKind.GEOMETRY,
+        3,
+        source.scope_entity_set_id(3),
+        source.scope_entity_ids(3),
+    )
+    layer_volume_scope = phx.meshing.MeshingScope(
+        source.source_id,
+        source.source_revision,
+        phx.meshing.MeshingEntityKind.GEOMETRY,
+        3,
+        source.scope_entity_set_id(3),
+        np.asarray(source.region_entity_ids, dtype=np.int64)[
+            np.unique(np.asarray(source.layer_regions, dtype=np.int64))
+        ],
+    )
+    source_control = phx.meshing.BoundaryLayerControl(
+        mapped_wall_source_scope(source),
+        control.schedule,
+        route=control.route,
+        volume_scope=layer_volume_scope,
+        collision=control.collision,
+        corner=control.corner,
+        feature_angle=control.feature_angle,
+        minimum_thickness_fraction=control.minimum_thickness_fraction,
+        growth_rate_bounds=control.growth_rate_bounds,
+        maximum_corner_stretch=control.maximum_corner_stretch,
+        smoothing_iterations=control.smoothing_iterations,
+        core_maximum_size=control.core_maximum_size,
+    )
+    specification = phx.meshing.VolumeMeshingSpec(
+        phx.meshing.CellMeshingTarget(3, 3, base.target.cell_families, geometry_order=2),
+        volume_scope,
+        base.fill_strategy,
+        size_controls=(
+            phx.meshing.UniformSizeControl(
+                volume_scope, 2.0, strength=phx.meshing.SizeControlStrength.SOFT
+            ),
+        ),
+        region_controls=base.region_controls,
+        layer_controls=(source_control,),
+        periodic_constraints=base.periodic_constraints,
+        maximum_deviation=0.0,
+    )
+    options = NativeMeshingOptions("layer_core")
+    generation_plan = phx.meshing.NativeMeshingProvider(options).plan(
+        source, specification, coordinate_contract=SpatialCoordinateContract.si()
+    )
+    result = generation_plan.execute(prove=True)
+    return mapped, reference, source, core_facet_relation, specification, options, result
+
+
+def _certify_curved_periodic_core(
+    wall: Any, source: NativeLayerCoreSource, result: phx.meshing.CellMeshingResult
+) -> float:
+    certificate = result.certification
+    if (
+        certificate is None
+        or not certificate.passed
+        or not result.audit.passed
+        or not result.compliance.passed
+        or certificate.embedding.status != "certified"
+        or certificate.fidelity is None
+        or certificate.fidelity.status != "certified"
+    ):
+        raise _ProfileFailure(
+            "curved-periodic-certification",
+            "The original mapped periodic layer/core was not independently certified.",
+            {"source_binding_id": source.binding_id, "result_id": result.result_id},
+        )
+    periodic = result.mesh.periodic_topology
+    if periodic is None or identification_id(periodic.cell) != identification_id(
+        wall.periodic_topology.cell
+    ):
+        raise ValueError("The accepted core lost the original periodic group.")
+    incidences = tuple(
+        incidence.scipy_boundary().toarray() for incidence in periodic.quotient.incidences
+    )
+    if any(
+        np.any(left @ right)
+        for left, right in zip(incidences[:-1], incidences[1:], strict=True)
+    ):
+        raise ValueError("The accepted periodic quotient is not a chain complex.")
+    measured_volume = float(
+        np.sum(np.asarray(result.quality.evaluation.measures, dtype=np.float64))
+    )
+    if abs(measured_volume - 1.0 / 16.0) > _VOLUME_TOLERANCE / 16.0:
+        raise _ProfileFailure(
+            "curved-periodic-volume",
+            "The mapped layer/core does not close to its original 1/16 gap volume.",
+            {"measured_volume": measured_volume, "expected_volume": 1.0 / 16.0},
+        )
+    return measured_volume
+
+
+def _write_curved_periodic_cycles(
+    name: str,
+    mapped_archive_dir: Path,
+    source: NativeLayerCoreSource,
+    specification: phx.meshing.VolumeMeshingSpec,
+    options: NativeMeshingOptions,
+    result: phx.meshing.CellMeshingResult,
+    columns: Any,
+) -> list[dict[str, object]]:
+    from phydrax.meshing._layer_core_association_transfer import (
+        NativeLayerCoreAssociationTransfer,
+    )
+
+    association_transfer = NativeLayerCoreAssociationTransfer(source, specification)
+    _, form_space, initial_fields = _layer_initial_field_banks(result)
+    form_banks = {name: initial_fields[name] for name in ("Hcurl", "Hdiv")}
+    source_form_fields = _layer_form_fields(result, form_space)
+    del form_space
+    scalar_space = _layer_scalar_space(result)
+    scalar_banks = {}
+    for index, field_name in enumerate(("H1", "DG")):
+        coordinates = np.asarray(
+            scalar_space.dof_maps[index].dof_coordinates, dtype=np.float64
+        )
+        scalar_banks[field_name] = 1.0 + coordinates[:, 1] + coordinates[:, 2]
+    accepted = result
+    hierarchy = None
+    cycles = []
+    for cycle_index in range(2 if name.endswith(":larger") else 1):
+        if cycle_index:
+            scalar_space = _layer_scalar_space(accepted)
+        prepared_refinement, refinement, mixed_policy = _periodic_mixed_refinement(
+            accepted, columns, association_transfer, hierarchy
+        )
+        refined_space, refined_banks, forward_transfer = _layer_scalar_transition(
+            refinement, scalar_space, scalar_banks
+        )
+        target_form_fields = _layer_field_plan(refinement.target).fields
+        del scalar_space, refined_space
+        refined_forms, forward_forms = _layer_form_transition(
+            refinement,
+            source_form_fields,
+            target_form_fields,
+            form_banks,
+            hodge_resources=None,
+            hodge_admission=None,
+        )
+        form_space = _layer_field_plan(accepted).prepare()
+        refined_form_space = _layer_field_plan(refinement.target).prepare()
+        scalar_space = _layer_scalar_space(accepted)
+        refined_space = _layer_scalar_space(refinement.target)
+        for scalar, combined in (
+            (scalar_space, form_space),
+            (refined_space, refined_form_space),
+        ):
+            if any(
+                scalar.dof_maps[index].dof_map_id != combined.dof_maps[index].dof_map_id
+                for index in range(2)
+            ):
+                raise ValueError(
+                    "Mapped scalar banks do not bind the retained combined FE layouts."
+                )
+        del scalar, combined, scalar_space, refined_space
+        archive_path = mapped_archive_dir / f"mapped-refinement-{cycle_index}.npz"
+        archive_id = _write_mapped_refinement_archive(
+            archive_path,
+            source,
+            specification,
+            options,
+            accepted,
+            prepared_refinement,
+            refinement,
+            form_space,
+            {**scalar_banks, **form_banks},
+            refined_form_space,
+            {**refined_banks, **refined_forms},
+        )
+        del form_space, refined_form_space
+        refined_space = _layer_scalar_space(refinement.target)
+        prepared_coarsening, coarsening = _periodic_mixed_coarsening(
+            accepted, refinement, mixed_policy
+        )
+        restored_space, restored_banks, backward_transfer = _layer_scalar_transition(
+            coarsening, refined_space, refined_banks
+        )
+        inverse_form_fields = _layer_field_plan(coarsening.target).fields
+        del refined_space, restored_space
+        restored_forms, backward_forms = _layer_form_transition(
+            coarsening,
+            target_form_fields,
+            inverse_form_fields,
+            refined_forms,
+            hodge_resources=None,
+            hodge_admission=None,
+        )
+        for field_name in ("H1", "DG"):
+            if not np.allclose(
+                restored_banks[field_name],
+                scalar_banks[field_name],
+                rtol=2.0e-11,
+                atol=2.0e-11,
+            ):
+                raise ValueError(
+                    f"Inverse coarsening did not restore the original {field_name} field."
+                )
+        for field_name in ("Hcurl", "Hdiv"):
+            if not np.allclose(
+                restored_forms[field_name],
+                form_banks[field_name],
+                rtol=2.0e-11,
+                atol=2.0e-11,
+            ):
+                raise ValueError(
+                    f"Inverse coarsening did not restore the original {field_name} field."
+                )
+        cycles.append(
+            {
+                "refinement_request_id": prepared_refinement.request.request_id,
+                "coarsening_request_id": prepared_coarsening.request.request_id,
+                "refinement_id": refinement.result_id,
+                "coarsening_id": coarsening.result_id,
+                "archive_path": str(archive_path),
+                "archive_content_id": archive_id,
+                "forward_scalar_transfer": forward_transfer,
+                "backward_scalar_transfer": backward_transfer,
+                "forward_compatible_transfer": forward_forms,
+                "backward_compatible_transfer": backward_forms,
+            }
+        )
+        accepted = coarsening.target
+        hierarchy = coarsening.hierarchy
+        scalar_banks = restored_banks
+        source_form_fields, form_banks = inverse_form_fields, restored_forms
+    return cycles
+
+
 def _complete_wall_attempt(
     name: str,
     wall: Any,
@@ -4065,83 +4129,110 @@ def _complete_wall_attempt(
         closed_cap=None if periodic is not None and expected_closed else expected_closed,
     )
     if periodic is not None:
-        layer_periodic = layers.mesh.periodic_topology
-        source_periodic = layers.source_wall.periodic_topology
-        cap_periodic = None if layers.cap is None else layers.cap.periodic_topology
-        if layer_periodic is None or source_periodic is None:
-            raise RuntimeError("The layer mesh lost the authored periodic identity.")
-        group_id = identification_id(periodic.cell)
-        if (
-            identification_id(layer_periodic.cell) != group_id
-            or source_periodic.periodic_topology_id != periodic.periodic_topology_id
-        ):
-            raise RuntimeError("The layer mesh lost the authored periodic identity.")
-        if layers.cap is not None and (
-            cap_periodic is None or identification_id(cap_periodic.cell) != group_id
-        ):
-            raise RuntimeError("The exact cap lost periodic group correspondence.")
-        periodic_evidence: dict[str, object] = {
-            "source_topology_id": periodic.periodic_topology_id,
-            "layer_topology_id": layer_periodic.periodic_topology_id,
-            "cap_topology_id": (
-                None if cap_periodic is None else cap_periodic.periodic_topology_id
-            ),
-            "group_id": group_id,
-        }
-        if expected_closed:
-            if layers.cap is None or cap_periodic is None or layers.closed_cap:
-                raise RuntimeError("The periodic cap must be open in its lifted carrier.")
-            from phydrax.geometry._periodic_embedding import _quotient_faces_pair_oriented
+        layer["periodic_identity"] = _periodic_wall_evidence(
+            periodic, layers, schedule, metadata, layer, expected_closed, periodic_area
+        )
+    _check_wall_fixture(name, layers, layer)
+    if name in (
+        "concave_box_count3",
+        "concave-box-core-lifecycle",
+        "concave-box-core-lifecycle:larger",
+    ):
+        _fixed_concave_wall_core(name, layers, control, layer)
+    return {"status": "passed", **metadata, "wall_layer": layer}
 
-            if _quotient_faces_pair_oriented(layers.cap, cap_periodic) != "closed":
-                raise RuntimeError(
-                    "The periodic cap quotient is not an oriented closed surface."
-                )
-            periodic_evidence["cap_quotient_closed"] = True
-        periodic_carriers = [layer_periodic]
-        if cap_periodic is not None:
-            periodic_carriers.append(cap_periodic)
-        for carrier in periodic_carriers:
-            incidences = tuple(
-                incidence.scipy_boundary().toarray()
-                for incidence in carrier.quotient.incidences
+
+def _periodic_wall_evidence(
+    periodic: PeriodicMeshTopology,
+    layers: BoundaryLayerMesh,
+    schedule: Any,
+    metadata: dict[str, object],
+    layer: dict[str, object],
+    expected_closed: bool | None,
+    periodic_area: float | None,
+) -> dict[str, object]:
+    layer_periodic = layers.mesh.periodic_topology
+    source_periodic = layers.source_wall.periodic_topology
+    cap_periodic = None if layers.cap is None else layers.cap.periodic_topology
+    if layer_periodic is None or source_periodic is None:
+        raise RuntimeError("The layer mesh lost the authored periodic identity.")
+    group_id = identification_id(periodic.cell)
+    if (
+        identification_id(layer_periodic.cell) != group_id
+        or source_periodic.periodic_topology_id != periodic.periodic_topology_id
+    ):
+        raise RuntimeError("The layer mesh lost the authored periodic identity.")
+    if layers.cap is not None and (
+        cap_periodic is None or identification_id(cap_periodic.cell) != group_id
+    ):
+        raise RuntimeError("The exact cap lost periodic group correspondence.")
+    periodic_evidence: dict[str, object] = {
+        "source_topology_id": periodic.periodic_topology_id,
+        "layer_topology_id": layer_periodic.periodic_topology_id,
+        "cap_topology_id": (
+            None if cap_periodic is None else cap_periodic.periodic_topology_id
+        ),
+        "group_id": group_id,
+    }
+    if expected_closed:
+        if layers.cap is None or cap_periodic is None or layers.closed_cap:
+            raise RuntimeError("The periodic cap must be open in its lifted carrier.")
+        from phydrax.geometry._periodic_embedding import _quotient_faces_pair_oriented
+
+        if _quotient_faces_pair_oriented(layers.cap, cap_periodic) != "closed":
+            raise RuntimeError(
+                "The periodic cap quotient is not an oriented closed surface."
             )
-            if any(
-                not np.array_equal(
-                    left @ right,
-                    np.zeros((left.shape[0], right.shape[1]), dtype=np.int64),
-                )
-                for left, right in zip(incidences[:-1], incidences[1:], strict=True)
-            ):
-                raise RuntimeError(
-                    "Periodic quotient incidence failed the exact chain-complex identity."
-                )
-        if periodic_area is None:
-            area_value = metadata.get("expected_area")
-            if isinstance(area_value, (int, float)):
-                periodic_area = float(area_value)
-        if periodic_area is not None:
-            transition_value = metadata.get("transition_height", 0.0)
-            if not isinstance(transition_value, (int, float)):
-                raise TypeError("Periodic transition-height evidence must be numeric.")
-            expected_volume = periodic_area * (
-                schedule.total_thickness + float(transition_value) / 3.0
+        periodic_evidence["cap_quotient_closed"] = True
+    periodic_carriers = [layer_periodic]
+    if cap_periodic is not None:
+        periodic_carriers.append(cap_periodic)
+    for carrier in periodic_carriers:
+        incidences = tuple(
+            incidence.scipy_boundary().toarray()
+            for incidence in carrier.quotient.incidences
+        )
+        if any(
+            not np.array_equal(
+                left @ right,
+                np.zeros((left.shape[0], right.shape[1]), dtype=np.int64),
             )
-            volume_record = layer.get("volume_closure")
-            if not isinstance(volume_record, dict):
-                raise TypeError("Layer volume-closure evidence is malformed.")
-            measured_value = volume_record.get("cell_measure")
-            if not isinstance(measured_value, (int, float)):
-                raise TypeError("Layer cell measure is not numeric.")
-            measured_volume = float(measured_value)
-            if not np.isclose(
-                measured_volume, expected_volume, rtol=_VOLUME_TOLERANCE, atol=1.0e-14
-            ):
-                raise RuntimeError(
-                    "The periodic quotient layer volume differs from the authored patch measure."
-                )
-            periodic_evidence["expected_quotient_volume"] = expected_volume
-        layer["periodic_identity"] = periodic_evidence
+            for left, right in zip(incidences[:-1], incidences[1:], strict=True)
+        ):
+            raise RuntimeError(
+                "Periodic quotient incidence failed the exact chain-complex identity."
+            )
+    if periodic_area is None:
+        area_value = metadata.get("expected_area")
+        if isinstance(area_value, (int, float)):
+            periodic_area = float(area_value)
+    if periodic_area is not None:
+        transition_value = metadata.get("transition_height", 0.0)
+        if not isinstance(transition_value, (int, float)):
+            raise TypeError("Periodic transition-height evidence must be numeric.")
+        expected_volume = periodic_area * (
+            schedule.total_thickness + float(transition_value) / 3.0
+        )
+        volume_record = layer.get("volume_closure")
+        if not isinstance(volume_record, dict):
+            raise TypeError("Layer volume-closure evidence is malformed.")
+        measured_value = volume_record.get("cell_measure")
+        if not isinstance(measured_value, (int, float)):
+            raise TypeError("Layer cell measure is not numeric.")
+        measured_volume = float(measured_value)
+        if not np.isclose(
+            measured_volume, expected_volume, rtol=_VOLUME_TOLERANCE, atol=1.0e-14
+        ):
+            raise RuntimeError(
+                "The periodic quotient layer volume differs from the authored patch measure."
+            )
+        periodic_evidence["expected_quotient_volume"] = expected_volume
+    return periodic_evidence
+
+
+def _check_wall_fixture(
+    name: str, layers: BoundaryLayerMesh, layer: dict[str, object]
+) -> None:
     cell_counts = dict(layers.evidence.cell_counts)
     if name == "plate5" and cell_counts != {"prism": 150}:
         raise RuntimeError(
@@ -4219,135 +4310,133 @@ def _complete_wall_attempt(
             or layers.evidence.fan_column_count != 0
         ):
             raise RuntimeError("The inward-box concave-ridge source inventory changed.")
-        source = _make_cap_core_source(layers, control)
-        cap_count = _count_cells(layers.cap)
-        if (
-            source.cap_polygon_ids.size != cap_count
-            or np.unique(source.cap_polygon_ids).size != cap_count
-        ):
+
+
+def _fixed_concave_wall_core(
+    name: str, layers: BoundaryLayerMesh, control: Any, layer: dict[str, object]
+) -> None:
+    source = _make_cap_core_source(layers, control)
+    cap_count = _count_cells(layers.cap)
+    if (
+        source.cap_polygon_ids.size != cap_count
+        or np.unique(source.cap_polygon_ids).size != cap_count
+    ):
+        raise RuntimeError(
+            "The core PLC does not cover every fixed layer-cap facet exactly once."
+        )
+    layer["fixed_core_source"] = {
+        "source_id": source.source_id,
+        "source_revision": source.source_revision,
+        "binding_id": source.binding_id,
+        "core_region_ids": list(source.region_ids),
+        "cap_polygon_count": int(source.cap_polygon_ids.size),
+        "cap_source_facet_count": len(source.core_facet_source_ids),
+        "cap_source_coverage": "all closed cap facets mapped one-to-one",
+    }
+    if name.startswith("concave-box-core-lifecycle"):
+        # Original hybrid_core_size=0.1 for both rows; :larger adds cycles only.
+        target_size = 0.1
+        specification = _core_specification(source, target_size=target_size)
+        options = NativeMeshingOptions("layer_core")
+        if options.volume_schedule is None:
             raise RuntimeError(
-                "The core PLC does not cover every fixed layer-cap facet exactly once."
+                "The current layer-core route lacks its source-matched volume schedule."
             )
-        layer["fixed_core_source"] = {
-            "source_id": source.source_id,
-            "source_revision": source.source_revision,
-            "binding_id": source.binding_id,
-            "core_region_ids": list(source.region_ids),
-            "cap_polygon_count": int(source.cap_polygon_ids.size),
-            "cap_source_facet_count": len(source.core_facet_source_ids),
-            "cap_source_coverage": "all closed cap facets mapped one-to-one",
+        try:
+            provider = phx.meshing.NativeMeshingProvider(options)
+            plan = provider.plan(
+                source,
+                specification,
+                coordinate_contract=SpatialCoordinateContract.si(),
+            )
+            generated = plan.execute(prove=True)
+        except Exception as error:
+            raise _ProfileFailure(
+                "native-layer-core-consumer",
+                f"The original concave wall and fixed cap were attempted through the native layer-core producer, but the current source/consumer contract refused them: {type(error).__name__}: {error}",
+                {
+                    "wall_layer": layer,
+                    "fixed_core_source": layer["fixed_core_source"],
+                    "specification_id": specification.specification_id,
+                },
+            ) from error
+        certificate = generated.certification
+        if certificate is None or not certificate.passed:
+            raise _ProfileFailure(
+                "native-layer-core-certification",
+                "The current native layer-core route did not publish independent source coverage certification.",
+                {"wall_layer": layer, "generated_result_id": generated.result_id},
+            )
+        field = _mimetic_affine_field(
+            generated.mesh, _LAYER_CORE_LIFECYCLES[name].solve_memory_bytes
+        )
+        core_measure = float(
+            np.sum(np.asarray(generated.quality.evaluation.measures, dtype=np.float64))
+        )
+        layer["native_layer_core"] = {
+            "result_id": generated.result_id,
+            "mesh_id": generated.mesh.mesh_id,
+            "certification_passed": certificate.passed,
+            "region_ids": list(source.region_ids),
+            "cell_measure": core_measure,
+            "physical_field": field,
+            "layer_core_interface_patch_present": any(
+                patch.name == "layer-core-interface" for patch in generated.patches
+            ),
         }
-        if name.startswith("concave-box-core-lifecycle"):
-            # Original hybrid_core_size=0.1 for both rows; :larger adds cycles only.
-            target_size = 0.1
-            specification = _core_specification(source, target_size=target_size)
-            options = NativeMeshingOptions("layer_core")
-            if options.volume_schedule is None:
-                raise RuntimeError(
-                    "The current layer-core route lacks its source-matched volume schedule."
-                )
-            try:
-                provider = phx.meshing.NativeMeshingProvider(options)
-                plan = provider.plan(
-                    source,
-                    specification,
-                    coordinate_contract=SpatialCoordinateContract.si(),
-                )
-                generated = plan.execute(prove=True)
-            except Exception as error:
-                raise _ProfileFailure(
-                    "native-layer-core-consumer",
-                    f"The original concave wall and fixed cap were attempted through the native layer-core producer, but the current source/consumer contract refused them: {type(error).__name__}: {error}",
-                    {
-                        "wall_layer": layer,
-                        "fixed_core_source": layer["fixed_core_source"],
-                        "specification_id": specification.specification_id,
-                    },
-                ) from error
-            certificate = generated.certification
-            if certificate is None or not certificate.passed:
-                raise _ProfileFailure(
-                    "native-layer-core-certification",
-                    "The current native layer-core route did not publish independent source coverage certification.",
-                    {"wall_layer": layer, "generated_result_id": generated.result_id},
-                )
-            field = _mimetic_affine_field(
-                generated.mesh, _LAYER_CORE_LIFECYCLES[name].solve_memory_bytes
+        curving_evidence = generated.layer_curving_evidence
+        embedding = certificate.embedding
+        fidelity = certificate.fidelity
+        if (
+            curving_evidence is None
+            or embedding.status != "certified"
+            or fidelity is None
+            or fidelity.status != "certified"
+        ):
+            raise _ProfileFailure(
+                "layer-core-curving-source-map",
+                "The current layer-core route did not accept its required high-order source map, validity, embedding, and fidelity evidence.",
+                {
+                    "wall_layer": layer,
+                    "native_layer_core_result_id": generated.result_id,
+                },
             )
-            core_measure = float(
-                np.sum(
-                    np.asarray(generated.quality.evaluation.measures, dtype=np.float64)
-                )
+        layer["curved_validity"] = {
+            "geometry_order": specification.target.geometry_order,
+            "source_evidence_id": curving_evidence.evidence_id,
+            "fidelity_status": fidelity.status,
+            "embedding_status": embedding.status,
+            "minimum_scaled_jacobian": curving_evidence.minimum_scaled_jacobian,
+            "maximum_distortion": curving_evidence.maximum_distortion,
+        }
+        coverage = certificate.coverage
+        measures = None if coverage is None else tuple(coverage.achieved_region_measures)
+        if (
+            measures is None
+            or len(measures) != 1
+            or measures[0] is None
+            or abs(float(measures[0]) - 1.0) > 1.0e-12
+            or abs(core_measure - 1.0) > _VOLUME_TOLERANCE
+        ):
+            raise _ProfileFailure(
+                "layer-core-material-coverage",
+                "The closed inward-box container did not certify its unit material measure.",
+                {
+                    "wall_layer": layer,
+                    "achieved_region_measures": None
+                    if measures is None
+                    else [None if value is None else float(value) for value in measures],
+                    "cell_measure": core_measure,
+                },
             )
-            layer["native_layer_core"] = {
-                "result_id": generated.result_id,
-                "mesh_id": generated.mesh.mesh_id,
-                "certification_passed": certificate.passed,
-                "region_ids": list(source.region_ids),
-                "cell_measure": core_measure,
-                "physical_field": field,
-                "layer_core_interface_patch_present": any(
-                    patch.name == "layer-core-interface" for patch in generated.patches
-                ),
-            }
-            curving_evidence = generated.layer_curving_evidence
-            embedding = certificate.embedding
-            fidelity = certificate.fidelity
-            if (
-                curving_evidence is None
-                or embedding.status != "certified"
-                or fidelity is None
-                or fidelity.status != "certified"
-            ):
-                raise _ProfileFailure(
-                    "layer-core-curving-source-map",
-                    "The current layer-core route did not accept its required high-order source map, validity, embedding, and fidelity evidence.",
-                    {
-                        "wall_layer": layer,
-                        "native_layer_core_result_id": generated.result_id,
-                    },
-                )
-            layer["curved_validity"] = {
-                "geometry_order": specification.target.geometry_order,
-                "source_evidence_id": curving_evidence.evidence_id,
-                "fidelity_status": fidelity.status,
-                "embedding_status": embedding.status,
-                "minimum_scaled_jacobian": curving_evidence.minimum_scaled_jacobian,
-                "maximum_distortion": curving_evidence.maximum_distortion,
-            }
-            coverage = certificate.coverage
-            measures = (
-                None if coverage is None else tuple(coverage.achieved_region_measures)
-            )
-            if (
-                measures is None
-                or len(measures) != 1
-                or measures[0] is None
-                or abs(float(measures[0]) - 1.0) > 1.0e-12
-                or abs(core_measure - 1.0) > _VOLUME_TOLERANCE
-            ):
-                raise _ProfileFailure(
-                    "layer-core-material-coverage",
-                    "The closed inward-box container did not certify its unit material measure.",
-                    {
-                        "wall_layer": layer,
-                        "achieved_region_measures": None
-                        if measures is None
-                        else [
-                            None if value is None else float(value) for value in measures
-                        ],
-                        "cell_measure": core_measure,
-                    },
-                )
-            layer["material_coverage"] = {
-                "achieved_region_measures": [float(measures[0])],
-                "expected_region_measures": [1.0],
-                "relative_tolerance": 1.0e-12,
-            }
-            layer["lifecycle"] = _run_layer_core_lifecycle(
-                name, source, specification, options, generated
-            )
-    return {"status": "passed", **metadata, "wall_layer": layer}
+        layer["material_coverage"] = {
+            "achieved_region_measures": [float(measures[0])],
+            "expected_region_measures": [1.0],
+            "relative_tolerance": 1.0e-12,
+        }
+        layer["lifecycle"] = _run_layer_core_lifecycle(
+            name, source, specification, options, generated
+        )
 
 
 def _run_channel_policies() -> dict[str, object]:
@@ -4880,63 +4969,17 @@ def _run_exact_sweep(name: str, /) -> dict[str, object]:
     }
 
 
-def _unit_box_source() -> tuple[
-    NativeLayerCoreSource, Any, NativeMeshingOptions, dict[str, Any]
+def _unit_box_wall(
+    surface_result: phx.meshing.CellMeshingResult, model: phx.geometry.brep.BRepModel, /
+) -> tuple[
+    phx.discretization.CellMesh,
+    phx.geometry.SurfaceSourceCharts,
+    phx.geometry.SurfaceSourceCharts,
+    phx.geometry.brep.NativeBRepProjection,
+    phx.meshing.AssociationPropagationPolicy,
+    GeometryAssociation,
+    GeometryAssociation,
 ]:
-    """Build the original source and request before native layer/core execution."""
-    model = brep_box(
-        (0.0, 0.0, 0.0),
-        (1.0, 1.0, 1.0),
-        coordinate_contract=SpatialCoordinateContract.si(),
-        source_id="hybrid-unit-box",
-    )
-    domain = MeshingDomain.from_brep(model)
-    geometry = model.geometry
-    if geometry is None:
-        raise RuntimeError("The exact unit-box BRep omitted its source geometry.")
-    face_rows = tuple(int(value) for value in domain.source_indices[2])
-    bottom = tuple(
-        row
-        for row, face in enumerate(face_rows)
-        if np.all(
-            np.asarray(geometry.vertex_points, dtype=np.float64)[
-                _face_vertex_rows(model, face), 2
-            ]
-            == 0.0
-        )
-    )
-    if len(bottom) != 1:
-        raise RuntimeError("The exact unit-box BRep did not resolve one bottom face.")
-    bottom_row = bottom[0]
-    surface_scope = phx.meshing.MeshingScope(
-        domain.source_id,
-        domain.source_revision,
-        phx.meshing.MeshingEntityKind.GEOMETRY,
-        2,
-        domain.scope_entity_set_id(2),
-        domain.scope_entity_ids(2),
-    )
-    surface_source = domain
-    surface_specification = phx.meshing.SurfaceMeshingSpec(
-        phx.meshing.CellMeshingTarget(
-            2, 3, phx.meshing.CellFamilyPolicy(required=("triangle",))
-        ),
-        surface_scope,
-        size_controls=(
-            phx.meshing.UniformSizeControl(
-                surface_scope, 0.125, strength=phx.meshing.SizeControlStrength.SOFT
-            ),
-        ),
-    )
-    surface_provider = phx.meshing.NativeMeshingProvider(
-        NativeMeshingOptions("parametric_surface")
-    )
-    surface_plan = surface_provider.plan(
-        surface_source,
-        surface_specification,
-        coordinate_contract=SpatialCoordinateContract.si(),
-    )
-    surface_result = surface_plan.execute(prove=True)
     surface_mesh = surface_result.mesh
     triangle_blocks = tuple(
         block for block in surface_mesh.blocks if block.cell_kind == "triangle"
@@ -4998,6 +5041,32 @@ def _unit_box_source() -> tuple[
     association = phx.meshing.associate_mesh_entities(
         wall, wall_vertex_association, projection, 2, policy=association_policy
     )
+    return (
+        wall,
+        wall_charts,
+        surface_result.surface_source,
+        projection,
+        association_policy,
+        wall_vertex_association,
+        association,
+    )
+
+
+def _unit_box_layers(
+    domain: MeshingDomain,
+    bottom_row: int,
+    wall: phx.discretization.CellMesh,
+    wall_vertex_association: GeometryAssociation,
+    /,
+) -> tuple[
+    phx.meshing.MeshingScope,
+    phx.meshing.BoundaryLayerControl,
+    phx.meshing.BoundaryLayerControl,
+    phx.meshing.BoundaryLayerPolicy,
+    BoundaryLayerMesh,
+    dict[str, object],
+    phx.discretization.CellMesh,
+]:
     whole = phx.meshing.MeshingScope(
         domain.source_id,
         domain.source_revision,
@@ -5071,8 +5140,34 @@ def _unit_box_source() -> tuple[
             "The source-bound bottom-wall layers produced no fixed cap.",
             {"wall_layer": layer_record},
         )
-    cap_rows = _block_rows(layers.cap)
-    cap_points = np.asarray(layers.cap.coordinates, dtype=np.float64)
+    return (
+        whole,
+        control,
+        realized_control,
+        layer_policy,
+        layers,
+        layer_record,
+        layers.cap,
+    )
+
+
+def _unit_box_core_plc(
+    cap: phx.discretization.CellMesh,
+    domain: MeshingDomain,
+    model: phx.geometry.brep.BRepModel,
+    geometry: phx.geometry.brep.BRepGeometry,
+    face_rows: tuple[int, ...],
+    bottom_row: int,
+    /,
+) -> tuple[
+    PiecewiseLinearComplex,
+    tuple[str | None, ...],
+    tuple[tuple[str, ...] | None, ...],
+    int,
+    int,
+]:
+    cap_rows = _block_rows(cap)
+    cap_points = np.asarray(cap.coordinates, dtype=np.float64)
     upper_points = cap_points.copy()
     upper_points[:, 2] = 1.0
     count = cap_points.shape[0]
@@ -5163,6 +5258,81 @@ def _unit_box_source() -> tuple[
         region_occurrence_paths=((),),
         boundary="fixed",
     )
+    return core_complex, source_face_ids, source_paths, cap_rows.shape[0], count
+
+
+def _unit_box_source() -> tuple[
+    NativeLayerCoreSource, Any, NativeMeshingOptions, dict[str, Any]
+]:
+    """Build the original source and request before native layer/core execution."""
+    model = brep_box(
+        (0.0, 0.0, 0.0),
+        (1.0, 1.0, 1.0),
+        coordinate_contract=SpatialCoordinateContract.si(),
+        source_id="hybrid-unit-box",
+    )
+    domain = MeshingDomain.from_brep(model)
+    geometry = model.geometry
+    if geometry is None:
+        raise RuntimeError("The exact unit-box BRep omitted its source geometry.")
+    face_rows = tuple(int(value) for value in domain.source_indices[2])
+    bottom = tuple(
+        row
+        for row, face in enumerate(face_rows)
+        if np.all(
+            np.asarray(geometry.vertex_points, dtype=np.float64)[
+                _face_vertex_rows(model, face), 2
+            ]
+            == 0.0
+        )
+    )
+    if len(bottom) != 1:
+        raise RuntimeError("The exact unit-box BRep did not resolve one bottom face.")
+    bottom_row = bottom[0]
+    surface_scope = phx.meshing.MeshingScope(
+        domain.source_id,
+        domain.source_revision,
+        phx.meshing.MeshingEntityKind.GEOMETRY,
+        2,
+        domain.scope_entity_set_id(2),
+        domain.scope_entity_ids(2),
+    )
+    surface_source = domain
+    surface_specification = phx.meshing.SurfaceMeshingSpec(
+        phx.meshing.CellMeshingTarget(
+            2, 3, phx.meshing.CellFamilyPolicy(required=("triangle",))
+        ),
+        surface_scope,
+        size_controls=(
+            phx.meshing.UniformSizeControl(
+                surface_scope, 0.125, strength=phx.meshing.SizeControlStrength.SOFT
+            ),
+        ),
+    )
+    surface_provider = phx.meshing.NativeMeshingProvider(
+        NativeMeshingOptions("parametric_surface")
+    )
+    surface_plan = surface_provider.plan(
+        surface_source,
+        surface_specification,
+        coordinate_contract=SpatialCoordinateContract.si(),
+    )
+    surface_result = surface_plan.execute(prove=True)
+    (
+        wall,
+        wall_charts,
+        boundary_charts,
+        projection,
+        association_policy,
+        wall_vertex_association,
+        association,
+    ) = _unit_box_wall(surface_result, model)
+    whole, control, realized_control, layer_policy, layers, layer_record, cap = (
+        _unit_box_layers(domain, bottom_row, wall, wall_vertex_association)
+    )
+    core_complex, source_face_ids, source_paths, cap_count, count = _unit_box_core_plc(
+        cap, domain, model, geometry, face_rows, bottom_row
+    )
     source = NativeLayerCoreSource(
         layers,
         core_complex,
@@ -5174,7 +5344,7 @@ def _unit_box_source() -> tuple[
                 np.full(count, -1, dtype=np.int64),
             )
         ),
-        cap_polygon_ids=np.arange(cap_rows.shape[0], dtype=np.int64),
+        cap_polygon_ids=np.arange(cap_count, dtype=np.int64),
         layer_regions=np.zeros(_count_cells(layers.mesh), dtype=np.int64),
         region_entity_ids=np.asarray(domain.region_source_indices, dtype=np.int64),
         region_occurrence_paths=domain.region_source_occurrences,
@@ -5185,9 +5355,9 @@ def _unit_box_source() -> tuple[
         source_wall_charts=wall_charts,
         source_wall_projection=projection,
         source_wall_association_policy=association_policy,
-        source_boundary_charts=surface_result.surface_source,
+        source_boundary_charts=boundary_charts,
         source_boundary_schedule=surface_plan.route_options.surface_schedule,
-        fidelity_source=surface_result.surface_source.boundary_source,
+        fidelity_source=boundary_charts.boundary_source,
         noncap_refinement="conforming",
         layer_control=realized_control,
         layer_policy=layer_policy,

@@ -96,7 +96,7 @@ def _trace_plan(times: Any, *, terminal_positions: Any, caustic_distance: Any) -
     )
 
 
-def test_advanced_horizons_scenario_1() -> None:
+def test_offline_generators_converge_backward_and_report_caustics() -> None:
     times = np.linspace(0.0, 1.0, 9)
     transverse_rate = 2.0
     history = _completed_minkowski_history(times, transverse_rate=transverse_rate)
@@ -125,6 +125,9 @@ def test_advanced_horizons_scenario_1() -> None:
     assert not bool(trace.derivative_valid)
     assert int(trace.status) & int(EventHorizonStatus.CAUSTIC_DETECTED)
     assert trace.generator_trajectories.shape == (len(times), 2, 3)
+
+
+def test_offline_event_horizon_trace_fails_closed_outside_completed_coverage() -> None:
     times = np.linspace(0.0, 1.0, 5)
     history = _completed_minkowski_history(times, transverse_rate=0.0)
     terminal = np.asarray(((0.0, -2.5, 0.0), (0.0, 2.5, 0.0)))
@@ -135,12 +138,18 @@ def test_advanced_horizons_scenario_1() -> None:
     assert not bool(trace.qualified)
     assert int(trace.status) & int(EventHorizonStatus.OUTSIDE_HISTORY_COVERAGE)
     assert bool(trace.global_history_complete)
+
+
+def test_event_horizon_history_must_be_completed_before_tracing() -> None:
     with pytest.raises(ValueError, match="completed"):
         _completed_minkowski_history(
             np.linspace(0.0, 1.0, 3),
             transverse_rate=0.0,
             completed=False,
         )
+
+
+def test_dynamical_and_isolated_worldtube_flux_laws_are_quasilocal() -> None:
     times = np.linspace(0.0, 2.0, 5)
     energy_flux = 0.04
     masses = 1.0 + energy_flux * times

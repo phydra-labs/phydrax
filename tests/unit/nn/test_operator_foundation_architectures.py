@@ -300,7 +300,7 @@ def test_wavelet_contracts() -> None:
         )
 
 
-def test_operator_foundation_architectures_scenario_1() -> None:
+def test_manifold_spectral_operator_runs_valid_small_laplacian_plan() -> None:
     laplacian = np.array(
         [
             [2.0, -1.0, 0.0, -1.0],
@@ -347,6 +347,9 @@ def test_operator_foundation_architectures_scenario_1() -> None:
     assert jnp.allclose(compiled, eager)
     assert jnp.array_equal(eager[2:], jnp.zeros((2,)))
     _assert_finite_model_gradient(model, lambda item: jnp.sum(item(batch) ** 2))
+
+
+def test_stiffness_plan_rejects_negative_semidefinite_operator() -> None:
     differential_laplacian = np.array(
         [
             [-2.0, 1.0, 0.0, 1.0],
@@ -362,6 +365,9 @@ def test_operator_foundation_architectures_scenario_1() -> None:
             np.ones((4,)),
             n_modes=4,
         )
+
+
+def test_triangle_mesh_plan_preserves_sparse_sphere_eigenspace_multiplicities() -> None:
     mesh = trimesh.creation.icosphere(subdivisions=3, radius=1.0)
     triangle_mesh = phx.geometry.simplicial.TriangleMesh(
         np.asarray(mesh.vertices),
@@ -386,7 +392,7 @@ def test_operator_foundation_architectures_scenario_1() -> None:
     assert np.ptp(np.asarray(plan.synthesis)[:, 0]) < 1e-8
 
 
-def test_operator_foundation_architectures_scenario_2() -> None:
+def test_upt_and_abupt_preserve_case_and_source_query_masks() -> None:
     values = jnp.array([[0.0, 0.5, 1.0, 1000.0], [1.0, 0.5, -1000.0, 2000.0]])
     changed_padding = values.at[0, 3].set(-9000.0).at[1, 2:].set(7000.0)
     batch = _case_point_batch(values)
@@ -459,6 +465,9 @@ def test_operator_foundation_architectures_scenario_2() -> None:
     assert jnp.allclose(abupt_compiled, abupt_output)
     _assert_finite_model_gradient(upt, lambda item: jnp.sum(item(batch) ** 2))
     _assert_finite_model_gradient(abupt, lambda item: jnp.sum(item(batch) ** 2))
+
+
+def test_abupt_predicts_named_fields_on_distinct_queries() -> None:
     source_coordinates = jnp.linspace(0.0, 1.0, 4)[:, None]
     batch = phx.nn.operator.OperatorBatch(
         inputs={
@@ -519,6 +528,9 @@ def test_operator_foundation_architectures_scenario_2() -> None:
     assert prediction.field("state").values.shape == (3,)
     assert prediction.field("flux").values.shape == (2, 2)
     assert prediction.field("flux").spec.component_names == ("x", "y")
+
+
+def test_codano_executes_heterogeneous_typed_fields_and_exact_query_mask() -> None:
     coordinates = jnp.array([[0.0], [0.3], [0.7], [1.0]])
     query_mask = jnp.array([True, True, True, False])
     batch = phx.nn.operator.OperatorBatch(
@@ -651,7 +663,7 @@ def test_eqgino_is_rotation_and_reflection_equivariant() -> None:
     _assert_finite_model_gradient(model, lambda item: jnp.sum(item(batch) ** 2))
 
 
-def test_operator_foundation_architectures_scenario_3() -> None:
+def test_in_context_operator_prompt_mask_and_permutation_are_semantic() -> None:
     query_batch = _point_batch(
         jnp.array([0.0, 0.2, 0.6, 1000.0]),
         source_mask=jnp.array([True, True, True, False]),
@@ -714,6 +726,9 @@ def test_operator_foundation_architectures_scenario_3() -> None:
         ),
     )
     _assert_finite_model_gradient(model, lambda item: jnp.sum(item(prompted) ** 2))
+
+
+def test_gaussian_function_operator_has_coherent_shape_sampling_and_masked_nll() -> None:
     values = jnp.sin(2.0 * jnp.pi * jnp.arange(8) / 8.0)
     query_mask = jnp.array([True, True, True, True, True, True, True, False])
     batch = _grid_batch(values, query_mask=query_mask)
@@ -766,6 +781,9 @@ def test_operator_foundation_architectures_scenario_3() -> None:
             item, batch, distribution.mean, reduction="mean"
         ),
     )
+
+
+def test_arbitrary_pde_metadata_stays_outside_neural_semantics() -> None:
     first = _semantic_problem(metadata=(("provenance", "experiment-a"),))
     second = _semantic_problem(metadata=(("provenance", "experiment-b"),))
     first_tokens = phx.equations.tokenize_pde_ir(first, dimension_basis=())
@@ -797,7 +815,7 @@ def _pde_problem(lhs: Any) -> Any:
     )
 
 
-def test_pde_contracts() -> None:
+def test_pde_encoder_preserves_equivalence_and_distinguishes_constants() -> None:
     field = phx.equations.PDEExpression.field("u")
     equivalent_a = _pde_problem(field + 1.0)
     equivalent_b = _pde_problem(1.0 + field)
@@ -816,11 +834,6 @@ def test_pde_contracts() -> None:
     encoded_b = encoder(tokens_b)
     encoded_changed = encoder(tokens_changed)
     compiled = eqx.filter_jit(lambda item, tokens: item(tokens))(encoder, tokens_a)
-    batch = _case_point_batch(jnp.array([[0.0, 0.5, 1.0, 2.0], [1.0, 0.5, 0.0, -1.0]]))
-    conditioned = phx.nn.operator.architectures.attach_pde_condition(
-        batch, tokens_a, encoder
-    )
-    condition = conditioned.input("equation")
 
     assert equivalent_a.canonical_hash == equivalent_b.canonical_hash
     assert equivalent_a.canonical_hash != changed.canonical_hash
@@ -830,6 +843,26 @@ def test_pde_contracts() -> None:
     assert jnp.allclose(encoded_a, encoded_b, rtol=1e-5, atol=1e-6)
     assert not jnp.allclose(encoded_a, encoded_changed)
     assert jnp.allclose(compiled, encoded_a)
+    _assert_finite_model_gradient(encoder, lambda item: jnp.sum(item(tokens_a) ** 2))
+
+
+def test_pde_condition_broadcasts_over_cases_without_changing_queries() -> None:
+    field = phx.equations.PDEExpression.field("u")
+    tokens_a = phx.equations.tokenize_pde_ir(
+        _pde_problem(field + 1.0), dimension_basis=()
+    )
+    encoder = phx.nn.operator.architectures.PDEConditionEncoder(
+        width=4,
+        depth=1,
+        dimension_basis=(),
+        key=jr.key(12),
+    )
+    encoded_a = encoder(tokens_a)
+    batch = _case_point_batch(jnp.array([[0.0, 0.5, 1.0, 2.0], [1.0, 0.5, 0.0, -1.0]]))
+    conditioned = phx.nn.operator.architectures.attach_pde_condition(
+        batch, tokens_a, encoder
+    )
+    condition = conditioned.input("equation")
     assert conditioned.case_axes == batch.case_axes
     assert conditioned.case_shape == batch.case_shape
     assert isinstance(condition, phx.nn.operator.FunctionSamples)
@@ -838,7 +871,9 @@ def test_pde_contracts() -> None:
     assert condition.values.shape == (2, 1, 4)
     assert jnp.allclose(condition.values[:, 0], jnp.broadcast_to(encoded_a, (2, 4)))
     assert jnp.array_equal(condition.mask_array(case_shape=(2,)), jnp.ones((2, 1)))
-    _assert_finite_model_gradient(encoder, lambda item: jnp.sum(item(tokens_a) ** 2))
+
+
+def test_pde_encoder_is_invariant_to_renamed_symbols() -> None:
     expression = phx.equations.PDEExpression
     original = _semantic_problem(
         coordinates=(phx.equations.PDECoordinate("x", "space"),),
@@ -874,6 +909,11 @@ def test_pde_contracts() -> None:
         rtol=1e-8,
         atol=1e-8,
     )
+
+
+def _pde_semantic_change_pairs() -> tuple[
+    tuple[phx.equations.PDEProblemIR, phx.equations.PDEProblemIR], ...
+]:
     expression = phx.equations.PDEExpression
     u = expression.field("u")
     vector_fields = (
@@ -903,7 +943,7 @@ def test_pde_contracts() -> None:
         "initial",
         ("x",),
     )
-    pairs = (
+    return (
         (
             _semantic_problem(expression=u.derivative("x", order=1)),
             _semantic_problem(expression=u.derivative("x", order=2)),
@@ -1066,6 +1106,9 @@ def test_pde_contracts() -> None:
             _semantic_problem(nondimensionalization=(("x", 2.0),)),
         ),
     )
+
+
+def test_pde_encoder_distinguishes_semantic_attributes() -> None:
     encoder = phx.nn.operator.architectures.PDEConditionEncoder(
         width=16,
         depth=2,
@@ -1073,7 +1116,7 @@ def test_pde_contracts() -> None:
         key=jr.key(120),
     )
 
-    for left, right in pairs:
+    for left, right in _pde_semantic_change_pairs():
         left_tokens = phx.equations.tokenize_pde_ir(left, dimension_basis=())
         right_tokens = phx.equations.tokenize_pde_ir(right, dimension_basis=())
         assert any(
@@ -1091,6 +1134,9 @@ def test_pde_contracts() -> None:
             rtol=1e-8,
             atol=1e-9,
         )
+
+
+def test_pde_token_padding_and_stacking_preserve_semantic_attributes() -> None:
     first = phx.equations.tokenize_pde_ir(
         _semantic_problem(
             expression=phx.equations.PDEExpression.field("u").derivative(

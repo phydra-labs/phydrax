@@ -34,6 +34,12 @@ from ....discretization.spatial._plane_schedule import (
     MortonPlaneScheduleState,
 )
 from ....discretization.spectral._spherical_layout import SphericalModeLayout
+from ....linalg._dense_pseudoinverse import (
+    factor_pseudoinverse,
+    materialize_pseudoinverse,
+)
+from ....linalg._dense_svd import economy_svd_workspace_bytes
+from ....linalg._policies import RankPolicy
 from ....sparse import RelationExecutionPlan
 from ....special._solid_harmonic import (
     solid_harmonic_irregular,
@@ -423,6 +429,22 @@ class _LaplaceTranslationData(StrictModule, NonTrainableState):
     plan_id: str = eqx.field(static=True)
 
     def __init__(self, plan: LaplaceMultipolePlan3D, /) -> None:
+        if plan.translation_route == "dense":
+            limit = plan.expansion_order + 1
+            rows, nodes = limit**2, limit * (2 * limit - 1)
+            real_bytes = jax.dtypes.canonicalize_dtype(jnp.float64).itemsize
+            complex_bytes = 2 * real_bytes
+            # Direction/weight arrays, padded harmonics, gathered system,
+            # economy factors and explicit dense translation table coexist.
+            retained = (
+                4 * nodes * real_bytes
+                + (3 * nodes**2 + 3 * rows * nodes + rows**2) * complex_bytes
+            )
+            peak = retained + economy_svd_workspace_bytes(rows, nodes, complex_bytes)
+            if peak > plan.maximum_coefficient_bytes:
+                raise ValueError(
+                    f"Dense translation preparation requires {peak} bytes, exceeding maximum_coefficient_bytes={plan.maximum_coefficient_bytes}."
+                )
         layout = SphericalModeLayout(plan.expansion_order + 1, spin=0, reality=False)
         rotation = None
         match plan.translation_route:
@@ -435,7 +457,18 @@ class _LaplaceTranslationData(StrictModule, NonTrainableState):
                 p2m_matrix = (jnp.conj(regular) * degree_scale[:, None, None]).reshape(
                     (-1, directions.shape[0])
                 )[layout.valid_indices]
-                equivalent_inverse = jnp.linalg.pinv(p2m_matrix)
+                # The named dense translation route keeps this full fixed table for
+                # repeated translations; rank loss cannot reproduce all modal data.
+                cutoff = 10 * max(p2m_matrix.shape) * np.finfo(p2m_matrix.real.dtype).eps
+                factors = factor_pseudoinverse(
+                    p2m_matrix,
+                    RankPolicy(relative_cutoff=float(cutoff), require_full_rank=True),
+                )
+                if not bool(factors.finite & (factors.rank == layout.logical_mode_count)):
+                    raise ValueError(
+                        "Dense translation cannot reproduce every retained harmonic mode."
+                    )
+                equivalent_inverse = materialize_pseudoinverse(factors)
                 table_bytes = (
                     directions.nbytes
                     + weights.nbytes
@@ -633,13 +666,9 @@ class AbstractPreparedLaplaceMultipole3D(StrictModule, NonTrainableState):
                     * topology.w_list.row_width,
                 )
             translation_workspace_bytes *= concurrency
-        required_rotation_bytes = (
-            translation_table_bytes + translation_workspace_bytes
-            if rotation is not None
-            else 0
-        )
         within_budget = (
-            required_bytes + required_rotation_bytes <= plan.maximum_coefficient_bytes
+            required_bytes + translation_table_bytes + translation_workspace_bytes
+            <= plan.maximum_coefficient_bytes
         )
         if not within_budget:
             raise ValueError(

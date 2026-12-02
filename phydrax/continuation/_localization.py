@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from enum import IntEnum
 from math import isfinite
-from typing import Any, TypeAlias
+from typing import Any, NamedTuple, TypeAlias
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -550,43 +550,25 @@ def _correct_candidate(
     )
 
 
-def localize_event(
+class _AdmittedLocalizationBracket(NamedTuple):
+    left: BranchPoint
+    right: BranchPoint
+    left_value: Array
+    right_value: Array
+    width: Array
+
+
+def _admit_localization_bracket(
     problem: ContinuationCurveProblem,
     branch: ContinuationBranch,
     bracket: EventBracket,
     indicator: EventIndicator,
+    policy: EventLocalizationPolicy,
+    provenance: EventLocalizationProvenance,
+    args: Any,
     /,
-    *,
-    indicator_id: str,
-    policy: EventLocalizationPolicy | None = None,
-    args: Any = None,
-) -> EventLocalizationResult:
-    """Refine a heuristic sign bracket along the corrected solution branch.
-
-    A successful result localizes only the supplied numerical indicator. It is
-    not a mathematical bifurcation certificate.
-    """
-    if not isinstance(problem, ContinuationCurveProblem):
-        raise TypeError("problem must be a ContinuationCurveProblem.")
-    if not isinstance(branch, ContinuationBranch):
-        raise TypeError("branch must be a ContinuationBranch.")
-    if not isinstance(bracket, EventBracket):
-        raise TypeError("bracket must be an EventBracket.")
-    if not callable(indicator):
-        raise TypeError("indicator must be callable.")
-    policy_ = EventLocalizationPolicy() if policy is None else policy
-    if not isinstance(policy_, EventLocalizationPolicy):
-        raise TypeError("policy must be an EventLocalizationPolicy or None.")
-    indicator_identifier = str(indicator_id)
-    if not indicator_identifier:
-        raise ValueError("indicator_id must be non-empty.")
-    provenance = _provenance(
-        problem,
-        branch,
-        bracket,
-        policy_,
-        indicator_identifier,
-    )
+) -> _AdmittedLocalizationBracket | EventLocalizationResult:
+    """Check bracket authority and evaluate both endpoints before corrector work."""
     if branch.problem_id != problem.problem_id:
         return _invalid_result(provenance)
     points = {point.point_id: point for point in branch.points}
@@ -626,7 +608,7 @@ def localize_event(
             right_indicator=right_value,
         )
     for endpoint, value in ((left, left_value), (right, right_value)):
-        if abs(float(value)) <= policy_.indicator_tolerance:
+        if abs(float(value)) <= policy.indicator_tolerance:
             return _result(
                 point=endpoint,
                 status=EventLocalizationStatus.SUCCESS,
@@ -643,6 +625,52 @@ def localize_event(
                 corrector_status=-1,
                 provenance=provenance,
             )
+    return _AdmittedLocalizationBracket(left, right, left_value, right_value, width)
+
+
+def localize_event(
+    problem: ContinuationCurveProblem,
+    branch: ContinuationBranch,
+    bracket: EventBracket,
+    indicator: EventIndicator,
+    /,
+    *,
+    indicator_id: str,
+    policy: EventLocalizationPolicy | None = None,
+    args: Any = None,
+) -> EventLocalizationResult:
+    """Refine a heuristic sign bracket along the corrected solution branch.
+
+    A successful result localizes only the supplied numerical indicator. It is
+    not a mathematical bifurcation certificate.
+    """
+    if not isinstance(problem, ContinuationCurveProblem):
+        raise TypeError("problem must be a ContinuationCurveProblem.")
+    if not isinstance(branch, ContinuationBranch):
+        raise TypeError("branch must be a ContinuationBranch.")
+    if not isinstance(bracket, EventBracket):
+        raise TypeError("bracket must be an EventBracket.")
+    if not callable(indicator):
+        raise TypeError("indicator must be callable.")
+    policy_ = EventLocalizationPolicy() if policy is None else policy
+    if not isinstance(policy_, EventLocalizationPolicy):
+        raise TypeError("policy must be an EventLocalizationPolicy or None.")
+    indicator_identifier = str(indicator_id)
+    if not indicator_identifier:
+        raise ValueError("indicator_id must be non-empty.")
+    provenance = _provenance(
+        problem,
+        branch,
+        bracket,
+        policy_,
+        indicator_identifier,
+    )
+    admitted = _admit_localization_bracket(
+        problem, branch, bracket, indicator, policy_, provenance, args
+    )
+    if isinstance(admitted, EventLocalizationResult):
+        return admitted
+    left, right, left_value, right_value, width = admitted
     total_corrector_iterations = 0
     total_preparations = 0
     total_refreshes = 0
@@ -652,6 +680,8 @@ def localize_event(
     last_residual_norm = jnp.asarray(jnp.inf, dtype=left_value.dtype)
     last_corrector_status = jnp.asarray(-1, dtype=jnp.int32)
     corrector_prepared = None
+    terminal_status = EventLocalizationStatus.MAXIMUM_STEPS_REACHED
+    iteration = policy_.maximum_steps
     for iteration in range(1, policy_.maximum_steps + 1):
         denominator = float(right_value - left_value)
         secant_weight = (
@@ -715,41 +745,19 @@ def localize_event(
                 corrector_numeric_version=corrector_prepared.numeric_version,
             )
         if not finite_candidate:
-            return _result(
-                point=None,
-                status=EventLocalizationStatus.NONFINITE,
-                iterations=iteration,
-                corrector_iterations=total_corrector_iterations,
-                jacobian_preparations=total_preparations,
-                numeric_refreshes=total_refreshes,
-                linear_solves=total_linear_solves,
-                bracket_width=_branch_width(branch, left, right),
-                left_indicator=left_value,
-                right_indicator=right_value,
-                localized_indicator=jnp.nan,
-                residual_norm=last_residual_norm,
-                corrector_status=last_corrector_status,
-                provenance=provenance,
-            )
+            terminal_status = EventLocalizationStatus.NONFINITE
+            last_indicator = jnp.nan
+            last_point = None
+            width = _branch_width(branch, left, right)
+            break
         if not corrected_successfully or not bool(
             problem.contains_coordinate(corrected_coordinate)
         ):
-            return _result(
-                point=None,
-                status=EventLocalizationStatus.CORRECTOR_FAILED,
-                iterations=iteration,
-                corrector_iterations=total_corrector_iterations,
-                jacobian_preparations=total_preparations,
-                numeric_refreshes=total_refreshes,
-                linear_solves=total_linear_solves,
-                bracket_width=_branch_width(branch, left, right),
-                left_indicator=left_value,
-                right_indicator=right_value,
-                localized_indicator=jnp.nan,
-                residual_norm=last_residual_norm,
-                corrector_status=last_corrector_status,
-                provenance=provenance,
-            )
+            terminal_status = EventLocalizationStatus.CORRECTOR_FAILED
+            last_indicator = jnp.nan
+            last_point = None
+            width = _branch_width(branch, left, right)
+            break
         public_state = branch.geometry.state_from_execution(corrected_state)
         public_state_tangent = branch.geometry.state_tangent_from_execution(
             corrected_state,
@@ -779,22 +787,10 @@ def localize_event(
         )
         last_indicator = _indicator_value(indicator, problem, last_point, args)
         if not bool(jnp.isfinite(last_indicator)):
-            return _result(
-                point=None,
-                status=EventLocalizationStatus.NONFINITE,
-                iterations=iteration,
-                corrector_iterations=total_corrector_iterations,
-                jacobian_preparations=total_preparations,
-                numeric_refreshes=total_refreshes,
-                linear_solves=total_linear_solves,
-                bracket_width=_branch_width(branch, left, right),
-                left_indicator=left_value,
-                right_indicator=right_value,
-                localized_indicator=last_indicator,
-                residual_norm=last_residual_norm,
-                corrector_status=last_corrector_status,
-                provenance=provenance,
-            )
+            terminal_status = EventLocalizationStatus.NONFINITE
+            last_point = None
+            width = _branch_width(branch, left, right)
+            break
         indicator_converged = abs(float(last_indicator)) <= policy_.indicator_tolerance
         if bool((left_value == 0.0) | (left_value * last_indicator < 0.0)):
             right, right_value = last_point, last_indicator
@@ -802,31 +798,19 @@ def localize_event(
             left, left_value = last_point, last_indicator
         width = _branch_width(branch, left, right)
         if indicator_converged or float(width) <= policy_.bracket_tolerance:
-            return _result(
-                point=last_point,
-                status=EventLocalizationStatus.SUCCESS,
-                iterations=iteration,
-                corrector_iterations=total_corrector_iterations,
-                jacobian_preparations=total_preparations,
-                numeric_refreshes=total_refreshes,
-                linear_solves=total_linear_solves,
-                bracket_width=width,
-                left_indicator=left_value,
-                right_indicator=right_value,
-                localized_indicator=last_indicator,
-                residual_norm=last_residual_norm,
-                corrector_status=last_corrector_status,
-                provenance=provenance,
-            )
+            terminal_status = EventLocalizationStatus.SUCCESS
+            break
+    else:
+        width = _branch_width(branch, left, right)
     return _result(
         point=last_point,
-        status=EventLocalizationStatus.MAXIMUM_STEPS_REACHED,
-        iterations=policy_.maximum_steps,
+        status=terminal_status,
+        iterations=iteration,
         corrector_iterations=total_corrector_iterations,
         jacobian_preparations=total_preparations,
         numeric_refreshes=total_refreshes,
         linear_solves=total_linear_solves,
-        bracket_width=_branch_width(branch, left, right),
+        bracket_width=width,
         left_indicator=left_value,
         right_indicator=right_value,
         localized_indicator=last_indicator,

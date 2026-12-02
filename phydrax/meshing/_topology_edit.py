@@ -682,6 +682,138 @@ def nested_reference_witnesses_from_edit(
     return witnesses
 
 
+type _ReferenceSourceRows = dict[
+    int, tuple[str, tuple[int, ...], tuple[tuple[Fraction, ...], ...]]
+]
+type _ReferenceTargetRows = dict[int, tuple[str, tuple[int, ...]]]
+
+
+def _exact_reference_edit_parents(
+    source: CellMesh,
+    edit: CellTopologyEdit,
+    source_records: _ReferenceSourceRows,
+    target_records: _ReferenceTargetRows,
+    /,
+) -> dict[int, int]:
+    """Require one exact nested source parent for every target cell; preserve unchanged identities."""
+    dimension = source.topological_dimension
+    relation = next(
+        (value for value in edit.relations if value.dimension == dimension), None
+    )
+    if relation is None:
+        raise ValueError("Topology edit has no top-cell lineage for reference maps.")
+    source_keys = np.asarray(relation.source_keys, dtype=np.int64)
+    target_keys = np.asarray(relation.target_keys, dtype=np.int64)
+    kinds = np.asarray(relation.kinds, dtype=np.int32)
+    if (
+        source_keys.ndim != 2
+        or source_keys.shape[1] != 1
+        or target_keys.shape != source_keys.shape
+        or kinds.shape != (source_keys.shape[0],)
+    ):
+        raise ValueError("Reference-map cell lineage must use aligned stable global IDs.")
+    parents: dict[int, int] = {}
+    for source_id, target_id, kind in zip(
+        source_keys[:, 0], target_keys[:, 0], kinds, strict=True
+    ):
+        if int(kind) not in (
+            int(EntityLineageKind.PRESERVED),
+            int(EntityLineageKind.REFINED_FROM),
+            int(EntityLineageKind.RELOCATED),
+        ):
+            continue
+        target_id_, source_id_ = int(target_id), int(source_id)
+        if target_id_ in parents:
+            raise ValueError("A nested target cell cannot have multiple source parents.")
+        parents[target_id_] = source_id_
+    for target_id, target_record in target_records.items():
+        if target_id in parents:
+            continue
+        source_record = source_records.get(target_id)
+        if (
+            source_record is not None
+            and (source_record[0], source_record[1]) == target_record
+        ):
+            parents[target_id] = target_id
+    if set(parents) != set(target_records):
+        raise ValueError(
+            "Every target cell needs one preserved or nested source-cell parent."
+        )
+    return parents
+
+
+def _compose_reference_edit_corners(
+    target_records: _ReferenceTargetRows,
+    source_records: _ReferenceSourceRows,
+    parents: dict[int, int],
+    vertex_rows: dict[int, int],
+    stencils: tuple[tuple[tuple[int, Fraction], ...], ...],
+    dimension: int,
+    /,
+) -> dict[tuple[str, str], list[tuple[int, int, tuple[tuple[Fraction, ...], ...]]]]:
+    """Compose target corners from exact source barycentric stencils with shared parent caching."""
+    grouped: dict[
+        tuple[str, str],
+        list[tuple[int, int, tuple[tuple[Fraction, ...], ...]]],
+    ] = {}
+    # A corner's exact source-reference point depends only on its target vertex
+    # stencil and the parent cell, so children of one parent share it.
+    corner_points: dict[tuple[int, int], tuple[Fraction, ...]] = {}
+    reference_shapes: dict[
+        tuple[tuple[Fraction, ...], ...], tuple[tuple[Fraction, ...], ...]
+    ] = {}
+    for target_id, (target_kind, child_vertices) in target_records.items():
+        source_id = parents[target_id]
+        parent = source_records.get(source_id)
+        if parent is None:
+            raise ValueError("Nested target cell references an absent source parent.")
+        source_kind, parent_vertices, parent_reference_vertices = parent
+        parent_slots: dict[int, int] | None = None
+        exact_vertices = []
+        for target_vertex in child_vertices:
+            point = corner_points.get((source_id, target_vertex))
+            if point is not None:
+                exact_vertices.append(point)
+                continue
+            if parent_slots is None:
+                parent_slots = {
+                    identifier: row for row, identifier in enumerate(parent_vertices)
+                }
+            stencil_row = vertex_rows[target_vertex]
+            active = _stencil_row(stencils, stencil_row)
+            if not active:
+                raise ValueError("Nested target corner has no exact source stencil.")
+            accumulated = [Fraction(0) for _ in parent_vertices]
+            for source_vertex, weight in active:
+                slot = parent_slots.get(source_vertex)
+                if slot is None:
+                    raise ValueError(
+                        "Nested vertex stencil escapes its declared source cell."
+                    )
+                accumulated[slot] += weight
+            if sum(accumulated, Fraction(0)) != 1:
+                raise ValueError(
+                    "Exact reference ancestry requires source rows whose exact weights sum to one."
+                )
+            point = tuple(
+                sum(
+                    (
+                        accumulated[corner] * parent_reference_vertices[corner][axis]
+                        for corner in range(len(parent_vertices))
+                    ),
+                    Fraction(0),
+                )
+                for axis in range(dimension)
+            )
+            corner_points[source_id, target_vertex] = point
+            exact_vertices.append(point)
+        shape = tuple(exact_vertices)
+        grouped.setdefault((target_kind, source_kind), []).append(
+            (target_id, source_id, reference_shapes.setdefault(shape, shape))
+        )
+    return grouped
+
+
 def reference_cell_maps_from_edit(
     source: CellMesh,
     target: CellMesh,
@@ -757,48 +889,7 @@ def reference_cell_maps_from_edit(
             target_records[int(identifier)] = (block.cell_kind, cell_vertices)
 
     dimension = source.topological_dimension
-    relation = next(
-        (value for value in edit.relations if value.dimension == dimension), None
-    )
-    if relation is None:
-        raise ValueError("Topology edit has no top-cell lineage for reference maps.")
-    source_keys = np.asarray(relation.source_keys, dtype=np.int64)
-    target_keys = np.asarray(relation.target_keys, dtype=np.int64)
-    kinds = np.asarray(relation.kinds, dtype=np.int32)
-    if (
-        source_keys.ndim != 2
-        or source_keys.shape[1] != 1
-        or target_keys.shape != source_keys.shape
-        or kinds.shape != (source_keys.shape[0],)
-    ):
-        raise ValueError("Reference-map cell lineage must use aligned stable global IDs.")
-    parents: dict[int, int] = {}
-    for source_id, target_id, kind in zip(
-        source_keys[:, 0], target_keys[:, 0], kinds, strict=True
-    ):
-        if int(kind) not in (
-            int(EntityLineageKind.PRESERVED),
-            int(EntityLineageKind.REFINED_FROM),
-            int(EntityLineageKind.RELOCATED),
-        ):
-            continue
-        target_id_, source_id_ = int(target_id), int(source_id)
-        if target_id_ in parents:
-            raise ValueError("A nested target cell cannot have multiple source parents.")
-        parents[target_id_] = source_id_
-    for target_id, target_record in target_records.items():
-        if target_id in parents:
-            continue
-        source_record = source_records.get(target_id)
-        if (
-            source_record is not None
-            and (source_record[0], source_record[1]) == target_record
-        ):
-            parents[target_id] = target_id
-    if set(parents) != set(target_records):
-        raise ValueError(
-            "Every target cell needs one preserved or nested source-cell parent."
-        )
+    parents = _exact_reference_edit_parents(source, edit, source_records, target_records)
 
     target_vertices = np.asarray(edit.vertex_global_ids, dtype=np.int64)
     stencil_sources = np.asarray(edit.stencil_sources, dtype=np.int64)
@@ -816,65 +907,9 @@ def reference_cell_maps_from_edit(
         )
     vertex_rows = {int(identifier): row for row, identifier in enumerate(target_vertices)}
     stencils = _exact_stencil_rows(edit)
-    grouped: dict[
-        tuple[str, str],
-        list[tuple[int, int, tuple[tuple[Fraction, ...], ...]]],
-    ] = {}
-    # A corner's exact source-reference point depends only on its target vertex
-    # stencil and the parent cell, so children of one parent share it.
-    corner_points: dict[tuple[int, int], tuple[Fraction, ...]] = {}
-    reference_shapes: dict[
-        tuple[tuple[Fraction, ...], ...], tuple[tuple[Fraction, ...], ...]
-    ] = {}
-    for target_id, (target_kind, child_vertices) in target_records.items():
-        source_id = parents[target_id]
-        parent = source_records.get(source_id)
-        if parent is None:
-            raise ValueError("Nested target cell references an absent source parent.")
-        source_kind, parent_vertices, parent_reference_vertices = parent
-        parent_slots: dict[int, int] | None = None
-        exact_vertices = []
-        for target_vertex in child_vertices:
-            point = corner_points.get((source_id, target_vertex))
-            if point is not None:
-                exact_vertices.append(point)
-                continue
-            if parent_slots is None:
-                parent_slots = {
-                    identifier: row for row, identifier in enumerate(parent_vertices)
-                }
-            stencil_row = vertex_rows[target_vertex]
-            active = _stencil_row(stencils, stencil_row)
-            if not active:
-                raise ValueError("Nested target corner has no exact source stencil.")
-            accumulated = [Fraction(0) for _ in parent_vertices]
-            for source_vertex, weight in active:
-                slot = parent_slots.get(source_vertex)
-                if slot is None:
-                    raise ValueError(
-                        "Nested vertex stencil escapes its declared source cell."
-                    )
-                accumulated[slot] += weight
-            if sum(accumulated, Fraction(0)) != 1:
-                raise ValueError(
-                    "Exact reference ancestry requires source rows whose exact weights sum to one."
-                )
-            point = tuple(
-                sum(
-                    (
-                        accumulated[corner] * parent_reference_vertices[corner][axis]
-                        for corner in range(len(parent_vertices))
-                    ),
-                    Fraction(0),
-                )
-                for axis in range(dimension)
-            )
-            corner_points[source_id, target_vertex] = point
-            exact_vertices.append(point)
-        shape = tuple(exact_vertices)
-        grouped.setdefault((target_kind, source_kind), []).append(
-            (target_id, source_id, reference_shapes.setdefault(shape, shape))
-        )
+    grouped = _compose_reference_edit_corners(
+        target_records, source_records, parents, vertex_rows, stencils, dimension
+    )
 
     witnesses = []
     for (target_kind, source_kind), rows in sorted(grouped.items()):

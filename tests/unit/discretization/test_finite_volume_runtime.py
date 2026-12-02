@@ -87,7 +87,7 @@ def _assert_exact_journal(left: Any, right: Any) -> None:
         np.testing.assert_array_equal(left_array, right.archive_arrays()[name])
 
 
-def test_finite_volume_runtime_scenario_1() -> None:
+def test_einfeldt_fallback_is_consistent_and_has_finite_bounds() -> None:
     system = phx.equations.EulerSystem()
     state = system.primitive_to_conserved(jnp.asarray([[1.0, 0.2, 1.0]]))
     result = phx.discretization.EinfeldtHLLFluxPlan().face_flux(system, state, state, 0)
@@ -95,6 +95,9 @@ def test_finite_volume_runtime_scenario_1() -> None:
         result.normal_flux, system.physical_flux(state, 0), rtol=1e-12
     )
     assert jnp.all(jnp.isfinite(result.max_speed))
+
+
+def test_global_flux_blending_preserves_conservation_and_admissibility() -> None:
     system = phx.equations.EulerSystem()
     fallback = system.primitive_to_conserved(
         jnp.asarray([[1.0, 0.0, 1.0], [1.0, 0.0, 1.0]])
@@ -110,6 +113,9 @@ def test_finite_volume_runtime_scenario_1() -> None:
     np.testing.assert_allclose(
         jnp.sum(result.state, axis=0), jnp.sum(high, axis=0), atol=2e-10
     )
+
+
+def test_face_local_positivity_blending_preserves_shared_flux_conservation() -> None:
     cells = 6
     grid = phx.discretization.TensorGridPlan(
         (phx.discretization.UniformCellAxisSpec(cells),),
@@ -319,7 +325,7 @@ def test_runtime_contracts() -> None:
     assert result.retries <= runtime.policy.maximum_retries
 
 
-def test_finite_volume_runtime_scenario_2() -> None:
+def test_mapped_runtime_high_order_fallback_and_ledger_routes_are_deterministic() -> None:
     left_runtime, left_average = _runtime(cells=18, mapped=True)
     right_runtime, right_average = _runtime(cells=18, mapped=True)
     assert isinstance(
@@ -352,6 +358,9 @@ def test_finite_volume_runtime_scenario_2() -> None:
         0.0,
         atol=2e-11,
     )
+
+
+def test_mapped_runtime_admits_arbitrary_normal_hllc_and_refuses_axis_only_roe() -> None:
     runtime, average = _runtime(
         cells=18,
         mapped=True,
@@ -364,6 +373,9 @@ def test_finite_volume_runtime_scenario_2() -> None:
         _runtime(
             cells=18, mapped=True, interface_solver=phx.discretization.HLLDFluxPlan()
         )
+
+
+def test_unstructured_accepted_step_coupling_sets_journal_capacity() -> None:
     vertices = np.asarray(((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)))
     system = phx.equations.EulerSystem(2)
     discretization = phx.discretization.UnstructuredFiniteVolumePlan(

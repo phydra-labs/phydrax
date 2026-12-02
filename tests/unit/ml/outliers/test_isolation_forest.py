@@ -33,7 +33,9 @@ def _features() -> Any:
     )
 
 
-def test_isolation_forest_scenario_1() -> None:
+def test_isolation_forest_requires_key_has_exact_tree_capacity_and_is_deterministic() -> (
+    None
+):
     features = _features()
     recipe = IsolationForestRecipe(n_estimators=5, max_depth=3, contamination=0.2)
 
@@ -75,6 +77,11 @@ def test_isolation_forest_scenario_1() -> None:
     assert contract.supported_surfaces == ()
     assert contract.route is DerivativeRoute.STOPPED
     assert "exactly 2^(max_depth+1)-1" in " ".join(contract.conditions)
+
+
+def test_isolation_forest_preserves_case_axes_masks_weights_and_frozen_execution() -> (
+    None
+):
     base = _features()
     features = jnp.stack((base, base * jnp.array([1.1, 0.9])), axis=0)
     targets = jnp.stack(
@@ -106,6 +113,9 @@ def test_isolation_forest_scenario_1() -> None:
     assert model(jnp.array([0.1, -0.2])).shape == (2,)
     assert result.model(queries).shape == (2, 3)
     assert jnp.array_equal(result.diagnostics.effective_samples, jnp.array([5, 5]))
+
+
+def test_isolation_forest_rejects_complex_ordering_and_invalid_capacity() -> None:
     features = _features()
     complex_features = features.astype(jnp.complex64) + 0.1j
     recipe = IsolationForestRecipe(n_estimators=2, max_depth=2, contamination=0.2)
@@ -121,6 +131,9 @@ def test_isolation_forest_scenario_1() -> None:
     with pytest.raises(TypeError, match="requires real"):
         # ty: ignore[unresolved-attribute]
         model.relaxed()(jnp.array([0.2 + 0.1j, -0.3 + 0.2j]))
+
+
+def test_isolation_forest_rejects_sparse_features_explicitly() -> None:
     features = _features()
     sparse = SparseFeatures(
         features,
@@ -132,6 +145,9 @@ def test_isolation_forest_scenario_1() -> None:
         IsolationForestRecipe(n_estimators=2, max_depth=2).fit_batch(
             MLBatch(sparse), key=jax.random.key(32)
         )
+
+
+def test_isolation_forest_insufficient_data_is_an_invalid_status_value() -> None:
     mask = jnp.array([True, False, False, False, False, False, False])
     result = IsolationForestRecipe(
         n_estimators=2, max_depth=2, contamination=0.2
@@ -140,6 +156,9 @@ def test_isolation_forest_scenario_1() -> None:
     assert not result.valid
     assert result.status == ML_INSUFFICIENT_DATA
     assert result.diagnostics.effective_samples == 1
+
+
+def test_hard_isolation_forest_is_exactly_stopped_and_relaxed_model_is_smooth() -> None:
     features = _features()
     hard = (
         IsolationForestRecipe(n_estimators=7, max_depth=3, contamination=0.2)

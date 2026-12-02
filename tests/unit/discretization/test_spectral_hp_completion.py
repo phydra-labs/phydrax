@@ -127,7 +127,7 @@ def _quad_mesh() -> Any:
     )
 
 
-def test_spectral_hp_completion_scenario_1() -> None:
+def test_anisotropic_h_resize_and_compaction_preserve_forest_geometry() -> None:
     topology, geometry = initial_finite_element_hp_topology(_quad_mesh(), (3, 2), 8)
     pattern = AnisotropicHPattern(2, (0,))
     refined = refine_anisotropic_hp_cells(
@@ -148,6 +148,9 @@ def test_spectral_hp_completion_scenario_1() -> None:
     assert compacted.active_count == 2
     assert compacted_geometry.geometry_id
     assert np.count_nonzero(np.asarray(routes) >= 0) == 3
+
+
+def test_geometry_elevation_and_nonconforming_mortar_share_source_nodes() -> None:
     source_nodes = np.asarray(((0.0,), (1.0,)))
     target_nodes = np.asarray(((0.0,), (0.5,), (1.0,)))
     coordinates = np.asarray((((0.0, 0.0), (1.0, 0.2)),))
@@ -166,10 +169,14 @@ def test_spectral_hp_completion_scenario_1() -> None:
     assert len(mortar.coarse_to_patch) == 2
     assert mortar.reproduction_error == 0.0
 
+
+def test_cut_quadrature_retains_partial_volume() -> None:
     points = jnp.linspace(-1.0, 1.0, 9)[:, None]
     cut = LevelSetCutQuadrature(points, jnp.ones((9,)), points[:, 0])
     assert 0.0 < cut.volume_fraction < 1.0
 
+
+def test_piola_mapping_distinguishes_circulation_and_flux() -> None:
     jacobian = jnp.asarray(((2.0, 0.0), (0.0, 3.0)))
     value = jnp.asarray((1.0, 2.0))
     covariant = map_reference_values(
@@ -185,6 +192,8 @@ def test_spectral_hp_completion_scenario_1() -> None:
     np.testing.assert_allclose(np.asarray(covariant), (0.5, 2.0 / 3.0))
     np.testing.assert_allclose(np.asarray(contravariant), (1.0 / 3.0, 1.0))
 
+
+def test_simplex_and_hybrid_reference_families_interpolate_nodes() -> None:
     triangle = SimplexNodalFamily("triangle", 3)
     tetrahedron = SimplexNodalFamily("tetrahedron", 2)
     np.testing.assert_allclose(
@@ -244,7 +253,7 @@ def test_spectral_hp_completion_scenario_1() -> None:
         assert high_order_pyramid.condition_number < 1.0e8
 
 
-def test_spectral_hp_completion_scenario_2() -> None:
+def test_hybrid_mortar_reproduces_polynomials() -> None:
 
     hybrid = HybridMortarPlan(
         jnp.asarray(((0.0,), (0.5,), (1.0,))),
@@ -253,6 +262,9 @@ def test_spectral_hp_completion_scenario_2() -> None:
         1,
     )
     assert hybrid.reproduction_error < 1.0e-12
+
+
+def test_hybrid_refinement_preserves_prism_child_maps() -> None:
     refinement = HybridRefinementPlan(
         "prism",
         (
@@ -262,6 +274,8 @@ def test_spectral_hp_completion_scenario_2() -> None:
     )
     assert len(refinement.child_maps) == 2
 
+
+def test_unfitted_aggregation_preserves_total_content() -> None:
     aggregation = UnfittedAggregationPlan(
         jnp.asarray((0.05, 0.8)),
         jnp.asarray(((1, -1), (0, -1)), dtype=jnp.int32),
@@ -271,6 +285,8 @@ def test_spectral_hp_completion_scenario_2() -> None:
     np.testing.assert_allclose(jnp.sum(aggregated), jnp.sum(content))
     np.testing.assert_allclose(np.asarray(aggregated), (0.0, 5.0))
 
+
+def test_moving_interface_transfer_preserves_content() -> None:
     transfer = ConservativeMovingInterfaceTransfer(
         jnp.asarray(((1.0, 0.0), (0.0, 1.0))),
         jnp.asarray(((1.0, 0.0), (0.0, 1.0))),
@@ -280,6 +296,9 @@ def test_spectral_hp_completion_scenario_2() -> None:
         np.asarray(transfer.apply(jnp.asarray((2.0, 4.0)))),
         (2.0, 4.0),
     )
+
+
+def test_prism_and_pyramid_reference_families_prepare_real_cell_meshes() -> None:
     prism_points = jnp.asarray(
         (
             (0.0, 0.0, 0.0),

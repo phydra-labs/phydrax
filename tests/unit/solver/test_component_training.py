@@ -96,7 +96,7 @@ def _work_objective(**options: Any) -> Any:
     )
 
 
-def test_component_training_scenario_1() -> None:
+def test_mixed_closure_and_preconditioner_train_through_separate_objectives() -> None:
     tree = {"closure": _Closure(0.2), "relaxation": _Relaxation(0.1)}
     rollout = _rollout_objective(component=lambda value: value["closure"])
     work = _work_objective(component=lambda value: value["relaxation"])
@@ -121,6 +121,9 @@ def test_component_training_scenario_1() -> None:
         phx.solver.train_components(
             tree, (rollout,), optimizer=optax.adam(5e-2), steps=1, key=jr.key(1)
         )
+
+
+def test_kfac_is_refused_with_its_reason() -> None:
     with pytest.raises(ValueError, match="KFAC forms its curvature"):
         phx.solver.train_components(
             _Relaxation(0.1),

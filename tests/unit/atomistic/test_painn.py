@@ -56,7 +56,7 @@ def _structure(positions: Any = None) -> Any:
     return AtomicStructure([8, 1, 1], positions, [15.999, 1.008, 1.008], SCALE)
 
 
-def test_painn_scenario_1() -> None:
+def test_energy_invariant_force_equivariant_under_rigid_motion() -> None:
     model = _model()
     structure = _structure()
     reference = energy_and_forces(model, structure, _execution())
@@ -72,6 +72,9 @@ def test_painn_scenario_1() -> None:
     np.testing.assert_allclose(
         observed.forces[0], reference.forces[0] @ rotation.T, rtol=2e-9, atol=2e-9
     )
+
+
+def test_atom_permutation_preserves_energy_and_permutes_force() -> None:
     model = _model()
     structure = _structure()
     permutation = np.asarray([2, 0, 1])
@@ -88,6 +91,9 @@ def test_painn_scenario_1() -> None:
     np.testing.assert_allclose(
         observed.forces[0], reference.forces[0][permutation], rtol=2e-9, atol=2e-9
     )
+
+
+def test_conservative_force_matches_scalar_energy_finite_difference() -> None:
     model = _model()
     batch = AtomisticBatch.from_structure(_structure())
     prediction = energy_and_forces(model, batch, _execution())
@@ -110,7 +116,7 @@ def test_painn_scenario_1() -> None:
     assert not prediction.provenance.stress_available
 
 
-def test_painn_scenario_2() -> None:
+def test_smooth_cutoff_has_zero_force_at_boundary() -> None:
     model = _model()
     structure = AtomicStructure(
         # ty: ignore[invalid-argument-type]
@@ -144,6 +150,9 @@ def test_painn_scenario_2() -> None:
     )
     at = model(structure, _execution())
     assert abs(float(below - at)) < 1e-7
+
+
+def test_one_two_disconnected_and_coincident_atoms_are_well_defined() -> None:
     model = _model()
     # ty: ignore[invalid-argument-type]
     one = AtomicStructure([1], [[0.0, 0.0, 0.0]], [1.0], SCALE)
@@ -178,6 +187,9 @@ def test_painn_scenario_2() -> None:
     np.testing.assert_allclose(
         model(disconnected, _execution()), separate, rtol=1e-12, atol=1e-12
     )
+
+
+def test_precision_policy_controls_prediction_storage() -> None:
     precision = AtomisticPrecisionPolicy(
         coordinate_dtype="float32",
         compute_dtype="float32",
@@ -231,7 +243,7 @@ def test_jit_vjp_and_second_order_parameter_derivative() -> None:
     assert bool(jnp.all(jnp.isfinite(second)))
 
 
-def test_painn_scenario_3() -> None:
+def test_painn_preserves_atomistic_energy_force_symmetry() -> None:
     periodic = AtomicStructure(
         # ty: ignore[invalid-argument-type]
         [1],
@@ -250,6 +262,9 @@ def test_painn_scenario_3() -> None:
         energy_and_forces(_model(), periodic, _execution())
     with pytest.raises(ValueError, match="image_capacity"):
         _model()(periodic, _execution())
+
+
+def test_painn_neighbor_overflow_marks_prediction_invalid() -> None:
     structure = AtomicStructure(
         # ty: ignore[invalid-argument-type]
         [1, 1],
@@ -266,6 +281,9 @@ def test_painn_scenario_3() -> None:
     assert bool(jnp.isnan(prediction.energy[0]))
     with pytest.raises(Exception, match="overflow"):
         model(structure, _execution(0))
+
+
+def test_painn_interaction_respects_radial_support() -> None:
     interaction = _PaiNNInteraction(4, 3, jr.key(21))
     scalar = jr.normal(jr.key(22), (3, 4))
     vector = jr.normal(jr.key(23), (3, 3, 4))
@@ -290,7 +308,7 @@ def test_painn_scenario_3() -> None:
     np.testing.assert_allclose(observed_vector, expected_vector, rtol=1e-12, atol=1e-12)
 
 
-def test_painn_scenario_4() -> None:
+def test_nonfinite_padding_geometry_is_inert_before_neural_messages() -> None:
     structure = AtomicStructure(
         # ty: ignore[invalid-argument-type]
         [1, 1, 0],
@@ -307,6 +325,9 @@ def test_painn_scenario_4() -> None:
     assert bool(jnp.all(jnp.isfinite(prediction.energy)))
     assert bool(jnp.all(jnp.isfinite(prediction.forces)))
     np.testing.assert_allclose(prediction.forces[0, 2], 0.0)
+
+
+def test_potential_revision_distinguishes_same_architecture_models() -> None:
     first = _model(seed=31)
     second = _model(seed=32)
     first_revision = atomistic_model_revision(first)
@@ -320,6 +341,9 @@ def test_painn_scenario_4() -> None:
     provenance = energy_and_forces(first, _structure(), _execution()).provenance
     assert provenance.architecture_id == first.architecture_id
     assert provenance.potential_revision_id == first_revision.revision_id
+
+
+def test_force_is_cast_to_output_dtype_when_coordinate_dtype_differs() -> None:
     precision = AtomisticPrecisionPolicy(
         coordinate_dtype="float64",
         compute_dtype="float32",
@@ -335,7 +359,7 @@ def test_painn_scenario_4() -> None:
     assert prediction.net_torque.dtype == jnp.float32
 
 
-def test_painn_scenario_5() -> None:
+def test_painn_prediction_provenance_tracks_updated_model_revision() -> None:
     original = _model(seed=51)
     updated = eqx.tree_at(
         lambda potential: potential.embedding,
@@ -355,12 +379,18 @@ def test_painn_scenario_5() -> None:
     assert atomistic_model_revision(fixed_update).revision_id == (
         original_revision.revision_id
     )
+
+
+def test_painn_precision_policy_rejects_incompatible_coordinate_storage() -> None:
     model = _model()
     structure = _structure()
     with pytest.raises(TypeError):
         jax.jit(lambda potential: energy_and_forces(potential, structure, _execution()))(
             model
         )
+
+
+def test_painn_zero_interaction_respects_output_force_dtype() -> None:
     precision = AtomisticPrecisionPolicy(
         coordinate_dtype="float64",
         compute_dtype="float32",

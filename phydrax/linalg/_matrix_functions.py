@@ -23,7 +23,7 @@ from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._model import register_artifact_value
 from .._polynomial._orthogonal import legendre_rule_data
 from .._strict import StrictModule
-from ..typing import checked, parse
+from ..typing import checked, parse, PRNGKey
 from ._certificates import _operator_numeric_fingerprint
 from ._exponential_taylor import (
     execute_taylor_exponential_action,
@@ -1328,7 +1328,7 @@ def matrix_exponential_action(
     /,
     *,
     policy: MatrixFunctionPolicy | TaylorExponentialPolicy | None = None,
-    key: Array | None = None,
+    key: PRNGKey | None = None,
     trace: ArrayLike | None = None,
     **kwargs: Any,
 ) -> MatrixFunctionResult:

@@ -304,6 +304,7 @@ evicted immutable preparation rebuilds under a fresh native ID without changing
 the preparation's token; releasing that stale token cannot retire the rebuilt
 entry. Reconstructed entries remain bounded by the device/plan cache capacity
 and are reclaimed by eviction or component shutdown.
+AmgX drains the owning device before retirement. A failed destroy with uncertain vendor ownership quarantines the remaining hierarchy or resource; another shutdown cannot destroy that handle twice or report it clean. A failed device restoration can be retried only by the original host thread.
 
 cuTENSOR and cuTensorNet teardown is likewise fail-closed. Device
 selection/restoration, stream drain, scratch release, and every vendor descriptor,

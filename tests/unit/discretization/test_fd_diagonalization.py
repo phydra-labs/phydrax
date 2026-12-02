@@ -29,7 +29,7 @@ def _grid(axis: Any) -> Any:
     ).prepare(jnp.asarray([[0.0], [1.0]]))
 
 
-def test_fd_diagonalization_scenario_1() -> None:
+def test_scalar_fd_diagonalization_matches_discrete_axis_operator() -> None:
     for axis in [
         phx.discretization.UniformCellAxisSpec(16),
         phx.discretization.UniformAxisSpec(17),
@@ -60,6 +60,9 @@ def test_fd_diagonalization_scenario_1() -> None:
                 diagonalization.unknown_coordinates[0].shape
                 == diagonalization.unknown_shape
             )
+
+
+def test_tensor_fd2_diagonalization_composes_mixed_entity_and_boundary_axes() -> None:
     grid = phx.discretization.TensorGridPlan(
         (
             phx.discretization.UniformCellAxisSpec(12),
@@ -90,6 +93,9 @@ def test_fd_diagonalization_scenario_1() -> None:
         rtol=3e-12,
         atol=3e-10,
     )
+
+
+def test_mixed_dirichlet_neumann_direct_solve_honors_nonzero_boundary_data() -> None:
     for axis in [
         phx.discretization.UniformCellAxisSpec(32),
         phx.discretization.UniformAxisSpec(33),
@@ -111,7 +117,7 @@ def test_fd_diagonalization_scenario_1() -> None:
         assert float(result.residual_norm) < 2e-10
 
 
-def test_fd_diagonalization_scenario_2() -> None:
+def test_neumann_direct_solve_projects_compatibility_and_enforces_minimum_norm() -> None:
     diagonalization = phx.discretization.diagonalize_fd_laplacian(
         _grid(phx.discretization.UniformAxisSpec(33)),
         {"x": ("neumann", "neumann")},
@@ -134,6 +140,9 @@ def test_fd_diagonalization_scenario_2() -> None:
     np.testing.assert_allclose(jnp.mean(projected.value), 0.0, atol=2e-12)
     assert float(projected.removed_component_norm) > 1.0
     assert float(projected.residual_norm) < 2e-9
+
+
+def test_fd_diagonalization_rejects_boundary_metadata_mismatch() -> None:
     periodic = _grid(phx.discretization.UniformCellAxisSpec(8, periodic=True))
     bounded = _grid(phx.discretization.UniformCellAxisSpec(8))
 

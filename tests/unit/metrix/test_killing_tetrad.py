@@ -45,7 +45,7 @@ def _spherical_minkowski_metric(coordinates: Any) -> Any:
     return jnp.diag(jnp.asarray((-1.0, 1.0, radius**2, radius**2 * jnp.sin(polar) ** 2)))
 
 
-def test_killing_tetrad_scenario_1() -> None:
+def test_kerr_killing_field_preserves_stationary_and_axial_coordinates() -> None:
     for metric_signature in ("mostly_plus", "mostly_minus"):
         chart = _spherical_chart("kerr-killing")
         metric = kerr_boyer_lindquist_metric(
@@ -75,6 +75,9 @@ def test_killing_tetrad_scenario_1() -> None:
         )
         assert jnp.allclose(stationary_residual, 0.0, atol=2e-12)
         assert jnp.allclose(axial_residual, 0.0, atol=2e-12)
+
+
+def test_kerr_tetrad_reports_ergoregion_conditioning() -> None:
     chart = _spherical_chart("kerr-ergoregion")
     metric = kerr_boyer_lindquist_metric(1.0, 0.8, chart=chart)
     point = jnp.asarray((0.0, 1.8, jnp.pi / 2.0, 0.0))
@@ -143,7 +146,7 @@ def test_killing_tetrad_scenario_1() -> None:
         )
 
 
-def test_killing_tetrad_scenario_2() -> None:
+def test_lorentz_tetrad_reports_orientation_and_time_direction() -> None:
     chart = CoordinateChart("oriented-flat", ("t", "x", "y", "z"))
     metric = minkowski_metric(chart)
     convention = RelativityConvention(
@@ -166,6 +169,9 @@ def test_killing_tetrad_scenario_2() -> None:
     assert tetrad.time_direction_residual == 0.0
     assert tetrad.qualified
     assert tetrad.convention.convention_id == convention.convention_id
+
+
+def test_kerr_zamo_refuses_axis_domain_without_nonfinite_repair() -> None:
     chart = _spherical_chart("observer-domain")
     spherical_flat = LorentzianMetric(_spherical_minkowski_metric, chart=chart)
     axis = zamo_observer_tetrad(
@@ -181,6 +187,8 @@ def test_killing_tetrad_scenario_2() -> None:
     assert axis.domain.status == int(MetricDomainStatus.REJECTED)
     assert jnp.all(axis.vectors == 0.0)
 
+
+def test_ingoing_schwarzschild_tetrad_remains_finite_at_horizon() -> None:
     ingoing_chart = CoordinateChart("ingoing-schwarzschild", ("v", "r", "theta", "phi"))
     horizon_metric = ingoing_schwarzschild_metric(1.0, chart=ingoing_chart)
     horizon = zamo_observer_tetrad(
@@ -235,7 +243,7 @@ def test_killing_tetrad_scenario_2() -> None:
             )
 
 
-def test_killing_tetrad_scenario_3() -> None:
+def test_principal_null_tetrad_has_exact_schwarzschild_limit_and_domain_mask() -> None:
     chart = _spherical_chart("schwarzschild-principal")
     mass = 1.0
     radius = 4.0
@@ -276,6 +284,9 @@ def test_killing_tetrad_scenario_3() -> None:
     assert not horizon.qualified
     assert not horizon.derivative_valid
     assert jnp.all(horizon.vectors == 0.0)
+
+
+def test_overextremal_kerr_still_has_local_principal_null_directions() -> None:
     chart = _spherical_chart("overextremal-principal")
     metric = kerr_boyer_lindquist_metric(1.0, 1.2, chart=chart)
     tetrad = kerr_principal_null_tetrad(
@@ -289,6 +300,9 @@ def test_killing_tetrad_scenario_3() -> None:
     assert tetrad.domain_valid
     assert tetrad.qualified
     assert tetrad.inner_products.maximum_absolute_residual < 3e-12
+
+
+def test_identities_are_immutable_and_bind_source_and_convention() -> None:
     chart = _spherical_chart("identity")
     metric = schwarzschild_metric(1.0, chart=chart)
     point = jnp.asarray((0.0, 4.0, 1.0, 0.0))

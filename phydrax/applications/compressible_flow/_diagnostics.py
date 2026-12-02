@@ -641,6 +641,85 @@ class CompressiblePlaneStatisticsPlan(StrictModule):
         mean_reynolds = _weighted_sum(reynolds_field, weights_, axes) / weight_sum
         favre_residual = density_velocity_sum - density_sum[..., None] * favre_mean
         solenoidal, dilatational = self._spectra(velocity)
+        (
+            wall_shear,
+            wall_heat_flux,
+            friction_velocity,
+            viscous_length,
+            wall_y_plus,
+            wall_units_available,
+        ) = self._wall_statistics(
+            state,
+            density,
+            weights_,
+            viscosity,
+            velocity_gradient,
+            thermal_conductivity,
+            temperature_gradient,
+        )
+        finite = jnp.all(
+            jnp.stack(
+                tuple(
+                    jnp.all(jnp.isfinite(value))
+                    for value in (
+                        mean_density,
+                        reynolds_mean,
+                        favre_mean,
+                        reynolds_stress,
+                        favre_stress,
+                        mean_pressure,
+                        mean_temperature,
+                        mean_mach,
+                        mean_reynolds,
+                        solenoidal,
+                        dilatational,
+                        wall_shear,
+                        wall_heat_flux,
+                        friction_velocity,
+                        viscous_length,
+                        wall_y_plus,
+                    )
+                )
+            )
+        )
+        return CompressiblePlaneStatistics(
+            raw,
+            mean_density,
+            reynolds_mean,
+            favre_mean,
+            reynolds_stress,
+            favre_stress,
+            mean_pressure,
+            mean_temperature,
+            mean_mach,
+            mean_reynolds,
+            solenoidal,
+            dilatational,
+            wall_shear,
+            wall_heat_flux,
+            friction_velocity,
+            viscous_length,
+            wall_y_plus,
+            wall_units_available,
+            favre_residual,
+            finite,
+            self.plan_id,
+        )
+
+    __call__ = evaluate
+
+    def _wall_statistics(
+        self,
+        state: Array,
+        density: Array,
+        weights_: Array,
+        viscosity: Array,
+        velocity_gradient: ArrayLike | None,
+        thermal_conductivity: ArrayLike | None,
+        temperature_gradient: ArrayLike | None,
+    ) -> tuple[Array, Array, Array, Array, Array, Array]:
+        spatial_shape = state.shape[:-1]
+        axes = self.plane_axes
         if self.wall_normal_axis is None:
             wall_shear = jnp.zeros((0, self.dimension), dtype=state.dtype)
             wall_heat_flux = jnp.zeros((0,), dtype=state.dtype)
@@ -755,56 +834,14 @@ class CompressiblePlaneStatisticsPlan(StrictModule):
                     ),
                 )
             )
-        finite = jnp.all(
-            jnp.stack(
-                tuple(
-                    jnp.all(jnp.isfinite(value))
-                    for value in (
-                        mean_density,
-                        reynolds_mean,
-                        favre_mean,
-                        reynolds_stress,
-                        favre_stress,
-                        mean_pressure,
-                        mean_temperature,
-                        mean_mach,
-                        mean_reynolds,
-                        solenoidal,
-                        dilatational,
-                        wall_shear,
-                        wall_heat_flux,
-                        friction_velocity,
-                        viscous_length,
-                        wall_y_plus,
-                    )
-                )
-            )
-        )
-        return CompressiblePlaneStatistics(
-            raw,
-            mean_density,
-            reynolds_mean,
-            favre_mean,
-            reynolds_stress,
-            favre_stress,
-            mean_pressure,
-            mean_temperature,
-            mean_mach,
-            mean_reynolds,
-            solenoidal,
-            dilatational,
+        return (
             wall_shear,
             wall_heat_flux,
             friction_velocity,
             viscous_length,
             wall_y_plus,
             wall_units_available,
-            favre_residual,
-            finite,
-            self.plan_id,
         )
-
-    __call__ = evaluate
 
 
 __all__ = [

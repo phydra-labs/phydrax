@@ -709,7 +709,8 @@ def fit_stefan_time_slabs(
         current = result.model
         histories.append(result.loss_history)
         final = result.final_loss
-    assert final is not None
+    if final is None:
+        raise RuntimeError("The prepared causal schedule has no time slabs.")
     return StefanFitResult(
         model=current,
         loss_history=jnp.concatenate(histories),

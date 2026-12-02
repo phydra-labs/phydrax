@@ -122,7 +122,7 @@ def _assert_state_equal(actual: Any, expected: Any) -> None:
     )
 
 
-def test_aging_empirical_scenario_1() -> None:
+def test_exact_additive_law_and_stable_observables_are_recovered() -> None:
     coefficients = _coefficients()
     result = advance_empirical_aging(
         _topology(), coefficients, initial_empirical_aging_state(), _history()
@@ -164,6 +164,9 @@ def test_aging_empirical_scenario_1() -> None:
         result.observables.capacity_loss_fraction + result.observables.state_of_health,
         1.0,
     )
+
+
+def test_time_weighted_quadrature_uses_every_nonlinear_stress_node() -> None:
     coefficients = _coefficients(
         calendar_soc_coefficient=1.1,
         throughput_soc_coefficient=-0.4,
@@ -204,6 +207,9 @@ def test_aging_empirical_scenario_1() -> None:
         result.stress_summary.throughput_exposure, expected_throughput, rtol=2.0e-6
     )
     assert not np.isclose(expected_calendar, endpoint_only_calendar)
+
+
+def test_zero_rates_advance_physical_coordinates_without_damage() -> None:
     coefficients = _coefficients(
         calendar_rate_per_s=0.0,
         throughput_rate_per_c=0.0,
@@ -223,7 +229,7 @@ def test_aging_empirical_scenario_1() -> None:
     np.testing.assert_array_equal(result.observables.state_of_health, 1.0)
 
 
-def test_aging_empirical_scenario_2() -> None:
+def test_rest_has_calendar_exposure_but_signed_current_adds_equal_throughput() -> None:
     topology = _topology()
     coefficients = _coefficients()
     state = initial_empirical_aging_state()
@@ -257,6 +263,9 @@ def test_aging_empirical_scenario_2() -> None:
         discharge.accepted_state.charge_throughput_c,
     )
     assert charge.observables.total_damage > rest.observables.total_damage
+
+
+def test_adjacent_history_subdivision_is_exactly_invariant() -> None:
     support = _support(maximum_time_gap_s=2.0, maximum_macrostep_s=4.0)
     coefficients = _coefficients(
         calendar_activation_temperature_k=750.0,
@@ -313,6 +322,9 @@ def test_aging_empirical_scenario_2() -> None:
         whole.observables.resistance_growth_fraction,
         rtol=2.0e-6,
     )
+
+
+def test_positive_declared_coefficients_give_monotone_one_way_outputs() -> None:
     topology = _topology()
     coefficients = _coefficients(
         calendar_activation_temperature_k=600.0,
@@ -349,7 +361,7 @@ def test_aging_empirical_scenario_2() -> None:
     assert second.observables.state_of_health < first.observables.state_of_health
 
 
-def test_aging_empirical_scenario_3() -> None:
+def test_empirical_aging_refuses_unsupported_operating_inputs_without_damage() -> None:
     for name, value in (
         ("calendar_rate_per_s", -1.0),
         ("throughput_rate_per_c", -1.0),
@@ -410,6 +422,9 @@ def test_aging_empirical_scenario_3() -> None:
         assert result.status == int(expected_status)
         _assert_state_equal(result.accepted_state, state)
         np.testing.assert_array_equal(result.observables.total_damage, 0.0)
+
+
+def test_empirical_aging_refuses_invalid_state_and_identity() -> None:
     invalid_state = EmpiricalAgingState(-0.1, 0.0, 0.0, 0.0)
     result = advance_empirical_aging(
         _topology(), _coefficients(), invalid_state, _history()
@@ -424,6 +439,9 @@ def test_aging_empirical_scenario_3() -> None:
             initial_empirical_aging_state(),
             _history(),
         )
+
+
+def test_empirical_aging_replays_transitions_bitwise() -> None:
     topology = _topology()
     coefficients = _coefficients()
     state = initial_empirical_aging_state()

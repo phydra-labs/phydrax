@@ -8,7 +8,7 @@ import pytest
 import phydrax as phx
 
 
-def test_primitives_2d_scenario_1() -> None:
+def test_planar_primitives_have_analytic_areas() -> None:
     radius = 1.0
     x_radius, y_radius = 2.0, 1.0
     width, height = 3.0, 2.0
@@ -48,22 +48,34 @@ def test_primitives_2d_scenario_1() -> None:
     for case_id, primitive, expected_area in cases:
         domain = phx.domain.GeometryDomain(primitive.compile())
         assert np.isclose(float(domain.area), expected_area, rtol=0.05), case_id
+
+
+def test_polygon_refuses_nonunique_vertices() -> None:
     with pytest.raises(ValueError, match="Non-unique vertices"):
         phx.domain.GeometryDomain(
             phx.geometry.Polygon(
                 vertices=((0.0, 0.0), (1.0, 0.0), (1.0, 0.0), (0.0, 1.0))
             ).compile()
         )
+
+
+def test_polygon_refuses_self_intersections() -> None:
     with pytest.raises(ValueError, match="Self-intersection"):
         phx.domain.GeometryDomain(
             phx.geometry.Polygon(
                 vertices=((0.0, 0.0), (1.0, 1.0), (1.0, 0.0), (0.0, 1.0))
             ).compile()
         )
+
+
+def test_triangle_requires_three_vertices() -> None:
     with pytest.raises(ValueError, match="Triangle must have exactly 3 vertices"):
         phx.domain.GeometryDomain(
             phx.geometry.Triangle(vertices=((0.0, 0.0), (1.0, 0.0))).compile()
         )
+
+
+def test_nonconvex_polygon_bounds_use_all_vertices() -> None:
     # A non-centered polygon; ensure analytic bounds match input bounds.
     vertices = [
         (1.0, 0.0),
@@ -84,6 +96,9 @@ def test_primitives_2d_scenario_1() -> None:
     out_min, out_max = bounds
     assert np.allclose(out_min, in_min, atol=1e-6)
     assert np.allclose(out_max, in_max, atol=1e-6)
+
+
+def test_circle_boundary_normals_are_outward() -> None:
     # Circle centered at origin with radius 1
     c = phx.domain.GeometryDomain(
         phx.geometry.Circle(center=(0.0, 0.0), radius=1.0).compile()

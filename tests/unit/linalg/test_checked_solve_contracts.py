@@ -162,7 +162,7 @@ def test_checked_contracts() -> None:
     assert not asserted.forward_error_bound_certified
 
 
-def test_checked_solve_contracts_scenario_1() -> None:
+def test_checked_pcg_preserves_iteration_limit_status() -> None:
     diagonal = jnp.diag(jnp.asarray([1.0, 2.0, 4.0, 8.0]))
     space = la.ArraySpace((4,), dtype=diagonal.dtype)
     iterative_operator = la.FunctionLinearOperator(
@@ -199,6 +199,8 @@ def test_checked_solve_contracts_scenario_1() -> None:
     assert not bool(limited_evidence.converged)
     assert not bool(limited_evidence.valid)
 
+
+def test_checked_dense_solve_refuses_nonfinite_rhs() -> None:
     dense_operator = la.DenseLinearOperator(jnp.eye(2), operator_id="checked-finite")
     nonfinite, nonfinite_evidence = solve_checked(
         la.LinearSystem(dense_operator),
@@ -209,6 +211,9 @@ def test_checked_solve_contracts_scenario_1() -> None:
     assert nonfinite.status == int(la.LinearSolveStatus.NONFINITE_INPUT)
     assert not bool(nonfinite_evidence.finite)
     assert not bool(nonfinite_evidence.valid)
+
+
+def test_checked_adjoint_propagates_inadmissible_primal_evidence() -> None:
     matrix = jnp.asarray([[2.0, 0.5], [-1.0, 3.0]])
     operator = la.DenseLinearOperator(matrix, operator_id="primal-evidence-system")
     problem = la.LinearSystem(operator)
@@ -239,6 +244,9 @@ def test_checked_solve_contracts_scenario_1() -> None:
         adjoint.value,
         jnp.linalg.solve(matrix.T, jnp.asarray([0.25, 1.5])),
     )
+
+
+def test_spectral_interval_certificate_identity_includes_bounds() -> None:
     operator = la.DiagonalLinearOperator(
         jnp.asarray([1.0, 2.0]),
         operator_id="spectral-interval-identity",
@@ -250,7 +258,7 @@ def test_checked_solve_contracts_scenario_1() -> None:
     assert first.certificate_id != second.certificate_id
 
 
-def test_checked_solve_contracts_scenario_2() -> None:
+def test_hermitian_sqrt_distinguishes_indefinite_and_semidefinite_inputs() -> None:
     indefinite = la.hermitian_sqrt(
         jnp.asarray([[-1.0]]),
         tolerance=1.0e-8,
@@ -266,6 +274,9 @@ def test_checked_solve_contracts_scenario_2() -> None:
         semidefinite.value @ semidefinite.value,
         semidefinite.spectrum.reconstruct(),
     )
+
+
+def test_scaled_contraction_rejects_complex_operands() -> None:
     with pytest.raises(TypeError, match="operands must be real"):
         la.contract_block_scaled(
             "i,i->",

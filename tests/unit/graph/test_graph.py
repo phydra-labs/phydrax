@@ -20,7 +20,7 @@ def _make_graph() -> vx.GraphIR:
     )
 
 
-def test_graph_scenario_1() -> None:
+def test_graph_ir_preserves_single_graph_node_and_edge_inventory() -> None:
     graph = _make_graph()
     assert graph.num_graphs == 1
     assert graph.num_nodes == 3
@@ -43,6 +43,9 @@ def test_graph_scenario_1() -> None:
                 n_node=jnp.asarray(n_node, dtype=jnp.int32),
                 n_edge=jnp.asarray(n_edge, dtype=jnp.int32),
             )
+
+
+def test_graph_validation_refuses_edges_crossing_graph_boundaries() -> None:
     for n_node, n_edge, senders, receivers in [
         ([1, 1], [1, 1], [0, 1], [0, 1]),
         ([1, 1], [0, 1], [1], [1]),
@@ -70,6 +73,9 @@ def test_graph_scenario_1() -> None:
 
     with pytest.raises(ValueError, match=r"Graph 0.*node interval \[0, 1\)"):
         graph.validate(strict=False)
+
+
+def test_graph_counts_and_batch_unbatch_preserve_graph_support() -> None:
     graph = _make_graph()
     counts = vx.graph_counts(graph)
     assert counts == {"n_graph": 1, "n_node": 3, "n_edge": 3}

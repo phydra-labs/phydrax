@@ -1331,86 +1331,15 @@ def validate_partial_image_association_rows(
     )
 
 
-def _validate_partial_image_association_rows(
+def _require_image_facet_material_sides(
     mesh: CellMesh,
     geometry: CellGeometrySpec,
-    token: ValidatedSourceFidelityWitness,
-    associations: tuple[GeometryAssociation, ...],
-    source: NativeLayerCoreSource,
-    root: LayerCoreRootGeometry | None,
-    inputs: MeshCertificationInputs,
-    /,
-    *,
-    computed_root: ComputedLayerCoreRoot | None = None,
-    computed_replay: _ComputedLayerAssociationReplay | None = None,
+    witness: SourceBoundaryFaceImageWitness,
+    material: dict[int, str],
 ) -> None:
-    """Reprove image facet claims and their actual incident material sides."""
     from ..discretization._cell_geometry_transition_types import _geometry_map_expressions
     from ..discretization._coordinate_enclosure import evaluate_expression
-    from ._certification_inputs import MeshCertificationInputs
-    from ._layer_core_association_transfer import _semantic_rows
 
-    witness = _require_layer_image_token(mesh, geometry, token, source)
-    if (
-        type(inputs) is not MeshCertificationInputs
-        or inputs.mesh is not mesh
-        or inputs.geometry is not geometry
-        or inputs.feature_source is not source
-        or inputs.cell_regions is None
-    ):
-        raise ValueError(
-            "Image side proof requires actual current certified material operands."
-        )
-    authored = source if source.reference_source is None else source.reference_source
-    mapping, caps, polygons, points = prepare_identity(
-        authored.layers,
-        authored.complex,
-        authored.vertex_layer_ids,
-        authored.cap_polygon_ids,
-    )
-    actual_domain, _ = combined_domain(
-        authored.layers,
-        authored.complex,
-        np.asarray(authored.layer_regions, dtype=np.int64),
-        mapping,
-        caps,
-        polygons,
-        points,
-        authored.source_id,
-        authored.region_ids,
-        np.asarray(authored.core_region_map, dtype=np.int64),
-        authored.region_occurrence_paths,
-    )
-    mapped = source.mapped_domain
-    expected_domain_id = actual_domain.domain_id if mapped is None else mapped.domain_id
-    if (
-        inputs.domain is None
-        or inputs.domain.domain_id != expected_domain_id
-        or (
-            mapped is not None
-            and mapped.reference_domain.domain_id != actual_domain.domain_id
-        )
-        or tuple(actual_domain.region_ids) != tuple(authored.region_ids)
-        or actual_domain.region_occurrence_paths != authored.region_occurrence_paths
-        or (inputs.source_id, inputs.source_revision)
-        != (authored.source_id, authored.source_revision)
-    ):
-        raise ValueError(
-            "Image material operands do not bind the exact original region namespace."
-        )
-    regions = np.asarray(inputs.cell_regions, dtype=np.int64)
-    cell_ids = np.asarray(inputs.cell_global_ids, dtype=np.int64)
-    if (
-        regions.shape != cell_ids.shape
-        or np.unique(cell_ids).size != cell_ids.size
-        or np.any(regions < 0)
-        or np.any(regions >= len(authored.region_ids))
-    ):
-        raise ValueError("Image side proof has invalid material rows.")
-    material = {
-        int(cell): composite_region_identity(authored, int(region))
-        for cell, region in zip(cell_ids, regions, strict=True)
-    }
     cells = {
         int(identifier): block.cell_kind
         for block in mesh.blocks
@@ -1495,6 +1424,87 @@ def _validate_partial_image_association_rows(
             raise ValueError(
                 "Image source sides do not match complete target cell incidence."
             )
+
+
+def _validate_partial_image_association_rows(
+    mesh: CellMesh,
+    geometry: CellGeometrySpec,
+    token: ValidatedSourceFidelityWitness,
+    associations: tuple[GeometryAssociation, ...],
+    source: NativeLayerCoreSource,
+    root: LayerCoreRootGeometry | None,
+    inputs: MeshCertificationInputs,
+    /,
+    *,
+    computed_root: ComputedLayerCoreRoot | None = None,
+    computed_replay: _ComputedLayerAssociationReplay | None = None,
+) -> None:
+    """Reprove image facet claims and their actual incident material sides."""
+    from ._certification_inputs import MeshCertificationInputs
+    from ._layer_core_association_transfer import _semantic_rows
+
+    witness = _require_layer_image_token(mesh, geometry, token, source)
+    if (
+        type(inputs) is not MeshCertificationInputs
+        or inputs.mesh is not mesh
+        or inputs.geometry is not geometry
+        or inputs.feature_source is not source
+        or inputs.cell_regions is None
+    ):
+        raise ValueError(
+            "Image side proof requires actual current certified material operands."
+        )
+    authored = source if source.reference_source is None else source.reference_source
+    mapping, caps, polygons, points = prepare_identity(
+        authored.layers,
+        authored.complex,
+        authored.vertex_layer_ids,
+        authored.cap_polygon_ids,
+    )
+    actual_domain, _ = combined_domain(
+        authored.layers,
+        authored.complex,
+        np.asarray(authored.layer_regions, dtype=np.int64),
+        mapping,
+        caps,
+        polygons,
+        points,
+        authored.source_id,
+        authored.region_ids,
+        np.asarray(authored.core_region_map, dtype=np.int64),
+        authored.region_occurrence_paths,
+    )
+    mapped = source.mapped_domain
+    expected_domain_id = actual_domain.domain_id if mapped is None else mapped.domain_id
+    if (
+        inputs.domain is None
+        or inputs.domain.domain_id != expected_domain_id
+        or (
+            mapped is not None
+            and mapped.reference_domain.domain_id != actual_domain.domain_id
+        )
+        or tuple(actual_domain.region_ids) != tuple(authored.region_ids)
+        or actual_domain.region_occurrence_paths != authored.region_occurrence_paths
+        or (inputs.source_id, inputs.source_revision)
+        != (authored.source_id, authored.source_revision)
+    ):
+        raise ValueError(
+            "Image material operands do not bind the exact original region namespace."
+        )
+    regions = np.asarray(inputs.cell_regions, dtype=np.int64)
+    cell_ids = np.asarray(inputs.cell_global_ids, dtype=np.int64)
+    if (
+        regions.shape != cell_ids.shape
+        or np.unique(cell_ids).size != cell_ids.size
+        or np.any(regions < 0)
+        or np.any(regions >= len(authored.region_ids))
+    ):
+        raise ValueError("Image side proof has invalid material rows.")
+    material = {
+        int(cell): composite_region_identity(authored, int(region))
+        for cell, region in zip(cell_ids, regions, strict=True)
+    }
+    _require_image_facet_material_sides(mesh, geometry, witness, material)
     layer = _validated_layer_replay(
         source, mesh, geometry, root, computed_root, computed_replay
     )
@@ -1609,6 +1619,59 @@ def validate_partial_edge_association_rows(
     _validate_partial_edge_association_rows(
         mesh, geometry, token, associations, source, validated_tokens, root
     )
+
+
+def _require_matched_core_edge_rows(
+    authored: NativeLayerCoreSource,
+    source_edges: tuple[GeometryAssociation, ...],
+    facet_targets: set[int],
+    primary_query: bool,
+    matches: dict[
+        int, tuple[tuple[int, tuple[Fraction, Fraction], tuple[Fraction, Fraction]], ...]
+    ],
+) -> None:
+    edge_identities = tuple(
+        _core_source_identity(authored, 1, str(identifier), tuple(path))
+        for identifier, path in zip(
+            authored.complex.plc_edge_ids,
+            authored.complex.plc_edge_occurrence_paths,
+            strict=True,
+        )
+    )
+    for association in source_edges:
+        for row, identifier in enumerate(association.target_global_ids):
+            if association.source_roles[row] is not GeometrySourceEntityRole.EDGE:
+                continue
+            support_interval = association.target_parameter_intervals[row]
+            if int(identifier) not in facet_targets and (
+                not primary_query or support_interval is None
+            ):
+                continue
+            if support_interval is None:
+                support_interval = (Fraction(0), Fraction(1))
+            expected = (
+                association.source_entity_ids[row],
+                association.source_occurrence_paths[row],
+                association.source_parameter_intervals[row],
+                support_interval,
+                int(np.asarray(association.orientations)[row]),
+            )
+            valid = {
+                (
+                    edge_identities[source_row][0],
+                    edge_identities[source_row][1],
+                    (min(interval), max(interval)),
+                    target_interval,
+                    1 if interval[1] > interval[0] else -1,
+                )
+                for source_row, interval, target_interval in matches.get(
+                    int(identifier), ()
+                )
+            }
+            if expected not in valid:
+                raise ValueError(
+                    "Partial core-edge identity, parameters or orientation are forged."
+                )
 
 
 def _validate_partial_edge_association_rows(
@@ -1801,48 +1864,9 @@ def _validate_partial_edge_association_rows(
         carriers[edge_id] = carriers.get(edge_id, frozenset()) | facets
     images = preparation.images
     matches = match_core_source_edges(source, images, carriers)
-    edge_identities = tuple(
-        _core_source_identity(authored, 1, str(identifier), tuple(path))
-        for identifier, path in zip(
-            authored.complex.plc_edge_ids,
-            authored.complex.plc_edge_occurrence_paths,
-            strict=True,
-        )
+    _require_matched_core_edge_rows(
+        authored, source_edges, facet_targets, primary_query, matches
     )
-    for association in source_edges:
-        for row, identifier in enumerate(association.target_global_ids):
-            if association.source_roles[row] is not GeometrySourceEntityRole.EDGE:
-                continue
-            support_interval = association.target_parameter_intervals[row]
-            if int(identifier) not in facet_targets and (
-                not primary_query or support_interval is None
-            ):
-                continue
-            if support_interval is None:
-                support_interval = (Fraction(0), Fraction(1))
-            expected = (
-                association.source_entity_ids[row],
-                association.source_occurrence_paths[row],
-                association.source_parameter_intervals[row],
-                support_interval,
-                int(np.asarray(association.orientations)[row]),
-            )
-            valid = {
-                (
-                    edge_identities[source_row][0],
-                    edge_identities[source_row][1],
-                    (min(interval), max(interval)),
-                    target_interval,
-                    1 if interval[1] > interval[0] else -1,
-                )
-                for source_row, interval, target_interval in matches.get(
-                    int(identifier), ()
-                )
-            }
-            if expected not in valid:
-                raise ValueError(
-                    "Partial core-edge identity, parameters or orientation are forged."
-                )
 
 
 def validate_source_edge_face_overlays(

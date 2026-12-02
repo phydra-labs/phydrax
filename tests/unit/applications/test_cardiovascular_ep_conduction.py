@@ -49,7 +49,7 @@ from phydrax.applications.cardiovascular.electrophysiology._pacing import (
 )
 
 
-def test_cardiovascular_ep_conduction_scenario_1() -> None:
+def test_anisotropic_graph_and_fem_eikonal_match_analytic_travel_times() -> None:
     graph = GraphEikonalRoute(
         jnp.asarray((10, 20, 30)),
         jnp.asarray((100, 101)),
@@ -80,6 +80,9 @@ def test_cardiovascular_ep_conduction_scenario_1() -> None:
     )
     np.testing.assert_allclose(fem_result.arrival_time_ms, (0.0, 0.0, 1.0), atol=1.0e-6)
     assert bool(fem_result.evidence.successful)
+
+
+def test_eikonal_source_time_remains_differentiable() -> None:
     route = GraphEikonalRoute(
         jnp.asarray((10, 20, 30)),
         jnp.asarray((100, 101)),
@@ -98,6 +101,9 @@ def test_cardiovascular_ep_conduction_scenario_1() -> None:
         ).arrival_time_ms[2]
     )(jnp.asarray(3.0))
     np.testing.assert_allclose(derivative, 1.0)
+
+
+def test_purkinje_delay_refractory_block_and_deterministic_events() -> None:
     plan = _line_network()
     state = initialize_purkinje_state(plan)
     first = propagate_purkinje(
@@ -137,6 +143,9 @@ def test_cardiovascular_ep_conduction_scenario_1() -> None:
     )
     assert int(blocked.evidence.blocked_wave_count) == 1
     assert float(blocked.state.latest_activation_time_ms[2]) == 3.0
+
+
+def test_purkinje_event_overflow_exposes_candidate_and_fails_closed() -> None:
     plan = _line_network(event_capacity=1)
     initial = initialize_purkinje_state(plan)
     result = propagate_purkinje(
@@ -149,6 +158,9 @@ def test_cardiovascular_ep_conduction_scenario_1() -> None:
     assert not bool(result.evidence.successful)
     assert np.isneginf(float(result.state.latest_activation_time_ms[0]))
     assert float(result.candidate_state.latest_activation_time_ms[0]) == 0.0
+
+
+def test_purkinje_antiparallel_waves_collide_before_node_arrival() -> None:
     plan = PurkinjeNetworkPlan(
         jnp.asarray((10, 20)),
         jnp.asarray((100,)),
@@ -187,7 +199,7 @@ def _line_network(*, event_capacity: Any = 24) -> Any:
     )
 
 
-def test_cardiovascular_ep_conduction_scenario_2() -> None:
+def test_pmj_requires_successful_propagation_from_bound_network() -> None:
     bound_network = _line_network(event_capacity=1)
     rejected = propagate_purkinje(
         bound_network,
@@ -220,6 +232,9 @@ def test_cardiovascular_ep_conduction_scenario_2() -> None:
     )
     with pytest.raises(ValueError, match="another PMJ-bound plan"):
         schedule_pmj_activations(pmj, accepted_other, jnp.asarray((-jnp.inf,)))
+
+
+def test_pmj_exchange_timing_support_and_pacing_controller_state() -> None:
     network = _line_network()
     propagated = propagate_purkinje(
         network,
@@ -290,6 +305,9 @@ def test_cardiovascular_ep_conduction_scenario_2() -> None:
     assert bool(paced.command.emitted)
     assert int(paced.state.command_count) == 1
     assert float(paced.command.start_time_ms) == 1700.0
+
+
+def test_bidomain_gauge_nullspace_block_residual_and_monodomain_limit() -> None:
     prepared = _heart_only_bidomain()
     state = initialize_bidomain_state(prepared, jnp.asarray((0.0, 1.0, 0.0)))
     inputs = zero_bidomain_inputs(prepared)
@@ -327,6 +345,9 @@ def test_cardiovascular_ep_conduction_scenario_2() -> None:
         )
     )(incompatible)
     assert not bool(rejected_limit.evidence.successful)
+
+
+def test_heart_torso_interface_is_monolithic_and_flux_conservative() -> None:
     route = HeartTorsoBidomainRoute(
         jnp.asarray((1000, 1001)),
         jnp.asarray((1100,)),

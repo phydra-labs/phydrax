@@ -180,10 +180,13 @@ def _hfss_fixture() -> Any:
     return profile, result
 
 
-def test_device_design_adapters_scenario_1() -> None:
+def test_hfss_decodes_qualified_eigenmode_and_epr_metrics() -> None:
     profile, result = _hfss_fixture()
     values, _ = read_hfss_design_result(json.dumps(result).encode(), profile)
     assert values == (5e9, 2e6, 1.1e6, 0.75, -3.2)
+
+
+def test_hfss_rejects_eigenmode_and_epr_identity_drift() -> None:
     profile, result = _hfss_fixture()
     result["eigenmode_frequency_hz"] = [7.1e9, 5.1e9]
     with pytest.raises(ValueError, match="mode identity"):
@@ -192,6 +195,9 @@ def test_device_design_adapters_scenario_1() -> None:
     result["epr_frequency_hz"] = [7.1e9, 5.1e9]
     with pytest.raises(ValueError, match="mode identity"):
         read_hfss_design_result(json.dumps(result).encode(), profile)
+
+
+def test_hfss_rejects_unqualified_convergence_mesh_and_runtime_evidence() -> None:
     profile, result = _hfss_fixture()
     result["eigenmode_convergence"]["data"][-1][1] = 0.1
     with pytest.raises(ValueError, match="convergence tolerance"):
@@ -204,9 +210,15 @@ def test_device_design_adapters_scenario_1() -> None:
     result["packages"]["pyaedt"]["version"] = "unqualified"
     with pytest.raises(ValueError, match="dependency version mismatch"):
         read_hfss_design_result(json.dumps(result).encode(), profile)
+
+
+def test_hfss_design_target_rejects_incorrect_label_arity() -> None:
     with pytest.raises(ValueError, match="quantity and label arity"):
         # ty: ignore[invalid-argument-type]
         HFSSDesignTarget("s21", "s_parameter", ("port1", "port2"), 0.0, 1.0)
+
+
+def test_detector_metrics_preserve_bin_support_fit_errors_and_track_counts() -> None:
     bins = read_gym_detector_metrics(*_detector_fixture())
     first = bins[0]
     assert first.eta_range == (-3.4, -2.0)
@@ -218,6 +230,9 @@ def test_device_design_adapters_scenario_1() -> None:
     assert first.kalman_binomial_error == pytest.approx(
         math.sqrt(first.kalman_inefficiency * (1 - first.kalman_inefficiency) / 100)
     )
+
+
+def test_detector_metrics_reject_incomplete_and_unqualified_bins() -> None:
     with pytest.raises(ValueError, match="every declared"):
         read_gym_detector_metrics(*_detector_fixture(drop_last=True))
     for bad_bin, reason in [
@@ -245,6 +260,9 @@ def test_device_design_adapters_scenario_1() -> None:
     writer.writerows(rows)
     with pytest.raises(ValueError, match="reduced chi-square"):
         read_gym_detector_metrics(parameters, output.getvalue().encode())
+
+
+def test_detector_source_corrections_record_exact_order_and_replacements() -> None:
     inputs = {
         "G4_Barrel_EIC.C": (
             b"void BarrelSetup(PHG4Reco* g4Reco)\npitch / 10000. / sqrt(12.)\npitch / 10000. / sqrt(12.)\n"

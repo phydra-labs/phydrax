@@ -199,7 +199,7 @@ def _prepared(*, species: bool = False) -> Any:
     return plan.prepare(vertices)
 
 
-def test_biomembrane_scenario_1() -> None:
+def test_plan_rejects_nonmanifold_and_inconsistently_oriented_topology() -> None:
     vertices, faces = _tetrahedron()
     del vertices
     open_faces = faces[:-1]
@@ -209,6 +209,9 @@ def test_biomembrane_scenario_1() -> None:
     reversed_face[0] = reversed_face[0, ::-1]
     with pytest.raises(ValueError, match="opposite edge orientations"):
         BiomembranePlan(reversed_face)
+
+
+def test_energy_is_rigid_motion_invariant_and_internal_resultants_vanish() -> None:
     prepared = _prepared()
     state = prepared.state()
     angle = 0.43
@@ -236,6 +239,9 @@ def test_biomembrane_scenario_1() -> None:
     np.testing.assert_allclose(original.geometry.area_residual, 0.0, atol=1.0e-14)
     np.testing.assert_allclose(original.geometry.volume_residual, 0.0, atol=1.0e-14)
     np.testing.assert_allclose(original.geometry.local_area_residual, 0.0, atol=1.0e-14)
+
+
+def test_spherical_helfrich_energy_converges_to_eight_pi() -> None:
     errors = []
     for level in (0, 1, 2):
         vertices, faces = _icosphere(level)
@@ -246,7 +252,7 @@ def test_biomembrane_scenario_1() -> None:
     assert errors[2] < 0.8
 
 
-def test_biomembrane_scenario_2() -> None:
+def test_force_is_negative_energy_gradient_by_virtual_work() -> None:
     prepared = _prepared(species=True)
     mass = 0.03 + 0.01 * np.arange(12, dtype=np.float64).reshape(6, 2)
     state = prepared.state(species_mass=mass)
@@ -262,6 +268,9 @@ def test_biomembrane_scenario_2() -> None:
         np.sum(np.asarray(prepared.evaluate(state).conservative_force) * direction)
     )
     np.testing.assert_allclose(finite_difference, virtual_work, rtol=3.0e-6, atol=3.0e-7)
+
+
+def test_surface_diffusion_reaction_conserves_total_species_mass() -> None:
     prepared = _prepared(species=True)
     mass = np.asarray(
         [
@@ -279,6 +288,9 @@ def test_biomembrane_scenario_2() -> None:
     np.testing.assert_allclose(result.evidence.total_mass_residual, 0.0, atol=2.0e-15)
     np.testing.assert_allclose(np.sum(result.mass_rate), 0.0, atol=2.0e-14)
     assert not np.allclose(result.accepted_state.species_mass, mass)
+
+
+def test_thermal_increment_has_fdt_covariance_and_stable_rng_identity() -> None:
     vertices, faces = _tetrahedron()
     prepared = BiomembranePlan(faces, bending_rigidity=0.0, mobility=0.7).prepare(
         vertices
@@ -308,7 +320,7 @@ def test_biomembrane_scenario_2() -> None:
     assert first.evidence.rng_identity == repeated.evidence.rng_identity
 
 
-def test_biomembrane_scenario_3() -> None:
+def test_biomembrane_split_transaction_conserves_fields_and_rebinds_epoch() -> None:
     prepared = _prepared(species=True)
     mass = 0.02 + 0.005 * np.arange(12).reshape(6, 2)
     state = prepared.state(species_mass=mass)
@@ -351,6 +363,8 @@ def test_biomembrane_scenario_3() -> None:
         set(np.asarray(committed.prepared.plan.vertex_ids))
     )
 
+
+def test_biomembrane_rejected_remesh_preserves_source_objects() -> None:
     prepared = _prepared(species=True)
     state = prepared.state(species_mass=np.full((6, 2), 0.1))
     proposal = prepared.propose_remesh(state, EdgeSplitProposal((100, 102)))
@@ -368,6 +382,9 @@ def test_biomembrane_scenario_3() -> None:
     assert result.lineage is None
     assert result.vertex_transition is None
     assert result.face_transition is None
+
+
+def test_biomembrane_remesh_evidence_cannot_cross_preparation_epochs() -> None:
     vertices, faces = _tetrahedron()
     first = BiomembranePlan(faces, species_diffusivity=(0.1,)).prepare(vertices)
     second = BiomembranePlan(
@@ -394,7 +411,7 @@ def test_biomembrane_scenario_3() -> None:
         first.commit_remesh(second_proposal, evidence)
 
 
-def test_biomembrane_scenario_4() -> None:
+def test_constant_active_normal_traction_has_zero_closed_surface_resultant() -> None:
     vertices, faces = _tetrahedron()
     vertices = vertices.copy()
     vertices[0] *= 1.03
@@ -404,6 +421,8 @@ def test_biomembrane_scenario_4() -> None:
     evaluation = prepared.evaluate(prepared.state())
     np.testing.assert_allclose(np.sum(evaluation.active_force, axis=0), 0.0, atol=2.0e-14)
 
+
+def test_centered_volume_is_invariant_at_large_global_offset() -> None:
     vertices, faces = _tetrahedron()
     prepared = BiomembranePlan(faces).prepare(vertices)
     shifted = vertices + np.asarray((1.0e9, -2.0e9, 3.0e9))
@@ -416,7 +435,7 @@ def test_biomembrane_scenario_4() -> None:
     )
 
 
-def test_biomembrane_scenario_5() -> None:
+def test_biomembrane_transport_refuses_nonfinite_derived_geometry() -> None:
     vertices, faces = _tetrahedron()
     prepared = BiomembranePlan(
         faces,
@@ -431,6 +450,9 @@ def test_biomembrane_scenario_5() -> None:
     result = prepared.diffuse_react(overflow, 0.01)
     assert not bool(result.evidence.successful)
     assert not bool(result.evidence.finite)
+
+
+def test_biomembrane_signed_cotangent_transport_on_non_delaunay_edge() -> None:
     vertices, faces = _tetrahedron()
     prepared = BiomembranePlan(faces, species_diffusivity=(0.3,)).prepare(vertices)
     deformed = vertices.copy()
@@ -468,6 +490,9 @@ def test_biomembrane_scenario_5() -> None:
     np.testing.assert_allclose(
         result.edge_flux[edge, 0], expected, rtol=2.0e-12, atol=2.0e-12
     )
+
+
+def test_biomembrane_remesh_cannot_certify_invalid_species_state() -> None:
     prepared = _prepared(species=True)
     mass = np.full((6, 2), 0.1)
     mass[0, 0] = -0.01
@@ -481,6 +506,9 @@ def test_biomembrane_scenario_5() -> None:
         maximum_relative_energy_jump=10.0,
     )
     assert not bool(evidence.accepted)
+
+
+def test_biomembrane_topology_refuses_invalid_vertex_links_and_intersections() -> None:
     prepared = _prepared(species=True)
     cold = prepared.plan.prepare(np.asarray(prepared.reference_positions))
     mass = 0.1 + np.arange(12, dtype=np.float64).reshape((6, 2)) / 100.0

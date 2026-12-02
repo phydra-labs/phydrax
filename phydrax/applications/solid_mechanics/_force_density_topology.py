@@ -249,55 +249,23 @@ class ForceDensityStructure(StrictModule, NonTrainableState):
         if np.any(member_valid & (senders == receivers)):
             raise ValueError("Active force-density members may not be self-loops.")
 
-        affine = affine_prolongation is not None or affine_prescribed_map is not None
-        if affine:
-            if affine_prolongation is None or affine_prescribed_map is None:
-                raise ValueError(
-                    "Affine constraints require prolongation and prescribed maps."
-                )
-            if constrained_dofs is not None or fixed_nodes is not None:
-                raise ValueError(
-                    "Affine maps may not be combined with coordinate constraints."
-                )
-            full_size = node_count * resolved_dimension
-            prolongation = np.asarray(affine_prolongation)
-            prescribed_map = np.asarray(affine_prescribed_map)
-            if (
-                prolongation.ndim != 2
-                or prescribed_map.ndim != 2
-                or prolongation.shape[0] != full_size
-                or prescribed_map.shape[0] != full_size
-                or prolongation.shape[1] + prescribed_map.shape[1] != full_size
-            ):
-                raise ValueError(
-                    "Affine prolongation/prescribed maps must form one full square basis."
-                )
-            basis = np.concatenate((prolongation, prescribed_map), axis=1)
-            identity = np.eye(full_size, dtype=basis.dtype)
-            if not np.allclose(basis.T @ basis, identity, rtol=1.0e-9, atol=1.0e-11):
-                raise ValueError("Affine constraint maps must form an orthonormal basis.")
-            constrained_strength = np.sum(prescribed_map * prescribed_map, axis=1)
-            constraints = (constrained_strength > 1.0e-12).reshape(
-                (node_count, resolved_dimension)
-            )
-            free = np.arange(prolongation.shape[1], dtype=np.int32)
-            constrained = np.arange(prescribed_map.shape[1], dtype=np.int32)
-            full_to_free = np.full((full_size,), -1, dtype=np.int32)
-        else:
-            prolongation = None
-            prescribed_map = None
-            constraints = _constraint_mask(
-                node_count,
-                resolved_dimension,
-                constrained_dofs,
-                fixed_nodes,
-            ).copy()
-            constraints[~node_valid, :] = True
-            flat_constraints = constraints.reshape((-1,))
-            free = np.flatnonzero(~flat_constraints).astype(np.int32)
-            constrained = np.flatnonzero(flat_constraints).astype(np.int32)
-            full_to_free = np.full((node_count * resolved_dimension,), -1, dtype=np.int32)
-            full_to_free[free] = np.arange(free.size, dtype=np.int32)
+        (
+            affine,
+            prolongation,
+            prescribed_map,
+            constraints,
+            free,
+            constrained,
+            full_to_free,
+        ) = self._resolve_constraint_layout(
+            node_count,
+            resolved_dimension,
+            node_valid,
+            constrained_dofs,
+            fixed_nodes,
+            affine_prolongation,
+            affine_prescribed_map,
+        )
 
         component_labels, component_count = _components(
             node_count,
@@ -306,37 +274,14 @@ class ForceDensityStructure(StrictModule, NonTrainableState):
             node_valid,
             member_valid,
         )
-        if prescribed_map is not None:
-            translation_modes = np.zeros(
-                (node_count * resolved_dimension, component_count * resolved_dimension)
-            )
-            for component in range(component_count):
-                nodes = np.flatnonzero(component_labels == component)
-                for coordinate in range(resolved_dimension):
-                    column = component * resolved_dimension + coordinate
-                    translation_modes[nodes * resolved_dimension + coordinate, column] = (
-                        1.0
-                    )
-            constrained_translation = prescribed_map.T @ translation_modes
-            if (
-                np.linalg.matrix_rank(constrained_translation)
-                < translation_modes.shape[1]
-            ):
-                raise ValueError(
-                    "Affine constraints must remove every component translation mode."
-                )
-        else:
-            missing: list[tuple[int, int]] = []
-            for component in range(component_count):
-                component_nodes = component_labels == component
-                for coordinate in range(resolved_dimension):
-                    if not np.any(constraints[component_nodes, coordinate]):
-                        missing.append((component, coordinate))
-            if missing:
-                raise ValueError(
-                    "Every active connected component must constrain every translation "
-                    f"coordinate; missing (component, coordinate) pairs: {tuple(missing)}."
-                )
+        self._require_translation_constraints(
+            node_count,
+            resolved_dimension,
+            component_labels,
+            component_count,
+            constraints,
+            prescribed_map,
+        )
 
         if surface_connectivity is not None:
             if not isinstance(surface_connectivity, PolygonalConnectivity):
@@ -435,6 +380,124 @@ class ForceDensityStructure(StrictModule, NonTrainableState):
         self.node_ids = resolved_node_ids
         self.member_ids = resolved_member_ids
         self.structure_id = identifier
+
+    @staticmethod
+    def _resolve_constraint_layout(
+        node_count: int,
+        resolved_dimension: int,
+        node_valid: np.ndarray,
+        constrained_dofs: ArrayLike | None,
+        fixed_nodes: Sequence[int] | ArrayLike | None,
+        affine_prolongation: ArrayLike | None,
+        affine_prescribed_map: ArrayLike | None,
+    ) -> tuple[
+        bool,
+        np.ndarray | None,
+        np.ndarray | None,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+    ]:
+        affine = affine_prolongation is not None or affine_prescribed_map is not None
+        if affine:
+            if affine_prolongation is None or affine_prescribed_map is None:
+                raise ValueError(
+                    "Affine constraints require prolongation and prescribed maps."
+                )
+            if constrained_dofs is not None or fixed_nodes is not None:
+                raise ValueError(
+                    "Affine maps may not be combined with coordinate constraints."
+                )
+            full_size = node_count * resolved_dimension
+            prolongation = np.asarray(affine_prolongation)
+            prescribed_map = np.asarray(affine_prescribed_map)
+            if (
+                prolongation.ndim != 2
+                or prescribed_map.ndim != 2
+                or prolongation.shape[0] != full_size
+                or prescribed_map.shape[0] != full_size
+                or prolongation.shape[1] + prescribed_map.shape[1] != full_size
+            ):
+                raise ValueError(
+                    "Affine prolongation/prescribed maps must form one full square basis."
+                )
+            basis = np.concatenate((prolongation, prescribed_map), axis=1)
+            identity = np.eye(full_size, dtype=basis.dtype)
+            if not np.allclose(basis.T @ basis, identity, rtol=1.0e-9, atol=1.0e-11):
+                raise ValueError("Affine constraint maps must form an orthonormal basis.")
+            constrained_strength = np.sum(prescribed_map * prescribed_map, axis=1)
+            constraints = (constrained_strength > 1.0e-12).reshape(
+                (node_count, resolved_dimension)
+            )
+            free = np.arange(prolongation.shape[1], dtype=np.int32)
+            constrained = np.arange(prescribed_map.shape[1], dtype=np.int32)
+            full_to_free = np.full((full_size,), -1, dtype=np.int32)
+        else:
+            prolongation = None
+            prescribed_map = None
+            constraints = _constraint_mask(
+                node_count,
+                resolved_dimension,
+                constrained_dofs,
+                fixed_nodes,
+            ).copy()
+            constraints[~node_valid, :] = True
+            flat_constraints = constraints.reshape((-1,))
+            free = np.flatnonzero(~flat_constraints).astype(np.int32)
+            constrained = np.flatnonzero(flat_constraints).astype(np.int32)
+            full_to_free = np.full((node_count * resolved_dimension,), -1, dtype=np.int32)
+            full_to_free[free] = np.arange(free.size, dtype=np.int32)
+        return (
+            affine,
+            prolongation,
+            prescribed_map,
+            constraints,
+            free,
+            constrained,
+            full_to_free,
+        )
+
+    @staticmethod
+    def _require_translation_constraints(
+        node_count: int,
+        resolved_dimension: int,
+        component_labels: np.ndarray,
+        component_count: int,
+        constraints: np.ndarray,
+        prescribed_map: np.ndarray | None,
+    ) -> None:
+        if prescribed_map is not None:
+            translation_modes = np.zeros(
+                (node_count * resolved_dimension, component_count * resolved_dimension)
+            )
+            for component in range(component_count):
+                nodes = np.flatnonzero(component_labels == component)
+                for coordinate in range(resolved_dimension):
+                    column = component * resolved_dimension + coordinate
+                    translation_modes[nodes * resolved_dimension + coordinate, column] = (
+                        1.0
+                    )
+            constrained_translation = prescribed_map.T @ translation_modes
+            if (
+                np.linalg.matrix_rank(constrained_translation)
+                < translation_modes.shape[1]
+            ):
+                raise ValueError(
+                    "Affine constraints must remove every component translation mode."
+                )
+            return
+        missing: list[tuple[int, int]] = []
+        for component in range(component_count):
+            component_nodes = component_labels == component
+            for coordinate in range(resolved_dimension):
+                if not np.any(constraints[component_nodes, coordinate]):
+                    missing.append((component, coordinate))
+        if missing:
+            raise ValueError(
+                "Every active connected component must constrain every translation "
+                f"coordinate; missing (component, coordinate) pairs: {tuple(missing)}."
+            )
 
     @classmethod
     def from_graph(

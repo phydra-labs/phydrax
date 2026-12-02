@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from math import isfinite
 
 import jax
 import jax.numpy as jnp
@@ -218,9 +219,9 @@ def solve_neural_no_jump_tdvp(
     if (
         count < 1
         or capacity < 1
-        or not jnp.isfinite(step)
+        or not isfinite(step)
         or step <= 0.0
-        or not jnp.isfinite(damping)
+        or not isfinite(damping)
         or damping < 0.0
     ):
         raise ValueError("Neural trajectory steps, capacity, and scales are invalid.")
@@ -267,20 +268,29 @@ def solve_neural_no_jump_tdvp(
             break
         parameters = parameters + step * solve_result.value
         rates = jnp.asarray(problem.channel_rates(parameters))
-        if (
-            jnp.iscomplexobj(rates)
-            or rates.ndim != 1
-            or not bool(jax.device_get(jnp.all(jnp.isfinite(rates) & (rates >= 0.0))))
-        ):
+        if jnp.iscomplexobj(rates) or rates.ndim != 1:
+            successful = False
+            break
+        total = jnp.sum(rates)
+        candidate_hazard = hazard + step * total
+        rates_valid, total_valid, crossed = jax.device_get(
+            (
+                jnp.all(jnp.isfinite(rates) & (rates >= 0.0)),
+                jnp.isfinite(total) & (total >= 0.0),
+                (total > 0.0) & (candidate_hazard >= threshold),
+            )
+        )
+        if not rates_valid:
             successful = False
             break
         rates_history.append(rates)
-        total = jnp.sum(rates)
-        if not bool(jax.device_get(jnp.isfinite(total) & (total >= 0.0))):
+        if not total_valid:
             successful = False
             break
-        hazard = hazard + step * total
-        while bool(jax.device_get((total > 0.0) & (hazard >= threshold))):
+        hazard = candidate_hazard
+        # Projection is a host callback of a concrete Python channel, so an
+        # accepted crossing is a scheduling boundary, not a traced branch.
+        while crossed:
             if event_count >= capacity:
                 saturated = True
                 break
@@ -318,6 +328,7 @@ def solve_neural_no_jump_tdvp(
                     1e-30,
                 )
             )
+            crossed = jax.device_get((total > 0.0) & (hazard >= threshold))
         history.append(parameters)
         if saturated or not successful:
             break

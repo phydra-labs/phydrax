@@ -91,10 +91,21 @@ from ._native_polyhedral import polyhedral_support_issues
 
 
 if TYPE_CHECKING:
+    from ...discretization._exact_algebraic_geometry import ExactScalar
     from ...geometry._global_embedding import ValidatedGlobalEmbedding
+    from ...geometry._surface_source_support import SurfaceSourceCharts
     from ...geometry.implicit._adaptive_discovery import (
         AdaptiveImplicitBoundarySource,
     )
+    from .._association import GeometryAssociation
+    from .._certification_inputs import ScopedFidelityInput
+    from .._layer_core_carrier_witness import NativeLayerCoreCarrierWitness
+    from .._layer_core_root_geometry import ComputedLayerCoreRoot, LayerCoreRootGeometry
+    from .._layer_core_subdivision import (
+        OverlapSourceStencils,
+        RefinedColumnCertification,
+    )
+    from .._layer_curving_records import LayerCurvingSourceEvidence
 
 
 def _lower_polyhedral_periodic_constraints(
@@ -918,85 +929,15 @@ def _maximum_adjacent_growth(edges: np.ndarray, lengths: np.ndarray, /) -> float
     return growth
 
 
-def _compliance_report(
+def _record_layer_thickness(
     source: sources_owner.NativeLayerCoreSource,
     specification: VolumeMeshingSpec,
-    construction: layer_core_owner.layer_topology.LayerCoreConstruction,
-    schedule: object,
+    requested: list[tuple[str, float]],
+    achieved: list[tuple[str, float]],
+    issues: list[str],
     /,
-    soft_feature_outcomes: tuple[tuple[ProtectedFeature, float, bool], ...] = (),
-    physical_quality: tuple[tuple[str, str, int, float], ...] | None = None,
-) -> result_owner.MeshingComplianceReport:
-    """Measure physical core size, fixed layer thickness, and native convergence evidence."""
-    size = specification.size_controls[0]
-    if not isinstance(size, sizing_owner.UniformSizeControl):
-        raise TypeError("Layer/core compliance requires a uniform size control.")
-    _, _, all_lengths = _edge_records(construction.mesh)
-    core_edges, core_lengths = _cell_edge_records(
-        construction.mesh, construction.core_cell_ids
-    )
-    core_maximum = float(np.max(core_lengths))
-    core_minimum = float(np.min(core_lengths))
-    requested: list[tuple[str, float]] = [("uniform_target_size", size.target_size)]
-    achieved: list[tuple[str, float]] = [
-        ("maximum_edge_length", float(np.max(all_lengths))),
-        ("minimum_edge_length", float(np.min(all_lengths))),
-        ("core_maximum_edge_length", core_maximum),
-        ("core_minimum_edge_length", core_minimum),
-        ("core_cell_count", float(construction.core_cell_ids.size)),
-        ("fixed_boundary_face_count", float(construction.core.boundary_faces.shape[0])),
-    ]
-    for feature, deviation_upper, warning in soft_feature_outcomes:
-        requested.append(
-            (
-                f"soft_feature:{feature.feature_id}:maximum_deviation",
-                feature.maximum_deviation,
-            )
-        )
-        achieved.extend(
-            (
-                (f"soft_feature:{feature.feature_id}:deviation_upper", deviation_upper),
-                (f"soft_feature:{feature.feature_id}:warning", float(warning)),
-            )
-        )
-    issues: list[str] = []
-    tolerance = (
-        specification.size_compliance.absolute_tolerance
-        + specification.size_compliance.relative_tolerance * size.target_size
-    )
-    if size.maximum_growth_rate is not None:
-        growth = _maximum_adjacent_growth(core_edges, core_lengths)
-        requested.append(("maximum_growth_rate", size.maximum_growth_rate))
-        achieved.append(("core_maximum_adjacent_edge_growth", growth))
-        growth_tolerance = (
-            specification.size_compliance.absolute_tolerance
-            + specification.size_compliance.relative_tolerance * size.maximum_growth_rate
-        )
-        if (
-            size.strength is sizing_owner.SizeControlStrength.HARD
-            and growth > size.maximum_growth_rate + growth_tolerance
-        ):
-            issues.append("maximum_growth_rate")
-    if size.strength is sizing_owner.SizeControlStrength.HARD:
-        if size.maximum_size is not None and core_maximum > size.maximum_size + tolerance:
-            issues.append("maximum_size")
-        if core_maximum > size.target_size + tolerance:
-            issues.append("uniform_target_size")
-        if size.minimum_size is not None and core_minimum < size.minimum_size - tolerance:
-            issues.append("minimum_size")
-    for control in specification.layer_controls:
-        if control.core_maximum_size is None:
-            continue
-        cap = control.core_maximum_size
-        requested.append((f"layer:{control.control_id}:core_maximum_size", cap))
-        achieved.append((f"layer:{control.control_id}:core_maximum_edge", core_maximum))
-        if (
-            core_maximum
-            > cap
-            + specification.size_compliance.absolute_tolerance
-            + specification.size_compliance.relative_tolerance * cap
-        ):
-            issues.append(f"layer:{control.control_id}:core_maximum_size")
+) -> None:
+    """Reduce accepted fixed-layer thickness, stretch and visibility evidence."""
     layer_evidence = source.layers.evidence
     active = np.asarray(layer_evidence.layer_active, dtype=np.bool_)
     means = np.asarray(layer_evidence.achieved_thicknesses, dtype=np.float64)
@@ -1113,8 +1054,19 @@ def _compliance_report(
         issues.append("layer:certified_valid_cell_count")
     if not np.isfinite(layer_evidence.minimum_visibility):
         issues.append("layer:minimum_visibility")
-    requested.extend(construction.periodic_requested)
-    achieved.extend(construction.periodic_achieved)
+
+
+def _record_core_convergence(
+    source: sources_owner.NativeLayerCoreSource,
+    construction: layer_core_owner.layer_topology.LayerCoreConstruction,
+    schedule: object,
+    physical_quality: tuple[tuple[str, str, int, float], ...] | None,
+    requested: list[tuple[str, float]],
+    achieved: list[tuple[str, float]],
+    issues: list[str],
+    /,
+) -> None:
+    """Keep the actual native refinement or mapped physical quality evidence."""
     if construction.polyhedral_core is None:
         # A restricted-power core's tetrahedral carrier is an internal scaffold;
         # its explicit quality request is enforced by the power generator and
@@ -1191,6 +1143,93 @@ def _compliance_report(
                 f"physical_affine_corner_native_quality:{cell_id}:{criterion}:{reason}"
                 for criterion, reason, cell_id, _ in findings
             )
+
+
+def _compliance_report(
+    source: sources_owner.NativeLayerCoreSource,
+    specification: VolumeMeshingSpec,
+    construction: layer_core_owner.layer_topology.LayerCoreConstruction,
+    schedule: object,
+    /,
+    soft_feature_outcomes: tuple[tuple[ProtectedFeature, float, bool], ...] = (),
+    physical_quality: tuple[tuple[str, str, int, float], ...] | None = None,
+) -> result_owner.MeshingComplianceReport:
+    """Measure physical core size, fixed layer thickness, and native convergence evidence."""
+    size = specification.size_controls[0]
+    if not isinstance(size, sizing_owner.UniformSizeControl):
+        raise TypeError("Layer/core compliance requires a uniform size control.")
+    _, _, all_lengths = _edge_records(construction.mesh)
+    core_edges, core_lengths = _cell_edge_records(
+        construction.mesh, construction.core_cell_ids
+    )
+    core_maximum = float(np.max(core_lengths))
+    core_minimum = float(np.min(core_lengths))
+    requested: list[tuple[str, float]] = [("uniform_target_size", size.target_size)]
+    achieved: list[tuple[str, float]] = [
+        ("maximum_edge_length", float(np.max(all_lengths))),
+        ("minimum_edge_length", float(np.min(all_lengths))),
+        ("core_maximum_edge_length", core_maximum),
+        ("core_minimum_edge_length", core_minimum),
+        ("core_cell_count", float(construction.core_cell_ids.size)),
+        ("fixed_boundary_face_count", float(construction.core.boundary_faces.shape[0])),
+    ]
+    for feature, deviation_upper, warning in soft_feature_outcomes:
+        requested.append(
+            (
+                f"soft_feature:{feature.feature_id}:maximum_deviation",
+                feature.maximum_deviation,
+            )
+        )
+        achieved.extend(
+            (
+                (f"soft_feature:{feature.feature_id}:deviation_upper", deviation_upper),
+                (f"soft_feature:{feature.feature_id}:warning", float(warning)),
+            )
+        )
+    issues: list[str] = []
+    tolerance = (
+        specification.size_compliance.absolute_tolerance
+        + specification.size_compliance.relative_tolerance * size.target_size
+    )
+    if size.maximum_growth_rate is not None:
+        growth = _maximum_adjacent_growth(core_edges, core_lengths)
+        requested.append(("maximum_growth_rate", size.maximum_growth_rate))
+        achieved.append(("core_maximum_adjacent_edge_growth", growth))
+        growth_tolerance = (
+            specification.size_compliance.absolute_tolerance
+            + specification.size_compliance.relative_tolerance * size.maximum_growth_rate
+        )
+        if (
+            size.strength is sizing_owner.SizeControlStrength.HARD
+            and growth > size.maximum_growth_rate + growth_tolerance
+        ):
+            issues.append("maximum_growth_rate")
+    if size.strength is sizing_owner.SizeControlStrength.HARD:
+        if size.maximum_size is not None and core_maximum > size.maximum_size + tolerance:
+            issues.append("maximum_size")
+        if core_maximum > size.target_size + tolerance:
+            issues.append("uniform_target_size")
+        if size.minimum_size is not None and core_minimum < size.minimum_size - tolerance:
+            issues.append("minimum_size")
+    for control in specification.layer_controls:
+        if control.core_maximum_size is None:
+            continue
+        cap = control.core_maximum_size
+        requested.append((f"layer:{control.control_id}:core_maximum_size", cap))
+        achieved.append((f"layer:{control.control_id}:core_maximum_edge", core_maximum))
+        if (
+            core_maximum
+            > cap
+            + specification.size_compliance.absolute_tolerance
+            + specification.size_compliance.relative_tolerance * cap
+        ):
+            issues.append(f"layer:{control.control_id}:core_maximum_size")
+    _record_layer_thickness(source, specification, requested, achieved, issues)
+    requested.extend(construction.periodic_requested)
+    achieved.extend(construction.periodic_achieved)
+    _record_core_convergence(
+        source, construction, schedule, physical_quality, requested, achieved, issues
+    )
     return result_owner.MeshingComplianceReport(
         specification.specification_id,
         requested=tuple(requested),
@@ -2653,26 +2692,15 @@ def _layer_target_face_orientation(
     return -1 if inversions % 2 else 1
 
 
-def _mapped_layer_surface_chart_witness(
+def _mapped_layer_chart_incidence(
     source: sources_owner.NativeLayerCoreSource,
-    construction: layer_core_owner.layer_topology.LayerCoreConstruction,
-    query: MappedReferenceBoundarySource | None = None,
+    query: MappedReferenceBoundarySource,
     /,
-) -> SourceBoundaryChartWitness:
-    if query is None:
-        fidelity_source = source.fidelity_source
-        if not isinstance(fidelity_source, MappedReferenceBoundarySource):
-            raise TypeError(
-                "Mapped layer source fidelity requires MappedReferenceBoundarySource."
-            )
-        query = fidelity_source
-    controls, nested_maps = _mapped_layer_reference_controls(source, construction, query)
+) -> tuple[
+    dict[int, list[tuple[str, int, tuple[str, tuple[str, ...]]]]], np.ndarray, np.ndarray
+]:
+    """Admit exact mapped source chart scopes and both root-side incidences."""
     authority = query.authority
-    domain = source.mapped_domain
-    if domain is None:
-        raise ValueError("Mapped layer source lost its original reference domain.")
-    root_face_index = _mapped_layer_root_face_index(query)
-
     chart_rows_by_root_face: dict[
         int, list[tuple[str, int, tuple[str, tuple[str, ...]]]]
     ] = {}
@@ -2742,6 +2770,145 @@ def _mapped_layer_surface_chart_witness(
         2,
     ):
         raise ValueError("Mapped source root-side incidence is malformed.")
+    return chart_rows_by_root_face, relation_cells, relation_local_faces
+
+
+type _MappedLayerFacePiece = tuple[
+    tuple[tuple[Fraction, ...], ...],
+    tuple[tuple[Fraction, Fraction], ...],
+    str,
+    tuple[str, tuple[str, ...]],
+    int,
+]
+
+
+def _mapped_layer_triangle_cover(
+    query: MappedReferenceBoundarySource,
+    control: nested_reference_owner.ExactReferenceChartControl,
+    nested_map: nested_reference_owner.NestedCellReferenceMap,
+    mapped_vertex_ids: tuple[int, ...],
+    target_face_order: tuple[int, ...],
+    target_parameters_by_vertex: dict[int, tuple[Fraction, ...]],
+    root_face_index: dict[tuple[int, int], int],
+    chart_rows_by_root_face: dict[
+        int, list[tuple[str, int, tuple[str, tuple[str, ...]]]]
+    ],
+    relation_cells: np.ndarray,
+    relation_local_faces: np.ndarray,
+    standard_chart: tuple[tuple[Fraction, Fraction], ...],
+    /,
+) -> list[_MappedLayerFacePiece] | None:
+    """Compose and clip one target triangle, refusing incomplete exact source coverage."""
+    target_reference_triangle = tuple(
+        target_parameters_by_vertex[identifier] for identifier in mapped_vertex_ids
+    )
+    root_reference_triangle = tuple(
+        _exact_fraction_point(nested_map.evaluate(point))
+        for point in target_reference_triangle
+    )
+    try:
+        root_face_local = _mapped_root_face_local_index(
+            control.source_cell_kind, root_reference_triangle
+        )
+    except ValueError:
+        return None
+    root_face_id = root_face_index.get((int(control.source_cell_id), root_face_local))
+    if root_face_id is None:
+        return None
+    target_uv = tuple(
+        _exact_fraction_pair(point)
+        for point in query.root_face_uv(
+            root_face_id,
+            int(control.source_cell_id),
+            root_face_local,
+            np.asarray(root_reference_triangle, dtype=object),
+        )
+    )
+    target_area = abs(_signed_chart_area(target_uv))
+    if target_area == 0:
+        raise ValueError("A mapped source triangle collapses in its chart.")
+    face_charts = chart_rows_by_root_face.get(root_face_id, ())
+    oriented_triangle = tuple(
+        value for value in target_face_order if value in mapped_vertex_ids
+    )
+    target_orientation = _layer_target_face_orientation(
+        oriented_triangle, mapped_vertex_ids
+    )
+    covered_area = Fraction(0)
+    triangle_pieces = []
+    for chart_id, relation_row, source_key in face_charts:
+        sides = [
+            side
+            for side in range(2)
+            if int(relation_cells[relation_row, side]) == int(control.source_cell_id)
+            and int(relation_local_faces[relation_row, side]) == root_face_local
+        ]
+        if not sides:
+            continue
+        if len(sides) != 1:
+            raise ValueError("Mapped chart has ambiguous root-side incidence.")
+        source_uv = tuple(
+            _exact_fraction_pair(point) for point in query.chart_face_uv(chart_id)
+        )
+        clipped = _clip_exact_triangle(target_uv, source_uv)
+        if len(clipped) < 3:
+            continue
+        covered_area += abs(_signed_chart_area(clipped))
+        for triangle_row in range(1, len(clipped) - 1):
+            uv_triangle = (
+                clipped[0],
+                clipped[triangle_row],
+                clipped[triangle_row + 1],
+            )
+            target_piece = _triangle_chart_map(
+                uv_triangle, target_uv, target_reference_triangle
+            )
+            source_piece = tuple(
+                _exact_fraction_pair(point)
+                for point in _triangle_chart_map(uv_triangle, source_uv, standard_chart)
+            )
+            source_orientation = 1 if _signed_chart_area(source_piece) > 0 else -1
+            target_orientation_piece = target_orientation * (
+                1
+                if _signed_chart_area(uv_triangle) * _signed_chart_area(target_uv) > 0
+                else -1
+            )
+            triangle_pieces.append(
+                (
+                    target_piece,
+                    source_piece,
+                    chart_id,
+                    source_key,
+                    source_orientation * target_orientation_piece,
+                )
+            )
+    if covered_area != target_area:
+        return None
+    return triangle_pieces
+
+
+def _mapped_layer_surface_chart_witness(
+    source: sources_owner.NativeLayerCoreSource,
+    construction: layer_core_owner.layer_topology.LayerCoreConstruction,
+    query: MappedReferenceBoundarySource | None = None,
+    /,
+) -> SourceBoundaryChartWitness:
+    if query is None:
+        fidelity_source = source.fidelity_source
+        if not isinstance(fidelity_source, MappedReferenceBoundarySource):
+            raise TypeError(
+                "Mapped layer source fidelity requires MappedReferenceBoundarySource."
+            )
+        query = fidelity_source
+    controls, nested_maps = _mapped_layer_reference_controls(source, construction, query)
+    domain = source.mapped_domain
+    if domain is None:
+        raise ValueError("Mapped layer source lost its original reference domain.")
+    root_face_index = _mapped_layer_root_face_index(query)
+
+    chart_rows_by_root_face, relation_cells, relation_local_faces = (
+        _mapped_layer_chart_incidence(source, query)
+    )
     root_paths = dict(
         zip(domain.root_cell_ids, domain.root_cell_occurrence_paths, strict=True)
     )
@@ -2828,107 +2995,20 @@ def _mapped_layer_surface_chart_witness(
             pieces = []
             complete_side = True
             for mapped_vertex_ids in face_triangles:
-                target_reference_triangle = tuple(
-                    target_parameters_by_vertex[identifier]
-                    for identifier in mapped_vertex_ids
+                triangle_pieces = _mapped_layer_triangle_cover(
+                    query,
+                    control,
+                    nested_maps[target_cell_id],
+                    mapped_vertex_ids,
+                    target_face_order,
+                    target_parameters_by_vertex,
+                    root_face_index,
+                    chart_rows_by_root_face,
+                    relation_cells,
+                    relation_local_faces,
+                    standard_chart,
                 )
-                nested_map = nested_maps[target_cell_id]
-                root_reference_triangle = tuple(
-                    _exact_fraction_point(nested_map.evaluate(point))
-                    for point in target_reference_triangle
-                )
-                try:
-                    root_face_local = _mapped_root_face_local_index(
-                        control.source_cell_kind, root_reference_triangle
-                    )
-                except ValueError:
-                    complete_side = False
-                    break
-                root_face_id = root_face_index.get(
-                    (int(control.source_cell_id), root_face_local)
-                )
-                if root_face_id is None:
-                    complete_side = False
-                    break
-                target_uv = tuple(
-                    _exact_fraction_pair(point)
-                    for point in query.root_face_uv(
-                        root_face_id,
-                        int(control.source_cell_id),
-                        root_face_local,
-                        np.asarray(root_reference_triangle, dtype=object),
-                    )
-                )
-                target_area = abs(_signed_chart_area(target_uv))
-                if target_area == 0:
-                    raise ValueError("A mapped source triangle collapses in its chart.")
-                face_charts = chart_rows_by_root_face.get(root_face_id, ())
-                oriented_triangle = tuple(
-                    value for value in target_face_order if value in mapped_vertex_ids
-                )
-                target_orientation = _layer_target_face_orientation(
-                    oriented_triangle, mapped_vertex_ids
-                )
-                covered_area = Fraction(0)
-                triangle_pieces = []
-                for chart_id, relation_row, source_key in face_charts:
-                    sides = [
-                        side
-                        for side in range(2)
-                        if int(relation_cells[relation_row, side])
-                        == int(control.source_cell_id)
-                        and int(relation_local_faces[relation_row, side])
-                        == root_face_local
-                    ]
-                    if not sides:
-                        continue
-                    if len(sides) != 1:
-                        raise ValueError(
-                            "Mapped chart has ambiguous root-side incidence."
-                        )
-                    source_uv = tuple(
-                        _exact_fraction_pair(point)
-                        for point in query.chart_face_uv(chart_id)
-                    )
-                    clipped = _clip_exact_triangle(target_uv, source_uv)
-                    if len(clipped) < 3:
-                        continue
-                    covered_area += abs(_signed_chart_area(clipped))
-                    for triangle_row in range(1, len(clipped) - 1):
-                        uv_triangle = (
-                            clipped[0],
-                            clipped[triangle_row],
-                            clipped[triangle_row + 1],
-                        )
-                        target_piece = _triangle_chart_map(
-                            uv_triangle, target_uv, target_reference_triangle
-                        )
-                        source_piece = tuple(
-                            _exact_fraction_pair(point)
-                            for point in _triangle_chart_map(
-                                uv_triangle, source_uv, standard_chart
-                            )
-                        )
-                        source_orientation = (
-                            1 if _signed_chart_area(source_piece) > 0 else -1
-                        )
-                        target_orientation_piece = target_orientation * (
-                            1
-                            if _signed_chart_area(uv_triangle)
-                            * _signed_chart_area(target_uv)
-                            > 0
-                            else -1
-                        )
-                        triangle_pieces.append(
-                            (
-                                target_piece,
-                                source_piece,
-                                chart_id,
-                                source_key,
-                                source_orientation * target_orientation_piece,
-                            )
-                        )
-                if covered_area != target_area:
+                if triangle_pieces is None:
                     complete_side = False
                     break
                 pieces.extend(triangle_pieces)
@@ -3370,61 +3450,20 @@ def _staged_layer_cap_witness(
     return query, witness
 
 
-def _atlas_layer_boundary_witness(
+def _atlas_target_triangles(
     source: sources_owner.NativeLayerCoreSource,
     construction: layer_core_owner.layer_topology.LayerCoreConstruction,
     query: MeshingDomainBoundarySource,
+    charts: SurfaceSourceCharts,
     /,
-) -> SourceBoundaryFaceImageWitness:
-    """Overlay the retained full CAD atlas with the realized exterior boundary."""
-    from ...geometry._coplanar_overlap import (
-        CoplanarTrianglePiece,
-        exact_coplanar_triangle_partitions,
-    )
-    from ...geometry._planar_primitives import signed_area2
+) -> tuple[
+    list[tuple[tuple[ExactScalar, ...], ...]],
+    list[tuple[int, int, int, str, tuple[tuple[Fraction, ...], ...]]],
+    list[tuple[str, tuple[str, ...]]],
+]:
+    """Resolve actual exterior geometry and one authored source occurrence per face."""
     from .._association import GeometrySourceEntityRole
 
-    charts = source.source_boundary_charts
-    if charts is None or query.domain.domain_id != charts.domain.domain_id:
-        raise ValueError("Full layer boundary fidelity requires the original CAD atlas.")
-    charts.require_current()
-    charts.require_root(charts.mesh, charts.geometry)
-    charts.require_bound(charts.mesh, charts.geometry, charts.boundary_source)
-    if not set(query.patches) <= set(charts.boundary_source.patches):
-        raise ValueError("Layer boundary query exceeds the independently retained atlas.")
-    chart_row_by_cell = {
-        int(identifier): row for row, identifier in enumerate(charts.cell_global_ids)
-    }
-    source_triangles = []
-    source_metadata = []
-    for block in charts.mesh.blocks:
-        if block.cell_kind != "triangle":
-            raise ValueError(
-                "Full CAD boundary overlap requires triangular source charts."
-            )
-        reference_corners = tuple(
-            tuple(Fraction.from_float(float(value)) for value in point)
-            for point in np.asarray(reference_cell_topology("triangle").vertices)
-        )
-        identifiers = np.asarray(block.global_ids, dtype=np.int64)
-        exact_cells = charts.geometry.evaluate_exact(
-            charts.mesh, identifiers, tuple(reference_corners for _ in identifiers)
-        )
-        for identifier, exact_vertices in zip(identifiers, exact_cells, strict=True):
-            row = chart_row_by_cell[int(identifier)]
-            patch = int(charts.root_patches[row])
-            if patch not in query.patches:
-                continue
-            if any(
-                not isinstance(value, Fraction)
-                for vertex in exact_vertices
-                for value in vertex
-            ):
-                raise ValueError(
-                    "Exact CAD image overlap requires rational source vertices."
-                )
-            source_triangles.append(exact_vertices)
-            source_metadata.append((patch, charts.root_parameter_exact[row]))
     mesh = construction.mesh
     vertex_ids = np.asarray(mesh.vertex_global_ids, dtype=np.int64)
     output_faces = _layer_output_boundary_faces(mesh)
@@ -3509,6 +3548,67 @@ def _atlas_layer_boundary_witness(
                 )
             )
             target_keys.append(owner)
+    return targets, target_metadata, target_keys
+
+
+def _atlas_layer_boundary_witness(
+    source: sources_owner.NativeLayerCoreSource,
+    construction: layer_core_owner.layer_topology.LayerCoreConstruction,
+    query: MeshingDomainBoundarySource,
+    /,
+) -> SourceBoundaryFaceImageWitness:
+    """Overlay the retained full CAD atlas with the realized exterior boundary."""
+    from ...geometry._coplanar_overlap import (
+        CoplanarTrianglePiece,
+        exact_coplanar_triangle_partitions,
+    )
+    from ...geometry._planar_primitives import signed_area2
+
+    charts = source.source_boundary_charts
+    if charts is None or query.domain.domain_id != charts.domain.domain_id:
+        raise ValueError("Full layer boundary fidelity requires the original CAD atlas.")
+    charts.require_current()
+    charts.require_root(charts.mesh, charts.geometry)
+    charts.require_bound(charts.mesh, charts.geometry, charts.boundary_source)
+    if not set(query.patches) <= set(charts.boundary_source.patches):
+        raise ValueError("Layer boundary query exceeds the independently retained atlas.")
+    chart_row_by_cell = {
+        int(identifier): row for row, identifier in enumerate(charts.cell_global_ids)
+    }
+    source_triangles = []
+    source_metadata = []
+    for block in charts.mesh.blocks:
+        if block.cell_kind != "triangle":
+            raise ValueError(
+                "Full CAD boundary overlap requires triangular source charts."
+            )
+        reference_corners = tuple(
+            tuple(Fraction.from_float(float(value)) for value in point)
+            for point in np.asarray(reference_cell_topology("triangle").vertices)
+        )
+        identifiers = np.asarray(block.global_ids, dtype=np.int64)
+        exact_cells = charts.geometry.evaluate_exact(
+            charts.mesh, identifiers, tuple(reference_corners for _ in identifiers)
+        )
+        for identifier, exact_vertices in zip(identifiers, exact_cells, strict=True):
+            row = chart_row_by_cell[int(identifier)]
+            patch = int(charts.root_patches[row])
+            if patch not in query.patches:
+                continue
+            if any(
+                not isinstance(value, Fraction)
+                for vertex in exact_vertices
+                for value in vertex
+            ):
+                raise ValueError(
+                    "Exact CAD image overlap requires rational source vertices."
+                )
+            source_triangles.append(exact_vertices)
+            source_metadata.append((patch, charts.root_parameter_exact[row]))
+    mesh = construction.mesh
+    targets, target_metadata, target_keys = _atlas_target_triangles(
+        source, construction, query, charts
+    )
     source_groups: dict[tuple[str, tuple[str, ...]], list[int]] = {}
     target_groups: dict[tuple[str, tuple[str, ...]], list[int]] = {}
     for row, (patch, _) in enumerate(source_metadata):
@@ -3728,32 +3828,27 @@ def _require_mapped_cap_interface(
         )
 
 
-def _native_construction(
+type _LayerBoundaryWitness = SourceBoundaryChartWitness | SourceBoundaryFaceImageWitness
+
+
+def _layer_native_fidelity(
     source: sources_owner.NativeLayerCoreSource,
     specification: VolumeMeshingSpec,
-    coordinate_contract: SpatialCoordinateContract,
     construction: layer_core_owner.layer_topology.LayerCoreConstruction,
-    schedule: object,
-    curving_result: layer_curving_owner.LayerCurvingConstructionResult | None = None,
-    validated_embedding: ValidatedGlobalEmbedding | None = None,
+    primary_query: SourceBoundaryQuery,
+    fidelity_tolerance: float,
+    curving_result: layer_curving_owner.LayerCurvingConstructionResult | None,
     /,
-) -> construction_owner.NativeMeshConstruction:
-    """Lower complete route data to the canonical acceptance contract."""
-    size = specification.size_controls[0]
-    if not isinstance(size, sizing_owner.UniformSizeControl):
-        raise TypeError("Layer/core certification requires a uniform size control.")
-    if source.fidelity_source is None:
-        raise ValueError("Layer certification requires its retained source query.")
-    fidelity_tolerance = _layer_fidelity_budget(source, specification)
-    if fidelity_tolerance is None:
-        raise ValueError(
-            "Layer source fidelity lacks a declared bound or exact affine source theorem."
-        )
+) -> tuple[
+    _LayerBoundaryWitness,
+    source_fidelity_owner.ValidatedSourceFidelityWitness,
+    tuple[ScopedFidelityInput, ...],
+]:
+    """Issue primary, protected, wall and cap obligations in their admitted order."""
     if curving_result is None:
-        query = source.fidelity_source
-        if query is None:
-            raise ValueError("Layer chart witness requires its retained source query.")
-        fidelity_witness = _layer_boundary_chart_witness(source, construction, query)
+        fidelity_witness = _layer_boundary_chart_witness(
+            source, construction, primary_query
+        )
     else:
         if (
             curving_result.status is not layer_curving_owner.LayerCurvingStatus.CURVED
@@ -3774,10 +3869,10 @@ def _native_construction(
     validated_fidelity = source_fidelity_owner.validate_source_fidelity_witness(
         construction.mesh,
         construction.geometry,
-        source.fidelity_source,
+        primary_query,
         fidelity_witness,
     )
-    scoped_fidelity = tuple(
+    scoped_fidelity: tuple[ScopedFidelityInput, ...] = tuple(
         (
             query,
             _layer_boundary_chart_witness(source, construction, query),
@@ -3844,8 +3939,18 @@ def _native_construction(
     if source.cap_refinement == "conforming" and source.mapped_domain is None:
         cap_query, cap_witness = _staged_layer_cap_witness(source, construction)
         scoped_fidelity += ((cap_query, cap_witness, fidelity_tolerance),)
-    overlap_stencils = construction.overlap_source_stencils
-    column_certification = construction.layer_core_column_certification
+    return fidelity_witness, validated_fidelity, scoped_fidelity
+
+
+def _layer_native_root(
+    source: sources_owner.NativeLayerCoreSource,
+    specification: VolumeMeshingSpec,
+    construction: layer_core_owner.layer_topology.LayerCoreConstruction,
+    overlap_stencils: OverlapSourceStencils | None,
+    column_certification: RefinedColumnCertification | None,
+    /,
+) -> tuple[LayerCoreRootGeometry | None, ComputedLayerCoreRoot | None]:
+    """Bind conforming subdivision to its exact carrier and actual reference incidence."""
     layer_root_geometry = None
     computed_root = None
     if source.conforming_execution:
@@ -3904,78 +4009,22 @@ def _native_construction(
         raise ValueError(
             "Fixed-cap generation cannot publish conforming subdivision evidence."
         )
-    internal_token = None
-    internal_witness = None
-    if source.mapped_domain is not None:
-        from .._layer_core_facet_authority import issue_mapped_core_facet_witness
+    return layer_root_geometry, computed_root
 
-        internal = issue_mapped_core_facet_witness(
-            source,
-            construction.mesh,
-            construction.geometry,
-            layer_root_geometry,
-            computed_root=computed_root,
-        )
-        if internal is not None:
-            internal_query, internal_witness, internal_token = internal
-            scoped_fidelity += ((internal_query, internal_witness, fidelity_tolerance),)
-    validated_scoped = tuple(
-        internal_token
-        if internal_token is not None and witness is internal_witness
-        else source_fidelity_owner.validate_source_fidelity_witness(
-            construction.mesh, construction.geometry, query, witness
-        )
-        for query, witness, _ in scoped_fidelity
-    )
-    soft_feature_outcomes = []
-    for feature in specification.protected_features:
-        if feature.hard or feature.feature_kind not in (
-            FeatureKind.SURFACE,
-            FeatureKind.MATERIAL_INTERFACE,
-        ):
-            continue
-        query = _layer_feature_boundary_query(source, feature)
-        witness = _layer_boundary_chart_witness(source, construction, query)
-        certificate = source_fidelity_owner.certify_source_fidelity(
-            construction.mesh,
-            construction.geometry,
-            query,
-            tolerance=feature.maximum_deviation,
-            witness=witness,
-        )
-        deviation_upper = max(
-            certificate.mesh_to_source_upper,
-            certificate.source_to_mesh_upper,
-        )
-        warning = (
-            certificate.status != "certified"
-            or deviation_upper > feature.maximum_deviation
-        )
-        soft_feature_outcomes.append((feature, deviation_upper, warning))
-    certification = construction_owner.NativeCertificationRequest(
-        MeshCertificationSchedule("volume_layer"),
-        source.source_id,
-        source.source_revision,
-        domain=construction.domain,
-        cell_regions=mapped_core_owner._block_order_regions(
-            construction.mesh, construction.cell_regions
-        ),
-        fidelity_source=source.fidelity_source,
-        fidelity_tolerance=fidelity_tolerance,
-        scoped_fidelity=scoped_fidelity,
-        protected_features=specification.protected_features,
-        fidelity_witness=fidelity_witness,
-        maximum_normal_deviation=None,
-        feature_source=source,
-        # Acceptance reuses the proofs of layer cells (and, for an accepted
-        # CURVED result, of its certified map) whose exact maps are unchanged.
-        validity_parent=(source.layers.validity,)
-        + (
-            ()
-            if curving_result is None or curving_result.validity is None
-            else (curving_result.validity,)
-        ),
-    )
+
+def _layer_carrier_organization(
+    source: sources_owner.NativeLayerCoreSource,
+    specification: VolumeMeshingSpec,
+    construction: layer_core_owner.layer_topology.LayerCoreConstruction,
+    fidelity_witness: _LayerBoundaryWitness,
+    validated_fidelity: source_fidelity_owner.ValidatedSourceFidelityWitness,
+    scoped_fidelity: tuple[ScopedFidelityInput, ...],
+    validated_scoped: tuple[source_fidelity_owner.ValidatedSourceFidelityWitness, ...],
+    layer_root_geometry: LayerCoreRootGeometry | None,
+    computed_root: ComputedLayerCoreRoot | None,
+    /,
+) -> tuple[NativeLayerCoreCarrierWitness | None, tuple[GeometryAssociation, ...]]:
+    """Replay original source classification and composite regions for publication."""
     carrier_witness = None
     associations = construction.associations
     if specification.fill_strategy is VolumeFillStrategy.SIMPLEX and isinstance(
@@ -4066,13 +4115,21 @@ def _native_construction(
             ),
             region_table,
         )
-    organization = construction_owner.NativeMeshOrganization(
-        patches=construction.patches,
-        zones=construction.zones,
-        labels=construction.labels,
-        attributes=construction.attributes,
-        associations=associations,
-    )
+    return carrier_witness, associations
+
+
+def _layer_acceptance_stages(
+    source: sources_owner.NativeLayerCoreSource,
+    construction: layer_core_owner.layer_topology.LayerCoreConstruction,
+    schedule: object,
+    curving_result: layer_curving_owner.LayerCurvingConstructionResult | None,
+    /,
+) -> tuple[
+    tuple[MeshingStageReport, ...],
+    tuple[tuple[str, str, int, float], ...] | None,
+    LayerCurvingSourceEvidence | None,
+]:
+    """Append mapped quality and accepted high-order proof checkpoints."""
     stages = tuple(construction.core.stages)
     physical_quality = None
     if source.mapped_domain is not None and construction.polyhedral_core is None:
@@ -4170,6 +4227,136 @@ def _native_construction(
                 ),
             ),
         )
+    return stages, physical_quality, layer_curving_evidence
+
+
+def _native_construction(
+    source: sources_owner.NativeLayerCoreSource,
+    specification: VolumeMeshingSpec,
+    coordinate_contract: SpatialCoordinateContract,
+    construction: layer_core_owner.layer_topology.LayerCoreConstruction,
+    schedule: object,
+    curving_result: layer_curving_owner.LayerCurvingConstructionResult | None = None,
+    validated_embedding: ValidatedGlobalEmbedding | None = None,
+    /,
+) -> construction_owner.NativeMeshConstruction:
+    """Lower complete route data to the canonical acceptance contract."""
+    size = specification.size_controls[0]
+    if not isinstance(size, sizing_owner.UniformSizeControl):
+        raise TypeError("Layer/core certification requires a uniform size control.")
+    if source.fidelity_source is None:
+        raise ValueError("Layer certification requires its retained source query.")
+    fidelity_tolerance = _layer_fidelity_budget(source, specification)
+    if fidelity_tolerance is None:
+        raise ValueError(
+            "Layer source fidelity lacks a declared bound or exact affine source theorem."
+        )
+    fidelity_witness, validated_fidelity, scoped_fidelity = _layer_native_fidelity(
+        source,
+        specification,
+        construction,
+        source.fidelity_source,
+        fidelity_tolerance,
+        curving_result,
+    )
+    overlap_stencils = construction.overlap_source_stencils
+    column_certification = construction.layer_core_column_certification
+    layer_root_geometry, computed_root = _layer_native_root(
+        source, specification, construction, overlap_stencils, column_certification
+    )
+    internal_token = None
+    internal_witness = None
+    if source.mapped_domain is not None:
+        from .._layer_core_facet_authority import issue_mapped_core_facet_witness
+
+        internal = issue_mapped_core_facet_witness(
+            source,
+            construction.mesh,
+            construction.geometry,
+            layer_root_geometry,
+            computed_root=computed_root,
+        )
+        if internal is not None:
+            internal_query, internal_witness, internal_token = internal
+            scoped_fidelity += ((internal_query, internal_witness, fidelity_tolerance),)
+    validated_scoped = tuple(
+        internal_token
+        if internal_token is not None and witness is internal_witness
+        else source_fidelity_owner.validate_source_fidelity_witness(
+            construction.mesh, construction.geometry, query, witness
+        )
+        for query, witness, _ in scoped_fidelity
+    )
+    soft_feature_outcomes = []
+    for feature in specification.protected_features:
+        if feature.hard or feature.feature_kind not in (
+            FeatureKind.SURFACE,
+            FeatureKind.MATERIAL_INTERFACE,
+        ):
+            continue
+        query = _layer_feature_boundary_query(source, feature)
+        witness = _layer_boundary_chart_witness(source, construction, query)
+        certificate = source_fidelity_owner.certify_source_fidelity(
+            construction.mesh,
+            construction.geometry,
+            query,
+            tolerance=feature.maximum_deviation,
+            witness=witness,
+        )
+        deviation_upper = max(
+            certificate.mesh_to_source_upper,
+            certificate.source_to_mesh_upper,
+        )
+        warning = (
+            certificate.status != "certified"
+            or deviation_upper > feature.maximum_deviation
+        )
+        soft_feature_outcomes.append((feature, deviation_upper, warning))
+    certification = construction_owner.NativeCertificationRequest(
+        MeshCertificationSchedule("volume_layer"),
+        source.source_id,
+        source.source_revision,
+        domain=construction.domain,
+        cell_regions=mapped_core_owner._block_order_regions(
+            construction.mesh, construction.cell_regions
+        ),
+        fidelity_source=source.fidelity_source,
+        fidelity_tolerance=fidelity_tolerance,
+        scoped_fidelity=scoped_fidelity,
+        protected_features=specification.protected_features,
+        fidelity_witness=fidelity_witness,
+        maximum_normal_deviation=None,
+        feature_source=source,
+        # Acceptance reuses the proofs of layer cells (and, for an accepted
+        # CURVED result, of its certified map) whose exact maps are unchanged.
+        validity_parent=(source.layers.validity,)
+        + (
+            ()
+            if curving_result is None or curving_result.validity is None
+            else (curving_result.validity,)
+        ),
+    )
+    carrier_witness, associations = _layer_carrier_organization(
+        source,
+        specification,
+        construction,
+        fidelity_witness,
+        validated_fidelity,
+        scoped_fidelity,
+        validated_scoped,
+        layer_root_geometry,
+        computed_root,
+    )
+    organization = construction_owner.NativeMeshOrganization(
+        patches=construction.patches,
+        zones=construction.zones,
+        labels=construction.labels,
+        attributes=construction.attributes,
+        associations=associations,
+    )
+    stages, physical_quality, layer_curving_evidence = _layer_acceptance_stages(
+        source, construction, schedule, curving_result
+    )
     return construction_owner.NativeMeshConstruction(
         construction.mesh,
         coordinate_contract,

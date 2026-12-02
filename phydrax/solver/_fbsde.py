@@ -193,9 +193,8 @@ def solve_coupled_fbsde_explicit(
             raise ValueError("Wiener realization support does not match the time grid.")
         driver = realization
     increments = driver.increments(problem.times[:-1], problem.times[1:])
-    states = jnp.broadcast_to(
-        problem.initial_state,
-        (problem.num_paths, 1) + problem.state_shape,
+    initial = jnp.broadcast_to(
+        problem.initial_state, (problem.num_paths,) + problem.state_shape
     )
     valid = jnp.ones((problem.num_paths,), dtype=jnp.bool_)
 
@@ -217,12 +216,15 @@ def solve_coupled_fbsde_explicit(
         time_label=problem.time_label,
         state_label=problem.state_label,
     )
-    valid_nodes = [valid]
-    for step in range(problem.times.shape[0] - 1):
+    type Carry = tuple[Array, Array]
+
+    def advance(carry: Carry, step: Array) -> tuple[Carry, Carry]:
+        current, valid = carry
         time = problem.times[step]
-        current = states[:, -1]
         value_keys = jax.vmap(
-            lambda path: jax.random.fold_in(key, step * problem.num_paths + path)
+            lambda path: jax.random.fold_in(
+                key, (step * problem.num_paths).astype(jnp.uint32) + path
+            )
         )(jnp.arange(problem.num_paths, dtype=jnp.uint32))
         values = jax.vmap(
             lambda state, point_key: _predictor_value(
@@ -286,9 +288,19 @@ def solve_coupled_fbsde_explicit(
         valid = valid & step_valid
         valid_broadcast = valid.reshape(valid.shape + (1,) * len(problem.state_shape))
         next_state = jnp.where(valid_broadcast, next_state, current)
-        states = jnp.concatenate((states, next_state[:, None]), axis=1)
-        valid_nodes.append(valid)
-    path_valid = jnp.stack(valid_nodes, axis=1)
+        updated = (next_state, valid)
+        return updated, updated
+
+    first = advance((initial, valid), jnp.asarray(0, dtype=jnp.int32))[0]
+    _, (remaining, masks) = jax.lax.scan(
+        advance, first, jnp.arange(1, problem.times.size - 1, dtype=jnp.int32)
+    )
+    states = jnp.concatenate(
+        (initial[:, None], first[0][:, None], jnp.swapaxes(remaining, 0, 1)), axis=1
+    )
+    path_valid = jnp.concatenate(
+        (valid[:, None], first[1][:, None], jnp.swapaxes(masks, 0, 1)), axis=1
+    )
     paths = BSDEPathBatch(
         problem.times,
         states,

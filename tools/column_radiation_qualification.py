@@ -116,6 +116,53 @@ def main() -> None:
             }
         )
 
+    analytic_error, transparent_error, blackbody_error, composition = (
+        _verify_analytic_column_limits(budgets)
+    )
+    if max(budgets) > 1e-9:
+        raise RuntimeError("Unnormalized budget residual exceeds 1e-9 W/m².")
+    if min(row["max_scaled_derivative_error"] for row in epsilon_rows) > 2e-6:
+        raise RuntimeError(
+            "The derivative epsilon sweep did not converge to the native derivative."
+        )
+    print(
+        json.dumps(
+            {
+                "backend": jax.default_backend(),
+                "layers": args.layers,
+                "optical_reference_id": optics.reference_id,
+                "scope": "diffuse hemispheric SW scattering; gray LTE LW; no spectral or observational accuracy claim",
+                "control_names": [
+                    "vapor_mass_multiplier",
+                    "liquid_mass_multiplier",
+                    "surface_temperature_K",
+                    "longwave_absorption_scale",
+                    "shortwave_scattering_scale",
+                    "solar_down_W_m2",
+                ],
+                "observable_names": [
+                    "TOA_SW_up_W_m2",
+                    "TOA_LW_up_W_m2",
+                    "surface_heating_W_m2",
+                    "atmosphere_heating_W_m2",
+                ],
+                "baseline_observables_W_m2": np.asarray(observed(controls)).tolist(),
+                "native_derivative_W_m2_per_control_unit": derivative.tolist(),
+                "derivative_epsilon_sweep": epsilon_rows,
+                "scattering_slab_max_flux_error_W_m2": analytic_error,
+                "transparent_max_flux_error_W_m2": transparent_error,
+                "opaque_blackbody_flux_error_W_m2": blackbody_error,
+                "homogeneous_composition_flux_error_W_m2": composition,
+                "maximum_budget_residual_W_m2": max(budgets),
+            },
+            indent=2,
+        )
+    )
+
+
+def _verify_analytic_column_limits(
+    budgets: list[float],
+) -> tuple[float, float, float, dict[int, float]]:
     # Independent scalar slab solve through its 2x2 fundamental ODE solution.
     absorption, scattering, albedo = 0.23, 0.71, 0.27
     analytic_optics = ColumnOpticalProperties(
@@ -200,45 +247,7 @@ def main() -> None:
         > 1e-9
     ):
         raise RuntimeError("Analytic/composition flux discrepancy exceeds 1e-9 W/m².")
-    if max(budgets) > 1e-9:
-        raise RuntimeError("Unnormalized budget residual exceeds 1e-9 W/m².")
-    if min(row["max_scaled_derivative_error"] for row in epsilon_rows) > 2e-6:
-        raise RuntimeError(
-            "The derivative epsilon sweep did not converge to the native derivative."
-        )
-    print(
-        json.dumps(
-            {
-                "backend": jax.default_backend(),
-                "layers": args.layers,
-                "optical_reference_id": optics.reference_id,
-                "scope": "diffuse hemispheric SW scattering; gray LTE LW; no spectral or observational accuracy claim",
-                "control_names": [
-                    "vapor_mass_multiplier",
-                    "liquid_mass_multiplier",
-                    "surface_temperature_K",
-                    "longwave_absorption_scale",
-                    "shortwave_scattering_scale",
-                    "solar_down_W_m2",
-                ],
-                "observable_names": [
-                    "TOA_SW_up_W_m2",
-                    "TOA_LW_up_W_m2",
-                    "surface_heating_W_m2",
-                    "atmosphere_heating_W_m2",
-                ],
-                "baseline_observables_W_m2": np.asarray(observed(controls)).tolist(),
-                "native_derivative_W_m2_per_control_unit": derivative.tolist(),
-                "derivative_epsilon_sweep": epsilon_rows,
-                "scattering_slab_max_flux_error_W_m2": analytic_error,
-                "transparent_max_flux_error_W_m2": transparent_error,
-                "opaque_blackbody_flux_error_W_m2": blackbody_error,
-                "homogeneous_composition_flux_error_W_m2": composition,
-                "maximum_budget_residual_W_m2": max(budgets),
-            },
-            indent=2,
-        )
-    )
+    return analytic_error, transparent_error, blackbody_error, composition
 
 
 if __name__ == "__main__":

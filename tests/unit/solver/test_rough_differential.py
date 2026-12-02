@@ -17,7 +17,7 @@ def _linear_problem(rate: Any) -> Any:
     )
 
 
-def test_rough_differential_scenario_1() -> None:
+def test_piecewise_linear_lift_and_coarsening_satisfy_chens_identity() -> None:
     times = jnp.linspace(0.0, 1.0, 5)
     values = jnp.asarray([[0.0, 0.0], [0.3, -0.2], [0.1, 0.4], [0.8, 0.5], [0.7, 1.0]])
     rough_path = phx.stochastic.GeometricRoughPath.from_values(times, values)
@@ -38,6 +38,9 @@ def test_rough_differential_scenario_1() -> None:
         "...i,...j->...ij", coarse.first_level, coarse.first_level
     )
     assert jnp.allclose(symmetric, expected)
+
+
+def test_davie_step_uses_second_level_factor_jvp_and_improves_smooth_path_error() -> None:
     rate = 0.8
     one_step_path = phx.stochastic.GeometricRoughPath.from_values(
         jnp.asarray([0.0, 0.3]),
@@ -77,6 +80,9 @@ def test_rough_differential_scenario_1() -> None:
     assert davie.solver_id == "rough-solver:davie"
     assert euler.solver_id != davie.solver_id
     assert euler.state_geometry_id == "state-geometry:euclidean"
+
+
+def test_davie_transports_unequal_quaternion_tangent_spaces() -> None:
     geometry = phx.metrix.ScalarFirstQuaternionStateGeometry()
     base = jnp.asarray([1.0, 0.0, 0.0, 0.0])
     angular_velocity = jnp.asarray([0.2, -0.1, 0.3])
@@ -100,6 +106,9 @@ def test_rough_differential_scenario_1() -> None:
     expected = geometry.retract(base, 0.4 * angular_velocity)
     assert jnp.allclose(solution.states[-1], expected, atol=2e-7)
     assert bool(geometry.contains(solution.states[-1]))
+
+
+def test_fractional_gaussian_rough_dynamics_track_linear_geometric_solution() -> None:
     process = phx.stochastic.FractionalGaussianProcess(
         0.7,
         0.4,
@@ -142,7 +151,7 @@ def test_rough_differential_scenario_1() -> None:
     )
 
 
-def test_rough_differential_scenario_2() -> None:
+def test_step_two_fractional_solver_rejects_hurst_requiring_level_three() -> None:
     process = phx.stochastic.FractionalGaussianProcess(0.3, 0.2)
     realization = phx.stochastic.FractionalGaussianRealization(
         process,
@@ -156,6 +165,9 @@ def test_rough_differential_scenario_2() -> None:
             _linear_problem(0.5),
             rough_path,
         )
+
+
+def test_rough_euler_retracts_quaternion_physical_tangent_steps() -> None:
     geometry = phx.metrix.ScalarFirstQuaternionStateGeometry()
     base = jnp.asarray([1.0, 0.0, 0.0, 0.0])
     angular_velocity = jnp.asarray([0.2, -0.1, 0.3])
@@ -182,6 +194,9 @@ def test_rough_differential_scenario_2() -> None:
     assert problem.tangent_shape == (3,)
     assert jnp.allclose(solution.states[-1], expected, atol=2e-7)
     assert bool(geometry.contains(solution.states[-1]))
+
+
+def test_rough_problem_rejects_point_shape_for_quaternion_tangent_field() -> None:
     geometry = phx.metrix.ScalarFirstQuaternionStateGeometry()
     with pytest.raises(ValueError, match="physical tangent shape"):
         phx.solver.RoughDifferentialProblem(

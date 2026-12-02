@@ -85,7 +85,7 @@ def _broken_problem(patches: int = 2) -> Any:
     return problem
 
 
-def test_functional_decomposition_advanced_scenario_1() -> None:
+def test_pou_colored_block_schedule_respects_fixed_patch_state() -> None:
     problem = _pou_problem()
     first, second = problem.cover.patch_ids
     prepared = phx.solver.prepare_functional_decomposition(
@@ -111,6 +111,9 @@ def test_functional_decomposition_advanced_scenario_1() -> None:
     assert float(result.family.field(second).func.value) == -1.0
     assert result.state.local_steps == (2, 0)
     assert result.state.kernel_states[1] is None
+
+
+def test_relaxed_schwarz_owns_fixed_trace_state_and_reduces_defect() -> None:
     problem = _broken_problem()
     prepared = phx.solver.prepare_functional_decomposition(
         problem,
@@ -141,6 +144,9 @@ def test_functional_decomposition_advanced_scenario_1() -> None:
     assert result.state.trace_state.sweep == 3
     assert result.state.trace_state.maximum_defect < initial.maximum_defect
     assert result.state.local_steps == (3, 3)
+
+
+def test_mortar_nitsche_and_augmented_interface_terms_are_physical() -> None:
     problem = _broken_problem()
     family = problem.family
     pairing = family.cover.pairings[0]
@@ -217,7 +223,7 @@ def test_point_interface_mortar_preserves_vector_value_axes_without_sample_axis(
     assert eqx.filter_jit(term.loss)(family.solver_functions()) == pytest.approx(25.0)
 
 
-def test_functional_decomposition_advanced_scenario_2() -> None:
+def test_dense_local_curvature_uses_phydrax_linear_solve() -> None:
     domain = phx.domain.Interval1d(0.0, 1.0)
     solver = phx.solver.FunctionalSolver(
         functions={"u": domain.Parameter(1.0)},
@@ -242,6 +248,9 @@ def test_functional_decomposition_advanced_scenario_2() -> None:
     assert result.accepted
     assert abs(float(result.functions["u"].func())) < 1.0e-4
     assert result.approximation == "exact-local-dense-hessian"
+
+
+def test_local_test_space_applies_discrete_riesz_geometry() -> None:
     domain = phx.domain.Interval1d(0.0, 1.0)
     coordinates = jnp.linspace(0.0, 1.0, 9)
     points = domain.component().points({"x": coordinates[:, None]})
@@ -260,6 +269,9 @@ def test_functional_decomposition_advanced_scenario_2() -> None:
     np.testing.assert_allclose(term.loss({"u": domain.Parameter(1.0)}), 1.0)
     assert test_space.evidence.verified
     assert not test_space.evidence.orthonormal
+
+
+def test_local_kfac_and_matrix_free_gauss_newton_curvature_routes() -> None:
     domain = phx.domain.Interval1d(0.0, 1.0)
     cover = phx.domain.cartesian_subdomain_cover(domain, "x", 2)
     local = {}
@@ -329,6 +341,9 @@ def test_functional_decomposition_advanced_scenario_2() -> None:
     assert matrix_free.matrix_free
     assert matrix_free.accepted
     assert matrix_free.final_loss < matrix_free.initial_loss
+
+
+def test_arbitrary_hierarchy_trains_ordered_nonlinear_corrections() -> None:
     domain = phx.domain.Interval1d(0.0, 1.0)
     base_term = _fixed_penalty(
         phx.conditions.Residual("u", domain.component(), lambda value: value)
@@ -459,7 +474,7 @@ def test_deployment_rejects_replaced_fields_with_consistent_file_checksum(
         phx.solver.load_decomposition_artifact(destination, original)
 
 
-def test_functional_decomposition_advanced_scenario_3() -> None:
+def test_generalized_trace_aitken_and_bounded_asynchronous_schedule() -> None:
     problem = _broken_problem()
     prepared = phx.solver.prepare_functional_decomposition(
         problem,
@@ -505,6 +520,9 @@ def test_functional_decomposition_advanced_scenario_3() -> None:
     assert float(omega) == 1.0
     assert asynchronous.state.patch_revisions == (2, 2)
     assert asynchronous.state.maximum_observed_staleness == 1
+
+
+def test_cycle_orders_and_real_device_collectives() -> None:
     assert phx.solver.FunctionalCyclePlan(1, (1, 1), kind="v").order(2) == (
         (0, True),
         (1, True),

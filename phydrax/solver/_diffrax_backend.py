@@ -29,6 +29,7 @@ from .._iteration import (
     IterationPhase,
     IterationPlan,
     IterationRecord,
+    IterationRuntimeState,
     update_iteration,
 )
 from .._strict import StrictModule
@@ -170,7 +171,10 @@ class _VectorizedDenseInterpolation(StrictModule):
         values = self.state_adapter.unpack_values(values, 2)
         if self.state_adapter.tree_mode:
             coordinates = self.state_adapter.coordinates
-            assert coordinates is not None
+            if coordinates is None:
+                raise RuntimeError(
+                    "Packed Diffrax PyTree state requires a coordinate map."
+                )
             source_specs = coordinates.source_space.structure()
             reshaped = jax.tree.map(
                 lambda value, spec: value.reshape(
@@ -279,10 +283,9 @@ def _combined_diffusion(
                 output_shape=tangent_shape,
             )
 
-        if problem.noise_layout is None:
-            raise RuntimeError("Structured Wiener terms require a noise layout.")
         noise_layout = problem.noise_layout
-        assert noise_layout is not None
+        if noise_layout is None:
+            raise RuntimeError("Structured Wiener terms require a noise layout.")
         coefficients = tuple(
             term.coefficient_operator(
                 time,
@@ -650,16 +653,16 @@ def _resolved_solver(
         return solver
     if isinstance(problem, SplitDifferentialProblem):
         return dfx.KenCarp4(root_finder=optx.Newton(rtol=1e-8, atol=1e-10))
-    if _requires_geometric_solver(problem):
-        assert problem.state_geometry is not None
+    geometry = problem.state_geometry
+    if geometry is not None and _requires_geometric_solver(problem):
         if problem.stochastic:
             if problem.interpretation == "ito":
                 raise ValueError(
                     "Intrinsic Itô geometry is not implemented; state geometry "
                     "supports explicit Stratonovich dynamics only."
                 )
-            return SRKMK(problem.state_geometry)
-        return RKMK(problem.state_geometry)
+            return SRKMK(geometry)
+        return RKMK(geometry)
     if not problem.stochastic:
         return dfx.Tsit5()
     if problem.interpretation == "ito":
@@ -834,7 +837,10 @@ def _native_solution(
         if realization is not None or path_key is not None or path_sign is not None:
             raise ValueError("Split differential problems do not accept Wiener paths.")
         lowered = lower_deterministic_problem(problem)
-        assert lowered.implicit_rhs is not None
+        if lowered.implicit_rhs is None:
+            raise RuntimeError(
+                "Split Diffrax lowering must provide an implicit vector field."
+            )
         terms = dfx.MultiTerm(
             dfx.ODETerm(_vector_field(lowered.explicit_rhs, state_adapter, None, None)),
             dfx.ODETerm(_vector_field(lowered.implicit_rhs, state_adapter, None, None)),
@@ -1066,8 +1072,12 @@ def _attach_diffrax_iteration(
         ),
     )
     state = initialize_iteration(iteration, initial)
-    if iteration.granularity == "output":
-        for index in range(solution.times.shape[-1]):
+    output_count = solution.times.shape[-1]
+    if iteration.granularity == "output" and output_count:
+
+        def update_output(
+            index: int | Array, carry: IterationRuntimeState
+        ) -> IterationRuntimeState:
             valid = solution.valid[..., index]
             record = IterationRecord(
                 IterationCoordinates(
@@ -1086,7 +1096,13 @@ def _attach_diffrax_iteration(
                     jnp.broadcast_to(solution.event_terminated, sample_shape),
                 ),
             )
-            state = update_iteration(iteration, state, record, allow_stop=False)
+            return update_iteration(iteration, carry, record, allow_stop=False)
+
+        # The initial problem clock may promote to the saved-output clock dtype
+        # on the first commit; subsequent commits retain that carry dtype.
+        state = update_output(0, state)
+        if output_count > 1:
+            state = jax.lax.fori_loop(1, output_count, update_output, state)
     final_valid = solution.terminal_valid
     terminal_successful = solution.backend_successful & final_valid
     terminal_status = jnp.where(terminal_successful, 0, 1).astype(jnp.int32)

@@ -116,7 +116,7 @@ def _three_step_problem() -> Any:
     )
 
 
-def test_state_space_particle_scenario_1() -> None:
+def test_resampling_utilities_are_fixed_size_bounded_and_weighted() -> None:
     log_weights = jnp.log(jnp.asarray([0.8, 0.15, 0.05]))
     for method in ("systematic", "stratified", "multinomial", "residual"):
         indices = phx.uq.resample_indices(jr.key(2), log_weights, method=method)
@@ -136,6 +136,9 @@ def test_state_space_particle_scenario_1() -> None:
     assert jnp.allclose(phx.uq.effective_sample_size(jnp.zeros(8)), 8.0)
     with pytest.raises(ValueError, match="degenerate"):
         phx.uq.resample_indices(jr.key(0), jnp.full((3,), -jnp.inf))
+
+
+def test_bootstrap_filter_matches_linear_gaussian_marginals() -> None:
     problem = _problem()
     kalman = phx.uq.kalman_filter(problem)
     particles = phx.uq.bootstrap_particle_filter(
@@ -154,6 +157,9 @@ def test_state_space_particle_scenario_1() -> None:
         atol=0.2,
     )
     assert phx.uq.particle_filter_diagnostics(particles).passed
+
+
+def test_particle_and_ensemble_filters_skip_zero_duration_transition() -> None:
     problem = _zero_duration_problem()
     particle = phx.uq.bootstrap_particle_filter(
         jr.key(11),
@@ -181,6 +187,9 @@ def test_state_space_particle_scenario_1() -> None:
         ensemble.forecast_ensembles[0],
         initial_ensemble.ensemble,
     )
+
+
+def test_particle_filter_reports_all_invalid_likelihoods() -> None:
     base = _problem()
     invalid_observation = phx.stochastic.CallableObservationModel(
         lambda state, time, context: jnp.zeros((1,)),
@@ -210,6 +219,9 @@ def test_state_space_particle_scenario_1() -> None:
         phx.uq.bootstrap_particle_filter(
             jr.key(17), problem, num_particles=16, raise_on_failure=True
         )
+
+
+def test_particle_posterior_measure_matches_weighted_filtering_marginals() -> None:
     result = phx.uq.bootstrap_particle_filter(
         jr.key(18),
         _problem(),
@@ -235,6 +247,9 @@ def test_state_space_particle_scenario_1() -> None:
         estimate.diagnostics.ancestry_ids,
         result.ancestor_indices,
     )
+
+
+def test_particle_posterior_measure_masks_failed_filtering_steps() -> None:
     base = _problem()
     invalid_observation = phx.stochastic.CallableObservationModel(
         lambda state, time, context: jnp.zeros((1,)),
@@ -319,7 +334,7 @@ def test_bootstrap_filter_propagates_sampled_inputs_without_changing_noise_strea
     )
 
 
-def test_state_space_particle_scenario_2() -> None:
+def test_genealogy_backward_smoothing_and_predictive_conversion() -> None:
     result = phx.uq.bootstrap_particle_filter(
         jr.key(11),
         _problem(),
@@ -340,6 +355,9 @@ def test_state_space_particle_scenario_2() -> None:
     assert result.ancestor_indices.shape == (2, 64)
     assert predictive.samples.data.shape == (2, 64, 1)
     assert predictive.sample_axes[0].source == "process"
+
+
+def test_replay_is_exact_and_schedule_extension_preserves_prefix() -> None:
     short = phx.uq.bootstrap_particle_filter(
         jr.key(15), _problem(), num_particles=32, resampling_policy="always"
     )

@@ -116,7 +116,7 @@ class MonomialScalarLatentModel(_AbstractBaseModel):
         return jnp.asarray([x**self.power], dtype="float64")
 
 
-def test_blockwise_latent_contraction_scenario_1() -> None:
+def test_domain_model_blockwise_pointsbatch_singleton_blocks() -> None:
     domain = Interval1d(0.0, 1.0) @ TimeInterval(0.0, 1.0)
     model = LatentContractionModel(
         latent_size=2,
@@ -143,6 +143,9 @@ def test_blockwise_latent_contraction_scenario_1() -> None:
     t_vals = jnp.asarray(batch.points["t"].data)
     expected = x_vals[:, None] * t_vals[None, :] + 1.0
     assert jnp.allclose(jnp.asarray(out.data), expected)
+
+
+def test_domain_model_warns_on_blockwise_fallback_for_paired_blocks() -> None:
     domain = Interval1d(0.0, 1.0) @ TimeInterval(0.0, 1.0)
     model = LatentContractionModel(
         latent_size=2,
@@ -164,6 +167,9 @@ def test_blockwise_latent_contraction_scenario_1() -> None:
     t_vals = jnp.asarray(batch.points["t"].data)
     expected = x_vals * t_vals + 1.0
     assert jnp.allclose(jnp.asarray(out.data), expected)
+
+
+def test_latent_derivative_path_matches_exact_values() -> None:
     domain = Interval1d(0.0, 1.0) @ TimeInterval(0.0, 1.0)
     model = LatentContractionModel(
         latent_size=1,
@@ -214,6 +220,9 @@ def test_blockwise_latent_contraction_scenario_1() -> None:
     assert jnp.allclose(jnp.asarray(out_dt_partial.data), expected_dt_partial, atol=1e-6)
     assert jnp.allclose(jnp.asarray(out_dxx.data), expected_dxx, atol=1e-6)
     assert jnp.allclose(jnp.asarray(out_lap.data), expected_lap, atol=1e-6)
+
+
+def test_latent_derivative_path_flat_topology_matches_exact_values() -> None:
     domain = Interval1d(0.0, 1.0) @ TimeInterval(0.0, 1.0)
     model = LatentContractionModel(
         latent_size=1,
@@ -242,6 +251,9 @@ def test_blockwise_latent_contraction_scenario_1() -> None:
         expected_dt_tx, out_dt, t_axis=t_axis, x_axis=x_axis
     )
     assert jnp.allclose(jnp.asarray(out_dt.data), expected_dt, atol=1e-6)
+
+
+def test_latent_derivative_path_ignores_iter_kwarg() -> None:
     domain = Interval1d(0.0, 1.0) @ TimeInterval(0.0, 1.0)
     model = LatentContractionModel(
         latent_size=1,
@@ -266,6 +278,9 @@ def test_blockwise_latent_contraction_scenario_1() -> None:
     assert not fallback_msgs
     expected = (0.5**2) * (6.0 * 0.25)
     assert jnp.allclose(jnp.asarray(out), expected, atol=1e-6)
+
+
+def test_enforced_dirichlet_preserves_latent_derivative_fast_path() -> None:
     domain = Interval1d(0.0, 1.0) @ TimeInterval(0.0, 1.0)
     model = LatentContractionModel(
         latent_size=1,
@@ -410,7 +425,7 @@ def test_binary_expression_derivative_hook_composes() -> None:
     assert jnp.allclose(out, expected, atol=1e-6)
 
 
-def test_blockwise_latent_contraction_scenario_2() -> None:
+def test_boundary_gate_style_blend_preserves_hook() -> None:
     domain = Interval1d(0.0, 1.0) @ TimeInterval(0.0, 1.0)
     model = LatentContractionModel(
         latent_size=1,
@@ -429,6 +444,9 @@ def test_blockwise_latent_contraction_scenario_2() -> None:
     du_dt = dt_n(blended, var="t", order=1, backend="ad")
     out = jnp.asarray(du_dt.func(jnp.asarray([0.2], dtype="float64"), 0.4))
     assert out.shape == ()
+
+
+def test_reduced_blockwise_layout_refuses_pointwise_evaluation() -> None:
     domain, _, _, _ = _cube_batch()
     u = domain.Model("a", "b", binding=_blockwise(output_layout="dependency_subset"))(
         lambda x: jnp.sum(x[0]) + jnp.sum(x[1])

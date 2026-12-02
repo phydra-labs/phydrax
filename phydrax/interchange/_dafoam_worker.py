@@ -13,12 +13,16 @@ import hashlib
 import importlib.metadata
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
 
 if TYPE_CHECKING:
     import numpy as np
+    import openmdao.api as om
+    from dafoam import PYDAFOAM
+    from dafoam.mphys.mphys_dafoam import DAFoamSolver
 
 
 def _fingerprint(value: object) -> str:
@@ -188,98 +192,104 @@ def main() -> None:
                 else:
                     result["functions"] = functions
                     if request["total_adjoint"]:
-                        for name in functions:
-                            failure = ""
-                            totals = None
-                            try:
-                                # One output at a time binds each convergence record to its
-                                # exact adjoint. There is no intervening nonlinear solve.
-                                totals = problem.compute_totals(
-                                    of=[name], wrt=list(design), return_format="flat_dict"
-                                )
-                            except om.AnalysisError as error:
-                                failure = str(error)
-                            unchanged = (
-                                _array_hash(solver.getStates()) == result["state_sha256"]
-                                and mesh_hash() == result["mesh_sha256"]
-                                and all(
-                                    np.array_equal(problem.get_val(key), values)
-                                    for key, values in design.items()
-                                )
-                            )
-                            if not unchanged:
-                                failure = (
-                                    failure
-                                    or "State, mesh or design changed during total-adjoint evaluation."
-                                )
-                            ksp = solver.ksp
-                            reason = (
-                                int(ksp.getConvergedReason()) if ksp is not None else 0
-                            )
-                            residual = (
-                                float(ksp.getResidualNorm()) if ksp is not None else None
-                            )
-                            iterations = (
-                                int(ksp.getIterationNumber()) if ksp is not None else 0
-                            )
-                            if (
-                                reason <= 0
-                                or residual is None
-                                or not np.isfinite(residual)
-                            ):
-                                failure = (
-                                    failure
-                                    or "PETSc did not report a converged finite adjoint solve."
-                                )
-                            if totals is None:
-                                failure = (
-                                    failure or "Native total derivative was not returned."
-                                )
-                            elif not all(np.isfinite(v).all() for v in totals.values()):
-                                failure = failure or "Nonfinite native total derivative."
-                            adjoint = solver.vec2Array(state_component.psi)
-                            if not np.isfinite(adjoint).all():
-                                failure = failure or "Nonfinite native adjoint vector."
-                            result["adjoints"].append(
-                                {
-                                    "function": name,
-                                    "accepted": not failure,
-                                    "state_sha256": result["state_sha256"],
-                                    "mesh_sha256": result["mesh_sha256"],
-                                    "design_sha256": design_sha,
-                                    "adjoint_sha256": _array_hash(adjoint),
-                                    "linear_iterations": iterations,
-                                    "linear_residual_norm": residual
-                                    if residual is not None and np.isfinite(residual)
-                                    else None,
-                                    "petsc_converged_reason": reason,
-                                    "failure_reason": failure,
-                                }
-                            )
-                            if failure:
-                                result["failure_reason"] = failure
-                                result["total_derivatives"] = []
-                                break
-                            # A missing total always records a failure and breaks above.
-                            if not (totals is not None):
-                                raise RuntimeError(
-                                    "Internal invariant failed: totals is not None."
-                                )
-                            for variable in design:
-                                result["total_derivatives"].append(
-                                    {
-                                        "function": name,
-                                        "design_variable": variable,
-                                        "values": totals[name, variable]
-                                        .reshape(-1)
-                                        .tolist(),
-                                    }
-                                )
+                        _evaluate_total_adjoints(
+                            problem,
+                            solver,
+                            state_component,
+                            functions,
+                            design,
+                            design_sha,
+                            mesh_hash,
+                            result,
+                        )
         problem.cleanup()
     _verify_runtime(runtime)
     Path("aerodynamic-result.json").write_text(
         json.dumps(result, allow_nan=False, separators=(",", ":"))
     )
+
+
+def _evaluate_total_adjoints(
+    problem: om.Problem,
+    solver: PYDAFOAM,
+    state_component: DAFoamSolver,
+    functions: dict[str, float],
+    design: dict[str, np.ndarray],
+    design_sha: str,
+    mesh_hash: Callable[[], str],
+    result: dict[str, Any],
+) -> None:
+    import numpy as np
+    import openmdao.api as om
+
+    for name in functions:
+        failure = ""
+        totals = None
+        try:
+            # One output at a time binds each convergence record to its
+            # exact adjoint. There is no intervening nonlinear solve.
+            totals = problem.compute_totals(
+                of=[name], wrt=list(design), return_format="flat_dict"
+            )
+        except om.AnalysisError as error:
+            failure = str(error)
+        unchanged = (
+            _array_hash(solver.getStates()) == result["state_sha256"]
+            and mesh_hash() == result["mesh_sha256"]
+            and all(
+                np.array_equal(problem.get_val(key), values)
+                for key, values in design.items()
+            )
+        )
+        if not unchanged:
+            failure = (
+                failure
+                or "State, mesh or design changed during total-adjoint evaluation."
+            )
+        ksp = solver.ksp
+        reason = int(ksp.getConvergedReason()) if ksp is not None else 0
+        residual = float(ksp.getResidualNorm()) if ksp is not None else None
+        iterations = int(ksp.getIterationNumber()) if ksp is not None else 0
+        if reason <= 0 or residual is None or not np.isfinite(residual):
+            failure = failure or "PETSc did not report a converged finite adjoint solve."
+        if totals is None:
+            failure = failure or "Native total derivative was not returned."
+        elif not all(np.isfinite(v).all() for v in totals.values()):
+            failure = failure or "Nonfinite native total derivative."
+        adjoint = solver.vec2Array(state_component.psi)
+        if not np.isfinite(adjoint).all():
+            failure = failure or "Nonfinite native adjoint vector."
+        result["adjoints"].append(
+            {
+                "function": name,
+                "accepted": not failure,
+                "state_sha256": result["state_sha256"],
+                "mesh_sha256": result["mesh_sha256"],
+                "design_sha256": design_sha,
+                "adjoint_sha256": _array_hash(adjoint),
+                "linear_iterations": iterations,
+                "linear_residual_norm": residual
+                if residual is not None and np.isfinite(residual)
+                else None,
+                "petsc_converged_reason": reason,
+                "failure_reason": failure,
+            }
+        )
+        if failure:
+            result["failure_reason"] = failure
+            result["total_derivatives"] = []
+            break
+        # A missing total always records a failure and breaks above.
+        if not (totals is not None):
+            raise RuntimeError("Internal invariant failed: totals is not None.")
+        for variable in design:
+            result["total_derivatives"].append(
+                {
+                    "function": name,
+                    "design_variable": variable,
+                    "values": totals[name, variable].reshape(-1).tolist(),
+                }
+            )
 
 
 if __name__ == "__main__":

@@ -140,7 +140,7 @@ def _cube(value: Any, *, scale: Any = 1.0) -> Any:
 _module_lambda = lambda value: value
 
 
-def test_identity_scenario_1() -> None:
+def test_plain_function_payload_is_content_addressed() -> None:
     payload = callable_payload(_square)
 
     assert callable_payload(_square) == payload
@@ -153,6 +153,9 @@ def test_identity_scenario_1() -> None:
         nested["semantic_content_id"]
         != (strict_module_payload(_ActivatedCallable(_cube))["semantic_content_id"])
     )
+
+
+def test_functions_reading_global_arrays_are_opaque() -> None:
     for reader in (_weighted, _offset, _calls_weighted):
         with pytest.raises(TypeError, match="explicit semantic_id and numeric_id"):
             callable_payload(reader)
@@ -160,6 +163,9 @@ def test_identity_scenario_1() -> None:
             strict_module_payload(_ActivatedCallable(reader))
         payload = callable_payload(reader, semantic_id="law", numeric_id="weights")
         assert payload["numeric_content_id"] == "weights"
+
+
+def test_distinct_lambdas_never_share_an_identity() -> None:
     first = lambda value: value + 1.0
     second = lambda value: value + 2.0
 
@@ -206,7 +212,7 @@ def test_plain_function_identity_follows_scalar_global_values(monkeypatch: Any) 
     )
 
 
-def test_identity_scenario_2() -> None:
+def test_opaque_callables_without_ids_are_refused() -> None:
     opaque_callables = (
         functools.partial(_square, scale=2.0),
         _AffineCallable([1.0]).__call__,
@@ -218,6 +224,9 @@ def test_identity_scenario_2() -> None:
             callable_payload(opaque)
     with pytest.raises(TypeError, match="explicit semantic_id and numeric_id"):
         callable_payload(_square, semantic_id="square-law")
+
+
+def test_strict_module_payload_separates_semantics_from_numeric_realization() -> None:
     first = _AffineCallable([1.0, 2.0])
     second = _AffineCallable([3.0, 4.0])
 
@@ -238,6 +247,9 @@ def test_identity_scenario_2() -> None:
     assert first_revision.semantic_id == second_revision.semantic_id
     assert first_revision.content_id != second_revision.content_id
     assert first_revision.revision_id != second_revision.revision_id
+
+
+def test_semantic_content_and_resource_identity_are_independent() -> None:
     content = {"law": "linear-elastic", "state_space": "cartesian"}
     first = SemanticProvenance(content, resource_ids={"mesh": "mesh-a"})
     second = SemanticProvenance(content, resource_ids={"mesh": "mesh-b"})
@@ -267,7 +279,7 @@ def test_semantic_provenance_mapping_premises_preserve_identity(
     assert restored.matches_content_fields(fields) is expected
 
 
-def test_identity_scenario_3() -> None:
+def test_executable_signature_rejects_numeric_array_values() -> None:
     with pytest.raises(TypeError, match="integer sequences"):
         ExecutableSignature(shapes={"state": jnp.asarray([2])})
     with pytest.raises(TypeError, match="not arrays"):
@@ -276,6 +288,9 @@ def test_identity_scenario_3() -> None:
         ExecutableSignature(algorithm_facts={"coefficients": jnp.asarray([1.0, 2.0])})
     with pytest.raises(TypeError, match="cannot contain a numeric array"):
         ExecutableSignature(backend_facts={"device_state": jnp.asarray(1)})
+
+
+def test_pool_signature_delegates_to_the_generic_executable_signature() -> None:
     pool = PoolExecutionSignature(
         topology_id="pool-topology",
         method_id="pool-method",
@@ -294,6 +309,9 @@ def test_identity_scenario_3() -> None:
 
     assert pool.signature_id == generic.signature_id
     assert pool.executable_signature.signature_id == generic.signature_id
+
+
+def test_artifact_binding_identity_binds_all_three_identities() -> None:
     semantic = SemanticProvenance({"kind": "affine-response"})
     revision = NumericRevision(semantic, {"weight": jnp.asarray([1.0, 2.0])})
     signature = ExecutableSignature(shapes={"weight": (2,)})

@@ -351,7 +351,7 @@ def _evaluate_event(
     return candidate, evaluation
 
 
-def test_vertex_tissue_workflow_scenario_1() -> None:
+def test_t1_commits_only_a_four_cell_neighbor_exchange() -> None:
     source_plan, source_positions = _t1_plan(exchanged=False)
     target_plan, target_positions = _t1_plan(exchanged=True)
     source = source_plan.prepare(source_positions)
@@ -370,6 +370,9 @@ def test_vertex_tissue_workflow_scenario_1() -> None:
     assert result.committed
     assert result.prepared.prepared_id != source.prepared_id
     assert jnp.array_equal(result.state.cell_fields, state.cell_fields)
+
+
+def test_t3_commits_a_vertex_edge_rearrangement_but_is_not_mislabeled_t1() -> None:
     source = _two_triangle_plan().prepare(_SQUARE)
     state = source.initialize_state(jnp.asarray(((4.0,), (6.0,))))
     target = _two_triangle_plan(flipped=True)
@@ -387,6 +390,9 @@ def test_vertex_tissue_workflow_scenario_1() -> None:
     assert not commit_vertex_tissue_topology(
         source, state, t1_candidate, t1_evaluation
     ).committed
+
+
+def test_t3_rejects_identifier_only_relabeling() -> None:
     source = _two_triangle_plan().prepare(_SQUARE)
     state = source.initialize_state(jnp.asarray(((4.0,), (6.0,))))
     plan = source.plan
@@ -419,6 +425,9 @@ def test_vertex_tissue_workflow_scenario_1() -> None:
     assert not commit_vertex_tissue_topology(
         source, state, candidate, evaluation
     ).committed
+
+
+def test_candidate_is_bound_to_exact_source_state_and_commit_epoch() -> None:
     source_plan = _two_triangle_plan()
     source = source_plan.prepare(_SQUARE)
     state = source.initialize_state(jnp.asarray(((4.0,), (6.0,))))
@@ -455,7 +464,7 @@ def test_vertex_tissue_workflow_scenario_1() -> None:
     assert other_result.prepared.prepared_id == other_epoch.prepared_id
 
 
-def test_vertex_tissue_workflow_scenario_2() -> None:
+def test_vertex_tissue_merge_transfers_cell_field_and_preserves_identity() -> None:
     for kind in (
         VertexTissueEventKind.T2,
         VertexTissueEventKind.EXTRUSION,
@@ -481,6 +490,9 @@ def test_vertex_tissue_workflow_scenario_2() -> None:
         )
         assert result.prepared.plan.cell_ids[1] == 11
         assert result.prepared.plan.cell_parent_ids[1] == 11
+
+
+def test_vertex_tissue_division_conserves_fields_and_records_lineage() -> None:
     source = _division_plan(divided=False).prepare(_SQUARE)
     state = source.initialize_state(jnp.asarray(((10.0,), (0.0,))))
     target = _division_plan(divided=True)
@@ -500,6 +512,9 @@ def test_vertex_tissue_workflow_scenario_2() -> None:
     assert jnp.allclose(result.state.cell_fields[:, 0], jnp.asarray((4.0, 6.0)))
     assert result.prepared.plan.cell_parent_ids[1] == 10
     assert result.prepared.plan.cell_generation[1] == 1
+
+
+def test_vertex_tissue_division_refuses_incorrect_lineage_transfer() -> None:
     source_plan, positions = _division_with_neighbor(divided=False)
     target_plan, _ = _division_with_neighbor(divided=True)
     source = source_plan.prepare(positions)
@@ -524,6 +539,9 @@ def test_vertex_tissue_workflow_scenario_2() -> None:
     assert not evaluation.lineage_transfer_valid
     assert not evaluation.passed
     assert not result.committed
+
+
+def test_vertex_tissue_inactive_fields_fail_initialization_and_step() -> None:
     plan = _division_plan(divided=False)
     tissue = plan.prepare(_SQUARE)
     with pytest.raises(ValueError, match="Inactive cell field"):
@@ -547,7 +565,7 @@ def test_vertex_tissue_workflow_scenario_2() -> None:
     assert jnp.array_equal(step.state.cell_fields, state.cell_fields)
 
 
-def test_vertex_tissue_workflow_scenario_3() -> None:
+def test_failed_quality_guard_and_explicit_rollback_leave_epoch_unchanged() -> None:
     source = _two_triangle_plan().prepare(_SQUARE)
     state = source.initialize_state(jnp.asarray(((4.0,), (6.0,))))
     target = _two_triangle_plan(flipped=True)
@@ -570,6 +588,9 @@ def test_vertex_tissue_workflow_scenario_3() -> None:
     assert jnp.array_equal(rejected.state.positions, state.positions)
     assert not rolled_back.committed
     assert rolled_back.prepared.prepared_id == source.prepared_id
+
+
+def test_capacity_change_is_rejected_before_topology_commit() -> None:
     source = _two_triangle_plan().prepare(_SQUARE)
     state = source.initialize_state(jnp.asarray(((4.0,), (6.0,))))
     target = polygonal_vertex_tissue_plan(
@@ -599,6 +620,11 @@ def test_vertex_tissue_workflow_scenario_3() -> None:
     assert not evaluation.passed
     assert not result.committed
     assert result.prepared.prepared_id == source.prepared_id
+
+
+def test_three_dimensional_edge_transition_cannot_be_mislabeled_as_face_transition() -> (
+    None
+):
     source_plan, positions = _tetrahedron_epoch(transitioned=False)
     target_plan, _ = _tetrahedron_epoch(transitioned=True)
     source = source_plan.prepare(positions)

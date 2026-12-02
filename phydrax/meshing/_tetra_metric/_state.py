@@ -2367,41 +2367,24 @@ def _prepare_source_boundary(
     )
 
 
-def _prepare_native_state(
+def _admit_native_tetrahedron_cell_rows(
     mesh: CellMesh,
-    geometry: CellGeometrySpec,
-    coordinate_contract: SpatialCoordinateContract,
-    metric_values: np.ndarray,
-    /,
-    *,
+    points: np.ndarray,
+    metric: np.ndarray,
+    vertex_ids: np.ndarray,
     cell_classes: ArrayLike,
-    facet_classes: ArrayLike,
-    edge_classes: ArrayLike,
-    protected_edges: ArrayLike,
-    fixed_vertices: ArrayLike,
-    implicit_source: _ImplicitMetricSource | None = None,
-    derive_cartesian_seams: bool = False,
-) -> _NativeState:
-    """Prepare a source-bound P1 tetrahedral complex and persistent native owner."""
-    if not isinstance(mesh, CellMesh):
-        raise TypeError("mesh must be CellMesh.")
-    if (
-        mesh.topological_dimension != 3
-        or mesh.ambient_dimension != 3
-        or not mesh.blocks
-        or any(
-            block.cell_kind not in ("tetrahedron", "simplex:3") for block in mesh.blocks
-        )
-    ):
-        raise ValueError("Native tetra metric adaptation requires 3D tetrahedron blocks.")
-    from .._local_metric import _boolean_array, _integer_array
-
-    points = np.asarray(mesh.coordinates, dtype=np.float64)
-    exact_source, has_authored_rounding = _prepare_exact_source(mesh, geometry, points)
-    vertex_ids = np.asarray(mesh.vertex_global_ids, dtype=np.int64)
-    if vertex_ids.shape != (points.shape[0],):
-        raise ValueError("Source vertex identities do not align with coordinates.")
-    metric = _admit_metric_bank(metric_values, points.shape[0])
+    /,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray | None,
+    TetMeshPeriodicState | None,
+]:
+    """Bind canonical oriented tetrahedra and region labels before per-orbit metric reproof."""
+    from .._local_metric import _integer_array
 
     block_cells = []
     block_cell_ids = []
@@ -2480,6 +2463,64 @@ def _prepare_native_state(
             },
             periodic_state,
         )
+    return (
+        source_cells,
+        native_cells,
+        source_cell_ids,
+        source_cell_blocks,
+        regions,
+        entity_to_cell,
+        periodic_state,
+    )
+
+
+def _prepare_native_state(
+    mesh: CellMesh,
+    geometry: CellGeometrySpec,
+    coordinate_contract: SpatialCoordinateContract,
+    metric_values: np.ndarray,
+    /,
+    *,
+    cell_classes: ArrayLike,
+    facet_classes: ArrayLike,
+    edge_classes: ArrayLike,
+    protected_edges: ArrayLike,
+    fixed_vertices: ArrayLike,
+    implicit_source: _ImplicitMetricSource | None = None,
+    derive_cartesian_seams: bool = False,
+) -> _NativeState:
+    """Prepare a source-bound P1 tetrahedral complex and persistent native owner."""
+    if not isinstance(mesh, CellMesh):
+        raise TypeError("mesh must be CellMesh.")
+    if (
+        mesh.topological_dimension != 3
+        or mesh.ambient_dimension != 3
+        or not mesh.blocks
+        or any(
+            block.cell_kind not in ("tetrahedron", "simplex:3") for block in mesh.blocks
+        )
+    ):
+        raise ValueError("Native tetra metric adaptation requires 3D tetrahedron blocks.")
+    from .._local_metric import _boolean_array, _integer_array
+
+    points = np.asarray(mesh.coordinates, dtype=np.float64)
+    exact_source, has_authored_rounding = _prepare_exact_source(mesh, geometry, points)
+    vertex_ids = np.asarray(mesh.vertex_global_ids, dtype=np.int64)
+    if vertex_ids.shape != (points.shape[0],):
+        raise ValueError("Source vertex identities do not align with coordinates.")
+    metric = _admit_metric_bank(metric_values, points.shape[0])
+
+    (
+        source_cells,
+        native_cells,
+        source_cell_ids,
+        source_cell_blocks,
+        regions,
+        entity_to_cell,
+        periodic_state,
+    ) = _admit_native_tetrahedron_cell_rows(
+        mesh, points, metric, vertex_ids, cell_classes
+    )
 
     edge_ids = np.asarray(mesh.entity_set(1).entity_ids, dtype=np.int64)
     face_ids = np.asarray(mesh.entity_set(2).entity_ids, dtype=np.int64)

@@ -201,6 +201,16 @@ def test_precision_lattice_exact_chains_and_antisymmetry() -> None:
     assert format_embeds(jnp.complex64, jnp.complex128) is True
 
 
+def test_fp8_finite_embeddings_match_every_encoded_numerical_value() -> None:
+    values = {}
+    for dtype in _ALL_PRECISION_DTYPES[:4]:
+        decoded = np.arange(256, dtype=np.uint8).view(np.dtype(dtype)).astype(np.float32)
+        values[dtype] = set(decoded[np.isfinite(decoded)].tolist())
+    for child, finite in values.items():
+        for parent, allowed in values.items():
+            assert format_embeds(child, parent) == (finite <= allowed), (child, parent)
+
+
 def test_precision_lattice_incomparability_and_reflexivity() -> None:
     assert format_embeds("float16", "bfloat16") is False
     assert format_embeds("bfloat16", "float16") is False
@@ -276,7 +286,8 @@ def test_is_precision_dtype_classifies_supported_and_non_precision_dtypes() -> N
         (("float32", "complex128"), "complex128"),
         (("float8_e4m3fn", "float8_e5m2"), "float32"),
         (("float8_e4m3fn", "float8_e4m3fnuz"), "float32"),
-        (("float8_e5m2", "float8_e5m2fnuz"), "float32"),
+        (("float8_e5m2", "float8_e5m2fnuz"), "float8_e5m2fnuz"),
+        (("float8_e5m2fnuz", "float8_e5m2"), "float8_e5m2fnuz"),
         (("float8_e4m3fn", "float16"), "float16"),
         (("float8_e5m2", "bfloat16"), "bfloat16"),
         (("float8_e4m3fn", "float16", "bfloat16"), "float32"),
@@ -293,6 +304,7 @@ def test_is_precision_dtype_classifies_supported_and_non_precision_dtypes() -> N
         "fp8-e4m3-e5m2",
         "fp8-e4m3-e4m3fnuz",
         "fp8-e5m2-e5m2fnuz",
+        "fp8-e5m2fnuz-e5m2",
         "fp8-e4m3-f16",
         "fp8-e5m2-bf16",
         "fp8-f16-bf16",
@@ -2017,3 +2029,34 @@ def test_equilibration_distinct_transform_and_operator_ids_across_hyperparameter
     assert isinstance(eq_wrapped.operator, la.TwoSidedScaledLinearOperator)
     assert eq_preserved.operator.operator_id != eq_wrapped.operator.operator_id
     assert eq_preserved.problem_id != eq_wrapped.problem_id
+
+
+@pytest.mark.parametrize(
+    "source", ["signed-host", "unsigned-host", "signed-jit", "unsigned-jit"]
+)
+def test_wide_binary_exponents_never_alias_to_small_shifts(source: str) -> None:
+    positive = 2**32
+    signed = source.startswith("signed")
+    exponents = np.asarray(
+        [positive, -positive if signed else positive],
+        dtype=np.int64 if signed else np.uint64,
+    )
+    x = jnp.asarray([[1.0, -1.0], [0.0, -0.0], [np.inf, -np.inf]], dtype=jnp.float64)
+
+    def restore(e: jax.Array) -> jax.Array:
+        return power_of_two_unscale_columns(x, e, output_dtype=jnp.float64)
+
+    result = np.asarray(
+        jax.jit(restore)(jnp.asarray(exponents))
+        if source.endswith("jit")
+        else power_of_two_unscale_columns(x, exponents, output_dtype=jnp.float64)
+    )
+    expected = np.asarray(
+        [[np.inf, -0.0 if signed else -np.inf], [0.0, -0.0], [np.inf, -np.inf]]
+    )
+    np.testing.assert_array_equal(result, expected)
+    np.testing.assert_array_equal(np.signbit(result), np.signbit(expected))
+    restored = power_of_two_unscale_tree(
+        jnp.asarray([1.0]), exponents[0], output_dtype=jnp.float64
+    )
+    assert bool(jnp.isposinf(restored[0]))

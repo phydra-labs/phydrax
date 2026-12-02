@@ -230,6 +230,77 @@ class VariablePatchEntityBucketView(StrictModule, NonTrainableState):
         )
 
 
+def _oriented_patch_incidences(
+    dimension: int,
+    ordered_keys: tuple[tuple[EntityKey, ...], ...],
+    key_to_index: list[dict[EntityKey, int]],
+    global_shape: tuple[int, ...],
+    periodic: tuple[bool, ...],
+    incidence_bounds: tuple[int, ...],
+    capacity: tuple[int, ...],
+    entity_sets: list[EntitySet],
+    /,
+) -> list[OrientedIncidence]:
+    """Lower cubical boundary signs into the admitted fixed-capacity sparse routes."""
+    incidences = []
+    for degree in range(1, dimension + 1):
+        source: list[int] = []
+        target: list[int] = []
+        incidence_signs: list[float] = []
+        for upper_index, key in enumerate(ordered_keys[degree]):
+            orientation, coordinate = key
+            for position, axis in enumerate(orientation):
+                lower_orientation = tuple(value for value in orientation if value != axis)
+                lower_coordinate = list(coordinate)
+                upper_coordinate = list(coordinate)
+                upper_coordinate[axis] += 1
+                for face_coordinate, sign in (
+                    (lower_coordinate, (-1.0) ** (position + 1)),
+                    (upper_coordinate, (-1.0) ** position),
+                ):
+                    lower_key = _canonical_entity_key(
+                        lower_orientation,
+                        face_coordinate,
+                        global_shape,
+                        periodic,
+                    )
+                    lower_index = key_to_index[degree - 1].get(lower_key)
+                    if lower_index is None:
+                        raise RuntimeError(
+                            "Variable patch entity incidence lost a boundary key."
+                        )
+                    source.append(lower_index)
+                    target.append(upper_index)
+                    incidence_signs.append(sign)
+        bound = incidence_bounds[degree - 1]
+        if len(source) > bound:
+            raise ValueError("Variable patch incidence route capacity is exceeded.")
+        source_array = np.zeros((bound,), dtype=np.int32)
+        target_array = np.zeros((bound,), dtype=np.int32)
+        signs_array = np.zeros((bound,), dtype=np.float64)
+        valid = np.zeros((bound,), dtype=np.bool_)
+        source_array[: len(source)] = source
+        target_array[: len(target)] = target
+        signs_array[: len(incidence_signs)] = incidence_signs
+        valid[: len(source)] = True
+        incidences.append(
+            OrientedIncidence(
+                degree,
+                entity_sets[degree - 1],
+                entity_sets[degree],
+                EdgeRelation(
+                    source_array,
+                    target_array,
+                    source_size=capacity[degree - 1],
+                    target_size=capacity[degree],
+                    valid=valid,
+                ),
+                signs_array,
+            )
+        )
+    return incidences
+
+
 @final
 class VariablePatchEntityComplex(StrictModule, NonTrainableState):
     """One bounded canonical entity complex at one physical AMR level."""
@@ -327,64 +398,16 @@ class VariablePatchEntityComplex(StrictModule, NonTrainableState):
             )
             padded_keys.append(keys + (None,) * (bound - len(keys)))
             key_to_index.append({key: index for index, key in enumerate(keys)})
-        incidences = []
-        for degree in range(1, dimension + 1):
-            source: list[int] = []
-            target: list[int] = []
-            incidence_signs: list[float] = []
-            for upper_index, key in enumerate(ordered_keys[degree]):
-                orientation, coordinate = key
-                for position, axis in enumerate(orientation):
-                    lower_orientation = tuple(
-                        value for value in orientation if value != axis
-                    )
-                    lower_coordinate = list(coordinate)
-                    upper_coordinate = list(coordinate)
-                    upper_coordinate[axis] += 1
-                    for face_coordinate, sign in (
-                        (lower_coordinate, (-1.0) ** (position + 1)),
-                        (upper_coordinate, (-1.0) ** position),
-                    ):
-                        lower_key = _canonical_entity_key(
-                            lower_orientation,
-                            face_coordinate,
-                            global_shape,
-                            periodic,
-                        )
-                        lower_index = key_to_index[degree - 1].get(lower_key)
-                        if lower_index is None:
-                            raise RuntimeError(
-                                "Variable patch entity incidence lost a boundary key."
-                            )
-                        source.append(lower_index)
-                        target.append(upper_index)
-                        incidence_signs.append(sign)
-            bound = incidence_bounds[degree - 1]
-            if len(source) > bound:
-                raise ValueError("Variable patch incidence route capacity is exceeded.")
-            source_array = np.zeros((bound,), dtype=np.int32)
-            target_array = np.zeros((bound,), dtype=np.int32)
-            signs_array = np.zeros((bound,), dtype=np.float64)
-            valid = np.zeros((bound,), dtype=np.bool_)
-            source_array[: len(source)] = source
-            target_array[: len(target)] = target
-            signs_array[: len(incidence_signs)] = incidence_signs
-            valid[: len(source)] = True
-            incidences.append(
-                OrientedIncidence(
-                    degree,
-                    entity_sets[degree - 1],
-                    entity_sets[degree],
-                    EdgeRelation(
-                        source_array,
-                        target_array,
-                        source_size=capacity[degree - 1],
-                        target_size=capacity[degree],
-                        valid=valid,
-                    ),
-                    signs_array,
-                )
-            )
+        incidences = _oriented_patch_incidences(
+            dimension,
+            ordered_keys,
+            key_to_index,
+            global_shape,
+            periodic,
+            incidence_bounds,
+            capacity,
+            entity_sets,
+        )
         complex_ = CellComplexTopology(entity_sets, incidences)
         owner_by_key: dict[EntityKey, str] = {}
         for _, _, box in metadata.active_boxes():

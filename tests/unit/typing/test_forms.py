@@ -45,7 +45,7 @@ class Flag(enum.IntEnum):
     ON = 1
 
 
-def test_forms_scenario_1() -> None:
+def test_nominal_dimension_forms_enforce_identifier_and_extent_contract() -> None:
     assert ComponentDim.minimum == 1
     assert BatchDims.minimum == 0
     with pytest.raises(TypeError):
@@ -95,6 +95,9 @@ def test_forms_scenario_1() -> None:
     assert pt.parse("direct", ModeLiteral, "mode") == "direct"
     with pytest.raises(ValueError, match="mode"):
         pt.parse("invalid", ModeLiteral, "mode")
+
+
+def test_device_array_forms_preserve_canonical_dtype_and_storage() -> None:
     exact = jnp.zeros((3,), dtype=jnp.float64)
     assert pt.parse(exact, pt.Float64[NodeDim], "values") is exact
     for rejected in (
@@ -122,6 +125,9 @@ def test_forms_scenario_1() -> None:
         else:
             with pytest.raises(TypeError):
                 pt.parse(value, form[NodeDim], "value")
+
+
+def test_typing_scopes_bind_broadcast_and_variadic_extents() -> None:
     square = jnp.eye(3)
     pt.parse(square, pt.Float64[NodeDim, NodeDim], "square")
     pt.parse(square, pt.Float64[Literal[3], pt.AnyDim], "square")
@@ -194,7 +200,7 @@ def test_exact_float_form_accepts_finite_host_generated_values(
     assert pt.parse(device, pt.Float64[pt.AnyShape], "values") is device
 
 
-def test_forms_scenario_2() -> None:
+def test_typing_forms_refuse_incompatible_runtime_values() -> None:
     refusals: tuple[tuple[Callable[[], object], type[Exception]], ...] = (
         (lambda: pt.parse(np.zeros((3,)), pt.Float64[NodeDim], "host"), TypeError),
         (lambda: pt.parse(jnp.zeros((3,)), pt.HostFloat64[NodeDim], "device"), TypeError),
@@ -203,6 +209,9 @@ def test_forms_scenario_2() -> None:
     for operation, error in refusals:
         with pytest.raises(error):
             operation()
+
+
+def test_typing_forms_preserve_host_values_and_validate_prng_keys() -> None:
     host = np.zeros((3,))
     assert pt.parse(host, pt.HostFloat64[NodeDim], "host") is host
 
@@ -226,6 +235,8 @@ def test_forms_scenario_2() -> None:
         with pytest.raises(ValueError):
             pt.parse(invalid, pt.Identifier, "name")
 
+
+def test_typing_identifiers_bind_scope_and_literals_remain_nominal() -> None:
     scope = pt.Scope()
     names = ("h2", "o2")
     assert pt.parse(names, pt.Identifiers[ComponentDim], "names", scope=scope) is names
@@ -253,6 +264,9 @@ def test_forms_scenario_2() -> None:
         pt.parse("sparse", Mode, "mode")
 
     assert pt.parse(None, pt.Identifier | None, "parent") is None
+
+
+def test_typing_tuples_preserve_structure_and_canonicalize_nested_scalars() -> None:
     pair = pt.parse((2, "h2"), tuple[pt.Size[ComponentDim], pt.Identifier], "pair")
     assert pair == (2, "h2")
     canonical = pt.parse(

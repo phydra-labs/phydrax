@@ -100,7 +100,7 @@ def _kernel(
     )
 
 
-def test_cosmology_sidm_kernels_scenario_1() -> None:
+def test_species_and_isotropic_analytic_moments_are_explicit() -> None:
     species = _species()
     kernel = TwoBodyDifferentialKernelPlan.constant_isotropic(species, 6.0)
     moments = kernel.moments(jnp.asarray((0.0, 2.0, 100.0)))
@@ -118,6 +118,9 @@ def test_cosmology_sidm_kernels_scenario_1() -> None:
 
     with pytest.raises(ValueError, match="one value per charge"):
         DarkSectorSpeciesPlan("bad", 1.0, charge_names=("q",), charges=())
+
+
+def test_full_sphere_and_exchange_quotient_have_one_physical_normalization() -> None:
     species = _species()
     speeds = jnp.asarray((0.0, 2.0))
     full = _kernel(
@@ -146,6 +149,9 @@ def test_cosmology_sidm_kernels_scenario_1() -> None:
     np.testing.assert_allclose(
         quotient_moments.viscosity, full_moments.viscosity, rtol=2e-15
     )
+
+
+def test_screening_azimuth_and_speed_table_support_fail_closed() -> None:
     species = _species()
     cutoff = 0.2
     cosines = jnp.asarray((-1.0, 0.0, np.cos(cutoff)))
@@ -175,7 +181,7 @@ def test_cosmology_sidm_kernels_scenario_1() -> None:
     assert not bool(kernel.evaluate(2.0, 0.0, -0.1).supported)
 
 
-def test_cosmology_sidm_kernels_scenario_2() -> None:
+def test_inverse_cdf_sampling_reproduces_angular_moments() -> None:
     species = _species()
     cosines = jnp.linspace(-1.0, 1.0, 65)
     # p(mu) is proportional to 1 + mu on the full sphere.
@@ -194,6 +200,9 @@ def test_cosmology_sidm_kernels_scenario_2() -> None:
     np.testing.assert_allclose(jnp.mean(samples.cosine), 1.0 / 3.0, atol=0.015)
     np.testing.assert_allclose(jnp.mean(samples.cosine**2), 1.0 / 3.0, atol=0.015)
     assert float(jnp.max(samples.normalization_residual)) < 1.0e-14
+
+
+def test_inverse_cdf_is_scale_invariant_and_rejects_bounds_outside_support() -> None:
     species = _species()
     speeds = jnp.asarray((0.0, 2.0))
     cosines = jnp.linspace(-1.0, 1.0, 33)
@@ -235,6 +244,9 @@ def test_cosmology_sidm_kernels_scenario_2() -> None:
             identical_particle_convention="labeled-full-sphere",
             unbounded_speed=True,
         )
+
+
+def test_small_angle_split_has_no_gap_or_overlap_and_reconstructs_every_moment() -> None:
     species = _species()
     cosines = jnp.linspace(-1.0, 1.0, 33)
     differential = jnp.stack(
@@ -279,6 +291,9 @@ def test_cosmology_sidm_kernels_scenario_2() -> None:
     interpolated_split = jnp.interp(1.5, kernel.relative_speeds, split.split_cosines)
     assert bool(rare_sample.supported)
     assert float(rare_sample.cosine) <= float(interpolated_split)
+
+
+def test_reference_rights_denial_and_table_substitution_fail_closed() -> None:
     species = _species()
     speeds = jnp.asarray((0.0, 2.0))
     cosines = jnp.asarray((-1.0, 0.0, 1.0))

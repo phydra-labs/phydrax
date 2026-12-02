@@ -17,7 +17,7 @@ def _gaussian_process() -> Any:
     )
 
 
-def test_stochastic_processes_scenario_1() -> None:
+def test_gaussian_coefficient_realization_replays_across_query_schedules() -> None:
     process = _gaussian_process()
     initial = jnp.asarray([1.0, -1.0])
     realization = process.realize(
@@ -47,6 +47,9 @@ def test_stochastic_processes_scenario_1() -> None:
     assert consistency.shared_times == 3
     assert consistency.consistent
     assert consistency.max_absolute_error == 0.0
+
+
+def test_gaussian_pathwise_cocycle_and_marginal_semigroup_contracts() -> None:
     process = _gaussian_process()
     state = jnp.asarray([1.0, -1.0])
     first = jnp.asarray([0.2, -0.1])
@@ -78,6 +81,9 @@ def test_stochastic_processes_scenario_1() -> None:
     assert cocycle_loss < 1e-24
     assert semigroup_loss < 5e-3
     assert jnp.isfinite(marginal.log_prob(marginal.mean))
+
+
+def test_gaussian_process_diagnostics_match_marginal_moments() -> None:
     process = _gaussian_process()
     realization = process.realize(
         jr.key(2),
@@ -99,6 +105,9 @@ def test_stochastic_processes_scenario_1() -> None:
     assert diagnostics.query_max_absolute_error == 0.0
     assert diagnostics.cocycle_max_absolute_error < 1e-12
     assert diagnostics.replay_exact
+
+
+def test_scalar_gaussian_process_distribution_preserves_batch_axes() -> None:
     distribution = phx.stochastic.GaussianProcessDistribution(
         jnp.asarray([1.0, -2.0, 0.5]),
         jnp.asarray([[[2.0]], [[3.0]], [[4.0]]]),
@@ -109,6 +118,9 @@ def test_stochastic_processes_scenario_1() -> None:
     assert distribution.batch_shape == (3,)
     assert samples.shape == (5, 3)
     assert distribution.log_prob(distribution.mean).shape == (3,)
+
+
+def test_process_realization_keeps_input_and_process_uncertainty_separate() -> None:
     process = _gaussian_process()
     with pytest.raises(ValueError, match="separate input-uncertainty axis"):
         process.realize(
@@ -139,6 +151,9 @@ def test_stochastic_processes_scenario_1() -> None:
     assert first.uncertainty_source == "process"
     assert first.realization_id == replay.realization_id
     assert first.realization_id != changed.realization_id
+
+
+def test_process_query_consistency_rejects_unmatched_schedules() -> None:
     process = _gaussian_process()
     realization = process.realize(
         jr.key(10),

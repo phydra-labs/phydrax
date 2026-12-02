@@ -135,23 +135,18 @@ class SOSFilterPlan:
         if state_.delays.dtype != dtype:
             raise TypeError("SOS state dtype does not match the promoted signal dtype.")
 
+        def section(output: Array, inputs: tuple[Array, Array]) -> tuple[Array, Array]:
+            coefficients, delays = inputs
+            b0, b1, b2, _, a1, a2 = coefficients
+            first, second = delays
+            filtered = b0 * output + first
+            return filtered, jnp.stack(
+                (b1 * output - a1 * filtered + second, b2 * output - a2 * filtered)
+            )
+
         def sample_step(delays: Array, sample: Array) -> tuple[Array, Array]:
-            output = sample
-            updated = []
-            for index in range(self.sections.shape[0]):
-                b0, b1, b2, _, a1, a2 = self.sections[index]
-                first, second = delays[index]
-                filtered = b0 * output + first
-                updated.append(
-                    jnp.stack(
-                        (
-                            b1 * output - a1 * filtered + second,
-                            b2 * output - a2 * filtered,
-                        )
-                    )
-                )
-                output = filtered
-            return jnp.stack(updated), output
+            output, updated = jax.lax.scan(section, sample, (self.sections, delays))
+            return updated, output
 
         final, filtered = jax.lax.scan(sample_step, state_.delays, signal)
         return SOSFilterResult(

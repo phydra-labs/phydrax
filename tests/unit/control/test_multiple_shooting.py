@@ -18,7 +18,7 @@ from tests._control_systems import (
 )
 
 
-def test_multiple_shooting_scenario_1() -> None:
+def test_multiple_shooting_layout_uses_local_pose_coordinates() -> None:
     geometry = phx.metrix.QuaternionPoseStateGeometry()
     local_space = phx.linalg.ArraySpace((6,), dtype=jnp.float32)
     state_layout = phx.dynamics.StateLayout(
@@ -49,6 +49,9 @@ def test_multiple_shooting_scenario_1() -> None:
         jax.vmap(geometry.inverse_retract)(equivalent, states),
         0.0,
     )
+
+
+def test_multiple_shooting_pose_continuity_defect_is_local_and_sign_invariant() -> None:
     geometry = phx.metrix.QuaternionPoseStateGeometry()
     local_space = phx.linalg.ArraySpace((6,), dtype=jnp.float32)
     state_layout = phx.dynamics.StateLayout(
@@ -93,6 +96,9 @@ def test_multiple_shooting_scenario_1() -> None:
     np.testing.assert_allclose(linearization.equality_jacobian[6:, 6:12], identity)
     np.testing.assert_allclose(linearization.equality_jacobian[6:, 12:], 0.0)
     assert jnp.all(jnp.isfinite(linearization.equality_jacobian))
+
+
+def test_multiple_shooting_lowers_to_structured_nlp_and_solves_natively() -> None:
     problem = _linear_problem()
     compilation = phx.control.compile_structured_multiple_shooting(
         problem,
@@ -111,6 +117,9 @@ def test_multiple_shooting_scenario_1() -> None:
     assert bool(result.successful)
     assert result.maximum_defect <= 1e-6
     assert result.maximum_constraint_violation <= 1e-6
+
+
+def test_linear_subproblem_matches_kkt_oracle_and_exact_derivatives() -> None:
     problem = _linear_problem()
     states = jnp.zeros((3, 1))
     controls = jnp.zeros((2, 1))
@@ -165,6 +174,9 @@ def test_multiple_shooting_scenario_1() -> None:
     np.testing.assert_allclose(result.layout.pack(states, controls), jnp.zeros((5,)))
     np.testing.assert_allclose(result.last_qp_result.primal, oracle, atol=1e-6)
     np.testing.assert_allclose(result.trajectory.states, result.state_nodes, atol=1e-6)
+
+
+def test_nonlinear_constrained_problem_converges_without_projection_or_repair() -> None:
     grid = phx.dynamics.TimeGrid(
         jnp.asarray([0.0, 1.0, 2.0]), time_id="multiple-shooting-nonlinear"
     )
@@ -327,7 +339,7 @@ def test_multiple_shooting_rejects_explicit_finite_rollback_segments() -> None:
     )
 
 
-def test_multiple_shooting_scenario_2() -> None:
+def test_rejected_merit_line_search_is_explicit() -> None:
     grid = phx.dynamics.TimeGrid(
         jnp.asarray([0.0, 1.0]), time_id="multiple-shooting-rejected-line"
     )
@@ -359,6 +371,9 @@ def test_multiple_shooting_scenario_2() -> None:
     np.testing.assert_array_equal(result.history.accepted, jnp.asarray([False]))
     np.testing.assert_allclose(result.history.step_size, jnp.asarray([0.0]))
     np.testing.assert_allclose(result.control_nodes, jnp.asarray([[3.0]]))
+
+
+def test_concave_qp_model_at_stationary_maximum_is_rejected() -> None:
     grid = phx.dynamics.TimeGrid(
         jnp.asarray([0.0, 1.0]), time_id="multiple-shooting-concave"
     )
@@ -388,6 +403,11 @@ def test_multiple_shooting_scenario_2() -> None:
     assert not result.successful
     assert result.last_qp_result is None
     assert result.history.num_iterations == 0
+
+
+def test_differential_segments_use_canonical_solver_and_report_failed_integration() -> (
+    None
+):
     grid = phx.dynamics.TimeGrid(
         jnp.asarray([0.0, 0.5, 1.0]), time_id="multiple-shooting-ode"
     )
@@ -428,6 +448,9 @@ def test_multiple_shooting_scenario_2() -> None:
     assert failed.status == phx.control.MULTIPLE_SHOOTING_INTEGRATION_FAILED
     assert failed.history.num_iterations == 0
     assert not failed.trajectory.successful
+
+
+def test_differential_rollout_audit_matches_segments_at_control_jumps() -> None:
     grid = phx.dynamics.TimeGrid(
         jnp.asarray([0.0, 1.0, 2.5]), time_id="multiple-shooting-control-jump"
     )
@@ -481,7 +504,7 @@ def test_infeasible_dense_qp_status_is_propagated() -> None:
     assert not result.valid
 
 
-def test_multiple_shooting_scenario_3() -> None:
+def test_solver_is_deterministic_and_rejects_batched_optimization() -> None:
     problem = _linear_problem()
     kwargs: dict[str, Any] = dict(
         initial_states=jnp.zeros((3, 1)),
@@ -507,6 +530,9 @@ def test_multiple_shooting_scenario_3() -> None:
     )
     with pytest.raises(ValueError, match="one optimization case"):
         phx.control.solve_multiple_shooting(batched)
+
+
+def test_global_control_search_trajectory_is_a_native_seed() -> None:
     problem = _linear_problem()
     parameterization = phx.control.PiecewiseConstantControlParameterization(
         problem.time_grid,

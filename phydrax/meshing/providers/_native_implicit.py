@@ -2346,150 +2346,12 @@ def _implicit_remeshed_carrier_identity(
     )
 
 
-def _implicit_plc_carrier(
-    source: NativeImplicitSource,
-    discovery: AdaptiveImplicitSurface,
+def _retarget_implicit_carrier_specification(
+    carrier: NativePlcSource,
     specification: VolumeMeshingSpec,
-    schedule: NativeVolumeSchedule,
-    scaffold_distance: float,
+    carrier_region_seeds: tuple[RegionSeed, ...],
     /,
-) -> _ImplicitCarrier:
-    _domain_id, region_ids, _region_key = _implicit_region_authority(source, discovery)
-    region_name = region_ids[0]
-    carrier_region_seeds = _validated_implicit_region_seeds(
-        discovery, specification, region_name
-    )
-    extracted = discovery.mesh
-    if extracted is None:
-        raise _failure(
-            MeshingFailureCategory.INVALID_SOURCE,
-            "Implicit volume construction requires the complete adaptive triangle extraction.",
-            provider_code="native_implicit_discovery_incomplete",
-            stage="source_inspection",
-        )
-    vertices = np.asarray(extracted.vertices, dtype=np.float64)
-    triangles = np.asarray(extracted.faces)
-    if (
-        vertices.ndim != 2
-        or vertices.shape[1] != 3
-        or triangles.ndim != 2
-        or triangles.shape[1] != 3
-    ):
-        raise _failure(
-            MeshingFailureCategory.INVALID_SOURCE,
-            "Implicit volume carrier coordinates and triangles must be three-dimensional.",
-            provider_code="native_implicit_carrier",
-            stage="source_inspection",
-        )
-    before = _carrier_quality(vertices, triangles, "before")
-    if np.isfinite(before[0][1]) and (
-        schedule.radius_edge_bound is None or before[0][1] <= schedule.radius_edge_bound
-    ):
-        triangles = np.asarray(triangles, dtype=np.int64)
-        carrier_id, vertex_ids, source_triangle_ids = _scaffold_carrier_identities(
-            source, discovery, vertices, triangles
-        )
-        face_scaffold_rows = np.arange(triangles.shape[0], dtype=np.int64)
-        carrier_distance = scaffold_distance
-        evidence = (("carrier_remeshed", 0.0), *before)
-    else:
-        # The scaffold carrier provably cannot meet the FIXED-fill bound.
-        admission_tolerance = _implicit_carrier_admission_tolerance(source, specification)
-        scaffold_vertices, scaffold_triangles = vertices, triangles
-        # Each discovery face lies in its scaffold leaf cell, whose box is the
-        # face's witness (the certificate checks containment and a zero in it).
-        scaffold = discovery.scaffold
-        witness_boxes = np.asarray(scaffold.cell_boxes, dtype=np.float64)[
-            np.asarray(scaffold.triangle_cell_rows, dtype=np.int64)
-        ]
-        (
-            vertices,
-            triangles,
-            carrier_distance,
-            reverse_distance,
-            counters,
-            certification,
-            edge_length,
-        ) = _remesh_implicit_carrier(
-            source,
-            specification,
-            schedule,
-            vertices,
-            triangles,
-            witness_boxes,
-            np.asarray(scaffold.domain, dtype=np.float64),
-            scaffold_distance,
-            admission_tolerance,
-        )
-        face_scaffold_rows = _nearest_scaffold_rows(
-            scaffold_vertices, scaffold_triangles, vertices, triangles
-        )
-        carrier_id = _implicit_remeshed_carrier_identity(
-            source, discovery, edge_length, admission_tolerance, scaffold_distance
-        )
-        vertex_ids = tuple(
-            canonical_fingerprint(
-                {
-                    "kind": "implicit-volume-remeshed-carrier-vertex",
-                    "carrier": carrier_id,
-                    "row": row,
-                }
-            )
-            for row in range(vertices.shape[0])
-        )
-        source_triangle_ids = tuple(
-            canonical_fingerprint(
-                {
-                    "kind": "adaptive-implicit-remeshed-carrier-facet",
-                    "source": (source.source_id, source.source_revision),
-                    "carrier": carrier_id,
-                    "row": row,
-                }
-            )
-            for row in range(triangles.shape[0])
-        )
-        evidence = (
-            ("carrier_remeshed", 1.0),
-            *before,
-            *_carrier_quality(vertices, triangles, "after"),
-            ("carrier_remesh_edge_length", edge_length),
-            ("carrier_remesh_admission_tolerance", admission_tolerance),
-            ("carrier_remesh_unmet_count", float(counters[4])),
-            ("carrier_remesh_transversality_refusals", float(certification[0])),
-            ("carrier_remesh_distance_refusals", float(certification[1])),
-            ("carrier_remesh_embedding_refusals", float(certification[2])),
-            ("carrier_remesh_kept_carrier_triangles", float(certification[3])),
-            ("carrier_remesh_repair_splits", float(certification[4])),
-            ("carrier_remesh_reverse_distance", reverse_distance),
-            ("carrier_remesh_reverse_proof", float(certification[8])),
-        )
-    carrier_revision = canonical_fingerprint(
-        {
-            "kind": "adaptive-implicit-volume-carrier-revision",
-            "carrier": carrier_id,
-            "source_revision": source.source_revision,
-        }
-    )
-    complex_ = PiecewiseLinearComplex(
-        vertices,
-        triangles,
-        np.arange(triangles.shape[0], dtype=np.int64),
-        np.tile(np.asarray(((-1, 0),), dtype=np.int64), (triangles.shape[0], 1)),
-        region_ids,
-        vertex_ids=vertex_ids,
-        vertex_occurrence_paths=tuple(() for _ in vertex_ids),
-        facet_ids=source_triangle_ids,
-        facet_occurrence_paths=tuple(() for _ in source_triangle_ids),
-        segment_ids=(),
-        segment_occurrence_paths=(),
-        region_occurrence_paths=tuple(() for _ in region_ids),
-        boundary="fixed",
-    )
-    carrier = NativePlcSource(
-        complex_,
-        carrier_id,
-        carrier_revision,
-    )
+) -> VolumeMeshingSpec:
     carrier_scope = MeshingScope(
         carrier.source_id,
         carrier.source_revision,
@@ -2550,6 +2412,207 @@ def _implicit_plc_carrier(
         size_combination=specification.size_combination,
         maximum_deviation=specification.maximum_deviation,
         deterministic=specification.deterministic,
+    )
+    return carrier_specification
+
+
+def _remeshed_implicit_plc_ancestry(
+    source: NativeImplicitSource,
+    discovery: AdaptiveImplicitSurface,
+    specification: VolumeMeshingSpec,
+    schedule: NativeVolumeSchedule,
+    vertices: np.ndarray,
+    triangles: np.ndarray,
+    scaffold_distance: float,
+    before: tuple[tuple[str, float], ...],
+    /,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    str,
+    tuple[str, ...],
+    tuple[str, ...],
+    np.ndarray,
+    float,
+    tuple[tuple[str, float], ...],
+]:
+    # The scaffold carrier provably cannot meet the FIXED-fill bound.
+    admission_tolerance = _implicit_carrier_admission_tolerance(source, specification)
+    scaffold_vertices, scaffold_triangles = vertices, triangles
+    # Each discovery face lies in its scaffold leaf cell, whose box is the
+    # face's witness (the certificate checks containment and a zero in it).
+    scaffold = discovery.scaffold
+    witness_boxes = np.asarray(scaffold.cell_boxes, dtype=np.float64)[
+        np.asarray(scaffold.triangle_cell_rows, dtype=np.int64)
+    ]
+    (
+        vertices,
+        triangles,
+        carrier_distance,
+        reverse_distance,
+        counters,
+        certification,
+        edge_length,
+    ) = _remesh_implicit_carrier(
+        source,
+        specification,
+        schedule,
+        vertices,
+        triangles,
+        witness_boxes,
+        np.asarray(scaffold.domain, dtype=np.float64),
+        scaffold_distance,
+        admission_tolerance,
+    )
+    face_scaffold_rows = _nearest_scaffold_rows(
+        scaffold_vertices, scaffold_triangles, vertices, triangles
+    )
+    carrier_id = _implicit_remeshed_carrier_identity(
+        source, discovery, edge_length, admission_tolerance, scaffold_distance
+    )
+    vertex_ids = tuple(
+        canonical_fingerprint(
+            {
+                "kind": "implicit-volume-remeshed-carrier-vertex",
+                "carrier": carrier_id,
+                "row": row,
+            }
+        )
+        for row in range(vertices.shape[0])
+    )
+    source_triangle_ids = tuple(
+        canonical_fingerprint(
+            {
+                "kind": "adaptive-implicit-remeshed-carrier-facet",
+                "source": (source.source_id, source.source_revision),
+                "carrier": carrier_id,
+                "row": row,
+            }
+        )
+        for row in range(triangles.shape[0])
+    )
+    evidence = (
+        ("carrier_remeshed", 1.0),
+        *before,
+        *_carrier_quality(vertices, triangles, "after"),
+        ("carrier_remesh_edge_length", edge_length),
+        ("carrier_remesh_admission_tolerance", admission_tolerance),
+        ("carrier_remesh_unmet_count", float(counters[4])),
+        ("carrier_remesh_transversality_refusals", float(certification[0])),
+        ("carrier_remesh_distance_refusals", float(certification[1])),
+        ("carrier_remesh_embedding_refusals", float(certification[2])),
+        ("carrier_remesh_kept_carrier_triangles", float(certification[3])),
+        ("carrier_remesh_repair_splits", float(certification[4])),
+        ("carrier_remesh_reverse_distance", reverse_distance),
+        ("carrier_remesh_reverse_proof", float(certification[8])),
+    )
+    return (
+        vertices,
+        triangles,
+        carrier_id,
+        vertex_ids,
+        source_triangle_ids,
+        face_scaffold_rows,
+        carrier_distance,
+        evidence,
+    )
+
+
+def _implicit_plc_carrier(
+    source: NativeImplicitSource,
+    discovery: AdaptiveImplicitSurface,
+    specification: VolumeMeshingSpec,
+    schedule: NativeVolumeSchedule,
+    scaffold_distance: float,
+    /,
+) -> _ImplicitCarrier:
+    _domain_id, region_ids, _region_key = _implicit_region_authority(source, discovery)
+    region_name = region_ids[0]
+    carrier_region_seeds = _validated_implicit_region_seeds(
+        discovery, specification, region_name
+    )
+    extracted = discovery.mesh
+    if extracted is None:
+        raise _failure(
+            MeshingFailureCategory.INVALID_SOURCE,
+            "Implicit volume construction requires the complete adaptive triangle extraction.",
+            provider_code="native_implicit_discovery_incomplete",
+            stage="source_inspection",
+        )
+    vertices = np.asarray(extracted.vertices, dtype=np.float64)
+    triangles = np.asarray(extracted.faces)
+    if (
+        vertices.ndim != 2
+        or vertices.shape[1] != 3
+        or triangles.ndim != 2
+        or triangles.shape[1] != 3
+    ):
+        raise _failure(
+            MeshingFailureCategory.INVALID_SOURCE,
+            "Implicit volume carrier coordinates and triangles must be three-dimensional.",
+            provider_code="native_implicit_carrier",
+            stage="source_inspection",
+        )
+    before = _carrier_quality(vertices, triangles, "before")
+    if np.isfinite(before[0][1]) and (
+        schedule.radius_edge_bound is None or before[0][1] <= schedule.radius_edge_bound
+    ):
+        triangles = np.asarray(triangles, dtype=np.int64)
+        carrier_id, vertex_ids, source_triangle_ids = _scaffold_carrier_identities(
+            source, discovery, vertices, triangles
+        )
+        face_scaffold_rows = np.arange(triangles.shape[0], dtype=np.int64)
+        carrier_distance = scaffold_distance
+        evidence = (("carrier_remeshed", 0.0), *before)
+    else:
+        (
+            vertices,
+            triangles,
+            carrier_id,
+            vertex_ids,
+            source_triangle_ids,
+            face_scaffold_rows,
+            carrier_distance,
+            evidence,
+        ) = _remeshed_implicit_plc_ancestry(
+            source,
+            discovery,
+            specification,
+            schedule,
+            vertices,
+            triangles,
+            scaffold_distance,
+            before,
+        )
+    carrier_revision = canonical_fingerprint(
+        {
+            "kind": "adaptive-implicit-volume-carrier-revision",
+            "carrier": carrier_id,
+            "source_revision": source.source_revision,
+        }
+    )
+    complex_ = PiecewiseLinearComplex(
+        vertices,
+        triangles,
+        np.arange(triangles.shape[0], dtype=np.int64),
+        np.tile(np.asarray(((-1, 0),), dtype=np.int64), (triangles.shape[0], 1)),
+        region_ids,
+        vertex_ids=vertex_ids,
+        vertex_occurrence_paths=tuple(() for _ in vertex_ids),
+        facet_ids=source_triangle_ids,
+        facet_occurrence_paths=tuple(() for _ in source_triangle_ids),
+        segment_ids=(),
+        segment_occurrence_paths=(),
+        region_occurrence_paths=tuple(() for _ in region_ids),
+        boundary="fixed",
+    )
+    carrier = NativePlcSource(
+        complex_,
+        carrier_id,
+        carrier_revision,
+    )
+    carrier_specification = _retarget_implicit_carrier_specification(
+        carrier, specification, carrier_region_seeds
     )
     face_scaffold_rows.setflags(write=False)
     return _ImplicitCarrier(

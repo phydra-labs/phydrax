@@ -682,7 +682,8 @@ def assemble_out_of_fold_predictions(
         )
         fold_arrays.append(prediction)
 
-    assert prediction_trailing_shape is not None
+    if prediction_trailing_shape is None:
+        raise RuntimeError("The validated folds did not establish a prediction layout.")
     assembled = jnp.zeros(
         batch.case_shape + (batch.sample_count,) + prediction_trailing_shape,
         dtype=prediction_dtype,

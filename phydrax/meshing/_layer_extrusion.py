@@ -490,6 +490,108 @@ def _solid_selection(model: BRepModel, solid_index: int, /) -> CADSelectionSet:
     return CADSelectionSet.from_revision(revision, matches)
 
 
+def _certify_partitioned_slabs(
+    source: BRepModel,
+    partition: BRepPartitionResult,
+    walls: tuple[int, ...],
+    owners: tuple[int, ...],
+    layer_ids: list[str],
+    layer_planes: list[tuple[np.ndarray, float, float]],
+    total: float,
+) -> tuple[list[int], list[int], list[int], list[float], list[float], list[int]]:
+    if partition.topological_dimension != 3:
+        raise _unsupported("A wall extrusion must produce a 3D partition.")
+    partition_regions = {region.name: region for region in partition.regions}
+    region_by_solid = {
+        entity.index: region.name
+        for region in partition.regions
+        for entity in region.entity_ids
+    }
+    scale = max(
+        1.0,
+        float(
+            np.max(
+                np.abs(np.asarray(source.geometry.vertex_points, dtype=np.float64)),
+                initial=0.0,
+            )
+        ),
+    )
+    plane_tolerance = 1024.0 * np.finfo(np.float64).eps * scale
+    slabs: list[int] = []
+    bottoms: list[int] = []
+    tops: list[int] = []
+    volumes: list[float] = []
+    residuals: list[float] = []
+    slab_owners: list[int] = []
+    for wall, owner, layer_id, (normal, offset, area) in zip(
+        walls, owners, layer_ids, layer_planes, strict=True
+    ):
+        layer_region = partition_regions.get(layer_id)
+        if layer_region is None:
+            raise _unsupported("The partition lost a declared wall-layer region.")
+        if len(layer_region.entity_ids) != 1:
+            raise _unsupported(
+                "Each extruded wall must remain one exact layer solid after partition."
+            )
+        slab = layer_region.entity_ids[0].index
+        slab_faces = partition.model.topology.solid_faces[slab]
+        bottom_faces: list[int] = []
+        cap_faces: list[int] = []
+        for face_index in slab_faces:
+            face_plane = _plane(partition.model, face_index)
+            if face_plane is None:
+                continue
+            face_normal, face_offset = face_plane
+            alignment = float(normal @ face_normal)
+            if abs(abs(alignment) - 1.0) > 1.0e-12:
+                continue
+            level = alignment * face_offset
+            if abs(level - offset) <= plane_tolerance:
+                bottom_faces.append(face_index)
+            elif abs(level - (offset - total)) <= plane_tolerance:
+                cap_faces.append(face_index)
+        if len(bottom_faces) != 1 or len(cap_faces) != 1:
+            raise _unsupported(
+                "A wall slab must retain one exact wall face and one exact cap face."
+            )
+        bottom, cap = bottom_faces[0], cap_faces[0]
+        bottom_regions = tuple(
+            region_by_solid[index]
+            for index in partition.model.topology.face_solids[bottom]
+        )
+        cap_regions = tuple(
+            region_by_solid[index] for index in partition.model.topology.face_solids[cap]
+        )
+        if bottom_regions != (layer_id,):
+            raise _unsupported("The extruded wall face lost its exact layer identity.")
+        expected_cap_regions = {layer_id}
+        if f"core:{owner}" in partition_regions:
+            expected_cap_regions.add(f"core:{owner}")
+        if set(cap_regions) != expected_cap_regions:
+            raise _unsupported(
+                "The extruded cap must be shared only by its layer and any remaining source core."
+            )
+        lateral_faces = set(slab_faces) - {bottom, cap}
+        if any(
+            len(partition.model.topology.face_solids[face]) != 1 for face in lateral_faces
+        ):
+            raise _unsupported(
+                "Extruded slab lateral faces must lie on the source boundary."
+            )
+        expected_volume = area * total
+        volume = _solid_volume(partition.model, slab)
+        residual = abs(volume - expected_volume) / expected_volume
+        if residual > 1.0e-9:
+            raise _unsupported("The partition changed the declared wall-slab volume.")
+        slabs.append(slab)
+        bottoms.append(bottom)
+        tops.append(cap)
+        volumes.append(volume)
+        slab_owners.append(owner)
+        residuals.append(residual)
+    return slabs, bottoms, tops, volumes, residuals, slab_owners
+
+
 def prepare_boundary_layer_extrusion(
     source: BRepModel,
     control: BoundaryLayerControl,
@@ -583,96 +685,10 @@ def prepare_boundary_layer_extrusion(
         tessellation=tessellation,
     )
 
-    if partition.topological_dimension != 3:
-        raise _unsupported("A wall extrusion must produce a 3D partition.")
-    partition_regions = {region.name: region for region in partition.regions}
-    region_by_solid = {
-        entity.index: region.name
-        for region in partition.regions
-        for entity in region.entity_ids
-    }
-    scale = max(
-        1.0,
-        float(
-            np.max(
-                np.abs(np.asarray(source.geometry.vertex_points, dtype=np.float64)),
-                initial=0.0,
-            )
-        ),
+    slabs, bottoms, tops, volumes, residuals, slab_owners = _certify_partitioned_slabs(
+        source, partition, walls, owners, layer_ids, layer_planes, total
     )
-    plane_tolerance = 1024.0 * np.finfo(np.float64).eps * scale
-    slabs: list[int] = []
-    bottoms: list[int] = []
-    tops: list[int] = []
-    volumes: list[float] = []
-    residuals: list[float] = []
-    slab_owners: list[int] = []
-    for wall, owner, layer_id, (normal, offset, area) in zip(
-        walls, owners, layer_ids, layer_planes, strict=True
-    ):
-        layer_region = partition_regions.get(layer_id)
-        if layer_region is None:
-            raise _unsupported("The partition lost a declared wall-layer region.")
-        if len(layer_region.entity_ids) != 1:
-            raise _unsupported(
-                "Each extruded wall must remain one exact layer solid after partition."
-            )
-        slab = layer_region.entity_ids[0].index
-        slab_faces = partition.model.topology.solid_faces[slab]
-        bottom_faces: list[int] = []
-        cap_faces: list[int] = []
-        for face_index in slab_faces:
-            face_plane = _plane(partition.model, face_index)
-            if face_plane is None:
-                continue
-            face_normal, face_offset = face_plane
-            alignment = float(normal @ face_normal)
-            if abs(abs(alignment) - 1.0) > 1.0e-12:
-                continue
-            level = alignment * face_offset
-            if abs(level - offset) <= plane_tolerance:
-                bottom_faces.append(face_index)
-            elif abs(level - (offset - total)) <= plane_tolerance:
-                cap_faces.append(face_index)
-        if len(bottom_faces) != 1 or len(cap_faces) != 1:
-            raise _unsupported(
-                "A wall slab must retain one exact wall face and one exact cap face."
-            )
-        bottom, cap = bottom_faces[0], cap_faces[0]
-        bottom_regions = tuple(
-            region_by_solid[index]
-            for index in partition.model.topology.face_solids[bottom]
-        )
-        cap_regions = tuple(
-            region_by_solid[index] for index in partition.model.topology.face_solids[cap]
-        )
-        if bottom_regions != (layer_id,):
-            raise _unsupported("The extruded wall face lost its exact layer identity.")
-        expected_cap_regions = {layer_id}
-        if f"core:{owner}" in partition_regions:
-            expected_cap_regions.add(f"core:{owner}")
-        if set(cap_regions) != expected_cap_regions:
-            raise _unsupported(
-                "The extruded cap must be shared only by its layer and any remaining source core."
-            )
-        lateral_faces = set(slab_faces) - {bottom, cap}
-        if any(
-            len(partition.model.topology.face_solids[face]) != 1 for face in lateral_faces
-        ):
-            raise _unsupported(
-                "Extruded slab lateral faces must lie on the source boundary."
-            )
-        expected_volume = area * total
-        volume = _solid_volume(partition.model, slab)
-        residual = abs(volume - expected_volume) / expected_volume
-        if residual > 1.0e-9:
-            raise _unsupported("The partition changed the declared wall-slab volume.")
-        slabs.append(slab)
-        bottoms.append(bottom)
-        tops.append(cap)
-        volumes.append(volume)
-        slab_owners.append(owner)
-        residuals.append(residual)
+    partition_regions = {region.name for region in partition.regions}
 
     controlled_cores = {
         solid_id for solid_id in np.asarray(volume_scope.entity_ids, dtype=np.int64)

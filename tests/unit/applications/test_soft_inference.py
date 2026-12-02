@@ -33,7 +33,7 @@ from phydrax.optim import SQP
 from tests._control_systems import make_discrete_control_dynamics
 
 
-def test_soft_inference_scenario_1() -> None:
+def test_reduced_rod_physical_maps_round_trip_and_enforce_spd() -> None:
     parameterization = ReducedRodParameterization(
         (
             PositiveParameterMap("density", minimum=1e-6),
@@ -59,6 +59,11 @@ def test_soft_inference_scenario_1() -> None:
     assert float(physical["density"]) > 0.0
     assert 0.0 < float(physical["friction"]) < 1.0
     assert np.min(np.linalg.eigvalsh(np.asarray(physical["constitutive"]))) > 0.0
+
+
+def test_calibration_recovers_synthetic_parameter_with_disjoint_held_out_evidence() -> (
+    None
+):
     problem, _ = _calibration_problem()
     initial = problem.parameterization.to_latent({"stiffness": jnp.asarray(0.5)})
 
@@ -75,6 +80,9 @@ def test_soft_inference_scenario_1() -> None:
     assert result.validation.experiment_ids == ("validation:load-2.5",)
     assert result.held_out.experiment_ids == ("held-out:load-3",)
     assert np.all(np.isfinite(np.asarray(result.identifiability.latent_covariance)))
+
+
+def test_rank_deficient_training_data_is_not_made_identifiable_by_acceptance() -> None:
     parameterization = ReducedRodParameterization(
         (
             PositiveParameterMap("density", minimum=0.0, maximum=5.0),
@@ -117,6 +125,43 @@ def test_soft_inference_scenario_1() -> None:
     assert not bool(evidence.accepted)
     assert np.all(np.isnan(np.asarray(evidence.latent_covariance)))
     assert np.linalg.norm(np.asarray(evidence.null_projection)) > 0.0
+
+
+def test_weak_identifiable_parameter_retains_fisher_variance() -> None:
+    maps = ReducedRodParameterization((PositiveParameterMap("x"),))
+    source = {"x": jnp.log(2.0) * jnp.ones(2)}
+    scales = jnp.asarray([2.0, 2e-5])
+    experiments = tuple(
+        CalibrationExperiment(
+            lambda physical, args: scales * physical["x"],
+            split=split,
+            experiment_id=split,
+            route_id="diagonal",
+        )
+        for split in ("train", "held_out")
+    )
+    problem = ReducedRodCalibrationProblem(
+        maps,
+        source,
+        source,
+        experiments,
+        acceptance=CalibrationAcceptance(maximum_held_out_rmse=1.0),
+        realize=lambda p, s: p,
+        source_realization_id="source",
+        rod_id="rod",
+        reduction_id="reduction",
+        actuator_id="actuator",
+        plant_id="plant",
+        problem_id="weak-coordinate",
+    )
+    evidence = problem.identifiability({"x": jnp.zeros(2)})
+    assert evidence.full_rank and evidence.accepted
+    np.testing.assert_allclose(
+        evidence.latent_covariance, np.diag([1.0, 1e10]), rtol=1e-12
+    )
+    np.testing.assert_allclose(
+        evidence.physical_covariance, np.diag([0.25, 2.5e9]), rtol=1e-12
+    )
 
 
 def _calibration_problem(*, held_out_observation: float = 6.0) -> Any:
@@ -176,7 +221,9 @@ def _calibration_problem(*, held_out_observation: float = 6.0) -> Any:
     return problem, source_realization
 
 
-def test_soft_inference_scenario_2() -> None:
+def test_held_out_failure_rejects_candidate_and_retains_exact_source_realization() -> (
+    None
+):
     problem, source_realization = _calibration_problem(held_out_observation=100.0)
     initial = problem.parameterization.to_latent({"stiffness": jnp.asarray(0.5)})
 
@@ -188,6 +235,9 @@ def test_soft_inference_scenario_2() -> None:
     assert result.accepted_realization_id == problem.source_realization_id
     assert bool(result.training.accepted)
     assert not bool(result.held_out.accepted)
+
+
+def test_co_design_lowers_to_existing_state_design_and_sqp_with_bound_ids() -> None:
     problem, source_design, _ = _co_design_problem()
 
     state_design = problem.as_state_design_problem()
@@ -201,6 +251,9 @@ def test_soft_inference_scenario_2() -> None:
     assert problem.actuator_id == "actuator:tendon-a"
     assert problem.control_id == "control:piecewise-constant-a"
     assert problem.fixed_mode_id == "mode:contact-free-taut"
+
+
+def test_co_design_rejects_mode_boundary_and_retains_source_design() -> None:
     problem, source_design, source_realization = _co_design_problem(contact_margin=0.0)
     optimization = _CoDesignOptimization(
         jnp.asarray([2.0]),
@@ -220,6 +273,9 @@ def test_soft_inference_scenario_2() -> None:
         result.accepted_design["length"],
         problem.parameterization.to_physical(source_design)["length"],
     )
+
+
+def test_soft_plant_mpc_retains_selected_replay_and_fixed_mode_evidence() -> None:
     grid = TimeGrid(jnp.asarray([0.0, 1.0]), time_id="soft-mpc:grid")
     dynamics = make_discrete_control_dynamics(
         lambda context, state, control, args: state + args["stiffness"] * control,

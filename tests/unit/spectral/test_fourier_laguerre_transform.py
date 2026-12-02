@@ -37,7 +37,7 @@ def _valid_spherical_modes(plan: SphericalHarmonicPlan) -> jax.Array:
     return (jnp.abs(order) <= degree) & (degree >= abs(plan.spin))
 
 
-def test_fourier_laguerre_transform_scenario_1() -> None:
+def test_radial_laguerre_plan_uses_correct_quadrature_and_roots() -> None:
     tau = 1.7
     one = RadialLaguerrePlan(1, tau=tau)
     two = RadialLaguerrePlan(2, tau=tau)
@@ -74,6 +74,9 @@ def test_fourier_laguerre_transform_scenario_1() -> None:
 
     assert jnp.allclose(plan.balanced_basis, expected, rtol=2e-11, atol=2e-11)
     assert plan.orthogonality_defect <= 256 * 8 * np.finfo(np.float64).eps
+
+
+def test_radial_laguerre_analysis_synthesis_preserves_batched_coefficients() -> None:
     first = RadialLaguerrePlan(8, tau=1.0)
     second = RadialLaguerrePlan(8, tau=2.5)
     coefficients = jr.normal(jr.key(1), (8,)) + 1j * jr.normal(jr.key(2), (8,))
@@ -146,6 +149,9 @@ def test_fourier_laguerre_transform_scenario_1() -> None:
         assert actual.shape == plan.coefficient_shape
         assert jnp.allclose(actual, coefficients, rtol=1e-10, atol=1e-10)
         assert jnp.allclose(actual, expected, rtol=1e-12, atol=1e-12)
+
+
+def test_fourier_laguerre_separates_angular_and_radial_coordinates() -> None:
     radial = RadialLaguerrePlan(3)
     recursive_angular = SphericalHarmonicPlan(
         4, spin=1, reality=False, execution="recursive"

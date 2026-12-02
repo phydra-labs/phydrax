@@ -85,7 +85,8 @@ def _catalog(
         arrays.append(array)
         payload_shapes.append(tuple(array.shape[1:]))
         dtypes.append(str(array.dtype))
-    assert count is not None
+    if count is None:
+        raise RuntimeError("A nonempty decision catalog did not bind a candidate axis.")
     return (
         tree_definition.unflatten(arrays),
         count,
@@ -335,93 +336,8 @@ class ExhaustiveLinearOracle(AbstractLinearCombinatorialMethod):
         count = space.candidate_count
         width = min(self.batch_size, count)
         num_batches = ceil(count / width)
-        costs = jax.tree_util.tree_map(
-            lambda value: value.reshape((flat_batch,) + value.shape[len(batch_shape) :]),
-            problem.costs,
-        )
-        finite_cost = jnp.ones((flat_batch,), dtype=jnp.bool_)
-        for value in jax.tree_util.tree_leaves(costs):
-            feature_rank = value.ndim - 1
-            finite = jnp.isfinite(value)
-            if feature_rank:
-                finite = jnp.all(finite, axis=tuple(range(1, value.ndim)))
-            finite_cost = finite_cost & finite
-
-        initial = (
-            jnp.full((flat_batch,), jnp.inf, dtype=np.dtype(problem.cost_dtype)),
-            jnp.full((flat_batch,), jnp.inf, dtype=np.dtype(problem.cost_dtype)),
-            jnp.full((flat_batch,), -1, dtype=jnp.int32),
-            jnp.zeros((flat_batch,), dtype=jnp.bool_),
-            jnp.zeros((flat_batch,), dtype=jnp.bool_),
-        )
-
-        feature_catalogs = jax.tree_util.tree_leaves(space.features)
-        cost_leaves = jax.tree_util.tree_leaves(costs)
-
-        def body(
-            batch_index: Array, state: tuple[Array, Array, Array, Array, Array]
-        ) -> tuple[Array, Array, Array, Array, Array]:
-            best, second, best_index, has_best, has_second = state
-            raw_indices = batch_index * width + jnp.arange(width, dtype=jnp.int32)
-            in_range = raw_indices < count
-            safe_indices = jnp.minimum(raw_indices, count - 1)
-            candidate_valid = in_range & space.valid[safe_indices]
-            score = jnp.zeros((flat_batch, width), dtype=best.dtype)
-            for cost, catalog in zip(cost_leaves, feature_catalogs, strict=True):
-                feature = catalog[safe_indices].astype(cost.dtype)
-                feature_rank = feature.ndim - 1
-                product_ = cost[:, None] * feature[None, ...]
-                if feature_rank:
-                    product_ = jnp.sum(
-                        product_,
-                        axis=tuple(range(-feature_rank, 0)),
-                    )
-                score = score + product_
-            valid = finite_cost[:, None] & candidate_valid[None, :] & jnp.isfinite(score)
-            combined_values = jnp.concatenate(
-                (best[:, None], second[:, None], score),
-                axis=-1,
-            )
-            combined_valid = jnp.concatenate(
-                (has_best[:, None], has_second[:, None], valid),
-                axis=-1,
-            )
-            safe_values = jnp.where(combined_valid, combined_values, jnp.inf)
-            order = jnp.argsort(safe_values, axis=-1, stable=True)
-            first_slot = order[:, 0]
-            second_slot = order[:, 1]
-            next_best = jnp.take_along_axis(
-                combined_values, first_slot[:, None], axis=-1
-            )[:, 0]
-            next_second = jnp.take_along_axis(
-                combined_values, second_slot[:, None], axis=-1
-            )[:, 0]
-            next_has_best = jnp.any(combined_valid, axis=-1)
-            next_has_second = jnp.sum(combined_valid, axis=-1) > 1
-            combined_indices = jnp.concatenate(
-                (
-                    best_index[:, None],
-                    jnp.full((flat_batch, 1), -1, dtype=jnp.int32),
-                    jnp.broadcast_to(raw_indices, (flat_batch, width)),
-                ),
-                axis=-1,
-            )
-            next_index = jnp.take_along_axis(
-                combined_indices, first_slot[:, None], axis=-1
-            )[:, 0]
-            return (
-                jnp.where(next_has_best, next_best, jnp.inf),
-                jnp.where(next_has_second, next_second, jnp.inf),
-                jnp.where(next_has_best, next_index, -1),
-                next_has_best,
-                next_has_second,
-            )
-
-        best, second, flat_index, has_best, has_second = jax.lax.fori_loop(
-            0,
-            num_batches,
-            body,
-            initial,
+        best, second, flat_index, has_best, has_second, finite_cost = self._enumerate(
+            problem, space, width, num_batches
         )
         safe_index = jnp.clip(flat_index, 0, count - 1)
         decision_values = jax.tree_util.tree_map(
@@ -542,6 +458,109 @@ class ExhaustiveLinearOracle(AbstractLinearCombinatorialMethod):
             provenance=provenance,
             batch_shape=batch_shape,
         )
+
+    def _enumerate(
+        self,
+        problem: LinearCombinatorialProblem,
+        space: ExplicitDecisionSpace,
+        width: int,
+        num_batches: int,
+        /,
+    ) -> tuple[Array, Array, Array, Array, Array, Array]:
+        batch_shape = problem.batch_shape
+        flat_batch = problem.batch_size
+        count = space.candidate_count
+
+        costs = jax.tree_util.tree_map(
+            lambda value: value.reshape((flat_batch,) + value.shape[len(batch_shape) :]),
+            problem.costs,
+        )
+        finite_cost = jnp.ones((flat_batch,), dtype=jnp.bool_)
+        for value in jax.tree_util.tree_leaves(costs):
+            feature_rank = value.ndim - 1
+            finite = jnp.isfinite(value)
+            if feature_rank:
+                finite = jnp.all(finite, axis=tuple(range(1, value.ndim)))
+            finite_cost = finite_cost & finite
+
+        initial = (
+            jnp.full((flat_batch,), jnp.inf, dtype=np.dtype(problem.cost_dtype)),
+            jnp.full((flat_batch,), jnp.inf, dtype=np.dtype(problem.cost_dtype)),
+            jnp.full((flat_batch,), -1, dtype=jnp.int32),
+            jnp.zeros((flat_batch,), dtype=jnp.bool_),
+            jnp.zeros((flat_batch,), dtype=jnp.bool_),
+        )
+
+        feature_catalogs = jax.tree_util.tree_leaves(space.features)
+        cost_leaves = jax.tree_util.tree_leaves(costs)
+
+        def body(
+            batch_index: Array, state: tuple[Array, Array, Array, Array, Array]
+        ) -> tuple[Array, Array, Array, Array, Array]:
+            best, second, best_index, has_best, has_second = state
+            raw_indices = batch_index * width + jnp.arange(width, dtype=jnp.int32)
+            in_range = raw_indices < count
+            safe_indices = jnp.minimum(raw_indices, count - 1)
+            candidate_valid = in_range & space.valid[safe_indices]
+            score = jnp.zeros((flat_batch, width), dtype=best.dtype)
+            for cost, catalog in zip(cost_leaves, feature_catalogs, strict=True):
+                feature = catalog[safe_indices].astype(cost.dtype)
+                feature_rank = feature.ndim - 1
+                product_ = cost[:, None] * feature[None, ...]
+                if feature_rank:
+                    product_ = jnp.sum(
+                        product_,
+                        axis=tuple(range(-feature_rank, 0)),
+                    )
+                score = score + product_
+            valid = finite_cost[:, None] & candidate_valid[None, :] & jnp.isfinite(score)
+            combined_values = jnp.concatenate(
+                (best[:, None], second[:, None], score),
+                axis=-1,
+            )
+            combined_valid = jnp.concatenate(
+                (has_best[:, None], has_second[:, None], valid),
+                axis=-1,
+            )
+            safe_values = jnp.where(combined_valid, combined_values, jnp.inf)
+            order = jnp.argsort(safe_values, axis=-1, stable=True)
+            first_slot = order[:, 0]
+            second_slot = order[:, 1]
+            next_best = jnp.take_along_axis(
+                combined_values, first_slot[:, None], axis=-1
+            )[:, 0]
+            next_second = jnp.take_along_axis(
+                combined_values, second_slot[:, None], axis=-1
+            )[:, 0]
+            next_has_best = jnp.any(combined_valid, axis=-1)
+            next_has_second = jnp.sum(combined_valid, axis=-1) > 1
+            combined_indices = jnp.concatenate(
+                (
+                    best_index[:, None],
+                    jnp.full((flat_batch, 1), -1, dtype=jnp.int32),
+                    jnp.broadcast_to(raw_indices, (flat_batch, width)),
+                ),
+                axis=-1,
+            )
+            next_index = jnp.take_along_axis(
+                combined_indices, first_slot[:, None], axis=-1
+            )[:, 0]
+            return (
+                jnp.where(next_has_best, next_best, jnp.inf),
+                jnp.where(next_has_second, next_second, jnp.inf),
+                jnp.where(next_has_best, next_index, -1),
+                next_has_best,
+                next_has_second,
+            )
+
+        best, second, flat_index, has_best, has_second = jax.lax.fori_loop(
+            0,
+            num_batches,
+            body,
+            initial,
+        )
+
+        return best, second, flat_index, has_best, has_second, finite_cost
 
 
 __all__ = [

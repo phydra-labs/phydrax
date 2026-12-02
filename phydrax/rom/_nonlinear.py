@@ -20,6 +20,8 @@ from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ..linalg import AbstractVectorSpace, DualSpace
+from ..linalg._dense_svd import economy_svd
+from ..linalg._hermitian_spectral import HermitianSpectrum
 from ..optim import (
     AbstractLeastSquaresMethod,
     BoundedGaussNewton,
@@ -551,40 +553,41 @@ def prepare_thin_gnat(
     ):
         raise TypeError("residual_basis must use role='residual'.")
     basis = residual_basis.basis_matrix
-    raw_nodes = jnp.asarray(node_indices)
-    if raw_nodes.ndim != 1 or raw_nodes.size < residual_basis.rank:
+    host_nodes = np.asarray(node_indices)
+    if host_nodes.ndim != 1 or host_nodes.size < residual_basis.rank:
         raise ValueError("Thin GNAT requires at least residual-rank samples.")
-    if not jnp.issubdtype(raw_nodes.dtype, jnp.integer):
+    if not np.issubdtype(host_nodes.dtype, np.integer):
         raise TypeError("Thin GNAT node indices must contain integers.")
-    host_nodes = np.asarray(raw_nodes)
     if host_nodes.size and (
         host_nodes.min() < 0
         or host_nodes.max() >= basis.shape[0]
-        or host_nodes.min() < np.iinfo(np.int32).min
         or host_nodes.max() > np.iinfo(np.int32).max
     ):
         raise ValueError("Thin GNAT node indices are outside residual support.")
     if np.unique(host_nodes).size != host_nodes.size:
         raise ValueError("Thin GNAT node indices must be unique.")
-    nodes = raw_nodes.astype(jnp.int32)
+    nodes = jnp.asarray(host_nodes, dtype=jnp.int32)
     metric = jnp.asarray(residual_metric)
     if metric.shape != (basis.shape[0], basis.shape[0]):
         raise ValueError("Residual metric must match the residual full dimension.")
     sampled_basis = basis[nodes, :]
-    singular = np.linalg.svd(np.asarray(sampled_basis), compute_uv=False)
-    if singular[-1] <= np.finfo(singular.dtype).eps * max(float(singular[0]), 1.0):
+    spectrum = HermitianSpectrum(metric, tolerance=0.0)
+    if not bool(spectrum.valid & (spectrum.minimum_eigenvalue >= 0.0)):
+        raise ValueError(
+            "Thin GNAT residual metric must be finite Hermitian positive semidefinite."
+        )
+    left, singular, right = economy_svd(sampled_basis)
+    cutoff = jnp.finfo(singular.dtype).eps * jnp.maximum(singular[0], 1.0)
+    if not bool(jnp.all(jnp.isfinite(singular) & (singular > cutoff))):
         raise ValueError("Sampled residual basis is rank deficient.")
-    reconstruction = basis @ jnp.linalg.pinv(sampled_basis)
-    thin_gram = jnp.conj(reconstruction.T) @ metric @ reconstruction
-    thin_gram = 0.5 * (thin_gram + jnp.conj(thin_gram.T))
-    eigenvalues, eigenvectors = jnp.linalg.eigh(thin_gram)
-    if (
-        float(np.min(np.asarray(eigenvalues)))
-        < -64.0 * np.finfo(np.asarray(eigenvalues).dtype).eps
-    ):
-        raise ValueError("Thin GNAT residual metric is not positive semidefinite.")
-    clipped = jnp.maximum(eigenvalues, 0.0)
-    factor = jnp.sqrt(clipped)[:, None] * jnp.conj(eigenvectors.T)
+    metric_basis = jnp.sqrt(spectrum.eigenvalues)[:, None] * (
+        spectrum.eigenvectors.conj().T @ basis
+    )
+    weighted_samples = ((metric_basis @ right.conj().T) / singular) @ left.conj().T
+    _, scales, frame = economy_svd(weighted_samples)
+    if not bool(jnp.all(jnp.isfinite(scales)) & jnp.all(jnp.isfinite(frame))):
+        raise ValueError("Thin GNAT residual factor is nonfinite.")
+    factor = scales[::-1, None] * frame[::-1]
     provider = str(provider_id)
     if not provider:
         raise ValueError("provider_id must be non-empty.")
@@ -595,6 +598,7 @@ def prepare_thin_gnat(
             "provider": provider,
             "nodes": array_tree_fingerprint(nodes)["sha256"],
             "metric": array_tree_fingerprint(metric)["sha256"],
+            "residual_factor": array_tree_fingerprint(factor)["sha256"],
         }
     )
     return ThinGNATArtifact(

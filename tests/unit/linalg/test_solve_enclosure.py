@@ -35,6 +35,26 @@ def _unexpected_native() -> NoReturn:
     raise AssertionError("Preflight/replay must not execute a numerical candidate.")
 
 
+@pytest.mark.parametrize(
+    "resources",
+    [
+        linalg.ExactProofResources(max_dimension=1),
+        linalg.ExactProofResources(max_workspace_entries=1),
+        linalg.ExactProofResources(max_bits=1),
+    ],
+    ids=["dimension", "workspace", "bits"],
+)
+def test_replay_propagates_insufficient_proof_resources(
+    resources: linalg.ExactProofResources,
+) -> None:
+    prepared = _prepare(2 * jnp.eye(2, dtype=jnp.float32))
+    rhs = jnp.ones(2, dtype=jnp.float32)
+    receipt = linalg.certify_linear_solve_enclosure(prepared, rhs)
+    assert linalg.verify_linear_solve_enclosure(prepared, rhs, receipt)
+    with pytest.raises(linalg.ExactProofResourceError):
+        linalg.verify_linear_solve_enclosure(prepared, rhs, receipt, resources=resources)
+
+
 @pytest.mark.parametrize("double", [False, True])
 def test_nominal_proof_decodes_received_binary_third(double: bool) -> None:
     dtype = np.float64 if double else np.float32

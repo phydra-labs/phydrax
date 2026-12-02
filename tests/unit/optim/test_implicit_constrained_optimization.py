@@ -187,7 +187,7 @@ def test_constrained_initial_guess_has_zero_implicit_sensitivity() -> None:
     )
 
 
-def test_implicit_constrained_optimization_scenario_1() -> None:
+def test_ambiguous_active_set_fails_instead_of_selecting_a_subgradient() -> None:
     problem = _bound_problem()
     solve = eqx.filter_jit(
         lambda target: phx.optim.implicit_constrained_minimize(
@@ -200,6 +200,9 @@ def test_implicit_constrained_optimization_scenario_1() -> None:
 
     with pytest.raises(Exception, match="strictly complementary active set"):
         solve(jnp.array(1.0))
+
+
+def test_rank_deficient_active_kkt_system_fails_explicitly() -> None:
     constraint = phx.optim.NonlinearConstraint(
         lambda state, target: jnp.repeat(state - target, 2),
         lower=0.0,
@@ -220,6 +223,9 @@ def test_implicit_constrained_optimization_scenario_1() -> None:
 
     with pytest.raises(Exception, match="singular or did not converge"):
         solve(jnp.array([1.0]))
+
+
+def test_unsuccessful_constrained_primal_solve_fails_explicitly() -> None:
     problem = _bound_problem()
     solve = eqx.filter_jit(
         lambda target: phx.optim.implicit_constrained_minimize(

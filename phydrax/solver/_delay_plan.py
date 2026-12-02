@@ -132,19 +132,16 @@ def resolve_delay_solver(
 
     if solver is None:
         geometry = problem.state_geometry
-        intrinsic = _requires_geometric_solver(problem)
+        if geometry is not None and _requires_geometric_solver(problem):
+            if not problem.stochastic:
+                return RKMK(geometry)
+            if problem.interpretation == "ito":
+                raise ValueError(
+                    "Intrinsic Itô geometry requires an explicit second-order geometric interpretation."
+                )
+            return SRKMK(geometry)
         if problem.stochastic:
-            if intrinsic:
-                assert geometry is not None
-                if problem.interpretation == "ito":
-                    raise ValueError(
-                        "Intrinsic Itô geometry requires an explicit second-order geometric interpretation."
-                    )
-                return SRKMK(geometry)
             return dfx.Euler() if problem.interpretation == "ito" else dfx.EulerHeun()
-        if intrinsic:
-            assert geometry is not None
-            return RKMK(geometry)
         return dfx.Tsit5()
     if not isinstance(solver, dfx.AbstractSolver):
         raise TypeError("solver must be a Diffrax AbstractSolver or None.")

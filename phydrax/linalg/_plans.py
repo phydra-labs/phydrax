@@ -1218,8 +1218,7 @@ def _validate_dense_rectangular(
             "Dense rectangular methods require Euclidean or diagonal metric pairings."
         )
     _require_dense_candidate(problem, method, policy)
-    if isinstance(method, DenseQR):
-        assert isinstance(problem, LeastSquaresProblem)
+    if isinstance(method, DenseQR) and isinstance(problem, LeastSquaresProblem):
         rows = operator.target.size + (
             0 if problem.regularizer is None else problem.regularizer.target.size
         )

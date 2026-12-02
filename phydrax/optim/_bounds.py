@@ -1781,7 +1781,7 @@ def _solve_bound_constrained(
             not isinstance(initial_feasible, core.Tracer)
             and not np.asarray(initial_feasible).item()
         ):
-            return _infeasible_result(method, problem, parameters)
+            return _infeasible_result(method, problem, parameters, bounds)
         initial_status = jnp.where(
             initial_feasible,
             int(OptimizationStatus.ITERATING),
@@ -2299,11 +2299,11 @@ def _infeasible_result(
     ),
     problem: MinimizationProblem,
     parameters: PyTree[Any],
+    bounds: Bounds,
     /,
 ) -> MinimizationResult:
-    assert problem.bounds is not None
     diagnostics = OptimizationDiagnostics(
-        primal_feasibility=problem.bounds.violation(parameters),
+        primal_feasibility=bounds.violation(parameters),
     )
     provenance = OptimizationProvenance(
         problem_id=problem.problem_id,

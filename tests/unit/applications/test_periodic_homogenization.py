@@ -300,3 +300,18 @@ def test_laminate_conductivity_derivatives_follow_the_series_mean_at_every_order
             atol=1e-12 * max(1.0, float(jnp.max(jnp.abs(expected)))),
         )
         assert len(factorizations) == 1
+
+
+def test_barycentric_gradients_remain_affine_at_extreme_aspect_ratios() -> None:
+    from phydrax.discretization.fem._periodic_cell import simplex_gradients
+
+    stretch = jnp.asarray([1e-18, 2.0, 3.0], dtype=jnp.float64)
+    corners = jnp.concatenate((jnp.zeros((1, 3)), jnp.diag(stretch)), axis=0)[None, ...]
+    volumes, gradients = simplex_gradients(corners)
+    np.testing.assert_allclose(volumes, 1e-18, rtol=1e-12, atol=0.0)
+    np.testing.assert_allclose(
+        gradients[0, 1:] @ corners[0, 1:].T, np.eye(3), rtol=1e-12, atol=0.0
+    )
+    collapsed = corners.at[:, 1, :].set(corners[:, 0, :])
+    volume, failed = simplex_gradients(collapsed)
+    assert volume[0] == 0.0 and jnp.all(jnp.isnan(failed))

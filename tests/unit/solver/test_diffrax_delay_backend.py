@@ -270,7 +270,7 @@ def test_diffrax_delay_supports_stiff_implicit_solver_and_stage_time_bound() -> 
     assert jnp.max(lengths) <= solution.stats["maximum_causal_step"] + 1e-14
 
 
-def test_diffrax_delay_backend_scenario_1() -> None:
+def test_rejected_steps_never_enter_accepted_delay_history() -> None:
     solution = phx.solver.solve_diffrax_delay(
         _piecewise_problem(),
         save_times=jnp.asarray([2.0]),
@@ -287,6 +287,9 @@ def test_diffrax_delay_backend_scenario_1() -> None:
     assert jnp.all(jnp.diff(history_buffer.starts[:used]) > 0.0)
     assert jnp.all(history_buffer.ends[:used] > history_buffer.starts[:used])
     assert jnp.allclose(solution.states[0, 0], 3.5, atol=2e-5)
+
+
+def test_delay_discontinuity_schedule_generates_additive_descendants() -> None:
     delays = jnp.asarray([1.0, jnp.sqrt(2.0)])
     sources = jnp.asarray([-0.25, 0.0])
     schedule = _delay_discontinuity_times(
@@ -316,6 +319,9 @@ def test_diffrax_delay_backend_scenario_1() -> None:
             depth=2,
             max_discontinuities=11,
         )
+
+
+def test_complex_delay_and_fixed_capacity_segmented_route_use_real_coordinates() -> None:
     problem = _constant_delay_problem(
         lambda time, state, delayed, args: jnp.conj(delayed[0]),
         lambda time, args: jnp.asarray([1.0 + 0.25j]),

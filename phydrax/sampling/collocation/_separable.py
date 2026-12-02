@@ -19,7 +19,7 @@ from ..._doc import DOC_KEY0
 from ..._frozendict import frozendict
 from ..._strict import StrictModule
 from ...typing import PRNGKey
-from ._adaptive import AbstractCollocationPolicy
+from ._adaptive import _admit_scores, AbstractCollocationPolicy
 
 
 if TYPE_CHECKING:
@@ -470,15 +470,13 @@ def _axis_residual_marginals(
 ) -> frozendict[str, cx.AxisArray]:
     _single_component(constraint)
     score = constraint.pointwise_score(functions, batch, key=key)
-    data = jax.lax.stop_gradient(jnp.asarray(score.data, dtype=jnp.float64))
-    data = jnp.nan_to_num(
-        data,
-        nan=0.0,
-        posinf=jnp.finfo(data.dtype).max,
-        neginf=0.0,
+    logical = _logical_mask_field(batch)
+    masked = score * logical
+    active = cx.align_to(logical, masked.layout).data.astype(jnp.bool_)
+    values = jax.lax.stop_gradient(jnp.asarray(masked.data, dtype=jnp.float64))
+    masked = cx.AxisArray(
+        _admit_scores(jnp.where(active, values, 0.0)), axes=masked.layout
     )
-    score = cx.AxisArray(jnp.maximum(data, 0.0), dims=score.dims)
-    masked = score * _logical_mask_field(batch)
     marginals: dict[str, cx.AxisArray] = {}
     for axis in _axis_fields(batch):
         marginal = masked

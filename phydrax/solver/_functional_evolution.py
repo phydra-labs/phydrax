@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
@@ -33,6 +34,7 @@ from .._training_kernel import (
     run_training_attempt,
     TrainingAttemptOutcome,
     TrainingKernelSpec,
+    TrainingKernelState,
 )
 from ..optim._evolution_strategy import (
     AbstractDistributionEvolutionMethod,
@@ -49,6 +51,7 @@ from ._functional_kernel import (
     functional_training_tree,
 )
 from ._functional_objective import (
+    _FunctionalObjective,
     _PreparedObjective,
     evaluate_prepared_objective,
     prepared_data_metrics,
@@ -80,6 +83,104 @@ def _prepared_objective_total(
     del keys
     functions = eqx.combine(trained, held)
     return evaluate_prepared_objective(payload.objective, functions).total, ()
+
+
+def _report_accepted_evolution_update(
+    self: FunctionalSolver,
+    control: TrainingController,
+    attempt_state: TrainingKernelState,
+    objective: _FunctionalObjective,
+    prepared: _PreparedObjective,
+    params: PyTree[Any],
+    held: PyTree[Any],
+    terms_fn: Callable[[PyTree[Any], PyTree[Any], _PreparedObjective], Any],
+    evaluate_terms: Callable[[PyTree[Any], PyTree[Any], _PreparedObjective], Any],
+    data_metrics: Callable[
+        [PyTree[Any], PyTree[Any], _PreparedObjective], tuple[dict[str, Any], ...]
+    ],
+    names: tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]],
+    flags: tuple[bool, bool, bool],
+    tb_writer: _TensorBoardLogger | None,
+    tb_flush_every_: int,
+    step: int,
+    total_steps: int,
+    iter_: jax.Array,
+    loss_f: float,
+    iter_time_s: float,
+    keep_best: bool,
+    log_terms_: bool,
+    /,
+) -> None:
+    """Observe only an accepted generation; refresh no optimizer or selected state."""
+    term_names, model_loss_names, evaluation_term_names = names
+    log_step, tensorboard_step, session_step = flags
+    train_data_metrics: tuple[dict[str, Any], ...] = tuple({} for _ in self.terms)
+    eval_terms = jnp.zeros((0,), dtype=jnp.float64)
+    eval_data_metrics: tuple[dict[str, Any], ...] = tuple(
+        {} for _ in self.evaluation_terms
+    )
+    values_arr = jnp.zeros((0,), dtype=jnp.float64)
+    train_term_values = values_arr[: len(term_names)]
+    train_model_loss_terms = values_arr[len(term_names) :]
+    if log_terms_:
+        values_arr = jnp.asarray(
+            terms_fn(params, held, prepared),
+            dtype=jnp.float64,
+        )
+        train_term_values = values_arr[: len(term_names)]
+        train_model_loss_terms = values_arr[len(term_names) :]
+        train_data_metrics = data_metrics(params, held, prepared)
+        prepared_evaluation = objective.prepare_evaluation(
+            key=functional_site_key(attempt_state, "report-evaluation"),
+            iteration=iter_,
+        )
+        eval_terms = evaluate_terms(
+            params,
+            held,
+            prepared_evaluation,
+        )
+        eval_data_metrics = data_metrics(
+            params,
+            held,
+            prepared_evaluation,
+        )
+
+    best_display = _best_display_value(
+        control.progress.best_value,
+        loss_f,
+        keep_best=keep_best,
+    )
+    scalars = _training_scalars(
+        loss=loss_f,
+        best_loss=best_display,
+        evaluation_loss=None,
+        iter_time_s=iter_time_s,
+        train_term_names=term_names,
+        train_terms=train_term_values,
+        train_data_metrics=train_data_metrics,
+        train_model_loss_names=model_loss_names,
+        train_model_loss_terms=train_model_loss_terms,
+        evaluation_term_names=evaluation_term_names,
+        eval_terms=eval_terms,
+        eval_data_metrics=eval_data_metrics,
+        log_terms=log_terms_,
+    )
+    if session_step:
+        control.deliver(
+            TrainingIterationKind.UPDATE,
+            metrics=scalars,
+        )
+    if log_step:
+        _emit_training_scalars(
+            scalars,
+            backend="native-evolution",
+            step=step,
+            total_steps=total_steps,
+        )
+    if tensorboard_step and tb_writer is not None:
+        _write_tensorboard_scalars(tb_writer, scalars, step=step)
+        if step % tb_flush_every_ == 0:
+            tb_writer.flush()
 
 
 def _solve_distribution_evolution(
@@ -266,76 +367,30 @@ def _solve_distribution_evolution(
                 tensorboard_step = tb_every_ is not None and (step % tb_every_ == 0)
                 session_step = session is not None and step % session_every_ == 0
                 report_step = log_step or tensorboard_step or session_step
-                train_data_metrics: tuple[dict[str, Any], ...] = tuple(
-                    {} for _ in self.terms
-                )
-                eval_terms = jnp.zeros((0,), dtype=jnp.float64)
-                eval_data_metrics: tuple[dict[str, Any], ...] = tuple(
-                    {} for _ in self.evaluation_terms
-                )
-                values_arr = jnp.zeros((0,), dtype=jnp.float64)
-                train_term_values = values_arr[: len(term_names)]
-                train_model_loss_terms = values_arr[len(term_names) :]
-                if log_terms_ and report_step:
-                    values_arr = jnp.asarray(
-                        terms_fn(params, held, prepared),
-                        dtype=jnp.float64,
-                    )
-                    train_term_values = values_arr[: len(term_names)]
-                    train_model_loss_terms = values_arr[len(term_names) :]
-                    train_data_metrics = _data_metrics_for_terms(params, held, prepared)
-                    prepared_evaluation = objective.prepare_evaluation(
-                        key=functional_site_key(attempt_state, "report-evaluation"),
-                        iteration=iter_,
-                    )
-                    eval_terms = _evaluation_term_values_for_params(
-                        params,
-                        held,
-                        prepared_evaluation,
-                    )
-                    eval_data_metrics = _data_metrics_for_terms(
-                        params,
-                        held,
-                        prepared_evaluation,
-                    )
-
                 if report_step:
-                    best_display = _best_display_value(
-                        control.progress.best_value,
+                    _report_accepted_evolution_update(
+                        self,
+                        control,
+                        attempt_state,
+                        objective,
+                        prepared,
+                        params,
+                        held,
+                        terms_fn,
+                        _evaluation_term_values_for_params,
+                        _data_metrics_for_terms,
+                        (term_names, model_loss_names, evaluation_term_names),
+                        (log_step, tensorboard_step, session_step),
+                        tb_writer,
+                        tb_flush_every_,
+                        step,
+                        total_steps,
+                        iter_,
                         loss_f,
-                        keep_best=keep_best,
+                        iter_time_s,
+                        keep_best,
+                        log_terms_,
                     )
-                    scalars = _training_scalars(
-                        loss=loss_f,
-                        best_loss=best_display,
-                        evaluation_loss=None,
-                        iter_time_s=iter_time_s,
-                        train_term_names=term_names,
-                        train_terms=train_term_values,
-                        train_data_metrics=train_data_metrics,
-                        train_model_loss_names=model_loss_names,
-                        train_model_loss_terms=train_model_loss_terms,
-                        evaluation_term_names=evaluation_term_names,
-                        eval_terms=eval_terms,
-                        eval_data_metrics=eval_data_metrics,
-                        log_terms=log_terms_,
-                    )
-                    if session_step:
-                        control.deliver(
-                            TrainingIterationKind.UPDATE,
-                            metrics=scalars,
-                        )
-                    if log_step:
-                        _emit_training_scalars(
-                            scalars,
-                            backend="native-evolution",
-                            step=step,
-                            total_steps=total_steps,
-                        )
-                    if tensorboard_step and tb_writer is not None:
-                        _write_tensorboard_scalars(tb_writer, scalars, step=step)
-                        if step % tb_flush_every_ == 0:
-                            tb_writer.flush()
                 if control.stop_requested:
                     break
                 if signal_guard.stop_requested:

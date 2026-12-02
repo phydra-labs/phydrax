@@ -180,11 +180,15 @@ class SpectralConservationMethodPlan(StrictModule):
         if not all(axis.periodic for axis in discretization.axes):
             raise ValueError("Spectral conservation requires periodic axes.")
         if self.split_form is None:
-            assert self.pseudospectral is not None
+            plan = self.pseudospectral
+            if plan is None:
+                raise RuntimeError(
+                    "Projected-flux conservation requires a pseudospectral plan."
+                )
             nonlinear = (
                 self.flux_polynomial_degree is None or self.flux_polynomial_degree > 1
             )
-            pseudospectral = self.pseudospectral.prepare(
+            pseudospectral = plan.prepare(
                 discretization,
                 required_polynomial_degree=self.flux_polynomial_degree,
                 nonlinear=nonlinear,
@@ -481,8 +485,12 @@ class PreparedSpectralConservationDynamics(StrictModule):
     ) -> tuple[Array, Array]:
         coefficients = self._validate_state(state)
         if self.method.split_form is None:
-            assert self.method.pseudospectral is not None
-            dealiasing = self.method.pseudospectral.dealiasing
+            method = self.method.pseudospectral
+            if method is None:
+                raise RuntimeError(
+                    "Projected-flux conservation requires a prepared method."
+                )
+            dealiasing = method.dealiasing
             physical = dealiasing.reconstruct(coefficients)
             convective = jnp.zeros_like(coefficients)
             for axis in range(len(self.discretization.axes)):

@@ -117,8 +117,10 @@ def _flatten_targets(batch: MLBatch, /) -> tuple[Array, Array]:
     if width <= 0:
         width = 1
     values = targets.reshape(sample_shape + (width,))
-    assert batch.target_mask is not None
-    mask = batch.target_mask.reshape(sample_shape + (width,))
+    target_mask = batch.target_mask
+    if target_mask is None:
+        raise RuntimeError("An ML batch with targets must have a target mask.")
+    mask = target_mask.reshape(sample_shape + (width,))
     return values, mask
 
 

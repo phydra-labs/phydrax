@@ -92,7 +92,7 @@ def test_surrogate_decision_requires_causal_exact_control_replay() -> None:
     assert accepted.active_sample_count == 2
 
 
-def test_skeletal_muscle_control_replay_scenario_1() -> None:
+def test_pure_relative_replay_handles_zero_exact_values_without_nan() -> None:
     _, problem, parameterization, _ = _motor_control_problem()
     replay = SkeletalSurrogateReplayPlan(
         problem,
@@ -127,6 +127,9 @@ def test_skeletal_muscle_control_replay_scenario_1() -> None:
     assert not bool(nonzero_evidence.accepted)
     assert jnp.all(jnp.isfinite(relative_gradient(zero_values)))
     assert jnp.all(jnp.isfinite(relative_gradient(nonzero_values)))
+
+
+def test_replay_promotes_integer_exact_values_before_comparison() -> None:
     _, problem, parameterization, _ = _motor_control_problem()
     replay = SkeletalSurrogateReplayPlan(
         problem,
@@ -152,6 +155,11 @@ def test_skeletal_muscle_control_replay_scenario_1() -> None:
     assert jnp.isclose(evidence.maximum_absolute_error, 0.9)
     assert jnp.isclose(evidence.maximum_relative_error, 0.9)
     assert not bool(evidence.accepted)
+
+
+def test_exact_observation_operator_identity_prevents_replay_provenance_collision() -> (
+    None
+):
     _, problem, parameterization, _ = _motor_control_problem()
     first_state_coordinate = SkeletalReplayObservationOperator(
         lambda trajectory: trajectory.states[:-1, 0, 0],

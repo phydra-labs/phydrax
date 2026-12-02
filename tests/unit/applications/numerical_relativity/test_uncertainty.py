@@ -68,7 +68,7 @@ def _error(realization: Any, scale: Any) -> Any:
     )
 
 
-def test_uncertainty_scenario_1() -> None:
+def test_multifidelity_composition_keeps_levels_and_uncertainties_separate() -> None:
     exact = _component("exact-baseline", "exact:r1", lambda p: p)
     perturbative = _component("perturbative-correction", "pert:r2", lambda p: 0.1 * p**2)
     rom = _component("rom-correction", "rom:r3", lambda p: 0.2 * jnp.sin(p))
@@ -124,6 +124,9 @@ def test_uncertainty_scenario_1() -> None:
     assert bool(sensitivity.derivative_valid)
     assert float(sensitivity.jvp_finite_difference_residual) < 2.0e-3
     assert float(sensitivity.vjp_pairing_residual) < 1.0e-6
+
+
+def test_unknown_numerical_or_model_error_is_not_silently_zero() -> None:
     components = (
         _component("exact-baseline", "exact:r1", lambda p: p),
         _component("perturbative-correction", "pert:r2", lambda p: p * 0.0),
@@ -139,6 +142,9 @@ def test_uncertainty_scenario_1() -> None:
     assert not bool(result.uncertainty_qualified)
     assert jnp.all(jnp.isinf(result.numerical_error_bound))
     assert jnp.all(jnp.isnan(result.discrepancy_covariance))
+
+
+def test_learned_closure_requires_all_evidence_and_only_adds_to_native_physics() -> None:
     candidate = LearnedClosureCandidate(
         lambda value: 0.1 * value,
         native_model_id="z4c:native",

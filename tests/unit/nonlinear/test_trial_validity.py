@@ -26,7 +26,7 @@ def _problem() -> Any:
     )
 
 
-def test_trial_validity_scenario_1() -> None:
+def test_nonlinear_unrecoverable_domain_failure_is_typed() -> None:
     for method in (nl.NewtonKrylov(), nl.NewtonTrustRegion()):
         result = jax.jit(
             lambda state: method.solve(
@@ -40,6 +40,9 @@ def test_trial_validity_scenario_1() -> None:
         assert result.diagnostics.residual_evaluations == 0
         assert result.diagnostics.jacobian_preparations == 0
         assert jnp.array_equal(result.state, jnp.asarray([-1.0]))
+
+
+def test_nonlinear_backtracking_recovers_from_rejected_trial() -> None:
     result = jax.jit(
         lambda initial: nl.NewtonKrylov().solve(
             _problem(),
@@ -55,6 +58,9 @@ def test_trial_validity_scenario_1() -> None:
     assert result.diagnostics.domain_failures > 0
     assert result.diagnostics.nonfinite_trials == 0
     assert jnp.allclose(result.state, jnp.ones(1), atol=1e-9)
+
+
+def test_nonlinear_trial_validity_identity_is_required() -> None:
     problem = _problem()
     prepared = nl.prepare_nonlinear(problem, jnp.asarray([1.0]))
     changed = nl.NonlinearSystemProblem(
@@ -150,7 +156,7 @@ def test_mapped_newton_never_evaluates_invalid_residual_or_jacobian_lane() -> No
         assert jnp.allclose(result.state[:, 0], jnp.asarray([-1.0, 1.0]), atol=1e-9)
 
 
-def test_trial_validity_scenario_2() -> None:
+def test_trial_validity_masks_invalid_lanes_in_nested_transformed_derivatives() -> None:
     problem = _problem()
     states = jnp.asarray([[-1.0], [4.0]])
     mapped = jax.vmap(problem.residual)
@@ -170,6 +176,9 @@ def test_trial_validity_scenario_2() -> None:
     nested = jax.vmap(jax.vmap(problem.residual))
     nested_gradient = jax.jit(jax.grad(lambda x: jnp.sum(nested(x))))(nested_states)
     assert jnp.allclose(nested_gradient, jnp.asarray([[[0.0], [1.0]], [[0.25], [0.0]]]))
+
+
+def test_rejected_nonlinear_trial_does_not_consume_residual_evaluation_budget() -> None:
     for method in (
         nl.NewtonKrylov(),
         nl.NewtonTrustRegion(trust_region=nl.RootTrustRegion(initial_radius=100.0)),

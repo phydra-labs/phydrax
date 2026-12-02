@@ -840,7 +840,7 @@ def _support(topology: str) -> SupportTuple:
     )
 
 
-def test_artifact_repository_scenario_1() -> None:
+def test_same_and_topology_change_restart_admission_is_exact() -> None:
     source = _support("two-shards")
     target = _support("four-shards")
     same = TopologyRestartRelation(source, source, "bitwise")
@@ -869,6 +869,9 @@ def test_artifact_repository_scenario_1() -> None:
     assert not admit_topology_restart(changed, strict).admitted
     assert admit_topology_restart(changed, qualified).admitted
     assert not admit_topology_restart(unsupported, qualified).admitted
+
+
+def test_restore_plan_rejects_chunk_holes_and_mapping_overlaps() -> None:
     support = _support("canonical")
     relation = TopologyRestartRelation(support, support, "bitwise")
     policy = TopologyRestartPolicy(allow_topology_change=False)

@@ -533,6 +533,144 @@ def _collect_file_artifacts(
     return tuple(published), ""
 
 
+def _execute_in_workspace(
+    executable: PinnedExecutable,
+    command: tuple[str, ...],
+    root: Path,
+    stdin: bytes,
+    policy: ExternalExecutionPolicy,
+    overrides: dict[str, str],
+    enforcement: ExternalEnforcement,
+    start: float,
+    timeout: float,
+    max_output_bytes: int,
+    /,
+) -> tuple[int | None, bool, bytes, bytes, str]:
+    """Own the executable snapshot, process group and bounded command logs."""
+    directory = str(root)
+    out_path, err_path = root / ".phydrax-stdout", root / ".phydrax-stderr"
+    in_path = root / ".phydrax-stdin"
+    in_path.write_bytes(stdin)
+    env = (
+        dict(os.environ)
+        if policy.inherit_environment
+        else {
+            key: os.environ[key]
+            for key in policy.allowed_environment_variables
+            if key in os.environ
+        }
+    )
+    env.update(
+        {"HOME": directory, "TMPDIR": directory, "TMP": directory, "TEMP": directory}
+    )
+    env.update(overrides)
+    returncode = None
+    timed_out = False
+    error = ""
+    with (
+        in_path.open("rb") as inp,
+        out_path.open("w+b") as out,
+        err_path.open("w+b") as err,
+    ):
+        process = None
+        try:
+            executable_snapshot = _snapshot_executable(executable, root)
+            with open_regular_file(executable_snapshot) as executable_stream:
+                executable_descriptor = executable_stream.fileno()
+                execution_path = (
+                    str(executable_snapshot)
+                    if enforcement == "trusted-local-private-snapshot"
+                    else executable.path
+                    if enforcement == "trusted-local-verified-path"
+                    else _descriptor_execution_path(executable_descriptor)
+                )
+                inherited_descriptors = (
+                    (executable_descriptor,)
+                    if enforcement == "trusted-local-direct-descriptor"
+                    else ()
+                )
+                process = subprocess.Popen(
+                    command,
+                    executable=execution_path,
+                    pass_fds=inherited_descriptors,
+                    cwd=directory,
+                    env=env,
+                    stdin=inp,
+                    stdout=out,
+                    stderr=err,
+                    start_new_session=True,
+                )
+                poll_interval = 0.0005
+                while process.poll() is None:
+                    if time.monotonic() - start >= timeout:
+                        timed_out = True
+                        error = f"Command exceeded {timeout:g} seconds."
+                        break
+                    if (
+                        os.fstat(out.fileno()).st_size + os.fstat(err.fileno()).st_size
+                        > max_output_bytes
+                    ):
+                        error = "Command logs exceed max_output_bytes."
+                        break
+                    time.sleep(poll_interval)
+                    poll_interval = min(poll_interval * 2.0, 0.01)
+        except (OSError, ValueError) as failure:
+            error = f"{type(failure).__name__}: {failure}"
+        finally:
+            if process is not None:
+                _kill_process_group(process)
+                returncode = process.returncode
+        total_log_bytes = os.fstat(out.fileno()).st_size + os.fstat(err.fileno()).st_size
+        out.seek(0)
+        stdout = out.read(max_output_bytes)
+        err.seek(0)
+        stderr = err.read(max(0, max_output_bytes - len(stdout)))
+        if total_log_bytes > max_output_bytes:
+            error = error or "Command logs exceed max_output_bytes."
+    if not error and returncode != 0:
+        error = f"Command exited with status {returncode}."
+    return returncode, timed_out, stdout, stderr, error
+
+
+def _collect_detached_outputs(
+    root: Path,
+    output_names: tuple[str, ...],
+    executable: PinnedExecutable,
+    remaining: int,
+    error: str,
+    /,
+) -> tuple[tuple[PinnedOutput, ...], str]:
+    """Read outputs in request order using the allowance left after the logs."""
+    detached: list[PinnedOutput] = []
+    for name in output_names:
+        try:
+            resource = read_bounded_resource(
+                name, trusted_root=root, limits=_limits(max(1, remaining))
+            )
+            if len(resource.data) > remaining:
+                raise ValueError("Combined outputs exceed max_output_bytes.")
+            remaining -= len(resource.data)
+            detached.append(
+                PinnedOutput(
+                    name,
+                    resource.data,
+                    _artifact(
+                        "pinned-command-output",
+                        resource.data,
+                        producer=Path(executable.path).name,
+                        version=executable.version,
+                        build_id=executable.sha256,
+                        license_id=executable.license_id,
+                        resource_id=resource.manifest.manifest_id,
+                        error=error,
+                    ),
+                )
+            )
+        except (OSError, ValueError) as failure:
+            error = error or f"Output {name!r}: {failure}"
+    return tuple(detached), error
+
+
 def run_pinned_command(
     executable: PinnedExecutable,
     args: Sequence[str],
@@ -593,12 +731,6 @@ def run_pinned_command(
     if any("\x00" in arg for arg in command):
         raise ValueError("Command arguments cannot contain NUL.")
     start = time.monotonic()
-    returncode = None
-    timed_out = False
-    error = ""
-    stdout = b""
-    stderr = b""
-    detached = []
     enforcement = _execution_enforcement(executable)
     with tempfile.TemporaryDirectory(prefix="phydrax-pinned-") as directory:
         root = Path(directory)
@@ -631,114 +763,25 @@ def run_pinned_command(
             output_count=len(output_names),
             resource_id=resource_id,
         )
-        out_path, err_path = root / ".phydrax-stdout", root / ".phydrax-stderr"
-        in_path = root / ".phydrax-stdin"
-        in_path.write_bytes(stdin)
-        env = (
-            dict(os.environ)
-            if policy.inherit_environment
-            else {
-                key: os.environ[key]
-                for key in policy.allowed_environment_variables
-                if key in os.environ
-            }
+        returncode, timed_out, stdout, stderr, error = _execute_in_workspace(
+            executable,
+            command,
+            root,
+            stdin,
+            policy,
+            overrides,
+            enforcement,
+            start,
+            timeout,
+            max_output_bytes,
         )
-        env.update(
-            {"HOME": directory, "TMPDIR": directory, "TMP": directory, "TEMP": directory}
+        detached, error = _collect_detached_outputs(
+            root,
+            output_names,
+            executable,
+            max_output_bytes - len(stdout) - len(stderr),
+            error,
         )
-        env.update(overrides)
-        with (
-            in_path.open("rb") as inp,
-            out_path.open("w+b") as out,
-            err_path.open("w+b") as err,
-        ):
-            process = None
-            try:
-                executable_snapshot = _snapshot_executable(executable, root)
-                with open_regular_file(executable_snapshot) as executable_stream:
-                    executable_descriptor = executable_stream.fileno()
-                    execution_path = (
-                        str(executable_snapshot)
-                        if enforcement == "trusted-local-private-snapshot"
-                        else executable.path
-                        if enforcement == "trusted-local-verified-path"
-                        else _descriptor_execution_path(executable_descriptor)
-                    )
-                    inherited_descriptors = (
-                        (executable_descriptor,)
-                        if enforcement == "trusted-local-direct-descriptor"
-                        else ()
-                    )
-                    process = subprocess.Popen(
-                        command,
-                        executable=execution_path,
-                        pass_fds=inherited_descriptors,
-                        cwd=directory,
-                        env=env,
-                        stdin=inp,
-                        stdout=out,
-                        stderr=err,
-                        start_new_session=True,
-                    )
-                    poll_interval = 0.0005
-                    while process.poll() is None:
-                        if time.monotonic() - start >= timeout:
-                            timed_out = True
-                            error = f"Command exceeded {timeout:g} seconds."
-                            break
-                        if (
-                            os.fstat(out.fileno()).st_size
-                            + os.fstat(err.fileno()).st_size
-                            > max_output_bytes
-                        ):
-                            error = "Command logs exceed max_output_bytes."
-                            break
-                        time.sleep(poll_interval)
-                        poll_interval = min(poll_interval * 2.0, 0.01)
-            except (OSError, ValueError) as failure:
-                error = f"{type(failure).__name__}: {failure}"
-            finally:
-                if process is not None:
-                    _kill_process_group(process)
-                    returncode = process.returncode
-            total_log_bytes = (
-                os.fstat(out.fileno()).st_size + os.fstat(err.fileno()).st_size
-            )
-            out.seek(0)
-            stdout = out.read(max_output_bytes)
-            err.seek(0)
-            stderr = err.read(max(0, max_output_bytes - len(stdout)))
-            if total_log_bytes > max_output_bytes:
-                error = error or "Command logs exceed max_output_bytes."
-        if not error and returncode != 0:
-            error = f"Command exited with status {returncode}."
-        remaining = max_output_bytes - len(stdout) - len(stderr)
-        for name in output_names:
-            try:
-                resource = read_bounded_resource(
-                    name, trusted_root=root, limits=_limits(max(1, remaining))
-                )
-                if len(resource.data) > remaining:
-                    raise ValueError("Combined outputs exceed max_output_bytes.")
-                remaining -= len(resource.data)
-                detached.append(
-                    PinnedOutput(
-                        name,
-                        resource.data,
-                        _artifact(
-                            "pinned-command-output",
-                            resource.data,
-                            producer=Path(executable.path).name,
-                            version=executable.version,
-                            build_id=executable.sha256,
-                            license_id=executable.license_id,
-                            resource_id=resource.manifest.manifest_id,
-                            error=error,
-                        ),
-                    )
-                )
-            except (OSError, ValueError) as failure:
-                error = error or f"Output {name!r}: {failure}"
         file_artifacts: tuple[PinnedFileArtifact, ...] = ()
         if artifacts is not None and not error:
             file_artifacts, error = _collect_file_artifacts(
@@ -781,7 +824,7 @@ def run_pinned_command(
             timed_out,
             stdout,
             stderr,
-            tuple(detached),
+            detached,
             file_artifacts,
             policy.policy_id,
             policy.isolation,

@@ -664,6 +664,124 @@ def _checkpoint_number(value: float, /) -> float | str:
     return value if np.isfinite(value) else str(value)
 
 
+def _capped_forcing_domain(
+    result: phx.meshing.CellMeshingResult,
+    source_surface: phx.discretization.SurfaceFiniteElementGeometry,
+    space: phx.discretization.FiniteElementDiscretization,
+    /,
+) -> phx.discretization.IntegrationDomain:
+    material = source_surface.material_map
+    if not isinstance(material, BRepCappedMaterialMap):
+        raise RuntimeError("Capped surface forcing requires its certified material map.")
+    side_rows = []
+    offset = 0
+    for mesh_block, material_block in zip(
+        result.mesh.blocks, material.blocks, strict=True
+    ):
+        for side in material_block.sides:
+            side_rows.extend((np.asarray(side.indices, dtype=np.int64) + offset).tolist())
+        offset += mesh_block.cell_count
+    if not side_rows:
+        raise RuntimeError("Capped surface forcing has no certified cylindrical side.")
+    source_domain = phx.discretization.IntegrationDomain(
+        "cell",
+        np.asarray(sorted(side_rows), dtype=np.int64),
+        space.cell_domain.support_id,
+        space.cell_domain.entity_set_id,
+    )
+    return source_domain
+
+
+def _prove_manufactured_surface_solution(
+    space: phx.discretization.FiniteElementDiscretization,
+    source_surface: phx.discretization.SurfaceFiniteElementGeometry,
+    problem: phx.equations.CompiledFiniteElementProblem,
+    solved: phx.linalg.LinearSolveResult,
+    rhs: object,
+    exact: Callable[[Any], Any],
+    profile: str,
+    geometry: str,
+    /,
+    *,
+    closed: bool,
+    checkpoint: Callable[[dict[str, object]], None] | None,
+    phase: Callable[[str], None],
+) -> tuple[np.ndarray, float, float, float, dict[str, float] | None]:
+    values = np.asarray(problem.expand(solved.value), dtype=np.float64)
+    dof_coordinates = np.asarray(space.dof_maps[0].dof_coordinates, dtype=np.float64)
+    expected = np.asarray(exact(jnp.asarray(dof_coordinates)), dtype=np.float64)
+    if checkpoint is not None:
+        checkpoint(
+            {
+                "profile_id": profile,
+                "event": "finite-element-coefficients",
+                "value_shape": values.shape,
+                "expected_shape": expected.shape,
+                "values_finite": bool(np.all(np.isfinite(values))),
+                "successful": bool(jnp.all(solved.successful)),
+            }
+        )
+    if values.shape != expected.shape or not np.all(np.isfinite(values)):
+        raise RuntimeError(
+            "Native surface FE consumer returned malformed manufactured coefficients."
+        )
+    solution_error = float(np.max(np.abs(values - expected), initial=0.0))
+    residual = float(jnp.linalg.norm(problem.residual(solved.value)))
+    rhs_norm = float(jnp.linalg.norm(rhs))
+    normalized_residual = residual / max(1.0, rhs_norm)
+    phase("residual-and-field-error")
+    if checkpoint is not None:
+        checkpoint(
+            {
+                "profile_id": profile,
+                "event": "finite-element-measurement",
+                "maximum_dof_solution_error": _checkpoint_number(solution_error),
+                "residual_norm": _checkpoint_number(residual),
+                "rhs_norm": _checkpoint_number(rhs_norm),
+                "normalized_residual": _checkpoint_number(normalized_residual),
+                "normalized_residual_tolerance": _PDE_RESIDUAL_TOLERANCE,
+                "solution_error_tolerance": _PDE_RESIDUAL_TOLERANCE
+                if not closed
+                else None,
+            }
+        )
+    accuracy = None
+    if closed:
+        accuracy = closed_surface_accuracy(
+            space,
+            source_surface.material_map,
+            geometry,
+            values,
+            expected,
+        )
+        if checkpoint is not None:
+            checkpoint(
+                {
+                    "profile_id": profile,
+                    "event": "finite-element-accuracy",
+                    **accuracy,
+                }
+            )
+        if not accuracy["energy_accuracy_passed"]:
+            raise RuntimeError(
+                f"Closed surface manufactured energy oracle failed: {accuracy}."
+            )
+    if (
+        not bool(jnp.all(solved.successful))
+        or not np.isfinite(solution_error)
+        or normalized_residual > _PDE_RESIDUAL_TOLERANCE
+    ):
+        raise RuntimeError(
+            "Native surface PDE failed its manufactured solve/residual oracle: "
+            f"solution error={solution_error}, normalized residual={normalized_residual}."
+        )
+    if not closed and solution_error > _PDE_RESIDUAL_TOLERANCE:
+        raise RuntimeError(
+            f"Exact affine open-surface field error {solution_error} exceeds {_PDE_RESIDUAL_TOLERANCE}."
+        )
+    return values, solution_error, residual, normalized_residual, accuracy
+
+
 def _solve_manufactured_surface(
     result: phx.meshing.CellMeshingResult,
     profile: str,
@@ -746,31 +864,7 @@ def _solve_manufactured_surface(
         )
         source_domain = None
         if geometry == "capped_cylinder":
-            material = source_surface.material_map
-            if not isinstance(material, BRepCappedMaterialMap):
-                raise RuntimeError(
-                    "Capped surface forcing requires its certified material map."
-                )
-            side_rows = []
-            offset = 0
-            for mesh_block, material_block in zip(
-                result.mesh.blocks, material.blocks, strict=True
-            ):
-                for side in material_block.sides:
-                    side_rows.extend(
-                        (np.asarray(side.indices, dtype=np.int64) + offset).tolist()
-                    )
-                offset += mesh_block.cell_count
-            if not side_rows:
-                raise RuntimeError(
-                    "Capped surface forcing has no certified cylindrical side."
-                )
-            source_domain = phx.discretization.IntegrationDomain(
-                "cell",
-                np.asarray(sorted(side_rows), dtype=np.int64),
-                space.cell_domain.support_id,
-                space.cell_domain.entity_set_id,
-            )
+            source_domain = _capped_forcing_domain(result, source_surface, space)
         actions.append(phx.equations.SourceAction("u", source, domain=source_domain))
     form = phx.equations.FiniteElementForm(
         f"{profile.replace(':', '-')}-manufactured-surface",
@@ -801,78 +895,21 @@ def _solve_manufactured_surface(
     if checkpoint is not None:
         jax.block_until_ready(solved.value)
     phase("linear-solve")
-    values = np.asarray(problem.expand(solved.value), dtype=np.float64)
-    dof_coordinates = np.asarray(space.dof_maps[0].dof_coordinates, dtype=np.float64)
-    expected = np.asarray(exact(jnp.asarray(dof_coordinates)), dtype=np.float64)
-    if checkpoint is not None:
-        checkpoint(
-            {
-                "profile_id": profile,
-                "event": "finite-element-coefficients",
-                "value_shape": values.shape,
-                "expected_shape": expected.shape,
-                "values_finite": bool(np.all(np.isfinite(values))),
-                "successful": bool(jnp.all(solved.successful)),
-            }
-        )
-    if values.shape != expected.shape or not np.all(np.isfinite(values)):
-        raise RuntimeError(
-            "Native surface FE consumer returned malformed manufactured coefficients."
-        )
-    solution_error = float(np.max(np.abs(values - expected), initial=0.0))
-    residual = float(jnp.linalg.norm(problem.residual(solved.value)))
-    rhs_norm = float(jnp.linalg.norm(rhs))
-    normalized_residual = residual / max(1.0, rhs_norm)
-    phase("residual-and-field-error")
-    if checkpoint is not None:
-        checkpoint(
-            {
-                "profile_id": profile,
-                "event": "finite-element-measurement",
-                "maximum_dof_solution_error": _checkpoint_number(solution_error),
-                "residual_norm": _checkpoint_number(residual),
-                "rhs_norm": _checkpoint_number(rhs_norm),
-                "normalized_residual": _checkpoint_number(normalized_residual),
-                "normalized_residual_tolerance": _PDE_RESIDUAL_TOLERANCE,
-                "solution_error_tolerance": _PDE_RESIDUAL_TOLERANCE
-                if not closed
-                else None,
-            }
-        )
-    accuracy = None
-    if closed:
-        accuracy = closed_surface_accuracy(
+    values, solution_error, residual, normalized_residual, accuracy = (
+        _prove_manufactured_surface_solution(
             space,
-            source_surface.material_map,
+            source_surface,
+            problem,
+            solved,
+            rhs,
+            exact,
+            profile,
             geometry,
-            values,
-            expected,
+            closed=closed,
+            checkpoint=checkpoint,
+            phase=phase,
         )
-        if checkpoint is not None:
-            checkpoint(
-                {
-                    "profile_id": profile,
-                    "event": "finite-element-accuracy",
-                    **accuracy,
-                }
-            )
-        if not accuracy["energy_accuracy_passed"]:
-            raise RuntimeError(
-                f"Closed surface manufactured energy oracle failed: {accuracy}."
-            )
-    if (
-        not bool(jnp.all(solved.successful))
-        or not np.isfinite(solution_error)
-        or normalized_residual > _PDE_RESIDUAL_TOLERANCE
-    ):
-        raise RuntimeError(
-            "Native surface PDE failed its manufactured solve/residual oracle: "
-            f"solution error={solution_error}, normalized residual={normalized_residual}."
-        )
-    if not closed and solution_error > _PDE_RESIDUAL_TOLERANCE:
-        raise RuntimeError(
-            f"Exact affine open-surface field error {solution_error} exceeds {_PDE_RESIDUAL_TOLERANCE}."
-        )
+    )
     return {
         "form": form.form_id,
         "field": field.name,
@@ -886,6 +923,132 @@ def _solve_manufactured_surface(
         "solution_error_tolerance": _PDE_RESIDUAL_TOLERANCE if not closed else None,
         "closed_surface_accuracy": accuracy,
     }
+
+
+def _require_surface_chart_fidelity(
+    result: phx.meshing.CellMeshingResult,
+    domain: MeshingDomain,
+    requested_deviation: float,
+    /,
+) -> tuple[str, str, bool, float, float]:
+    certification = result.certification
+    charts = result.surface_source
+    if certification is None or certification.fidelity is None or charts is None:
+        raise RuntimeError(
+            "Native parametric surface omitted source-chart fidelity evidence."
+        )
+    source_query = certification.inputs.source
+    if source_query is None:
+        raise RuntimeError(
+            "Native surface certification omitted its source boundary query."
+        )
+    charts.require_bound(result.mesh, result.geometry, source_query)
+    if charts.domain.content_domain_id() != domain.content_domain_id():
+        raise RuntimeError(
+            "Native surface publication changed its authored trimmed source domain."
+        )
+    fidelity = certification.fidelity
+    if (fidelity.binding.source_id, fidelity.binding.source_revision) != (
+        domain.source_id,
+        domain.source_revision,
+    ):
+        raise RuntimeError(
+            "Native surface fidelity certificate changed the profile source identity."
+        )
+    chart_coverage = fidelity.coverage
+    if chart_coverage is None or not chart_coverage.complete:
+        raise RuntimeError(
+            "Native surface certificate omitted complete source-chart coverage."
+        )
+    if (
+        fidelity.tolerance > requested_deviation
+        or not np.isfinite(fidelity.mesh_to_source_upper)
+        or fidelity.mesh_to_source_upper > requested_deviation
+    ):
+        raise RuntimeError(
+            f"Native surface source-fidelity certificate exceeds {requested_deviation} m."
+        )
+    return (
+        fidelity.certificate_id,
+        charts.source_chart_id,
+        chart_coverage.complete,
+        fidelity.mesh_to_source_upper,
+        fidelity.tolerance,
+    )
+
+
+def _prove_surface_published_geometry(
+    result: phx.meshing.CellMeshingResult,
+    definition: _SurfaceDefinition,
+    size: float,
+    certified_upper: float,
+    /,
+) -> tuple[dict[str, object], float, float, float]:
+    domain = definition.domain
+    pole_evidence = _collapsed_pole_evidence(domain, result)
+    declared_entities = _domain_source_entities(domain)
+    collapsed_ids = {record["source_edge_id"] for record in pole_evidence}
+    if len(collapsed_ids) != len(pole_evidence) or not collapsed_ids <= declared_entities:
+        raise RuntimeError(
+            "Collapsed-pole evidence does not identify declared source edges."
+        )
+    association = _association_record(
+        result,
+        domain.source_id,
+        domain.source_revision,
+        declared_entities - collapsed_ids,
+    )
+    association["declared_source_entity_count"] = len(declared_entities)
+    association["collapsed_pole_edge_count"] = len(pole_evidence)
+    association["collapsed_pole_edges"] = pole_evidence
+    coordinates, cells = _triangle_data(result)
+    edge_midpoints = np.concatenate(
+        (
+            0.5 * (coordinates[cells[:, 0]] + coordinates[cells[:, 1]]),
+            0.5 * (coordinates[cells[:, 1]] + coordinates[cells[:, 2]]),
+            0.5 * (coordinates[cells[:, 2]] + coordinates[cells[:, 0]]),
+            np.mean(coordinates[cells], axis=1),
+        ),
+        axis=0,
+    )
+    sampled_deviation = float(np.max(definition.distance(edge_midpoints), initial=0.0))
+    deviation_roundoff = (
+        64.0
+        * np.finfo(np.float64).eps
+        * (1.0 + float(np.max(np.abs(coordinates), initial=0.0)))
+    )
+    if sampled_deviation > certified_upper + deviation_roundoff:
+        raise RuntimeError(
+            "Independent source-distance samples falsify the native fidelity upper bound."
+        )
+    if sampled_deviation > _FIDELITY_TOLERANCE_M + deviation_roundoff:
+        raise RuntimeError(
+            "Independent source-distance samples exceed the 0.02 m profile tolerance."
+        )
+    expected_labels = {f"region:{region.name}" for region in domain.regions}
+    actual_labels = {
+        label.name for label in result.labels if label.name.startswith("region:")
+    }
+    if actual_labels != expected_labels:
+        raise RuntimeError(
+            f"Native surface region labels differ from the source request: {actual_labels!r} != {expected_labels!r}."
+        )
+    measured_area = float(
+        np.sum(np.asarray(result.quality.evaluation.measures, dtype=np.float64))
+    )
+    area_tolerance = definition.area * max(
+        0.25 * (definition.curvature * size) ** 2,
+        1.0e-12,
+    )
+    if (
+        not np.isfinite(measured_area)
+        or abs(measured_area - definition.area) > area_tolerance
+    ):
+        raise RuntimeError(
+            f"Native surface area {measured_area} differs from analytic source area "
+            f"{definition.area} beyond {area_tolerance}."
+        )
+    return association, sampled_deviation, measured_area, area_tolerance
 
 
 def _qualify_surface(
@@ -1005,106 +1168,12 @@ def _qualify_surface(
     result = plan.execute(prove=True)
     accepted = accepted_result_record(result)
     topology = _topology_record(result, definition.euler, definition.boundary_loops)
-    certification = result.certification
-    charts = result.surface_source
-    if certification is None or certification.fidelity is None or charts is None:
-        raise RuntimeError(
-            "Native parametric surface omitted source-chart fidelity evidence."
-        )
-    source_query = certification.inputs.source
-    if source_query is None:
-        raise RuntimeError(
-            "Native surface certification omitted its source boundary query."
-        )
-    charts.require_bound(result.mesh, result.geometry, source_query)
-    if charts.domain.content_domain_id() != domain.content_domain_id():
-        raise RuntimeError(
-            "Native surface publication changed its authored trimmed source domain."
-        )
-    fidelity = certification.fidelity
-    if (fidelity.binding.source_id, fidelity.binding.source_revision) != (
-        domain.source_id,
-        domain.source_revision,
-    ):
-        raise RuntimeError(
-            "Native surface fidelity certificate changed the profile source identity."
-        )
-    chart_coverage = fidelity.coverage
-    if chart_coverage is None or not chart_coverage.complete:
-        raise RuntimeError(
-            "Native surface certificate omitted complete source-chart coverage."
-        )
-    if (
-        fidelity.tolerance > requested_deviation
-        or not np.isfinite(fidelity.mesh_to_source_upper)
-        or fidelity.mesh_to_source_upper > requested_deviation
-    ):
-        raise RuntimeError(
-            f"Native surface source-fidelity certificate exceeds {requested_deviation} m."
-        )
-    pole_evidence = _collapsed_pole_evidence(domain, result)
-    declared_entities = _domain_source_entities(domain)
-    collapsed_ids = {record["source_edge_id"] for record in pole_evidence}
-    if len(collapsed_ids) != len(pole_evidence) or not collapsed_ids <= declared_entities:
-        raise RuntimeError(
-            "Collapsed-pole evidence does not identify declared source edges."
-        )
-    association = _association_record(
-        result,
-        domain.source_id,
-        domain.source_revision,
-        declared_entities - collapsed_ids,
+    certificate_id, chart_id, coverage_complete, certified_upper, certified_tolerance = (
+        _require_surface_chart_fidelity(result, domain, requested_deviation)
     )
-    association["declared_source_entity_count"] = len(declared_entities)
-    association["collapsed_pole_edge_count"] = len(pole_evidence)
-    association["collapsed_pole_edges"] = pole_evidence
-    coordinates, cells = _triangle_data(result)
-    edge_midpoints = np.concatenate(
-        (
-            0.5 * (coordinates[cells[:, 0]] + coordinates[cells[:, 1]]),
-            0.5 * (coordinates[cells[:, 1]] + coordinates[cells[:, 2]]),
-            0.5 * (coordinates[cells[:, 2]] + coordinates[cells[:, 0]]),
-            np.mean(coordinates[cells], axis=1),
-        ),
-        axis=0,
+    association, sampled_deviation, measured_area, area_tolerance = (
+        _prove_surface_published_geometry(result, definition, size, certified_upper)
     )
-    sampled_deviation = float(np.max(definition.distance(edge_midpoints), initial=0.0))
-    deviation_roundoff = (
-        64.0
-        * np.finfo(np.float64).eps
-        * (1.0 + float(np.max(np.abs(coordinates), initial=0.0)))
-    )
-    if sampled_deviation > fidelity.mesh_to_source_upper + deviation_roundoff:
-        raise RuntimeError(
-            "Independent source-distance samples falsify the native fidelity upper bound."
-        )
-    if sampled_deviation > _FIDELITY_TOLERANCE_M + deviation_roundoff:
-        raise RuntimeError(
-            "Independent source-distance samples exceed the 0.02 m profile tolerance."
-        )
-    expected_labels = {f"region:{region.name}" for region in domain.regions}
-    actual_labels = {
-        label.name for label in result.labels if label.name.startswith("region:")
-    }
-    if actual_labels != expected_labels:
-        raise RuntimeError(
-            f"Native surface region labels differ from the source request: {actual_labels!r} != {expected_labels!r}."
-        )
-    measured_area = float(
-        np.sum(np.asarray(result.quality.evaluation.measures, dtype=np.float64))
-    )
-    area_tolerance = definition.area * max(
-        0.25 * (definition.curvature * size) ** 2,
-        1.0e-12,
-    )
-    if (
-        not np.isfinite(measured_area)
-        or abs(measured_area - definition.area) > area_tolerance
-    ):
-        raise RuntimeError(
-            f"Native surface area {measured_area} differs from analytic source area "
-            f"{definition.area} beyond {area_tolerance}."
-        )
     pde = _solve_manufactured_surface(result, profile, geometry, checkpoint=checkpoint)
     return {
         "profile": profile,
@@ -1153,11 +1222,11 @@ def _qualify_surface(
         },
         "source_association": association,
         "source_fidelity": {
-            "certificate_id": fidelity.certificate_id,
-            "source_chart_id": charts.source_chart_id,
-            "chart_coverage_complete": chart_coverage.complete,
-            "certified_deviation_upper_m": float(fidelity.mesh_to_source_upper),
-            "certified_tolerance_m": float(fidelity.tolerance),
+            "certificate_id": certificate_id,
+            "source_chart_id": chart_id,
+            "chart_coverage_complete": coverage_complete,
+            "certified_deviation_upper_m": float(certified_upper),
+            "certified_tolerance_m": float(certified_tolerance),
             "independent_sampled_deviation_m": sampled_deviation,
             "tolerance_m": _FIDELITY_TOLERANCE_M,
             "requested_deviation_m": requested_deviation,

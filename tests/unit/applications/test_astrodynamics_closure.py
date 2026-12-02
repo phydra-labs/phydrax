@@ -1,7 +1,9 @@
 from typing import Any
 
+import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 import phydrax as phx
 
@@ -70,10 +72,53 @@ def test_time_eop_frame_and_ephemeris_closure(tmp_path: Any) -> None:
     coefficients = coefficients.at[0, 0, 0, 1].set(0.5)
     # ty: ignore[invalid-argument-type]
     ephemeris = astro.ChebyshevEphemeris([0.0, 1.0], coefficients, catalog, provenance)
+    for bad_kind in (0.9, 0.0, True):
+        with pytest.raises(TypeError, match="scalar integer"):
+            ephemeris.evaluate(0.25, bad_kind)
+    for outside in (-1, 1, np.uint64(2**32), jnp.asarray(2**32, dtype=jnp.int64)):
+        invalid = ephemeris.evaluate(0.25, outside)
+        assert (
+            not invalid.valid
+            and invalid.status == astro.AstrodynamicsStatus.INVALID_DOMAIN
+        )
+    for nonfinite in (np.nan, np.inf):
+        invalid = ephemeris.evaluate(nonfinite, 0)
+        assert (
+            not invalid.valid
+            and invalid.status == astro.AstrodynamicsStatus.NONFINITE_INPUT
+        )
     sample = ephemeris.evaluate(0.25, 0)
     assert bool(sample.valid)
     np.testing.assert_allclose(sample.state.position[0], 0.25, atol=1e-12)
     np.testing.assert_allclose(sample.state.velocity[0], 1.0, atol=1e-12)
+
+
+def test_batched_ephemeris_ids_and_endpoints_preserve_original_support() -> None:
+    astro = phx.applications.astrodynamics
+    ctx = _context()
+    catalog = astro.CelestialBodyCatalog(
+        ("active", "inactive"),
+        jnp.ones(2),
+        jnp.ones(2),
+        ctx,
+        active_mask=jnp.asarray([True, False]),
+    )
+    ephemeris = astro.ChebyshevEphemeris(
+        jnp.asarray([0.0, 1.0]), jnp.zeros((1, 2, 3, 2)), catalog, _provenance(ctx)
+    )
+    evaluate = jax.jit(jax.vmap(lambda t, i: ephemeris.evaluate(t, i).valid))
+    np.testing.assert_array_equal(
+        evaluate(
+            jnp.asarray([0.0, 1.0, 0.5, 0.5, 0.5]),
+            jnp.asarray([0, 0, 1, 2**32, 2], dtype=jnp.uint64),
+        ),
+        [True, True, False, False, False],
+    )
+    with jax.enable_x64(False):
+        for wide in (2**90, np.uint64(2**32)):
+            assert int(ephemeris.evaluate(0.5, wide).status) == int(
+                astro.AstrodynamicsStatus.INVALID_DOMAIN
+            )
 
 
 def test_gravity_ias15_and_hierarchy_closure() -> None:

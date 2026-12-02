@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import argparse
 import math
+from dataclasses import dataclass
 from typing import assert_never, get_args, Literal, TypeAlias, TypedDict
 
 import jax.numpy as jnp
 import numpy as np
+from jax import Array
 from scipy.spatial import cKDTree
 from scipy.stats import qmc
 
@@ -19,6 +21,7 @@ from phydrax.discretization import PointBoundaryKind, PointDiffusionForm
 from phydrax.discretization.meshfree import (
     LocalStencilPolicy,
     PointGhostLayerPlan,
+    PointSBPDerivatives,
     prepare_tensor_point_sbp,
 )
 from phydrax.linalg import SparseAssemblyPolicy
@@ -128,6 +131,200 @@ def run_workflow(
     manufactured = parse(manufactured, ManufacturedSolution, "manufactured")
     boundary_kind = parse(boundary_kind, ManufacturedBoundary, "boundary_kind")
     form = parse(form, PointDiffusionForm, "form")
+    cloud = _prepare_manufactured_cloud(
+        size, dimension, seed, form, stencil, neighbors, target_chunk_size
+    )
+    points = cloud.points
+    count = points.shape[0]
+    discretization = cloud.discretization
+    sbp_derivatives = cloud.sbp_derivatives
+    coordinate_sum = jnp.sum(points, axis=1)
+    diffusivity = 2.0 + 0.1 * coordinate_sum
+    if manufactured == "quadratic":
+        exact = 1.0 - jnp.sum(points * points, axis=1)
+        source = 2.0 * dimension * diffusivity + 0.2 * coordinate_sum
+        exact_gradient = -2.0 * points
+        oracle = "u=1-|x|², k=2+0.1 sum(x), f=2*d*k+0.2 sum(x)"
+    else:
+        exact = jnp.exp(coordinate_sum / dimension)
+        source = -exact * (diffusivity / dimension + 0.1)
+        exact_gradient = jnp.broadcast_to(exact[:, None] / dimension, points.shape)
+        oracle = "u=exp(sum(x)/d), k=2+0.1 sum(x), f=-u*(k/d+0.1)"
+    boundary_plan = _prepare_manufactured_boundary(
+        cloud, boundary_kind, diffusivity, exact, exact_gradient
+    )
+    ghosts = (
+        PointGhostLayerPlan(boundary_plan).prepare(discretization)
+        if form == "collocated" and boundary_kind != "dirichlet"
+        else None
+    )
+    prepared = phx.discretization.PointCloudPoissonPlan(
+        discretization,
+        boundary_plan,
+        form=form,
+        compatibility="project" if boundary_kind == "neumann" else "refuse",
+        assembly_policy=assembly_policy,
+        ghosts=ghosts,
+        sbp=sbp_derivatives,
+    ).prepare(diffusivity)
+    result = prepared.solve(source)
+    unknowns = (
+        result.values
+        if result.ghost_values is None
+        else jnp.concatenate((result.values, result.ghost_values))
+    )
+    gauges = prepared.plan.gauges
+    reference = exact - exact[gauges[0]] if gauges else exact
+    if sbp_derivatives is None:
+        local_sbp = phx.discretization.point_sbp_report(discretization)
+        sbp_passed = local_sbp.passed
+        sbp_green_residual = local_sbp.maximum_green_residual
+        sbp_conservation_residual = local_sbp.maximum_conservation_residual
+    else:
+        sbp_passed = bool(sbp_derivatives.successful)
+        sbp_green_residual = float(jnp.max(sbp_derivatives.green_residual))
+        sbp_conservation_residual = float(jnp.max(sbp_derivatives.conservation_residual))
+    # The true original residual uses the unprojected analytic source.
+    original_load = prepared.physical_rhs(source)
+    original_residual = prepared.physical_assembly.operator.mv(unknowns) - original_load
+    provenance = f"Independent analytical {oracle}; exact {boundary_kind} boundary data."
+    if gauges:
+        provenance += (
+            " Analytic source supplied unchanged; native discrete source projection explicitly applied and reported;"
+            f" continuum reference gauge-shifted at interior point {gauges[0]}."
+        )
+    fill_distance, separation_distance = _cloud_distances(cloud.points_host, seed)
+    native_grid, native_norm = cloud.native_grid, cloud.native_norm
+    return {
+        "point_count": count,
+        "declared_capacity": size,
+        "spacing": cloud.spacing,
+        "fill_distance": fill_distance,
+        "fill_distance_provenance": "max nearest distance over scrambled Sobol probes of [-1,1]^d",
+        "separation_distance": separation_distance,
+        "dimension": dimension,
+        "derivative_realization": (
+            "native-tensor-sbp"
+            if native_grid is not None
+            else "local-meshfree-collocation"
+        ),
+        "sbp_grid_id": None if native_grid is None else native_grid.prepared_id,
+        "sbp_norm_id": None if native_norm is None else native_norm.norm_id,
+        "sbp_family_ids": tuple(
+            derivative.plan.family.family_id for derivative in cloud.native_derivatives
+        ),
+        "sbp_axis_names": () if native_grid is None else native_grid.axis_names,
+        "sbp_interior_order": None if native_grid is None else 2,
+        "sbp_stable_realization": (
+            None if sbp_derivatives is None else sbp_derivatives.stable_realization
+        ),
+        "approximation": discretization.plan.stencil.approximation,
+        "polynomial_degree": discretization.plan.stencil.polynomial_degree,
+        "neighbors": discretization.plan.neighbors,
+        "domain": (
+            f"[-1,1]^{dimension} perturbed Cartesian cloud"
+            if form == "collocated"
+            else f"[-1,1]^{dimension} native point-primary TensorGrid; C-order grid row map"
+        ),
+        "quadrature": (
+            "equal volume weights; tensor-trapezoid face quadrature"
+            if form == "collocated"
+            else "SBPGridNorm volume; native tensor norm tangential face cubature"
+        ),
+        "oracle_provenance": provenance,
+        "retained_bytes": logical_array_bytes(prepared),
+        "assembly_symbolic_workspace_bytes": prepared.assembly.plan.cost.symbolic_workspace_bytes,
+        "assembly_numeric_workspace_bytes": prepared.assembly.plan.cost.numeric_workspace_bytes,
+        "physical_assembly_symbolic_workspace_bytes": prepared.physical_assembly.plan.cost.symbolic_workspace_bytes,
+        "physical_assembly_numeric_workspace_bytes": prepared.physical_assembly.plan.cost.numeric_workspace_bytes,
+        "maximum_solution_error": float(jnp.max(jnp.abs(result.values - reference))),
+        "maximum_boundary_error": float(
+            jnp.max(jnp.where(cloud.boundary, jnp.abs(result.values - reference), 0.0))
+        ),
+        "manufactured": manufactured,
+        "boundary_kind": boundary_kind,
+        "boundary_route": prepared.plan.route,
+        "ghost_extension_defect": (
+            float("nan")
+            if result.ghost_extension_defect is None
+            else float(result.ghost_extension_defect)
+        ),
+        "form": form,
+        "compatibility_policy": prepared.plan.compatibility,
+        "maximum_source_correction": float(jnp.max(jnp.abs(result.source_correction))),
+        "source_correction_l2": float(jnp.linalg.norm(result.source_correction)),
+        "original_compatibility_residual": float(result.compatibility_residual),
+        "true_original_residual": float(jnp.linalg.norm(original_residual)),
+        "original_load_norm": float(jnp.linalg.norm(original_load)),
+        "gauge_residual": float(result.gauge_residual),
+        "sbp_passed": sbp_passed,
+        "sbp_successful": (
+            None if sbp_derivatives is None else bool(sbp_derivatives.successful)
+        ),
+        "sbp_reproduction_degree": (
+            None if sbp_derivatives is None else sbp_derivatives.reproduction_degree
+        ),
+        "sbp_tolerance": None if sbp_derivatives is None else sbp_derivatives.tolerance,
+        "sbp_reproduction_residual": (
+            None
+            if sbp_derivatives is None
+            else float(jnp.max(sbp_derivatives.reproduction_residual))
+        ),
+        "sbp_green_residual": sbp_green_residual,
+        "sbp_conservation_residual": sbp_conservation_residual,
+        "continuum_consistent": result.continuum_consistent,
+        "residual_norm": float(result.residual_norm),
+        "residual_tolerance": float(result.residual_tolerance),
+        "boundary_residual_norm": float(result.boundary_residual_norm),
+        "linear_status": int(result.status),
+        "linear_iterations": int(result.diagnostics.iterations),
+        "compatible": bool(result.compatible),
+        "algebraically_successful": bool(result.algebraically_successful),
+        "successful": bool(result.successful),
+    }
+
+
+def _cloud_distances(points: np.ndarray, seed: int) -> tuple[float, float]:
+    # Observed orders are gated against the sampled fill and separation distances.
+    count, dimension = points.shape
+    tree = cKDTree(points)
+    probes = (
+        2.0
+        * qmc.Sobol(d=dimension, scramble=True, seed=seed + 7919).random_base2(
+            math.ceil(math.log2(4 * count))
+        )
+        - 1.0
+    )
+    fill_distance = float(np.max(tree.query(probes)[0]))
+    separation_distance = 0.5 * float(np.min(tree.query(points, k=2)[0][:, 1]))
+    return fill_distance, separation_distance
+
+
+@dataclass(frozen=True, slots=True)
+class _ManufacturedCloud:
+    points_host: np.ndarray
+    points: Array
+    boundary_host: np.ndarray
+    boundary: Array
+    normals: Array
+    boundary_weights: Array
+    spacing: float
+    discretization: phx.discretization.PreparedPointCloudDiscretization
+    native_grid: phx.discretization.PreparedTensorGrid | None
+    native_derivatives: tuple[phx.discretization.PreparedSBPOperator, ...]
+    native_norm: phx.discretization.SBPGridNorm | None
+    sbp_derivatives: PointSBPDerivatives | None
+
+
+def _prepare_manufactured_cloud(
+    size: int,
+    dimension: int,
+    seed: int,
+    form: PointDiffusionForm,
+    stencil: LocalStencilPolicy | None,
+    neighbors: int | None,
+    target_chunk_size: int | None,
+) -> _ManufacturedCloud:
     if dimension not in (1, 2, 3):
         raise ValueError("Poisson example supports dimensions one through three.")
     match form:
@@ -244,30 +441,41 @@ def run_workflow(
             "The native tensor SBP binding was refused: "
             f"axis statuses {np.asarray(sbp_derivatives.status).tolist()}."
         )
-    coordinate_sum = jnp.sum(points, axis=1)
-    diffusivity = 2.0 + 0.1 * coordinate_sum
-    if manufactured == "quadratic":
-        exact = 1.0 - jnp.sum(points * points, axis=1)
-        source = 2.0 * dimension * diffusivity + 0.2 * coordinate_sum
-        exact_gradient = -2.0 * points
-        oracle = "u=1-|x|², k=2+0.1 sum(x), f=2*d*k+0.2 sum(x)"
-    else:
-        exact = jnp.exp(coordinate_sum / dimension)
-        source = -exact * (diffusivity / dimension + 0.1)
-        exact_gradient = jnp.broadcast_to(exact[:, None] / dimension, points.shape)
-        oracle = "u=exp(sum(x)/d), k=2+0.1 sum(x), f=-u*(k/d+0.1)"
-    conormal = diffusivity * jnp.sum(exact_gradient * normals, axis=1)
-    first_low = np.isclose(points_host[:, 0], -1.0)
-    first_high = np.isclose(points_host[:, 0], 1.0) & ~first_low
+    return _ManufacturedCloud(
+        points_host,
+        points,
+        boundary_host,
+        boundary,
+        normals,
+        boundary_weights,
+        spacing,
+        discretization,
+        native_grid,
+        native_derivatives,
+        native_norm,
+        sbp_derivatives,
+    )
+
+
+def _prepare_manufactured_boundary(
+    cloud: _ManufacturedCloud,
+    boundary_kind: ManufacturedBoundary,
+    diffusivity: Array,
+    exact: Array,
+    exact_gradient: Array,
+) -> phx.discretization.PointBoundaryPlan:
+    conormal = diffusivity * jnp.sum(exact_gradient * cloud.normals, axis=1)
+    first_low = np.isclose(cloud.points_host[:, 0], -1.0)
+    first_high = np.isclose(cloud.points_host[:, 0], 1.0) & ~first_low
     groups: tuple[tuple[PointBoundaryKind, np.ndarray], ...]
     match boundary_kind:
         case "dirichlet" | "neumann" | "robin":
-            groups = ((boundary_kind, boundary_host),)
+            groups = ((boundary_kind, cloud.boundary_host),)
         case "mixed":
             groups = (
                 ("dirichlet", first_low),
                 ("neumann", first_high),
-                ("robin", boundary_host & ~first_low & ~first_high),
+                ("robin", cloud.boundary_host & ~first_low & ~first_high),
             )
         case _:
             assert_never(boundary_kind)
@@ -287,151 +495,15 @@ def run_workflow(
                 rows,
                 values,
                 label=f"{kind}-faces",
-                normals=None if kind == "dirichlet" else normals[rows],
-                measure=boundary_weights[rows],
+                normals=None if kind == "dirichlet" else cloud.normals[rows],
+                measure=cloud.boundary_weights[rows],
                 robin_coefficient=1.0 if kind == "robin" else None,
             )
         )
-    boundary_plan = phx.discretization.PointBoundaryPlan(conditions, row_count=count)
-    ghosts = (
-        PointGhostLayerPlan(boundary_plan).prepare(discretization)
-        if form == "collocated" and boundary_kind != "dirichlet"
-        else None
+    boundary_plan = phx.discretization.PointBoundaryPlan(
+        conditions, row_count=cloud.points.shape[0]
     )
-    prepared = phx.discretization.PointCloudPoissonPlan(
-        discretization,
-        boundary_plan,
-        form=form,
-        compatibility="project" if boundary_kind == "neumann" else "refuse",
-        assembly_policy=assembly_policy,
-        ghosts=ghosts,
-        sbp=sbp_derivatives,
-    ).prepare(diffusivity)
-    result = prepared.solve(source)
-    unknowns = (
-        result.values
-        if result.ghost_values is None
-        else jnp.concatenate((result.values, result.ghost_values))
-    )
-    gauges = prepared.plan.gauges
-    reference = exact - exact[gauges[0]] if gauges else exact
-    if sbp_derivatives is None:
-        local_sbp = phx.discretization.point_sbp_report(discretization)
-        sbp_passed = local_sbp.passed
-        sbp_green_residual = local_sbp.maximum_green_residual
-        sbp_conservation_residual = local_sbp.maximum_conservation_residual
-    else:
-        sbp_passed = bool(sbp_derivatives.successful)
-        sbp_green_residual = float(jnp.max(sbp_derivatives.green_residual))
-        sbp_conservation_residual = float(jnp.max(sbp_derivatives.conservation_residual))
-    # The true original residual uses the unprojected analytic source.
-    original_load = prepared.physical_rhs(source)
-    original_residual = prepared.physical_assembly.operator.mv(unknowns) - original_load
-    provenance = f"Independent analytical {oracle}; exact {boundary_kind} boundary data."
-    if gauges:
-        provenance += (
-            " Analytic source supplied unchanged; native discrete source projection explicitly applied and reported;"
-            f" continuum reference gauge-shifted at interior point {gauges[0]}."
-        )
-    # Measured cloud geometry: the fill distance over scrambled Sobol probes
-    # and the separation distance are what observed orders are gated against.
-    tree = cKDTree(points_host)
-    probes = (
-        2.0
-        * qmc.Sobol(d=dimension, scramble=True, seed=seed + 7919).random_base2(
-            math.ceil(math.log2(4 * count))
-        )
-        - 1.0
-    )
-    fill_distance = float(np.max(tree.query(probes)[0]))
-    separation_distance = 0.5 * float(np.min(tree.query(points_host, k=2)[0][:, 1]))
-    return {
-        "point_count": count,
-        "declared_capacity": size,
-        "spacing": spacing,
-        "fill_distance": fill_distance,
-        "fill_distance_provenance": "max nearest distance over scrambled Sobol probes of [-1,1]^d",
-        "separation_distance": separation_distance,
-        "dimension": dimension,
-        "derivative_realization": (
-            "native-tensor-sbp"
-            if native_grid is not None
-            else "local-meshfree-collocation"
-        ),
-        "sbp_grid_id": None if native_grid is None else native_grid.prepared_id,
-        "sbp_norm_id": None if native_norm is None else native_norm.norm_id,
-        "sbp_family_ids": tuple(
-            derivative.plan.family.family_id for derivative in native_derivatives
-        ),
-        "sbp_axis_names": () if native_grid is None else native_grid.axis_names,
-        "sbp_interior_order": None if native_grid is None else 2,
-        "sbp_stable_realization": (
-            None if sbp_derivatives is None else sbp_derivatives.stable_realization
-        ),
-        "approximation": discretization.plan.stencil.approximation,
-        "polynomial_degree": discretization.plan.stencil.polynomial_degree,
-        "neighbors": discretization.plan.neighbors,
-        "domain": (
-            f"[-1,1]^{dimension} perturbed Cartesian cloud"
-            if form == "collocated"
-            else f"[-1,1]^{dimension} native point-primary TensorGrid; C-order grid row map"
-        ),
-        "quadrature": (
-            "equal volume weights; tensor-trapezoid face quadrature"
-            if form == "collocated"
-            else "SBPGridNorm volume; native tensor norm tangential face cubature"
-        ),
-        "oracle_provenance": provenance,
-        "retained_bytes": logical_array_bytes(prepared),
-        "assembly_symbolic_workspace_bytes": prepared.assembly.plan.cost.symbolic_workspace_bytes,
-        "assembly_numeric_workspace_bytes": prepared.assembly.plan.cost.numeric_workspace_bytes,
-        "physical_assembly_symbolic_workspace_bytes": prepared.physical_assembly.plan.cost.symbolic_workspace_bytes,
-        "physical_assembly_numeric_workspace_bytes": prepared.physical_assembly.plan.cost.numeric_workspace_bytes,
-        "maximum_solution_error": float(jnp.max(jnp.abs(result.values - reference))),
-        "maximum_boundary_error": float(
-            jnp.max(jnp.where(boundary, jnp.abs(result.values - reference), 0.0))
-        ),
-        "manufactured": manufactured,
-        "boundary_kind": boundary_kind,
-        "boundary_route": prepared.plan.route,
-        "ghost_extension_defect": (
-            float("nan")
-            if result.ghost_extension_defect is None
-            else float(result.ghost_extension_defect)
-        ),
-        "form": form,
-        "compatibility_policy": prepared.plan.compatibility,
-        "maximum_source_correction": float(jnp.max(jnp.abs(result.source_correction))),
-        "source_correction_l2": float(jnp.linalg.norm(result.source_correction)),
-        "original_compatibility_residual": float(result.compatibility_residual),
-        "true_original_residual": float(jnp.linalg.norm(original_residual)),
-        "original_load_norm": float(jnp.linalg.norm(original_load)),
-        "gauge_residual": float(result.gauge_residual),
-        "sbp_passed": sbp_passed,
-        "sbp_successful": (
-            None if sbp_derivatives is None else bool(sbp_derivatives.successful)
-        ),
-        "sbp_reproduction_degree": (
-            None if sbp_derivatives is None else sbp_derivatives.reproduction_degree
-        ),
-        "sbp_tolerance": None if sbp_derivatives is None else sbp_derivatives.tolerance,
-        "sbp_reproduction_residual": (
-            None
-            if sbp_derivatives is None
-            else float(jnp.max(sbp_derivatives.reproduction_residual))
-        ),
-        "sbp_green_residual": sbp_green_residual,
-        "sbp_conservation_residual": sbp_conservation_residual,
-        "continuum_consistent": result.continuum_consistent,
-        "residual_norm": float(result.residual_norm),
-        "residual_tolerance": float(result.residual_tolerance),
-        "boundary_residual_norm": float(result.boundary_residual_norm),
-        "linear_status": int(result.status),
-        "linear_iterations": int(result.diagnostics.iterations),
-        "compatible": bool(result.compatible),
-        "algebraically_successful": bool(result.algebraically_successful),
-        "successful": bool(result.successful),
-    }
+    return boundary_plan
 
 
 def main() -> None:

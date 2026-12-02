@@ -693,77 +693,14 @@ def _source_triangle_chart_witness(
     )
 
 
-def _organization(
-    source: ReconstructedGeometrySource,
-    region: MeshRegion,
-    query: ReconstructedTriangleBoundarySource,
-    coordinate_contract: SpatialCoordinateContract,
+def _reconstructed_incident_source_rows(
     mesh: cell_mesh_owner.CellMesh,
-    faces: np.ndarray,
-    parents: np.ndarray,
+    cell_ids: np.ndarray,
+    edge_ids: np.ndarray,
+    vertex_ids: np.ndarray,
+    parent_by_triangle: dict[tuple[int, int, int], int],
     /,
-) -> NativeMeshOrganization:
-    cell_set = mesh.entity_set(2)
-    edge_set = mesh.entity_set(1)
-    vertex_set = mesh.entity_set(0)
-    block = mesh.blocks[0]
-    cell_ids = np.asarray(block.global_ids, dtype=np.int64)
-    edge_ids = np.asarray(edge_set.entity_ids, dtype=np.int64)
-    vertex_ids = np.asarray(mesh.vertex_global_ids, dtype=np.int64)
-    block_faces = np.asarray(block.vertices, dtype=np.int64)
-    parent_by_triangle = {
-        _triangle_key(int(triangle[0]), int(triangle[1]), int(triangle[2])): int(parent)
-        for triangle, parent in zip(faces.tolist(), parents.tolist(), strict=True)
-    }
-    try:
-        cell_parents = np.asarray(
-            [
-                parent_by_triangle[
-                    _triangle_key(int(face[0]), int(face[1]), int(face[2]))
-                ]
-                for face in block_faces.tolist()
-            ],
-            dtype=np.int64,
-        )
-    except KeyError as error:
-        raise _failure(
-            MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
-            "CellMesh triangle rows do not preserve the refined source ancestry.",
-            stage="geometry_association",
-        ) from error
-    if cell_ids.shape != cell_parents.shape:
-        raise _failure(
-            MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
-            "CellMesh triangle IDs and refined source ancestry do not align.",
-            stage="geometry_association",
-        )
-    face_keys = tuple(
-        source.source_entity_key_for_mesh_row(2, row)
-        for row in range(source.persistent_facet_ids.shape[0])
-    )
-    cell_source_keys = tuple(face_keys[int(parent)] for parent in cell_parents)
-    region_ids = np.asarray(source.scope_entity_ids(3), dtype=np.int64)
-    if region_ids.shape != (1,):
-        raise _failure(
-            MeshingFailureCategory.INVALID_SOURCE,
-            "A reconstructed MeshRegion must retain one source region identity.",
-            stage="geometry_association",
-        )
-    region_side = source.source_entity_key_for_scope(3, int(region_ids[0]))[0]
-    cell_association = GeometryAssociation(
-        GeometryAssociationKind.PIECEWISE_LINEAR,
-        source.source_id,
-        source.source_revision,
-        cell_set.entity_set_id,
-        cell_ids,
-        tuple(key[0] for key in cell_source_keys),
-        np.zeros((cell_ids.size,), dtype=np.float64),
-        exact=True,
-        source_roles=(GeometrySourceEntityRole.FACET,) * cell_ids.size,
-        source_occurrence_paths=tuple(key[1] for key in cell_source_keys),
-        source_region_sides=((region_side, None),) * cell_ids.size,
-    )
-
+) -> tuple[np.ndarray, np.ndarray]:
     connectivity = mesh.connectivity
     if not isinstance(connectivity, cell_mesh_owner.PolygonalConnectivity) or (
         connectivity.triangle_count != cell_ids.size
@@ -842,6 +779,83 @@ def _organization(
             "source-triangle association.",
             stage="geometry_association",
         )
+    return vertex_parents, edge_parents
+
+
+def _organization(
+    source: ReconstructedGeometrySource,
+    region: MeshRegion,
+    query: ReconstructedTriangleBoundarySource,
+    coordinate_contract: SpatialCoordinateContract,
+    mesh: cell_mesh_owner.CellMesh,
+    faces: np.ndarray,
+    parents: np.ndarray,
+    /,
+) -> NativeMeshOrganization:
+    cell_set = mesh.entity_set(2)
+    edge_set = mesh.entity_set(1)
+    vertex_set = mesh.entity_set(0)
+    block = mesh.blocks[0]
+    cell_ids = np.asarray(block.global_ids, dtype=np.int64)
+    edge_ids = np.asarray(edge_set.entity_ids, dtype=np.int64)
+    vertex_ids = np.asarray(mesh.vertex_global_ids, dtype=np.int64)
+    block_faces = np.asarray(block.vertices, dtype=np.int64)
+    parent_by_triangle = {
+        _triangle_key(int(triangle[0]), int(triangle[1]), int(triangle[2])): int(parent)
+        for triangle, parent in zip(faces.tolist(), parents.tolist(), strict=True)
+    }
+    try:
+        cell_parents = np.asarray(
+            [
+                parent_by_triangle[
+                    _triangle_key(int(face[0]), int(face[1]), int(face[2]))
+                ]
+                for face in block_faces.tolist()
+            ],
+            dtype=np.int64,
+        )
+    except KeyError as error:
+        raise _failure(
+            MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
+            "CellMesh triangle rows do not preserve the refined source ancestry.",
+            stage="geometry_association",
+        ) from error
+    if cell_ids.shape != cell_parents.shape:
+        raise _failure(
+            MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
+            "CellMesh triangle IDs and refined source ancestry do not align.",
+            stage="geometry_association",
+        )
+    face_keys = tuple(
+        source.source_entity_key_for_mesh_row(2, row)
+        for row in range(source.persistent_facet_ids.shape[0])
+    )
+    cell_source_keys = tuple(face_keys[int(parent)] for parent in cell_parents)
+    region_ids = np.asarray(source.scope_entity_ids(3), dtype=np.int64)
+    if region_ids.shape != (1,):
+        raise _failure(
+            MeshingFailureCategory.INVALID_SOURCE,
+            "A reconstructed MeshRegion must retain one source region identity.",
+            stage="geometry_association",
+        )
+    region_side = source.source_entity_key_for_scope(3, int(region_ids[0]))[0]
+    cell_association = GeometryAssociation(
+        GeometryAssociationKind.PIECEWISE_LINEAR,
+        source.source_id,
+        source.source_revision,
+        cell_set.entity_set_id,
+        cell_ids,
+        tuple(key[0] for key in cell_source_keys),
+        np.zeros((cell_ids.size,), dtype=np.float64),
+        exact=True,
+        source_roles=(GeometrySourceEntityRole.FACET,) * cell_ids.size,
+        source_occurrence_paths=tuple(key[1] for key in cell_source_keys),
+        source_region_sides=((region_side, None),) * cell_ids.size,
+    )
+
+    vertex_parents, edge_parents = _reconstructed_incident_source_rows(
+        mesh, cell_ids, edge_ids, vertex_ids, parent_by_triangle
+    )
     vertex_source_keys = tuple(
         face_keys[int(parent)] for parent in vertex_parents.tolist()
     )

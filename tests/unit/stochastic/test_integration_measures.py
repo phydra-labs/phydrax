@@ -37,7 +37,7 @@ def _trajectory(*, valid: Any = None, independent: Any = True) -> Any:
     )
 
 
-def test_integration_measures_scenario_1() -> None:
+def test_trajectory_marginal_measure_retains_case_time_and_state_axes() -> None:
     valid = jnp.ones((2, 3, 4), dtype="bool").at[0, 0, 2].set(False)
     trajectory = _trajectory(valid=valid)
     target = phx.stochastic.trajectory_measure(trajectory, mode="marginal")
@@ -51,6 +51,9 @@ def test_integration_measures_scenario_1() -> None:
     assert jnp.all(estimate.successful)
     assert estimate.diagnostics.independent
     assert estimate.error_kind == "weighted-iid-standard-error"
+
+
+def test_trajectory_path_measure_excludes_an_entire_failed_path() -> None:
     valid = jnp.ones((2, 3, 4), dtype="bool").at[0, 0, 2].set(False)
     trajectory = _trajectory(valid=valid)
     target = phx.stochastic.trajectory_measure(trajectory, mode="path")
@@ -65,9 +68,15 @@ def test_integration_measures_scenario_1() -> None:
         jnp.stack((expected_left, expected_right)),
     )
     assert jnp.array_equal(estimate.diagnostics.active_samples, jnp.asarray([2, 3]))
+
+
+def test_trajectory_measure_rejects_unknown_mode() -> None:
     invalid_mode: Any = "unknown"
     with pytest.raises(ValueError, match="mode"):
         phx.stochastic.trajectory_measure(_trajectory(), mode=invalid_mode)
+
+
+def test_missing_trajectory_independence_metadata_suppresses_standard_error() -> None:
     trajectory = _trajectory(independent=False)
     target = phx.stochastic.trajectory_measure(trajectory)
 
@@ -76,6 +85,9 @@ def test_integration_measures_scenario_1() -> None:
     assert not estimate.diagnostics.independent
     assert estimate.diagnostics.standard_error is None
     assert estimate.error_estimate is None
+
+
+def test_irregular_time_measure_respects_ragged_prefix_masks() -> None:
     for rule in ("left", "trapezoid"):
         times = jnp.asarray(
             [
@@ -108,7 +120,7 @@ def test_integration_measures_scenario_1() -> None:
         assert jnp.all(estimate.successful)
 
 
-def test_integration_measures_scenario_2() -> None:
+def test_normalized_trapezoid_time_measure_integrates_linear_time_exactly() -> None:
     times = jnp.asarray([[0.0, 0.2, 0.5, 1.0], [0.0, 0.3, 0.7, 1.2]])
     trajectory = phx.stochastic.StochasticTrajectory(
         times,
@@ -127,6 +139,9 @@ def test_integration_measures_scenario_2() -> None:
     estimate = phx.integration.integrate(target.points, target)
 
     assert jnp.allclose(jnp.asarray(estimate.value.data), jnp.asarray([0.5, 0.6]))
+
+
+def test_time_measure_rejects_non_prefix_validity_masks() -> None:
     valid = jnp.asarray([[True, False, True, False]])
     trajectory = phx.stochastic.StochasticTrajectory(
         jnp.asarray([0.0, 0.2, 0.5, 1.0]),

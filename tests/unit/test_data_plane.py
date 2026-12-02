@@ -3,6 +3,8 @@
 #
 
 
+import json
+import subprocess
 import sys
 import threading
 import time
@@ -27,8 +29,9 @@ def _wait_until(predicate: Callable[[], bool], *, timeout: float = 2.0) -> None:
         time.sleep(0.005)
 
 
-def test_data_plane_scenario_1() -> None:
-    configurations = (
+@pytest.mark.parametrize(
+    "population,batch_size,drop_last",
+    [
         (1, 1, False),
         (2, 4, False),
         (7, 3, False),
@@ -36,49 +39,59 @@ def test_data_plane_scenario_1() -> None:
         (9, 4, False),
         (17, 5, True),
         (257, 16, False),
+    ],
+    ids=[
+        "singleton",
+        "small-partial",
+        "trailing-singleton",
+        "exact-batches",
+        "trailing-partial",
+        "drop-last",
+        "many-batches",
+    ],
+)
+@pytest.mark.parametrize("seed", [0, 1, 2**31 - 1], ids=["zero", "one", "int32-max"])
+def test_shuffled_epoch_batches_replay_cover_and_resume(
+    population: int, batch_size: int, drop_last: bool, seed: int
+) -> None:
+    plan = IndexEpochPlan(
+        population,
+        batch_size,
+        True,
+        seed,
+        4,
+        drop_last,
     )
-    for population, batch_size, drop_last in configurations:
-        for seed in (0, 1, 2**31 - 1):
-            plan = IndexEpochPlan(
-                population,
-                batch_size,
-                True,
-                seed,
-                4,
-                drop_last,
-            )
-            batches = tuple(plan)
-            repeated = tuple(
-                IndexEpochPlan(
-                    population,
-                    batch_size,
-                    True,
-                    seed,
-                    4,
-                    drop_last,
-                )
-            )
-            flattened = tuple(index for batch in batches for index in batch)
-            expected_count = (
-                population // batch_size * batch_size if drop_last else population
-            )
-            case = (population, batch_size, drop_last, seed)
-            assert batches == repeated, case
-            assert len(flattened) == expected_count, case
-            assert len(set(flattened)) == expected_count, case
-            assert all(0 <= index < population for index in flattened), case
-            assert all(len(batch) == batch_size for batch in batches[:-1]), case
-            if batches:
-                expected_last = (
-                    batch_size if drop_last else population % batch_size or batch_size
-                )
-                assert len(batches[-1]) == expected_last, case
-            suffix_start = min(2, plan.batch_count)
-            assert tuple(plan.iter_batches(start_batch=suffix_start)) == tuple(
-                enumerate(batches[suffix_start:], suffix_start)
-            ), case
-            if not drop_last:
-                assert sorted(flattened) == list(range(population)), case
+    batches = tuple(plan)
+    repeated = tuple(
+        IndexEpochPlan(
+            population,
+            batch_size,
+            True,
+            seed,
+            4,
+            drop_last,
+        )
+    )
+    flattened = tuple(index for batch in batches for index in batch)
+    expected_count = population // batch_size * batch_size if drop_last else population
+    assert batches == repeated
+    assert len(flattened) == expected_count
+    assert len(set(flattened)) == expected_count
+    assert all(0 <= index < population for index in flattened)
+    assert all(len(batch) == batch_size for batch in batches[:-1])
+    if batches:
+        expected_last = batch_size if drop_last else population % batch_size or batch_size
+        assert len(batches[-1]) == expected_last
+    suffix_start = min(2, plan.batch_count)
+    assert tuple(plan.iter_batches(start_batch=suffix_start)) == tuple(
+        enumerate(batches[suffix_start:], suffix_start)
+    )
+    if not drop_last:
+        assert sorted(flattened) == list(range(population))
+
+
+def test_unshuffled_epoch_exact_order_and_cursor_limits() -> None:
     plan = IndexEpochPlan(5, 2, False, 0, 3, False)
 
     assert tuple(plan) == ((0, 1), (2, 3), (4,))
@@ -92,19 +105,31 @@ def test_data_plane_scenario_1() -> None:
     with pytest.raises(ValueError, match="start_batch"):
         tuple(plan.iter_batches(start_batch=4))
 
+
+def test_drop_last_has_no_partial_batch() -> None:
     dropped = IndexEpochPlan(2, 4, False, 0, 0, True)
     assert dropped.batch_count == 0
     assert tuple(dropped) == ()
 
-    invalid = [
-        ((0, 1, False, 0, 0, False), "source_size"),
-        ((1, 0, False, 0, 0, False), "batch_size"),
-        ((1, 1, False, -1, 0, False), "seed"),
-        ((1, 1, False, 0, -1, False), "epoch"),
-    ]
-    for arguments, message in invalid:
-        with pytest.raises(ValueError, match=message):
-            IndexEpochPlan(*arguments)
+
+@pytest.mark.parametrize(
+    "source_size,batch_size,seed,epoch,field",
+    [
+        (0, 1, 0, 0, "source_size"),
+        (1, 0, 0, 0, "batch_size"),
+        (1, 1, -1, 0, "seed"),
+        (1, 1, 0, -1, "epoch"),
+    ],
+    ids=["empty-source", "zero-batch", "negative-seed", "negative-epoch"],
+)
+def test_invalid_epoch_metadata_refuses(
+    source_size: int, batch_size: int, seed: int, epoch: int, field: str
+) -> None:
+    with pytest.raises(ValueError, match=field):
+        IndexEpochPlan(source_size, batch_size, False, seed, epoch, False)
+
+
+def test_compiled_permutation_matches_host_epoch() -> None:
     permutation = StatelessIndexPermutation(127, 23, 6)
     positions = jnp.arange(127, dtype=jnp.int32)
     compiled = jax.jit(jax.vmap(permutation.jax))(positions)
@@ -116,6 +141,9 @@ def test_data_plane_scenario_1() -> None:
     assert jnp.array_equal(compiled, host)
     assert not jnp.array_equal(host, other_epoch)
     assert jnp.array_equal(jnp.sort(compiled), positions)
+
+
+def test_permutation_known_address_order() -> None:
     assert tuple(StatelessIndexPermutation(17, 23, 6)(index) for index in range(17)) == (
         15,
         12,
@@ -135,25 +163,53 @@ def test_data_plane_scenario_1() -> None:
         14,
         16,
     )
-    for arguments, message in [
-        ((0, 0, 0), "population"),
-        ((2**31 + 1, 0, 0), "must not exceed"),
-        ((1, -1, 0), "seed"),
-        ((1, 0, -1), "epoch"),
-    ]:
-        with pytest.raises(ValueError, match=message):
-            StatelessIndexPermutation(*arguments)
 
+
+@pytest.mark.parametrize(
+    "population,seed,epoch,field",
+    [
+        (0, 0, 0, "population"),
+        (2**31 + 1, 0, 0, "must not exceed"),
+        (1, -1, 0, "seed"),
+        (1, 0, -1, "epoch"),
+    ],
+    ids=["empty-population", "wide-population", "negative-seed", "negative-epoch"],
+)
+def test_invalid_permutation_metadata_refuses(
+    population: int, seed: int, epoch: int, field: str
+) -> None:
+    with pytest.raises(ValueError, match=field):
+        StatelessIndexPermutation(population, seed, epoch)
+
+
+def test_permutation_index_outside_population_refuses() -> None:
     permutation = StatelessIndexPermutation(3, 0, 0)
     with pytest.raises(IndexError, match="out of range"):
         permutation(-1)
     with pytest.raises(IndexError, match="out of range"):
         permutation(3)
 
-    small = IndexEpochPlan(8, 4, True, 1, 0, False)
-    large = IndexEpochPlan(2**30 + 1, 4, True, 1, 0, False)
-    assert sys.getsizeof(small) == sys.getsizeof(large)
-    assert len(large.batch(1)) == 4
+
+def test_large_epoch_random_access_has_bounded_host_workspace() -> None:
+    population = 2**16 + 1
+    script = """import sys, json, tracemalloc
+from phydrax._data_plane import IndexEpochPlan
+tracemalloc.start()
+plan=IndexEpochPlan(int(sys.argv[1]),4,True,1,0,False)
+batch=plan.batch(511)
+print(json.dumps([batch,tracemalloc.get_traced_memory()[1]]))"""
+    batch, peak = json.loads(
+        subprocess.check_output(
+            [sys.executable, "-c", script, str(population)], text=True
+        )
+    )
+    # Even one 32-bit permutation entry per source point exceeds this bound.
+    assert peak < population
+    assert len(set(batch)) == 4 and all(0 <= i < population for i in batch)
+    assert len(IndexEpochPlan(2**30 + 1, 4, True, 1, 0, False).batch(1)) == 4
+
+
+def test_empty_prefetch_reaches_end_and_retires_thread() -> None:
     empty_thread = "phydrax-data-plane-empty"
     empty = BoundedPrefetchIterator(
         (),
@@ -167,6 +223,8 @@ def test_data_plane_scenario_1() -> None:
     assert empty.closed
     assert not any(thread.name == empty_thread for thread in threading.enumerate())
 
+
+def test_closing_full_prefetch_does_not_start_another_item() -> None:
     full_thread = "phydrax-data-plane-full"
     calls = []
     full = BoundedPrefetchIterator(
@@ -183,6 +241,8 @@ def test_data_plane_scenario_1() -> None:
     assert calls == [0]
     assert not any(thread.name == full_thread for thread in threading.enumerate())
 
+
+def test_synchronous_preparation_error_closes_iterator() -> None:
     synchronous = BoundedPrefetchIterator(
         (1,),
         lambda value: (_ for _ in ()).throw(ValueError(f"bad value {value}")),
@@ -193,8 +253,13 @@ def test_data_plane_scenario_1() -> None:
         next(synchronous)
     assert synchronous.closed
 
+
+def test_invalid_prefetch_capacity_refuses() -> None:
     with pytest.raises(ValueError, match="capacity"):
         BoundedPrefetchIterator((), lambda value: value, capacity=-1, thread_name="x")
+
+
+def test_empty_prefetch_thread_name_refuses() -> None:
     with pytest.raises(ValueError, match="thread_name"):
         BoundedPrefetchIterator((), lambda value: value, capacity=0, thread_name=" ")
 
@@ -289,3 +354,32 @@ def test_bounded_prefetch_propagates_preparation_and_input_errors() -> None:
             next(prepared)
     assert failing_input.closed
     assert not any(thread.name == input_thread for thread in threading.enumerate())
+
+
+def test_close_wakes_consumer_before_joining_inflight_preparation() -> None:
+    entered, consumer_done = threading.Event(), threading.Event()
+    output: list[int | None] = []
+
+    def prepare(value: int) -> int:
+        entered.set()
+        if not consumer_done.wait(2.0):
+            raise RuntimeError("blocked consumer did not observe close")
+        return value
+
+    iterator = BoundedPrefetchIterator(
+        [7], prepare, capacity=1, thread_name="closing-prefetch"
+    )
+
+    def consume() -> None:
+        try:
+            output.append(next(iterator, None))
+        finally:
+            consumer_done.set()
+
+    consumer = threading.Thread(target=consume, daemon=True)
+    consumer.start()
+    assert entered.wait(2.0)
+    iterator.close()
+    consumer.join(2.0)
+    assert output == [None] and not consumer.is_alive()
+    assert not any(worker.name == "closing-prefetch" for worker in threading.enumerate())

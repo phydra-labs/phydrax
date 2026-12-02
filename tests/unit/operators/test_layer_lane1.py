@@ -21,7 +21,7 @@ def _circle_panelization(
     )
 
 
-def test_layer_lane1_scenario_1() -> None:
+def test_adaptive_layer_reports_global_panel_accuracy_and_regimes() -> None:
     panelization = _circle_panelization(panels=4, order=6)
     potential = phx.operators.LaplaceLayerPotential2D(
         panelization,
@@ -51,6 +51,11 @@ def test_layer_lane1_scenario_1() -> None:
     assert result.evaluation_report.error_kind == "adaptive-embedded-rule"
     assert bool(result.evaluation_report.accuracy_supported)
     assert jnp.allclose(result.values, -1.0, atol=2e-6)
+
+
+def test_adaptive_boundary_targets_reject_combined_field_without_self_correction() -> (
+    None
+):
     panelization = _circle_panelization(panels=2, order=4)
     potential = phx.operators.HelmholtzCombinedField2D(
         panelization,
@@ -66,6 +71,9 @@ def test_layer_lane1_scenario_1() -> None:
             phx.operators.LayerEvaluationPlan2D("adaptive"),
             target_side="boundary",
         )
+
+
+def test_single_layer_self_panel_regularization_is_finite() -> None:
     panelization = _circle_panelization(panels=2, order=4)
     potential = phx.operators.LaplaceLayerPotential2D(
         panelization,
@@ -91,6 +99,9 @@ def test_layer_lane1_scenario_1() -> None:
     assert jnp.isfinite(result.values)
     assert result.evaluation_report.failed_panel_count == 0
     assert result.evaluation_report.error_estimate < 1e-4
+
+
+def test_kress_partition_preserves_support_and_measure() -> None:
     geometry = phx.geometry.Circle((0.0, 0.0), 1.0).compile()
     topology = phx.operators.BoundaryCornerTopology2D(
         geometry.boundary_atlas.num_charts,
@@ -112,7 +123,7 @@ def test_layer_lane1_scenario_1() -> None:
     assert jnp.allclose(panelization.boundary_measure, 2.0 * jnp.pi, atol=1e-10)
 
 
-def test_layer_lane1_scenario_2() -> None:
+def test_qbx_boundary_average_is_reported_separately() -> None:
     panelization = _circle_panelization(panels=4, order=8)
     potential = phx.operators.LaplaceLayerPotential2D(
         panelization,
@@ -141,6 +152,9 @@ def test_layer_lane1_scenario_2() -> None:
     )
     assert result.evaluation_report.near_panel_count == 1
     assert float(result.values) == pytest.approx(-0.5, abs=2e-2)
+
+
+def test_barycentric_self_weights_are_partition_unity_and_nodal_delta() -> None:
     panelization = _circle_panelization(panels=1, order=5)
     from phydrax._interpolation import barycentric_basis
 
@@ -151,6 +165,9 @@ def test_layer_lane1_scenario_2() -> None:
 
     assert jnp.allclose(jnp.sum(basis, axis=1), 1.0)
     assert jnp.allclose(basis, jnp.eye(nodes.size), atol=1e-12)
+
+
+def test_helmholtz_cfie_requires_and_reports_explicit_self_policy() -> None:
     panelization = _circle_panelization(panels=2, order=4)
     quadrature = phx.integration.AdaptiveQuadraturePlan(
         absolute_tolerance=1e-5,
@@ -171,6 +188,9 @@ def test_layer_lane1_scenario_2() -> None:
     )
     assert bool(result.assembly_report.accuracy_supported)
     assert jnp.all(jnp.isfinite(result.density))
+
+
+def test_helmholtz_qbx_uses_directional_hankel_expansion() -> None:
     phx.geometry.Circle((0.0, 0.0), 1.0).compile()
     panelization = _circle_panelization(panels=1, order=2)
     potential = phx.operators.HelmholtzLayerPotential2D(
@@ -202,7 +222,7 @@ def test_layer_lane1_scenario_2() -> None:
     assert bool(result.evaluation_report.accuracy_supported)
 
 
-def test_layer_lane1_scenario_3() -> None:
+def test_3d_surface_layer_uses_continuous_target_evidence() -> None:
     geometry = phx.geometry.Sphere((0.0, 0.0, 0.0), 1.0).compile()
     panelization = phx.operators.SurfacePanelization3D(
         geometry.boundary_atlas,
@@ -223,6 +243,9 @@ def test_layer_lane1_scenario_3() -> None:
     assert jnp.isfinite(values[0])
     assert bool(report.pde_membership_valid)
     assert report.target_fingerprint
+
+
+def test_3d_qbx_directional_expansion_covers_real_and_complex_layers() -> None:
     geometry = phx.geometry.Sphere((0.0, 0.0, 0.0), 1.0).compile()
     panelization = phx.operators.SurfacePanelization3D(
         geometry.boundary_atlas,
@@ -288,6 +311,9 @@ def test_layer_lane1_scenario_3() -> None:
         assert int(result.status) == 0
         assert bool(result.accuracy_supported)
         assert int(result.num_evaluations) > 0
+
+
+def test_direct_near_far_backend_matches_circle_double_layer_identity() -> None:
     panelization = _circle_panelization()
     potential = phx.operators.LaplaceLayerPotential2D(
         panelization,
@@ -304,6 +330,9 @@ def test_layer_lane1_scenario_3() -> None:
     assert reference.near_panel_count + reference.far_panel_count == (
         targets.shape[0] * panelization.panel_count
     )
+
+
+def test_double_layer_diagonal_limit_is_analytic_and_orientation_aware() -> None:
     geometry = phx.geometry.Circle((0.0, 0.0), 1.0).compile()
     uniform = _circle_panelization(panels=4, order=4)
     topology = phx.operators.BoundaryCornerTopology2D(
@@ -430,7 +459,7 @@ def test_helmholtz_directional_terms_match_order_three_ad_oracle() -> None:
         )
 
 
-def test_layer_lane1_scenario_4() -> None:
+def test_rcip_uses_nonzero_nested_corner_hierarchy() -> None:
     coarse = jnp.asarray(((2.0, 0.2), (0.1, 1.5)))
     fine = (
         jnp.asarray(
@@ -461,6 +490,9 @@ def test_layer_lane1_scenario_4() -> None:
     assert len(preconditioner.compressed_inverses) == 3
     assert jnp.all(jnp.isfinite(applied))
     assert preconditioner.preconditioner_id
+
+
+def test_laplace_fmm_order_sweep_matches_direct_far_field() -> None:
     panelization = _circle_panelization(panels=8, order=4)
     potential = phx.operators.LaplaceLayerPotential2D(
         panelization,
@@ -494,6 +526,9 @@ def test_layer_lane1_scenario_4() -> None:
         assert evaluation.m2l_translations > 0
         assert evaluation.l2l_translations > 0
     assert errors[-1] <= errors[0]
+
+
+def test_fmm_mixed_excluded_leaf_is_kept_in_near_correction() -> None:
     panelization = _circle_panelization(panels=8, order=4)
     potential = phx.operators.LaplaceLayerPotential2D(
         panelization,

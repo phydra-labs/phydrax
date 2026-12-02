@@ -334,6 +334,11 @@ class PeriodicCellProblem(StrictModule, NonTrainableState):
             jnp.any(~(volumes > 0.0)),
             "Periodic cell problems need positively oriented cells.",
         )
+        gradients = eqx.error_if(
+            gradients,
+            ~jnp.all(jnp.isfinite(gradients)),
+            "Periodic cell barycentric gradient solve failed.",
+        )
         if self.physics == "conductivity":
             strain_operator = jnp.swapaxes(gradients, -1, -2)  # (cells, 3, 4)
             loads = jnp.stack([case.macroscopic_strain for case in self.cases])

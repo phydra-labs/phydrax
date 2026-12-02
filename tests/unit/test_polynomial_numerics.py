@@ -50,7 +50,7 @@ from phydrax._polynomial._simplex_cubature_data import (
 _FAMILIES = ("chebyshev", "legendre", "hermite", "hermite_e", "laguerre")
 
 
-def test_polynomial_numerics_scenario_1() -> None:
+def test_standard_affine_polynomial_series_matches_value_and_derivative() -> None:
     for family in _FAMILIES:
         intercept = jnp.asarray(-0.7)
         slope = jnp.asarray(1.3)
@@ -73,6 +73,9 @@ def test_polynomial_numerics_scenario_1() -> None:
         point = jnp.asarray(0.37)
         value = standard_series_value(family, jnp.asarray([0.0, 0.0, 1.0]), point)
         assert value == pytest.approx(float(expected(point)), rel=1e-12, abs=1e-12)
+
+
+def test_legendre_and_gauss_hermite_quadrature_integrate_exact_moments() -> None:
     rule = standard_normal_hermite_rule_data(5)
 
     assert rule.integration_measure == "standard-normal"
@@ -253,7 +256,7 @@ def test_lobatto_corrupt_root_provider(monkeypatch: pytest.MonkeyPatch) -> None:
         legendre_rule_data(4, "lobatto")
 
 
-def test_polynomial_numerics_scenario_2() -> None:
+def test_chebyshev_lobatto_differentiation_and_interpolation_match_reference() -> None:
     data = chebyshev_lobatto_data(17, maximum_derivative_order=2)
     nodes = data.nodes
     values = nodes**8 - 2.0 * nodes**3 + nodes
@@ -274,6 +277,9 @@ def test_polynomial_numerics_scenario_2() -> None:
         )
     )(nodes)
     assert jnp.allclose(interpolated, values, rtol=1e-12, atol=1e-12)
+
+
+def test_chebyshev_lobatto_obeys_dtype_and_construction_budget() -> None:
     data = chebyshev_lobatto_data(
         9,
         maximum_derivative_order=1,
@@ -295,6 +301,9 @@ def test_polynomial_numerics_scenario_2() -> None:
         )
     with pytest.raises(ValueError, match="prepared range"):
         data.differentiation_matrix(2)
+
+
+def test_barycentric_differentiation_matches_analytic_polynomial() -> None:
     nodes = jnp.asarray([-1.0, -0.4, 0.1, 0.8, 1.3])
     matrix = barycentric_differentiation_matrix(nodes)
     values = nodes**4 - 3.0 * nodes**2 + 2.0

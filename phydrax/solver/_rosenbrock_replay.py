@@ -15,7 +15,7 @@ from jax import Array, lax
 
 from .._array_tree import ArrayPyTreeSchema
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
-from .._numerics._checkpointed_scan import checkpointed_scan
+from .._numerics._checkpointed_scan import checkpointed_scan, PreparedReplaySchedule
 from .._strict import StrictModule
 from ..discretization import RealizedTemporalMesh, TemporalMesh
 from ..dynamics import TimeGrid
@@ -159,17 +159,27 @@ def _checkpointing_name(replay: FixedStepReplayPolicy, /) -> TemporalCheckpointi
     return "chunked-replay"
 
 
+def _scheduled_replay_schedule(
+    replay: FixedStepReplayPolicy, /
+) -> PreparedReplaySchedule:
+    schedule = replay.schedule
+    if schedule is None:
+        raise RuntimeError("Scheduled Rosenbrock replay has no prepared schedule.")
+    return schedule
+
+
 def _checkpoint_count(
     replay: FixedStepReplayPolicy,
     step_count: int,
     /,
 ) -> int | None:
     if replay.mode == "block":
-        assert replay.block_size is not None
-        return (step_count + replay.block_size - 1) // replay.block_size
+        size = replay.block_size
+        if size is None:
+            raise RuntimeError("Block Rosenbrock replay has no prepared block size.")
+        return (step_count + size - 1) // size
     if replay.mode == "scheduled":
-        assert replay.schedule is not None
-        return replay.schedule.checkpoint_slots
+        return _scheduled_replay_schedule(replay).checkpoint_slots
     return None
 
 
@@ -339,6 +349,70 @@ def _empty_stage_metrics(state: Array, /) -> _StageMetrics:
     )
 
 
+def _assemble_replay_result(
+    prepared: PreparedRosenbrockSolve,
+    final: _ReplayCarry,
+    metrics: _ReplayStepMetrics,
+    state: Array,
+    step_starts: Array,
+    step_sizes: Array,
+    active: Array,
+    output_count: int,
+    schedule_id: str,
+    record_completed: Array,
+    /,
+) -> tuple[Array, Array, Array, Array, Array, RosenbrockReplayAdequacy]:
+    completed = (
+        record_completed
+        & final.successful
+        & (final.output_index == output_count)
+        & jnp.all(final.output_valid)
+    )
+    status = jnp.where(
+        completed,
+        int(RosenbrockReplayStatus.SUCCESS),
+        jnp.where(
+            final.status == int(RosenbrockReplayStatus.SUCCESS),
+            int(RosenbrockReplayStatus.INCOMPLETE),
+            final.status,
+        ),
+    ).astype(jnp.int32)
+    valid_ratios = jnp.where(
+        active & jnp.isfinite(metrics.error_ratio), metrics.error_ratio, 0
+    )
+    maximum_error_ratio = jnp.where(
+        completed,
+        jnp.max(valid_ratios),
+        jnp.asarray(jnp.inf, dtype=state.real.dtype),
+    )
+    adequacy = RosenbrockReplayAdequacy(
+        step_error_ratio=metrics.error_ratio,
+        step_adequate=metrics.adequate,
+        stage_status=metrics.stage_status,
+        stage_residual_norm=metrics.residual_norm,
+        stage_relative_residual=metrics.relative_residual,
+        stage_finite=metrics.stage_finite,
+        stage_converged=metrics.stage_converged,
+        stage_iterations=metrics.iterations,
+        maximum_error_ratio=maximum_error_ratio,
+        first_failed_step=final.first_failed_step,
+        completed=completed,
+        refresh_required=~completed,
+        status=status,
+        schedule_id=schedule_id,
+    )
+    states = jnp.concatenate((state[None, ...], final.output_states), axis=0)
+    valid = jnp.concatenate((jnp.asarray([True]), final.output_valid))
+    terminal_time = jnp.max(
+        jnp.where(
+            metrics.adequate,
+            step_starts + step_sizes,
+            prepared.time_grid.times[0],
+        )
+    )
+    return states, valid, terminal_time, final.state, status, adequacy
+
+
 def _run_replay(
     prepared: PreparedRosenbrockSolve,
     state: Array,
@@ -359,12 +433,12 @@ def _run_replay(
     length = step_sizes.shape[0]
     output_count = prepared.time_grid.num_steps
     if replay.mode == "scheduled":
-        assert replay.schedule is not None
-        if replay.schedule.step_count != length:
+        schedule = _scheduled_replay_schedule(replay)
+        if schedule.step_count != length:
             raise ValueError(
                 "Prepared replay schedule does not match accepted step count."
             )
-        if replay.schedule.state_bytes != prepared.replay_state_bytes:
+        if schedule.state_bytes != prepared.replay_state_bytes:
             raise ValueError(
                 "Prepared replay schedule does not match replay boundary bytes."
             )
@@ -532,68 +606,29 @@ def _run_replay(
         block_size=replay.block_size,
         schedule=replay.schedule,
     )
-    completed = (
-        record_completed
-        & final.successful
-        & (final.output_index == output_count)
-        & jnp.all(final.output_valid)
+    return _assemble_replay_result(
+        prepared,
+        final,
+        metrics,
+        state,
+        step_starts,
+        step_sizes,
+        active,
+        output_count,
+        schedule_id,
+        record_completed,
     )
-    status = jnp.where(
-        completed,
-        int(RosenbrockReplayStatus.SUCCESS),
-        jnp.where(
-            final.status == int(RosenbrockReplayStatus.SUCCESS),
-            int(RosenbrockReplayStatus.INCOMPLETE),
-            final.status,
-        ),
-    ).astype(jnp.int32)
-    valid_ratios = jnp.where(
-        active & jnp.isfinite(metrics.error_ratio), metrics.error_ratio, 0
-    )
-    maximum_error_ratio = jnp.where(
-        completed,
-        jnp.max(valid_ratios),
-        jnp.asarray(jnp.inf, dtype=state.real.dtype),
-    )
-    adequacy = RosenbrockReplayAdequacy(
-        step_error_ratio=metrics.error_ratio,
-        step_adequate=metrics.adequate,
-        stage_status=metrics.stage_status,
-        stage_residual_norm=metrics.residual_norm,
-        stage_relative_residual=metrics.relative_residual,
-        stage_finite=metrics.stage_finite,
-        stage_converged=metrics.stage_converged,
-        stage_iterations=metrics.iterations,
-        maximum_error_ratio=maximum_error_ratio,
-        first_failed_step=final.first_failed_step,
-        completed=completed,
-        refresh_required=~completed,
-        status=status,
-        schedule_id=schedule_id,
-    )
-    states = jnp.concatenate((state[None, ...], final.output_states), axis=0)
-    valid = jnp.concatenate((jnp.asarray([True]), final.output_valid))
-    terminal_time = jnp.max(
-        jnp.where(
-            metrics.adequate,
-            step_starts + step_sizes,
-            prepared.time_grid.times[0],
-        )
-    )
-    return states, valid, terminal_time, final.state, status, adequacy
 
 
-def _solve_adaptive(
+def _record_adaptive_schedule(
     prepared: PreparedRosenbrockSolve,
+    controller: RosenbrockAdaptivePolicy,
     state: Array,
     args: Any,
     input_finite: Array,
+    times: Array,
     /,
-) -> DifferentialSolution:
-    controller = prepared.adaptive
-    if controller is None:
-        raise ValueError("Prepared solve is not adaptive.")
-    times = lax.stop_gradient(prepared.time_grid.times)
+) -> _AdaptiveCarry:
     initial_step = jnp.minimum(
         jnp.asarray(controller.initial_step, dtype=times.dtype),
         times[1] - times[0],
@@ -703,7 +738,23 @@ def _solve_adaptive(
             successful=next_successful,
         )
 
-    record = lax.while_loop(condition, body, initial)
+    return lax.while_loop(condition, body, initial)
+
+
+def _solve_adaptive(
+    prepared: PreparedRosenbrockSolve,
+    state: Array,
+    args: Any,
+    input_finite: Array,
+    /,
+) -> DifferentialSolution:
+    controller = prepared.adaptive
+    if controller is None:
+        raise ValueError("Prepared solve is not adaptive.")
+    times = lax.stop_gradient(prepared.time_grid.times)
+    record = _record_adaptive_schedule(
+        prepared, controller, state, args, input_finite, times
+    )
     record_completed = record.successful & (
         record.save_index == prepared.time_grid.num_steps
     )

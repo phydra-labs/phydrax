@@ -1250,6 +1250,49 @@ struct EdgeRemovalScratch {
   QualityVector reconstructed_quality;
 };
 
+struct RingStorage {
+  std::size_t count, table, replacements, scores;
+  template<class F> void each(EdgeRemovalScratch& s, F operation) const {
+    operation(s.removed_slots, count); operation(s.ring, count);
+    operation(s.quality_offsets, table); operation(s.choices, table);
+    operation(s.exterior_edges, table); operation(s.best_quality, scores);
+    operation(s.candidate_quality, replacements); operation(s.replacement_cells, replacements);
+    operation(s.pending, count); operation(s.ring_edges, count);
+    operation(s.before_quality, count); operation(s.reconstructed_quality, replacements);
+  }
+};
+
+bool ring_storage(std::size_t r, RingStorage& shape) {
+  constexpr auto maximum = std::numeric_limits<std::size_t>::max();
+  if (r < 3 || r > maximum/r || r-1 > std::numeric_limits<std::int32_t>::max()) return false;
+  std::size_t a=r, b=r-1, c=r-2;
+  if (a%3 == 0) a/=3; else if (b%3 == 0) b/=3; else c/=3;
+  if (a*b > maximum/c) return false;
+  shape = {r, r*r, 2*(r-2), a*b*c};
+  return true;
+}
+
+bool ring_peak(const RingStorage& shape, EdgeRemovalScratch& scratch, std::uint64_t& peak) {
+  constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
+  std::uint64_t live = sizeof(EdgeRemovalScratch);
+  bool overflow = false;
+  shape.each(scratch, [&](const auto& bank, std::size_t size) {
+    const auto width = sizeof(typename std::decay_t<decltype(bank)>::value_type);
+    if (size > bank.max_size() || bank.capacity() > (maximum-live)/width) overflow = true;
+    else live += bank.capacity()*width;
+  });
+  peak = live;
+  shape.each(scratch, [&](const auto& bank, std::size_t size) {
+    if (overflow || size <= bank.capacity()) return;
+    const auto width = sizeof(typename std::decay_t<decltype(bank)>::value_type);
+    if (size > (maximum-live)/width) { overflow = true; return; }
+    // reserve runs in this order, retaining the old allocation until the new one exists.
+    peak = std::max(peak, live + size*width);
+    live += (size-bank.capacity())*width;
+  });
+  return !overflow;
+}
+
 struct ReconnectionScratch {
   std::vector<std::int32_t> removed_sorted;
   std::vector<std::uint64_t> removed_ids;
@@ -1283,7 +1326,7 @@ bool even_vertex_order(const int32_t* cell, const std::array<std::int32_t, 4>& o
 bool collect_edge_ring(const TetMesh& mesh, std::int32_t start,
                        std::int32_t first, std::int32_t second,
                        std::vector<std::int32_t>& cell_slots,
-                       std::vector<std::int32_t>& ring) {
+                       std::vector<std::int32_t>& ring, std::size_t limit) {
   cell_slots.clear();
   ring.clear();
   const TetrahedralComplex& complex = mesh.complex();
@@ -1330,6 +1373,7 @@ bool collect_edge_ring(const TetMesh& mesh, std::int32_t start,
         second_constraint != kNoConstraint) {
       return false;
     }
+    if (ring.size() == limit) return false;
     cell_slots.push_back(start);
     ring.push_back(ring_first);
     const std::int32_t next = current.n[first_slot];
@@ -1550,46 +1594,29 @@ TetEditStatus make_edge_removal_proposal(
                                                 mesh.vertex_id(second)))) {
     return TetEditStatus::kRejectedTopology;
   }
+  const std::size_t valence = incidence.edge_valence(first, second, start);
+  if (valence < 3) return TetEditStatus::kRejectedTopology;
+  RingStorage shape{};
+  std::uint64_t peak = 0;
+  if (!ring_storage(valence, shape) || !ring_peak(shape, scratch, peak))
+    return TetEditStatus::kIndexOverflow;
+  if (request.required_ring_workspace_bytes)
+    *request.required_ring_workspace_bytes = std::max(*request.required_ring_workspace_bytes, peak);
+  if (peak > request.max_ring_workspace_bytes) return TetEditStatus::kWorkspaceRefused;
+  removed_slots.reserve(valence); ring.reserve(valence);
   removed_slots.clear();
   ring.clear();
   replacement_cells.clear();
-  if (!collect_edge_ring(mesh, start, first, second, removed_slots, ring)) {
+  if (!collect_edge_ring(mesh, start, first, second, removed_slots, ring, valence)) {
     return TetEditStatus::kRejectedTopology;
   }
   const std::size_t count = ring.size();
   if (count < 3) return TetEditStatus::kRejectedTopology;
-  if (count > std::numeric_limits<std::size_t>::max() / count ||
-      count - 1 >
-          static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()) ||
-      count - 2 > std::numeric_limits<std::size_t>::max() / 2) {
-    return TetEditStatus::kIndexOverflow;
-  }
   const std::size_t table_size = count * count;
   const std::size_t replacement_count = 2 * (count - 2);
-  if (table_size > quality_offsets.max_size() ||
-      table_size > choices.max_size() ||
-      replacement_count > replacement_cells.max_size() ||
-      replacement_count > candidate_quality.max_size() ||
-      count > pending.max_size()) {
-    return TetEditStatus::kIndexOverflow;
-  }
-  std::size_t quality_entry_count = 0;
-  for (std::size_t length = 2; length < count; ++length) {
-    if (length - 1 > std::numeric_limits<std::size_t>::max() / 2) {
-      return TetEditStatus::kIndexOverflow;
-    }
-    const std::size_t interval_count = count - length;
-    const std::size_t interval_quality_count = 2 * (length - 1);
-    if (interval_count >
-        (std::numeric_limits<std::size_t>::max() - quality_entry_count) /
-            interval_quality_count) {
-      return TetEditStatus::kIndexOverflow;
-    }
-    quality_entry_count += interval_count * interval_quality_count;
-  }
-  if (quality_entry_count > best_quality.max_size()) {
-    return TetEditStatus::kIndexOverflow;
-  }
+  if (!ring_storage(count, shape)) return TetEditStatus::kIndexOverflow;
+  const std::size_t quality_entry_count = shape.scores;
+  shape.each(scratch, [](auto& bank, std::size_t size) { bank.reserve(size); });
   quality_offsets.assign(table_size, std::numeric_limits<std::size_t>::max());
   choices.assign(table_size, -1);
   scratch.exterior_edges.assign(table_size, -1);
@@ -2430,9 +2457,16 @@ struct ImproveState {
 
 }  // namespace
 
+bool edge_ring_workspace_bytes(std::size_t valence, std::uint64_t& bytes) {
+  EdgeRemovalScratch empty;
+  RingStorage shape{};
+  return ring_storage(valence, shape) && ring_peak(shape, empty, bytes);
+}
+
 static std::int32_t fatal_edit_error(TetEditStatus status) noexcept {
   if (status == TetEditStatus::kAllocationFailure) return PHX_MC_ALLOCATION_FAILURE;
   if (status == TetEditStatus::kIndexOverflow) return PHX_MC_INDEX_RANGE_ERROR;
+  if (status == TetEditStatus::kWorkspaceRefused) return PHX_MC_CAPACITY_EXCEEDED;
   if (status == TetEditStatus::kStaleGeneration) return PHX_MC_INTERNAL_ERROR;
   return PHX_MC_OK;
 }
@@ -2719,6 +2753,7 @@ static TetEditStatus try_edge_removal(ImproveState& state, std::int32_t first, s
   const TetEditStatus proposal = make_edge_removal_proposal(
       state.mesh, state.incidence, start, first, second, state.request, state.cell_quality,
       state.source_edges, state.edge_scratch);
+  if (proposal == TetEditStatus::kWorkspaceRefused || proposal == TetEditStatus::kIndexOverflow) return proposal;
   if (proposal != TetEditStatus::kApplied) return refuse(proposal);
   const TetEditKind kind = state.edge_scratch.removed_slots.size() == 3
                                ? TetEditKind::kFlip32
@@ -3027,7 +3062,7 @@ static TetEditStatus try_edge_ring_insertion(ImproveState& state, std::int32_t s
       state.incidence.edge_cell_outside(state.mesh, first, second, no_removed, slot);
   if (start < 0 ||
       !collect_edge_ring(state.mesh, start, first, second, state.ring_cells,
-                         state.ring_vertices)) {
+                         state.ring_vertices, state.mesh.complex().tets.size())) {
     return TetEditStatus::kRejectedTopology;
   }
   state.ring_members.clear();
@@ -4110,6 +4145,9 @@ std::int32_t improve_mesh(TetMesh& mesh, const TetQualityRequest& requested,
   }
 
   if (const std::int32_t loop_status = run_improvement_loop(state); loop_status != PHX_MC_OK) {
+    inserted_vertices = state.inserted_vertices;
+    collapsed_vertices = state.collapsed_vertices;
+    relocated_vertices = state.relocated_vertices;
     return loop_status;
   }
   if (const std::int32_t record_status = build_unmet_records(state, unmet_cells);

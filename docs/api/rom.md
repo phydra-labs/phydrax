@@ -190,3 +190,7 @@ not imply nonlinear DEIM.
 See the [reduced-order modeling guide](../guides_reduced_order_modeling.md), the
 [multi-fidelity guide](../guides_multifidelity.md), and the
 [gravitational-wave inference guide](../guides_gravitational_wave_inference.md#qualified-acceleration).
+
+Thin GNAT requires a finite Hermitian positive-semidefinite full residual metric
+and a resolved full-column-rank sampled basis. A negative direction is not
+clipped. The artifact binds the coordinates of its returned residual factor.

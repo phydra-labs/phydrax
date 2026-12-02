@@ -997,52 +997,9 @@ def _step_assembly_graph(
     /,
 ) -> tuple[BRepAssemblyGraph, tuple[tuple[str, str], ...]]:
     """Build native definitions and uses from STEP entity references."""
-    products = set(assembly.product_reps) | set(assembly.children)
-    products.update(child for usages in assembly.children.values() for _, child in usages)
-    related = {child for usages in assembly.children.values() for _, child in usages}
-    product_source_order = tuple(
-        product for product in decoder.instances if product in products
+    product_roots, product_order, product_representations, representation_order = (
+        _order_step_assembly_inputs(decoder, assembly, representations)
     )
-    product_roots = tuple(
-        product for product in product_source_order if product not in related
-    )
-    product_order: list[int] = []
-    seen_products: set[int] = set()
-    pending_products = list(reversed(product_roots))
-    while pending_products:
-        product = pending_products.pop()
-        if product in seen_products:
-            continue
-        seen_products.add(product)
-        product_order.append(product)
-        pending_products.extend(
-            child for _, child in reversed(assembly.children.get(product, ()))
-        )
-    for product in product_source_order:
-        if product not in seen_products:
-            seen_products.add(product)
-            product_order.append(product)
-    product_representations = {
-        product: _product_representations(decoder, assembly, product)
-        for product in product_order
-    }
-    representation_order: list[int] = []
-    seen_representations: set[int] = set()
-    for product in product_order:
-        for representation in product_representations[product]:
-            if representation not in seen_representations:
-                seen_representations.add(representation)
-                representation_order.append(representation)
-    for instance in representations:
-        if instance.id not in seen_representations:
-            seen_representations.add(instance.id)
-            representation_order.append(instance.id)
-    for items in decoder.mapped_items.values():
-        for _, mapped, _ in items:
-            if mapped not in seen_representations:
-                seen_representations.add(mapped)
-                representation_order.append(mapped)
-                decoder._representation(mapped)
     representation_ids = {
         identifier: f"step-representation-#{identifier}"
         for identifier in representation_order
@@ -1176,40 +1133,103 @@ def _step_assembly_graph(
         tuple(root_uses), tuple(definitions), len(decoder._stage().solids)
     )
     if decoder.representation_sheets:
-        defs_by_id = {d.definition_id: d for d in graph.definitions}
-        rep_id_to_num = {
-            definition_id: rep_num
-            for rep_num, definition_id in representation_ids.items()
-            if rep_num in decoder.representation_sheets
-        }
-        sheet_placements: dict[int, list[BRepAffinePlacement]] = {
-            rep_num: [] for rep_num in decoder.representation_sheets
-        }
-        walk_stack: list[tuple[str, BRepAffinePlacement]] = [
-            (use.definition_id, use.placement)
-            for use in reversed(graph.roots)
-            if use.definition_id is not None
-        ]
-        while walk_stack:
-            def_id, current_pose = walk_stack.pop()
-            if def_id in rep_id_to_num:
-                sheet_placements[rep_id_to_num[def_id]].append(current_pose)
-            definition = defs_by_id.get(def_id)
-            if definition is None:
-                continue
-            for use in reversed(definition.uses):
-                if use.definition_id is not None:
-                    walk_stack.append(
-                        (use.definition_id, current_pose.compose(use.placement))
-                    )
-        for rep_num, poses in sorted(sheet_placements.items()):
-            if len(poses) != 1 or poses[0] != identity:
-                raise refuse(
-                    "unsupported-entity",
-                    decoder.instances[rep_num].label,
-                    "STEP placed or repeated SHELL_BASED_SURFACE_MODEL occurrences cannot be represented as solid assembly leaves.",
-                )
+        _require_single_unplaced_step_sheets(decoder, graph, representation_ids, identity)
     return graph, tuple(provenance)
+
+
+def _order_step_assembly_inputs(
+    decoder: _Decoder,
+    assembly: _Assembly,
+    representations: Sequence[_Instance],
+) -> tuple[tuple[int, ...], list[int], dict[int, tuple[int, ...]], list[int]]:
+    products = set(assembly.product_reps) | set(assembly.children)
+    products.update(child for usages in assembly.children.values() for _, child in usages)
+    related = {child for usages in assembly.children.values() for _, child in usages}
+    product_source_order = tuple(
+        product for product in decoder.instances if product in products
+    )
+    product_roots = tuple(
+        product for product in product_source_order if product not in related
+    )
+    product_order: list[int] = []
+    seen_products: set[int] = set()
+    pending_products = list(reversed(product_roots))
+    while pending_products:
+        product = pending_products.pop()
+        if product in seen_products:
+            continue
+        seen_products.add(product)
+        product_order.append(product)
+        pending_products.extend(
+            child for _, child in reversed(assembly.children.get(product, ()))
+        )
+    for product in product_source_order:
+        if product not in seen_products:
+            seen_products.add(product)
+            product_order.append(product)
+    product_representations = {
+        product: _product_representations(decoder, assembly, product)
+        for product in product_order
+    }
+    representation_order: list[int] = []
+    seen_representations: set[int] = set()
+    for product in product_order:
+        for representation in product_representations[product]:
+            if representation not in seen_representations:
+                seen_representations.add(representation)
+                representation_order.append(representation)
+    for instance in representations:
+        if instance.id not in seen_representations:
+            seen_representations.add(instance.id)
+            representation_order.append(instance.id)
+    for items in decoder.mapped_items.values():
+        for _, mapped, _ in items:
+            if mapped not in seen_representations:
+                seen_representations.add(mapped)
+                representation_order.append(mapped)
+                decoder._representation(mapped)
+    return product_roots, product_order, product_representations, representation_order
+
+
+def _require_single_unplaced_step_sheets(
+    decoder: _Decoder,
+    graph: BRepAssemblyGraph,
+    representation_ids: dict[int, str],
+    identity: BRepAffinePlacement,
+) -> None:
+    defs_by_id = {d.definition_id: d for d in graph.definitions}
+    rep_id_to_num = {
+        definition_id: rep_num
+        for rep_num, definition_id in representation_ids.items()
+        if rep_num in decoder.representation_sheets
+    }
+    sheet_placements: dict[int, list[BRepAffinePlacement]] = {
+        rep_num: [] for rep_num in decoder.representation_sheets
+    }
+    walk_stack: list[tuple[str, BRepAffinePlacement]] = [
+        (use.definition_id, use.placement)
+        for use in reversed(graph.roots)
+        if use.definition_id is not None
+    ]
+    while walk_stack:
+        def_id, current_pose = walk_stack.pop()
+        if def_id in rep_id_to_num:
+            sheet_placements[rep_id_to_num[def_id]].append(current_pose)
+        definition = defs_by_id.get(def_id)
+        if definition is None:
+            continue
+        for use in reversed(definition.uses):
+            if use.definition_id is not None:
+                walk_stack.append(
+                    (use.definition_id, current_pose.compose(use.placement))
+                )
+    for rep_num, poses in sorted(sheet_placements.items()):
+        if len(poses) != 1 or poses[0] != identity:
+            raise refuse(
+                "unsupported-entity",
+                decoder.instances[rep_num].label,
+                "STEP placed or repeated SHELL_BASED_SURFACE_MODEL occurrences cannot be represented as solid assembly leaves.",
+            )
 
 
 class _DecodedStep(StrictModule):

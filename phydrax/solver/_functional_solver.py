@@ -215,6 +215,106 @@ def _admitted_training_derivatives(
     return tuple(dict.fromkeys(requests))
 
 
+def _bind_functional_parameter_layout(
+    self: FunctionalSolver,
+    parameter_subspace: ParameterSubspace | None,
+    /,
+) -> tuple[
+    tuple[str, ...] | None,
+    tuple[tuple[int, ...], ...],
+    tuple[tuple[str, ...], ...],
+    tuple[str, ...],
+]:
+    """Preserve parameter roles, alias order, and represented leaf metadata."""
+    if parameter_subspace is None:
+        require_parameter_roles(self.functions, context="FunctionalSolver.solve")
+        parameter_paths: tuple[str, ...] | None = None
+        parameter_shapes: tuple[tuple[int, ...], ...] = ()
+        parameter_alias_groups: tuple[tuple[str, ...], ...] = ()
+        parameter_dtypes: tuple[str, ...] = ()
+        if contains_low_rank_updates(self.functions):
+            raise ValueError(
+                "Low-rank FunctionalSolver training requires an explicit parameter_subspace."
+            )
+    else:
+        if not isinstance(parameter_subspace, ParameterSubspace):
+            raise TypeError("parameter_subspace must be a ParameterSubspace or None.")
+        parameter_subspace.validate_root(self.functions)
+        parameter_alias_groups = parameter_subspace.alias_groups
+        validate_low_rank_subspace(self.functions, parameter_subspace)
+        parameter_paths = parameter_subspace.leaf_paths
+        parameter_shapes = parameter_subspace.leaf_shapes
+        parameter_dtypes = parameter_subspace.leaf_dtypes
+    return parameter_paths, parameter_shapes, parameter_alias_groups, parameter_dtypes
+
+
+def _admit_functional_resume_and_selection(
+    self: FunctionalSolver,
+    training: FunctionalTrainingPlan | None,
+    resume: bool,
+    gradient_accumulation: int,
+    keep_best: bool,
+    target_policy: DelayedTargetPolicy | ExponentialMovingAverageTargetPolicy | None,
+    /,
+) -> None:
+    """Check the persisted run and validation-policy authority before dispatch."""
+    if keep_best and _has_signed_randomized_objective(self.terms):
+        raise ValueError(
+            "Signed unbiased randomized terms require keep_best=False; "
+            "select models with an independent fixed validation objective."
+        )
+    if training is not None and not isinstance(training, FunctionalTrainingPlan):
+        raise TypeError("training must be a FunctionalTrainingPlan or None.")
+    if bool(resume) and training is None:
+        raise ValueError("resume=True requires the originating training plan.")
+    if (
+        bool(resume)
+        and self.training_state is not None
+        and training is not None
+        and self.training_state.run_id != training.plan_id
+    ):
+        raise ValueError("In-memory functional training-plan identity mismatch.")
+    if bool(resume) and self.training_state is not None:
+        stored_targets = self.training_state.kernel_state.targets
+        stored_target_policy = None if stored_targets is None else stored_targets.policy
+        if stored_target_policy != target_policy:
+            raise ValueError("In-memory functional target-policy identity mismatch.")
+        if self.training_state.gradient_accumulation != gradient_accumulation:
+            raise ValueError(
+                "In-memory functional gradient-accumulation identity mismatch."
+            )
+    if (
+        keep_best
+        and (training is None or training.selection is None)
+        and (
+            target_policy is not None
+            or (training is not None and (training.stateful or training.causal))
+        )
+    ):
+        raise ValueError(
+            "Stateful, causal, or target-policy training with keep_best=True "
+            "requires a fixed FunctionalSelectionPolicy."
+        )
+    if (
+        training is not None
+        and training.selection is not None
+        and not self.evaluation_terms
+    ):
+        raise ValueError(
+            "FunctionalSelectionPolicy requires at least one evaluation term."
+        )
+    if training is not None and training.selection is not None:
+        _validate_fixed_selection_terms(self.evaluation_terms)
+    if (
+        bool(resume)
+        and self.training_state is None
+        and (training is None or training.checkpoint is None)
+    ):
+        raise ValueError(
+            "resume=True requires in-memory training state or a checkpoint policy."
+        )
+
+
 class FunctionalSolver(StrictModule):
     """Optimize one ordered collection of real scalar terms over named fields.
 
@@ -604,82 +704,15 @@ class FunctionalSolver(StrictModule):
             raise ValueError("gradient_accumulation must be positive.")
         if num_iter == 0:
             return self
-        if parameter_subspace is None:
-            require_parameter_roles(self.functions, context="FunctionalSolver.solve")
-            parameter_paths: tuple[str, ...] | None = None
-            parameter_shapes: tuple[tuple[int, ...], ...] = ()
-            parameter_alias_groups: tuple[tuple[str, ...], ...] = ()
-            parameter_dtypes: tuple[str, ...] = ()
-            if contains_low_rank_updates(self.functions):
-                raise ValueError(
-                    "Low-rank FunctionalSolver training requires an explicit parameter_subspace."
-                )
-        else:
-            if not isinstance(parameter_subspace, ParameterSubspace):
-                raise TypeError("parameter_subspace must be a ParameterSubspace or None.")
-            parameter_subspace.validate_root(self.functions)
-            parameter_alias_groups = parameter_subspace.alias_groups
-            validate_low_rank_subspace(self.functions, parameter_subspace)
-            parameter_paths = parameter_subspace.leaf_paths
-            parameter_shapes = parameter_subspace.leaf_shapes
-            parameter_dtypes = parameter_subspace.leaf_dtypes
-        if keep_best and _has_signed_randomized_objective(self.terms):
-            raise ValueError(
-                "Signed unbiased randomized terms require keep_best=False; "
-                "select models with an independent fixed validation objective."
-            )
-        if training is not None and not isinstance(training, FunctionalTrainingPlan):
-            raise TypeError("training must be a FunctionalTrainingPlan or None.")
-        if bool(resume) and training is None:
-            raise ValueError("resume=True requires the originating training plan.")
-        if (
-            bool(resume)
-            and self.training_state is not None
-            and training is not None
-            and self.training_state.run_id != training.plan_id
-        ):
-            raise ValueError("In-memory functional training-plan identity mismatch.")
-        if bool(resume) and self.training_state is not None:
-            stored_targets = self.training_state.kernel_state.targets
-            stored_target_policy = (
-                None if stored_targets is None else stored_targets.policy
-            )
-            if stored_target_policy != target_policy:
-                raise ValueError("In-memory functional target-policy identity mismatch.")
-            if self.training_state.gradient_accumulation != gradient_accumulation:
-                raise ValueError(
-                    "In-memory functional gradient-accumulation identity mismatch."
-                )
-        if (
-            keep_best
-            and (training is None or training.selection is None)
-            and (
-                target_policy is not None
-                or (training is not None and (training.stateful or training.causal))
-            )
-        ):
-            raise ValueError(
-                "Stateful, causal, or target-policy training with keep_best=True "
-                "requires a fixed FunctionalSelectionPolicy."
-            )
-        if (
-            training is not None
-            and training.selection is not None
-            and not self.evaluation_terms
-        ):
-            raise ValueError(
-                "FunctionalSelectionPolicy requires at least one evaluation term."
-            )
-        if training is not None and training.selection is not None:
-            _validate_fixed_selection_terms(self.evaluation_terms)
-        if (
-            bool(resume)
-            and self.training_state is None
-            and (training is None or training.checkpoint is None)
-        ):
-            raise ValueError(
-                "resume=True requires in-memory training state or a checkpoint policy."
-            )
+        (
+            parameter_paths,
+            parameter_shapes,
+            parameter_alias_groups,
+            parameter_dtypes,
+        ) = _bind_functional_parameter_layout(self, parameter_subspace)
+        _admit_functional_resume_and_selection(
+            self, training, resume, gradient_accumulation, keep_best, target_policy
+        )
 
         from ._functional_backend import solve as _solve
         from ._functional_run import FunctionalSolveConfig

@@ -364,6 +364,78 @@ class TreeStructureDiagnostics(StrictModule):
         self.capacity_exhausted = jnp.asarray(capacity_exhausted, dtype=jnp.bool_)
 
 
+def _prepare_tree_shape_fields(
+    node_shape: tuple[int, ...],
+    tree_shape: tuple[int, ...],
+    threshold: Array,
+    leaf_value: Array,
+    tree_mask: ArrayLike,
+    tree_weight: ArrayLike | None,
+    split_kind: ArrayLike | None,
+    category_values: ArrayLike | None,
+    category_mask: ArrayLike | None,
+    node_gain: ArrayLike | None,
+    node_cover: ArrayLike | None,
+    /,
+) -> tuple[Array, Array, Array, Array, Array, Array, Array]:
+    tree_mask_ = jnp.asarray(tree_mask, dtype=jnp.bool_)
+    if tree_mask_.shape != tree_shape:
+        raise ValueError(f"tree_mask must have shape {tree_shape}.")
+    tree_weight_ = (
+        jnp.ones(tree_shape, dtype=leaf_value.real.dtype)
+        if tree_weight is None
+        else jnp.asarray(tree_weight, dtype=leaf_value.real.dtype)
+    )
+    if tree_weight_.shape != tree_shape:
+        raise ValueError(f"tree_weight must have shape {tree_shape}.")
+
+    split_kind_ = (
+        jnp.zeros(node_shape, dtype=jnp.int8)
+        if split_kind is None
+        else jnp.asarray(split_kind, dtype=jnp.int8)
+    )
+    if split_kind_.shape != node_shape:
+        raise ValueError(f"split_kind must have shape {node_shape}.")
+    if category_values is None:
+        category_values_ = jnp.zeros(node_shape + (1,), dtype=threshold.dtype)
+        category_mask_ = jnp.zeros(node_shape + (1,), dtype=jnp.bool_)
+    else:
+        category_values_ = jnp.asarray(category_values, dtype=threshold.dtype)
+        if category_values_.shape[:-1] != node_shape or category_values_.shape[-1] <= 0:
+            raise ValueError(
+                "category_values must have shape case_shape + (tree, node, category)."
+            )
+        category_mask_ = (
+            jnp.ones(category_values_.shape, dtype=jnp.bool_)
+            if category_mask is None
+            else jnp.asarray(category_mask, dtype=jnp.bool_)
+        )
+        if category_mask_.shape != category_values_.shape:
+            raise ValueError("category_mask must match category_values.")
+
+    node_gain_ = (
+        jnp.zeros(node_shape, dtype=leaf_value.real.dtype)
+        if node_gain is None
+        else jnp.asarray(node_gain, dtype=leaf_value.real.dtype)
+    )
+    node_cover_ = (
+        jnp.zeros(node_shape, dtype=leaf_value.real.dtype)
+        if node_cover is None
+        else jnp.asarray(node_cover, dtype=leaf_value.real.dtype)
+    )
+    if node_gain_.shape != node_shape or node_cover_.shape != node_shape:
+        raise ValueError("node_gain and node_cover must match the node array shape.")
+    return (
+        tree_mask_,
+        tree_weight_,
+        split_kind_,
+        category_values_,
+        category_mask_,
+        node_gain_,
+        node_cover_,
+    )
+
+
 class TreeEnsemble(AbstractFittedModel):
     """Frozen, fixed-capacity collection of array-native decision trees.
 
@@ -491,56 +563,27 @@ class TreeEnsemble(AbstractFittedModel):
             raise ValueError("out_size does not match the leaf value output axis.")
 
         tree_shape = prefix + (tree_capacity,)
-        tree_mask_ = jnp.asarray(tree_mask, dtype=jnp.bool_)
-        if tree_mask_.shape != tree_shape:
-            raise ValueError(f"tree_mask must have shape {tree_shape}.")
-        tree_weight_ = (
-            jnp.ones(tree_shape, dtype=leaf_value_.real.dtype)
-            if tree_weight is None
-            else jnp.asarray(tree_weight, dtype=leaf_value_.real.dtype)
+        (
+            tree_mask_,
+            tree_weight_,
+            split_kind_,
+            category_values_,
+            category_mask_,
+            node_gain_,
+            node_cover_,
+        ) = _prepare_tree_shape_fields(
+            node_shape,
+            tree_shape,
+            threshold_,
+            leaf_value_,
+            tree_mask,
+            tree_weight,
+            split_kind,
+            category_values,
+            category_mask,
+            node_gain,
+            node_cover,
         )
-        if tree_weight_.shape != tree_shape:
-            raise ValueError(f"tree_weight must have shape {tree_shape}.")
-
-        split_kind_ = (
-            jnp.zeros(node_shape, dtype=jnp.int8)
-            if split_kind is None
-            else jnp.asarray(split_kind, dtype=jnp.int8)
-        )
-        if split_kind_.shape != node_shape:
-            raise ValueError(f"split_kind must have shape {node_shape}.")
-        if category_values is None:
-            category_values_ = jnp.zeros(node_shape + (1,), dtype=threshold_.dtype)
-            category_mask_ = jnp.zeros(node_shape + (1,), dtype=jnp.bool_)
-        else:
-            category_values_ = jnp.asarray(category_values, dtype=threshold_.dtype)
-            if (
-                category_values_.shape[:-1] != node_shape
-                or category_values_.shape[-1] <= 0
-            ):
-                raise ValueError(
-                    "category_values must have shape case_shape + (tree, node, category)."
-                )
-            category_mask_ = (
-                jnp.ones(category_values_.shape, dtype=jnp.bool_)
-                if category_mask is None
-                else jnp.asarray(category_mask, dtype=jnp.bool_)
-            )
-            if category_mask_.shape != category_values_.shape:
-                raise ValueError("category_mask must match category_values.")
-
-        node_gain_ = (
-            jnp.zeros(node_shape, dtype=leaf_value_.real.dtype)
-            if node_gain is None
-            else jnp.asarray(node_gain, dtype=leaf_value_.real.dtype)
-        )
-        node_cover_ = (
-            jnp.zeros(node_shape, dtype=leaf_value_.real.dtype)
-            if node_cover is None
-            else jnp.asarray(node_cover, dtype=leaf_value_.real.dtype)
-        )
-        if node_gain_.shape != node_shape or node_cover_.shape != node_shape:
-            raise ValueError("node_gain and node_cover must match the node array shape.")
 
         base_score_ = jnp.asarray(base_score, dtype=leaf_value_.dtype)
         if base_score_.shape != prefix + (output_count,):

@@ -94,20 +94,34 @@ def _bias_id() -> Any:
     return phx.geometry.ParameterId("ellipse", "layers[1].bias")
 
 
-def test_neural_implicit_scenario_1() -> None:
-    for missing in [
+@pytest.mark.parametrize(
+    "missing",
+    [
         "interior_points",
         "exterior_points",
         "sign_margin",
         "evaluation_error",
         "discovery_resolution",
-    ]:
-        with pytest.raises(ValueError, match=missing):
-            _region(_ellipse_network(), **{missing: None})
+    ],
+)
+def test_construction_refuses_without_required_certificates(missing: Any) -> None:
+    with pytest.raises(ValueError, match=missing):
+        _region(_ellipse_network(), **{missing: None})
+
+
+def test_construction_refuses_unconstructible_lipschitz_bound_without_declaration() -> (
+    None
+):
     with pytest.raises(ValueError, match="Lipschitz"):
         _region(_ellipse_network(skip_connection=True))
+
+
+def test_construction_refuses_failed_sign_margin() -> None:
     with pytest.raises(ValueError, match="interior_sign"):
         _region(_ellipse_network(), interior_points=((0.0, 0.6),))
+
+
+def test_three_dimensional_region_certifies_ball_topology() -> None:
     network = phx.nn.models.MLP(
         in_size=3, out_size="scalar", hidden_sizes=[6], activation=jax.nn.tanh, rwf=False
     )
@@ -134,6 +148,9 @@ def test_neural_implicit_scenario_1() -> None:
     assert topology.betti_numbers == (1, 0, 0)
     assert topology.boundary_components == (("outer", 2),)
     assert _GeometryCapability.BOUNDARY_NORMAL in ball.compile().capabilities
+
+
+def test_nonsmooth_network_does_not_advertise_normals() -> None:
     network = phx.nn.models.MLP(
         in_size=2,
         out_size="scalar",
@@ -212,7 +229,7 @@ def test_capabilities_are_only_the_evidenced_ones(region: Any) -> None:
         geometry.closest_point(jnp.zeros((1, 2)))
 
 
-def test_neural_implicit_scenario_2() -> None:
+def test_declared_lipschitz_bound_is_recorded_and_checked() -> None:
     declared = _region(_ellipse_network(), lipschitz_upper_bound=10.0)
     assert declared.certificate.lipschitz_evidence is phx.CapabilityEvidenceKind.DECLARED
     certificate = declared.compile().field_certificate
@@ -223,6 +240,9 @@ def test_neural_implicit_scenario_2() -> None:
     assert certificate.sign_reliability is not phx.geometry.SignReliability.RELIABLE
     with pytest.raises(ValueError, match="lipschitz_sampled_gradient"):
         _region(_ellipse_network(), lipschitz_upper_bound=0.1)
+
+
+def test_zero_set_component_between_samples_is_not_certified() -> None:
     region = _region(_hidden_component_network())
     geometry = region.compile()
     hidden = 0.5 * (_HIDDEN_LOW + _HIDDEN_HIGH)
@@ -241,6 +261,9 @@ def test_neural_implicit_scenario_2() -> None:
     assert certificate.topology_identity is None
     assert certificate.sign_reliability is not phx.geometry.SignReliability.RELIABLE
     assert certificate.zero_set_accuracy is phx.geometry.ZeroSetAccuracy.APPROXIMATE
+
+
+def test_fixed_field_leaves_are_fixed_data_not_design_parameters() -> None:
     shift = jnp.asarray([0.05, 0.0])
     network = _ShiftedField(_ellipse_network(), shift)
     region = _region(network, lipschitz_upper_bound=10.0)

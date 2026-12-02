@@ -24,7 +24,7 @@ def _query(index: Any, lower: Any, upper: Any, **kwargs: Any) -> Any:
     )
 
 
-def test_bvh_overlap_scenario_1() -> None:
+def test_identity_and_containment_emit_source_and_target_ids() -> None:
     index = build_host_aabb_overlap_bvh(
         [[0.0, 0.0], [3.0, 3.0]],
         [[2.0, 2.0], [4.0, 4.0]],
@@ -52,6 +52,9 @@ def test_bvh_overlap_scenario_1() -> None:
     (candidate,) = result.candidates
     assert (candidate.source_global_id, candidate.target_global_id) == (101, 20)
     assert (candidate.source_local_id, candidate.target_local_id) == (5, 7)
+
+
+def test_touching_boxes_are_excluded_unless_zero_measure_is_requested() -> None:
     index = build_host_aabb_overlap_bvh([[0.0, 0.0]], [[1.0, 1.0]], target_global_ids=[4])
     lower = [[1.0, 0.0]]
     upper = [[2.0, 1.0]]
@@ -60,6 +63,9 @@ def test_bvh_overlap_scenario_1() -> None:
     assert excluded.candidate_count == 0
     assert included.candidate_count == 1
     assert excluded.content_identity != included.content_identity
+
+
+def test_candidates_are_stably_sorted_and_permutation_invariant() -> None:
     index_a = build_host_aabb_overlap_bvh(
         [[0.0, 0.0], [0.0, 0.0]],
         [[3.0, 3.0], [2.0, 2.0]],
@@ -131,7 +137,7 @@ def test_bvh_overlap_malformed_inputs_and_tolerance() -> None:
     assert malformed_query.target_local_ids.size == 0
 
 
-def test_bvh_overlap_scenario_3() -> None:
+def test_repeated_queries_are_deterministic() -> None:
     index = build_host_aabb_overlap_bvh(
         [[-1.0, -1.0], [0.0, 0.0]],
         [[2.0, 2.0], [3.0, 3.0]],
@@ -143,6 +149,9 @@ def test_bvh_overlap_scenario_3() -> None:
     assert first.content_identity == second.content_identity
     assert np.array_equal(first.source_global_ids, second.source_global_ids)
     assert np.array_equal(first.target_global_ids, second.target_global_ids)
+
+
+def test_every_brute_force_candidate_is_returned_in_canonical_order() -> None:
     rng = np.random.default_rng(4)
     target_lower = np.round(rng.random((150, 3)) * 8.0) / 8.0
     target_upper = target_lower + np.round(rng.random((150, 3)) * 2.0) / 8.0 + 0.125

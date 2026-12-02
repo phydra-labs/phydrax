@@ -17,7 +17,7 @@ def _binary_channel(error_probability: float) -> jnp.ndarray:
     return jnp.asarray([[[1.0 - error, error], [error, 1.0 - error]]])
 
 
-def test_experimental_design_scenario_1() -> None:
+def test_exact_finite_information_distinguishes_target_semantics_and_error() -> None:
     error = 0.1
     conditional = _binary_channel(error)
     prior = jnp.asarray([0.5, 0.5])
@@ -53,6 +53,9 @@ def test_experimental_design_scenario_1() -> None:
     assert jnp.array_equal(parameter.estimator_standard_error, jnp.zeros((1,)))
     assert jnp.array_equal(parameter.estimator_bias_bound, jnp.zeros((1,)))
     assert parameter.approximation == "exact_finite_enumeration"
+
+
+def test_nested_monte_carlo_reports_outer_error_and_unknown_finite_inner_bias() -> None:
     outer_count = 1024
     inner_count = 256
     theta_key, noise_key, inner_key = jr.split(jr.key(14), 3)
@@ -87,6 +90,9 @@ def test_experimental_design_scenario_1() -> None:
     assert result.outer_sample_count == outer_count
     assert result.inner_sample_count == inner_count
     assert "finite-inner" in result.error_basis
+
+
+def test_parameter_estimator_samples_observations_through_posterior_problem() -> None:
     parameter_space = phx.uq.ParameterSpace(
         jnp.asarray(0.0),
         log_prior=lambda value: -0.5 * value * value,
@@ -194,7 +200,7 @@ def _constraint_utility(candidates: Any) -> Any:
     )
 
 
-def test_experimental_design_scenario_2() -> None:
+def test_batch_selection_is_deterministic_and_respects_all_constraints() -> None:
     candidates = _constraint_candidates()
     utility = _constraint_utility(candidates)
     constraints = phx.uq.ExperimentalBatchConstraints(
@@ -232,6 +238,9 @@ def test_experimental_design_scenario_2() -> None:
     assert first.plan_id == second.plan_id
     restored = phx.uq.ExperimentalBatchPlan.from_record(first.to_record())
     assert restored.plan_id == first.plan_id
+
+
+def test_mandatory_control_is_costed_with_explicit_zero_information_utility() -> None:
     candidates = _constraint_candidates()
     utility = phx.uq.ExpectedUtilityResult(
         expected_utility=jnp.asarray([jnp.nan, 3.0, 2.0, 2.0]),
@@ -264,6 +273,9 @@ def test_experimental_design_scenario_2() -> None:
     assert "control" in plan.selected_candidate_ids
     assert plan.planned_total_cost == 8.0
     assert plan.objective_value == pytest.approx(5.0)
+
+
+def test_retrospective_replay_reports_and_normalizes_unmatched_realized_budgets() -> None:
     candidates = tuple(
         phx.uq.ExperimentalDesignCandidate(
             f"candidate-{index}",

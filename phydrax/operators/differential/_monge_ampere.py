@@ -81,9 +81,11 @@ class _KahlerPotentialCallable(StrictModule):
         coordinates = args[self.coordinate_position]
         if self.operation == "positivity":
             return geometry.positivity_margin(coordinates)
-        assert self.target_log_volume is not None
+        target = self.target_log_volume
+        if target is None:
+            raise RuntimeError("The Monge–Ampère residual requires target log volume.")
         return geometry.monge_ampere_residual(
-            self.target_log_volume,
+            target,
             coordinates,
             normalization=self.normalization,
         )

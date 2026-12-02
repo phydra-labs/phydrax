@@ -8,7 +8,7 @@ import numpy as np
 import phydrax as phx
 
 
-def test_advanced_pic_solvers_scenario_1() -> None:
+def test_open_boundary_absorbs_particle_and_closes_surface_ledgers() -> None:
     particles = phx.discretization.ParticleSetPlan(
         jnp.arange(2), jnp.ones((2,)), ambient_dimension=1
     ).prepare()
@@ -42,6 +42,9 @@ def test_advanced_pic_solvers_scenario_1() -> None:
     assert jnp.sum(result.boundary_mass_flux) == 1.0
     # The path 0.8 → 1.2 hits the upper face halfway; its energy interpolates there.
     np.testing.assert_allclose(result.boundary_energy_flux[1], 0.25, rtol=1e-12)
+
+
+def test_field_ionization_is_charge_neutral_when_event_occurs() -> None:
     ion_support = phx.discretization.ParticleSetPlan(
         jnp.arange(2), jnp.ones((2,)), ambient_dimension=3
     ).prepare()
@@ -98,6 +101,9 @@ def test_advanced_pic_solvers_scenario_1() -> None:
     )
     assert result.successful
     assert jnp.abs(result.charge_defect) < 1e-12
+
+
+def test_nonzero_response_semi_implicit_pic_preserves_physical_gauss_law() -> None:
     grid = phx.discretization.TensorGridPlan(
         tuple(phx.discretization.UniformCellAxisSpec(2, periodic=True) for _ in range(3)),
         axis_names=("x", "y", "z"),

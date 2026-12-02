@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
@@ -361,6 +363,78 @@ def _empty_volume(side: int, dtype: np.dtype) -> CrackVolumeQuadrature:
     )
 
 
+def _tip_cell_fan(
+    topology: SharpCrackTopology, triangle: np.ndarray, order: int, tolerance: float
+) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]]:
+    geometry = topology.geometry
+    live_tips: list[int] = []
+    for tip_id, tip_vertex in zip(
+        np.asarray(geometry.tip_ids),
+        np.asarray(geometry.tip_vertex_ids),
+        strict=True,
+    ):
+        if _point_in_triangle(
+            np.asarray(geometry.vertices)[int(tip_vertex)], triangle, tolerance
+        ):
+            live_tips.append(int(tip_id))
+    if len(live_tips) != 1:
+        raise ValueError("Every tip cell must contain exactly one live crack tip.")
+    tip_id = live_tips[0]
+    tip_origin, _, _ = geometry.tip_frame(tip_id)
+    tip_origin_ = np.asarray(tip_origin)
+    for index in range(3):
+        fan_triangle = np.stack((tip_origin_, triangle[index], triangle[(index + 1) % 3]))
+        points, weights = _triangle_rule(fan_triangle, order)
+        if weights.size == 0 or float(np.sum(weights)) <= tolerance:
+            continue
+        local = np.asarray(geometry.tip_local_coordinates(points, tip_id))
+        sides = np.where(np.asarray(geometry.signed_distance(points)) >= 0.0, 1, -1)
+        yield points, weights, local, sides, tip_id
+
+
+def _sharp_crack_face_quadrature(
+    topology: SharpCrackTopology, order: int
+) -> CrackFaceQuadrature:
+    geometry = topology.geometry
+    face_nodes, face_weights = np.polynomial.legendre.leggauss(order)
+    face_parameters = 0.5 * (face_nodes + 1.0)
+    face_unit_weights = 0.5 * face_weights
+    physical_points: list[np.ndarray] = []
+    physical_weights: list[np.ndarray] = []
+    physical_parameters: list[np.ndarray] = []
+    physical_normals: list[np.ndarray] = []
+    physical_segments: list[np.ndarray] = []
+    physical_sides: list[np.ndarray] = []
+    normals = np.asarray(geometry.segment_normals())
+    for segment_index, (segment, segment_id) in enumerate(
+        zip(np.asarray(geometry.segments), np.asarray(geometry.segment_ids), strict=True)
+    ):
+        start = np.asarray(geometry.vertices)[segment[0]]
+        end = np.asarray(geometry.vertices)[segment[1]]
+        length = float(np.linalg.norm(end - start))
+        points = start + face_parameters[:, None] * (end - start)
+        weights = face_unit_weights * length
+        for side in (1, -1):
+            physical_points.append(points)
+            physical_weights.append(weights)
+            physical_parameters.append(face_parameters)
+            physical_normals.append(
+                np.broadcast_to(side * normals[segment_index], points.shape)
+            )
+            physical_segments.append(
+                np.full(weights.shape, int(segment_id), dtype=np.int64)
+            )
+            physical_sides.append(np.full(weights.shape, side, dtype=np.int8))
+    return CrackFaceQuadrature(
+        np.concatenate(physical_points, axis=0),
+        np.concatenate(physical_weights, axis=0),
+        np.concatenate(physical_parameters, axis=0),
+        np.concatenate(physical_normals, axis=0),
+        np.concatenate(physical_segments, axis=0),
+        np.concatenate(physical_sides, axis=0),
+    )
+
+
 def build_sharp_crack_quadrature(
     mesh: CellMesh,
     topology: SharpCrackTopology,
@@ -455,30 +529,9 @@ def build_sharp_crack_quadrature(
                 )
             continue
 
-        live_tips: list[int] = []
-        for tip_id, tip_vertex in zip(
-            np.asarray(geometry.tip_ids),
-            np.asarray(geometry.tip_vertex_ids),
-            strict=True,
+        for points, weights, local, sides, tip_id in _tip_cell_fan(
+            topology, triangle, order_, tolerance_
         ):
-            if _point_in_triangle(
-                np.asarray(geometry.vertices)[int(tip_vertex)], triangle, tolerance_
-            ):
-                live_tips.append(int(tip_id))
-        if len(live_tips) != 1:
-            raise ValueError("Every tip cell must contain exactly one live crack tip.")
-        tip_id = live_tips[0]
-        tip_origin, _, _ = geometry.tip_frame(tip_id)
-        tip_origin_ = np.asarray(tip_origin)
-        for index in range(3):
-            fan_triangle = np.stack(
-                (tip_origin_, triangle[index], triangle[(index + 1) % 3])
-            )
-            points, weights = _triangle_rule(fan_triangle, order_)
-            if weights.size == 0 or float(np.sum(weights)) <= tolerance_:
-                continue
-            local = np.asarray(geometry.tip_local_coordinates(points, tip_id))
-            sides = np.where(np.asarray(geometry.signed_distance(points)) >= 0.0, 1, -1)
             tip_points.append(points)
             tip_reference.append(_reference_points(points, triangle))
             tip_weights.append(weights)
@@ -527,43 +580,7 @@ def build_sharp_crack_quadrature(
             np.empty((0,), dtype=np.int64),
         )
 
-    face_nodes, face_weights = np.polynomial.legendre.leggauss(order_)
-    face_parameters = 0.5 * (face_nodes + 1.0)
-    face_unit_weights = 0.5 * face_weights
-    physical_points: list[np.ndarray] = []
-    physical_weights: list[np.ndarray] = []
-    physical_parameters: list[np.ndarray] = []
-    physical_normals: list[np.ndarray] = []
-    physical_segments: list[np.ndarray] = []
-    physical_sides: list[np.ndarray] = []
-    normals = np.asarray(geometry.segment_normals())
-    for segment_index, (segment, segment_id) in enumerate(
-        zip(np.asarray(geometry.segments), np.asarray(geometry.segment_ids), strict=True)
-    ):
-        start = np.asarray(geometry.vertices)[segment[0]]
-        end = np.asarray(geometry.vertices)[segment[1]]
-        length = float(np.linalg.norm(end - start))
-        points = start + face_parameters[:, None] * (end - start)
-        weights = face_unit_weights * length
-        for side in (1, -1):
-            physical_points.append(points)
-            physical_weights.append(weights)
-            physical_parameters.append(face_parameters)
-            physical_normals.append(
-                np.broadcast_to(side * normals[segment_index], points.shape)
-            )
-            physical_segments.append(
-                np.full(weights.shape, int(segment_id), dtype=np.int64)
-            )
-            physical_sides.append(np.full(weights.shape, side, dtype=np.int8))
-    faces = CrackFaceQuadrature(
-        np.concatenate(physical_points, axis=0),
-        np.concatenate(physical_weights, axis=0),
-        np.concatenate(physical_parameters, axis=0),
-        np.concatenate(physical_normals, axis=0),
-        np.concatenate(physical_segments, axis=0),
-        np.concatenate(physical_sides, axis=0),
-    )
+    faces = _sharp_crack_face_quadrature(topology, order_)
 
     integrated_area = float(
         jnp.sum(plus.weights) + jnp.sum(minus.weights) + jnp.sum(tips.weights)

@@ -6,8 +6,9 @@ from __future__ import annotations
 
 import abc
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from math import isfinite
-from typing import Any, Literal, TYPE_CHECKING, TypeAlias
+from typing import Any, Literal, NamedTuple, TYPE_CHECKING, TypeAlias
 
 import equinox as eqx
 import jax
@@ -1156,6 +1157,171 @@ def _consensus_numeric_update(
     )
 
 
+@dataclass(slots=True)
+class _ConsensusWork:
+    objective_evaluations: int = 0
+    gradient_evaluations: int = 0
+    residual_evaluations: int = 0
+    jvp_evaluations: int = 0
+    vjp_evaluations: int = 0
+    hvp_evaluations: int = 0
+    jacobian_evaluations: int = 0
+    constraint_evaluations: int = 0
+    linear_solves: int = 0
+    setup_refreshes: int = 0
+    numeric_refreshes: int = 0
+    linear_iterations: int = 0
+    globalization_evaluations: int = 0
+    direction_fallbacks: int = 0
+
+    def record(self, diagnostics: OptimizationDiagnostics, /) -> None:
+        """Charge actual scenario work even when its candidate is not accepted."""
+        self.objective_evaluations += max(int(diagnostics.objective_evaluations), 0)
+        self.gradient_evaluations += max(int(diagnostics.gradient_evaluations), 0)
+        self.residual_evaluations += max(int(diagnostics.residual_evaluations), 0)
+        self.jvp_evaluations += max(int(diagnostics.jvp_evaluations), 0)
+        self.vjp_evaluations += max(int(diagnostics.vjp_evaluations), 0)
+        self.hvp_evaluations += max(int(diagnostics.hvp_evaluations), 0)
+        self.jacobian_evaluations += max(int(diagnostics.jacobian_evaluations), 0)
+        self.constraint_evaluations += max(int(diagnostics.constraint_evaluations), 0)
+        self.linear_solves += max(int(diagnostics.linear_solves), 0)
+        self.setup_refreshes += max(int(diagnostics.setup_refreshes), 0)
+        self.numeric_refreshes += max(int(diagnostics.numeric_refreshes), 0)
+        self.linear_iterations += max(int(diagnostics.linear_iterations), 0)
+        self.globalization_evaluations += max(
+            int(diagnostics.globalization_evaluations), 0
+        )
+        self.direction_fallbacks += max(int(diagnostics.direction_fallbacks), 0)
+
+
+class _ConsensusEvidence(NamedTuple):
+    status: OptimizationStatus
+    initial_optimality: Array
+    primal: Array
+    dual_residual: Array
+    final_step_norm: Array
+    iterations: int
+    accepted_steps: int
+    rejected_steps: int
+    work: _ConsensusWork
+
+
+def _finalize_scenario_consensus(
+    method: _AbstractConsensusMethod,
+    inner_method: AbstractMinimizationMethod,
+    problem: StochasticProblem,
+    batch: SampleBatch,
+    consensus: PyTree[Array],
+    scenario_parameters: PyTree[Array],
+    duals: PyTree[Array],
+    evidence: _ConsensusEvidence,
+    termination: OptimizationTermination,
+    key: PRNGKey,
+    args: Any,
+    /,
+) -> StochasticResult:
+    (
+        status,
+        initial_optimality,
+        primal,
+        dual_residual,
+        final_step_norm,
+        iterations,
+        accepted_steps,
+        rejected_steps,
+        work,
+    ) = evidence
+    if (
+        termination.maximum_evaluations is not None
+        and work.objective_evaluations >= termination.maximum_evaluations
+    ):
+        objective = jnp.asarray(
+            jnp.nan,
+            dtype=jax.tree.leaves(consensus)[0].dtype,
+        )
+        if status == OptimizationStatus.SUCCESS:
+            status = OptimizationStatus.MAXIMUM_EVALUATIONS_REACHED
+    else:
+        objective = problem.value(consensus, batch, args)
+        work.objective_evaluations += 1
+    diagnostics = OptimizationDiagnostics(
+        iterations=iterations,
+        accepted_steps=accepted_steps,
+        rejected_steps=rejected_steps,
+        objective_evaluations=work.objective_evaluations,
+        gradient_evaluations=work.gradient_evaluations,
+        residual_evaluations=work.residual_evaluations,
+        jvp_evaluations=work.jvp_evaluations,
+        vjp_evaluations=work.vjp_evaluations,
+        hvp_evaluations=work.hvp_evaluations,
+        jacobian_evaluations=work.jacobian_evaluations,
+        constraint_evaluations=work.constraint_evaluations,
+        linear_solves=work.linear_solves,
+        setup_refreshes=work.setup_refreshes,
+        numeric_refreshes=work.numeric_refreshes,
+        linear_iterations=work.linear_iterations,
+        globalization_evaluations=work.globalization_evaluations,
+        direction_fallbacks=work.direction_fallbacks,
+        initial_optimality_norm=initial_optimality,
+        final_optimality_norm=jnp.maximum(primal, dual_residual),
+        final_step_norm=final_step_norm,
+        damping=method.penalty,
+        primal_feasibility=primal,
+        dual_feasibility=dual_residual,
+        counts_complete=False,
+    )
+    provenance = OptimizationProvenance(
+        problem_id=problem.problem_id,
+        method=method.method_id,
+        backend="phydrax",
+        backend_method=inner_method.method_id,
+        globalization="scenario-consensus",
+        matrix_free=inner_method.capabilities.matrix_free,
+        notes=f"{batch.size} fixed weighted scenarios; separable expectation objective.",
+    )
+    return StochasticResult(
+        consensus,
+        scenario_parameters,
+        duals,
+        objective,
+        status,
+        diagnostics,
+        provenance,
+        key,
+    )
+
+
+def _prepare_scenario_consensus(
+    method: _AbstractConsensusMethod,
+    problem: StochasticProblem,
+    initial_parameters: PyTree[Any],
+    key: PRNGKey,
+    /,
+) -> tuple[
+    SampleBatch, PyTree[Array], PyTree[Array], PyTree[Array], AbstractMinimizationMethod
+]:
+    if not isinstance(problem.risk, ExpectationRisk):
+        raise ValueError(
+            "ProgressiveHedging and ConsensusADMM require separable ExpectationRisk."
+        )
+    if problem.chance_constraints:
+        raise ValueError("Scenario consensus methods do not absorb chance constraints.")
+    # Scenario duals bind one realization even for a refreshing sampling policy.
+    batch = problem.sampling.sample(key, 0)
+    initial = _validate_real_inexact_tree(initial_parameters, name="parameters")
+    if problem.bounds is not None:
+        initial = problem.bounds.project(initial)
+    scenario_parameters = jax.tree.map(
+        lambda value: jnp.broadcast_to(value, (batch.size, *value.shape)),
+        initial,
+    )
+    duals = jax.tree.map(jnp.zeros_like, scenario_parameters)
+    inner_method = method.inner_method
+    if inner_method is None:
+        inner_method = ProjectedLBFGS() if problem.bounds is not None else NewtonKrylov()
+    return batch, initial, scenario_parameters, duals, inner_method
+
+
 def _solve_consensus(
     method: _AbstractConsensusMethod,
     problem: StochasticProblem,
@@ -1166,29 +1332,10 @@ def _solve_consensus(
     key: PRNGKey,
     args: Any,
 ) -> StochasticResult:
-    if not isinstance(problem.risk, ExpectationRisk):
-        raise ValueError(
-            "ProgressiveHedging and ConsensusADMM require separable ExpectationRisk."
-        )
-    if problem.chance_constraints:
-        raise ValueError("Scenario consensus methods do not absorb chance constraints.")
-    # Consensus duals are indexed by scenario, so decomposition freezes one
-    # realization at the workflow boundary even for a refreshing policy. Replacing
-    # scenarios between outer steps would change the optimization problem attached
-    # to each dual rather than implement per-iteration stochastic sampling.
-    batch = problem.sampling.sample(key, 0)
-    initial = _validate_real_inexact_tree(initial_parameters, name="parameters")
-    if problem.bounds is not None:
-        initial = problem.bounds.project(initial)
-    scenario_parameters = jax.tree.map(
-        lambda value: jnp.broadcast_to(value, (batch.size, *value.shape)),
-        initial,
+    batch, initial, scenario_parameters, duals, inner_method = (
+        _prepare_scenario_consensus(method, problem, initial_parameters, key)
     )
-    duals = jax.tree.map(jnp.zeros_like, scenario_parameters)
     consensus = initial
-    inner_method = method.inner_method
-    if inner_method is None:
-        inner_method = ProjectedLBFGS() if problem.bounds is not None else NewtonKrylov()
     maximum_outer = min(method.maximum_outer_steps, termination.maximum_steps)
     initial_optimality = jnp.asarray(jnp.nan)
     primal = jnp.asarray(jnp.inf)
@@ -1201,20 +1348,7 @@ def _solve_consensus(
     )
     accepted_steps = 0
     rejected_steps = 0
-    objective_evaluations = 0
-    gradient_evaluations = 0
-    residual_evaluations = 0
-    jvp_evaluations = 0
-    vjp_evaluations = 0
-    hvp_evaluations = 0
-    jacobian_evaluations = 0
-    constraint_evaluations = 0
-    linear_solves = 0
-    setup_refreshes = 0
-    numeric_refreshes = 0
-    linear_iterations = 0
-    globalization_evaluations = 0
-    direction_fallbacks = 0
+    work = _ConsensusWork()
     iterations = 0
 
     # Workflow boundary: every local solve constructs scenario-specific Python
@@ -1230,7 +1364,7 @@ def _solve_consensus(
             break
         if (
             termination.maximum_evaluations is not None
-            and objective_evaluations + 1 >= termination.maximum_evaluations
+            and work.objective_evaluations + 1 >= termination.maximum_evaluations
         ):
             status = OptimizationStatus.MAXIMUM_EVALUATIONS_REACHED
             break
@@ -1239,7 +1373,7 @@ def _solve_consensus(
             remaining_evaluations = (
                 None
                 if termination.maximum_evaluations is None
-                else termination.maximum_evaluations - objective_evaluations - 1
+                else termination.maximum_evaluations - work.objective_evaluations - 1
             )
             if remaining_evaluations is not None and remaining_evaluations <= 0:
                 status = OptimizationStatus.MAXIMUM_EVALUATIONS_REACHED
@@ -1305,28 +1439,13 @@ def _solve_consensus(
                     "Scenario consensus cannot enforce maximum_evaluations with "
                     "an inner method whose diagnostic counts are incomplete."
                 )
-            objective_evaluations += max(int(diagnostics.objective_evaluations), 0)
-            gradient_evaluations += max(int(diagnostics.gradient_evaluations), 0)
-            residual_evaluations += max(int(diagnostics.residual_evaluations), 0)
-            jvp_evaluations += max(int(diagnostics.jvp_evaluations), 0)
-            vjp_evaluations += max(int(diagnostics.vjp_evaluations), 0)
-            hvp_evaluations += max(int(diagnostics.hvp_evaluations), 0)
-            jacobian_evaluations += max(int(diagnostics.jacobian_evaluations), 0)
-            constraint_evaluations += max(int(diagnostics.constraint_evaluations), 0)
-            linear_solves += max(int(diagnostics.linear_solves), 0)
-            setup_refreshes += max(int(diagnostics.setup_refreshes), 0)
-            numeric_refreshes += max(int(diagnostics.numeric_refreshes), 0)
-            linear_iterations += max(int(diagnostics.linear_iterations), 0)
-            globalization_evaluations += max(
-                int(diagnostics.globalization_evaluations), 0
-            )
-            direction_fallbacks += max(int(diagnostics.direction_fallbacks), 0)
+            work.record(diagnostics)
             if not bool(inner_result.successful):
                 status = (
                     OptimizationStatus.MAXIMUM_EVALUATIONS_REACHED
                     if (
                         termination.maximum_evaluations is not None
-                        and objective_evaluations >= termination.maximum_evaluations
+                        and work.objective_evaluations >= termination.maximum_evaluations
                     )
                     else OptimizationStatus.BACKEND_FAILED
                 )
@@ -1362,70 +1481,35 @@ def _solve_consensus(
             break
         if (
             termination.maximum_evaluations is not None
-            and objective_evaluations + 1 >= termination.maximum_evaluations
+            and work.objective_evaluations + 1 >= termination.maximum_evaluations
         ):
             status = OptimizationStatus.MAXIMUM_EVALUATIONS_REACHED
             break
     else:
         status = OptimizationStatus.MAXIMUM_STEPS_REACHED
 
-    if (
-        termination.maximum_evaluations is not None
-        and objective_evaluations >= termination.maximum_evaluations
-    ):
-        objective = jnp.asarray(
-            jnp.nan,
-            dtype=jax.tree.leaves(consensus)[0].dtype,
-        )
-        if status == OptimizationStatus.SUCCESS:
-            status = OptimizationStatus.MAXIMUM_EVALUATIONS_REACHED
-    else:
-        objective = problem.value(consensus, batch, args)
-        objective_evaluations += 1
-    diagnostics = OptimizationDiagnostics(
-        iterations=iterations,
-        accepted_steps=accepted_steps,
-        rejected_steps=rejected_steps,
-        objective_evaluations=objective_evaluations,
-        gradient_evaluations=gradient_evaluations,
-        residual_evaluations=residual_evaluations,
-        jvp_evaluations=jvp_evaluations,
-        vjp_evaluations=vjp_evaluations,
-        hvp_evaluations=hvp_evaluations,
-        jacobian_evaluations=jacobian_evaluations,
-        constraint_evaluations=constraint_evaluations,
-        linear_solves=linear_solves,
-        setup_refreshes=setup_refreshes,
-        numeric_refreshes=numeric_refreshes,
-        linear_iterations=linear_iterations,
-        globalization_evaluations=globalization_evaluations,
-        direction_fallbacks=direction_fallbacks,
-        initial_optimality_norm=initial_optimality,
-        final_optimality_norm=jnp.maximum(primal, dual_residual),
-        final_step_norm=final_step_norm,
-        damping=method.penalty,
-        primal_feasibility=primal,
-        dual_feasibility=dual_residual,
-        counts_complete=False,
-    )
-    provenance = OptimizationProvenance(
-        problem_id=problem.problem_id,
-        method=method.method_id,
-        backend="phydrax",
-        backend_method=inner_method.method_id,
-        globalization="scenario-consensus",
-        matrix_free=inner_method.capabilities.matrix_free,
-        notes=f"{batch.size} fixed weighted scenarios; separable expectation objective.",
-    )
-    return StochasticResult(
+    return _finalize_scenario_consensus(
+        method,
+        inner_method,
+        problem,
+        batch,
         consensus,
         scenario_parameters,
         duals,
-        objective,
-        status,
-        diagnostics,
-        provenance,
+        _ConsensusEvidence(
+            status,
+            initial_optimality,
+            primal,
+            dual_residual,
+            final_step_norm,
+            iterations,
+            accepted_steps,
+            rejected_steps,
+            work,
+        ),
+        termination,
         key,
+        args,
     )
 
 

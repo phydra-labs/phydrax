@@ -6,15 +6,15 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
-from queue import Empty, Full, Queue
-from threading import current_thread, Event, Thread
+from operator import index
+from queue import Queue, ShutDown
+from threading import current_thread, Lock, Semaphore, Thread
 from types import TracebackType
 from typing import cast, Generic, TypeVar
 
 
 InputT = TypeVar("InputT")
 OutputT = TypeVar("OutputT")
-_END_OF_INPUT = object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,7 +38,7 @@ class BoundedPrefetchIterator(Iterator[OutputT], Generic[InputT, OutputT]):
         capacity: int,
         thread_name: str,
     ) -> None:
-        resolved_capacity = int(capacity)
+        resolved_capacity = index(capacity)
         if resolved_capacity < 0:
             raise ValueError("capacity must be nonnegative.")
         resolved_name = str(thread_name).strip()
@@ -49,7 +49,8 @@ class BoundedPrefetchIterator(Iterator[OutputT], Generic[InputT, OutputT]):
         self._capacity = resolved_capacity
         self._thread_name = resolved_name
         self._closed = False
-        self._stop = Event()
+        self._lifecycle = Lock()
+        self._slots = Semaphore(resolved_capacity)
         self._queue: Queue[object] | None = (
             None if resolved_capacity == 0 else Queue(maxsize=resolved_capacity)
         )
@@ -81,10 +82,12 @@ class BoundedPrefetchIterator(Iterator[OutputT], Generic[InputT, OutputT]):
                 raise
 
         self._start()
-        queued = self._queue.get()
-        if queued is _END_OF_INPUT:
+        try:
+            queued = self._queue.get()
+        except ShutDown:
             self.close()
             raise StopIteration
+        self._slots.release()
         if isinstance(queued, _ProducerFailure):
             error = queued.error
             self.close()
@@ -92,17 +95,14 @@ class BoundedPrefetchIterator(Iterator[OutputT], Generic[InputT, OutputT]):
         return cast(OutputT, queued)
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        self._stop.set()
-        if self._queue is not None:
-            while True:
-                try:
-                    self._queue.get_nowait()
-                except Empty:
-                    break
-        thread = self._thread
+        with self._lifecycle:
+            if self._closed:
+                return
+            self._closed = True
+            if self._queue is not None:
+                self._queue.shutdown(immediate=True)
+                self._slots.release()
+            thread = self._thread
         if thread is not None and thread is not current_thread():
             thread.join()
 
@@ -120,47 +120,35 @@ class BoundedPrefetchIterator(Iterator[OutputT], Generic[InputT, OutputT]):
         self.close()
 
     def _start(self) -> None:
-        if self._queue is None or self._thread is not None or self._closed:
-            return
-        self._thread = Thread(
-            target=self._produce,
-            name=self._thread_name,
-            daemon=True,
-        )
-        self._thread.start()
+        with self._lifecycle:
+            queue = self._queue
+            if queue is None or self._thread is not None or self._closed:
+                return
+            self._thread = Thread(
+                target=self._produce, args=(queue,), name=self._thread_name, daemon=True
+            )
+            self._thread.start()
 
-    def _wait_for_capacity(self) -> bool:
-        assert self._queue is not None
-        while not self._stop.is_set():
-            if not self._queue.full():
-                return True
-            self._stop.wait(0.01)
-        return False
-
-    def _put(self, item: object, /) -> bool:
-        assert self._queue is not None
-        while not self._stop.is_set():
-            try:
-                self._queue.put(item, timeout=0.05)
-                return True
-            except Full:
-                continue
-        return False
-
-    def _produce(self) -> None:
+    def _produce(self, queue: Queue[object], /) -> None:
         try:
-            while self._wait_for_capacity():
+            while True:
+                # Reserve capacity before advancing the input or running the
+                # callback. Dequeuing one result immediately releases one slot.
+                self._slots.acquire()
+                if self._closed:
+                    return
                 try:
-                    item = next(self._items)
+                    value = self._prepare(next(self._items))
                 except StopIteration:
                     return
-                prepared = self._prepare(item)
-                if not self._put(prepared):
+                except Exception as error:
+                    queue.put_nowait(_ProducerFailure(error))
                     return
-        except Exception as error:
-            self._put(_ProducerFailure(error))
+                queue.put_nowait(value)
+        except ShutDown:
+            return  # Concurrent close already woke any blocked consumer.
         finally:
-            self._put(_END_OF_INPUT)
+            queue.shutdown()
 
 
 __all__ = ["BoundedPrefetchIterator"]

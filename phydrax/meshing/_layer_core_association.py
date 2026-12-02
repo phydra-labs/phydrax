@@ -805,120 +805,13 @@ def _polyhedral_core_source_associations(
     return tuple(rebound)
 
 
-@checked
-def core_source_associations(
+def _append_core_plc_edge_associations(
     source: sources_owner.NativeLayerCoreSource,
-    core: (
-        volume_generation_owner.VolumeConstruction
-        | polyhedral_generation_owner.PolyhedralConstruction
-    ),
+    core: volume_generation_owner.VolumeConstruction,
     target: CellMesh,
     core_vertex_map: np.ndarray,
-    combined_regions: np.ndarray,
-    region_ids: tuple[str, ...],
-    core_cell_ids: np.ndarray,
-    /,
-) -> tuple[association_owner.GeometryAssociation, ...]:
-    """Compose exact PLC ancestry onto the mixed layer/core mesh."""
-    internal_cap: frozenset[int] = frozenset()
-    # Boundary-only atlases (``closed_fixed_core_source``) declare the closed cap
-    # itself as the source boundary and carry no authored wall association. A
-    # closed layer grown on an authored source wall (a whole BRep boundary) keeps
-    # that wall's association and is proved by its own wall replay instead.
-    if (
-        source.layers.closed_cap
-        and source.layers.wall_association is None
-        and source.source_boundary_charts is not None
-        and any(value is None for value in source.core_facet_source_ids)
-    ):
-        layer_topology.validate_closed_boundary_source(source)
-        facets = np.asarray(source.complex.polygon_facets, dtype=np.int64)
-        internal_cap = frozenset(
-            int(facets[int(polygon)]) for polygon in source.cap_polygon_ids
-        )
-    if isinstance(core, polyhedral_generation_owner.PolyhedralConstruction):
-        return _polyhedral_core_source_associations(
-            source, core, target, core_vertex_map, core_cell_ids
-        )
-    core_cells = np.sort(np.asarray(core.mesh.entity_set(3).entity_ids, dtype=np.int64))
-    if core_cell_ids.shape != core_cells.shape:
-        raise ValueError("Native core cell IDs do not match the accepted core cells.")
-    complex_ = source.complex
-    records: list[association_owner.GeometryAssociation] = []
-    vertex_sources = tuple(core.vertex_source_ids)
-    vertex_dimensions_all = np.asarray(core.vertex_dimension, dtype=np.int64)
-    vertex_source_paths_all = tuple(core.vertex_source_occurrence_paths)
-    if vertex_dimensions_all.shape != (len(vertex_sources),) or len(
-        vertex_source_paths_all
-    ) != len(vertex_sources):
-        raise ValueError("Native core vertex source ancestry arrays are incompatible.")
-    explicit_segment_count = complex_.segments.shape[0]
-    derived_edge_keys = {
-        (identifier, tuple(path))
-        for edge_row, (identifier, path) in enumerate(
-            zip(complex_.plc_edge_ids, complex_.plc_edge_occurrence_paths, strict=True)
-        )
-        if edge_row >= explicit_segment_count
-    }
-    vertex_rows = np.asarray(
-        [
-            row
-            for row, identifier in enumerate(vertex_sources)
-            if identifier is not None
-            and not (
-                int(vertex_dimensions_all[row]) == 1
-                and (str(identifier), tuple(vertex_source_paths_all[row]))
-                in derived_edge_keys
-            )
-        ],
-        dtype=np.int64,
-    )
-    if vertex_rows.size:
-        vertex_targets = np.asarray(target.vertex_global_ids, dtype=np.int64)[
-            core_vertex_map[vertex_rows]
-        ]
-        vertex_dimensions = vertex_dimensions_all[vertex_rows]
-        if np.any(vertex_dimensions < 0) or np.any(
-            vertex_dimensions >= len(association_owner.GeometrySourceEntityRole)
-        ):
-            raise ValueError("A PLC-associated vertex has no source-stratum role.")
-        role_by_dimension = (
-            association_owner.GeometrySourceEntityRole.VERTEX,
-            association_owner.GeometrySourceEntityRole.EDGE,
-            association_owner.GeometrySourceEntityRole.FACET,
-            association_owner.GeometrySourceEntityRole.REGION,
-        )
-        identities = tuple(
-            _core_source_identity(
-                source,
-                int(vertex_dimensions_all[int(row)]),
-                str(vertex_sources[int(row)]),
-                tuple(vertex_source_paths_all[int(row)]),
-            )
-            for row in vertex_rows
-        )
-        vertex_source_ids = tuple(identity for identity, _ in identities)
-        vertex_paths = tuple(path for _, path in identities)
-        vertex_residuals = np.asarray(core.witness_deviations, dtype=np.float64)[
-            vertex_rows
-        ]
-        records.append(
-            association_owner.GeometryAssociation(
-                association_owner.GeometryAssociationKind.PIECEWISE_LINEAR,
-                source.source_id,
-                source.source_revision,
-                target.entity_set(0).entity_set_id,
-                vertex_targets,
-                vertex_source_ids,
-                vertex_residuals,
-                exact=bool(np.all(vertex_residuals == 0.0)),
-                source_roles=tuple(
-                    role_by_dimension[int(value)] for value in vertex_dimensions
-                ),
-                source_occurrence_paths=vertex_paths,
-                orientations=np.zeros(vertex_targets.shape, dtype=np.int8),
-            )
-        )
+    records: list[association_owner.GeometryAssociation],
+) -> None:
     target_edge_ids = np.asarray(target.entity_set(1).entity_ids, dtype=np.int64)
     target_edge_keys = {
         key: int(identifier)
@@ -1056,6 +949,123 @@ def core_source_associations(
                 ),
             )
         )
+
+
+@checked
+def core_source_associations(
+    source: sources_owner.NativeLayerCoreSource,
+    core: (
+        volume_generation_owner.VolumeConstruction
+        | polyhedral_generation_owner.PolyhedralConstruction
+    ),
+    target: CellMesh,
+    core_vertex_map: np.ndarray,
+    combined_regions: np.ndarray,
+    region_ids: tuple[str, ...],
+    core_cell_ids: np.ndarray,
+    /,
+) -> tuple[association_owner.GeometryAssociation, ...]:
+    """Compose exact PLC ancestry onto the mixed layer/core mesh."""
+    internal_cap: frozenset[int] = frozenset()
+    # Boundary-only atlases (``closed_fixed_core_source``) declare the closed cap
+    # itself as the source boundary and carry no authored wall association. A
+    # closed layer grown on an authored source wall (a whole BRep boundary) keeps
+    # that wall's association and is proved by its own wall replay instead.
+    if (
+        source.layers.closed_cap
+        and source.layers.wall_association is None
+        and source.source_boundary_charts is not None
+        and any(value is None for value in source.core_facet_source_ids)
+    ):
+        layer_topology.validate_closed_boundary_source(source)
+        facets = np.asarray(source.complex.polygon_facets, dtype=np.int64)
+        internal_cap = frozenset(
+            int(facets[int(polygon)]) for polygon in source.cap_polygon_ids
+        )
+    if isinstance(core, polyhedral_generation_owner.PolyhedralConstruction):
+        return _polyhedral_core_source_associations(
+            source, core, target, core_vertex_map, core_cell_ids
+        )
+    core_cells = np.sort(np.asarray(core.mesh.entity_set(3).entity_ids, dtype=np.int64))
+    if core_cell_ids.shape != core_cells.shape:
+        raise ValueError("Native core cell IDs do not match the accepted core cells.")
+    complex_ = source.complex
+    records: list[association_owner.GeometryAssociation] = []
+    vertex_sources = tuple(core.vertex_source_ids)
+    vertex_dimensions_all = np.asarray(core.vertex_dimension, dtype=np.int64)
+    vertex_source_paths_all = tuple(core.vertex_source_occurrence_paths)
+    if vertex_dimensions_all.shape != (len(vertex_sources),) or len(
+        vertex_source_paths_all
+    ) != len(vertex_sources):
+        raise ValueError("Native core vertex source ancestry arrays are incompatible.")
+    explicit_segment_count = complex_.segments.shape[0]
+    derived_edge_keys = {
+        (identifier, tuple(path))
+        for edge_row, (identifier, path) in enumerate(
+            zip(complex_.plc_edge_ids, complex_.plc_edge_occurrence_paths, strict=True)
+        )
+        if edge_row >= explicit_segment_count
+    }
+    vertex_rows = np.asarray(
+        [
+            row
+            for row, identifier in enumerate(vertex_sources)
+            if identifier is not None
+            and not (
+                int(vertex_dimensions_all[row]) == 1
+                and (str(identifier), tuple(vertex_source_paths_all[row]))
+                in derived_edge_keys
+            )
+        ],
+        dtype=np.int64,
+    )
+    if vertex_rows.size:
+        vertex_targets = np.asarray(target.vertex_global_ids, dtype=np.int64)[
+            core_vertex_map[vertex_rows]
+        ]
+        vertex_dimensions = vertex_dimensions_all[vertex_rows]
+        if np.any(vertex_dimensions < 0) or np.any(
+            vertex_dimensions >= len(association_owner.GeometrySourceEntityRole)
+        ):
+            raise ValueError("A PLC-associated vertex has no source-stratum role.")
+        role_by_dimension = (
+            association_owner.GeometrySourceEntityRole.VERTEX,
+            association_owner.GeometrySourceEntityRole.EDGE,
+            association_owner.GeometrySourceEntityRole.FACET,
+            association_owner.GeometrySourceEntityRole.REGION,
+        )
+        identities = tuple(
+            _core_source_identity(
+                source,
+                int(vertex_dimensions_all[int(row)]),
+                str(vertex_sources[int(row)]),
+                tuple(vertex_source_paths_all[int(row)]),
+            )
+            for row in vertex_rows
+        )
+        vertex_source_ids = tuple(identity for identity, _ in identities)
+        vertex_paths = tuple(path for _, path in identities)
+        vertex_residuals = np.asarray(core.witness_deviations, dtype=np.float64)[
+            vertex_rows
+        ]
+        records.append(
+            association_owner.GeometryAssociation(
+                association_owner.GeometryAssociationKind.PIECEWISE_LINEAR,
+                source.source_id,
+                source.source_revision,
+                target.entity_set(0).entity_set_id,
+                vertex_targets,
+                vertex_source_ids,
+                vertex_residuals,
+                exact=bool(np.all(vertex_residuals == 0.0)),
+                source_roles=tuple(
+                    role_by_dimension[int(value)] for value in vertex_dimensions
+                ),
+                source_occurrence_paths=vertex_paths,
+                orientations=np.zeros(vertex_targets.shape, dtype=np.int8),
+            )
+        )
+    _append_core_plc_edge_associations(source, core, target, core_vertex_map, records)
     target_face_ids = np.asarray(target.entity_set(2).entity_ids, dtype=np.int64)
     target_face_keys = {
         key: int(identifier)

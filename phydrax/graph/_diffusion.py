@@ -42,7 +42,8 @@ def _replace(
     graph: GraphIR, kind: GraphPayloadKind, key: str, value: Array, /
 ) -> GraphIR:
     container = graph.nodes if kind == "nodes" else graph.edges
-    assert isinstance(container, Mapping)
+    if not isinstance(container, Mapping):
+        raise ValueError(f"Graph {kind} payload has no {key!r} array.")
     updated = {**container, key: value}
     return graph.replace(
         nodes=updated if kind == "nodes" else graph.nodes,

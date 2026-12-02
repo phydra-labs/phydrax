@@ -22,7 +22,7 @@ def _tri_mesh() -> Any:
     return phx.discretization.CellMesh.from_triangles(vertices, cells)
 
 
-def test_fem_ir_foundation_repairs_scenario_1() -> None:
+def test_sum_factorized_gradient_contracts_every_nodal_axis() -> None:
     family = phx.discretization.fem.ReferenceNodalFamily("quadrilateral", 2)
     tabulation = phx.discretization.fem.TensorProductTabulation(
         family,
@@ -45,6 +45,9 @@ def test_fem_ir_foundation_repairs_scenario_1() -> None:
     assert gradient.shape == (2, 2, 2)
     assert jnp.linalg.norm(gradient) > 0.0
     assert jnp.allclose(gradient.reshape((-1, 2)), expected)
+
+
+def test_smoothed_elasticity_defaults_to_budgeted_matrix_free_operator() -> None:
     mesh = _tri_mesh()
     smoothing = phx.discretization.fem.smoothing
     plan = smoothing.SmoothedElasticityPlan(
@@ -58,6 +61,9 @@ def test_fem_ir_foundation_repairs_scenario_1() -> None:
     with pytest.raises(ValueError, match="entry budget"):
         operator.materialize(max_entries=10)
     assert operator.materialize(max_entries=100).shape == (10, 10)
+
+
+def test_material_evaluate_uses_implicit_root_derivative() -> None:
     material = phx.equations.fem.LocalImplicitMaterial(
         lambda state, target: state**2 - target,
         lambda state, target: phx.equations.ConstitutiveResponse(state, state),
@@ -135,7 +141,7 @@ def test_local_implicit_material_preserves_response_metadata_and_failed_status()
     assert jnp.allclose(result.dissipation, 0.75)
 
 
-def test_fem_ir_foundation_repairs_scenario_2() -> None:
+def test_local_implicit_material_preserves_callback_invalidity() -> None:
     material = phx.equations.fem.LocalImplicitMaterial(
         lambda state, target: state - target,
         lambda state, target: phx.equations.ConstitutiveResponse(
@@ -152,6 +158,9 @@ def test_fem_ir_foundation_repairs_scenario_2() -> None:
 
     assert bool(result.diagnostics["converged"])
     assert not bool(result.valid)
+
+
+def test_smoothing_certificate_checks_full_affine_identity() -> None:
     mesh = _tri_mesh()
     smoothing = phx.discretization.fem.smoothing
     plan = smoothing.SmoothedElasticityPlan(
@@ -174,6 +183,9 @@ def test_fem_ir_foundation_repairs_scenario_2() -> None:
 
     assert jnp.max(evidence.affine_reproduction_defect) < 1.0e-12
     assert jnp.max(evidence.closure_defect) < 1.0e-12
+
+
+def test_ir_workset_program_preserves_lowered_ir_identity() -> None:
     mesh = _tri_mesh()
     field = phx.discretization.FiniteElementFieldSpec(
         "u", phx.discretization.lagrange_element("triangle", 1)

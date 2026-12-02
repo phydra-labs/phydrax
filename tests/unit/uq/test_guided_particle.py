@@ -47,7 +47,7 @@ def _problem() -> Any:
     )
 
 
-def test_guided_particle_scenario_1() -> None:
+def test_fully_adapted_auxiliary_filter_has_exact_incremental_correction() -> None:
     problem = _problem()
     proposal = phx.uq.LinearGaussianGuidedParticleProposal((1,))
     result = phx.uq.guided_particle_filter(
@@ -87,6 +87,9 @@ def test_guided_particle_scenario_1() -> None:
         exact.total_log_likelihood,
         atol=0.08,
     )
+
+
+def test_guided_filter_rejects_proposal_shape_mismatch() -> None:
     with pxconfig.context(pxconfig.NumericsConfig(disable_jit=True)):
         proposal = phx.uq.BootstrapParticleProposal((2,))
         try:

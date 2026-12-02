@@ -16,7 +16,7 @@ from phydrax.solver._functional_run import (
 from phydrax.solver._functional_surrogate import prepare_functional_update
 
 
-def test_functional_sharding_windows_scenario_1() -> None:
+def test_functional_sharding_places_named_sample_axes_and_replicates_events() -> None:
     policy = phx.solver.FunctionalShardingPolicy({"sample": "data"})
     field = cx.AxisArray(
         jnp.arange(8.0).reshape((4, 2)),
@@ -30,12 +30,18 @@ def test_functional_sharding_windows_scenario_1() -> None:
     assert placed.data.sharding.mesh == policy.mesh
     assert policy.field_sharding(field).spec == jax.sharding.PartitionSpec("data", None)
     assert jnp.allclose(jnp.sum(placed.data), 28.0)
+
+
+def test_functional_sharding_rejects_coordinator_outside_mesh() -> None:
     outside_mesh = max(device.process_index for device in jax.devices()) + 1
     with pytest.raises(ValueError, match="represented by the sharding mesh"):
         phx.solver.FunctionalShardingPolicy(
             {"sample": "data"},
             coordinator_process=outside_mesh,
         )
+
+
+def test_functional_session_rejects_sharding_execution_group_mismatch() -> None:
     training = phx.solver.FunctionalTrainingPlan(
         sharding=phx.solver.FunctionalShardingPolicy(
             {"sample": "data"},
@@ -56,6 +62,9 @@ def test_functional_sharding_windows_scenario_1() -> None:
             training=training,
             session=session,
         )
+
+
+def test_functional_time_windows_train_and_route_physical_query() -> None:
     schedule = phx.sampling.collocation.CausalTimeSlabSchedule((0.0, 0.5, 1.0))
     plan = phx.solver.FunctionalTimeWindowPlan(
         schedule,
@@ -71,6 +80,9 @@ def test_functional_sharding_windows_scenario_1() -> None:
     assert result.solver_at(jnp.asarray(0.25)) is result.solvers[0]
     assert result.solver_at(jnp.asarray(0.75)) is result.solvers[1]
     assert bool(result.successful)
+
+
+def test_functional_time_windows_transfer_optimizer_state_independently() -> None:
     schedule = phx.sampling.collocation.CausalTimeSlabSchedule((0.0, 0.5, 1.0))
     plan = phx.solver.FunctionalTimeWindowPlan(
         schedule,
@@ -99,6 +111,9 @@ def test_functional_sharding_windows_scenario_1() -> None:
         and value.shape == ()
     )
     assert 2 in integer_scalars
+
+
+def test_functional_time_windows_reinitialize_incompatible_optimizer_state() -> None:
     schedule = phx.sampling.collocation.CausalTimeSlabSchedule((0.0, 0.5, 1.0))
     plan = phx.solver.FunctionalTimeWindowPlan(
         schedule,
@@ -122,6 +137,9 @@ def test_functional_sharding_windows_scenario_1() -> None:
         and value.shape == ()
     )
     assert 1 in integer_scalars
+
+
+def test_sharded_functional_ntk_matches_unsharded_global_kernel() -> None:
     solver = _scalar_solver()
     params, non_trainable = partition_functional_parameters(solver.functions)
     prepared = solver.objective.prepare_training(

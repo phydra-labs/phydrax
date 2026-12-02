@@ -297,7 +297,10 @@ class UMAChargeSpinEmbedding(StrictModule, ParameterOwner):
                     embedding = jnp.where((values == 0)[:, None], 0.0, embedding)
                 return embedding
             case "lin_emb":
-                assert self.bias is not None
+                if self.bias is None:
+                    raise RuntimeError(
+                        "UMA linear charge/spin embedding requires a bias."
+                    )
                 scalar = values
                 if self.target == "spin":
                     scalar = jnp.where(values == 0, -100, values)
@@ -467,7 +470,8 @@ class UMAMoLERouter(StrictModule, ParameterOwner):
 
     def composition_embedding(self, counts: Array, /) -> Array:
         """Per-case composition embeddings from species counts ``(B, Z)``."""
-        assert self.composition is not None
+        if self.composition is None:
+            raise ValueError("This UMA router has no composition embedding.")
         dtype = self.composition.dtype
         total = jnp.sum(counts, axis=-1, keepdims=True).astype(dtype)
         summed = counts.astype(dtype) @ self.composition

@@ -149,19 +149,14 @@ def _binary_accuracy_scorer(
     return {"accuracy": jnp.sum(weights * (labels == targets)) / mass}
 
 
-def _run(profile: str, /) -> dict[str, Any]:
-    if profile == "smoke":
-        sample_count, holdout, warmup, repeats, fit_iterations = 12, 2, 0, 1, 3
-    else:
-        sample_count, holdout, warmup, repeats, fit_iterations = 32, 4, 1, 3, 12
-    dataset = two_curves(jr.key(10), sample_count, noise=0.03)
-    training, validation_features, validation_targets = _stratified_holdout(
-        dataset,
-        holdout_per_class=holdout,
-    )
-    layout = phx.operators.quantum.HilbertRegisterLayout(("q0", "q1"), (2, 2))
-    edges = (("q0", "q1"),)
-
+def _fidelity_gram_case(
+    layout: phx.operators.quantum.HilbertRegisterLayout,
+    edges: tuple[tuple[str, str], ...],
+    training: phx.ml.MLBatch,
+    warmup: int,
+    repeats: int,
+    /,
+) -> tuple[phx.kernels.ExactQuantumStateFidelityKernel, list[dict[str, Any]]]:
     state_model = phx.ml.quantum.iqp_state_feature_map(
         layout,
         entanglement_edges=edges,
@@ -180,7 +175,17 @@ def _run(profile: str, /) -> dict[str, Any]:
             repeats=repeats,
         )
     ]
+    return fidelity, cases
 
+
+def _reuploading_jacobian_cases(
+    layout: phx.operators.quantum.HilbertRegisterLayout,
+    edges: tuple[tuple[str, str], ...],
+    training: phx.ml.MLBatch,
+    warmup: int,
+    repeats: int,
+    /,
+) -> tuple[phx.ml.quantum.DenseCircuitExpectationModel, tuple[dict[str, Any], ...]]:
     autodiff_model = phx.ml.quantum.data_reuploading_feature_map(
         2,
         layout,
@@ -198,30 +203,37 @@ def _run(profile: str, /) -> dict[str, Any]:
         gradient_method="parameter-shift",
     )
     gradient_point = training.dense_features()[0]
-    cases.extend(
-        (
-            _compiled_case(
-                "data-reuploading-autodiff-jacobian",
-                eqx.filter_jit(jax.jacrev(autodiff_model)),
-                (gradient_point,),
-                warmup=warmup,
-                repeats=repeats,
-            ),
-            _compiled_case(
-                "data-reuploading-parameter-shift-jacobian",
-                eqx.filter_jit(jax.jacrev(shift_model)),
-                (gradient_point,),
-                warmup=warmup,
-                repeats=repeats,
-            ),
-        )
+    cases = (
+        _compiled_case(
+            "data-reuploading-autodiff-jacobian",
+            eqx.filter_jit(jax.jacrev(autodiff_model)),
+            (gradient_point,),
+            warmup=warmup,
+            repeats=repeats,
+        ),
+        _compiled_case(
+            "data-reuploading-parameter-shift-jacobian",
+            eqx.filter_jit(jax.jacrev(shift_model)),
+            (gradient_point,),
+            warmup=warmup,
+            repeats=repeats,
+        ),
     )
+    return shift_model, cases
 
-    projected = phx.ml.quantum.projected_iqp_feature_map(
-        layout,
-        entanglement_edges=edges,
-        axes=("Z",),
-    )
+
+def _fit_circuit_cohort(
+    projected: phx.ml.quantum.DenseCircuitExpectationModel,
+    fidelity: phx.kernels.ExactQuantumStateFidelityKernel,
+    shift_model: phx.ml.quantum.DenseCircuitExpectationModel,
+    training: phx.ml.MLBatch,
+    validation_features: jax.Array,
+    validation_targets: jax.Array,
+    fit_iterations: int,
+    warmup: int,
+    repeats: int,
+    /,
+) -> list[dict[str, Any]]:
     projected_pipeline = phx.ml.compose.Pipeline(
         (
             ("scale", phx.ml.preprocessing.MinMaxScaler((-jnp.pi, jnp.pi))),
@@ -308,10 +320,49 @@ def _run(profile: str, /) -> dict[str, Any]:
             repeats=repeats,
         ),
     ]
+    return fits
+
+
+def _run(profile: str, /) -> dict[str, Any]:
+    if profile == "smoke":
+        sample_count, holdout, warmup, repeats, fit_iterations = 12, 2, 0, 1, 3
+    else:
+        sample_count, holdout, warmup, repeats, fit_iterations = 32, 4, 1, 3, 12
+    dataset = two_curves(jr.key(10), sample_count, noise=0.03)
+    training, validation_features, validation_targets = _stratified_holdout(
+        dataset,
+        holdout_per_class=holdout,
+    )
+    layout = phx.operators.quantum.HilbertRegisterLayout(("q0", "q1"), (2, 2))
+    edges = (("q0", "q1"),)
+
+    (fidelity, cases) = _fidelity_gram_case(layout, edges, training, warmup, repeats)
+
+    shift_model, reuploading_cases = _reuploading_jacobian_cases(
+        layout, edges, training, warmup, repeats
+    )
+    cases.extend(reuploading_cases)
+
+    projected = phx.ml.quantum.projected_iqp_feature_map(
+        layout,
+        entanglement_edges=edges,
+        axes=("Z",),
+    )
+    fits = _fit_circuit_cohort(
+        projected,
+        fidelity,
+        shift_model,
+        training,
+        validation_features,
+        validation_targets,
+        fit_iterations,
+        warmup,
+        repeats,
+    )
     nested_selection = None
     if profile == "standard":
 
-        def projected_recipe(*, c: Any=1.0) -> Any:
+        def projected_recipe(*, c: Any = 1.0) -> Any:
             return phx.ml.compose.Pipeline(
                 (
                     ("scale", phx.ml.preprocessing.MinMaxScaler((-jnp.pi, jnp.pi))),

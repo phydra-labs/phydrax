@@ -52,7 +52,7 @@ def _geometry(
     )
 
 
-def test_relativistic_hydrodynamics_scenario_1() -> None:
+def test_srhd_primitive_round_trip_and_causal_characteristic_bounds() -> None:
     system = SRHDSystem(_eos(), 3)
     primitive = jnp.asarray(
         (
@@ -72,6 +72,9 @@ def test_relativistic_hydrodynamics_scenario_1() -> None:
     assert bool(jnp.all(lower >= -1.0))
     assert bool(jnp.all(upper <= 1.0))
     assert bool(jnp.all(lower <= upper))
+
+
+def test_srhd_runs_on_native_finite_volume_smooth_and_shock_paths() -> None:
     system = SRHDSystem(_eos(), 1)
     grid = TensorGridPlan(
         (UniformCellAxisSpec(16, periodic=True),), axis_names=("x",)
@@ -104,6 +107,9 @@ def test_relativistic_hydrodynamics_scenario_1() -> None:
         0.0,
         atol=1.0e-11,
     )
+
+
+def test_minkowski_valencia_is_exactly_the_densitized_srhd_specialization() -> None:
     eos = _eos()
     srhd = SRHDSystem(eos, 3)
     grhd = ValenciaGRHDSystem(eos)
@@ -129,6 +135,9 @@ def test_relativistic_hydrodynamics_scenario_1() -> None:
     srhd_bounds = srhd.signal_bounds(srhd_conserved, srhd_conserved, 0)
     assert jnp.allclose(grhd_bounds[0], srhd_bounds[0])
     assert jnp.allclose(grhd_bounds[1], srhd_bounds[1])
+
+
+def test_valencia_local_lapse_gradient_and_extrinsic_curvature_sources() -> None:
     eos = _eos()
     system = ValenciaGRHDSystem(eos)
     primitive = jnp.asarray(((1.0, 0.3, 0.0, 0.0, 0.0),), dtype=jnp.float64)

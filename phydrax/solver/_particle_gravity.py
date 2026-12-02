@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from itertools import product
 from typing import Any, final, Literal, TypeAlias
 
@@ -32,7 +33,6 @@ from ..discretization.spatial import (
 from ..discretization.spatial._plane_interactions import (
     dehnen_mac_admissible,
     DehnenErrorBoundMACPlan,
-    MortonPlaneInteractionEvidence,
     MortonPlaneInteractionPlan,
     MortonPlaneInteractionState,
 )
@@ -749,6 +749,18 @@ class BarnesHutGravityPlan(StrictModule, NonTrainableState):
             ),
             batch_size=min(self.target_batch_size, point_capacity),
         )
+        return self._barnes_hut_result(
+            tree, (sorted_acceleration, accepted, direct, indicator, complete)
+        )
+
+    @staticmethod
+    def _barnes_hut_result(
+        tree: PreparedParticleOctree3D, outputs: _TargetOutputs, /
+    ) -> TreeGravityResult:
+        sorted_acceleration, accepted, direct, indicator, complete = outputs
+        position = tree.positions
+        hierarchy = tree.hierarchy
+        sorted_logical = hierarchy.storage_to_logical
         acceleration = (
             jnp.zeros_like(position).at[sorted_logical].set(sorted_acceleration)
         )
@@ -774,6 +786,79 @@ class BarnesHutGravityPlan(StrictModule, NonTrainableState):
             successful=successful,
         )
         return TreeGravityResult(acceleration, evidence, successful)
+
+    def _direct_leaf_field(
+        self,
+        tree: PreparedParticleOctree3D,
+        node: Array,
+        target_position: Array,
+        target_storage: Array,
+        sorted_sources: tuple[Array, Array, Array],
+        chunk_offsets: Array,
+        radial_kernel: Callable[[Array, Array], Array],
+        cutoff: Array | None,
+        fixed_iterations: bool,
+        /,
+    ) -> tuple[Array, Array]:
+        hierarchy = tree.hierarchy
+        sorted_position, sorted_mass, sorted_active = sorted_sources
+        point_capacity = sorted_position.shape[0]
+
+        def direct_leaf(carry: _DirectLeafState) -> _DirectLeafState:
+            offset, acceleration, interactions = carry
+            start = hierarchy.node_item_starts[node]
+            storage = start + offset + chunk_offsets
+            in_leaf = (storage < start + hierarchy.node_item_counts[node]) & (
+                storage < point_capacity
+            )
+            safe_storage = jnp.minimum(storage, point_capacity - 1)
+            displacement = sorted_position[safe_storage] - target_position
+            distance_squared = jnp.sum(displacement**2, axis=-1) + self.softening**2
+            distance = jnp.sqrt(distance_squared)
+            valid = in_leaf & sorted_active[safe_storage] & (storage != target_storage)
+            if cutoff is not None:
+                valid = valid & (distance <= cutoff)
+            contribution = (
+                self.gravitational_constant
+                * sorted_mass[safe_storage, None]
+                * displacement
+                * radial_kernel(distance_squared, distance)[:, None]
+            )
+            acceleration = acceleration + jnp.sum(
+                jnp.where(valid[:, None], contribution, 0.0), axis=0
+            )
+            return (
+                offset + self.direct_chunk_size,
+                acceleration,
+                interactions + jnp.sum(valid, dtype=jnp.int32),
+            )
+
+        initial = (
+            jnp.asarray(0, dtype=jnp.int32),
+            jnp.zeros((3,), dtype=sorted_position.dtype),
+            jnp.asarray(0, dtype=jnp.int32),
+        )
+        leaf_count = hierarchy.node_item_counts[node]
+        if not fixed_iterations:
+            _, acceleration, interactions = jax.lax.while_loop(
+                lambda carry: carry[0] < leaf_count, direct_leaf, initial
+            )
+            return acceleration, interactions
+
+        def run_chunks(capacity: int) -> tuple[Array, Array]:
+            chunk_count = (
+                capacity + self.direct_chunk_size - 1
+            ) // self.direct_chunk_size
+            _, acceleration, interactions = jax.lax.fori_loop(
+                0, chunk_count, lambda _, carry: direct_leaf(carry), initial
+            )
+            return acceleration, interactions
+
+        return jax.lax.cond(
+            leaf_count > tree.target_leaf_occupancy,
+            lambda: run_chunks(point_capacity),
+            lambda: run_chunks(tree.target_leaf_occupancy),
+        )
 
     def _evaluate_impl(
         self,
@@ -893,81 +978,17 @@ class BarnesHutGravityPlan(StrictModule, NonTrainableState):
                     node_valid & hierarchy.node_is_leaf[node] & ~outside_cutoff
                 )
 
-                def direct_leaf(direct_state: _DirectLeafState) -> _DirectLeafState:
-                    offset, direct_acceleration, interactions = direct_state
-                    source_storage = (
-                        hierarchy.node_item_starts[node] + offset + chunk_offsets
-                    )
-                    source_in_leaf = (
-                        source_storage
-                        < hierarchy.node_item_starts[node]
-                        + hierarchy.node_item_counts[node]
-                    ) & (source_storage < point_capacity)
-                    safe_storage = jnp.minimum(source_storage, point_capacity - 1)
-                    source_displacement = sorted_position[safe_storage] - target_position
-                    source_distance_squared = (
-                        jnp.sum(source_displacement**2, axis=-1) + self.softening**2
-                    )
-                    source_distance = jnp.sqrt(source_distance_squared)
-                    source_valid = (
-                        source_in_leaf
-                        & sorted_active[safe_storage]
-                        & (source_storage != target_storage)
-                    )
-                    if cutoff_value is not None:
-                        source_valid = source_valid & (source_distance <= cutoff_value)
-                    contribution = (
-                        self.gravitational_constant
-                        * sorted_mass[safe_storage, None]
-                        * source_displacement
-                        * radial_kernel(source_distance_squared, source_distance)[:, None]
-                    )
-                    direct_acceleration = direct_acceleration + jnp.sum(
-                        jnp.where(source_valid[:, None], contribution, 0.0),
-                        axis=0,
-                    )
-                    return (
-                        offset + self.direct_chunk_size,
-                        direct_acceleration,
-                        interactions + jnp.sum(source_valid, dtype=jnp.int32),
-                    )
-
-                direct_initial = (
-                    jnp.asarray(0, dtype=jnp.int32),
-                    jnp.zeros((3,), dtype=position.dtype),
-                    jnp.asarray(0, dtype=jnp.int32),
-                )
-
                 def evaluate_direct_leaf(_operand: None) -> tuple[Array, Array]:
-                    if not fixed_iterations:
-                        _, leaf_acceleration, leaf_interactions = jax.lax.while_loop(
-                            lambda direct_state: (
-                                direct_state[0] < hierarchy.node_item_counts[node]
-                            ),
-                            direct_leaf,
-                            direct_initial,
-                        )
-                        return leaf_acceleration, leaf_interactions
-
-                    def run_chunks(chunk_count: int) -> tuple[Array, Array]:
-                        _, leaf_acceleration, leaf_interactions = jax.lax.fori_loop(
-                            0,
-                            chunk_count,
-                            lambda _, direct_state: direct_leaf(direct_state),
-                            direct_initial,
-                        )
-                        return leaf_acceleration, leaf_interactions
-
-                    return jax.lax.cond(
-                        hierarchy.node_item_counts[node] > tree.target_leaf_occupancy,
-                        lambda: run_chunks(
-                            (point_capacity + self.direct_chunk_size - 1)
-                            // self.direct_chunk_size
-                        ),
-                        lambda: run_chunks(
-                            (tree.target_leaf_occupancy + self.direct_chunk_size - 1)
-                            // self.direct_chunk_size
-                        ),
+                    return self._direct_leaf_field(
+                        tree,
+                        node,
+                        target_position,
+                        target_storage,
+                        (sorted_position, sorted_mass, sorted_active),
+                        chunk_offsets,
+                        radial_kernel,
+                        cutoff_value,
+                        fixed_iterations,
                     )
 
                 leaf_acceleration, leaf_interactions = jax.lax.cond(
@@ -1054,31 +1075,9 @@ class BarnesHutGravityPlan(StrictModule, NonTrainableState):
             ),
             batch_size=min(self.target_batch_size, point_capacity),
         )
-        acceleration = (
-            jnp.zeros_like(position).at[sorted_logical].set(sorted_acceleration)
+        return self._barnes_hut_result(
+            tree, (sorted_acceleration, accepted, direct, indicator, complete)
         )
-        acceleration = jnp.where(tree.active_mask[:, None], acceleration, 0.0)
-        finite = jnp.all(jnp.isfinite(acceleration))
-        traversal_complete = jnp.all(complete)
-        successful = hierarchy.evidence.successful & traversal_complete & finite
-        evidence = TreeGravityEvidence(
-            net_force=jnp.sum(
-                jnp.where(tree.active_mask, tree.masses, 0.0)[:, None] * acceleration,
-                axis=0,
-            ),
-            maximum_acceleration=jnp.max(
-                jnp.sqrt(jnp.sum(acceleration**2, axis=-1)),
-                initial=0.0,
-            ),
-            accepted_leaf_interactions=jnp.sum(accepted, dtype=jnp.int32),
-            direct_particle_interactions=jnp.sum(direct, dtype=jnp.int32),
-            maximum_opening_indicator=jnp.max(indicator, initial=0.0),
-            traversal_complete=traversal_complete,
-            active_nodes=hierarchy.evidence.active_nodes,
-            finite=finite,
-            successful=successful,
-        )
-        return TreeGravityResult(acceleration, evidence, successful)
 
     def evaluate(
         self,
@@ -1995,21 +1994,21 @@ class UniformFMMPlan(StrictModule, NonTrainableState):
 
     def _upward_pass(
         self,
-        structure: PreparedUniformFMMStructure,
+        schedule: MortonPlaneScheduleState,
+        schedule_plan: MortonPlaneSchedulePlan,
+        position_dtype: np.dtype,
         normalized_relative: Array,
         sorted_strength: Array,
         operators: CartesianFMMOperators,
         /,
     ) -> tuple[Array, Array]:
         """P2M into leaf nodes, then M2M up the compact planes."""
-        schedule = structure.schedule
-        schedule_plan = structure.schedule_plan
         node_capacity = schedule_plan.node_capacity
         if self.accumulation == "fast":
             safe_point_leaf = jnp.maximum(schedule.sorted_point_leaf_slots, 0)
             multipole = jnp.zeros(
                 (node_capacity, self.expansion.coefficient_count),
-                dtype=structure.positions.dtype,
+                dtype=position_dtype,
             )
             for coefficient, exponent in enumerate(self.expansion.exponents):
                 particle_coefficient = sorted_strength
@@ -2024,7 +2023,7 @@ class UniformFMMPlan(StrictModule, NonTrainableState):
         else:
             # Ordered P2M sums each leaf's storage row in slot order through the
             # shared sparse row reducer instead of a duplicate-index scatter.
-            safe_storage, mask = self._ordered_leaf_rows(structure)
+            safe_storage, mask = self._ordered_leaf_rows(schedule, schedule_plan)
             retained = mask.shape[0]
             leaf_relative = normalized_relative[safe_storage]
             leaf_strength = jnp.where(mask, sorted_strength[safe_storage], 0.0)
@@ -2161,12 +2160,11 @@ class UniformFMMPlan(StrictModule, NonTrainableState):
 
     @staticmethod
     def _leaf_rows(
-        structure: PreparedUniformFMMStructure,
+        schedule: MortonPlaneScheduleState,
+        plan: MortonPlaneSchedulePlan,
         /,
     ) -> tuple[Array, Array]:
         """Leaf-major storage rows: clipped point slots and live-slot mask."""
-        schedule = structure.schedule
-        plan = structure.schedule_plan
         offsets = jnp.arange(plan.maximum_leaf_occupancy, dtype=jnp.int32)
         leaf_slots = jnp.arange(plan.plane_capacities[0], dtype=jnp.int32)
         leaf_nodes = jnp.minimum(leaf_slots, plan.node_capacity - 1)
@@ -2184,7 +2182,8 @@ class UniformFMMPlan(StrictModule, NonTrainableState):
     @classmethod
     def _ordered_leaf_rows(
         cls,
-        structure: PreparedUniformFMMStructure,
+        schedule: MortonPlaneScheduleState,
+        plan: MortonPlaneSchedulePlan,
         /,
     ) -> tuple[Array, Array]:
         """Leaf rows owning distinct points: plane-0 nodes below the node capacity.
@@ -2192,10 +2191,9 @@ class UniformFMMPlan(StrictModule, NonTrainableState):
         Low packed slots past the active leaves hold coarser nodes whose item
         ranges overlap their leaves, so they are masked here.
         """
-        plan = structure.schedule_plan
         retained = min(plan.plane_capacities[0], plan.node_capacity)
-        safe_storage, mask = cls._leaf_rows(structure)
-        leaf = structure.schedule.node_planes[:retained, None] == 0
+        safe_storage, mask = cls._leaf_rows(schedule, plan)
+        leaf = schedule.node_planes[:retained, None] == 0
         return safe_storage[:retained], mask[:retained] & leaf
 
     def _point_local(
@@ -2207,7 +2205,9 @@ class UniformFMMPlan(StrictModule, NonTrainableState):
         """Each storage point's leaf local expansion for L2P."""
         if self.accumulation == "fast":
             return local[jnp.maximum(structure.schedule.sorted_point_leaf_slots, 0)]
-        safe_storage, mask = self._ordered_leaf_rows(structure)
+        safe_storage, mask = self._ordered_leaf_rows(
+            structure.schedule, structure.schedule_plan
+        )
         return _broadcast_owner_rows(
             local[: mask.shape[0]],
             safe_storage,
@@ -2228,7 +2228,7 @@ class UniformFMMPlan(StrictModule, NonTrainableState):
         schedule = structure.schedule
         plan = structure.schedule_plan
         width = plan.maximum_leaf_occupancy
-        safe_storage, mask = self._leaf_rows(structure)
+        safe_storage, mask = self._leaf_rows(schedule, plan)
         leaf_position = jnp.where(mask[..., None], sorted_position[safe_storage], 0.0)
         leaf_strength = jnp.where(mask, sorted_strength[safe_storage], 0.0)
         field_shape = jax.ShapeDtypeStruct((width, 4), sorted_position.dtype)
@@ -2291,7 +2291,9 @@ class UniformFMMPlan(StrictModule, NonTrainableState):
         relative = sorted_position - schedule.node_centers[safe_point_leaf]
         sorted_strength = jnp.where(sorted_active, strengths[sorted_logical], 0.0)
         multipole, m2m_count = self._upward_pass(
-            structure,
+            schedule,
+            structure.schedule_plan,
+            structure.positions.dtype,
             relative / point_scale[:, None],
             sorted_strength,
             operators,
@@ -2697,8 +2699,8 @@ class PeriodicEwaldForcePlan(StrictModule, NonTrainableState):
     ) -> tuple[Array, Array, Array, Array]:
         real_cutoff = self.real_cutoff
         # __init__ requires real_cutoff for screened_radius execution.
-        if not (real_cutoff is not None):
-            raise RuntimeError("Internal invariant failed: real_cutoff is not None.")
+        if real_cutoff is None:
+            raise RuntimeError("Screened Ewald plan has no prepared real-space cutoff.")
         count = position.shape[0]
         capacity = (
             count * count * self.real_offsets.shape[0]
@@ -2723,10 +2725,14 @@ class PeriodicEwaldForcePlan(StrictModule, NonTrainableState):
         lengths = jnp.asarray(self.box_size, dtype=position.dtype)
         wrapped = jnp.mod(position, lengths)
         identifiers = jnp.arange(count, dtype=jnp.int64)
-        acceleration = jnp.zeros_like(position)
-        required = jnp.asarray(0, dtype=jnp.int32)
-        route_success = jnp.asarray(True)
-        for offset_index in range(self.real_offsets.shape[0]):
+
+        def accumulate(
+            offset_index: Array,
+            carry: tuple[Array, Array, Array],
+            *,
+            exclude_self: bool = False,
+        ) -> tuple[Array, Array, Array]:
+            acceleration, required, route_success = carry
             offset = self.real_offsets[offset_index].astype(position.dtype)
             sources = source_plan.prepare(
                 wrapped + offset, active_mask=active, stable_ids=identifiers
@@ -2737,7 +2743,7 @@ class PeriodicEwaldForcePlan(StrictModule, NonTrainableState):
                 real_cutoff,
                 target_mask=active,
                 target_stable_ids=identifiers,
-                exclude_self=offset_index == self.zero_offset_index,
+                exclude_self=exclude_self,
             )
             relation = relation_result.relation
             source_indices = relation.source_indices
@@ -2755,8 +2761,27 @@ class PeriodicEwaldForcePlan(StrictModule, NonTrainableState):
             acceleration = acceleration.at[target_indices].add(
                 jnp.where(relation.valid[:, None], contribution, 0.0)
             )
-            required = required + relation_result.evidence.required_pairs
-            route_success = route_success & relation_result.evidence.successful
+            return (
+                acceleration,
+                required + relation_result.evidence.required_pairs,
+                route_success & relation_result.evidence.successful,
+            )
+
+        initial = (
+            jnp.zeros_like(position),
+            jnp.asarray(0, dtype=jnp.int32),
+            jnp.asarray(True),
+        )
+        # Morton relations bind self-exclusion statically. Isolate the central
+        # image but keep the original offset/scatter reduction order.
+        center = self.zero_offset_index
+        before_center = jax.lax.fori_loop(0, center, accumulate, initial)
+        at_center = accumulate(
+            jnp.asarray(center, dtype=jnp.int32), before_center, exclude_self=True
+        )
+        acceleration, required, route_success = jax.lax.fori_loop(
+            center + 1, self.real_offsets.shape[0], accumulate, at_center
+        )
         overflow = (required > capacity) | ~route_success
         acceleration = jnp.where(overflow, jnp.zeros_like(acceleration), acceleration)
         return (
@@ -3252,8 +3277,7 @@ def evaluate_dehnen_fmm(
         if plan.maximum_near_interactions is None
         else plan.maximum_near_interactions
     )
-    # Build dummy placeholder structure for upward pass reuse.
-    placeholder_interaction_plan = MortonPlaneInteractionPlan(
+    interaction_plan = MortonPlaneInteractionPlan(
         schedule_plan,
         opening_angle=plan.opening_angle,
         queue_capacity=q_cap,
@@ -3274,55 +3298,13 @@ def evaluate_dehnen_fmm(
     point_scale = schedule.node_scales[safe_point_leaf]
     relative = sorted_position - schedule.node_centers[safe_point_leaf]
     sorted_mass = jnp.where(sorted_active, mass[sorted_logical], 0.0)
-    dummy_far = EdgeRelation(
-        jnp.zeros((1,), dtype=jnp.int32),
-        jnp.zeros((1,), dtype=jnp.int32),
-        source_size=schedule_plan.node_capacity,
-        target_size=schedule_plan.node_capacity,
-        valid=jnp.zeros((1,), dtype=jnp.bool_),
-    )
-    zero_i32 = jnp.asarray(0, dtype=jnp.int32)
-    false_b = jnp.asarray(False, dtype=jnp.bool_)
-    dummy_evidence = MortonPlaneInteractionEvidence(
-        successful=false_b,
-        schedule_successful=schedule.evidence.successful,
-        required_queue=zero_i32,
-        queue_capacity=jnp.asarray(q_cap, dtype=jnp.int32),
-        queue_overflow=false_b,
-        required_far=zero_i32,
-        far_capacity=jnp.asarray(f_cap, dtype=jnp.int32),
-        far_overflow=false_b,
-        required_near=zero_i32,
-        near_capacity=jnp.asarray(n_cap, dtype=jnp.int32),
-        near_overflow=false_b,
-        maximum_accepted_ratio=jnp.asarray(0.0, dtype=position.dtype),
-        finite=jnp.asarray(True, dtype=jnp.bool_),
-        complete=false_b,
-    )
-    dummy_interactions = MortonPlaneInteractionState(
-        far=dummy_far,
-        near=dummy_far,
-        evidence=dummy_evidence,
-    )
-    dummy_far_exec, dummy_near_exec = plan._prepare_streams(
-        schedule_plan, dummy_interactions, epoch=schedule.epoch
-    )
-    scratch_structure = PreparedUniformFMMStructure(
-        positions=safe_position,
-        active_mask=active,
-        schedule=schedule,
-        interactions=dummy_interactions,
-        far_execution=dummy_far_exec,
-        near_execution=dummy_near_exec,
-        interaction_plan=placeholder_interaction_plan,
-        schedule_plan=schedule_plan,
-        box_size=lengths,
-        depth=schedule_plan.address_plan.maximum_depth,
-        plan_id=plan.plan_id,
-        structure_id=plan.plan_id,
-    )
     multipole, m2m_count = plan._upward_pass(
-        scratch_structure, relative / point_scale[:, None], sorted_mass, operators
+        schedule,
+        schedule_plan,
+        position.dtype,
+        relative / point_scale[:, None],
+        sorted_mass,
+        operators,
     )
     powers = compute_multipole_powers(multipole, schedule.node_scales, plan.expansion)
     node_min_accel = (
@@ -3354,10 +3336,19 @@ def evaluate_dehnen_fmm(
     far_exec, near_exec = plan._prepare_streams(
         schedule_plan, interactions, epoch=schedule.epoch
     )
-    structure = eqx.tree_at(
-        lambda s: (s.interactions, s.far_execution, s.near_execution),
-        scratch_structure,
-        (interactions, far_exec, near_exec),
+    structure = PreparedUniformFMMStructure(
+        positions=safe_position,
+        active_mask=active,
+        schedule=schedule,
+        interactions=interactions,
+        far_execution=far_exec,
+        near_execution=near_exec,
+        interaction_plan=interaction_plan,
+        schedule_plan=schedule_plan,
+        box_size=lengths,
+        depth=schedule_plan.address_plan.maximum_depth,
+        plan_id=plan.plan_id,
+        structure_id=plan.plan_id,
     )
     local, far_reduction, l2l_count = plan._downward_pass(structure, multipole, operators)
     point_local = plan._point_local(structure, local)

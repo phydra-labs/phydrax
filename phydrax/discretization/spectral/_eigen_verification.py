@@ -14,7 +14,7 @@ from jax import Array
 from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
-from ...linalg import DenseLinearOperator, FactorizationPolicy, factorize
+from ...linalg import DenseLinearOperator, FactorizationPolicy, factorize, RHSLayout
 from ...linalg.eigen import GeneralEigenSolveResult
 from ...linalg.eigen._resolution import (
     compare_general_eigen_resolutions,
@@ -227,17 +227,17 @@ def _relative_projection_error(source: np.ndarray, target: np.ndarray, /) -> flo
         DenseLinearOperator(jnp.asarray(target)),
         FactorizationPolicy("svd"),
     )
-    errors = []
-    for column in range(source.shape[1]):
-        vector = jnp.asarray(source[:, column])
-        result = factorization.solve(vector)
-        if not bool(result.successful):
-            return float("inf")
-        residual = vector - jnp.asarray(target) @ result.value
-        numerator = float(np.sqrt(np.sum(np.abs(np.asarray(residual)) ** 2)))
-        denominator = float(np.sqrt(np.sum(np.abs(source[:, column]) ** 2)))
-        errors.append(numerator / max(denominator, float(np.finfo(np.float64).tiny)))
-    return max(errors, default=0.0)
+    vectors = jnp.asarray(source)
+    if vectors.shape[1] == 0:
+        return 0.0
+    result = factorization.solve(
+        vectors, rhs_layout=RHSLayout((vectors.shape[1],), names=("source-vector",))
+    )
+    residual = vectors - jnp.asarray(target) @ result.value
+    relative = jnp.linalg.norm(residual, axis=0) / jnp.maximum(
+        jnp.linalg.norm(vectors, axis=0), np.finfo(np.float64).tiny
+    )
+    return float(jnp.where(jnp.all(result.successful), jnp.max(relative), jnp.inf))
 
 
 __all__ = [

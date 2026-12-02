@@ -18,7 +18,7 @@ from phydrax.uq._constraint_conditioning import (
 from phydrax.uq._gaussian_factor import GaussianFactor
 
 
-def test_probabilistic_conditioning_scenario_1() -> None:
+def test_exact_linear_gaussian_conditioning_matches_dense_closed_form() -> None:
     prior_mean = jnp.asarray([0.5, -0.25])
     prior_covariance = jnp.asarray([[2.0, 0.3], [0.3, 1.0]])
     prior_factor = GaussianFactor(jnp.linalg.cholesky(prior_covariance))
@@ -56,6 +56,9 @@ def test_probabilistic_conditioning_scenario_1() -> None:
     assert jnp.allclose(result.posterior_covariance, expected_covariance)
     assert jnp.allclose(result.log_evidence, expected_log_evidence)
     assert jnp.allclose(result.evidence.log_normalizer, result.log_evidence)
+
+
+def test_nonlinear_conditioning_reports_the_selected_approximation() -> None:
     for method in ["first-order", "cubature", "unscented", "gauss-hermite"]:
         prior_mean = jnp.asarray([0.4])
         prior_factor = GaussianFactor(jnp.asarray([[0.3]]))
@@ -76,6 +79,9 @@ def test_probabilistic_conditioning_scenario_1() -> None:
         assert int(result.status) == CONSTRAINT_CONDITIONING_SUCCESS
         assert result.approximation == method
         assert not result.zero_noise_bridge
+
+
+def test_zero_noise_hard_bridge_lifts_an_unchanged_coordinate_posterior() -> None:
     hard_matrix = jnp.asarray([[1.0, 1.0]])
     hard_operator = prepare_constraint_operator(DenseLinearOperator(hard_matrix))
     coordinate_mean = jnp.asarray([0.4])

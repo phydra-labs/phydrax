@@ -31,7 +31,7 @@ from phydrax.sampling import (
 )
 
 
-def test_quantum_sampling_capability_closure_scenario_1() -> None:
+def test_hamiltonian_chain_has_semantic_replay_and_frozen_production() -> None:
     kernel = prepare_hamiltonian_kernel(
         lambda value: -0.5 * jnp.sum(value**2),
         jnp.array([[2.0, 0.2], [0.2, 1.0]]),
@@ -60,6 +60,9 @@ def test_quantum_sampling_capability_closure_scenario_1() -> None:
     trace = first.iteration_evidence.observer_outputs[0]
     assert int(trace.stored_count) == 8
     assert trace.records.metrics.accepted.shape[1:] == (2,)
+
+
+def test_hamiltonian_initial_positions_fail_closed_even_for_constant_target() -> None:
     kernel = prepare_hamiltonian_kernel(
         lambda _value: jnp.asarray(0.0),
         jnp.eye(1),
@@ -76,6 +79,9 @@ def test_quantum_sampling_capability_closure_scenario_1() -> None:
     assert jnp.all(result.divergent[0])
     assert jnp.all(result.leapfrog_steps[0] == 0)
     assert not result.final_state.valid[0]
+
+
+def test_hamiltonian_state_is_bound_to_exact_prepared_kernel() -> None:
     log_target = lambda value: -0.5 * jnp.sum(value**2)
     first = prepare_hamiltonian_kernel(
         log_target,
@@ -113,6 +119,9 @@ def test_quantum_sampling_capability_closure_scenario_1() -> None:
     )
     assert adapted.final_state.target_id == adapted.kernel.target_id
     assert adapted.final_state.kernel_id == adapted.kernel.kernel_id
+
+
+def test_bounded_nuts_preserves_a_gaussian_and_reports_consumed_capacity() -> None:
     maximum_tree_depth = 4
     kernel = prepare_hamiltonian_kernel(
         lambda value: -0.5 * jnp.sum(value**2),
@@ -136,6 +145,9 @@ def test_quantum_sampling_capability_closure_scenario_1() -> None:
         result.leapfrog_steps == capacity,
     )
     assert jnp.all(jnp.isfinite(result.acceptance_probability))
+
+
+def test_bounded_nuts_reports_divergence_without_claiming_tree_capacity() -> None:
     kernel = prepare_hamiltonian_kernel(
         lambda value: -0.5 * jnp.sum(value**2),
         jnp.eye(1),
@@ -153,6 +165,9 @@ def test_quantum_sampling_capability_closure_scenario_1() -> None:
     assert jnp.all(result.leapfrog_steps == 1)
     assert not jnp.any(result.maximum_depth_reached)
     assert jnp.array_equal(result.samples[:, 0], initial_positions)
+
+
+def test_chunked_markov_prefix_and_partial_mask_are_explicit() -> None:
     kernel = MetropolisHastings(GaussianRandomWalkProposal(0.2))
     initial = jnp.zeros((3, 1))
     target = FullMarkovTarget(
@@ -220,13 +235,16 @@ def test_hmc_rejects_an_entire_trajectory_after_a_later_nonfinite_step(
     assert result.acceptance_probability[0, 0] == 0.0
 
 
-def test_quantum_sampling_capability_closure_scenario_2() -> None:
+def test_robbins_monro_scale_adapts_only_before_frozen_boundary() -> None:
     policy = RobbinsMonroScalePolicy(warmup_chunks=1)
     state = initialize_proposal_adaptation(policy, 1.0)
     adapted = adapt_proposal_scale(policy, state, 0.9)
     frozen = adapt_proposal_scale(policy, adapted, 0.1)
     assert bool(adapted.frozen)
     assert jnp.allclose(frozen.scale, adapted.scale)
+
+
+def test_jastrow_rbm_caches_and_autoregressive_normalization() -> None:
     spins = jnp.array([1.0, -1.0, 1.0])
     jastrow = JastrowSpinAmplitude(
         jnp.array([0.2, -0.1, 0.3]),

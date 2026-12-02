@@ -59,7 +59,7 @@ def _piecewise_exact(time: Any) -> Any:
     return 1.0 + time + 0.5 * jnp.maximum(time - 1.0, 0.0) ** 2
 
 
-def test_diffrax_delay_state_dependent_scenario_1() -> None:
+def test_state_dependent_tracker_finds_manufactured_known_root_and_restarts() -> None:
     known_root = 0.5 / 0.9
     problem = _problem(
         lambda time, state, args: 0.5 + 0.1 * state[0],
@@ -89,6 +89,9 @@ def test_diffrax_delay_state_dependent_scenario_1() -> None:
     roots = solution.stats["dynamic_discontinuity_root_times"][:root_count]
     assert jnp.all(jnp.diff(roots) > 0.0)
     assert jnp.min(jnp.abs(roots - known_root)) < 2e-9
+
+
+def test_state_dependent_root_capacity_is_enforced_at_runtime() -> None:
     problem = _problem(
         lambda time, state, args: 0.5 + 0.0 * state[0],
         drift=lambda time, state, memory, args: jnp.ones_like(state),
@@ -106,6 +109,9 @@ def test_diffrax_delay_state_dependent_scenario_1() -> None:
             max_discontinuities=1,
             max_steps=512,
         )
+
+
+def test_state_dependent_lag_bound_violation_fails_explicitly() -> None:
     problem = _problem(
         lambda time, state, args: 0.3 - 0.4 * time,
         drift=lambda time, state, memory, args: jnp.ones_like(state),
@@ -122,6 +128,9 @@ def test_diffrax_delay_state_dependent_scenario_1() -> None:
             save_times=jnp.asarray([0.5]),
             max_steps=256,
         )
+
+
+def test_state_dependent_solution_agrees_with_a_highly_refined_reference() -> None:
     lag = lambda time, state, args: 0.45 + 0.04 * jnp.tanh(state[0])
     problem = _problem(
         lag,
@@ -148,6 +157,9 @@ def test_diffrax_delay_state_dependent_scenario_1() -> None:
     assert bool(reference.successful)
     assert bool(candidate.successful)
     assert jnp.allclose(candidate.states, reference.states, rtol=3e-6, atol=3e-7)
+
+
+def test_multiple_state_delays_deduplicate_a_simultaneous_root() -> None:
     lag = lambda time, state, args: 0.5 + 0.0 * state[0]
     problem = _problem(
         lag,
@@ -169,6 +181,9 @@ def test_diffrax_delay_state_dependent_scenario_1() -> None:
     roots = solution.stats["dynamic_discontinuity_root_times"]
     assert jnp.allclose(roots[0], 0.5, atol=2e-9)
     assert jnp.all(jnp.isinf(roots[1:]))
+
+
+def test_fixed_and_adaptive_state_dependent_solves_converge() -> None:
     rate = 0.7
     problem = _problem(
         lambda time, state, args: 1.0 + 0.0 * state[0],
@@ -243,7 +258,7 @@ def test_user_events_before_and_after_an_internal_root_are_distinguished() -> No
     assert jnp.array_equal(after.valid, jnp.asarray([True, True, True, False]))
 
 
-def test_diffrax_delay_state_dependent_scenario_2() -> None:
+def test_dynamic_tracking_recovers_high_order_across_a_delayed_discontinuity() -> None:
     problem = _problem(
         lambda time, state, args: 1.0 + 0.0 * state[0],
         minimum_delay=1.0,
@@ -272,6 +287,9 @@ def test_diffrax_delay_state_dependent_scenario_2() -> None:
     assert tracked_error < untracked_error
     assert int(tracked.stats["num_dynamic_discontinuity_roots"]) >= 1
     assert int(untracked.stats["num_dynamic_discontinuity_roots"]) == 0
+
+
+def test_nonmonotone_declaration_requires_a_root_isolation_contract() -> None:
     with pytest.raises(ValueError, match="root_isolation_step"):
         _problem(
             lambda time, state, args: 0.5 + 0.05 * jnp.sin(20.0 * time),
@@ -280,6 +298,9 @@ def test_diffrax_delay_state_dependent_scenario_2() -> None:
             maximum_delay=0.6,
             monotone_argument=False,
         )
+
+
+def test_nonmonotone_tracking_isolates_forward_and_reverse_crossings() -> None:
     frequency = 4.0 * jnp.pi
     problem = _problem(
         lambda time, state, args: 0.5 + 0.2 * jnp.sin(frequency * time),

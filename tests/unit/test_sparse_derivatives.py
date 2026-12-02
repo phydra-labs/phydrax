@@ -238,7 +238,7 @@ def test_sparse_contracts() -> None:
     )
 
 
-def test_sparse_derivatives_scenario_1() -> None:
+def test_native_coloring_is_deterministic_valid_and_portable() -> None:
     pattern = _band_pattern(5)
     first = phx.sparse.compile_sparse_jacobian(
         lambda value, _: value,
@@ -280,6 +280,9 @@ def test_sparse_derivatives_scenario_1() -> None:
     invalid_color["colors"][0] = 2**31
     with pytest.raises(ValueError, match="fit in int32"):
         phx.sparse.SparseColoring.from_dict(invalid_color)
+
+
+def test_native_jacobian_modes_chunking_jit_vmap_and_gradients() -> None:
     space = phx.linalg.ArraySpace((4,), dtype=jnp.float64)
     point = jnp.asarray([0.7, -1.2, 0.4, 1.5])
     arguments = jnp.asarray([1.3, -0.8])
@@ -331,6 +334,9 @@ def test_sparse_derivatives_scenario_1() -> None:
         )(runtime_arguments)
         assert jnp.all(jnp.isfinite(point_gradient))
         assert jnp.all(jnp.isfinite(argument_gradient))
+
+
+def test_native_hessian_modes_match_dense_and_remain_differentiable() -> None:
     space = phx.linalg.ArraySpace((4,), dtype=jnp.float64)
     point = jnp.asarray([0.7, -1.2, 0.4, 1.5])
     arguments = jnp.asarray([1.3, -0.8])
@@ -358,6 +364,9 @@ def test_sparse_derivatives_scenario_1() -> None:
             lambda value: jnp.sum(plan.coefficients(value, runtime_arguments))
         )(point)
         assert jnp.all(jnp.isfinite(third_order))
+
+
+def test_python_and_numpy_scalar_arguments_remain_dynamic() -> None:
     space = phx.linalg.ArraySpace((2,), dtype=jnp.float64)
     point = jnp.asarray([1.5, -0.5])
     pattern = phx.sparse.SparsePattern.from_coo([0, 1], [0, 1], (2, 2))
@@ -381,6 +390,9 @@ def test_sparse_derivatives_scenario_1() -> None:
     assert jnp.allclose(eager, jnp.diag(6.0 * point))
     assert jnp.allclose(jitted, jnp.diag(8.0 * point))
     assert jnp.isfinite(argument_gradient)
+
+
+def test_structural_compilation_normalizes_then_evaluates_natively() -> None:
     space = phx.linalg.ArraySpace((4,), dtype=jnp.float64)
     point = jnp.asarray([0.7, -1.2, 0.4, 1.5])
     arguments = jnp.asarray([1.3, -0.8])
@@ -534,7 +546,7 @@ def test_empty_and_dense_patterns_remain_valid() -> None:
     )
 
 
-def test_sparse_derivatives_scenario_2() -> None:
+def test_auto_and_native_known_pattern_plans_agree() -> None:
     space = phx.linalg.ArraySpace((4,), dtype=jnp.float64)
     point = jnp.asarray([0.7, -1.2, 0.4, 1.5])
     arguments = jnp.asarray([1.3, -0.8])
@@ -562,6 +574,9 @@ def test_sparse_derivatives_scenario_2() -> None:
     assert jnp.allclose(native.operator(point).as_dense(), expected)
     assert jnp.allclose(compiled.operator(point).as_dense(), expected)
     assert compiled.num_colors <= native.num_colors
+
+
+def test_import_boundary_and_provider_neutral_public_api() -> None:
     result = subprocess.run(
         [
             sys.executable,

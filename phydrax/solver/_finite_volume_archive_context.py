@@ -21,6 +21,10 @@ from phydrax.meshing._overset_finite_volume import (
 
 if TYPE_CHECKING:
     from phydrax.discretization._fv_precision import FiniteVolumePrecisionPolicy
+    from phydrax._execution_runtime import ExecutionGroup
+    from phydrax.discretization._view_support import OwnerLocalCellGeometry
+    from phydrax.graph._partition import GraphPartitionPlan
+    from phydrax.meshing._assembly import MeshAssembly, MeshPart
 
 
 def _rebuild_finite_volume_precision_policy(
@@ -490,6 +494,167 @@ def _finite_volume_archive_rebuild_context_views(
     )
 
 
+def _require_fv_archive_neighbor_carriers(
+    view: OwnerLocalCellGeometry,
+    part_name: str,
+    execution_group: ExecutionGroup,
+    /,
+) -> None:
+    """Vote on missing owner-local carriers before replaying the source coupling."""
+    from jax.experimental import multihost_utils
+
+    cell_ids = np.asarray(view.cell_ids, dtype=np.int64)
+    owned = np.asarray(view.owned, dtype=np.bool_)
+    graph_ids = np.asarray(view.owned_cell_ids, dtype=np.int64)
+    offsets = np.asarray(view.cell_neighbor_offsets, dtype=np.int64)
+    neighbor_ids = np.asarray(view.cell_neighbor_ids, dtype=np.int64)
+    neighbor_owner_ranks = np.asarray(
+        view.cell_neighbor_owner_ranks,
+        dtype=np.int32,
+    )
+    if (
+        owned.shape != cell_ids.shape
+        or offsets.shape != (graph_ids.size + 1,)
+        or offsets[-1] != neighbor_ids.size
+        or neighbor_owner_ranks.shape != neighbor_ids.shape
+        or set(graph_ids.tolist()) != set(cell_ids[owned].tolist())
+    ):
+        raise ValueError("FV archive source neighbor metadata is malformed.")
+    local_cells = set(int(identifier) for identifier in cell_ids.tolist())
+    missing_records: list[tuple[int, int, int]] = []
+    for row, owned_cell_id in enumerate(graph_ids.tolist()):
+        for neighbor_row in range(int(offsets[row]), int(offsets[row + 1])):
+            neighbor_id = int(neighbor_ids[neighbor_row])
+            if neighbor_id not in local_cells:
+                missing_records.append(
+                    (
+                        int(owned_cell_id),
+                        neighbor_id,
+                        int(neighbor_owner_ranks[neighbor_row]),
+                    )
+                )
+    process_indices = execution_group.spec.process_indices
+    rank_counts = np.asarray(
+        multihost_utils.process_allgather(
+            np.asarray((len(missing_records),), dtype=np.int32)
+        ),
+        dtype=np.int64,
+    ).reshape((-1,))
+    if not np.any(rank_counts):
+        return
+    record_width = max(1, int(np.max(rank_counts)))
+    padded_records = np.full((record_width, 3), -1, dtype=np.int64)
+    if missing_records:
+        padded_records[: len(missing_records)] = np.asarray(
+            missing_records,
+            dtype=np.int64,
+        )
+    gathered_records = np.asarray(
+        multihost_utils.process_allgather(padded_records, tiled=False),
+        dtype=np.int64,
+    ).reshape((len(process_indices), record_width, 3))
+    cell_counts = np.asarray(
+        multihost_utils.process_allgather(np.asarray((cell_ids.size,), dtype=np.int32)),
+        dtype=np.int64,
+    ).reshape((-1,))
+    cell_width = max(1, int(np.max(cell_counts)))
+    padded_cell_ids = np.full((cell_width,), -1, dtype=np.int64)
+    padded_cell_ids[: cell_ids.size] = cell_ids
+    gathered_cell_ids = np.asarray(
+        multihost_utils.process_allgather(padded_cell_ids, tiled=False),
+        dtype=np.int64,
+    ).reshape((len(process_indices), cell_width))
+    missing_summary: list[tuple[int, int, int, int, tuple[int, ...]]] = []
+    for owner_position, count in enumerate(rank_counts):
+        process_index = process_indices[owner_position]
+        for record in gathered_records[owner_position, : int(count)]:
+            owned_cell_id, neighbor_id, expected_owner = (int(value) for value in record)
+            present_ranks = tuple(
+                process_indices[position]
+                for position, local_count in enumerate(cell_counts)
+                if neighbor_id in gathered_cell_ids[position, : int(local_count)]
+            )
+            missing_summary.append(
+                (
+                    process_index,
+                    owned_cell_id,
+                    neighbor_id,
+                    expected_owner,
+                    present_ranks,
+                )
+            )
+    raise ValueError(
+        f"FV archive source {part_name!r} lacks owned-cell neighbor carriers "
+        f"(process, owned cell, missing neighbor, expected owner, local carrier "
+        f"processes): {missing_summary!r}"
+    )
+
+
+def _replay_fv_archive_target_view(
+    context: Any,
+    execution_group: ExecutionGroup,
+    source_assembly: MeshAssembly,
+    receptor_name: str,
+    local_rank: int,
+    /,
+) -> tuple[
+    GraphPartitionPlan,
+    phx.meshing.SurfaceMeshingSpec,
+    MeshPart,
+    MeshPart,
+    OwnerLocalCellGeometry,
+]:
+    """Rebuild the periodic target partition and require its exact compact carrier."""
+    from phydrax.discretization._view_support import OwnerLocalCellGeometry
+    from phydrax.graph._partition import GraphPartitionPlan
+    from phydrax.meshing._assembly import MeshAssembly
+    from phydrax.meshing._distribution import partition_owner_local_graph
+    from phydrax.meshing.providers._native_periodic import (
+        _repartition_owner_local_periodic_assembly,
+    )
+
+    target_plan = GraphPartitionPlan.from_stored_fields(
+        context.target_graph_partition_plan
+    )
+    target_specification = phx.meshing.SurfaceMeshingSpec.from_stored_fields(
+        context.target_specification
+    )
+    receptor_part = source_assembly.part(receptor_name)
+    receptor_manifest = next(
+        item for item in source_assembly.part_manifest if item.name == receptor_name
+    )
+    receptor_assembly = MeshAssembly(
+        (receptor_part,),
+        global_parts=(receptor_manifest,),
+        local_rank=local_rank,
+    )
+    migration = partition_owner_local_graph(
+        receptor_assembly,
+        target_plan,
+        execution_group,
+        axis_name=f"{context.owner_local_axis_name}_target_partition",
+    )
+    target_assembly = _repartition_owner_local_periodic_assembly(
+        receptor_assembly,
+        migration,
+        execution_group,
+        current_specification=target_specification,
+        graph_partition_plan=target_plan,
+        axis_name=f"{context.owner_local_axis_name}_target_view",
+    )
+    target_part = target_assembly.part(receptor_name)
+    replayed_target_view = target_part.carrier
+    if not isinstance(replayed_target_view, OwnerLocalCellGeometry):
+        raise TypeError("Graph repartition did not rebuild its owner-local target view.")
+    return (
+        target_plan,
+        target_specification,
+        receptor_part,
+        target_part,
+        replayed_target_view,
+    )
+
+
 def _finite_volume_archive_build_context(
     context: Any,
     execution_group: Any,
@@ -514,15 +679,10 @@ def _finite_volume_archive_build_context(
     )
     from phydrax.equations._hyperbolic_systems import EulerSystem
     from phydrax.equations._materials import IdealGasMaterial
-    from phydrax.graph._partition import GraphPartitionPlan
     from phydrax.meshing._assembly import MeshAssembly, MeshPart, MeshPartManifest
-    from phydrax.meshing._distribution import partition_owner_local_graph
     from phydrax.meshing._overset import (
         prepare_overset_connectivity,
         prepare_overset_field_transfer,
-    )
-    from phydrax.meshing.providers._native_periodic import (
-        _repartition_owner_local_periodic_assembly,
     )
     from phydrax.solver._finite_volume_runtime import (
         FiniteVolumeStepPolicy,
@@ -628,105 +788,8 @@ def _finite_volume_archive_build_context(
         ),
     )
 
-    def require_neighbor_carriers(
-        view: OwnerLocalCellGeometry,
-        part_name: str,
-        /,
-    ) -> None:
-        from jax.experimental import multihost_utils
-
-        cell_ids = np.asarray(view.cell_ids, dtype=np.int64)
-        owned = np.asarray(view.owned, dtype=np.bool_)
-        graph_ids = np.asarray(view.owned_cell_ids, dtype=np.int64)
-        offsets = np.asarray(view.cell_neighbor_offsets, dtype=np.int64)
-        neighbor_ids = np.asarray(view.cell_neighbor_ids, dtype=np.int64)
-        neighbor_owner_ranks = np.asarray(
-            view.cell_neighbor_owner_ranks,
-            dtype=np.int32,
-        )
-        if (
-            owned.shape != cell_ids.shape
-            or offsets.shape != (graph_ids.size + 1,)
-            or offsets[-1] != neighbor_ids.size
-            or neighbor_owner_ranks.shape != neighbor_ids.shape
-            or set(graph_ids.tolist()) != set(cell_ids[owned].tolist())
-        ):
-            raise ValueError("FV archive source neighbor metadata is malformed.")
-        local_cells = set(int(identifier) for identifier in cell_ids.tolist())
-        missing_records: list[tuple[int, int, int]] = []
-        for row, owned_cell_id in enumerate(graph_ids.tolist()):
-            for neighbor_row in range(int(offsets[row]), int(offsets[row + 1])):
-                neighbor_id = int(neighbor_ids[neighbor_row])
-                if neighbor_id not in local_cells:
-                    missing_records.append(
-                        (
-                            int(owned_cell_id),
-                            neighbor_id,
-                            int(neighbor_owner_ranks[neighbor_row]),
-                        )
-                    )
-        process_indices = execution_group.spec.process_indices
-        rank_counts = np.asarray(
-            multihost_utils.process_allgather(
-                np.asarray((len(missing_records),), dtype=np.int32)
-            ),
-            dtype=np.int64,
-        ).reshape((-1,))
-        if not np.any(rank_counts):
-            return
-        record_width = max(1, int(np.max(rank_counts)))
-        padded_records = np.full((record_width, 3), -1, dtype=np.int64)
-        if missing_records:
-            padded_records[: len(missing_records)] = np.asarray(
-                missing_records,
-                dtype=np.int64,
-            )
-        gathered_records = np.asarray(
-            multihost_utils.process_allgather(padded_records, tiled=False),
-            dtype=np.int64,
-        ).reshape((len(process_indices), record_width, 3))
-        cell_counts = np.asarray(
-            multihost_utils.process_allgather(
-                np.asarray((cell_ids.size,), dtype=np.int32)
-            ),
-            dtype=np.int64,
-        ).reshape((-1,))
-        cell_width = max(1, int(np.max(cell_counts)))
-        padded_cell_ids = np.full((cell_width,), -1, dtype=np.int64)
-        padded_cell_ids[: cell_ids.size] = cell_ids
-        gathered_cell_ids = np.asarray(
-            multihost_utils.process_allgather(padded_cell_ids, tiled=False),
-            dtype=np.int64,
-        ).reshape((len(process_indices), cell_width))
-        missing_summary: list[tuple[int, int, int, int, tuple[int, ...]]] = []
-        for owner_position, count in enumerate(rank_counts):
-            process_index = process_indices[owner_position]
-            for record in gathered_records[owner_position, : int(count)]:
-                owned_cell_id, neighbor_id, expected_owner = (
-                    int(value) for value in record
-                )
-                present_ranks = tuple(
-                    process_indices[position]
-                    for position, local_count in enumerate(cell_counts)
-                    if neighbor_id in gathered_cell_ids[position, : int(local_count)]
-                )
-                missing_summary.append(
-                    (
-                        process_index,
-                        owned_cell_id,
-                        neighbor_id,
-                        expected_owner,
-                        present_ranks,
-                    )
-                )
-        raise ValueError(
-            f"FV archive source {part_name!r} lacks owned-cell neighbor carriers "
-            f"(process, owned cell, missing neighbor, expected owner, local carrier "
-            f"processes): {missing_summary!r}"
-        )
-
-    require_neighbor_carriers(donor_view, donor_name)
-    require_neighbor_carriers(receptor_view, receptor_name)
+    _require_fv_archive_neighbor_carriers(donor_view, donor_name, execution_group)
+    _require_fv_archive_neighbor_carriers(receptor_view, receptor_name, execution_group)
     donor_blocks = tuple(
         block for block in donor_view.blocks if np.asarray(block.cell_ids).size
     )
@@ -875,39 +938,15 @@ def _finite_volume_archive_build_context(
         ):
             raise ValueError("FV source runtime/topology authority changed.")
 
-    target_plan = GraphPartitionPlan.from_stored_fields(
-        context.target_graph_partition_plan
-    )
-    target_specification = phx.meshing.SurfaceMeshingSpec.from_stored_fields(
-        context.target_specification
-    )
-    receptor_part = source_assembly.part(receptor_name)
-    receptor_manifest = next(
-        item for item in source_assembly.part_manifest if item.name == receptor_name
-    )
-    receptor_assembly = MeshAssembly(
-        (receptor_part,),
-        global_parts=(receptor_manifest,),
-        local_rank=local_rank,
-    )
-    migration = partition_owner_local_graph(
-        receptor_assembly,
+    (
         target_plan,
-        execution_group,
-        axis_name=f"{context.owner_local_axis_name}_target_partition",
+        target_specification,
+        receptor_part,
+        target_part,
+        replayed_target_view,
+    ) = _replay_fv_archive_target_view(
+        context, execution_group, source_assembly, receptor_name, local_rank
     )
-    target_assembly = _repartition_owner_local_periodic_assembly(
-        receptor_assembly,
-        migration,
-        execution_group,
-        current_specification=target_specification,
-        graph_partition_plan=target_plan,
-        axis_name=f"{context.owner_local_axis_name}_target_view",
-    )
-    target_part = target_assembly.part(receptor_name)
-    replayed_target_view = target_part.carrier
-    if not isinstance(replayed_target_view, OwnerLocalCellGeometry):
-        raise TypeError("Graph repartition did not rebuild its owner-local target view.")
     if validate_expected and len(context.target_overset_specs) != 1:
         raise ValueError("FV archive must retain its exact target overset declaration.")
     if context.target_overset_specs:

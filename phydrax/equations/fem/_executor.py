@@ -481,7 +481,7 @@ def _pairwise_volume_residual(
             "Pairwise volume flux requires collocated tensor reference data."
         )
     plan = SumFactorizationPlan(reference.tensor_tabulation)
-    if plan.tabulation.nodal_shape != plan.tabulation.evaluation_shape:
+    if not reference.collocated:
         raise ValueError("Pairwise volume flux requires collocated nodal axes.")
     component_shape = local_state.shape[2:]
     nodal_shape = plan.tabulation.nodal_shape

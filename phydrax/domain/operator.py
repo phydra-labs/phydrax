@@ -8,15 +8,20 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from math import prod
-from typing import Any, Literal, TypeAlias
+from typing import Any, Literal, NamedTuple, TYPE_CHECKING, TypeAlias
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
+from numpy.typing import NDArray
 
 import phydrax.axes as cx
+
+
+if TYPE_CHECKING:
+    from phydrax.domain.graph import GraphBatch
 
 from .._frozendict import frozendict
 from .._strict import StrictModule
@@ -832,48 +837,25 @@ def _graph_entity_metadata(
     raise ValueError(f"Unknown GraphBatch component kind {batch.component_kind!r}.")
 
 
-def operator_domain_view_from_graph(
-    batch: Any,
+class _GraphEntityGrouping(NamedTuple):
+    entity: OperatorTopologyEntity
+    site: OperatorTopologySite
+    width: int
+    positions: NDArray[np.int64]
+    mapping: NDArray[np.int32]
+    restore_slots: NDArray[np.int32]
+    active: NDArray[np.bool_]
+
+
+def _group_graph_entity_slots(
+    batch: GraphBatch,
+    graph_count: int,
+    topology_site: OperatorTopologySite | None,
+    topology_entity: OperatorTopologyEntity | None,
     /,
-    *,
-    inputs: Mapping[str, str],
-    query_name: str = "query",
-    query_labels: Sequence[str] = (),
-    topology_kind: OperatorTopologyKind = "graph",
-    topology_site: OperatorTopologySite | None = None,
-    topology_entity: OperatorTopologyEntity | None = None,
-    view_kind: Literal["graph", "simplicial"] = "graph",
-) -> OperatorDomainView:
-    """Adapt a graph entity batch to padded per-graph operator cases."""
-
-    from phydrax.domain.graph import (
-        GRAPH_ENTITY_INDEX_KEY,
-        GRAPH_GRAPH_INDEX_KEY,
-        GraphBatch,
-    )
-
-    if not isinstance(batch, GraphBatch):
-        raise TypeError("operator_domain_view_from_graph requires a GraphBatch.")
-    if not inputs:
-        raise ValueError("Graph operator views require at least one named input.")
-    name = str(query_name)
-    if not name:
-        raise ValueError("Graph operator query names must be non-empty.")
-    if batch.structure.axis_names is None:
-        raise ValueError("Graph operator views require a canonical domain structure.")
-    graph_axis = batch.structure.axis_for(batch.graph_label)
-    if graph_axis is None:
-        raise ValueError("GraphBatch graph labels require one sampled entity axis.")
-
-    original_axes = tuple(batch.structure.axis_names)
-    other_axes = tuple(axis for axis in original_axes if axis != graph_axis)
-    other_shape = tuple(_axis_size_from_points(batch.points, axis) for axis in other_axes)
-    graph_count = int(batch.graph.num_graphs)
-    graph_case_axis = f"{graph_axis}__graph"
-    while graph_case_axis in original_axes:
-        graph_case_axis += "_"
-    case_axes = other_axes + ((graph_case_axis,) if graph_count > 1 else ())
-    case_shape = other_shape + ((graph_count,) if graph_count > 1 else ())
+) -> _GraphEntityGrouping:
+    """Admit the host entity-to-graph route and its exact inverse gather."""
+    from phydrax.domain.graph import GRAPH_ENTITY_INDEX_KEY, GRAPH_GRAPH_INDEX_KEY
 
     default_entity, default_site, default_counts, default_mask = _graph_entity_metadata(
         batch
@@ -944,6 +926,53 @@ def operator_domain_view_from_graph(
         restore_slots[selected_positions] = graph_index * width + np.arange(
             count, dtype=np.int32
         )
+    return _GraphEntityGrouping(
+        entity, site, width, positions, mapping, restore_slots, active
+    )
+
+
+def operator_domain_view_from_graph(
+    batch: Any,
+    /,
+    *,
+    inputs: Mapping[str, str],
+    query_name: str = "query",
+    query_labels: Sequence[str] = (),
+    topology_kind: OperatorTopologyKind = "graph",
+    topology_site: OperatorTopologySite | None = None,
+    topology_entity: OperatorTopologyEntity | None = None,
+    view_kind: Literal["graph", "simplicial"] = "graph",
+) -> OperatorDomainView:
+    """Adapt a graph entity batch to padded per-graph operator cases."""
+
+    from phydrax.domain.graph import GraphBatch
+
+    if not isinstance(batch, GraphBatch):
+        raise TypeError("operator_domain_view_from_graph requires a GraphBatch.")
+    if not inputs:
+        raise ValueError("Graph operator views require at least one named input.")
+    name = str(query_name)
+    if not name:
+        raise ValueError("Graph operator query names must be non-empty.")
+    if batch.structure.axis_names is None:
+        raise ValueError("Graph operator views require a canonical domain structure.")
+    graph_axis = batch.structure.axis_for(batch.graph_label)
+    if graph_axis is None:
+        raise ValueError("GraphBatch graph labels require one sampled entity axis.")
+
+    original_axes = tuple(batch.structure.axis_names)
+    other_axes = tuple(axis for axis in original_axes if axis != graph_axis)
+    other_shape = tuple(_axis_size_from_points(batch.points, axis) for axis in other_axes)
+    graph_count = int(batch.graph.num_graphs)
+    graph_case_axis = f"{graph_axis}__graph"
+    while graph_case_axis in original_axes:
+        graph_case_axis += "_"
+    case_axes = other_axes + ((graph_case_axis,) if graph_count > 1 else ())
+    case_shape = other_shape + ((graph_count,) if graph_count > 1 else ())
+
+    entity, site, width, positions, mapping, restore_slots, active = (
+        _group_graph_entity_slots(batch, graph_count, topology_site, topology_entity)
+    )
 
     payload = _graph_payload_array(batch.points[batch.graph_label], graph_axis)
     safe_positions = jnp.maximum(jnp.asarray(positions, dtype=jnp.int32), 0)

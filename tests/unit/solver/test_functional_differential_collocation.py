@@ -21,7 +21,7 @@ def _linear_guess(time: Any, args: Any) -> Any:
     return time
 
 
-def test_functional_differential_collocation_scenario_1() -> None:
+def test_manufactured_retarded_equation_uses_global_collocation() -> None:
     problem = phx.solver.FunctionalDifferentialBoundaryProblem(
         lambda time, state, values, args: 2.0 * values[0] + 1.0 - time,
         argument_times=lambda time, state, args: jnp.asarray([0.5 * time]),
@@ -40,6 +40,9 @@ def test_functional_differential_collocation_scenario_1() -> None:
     assert jnp.allclose(solution.evaluate(query), query, atol=2e-9)
     assert jnp.allclose(solution.derivative(query), jnp.ones_like(query), atol=2e-9)
     assert float(solution.max_differential_residual) < 2e-9
+
+
+def test_manufactured_advanced_and_mixed_equations() -> None:
     for argument_times, num_arguments, vector_field in [
         (
             lambda time, state, args: jnp.asarray([0.5 * (time + 1.0)]),
@@ -68,6 +71,9 @@ def test_functional_differential_collocation_scenario_1() -> None:
         assert bool(solution.successful)
         assert jnp.allclose(solution.evaluate(query), query, atol=3e-9)
         assert not isinstance(problem, phx.solver.DelayDifferentialProblem)
+
+
+def test_state_dependent_functional_argument_is_evaluated_from_global_iterate() -> None:
     problem = phx.solver.FunctionalDifferentialBoundaryProblem(
         lambda time, state, values, args: 2.0 * values[0] + 1.0 - time,
         argument_times=lambda time, state, args: jnp.asarray([0.5 * state]),
@@ -80,6 +86,9 @@ def test_functional_differential_collocation_scenario_1() -> None:
 
     assert bool(solution.successful)
     assert jnp.allclose(solution.states, plan.mesh, atol=3e-9)
+
+
+def test_independent_element_polynomials_are_joined_by_continuity_residuals() -> None:
     problem = phx.solver.FunctionalDifferentialBoundaryProblem(
         lambda time, state, values, args: jnp.ones_like(state),
         boundary=_left_boundary(),
@@ -163,7 +172,7 @@ def test_mesh_and_degree_refinement_reduce_advanced_solution_error() -> None:
     assert refined_error < 0.05 * coarse_error
 
 
-def test_functional_differential_collocation_scenario_2() -> None:
+def test_collocation_preserves_arbitrary_array_state_shape() -> None:
     problem = phx.solver.FunctionalDifferentialBoundaryProblem(
         lambda time, state, values, args: jnp.ones_like(state),
         state_shape=(2, 2),
@@ -180,6 +189,9 @@ def test_functional_differential_collocation_scenario_2() -> None:
         jnp.broadcast_to(query[:, None, None], (3, 2, 2)),
         atol=2e-9,
     )
+
+
+def test_observations_select_least_squares_and_preserve_observable_residual() -> None:
     problem = phx.solver.FunctionalDifferentialBoundaryProblem(
         lambda time, state, values, args: jnp.ones_like(state),
         boundary=_left_boundary(),
@@ -195,6 +207,9 @@ def test_functional_differential_collocation_scenario_2() -> None:
     assert solution.resolved_method == "least-squares"
     assert solution.residual_size == solution.unknown_size + 2
     assert float(jnp.max(jnp.abs(solution.observation_residual))) < 2e-8
+
+
+def test_explicit_root_rejects_overdetermined_residual_shape() -> None:
     problem = phx.solver.FunctionalDifferentialBoundaryProblem(
         lambda time, state, values, args: jnp.ones_like(state),
         boundary=_left_boundary(),
@@ -209,7 +224,7 @@ def test_functional_differential_collocation_scenario_2() -> None:
         phx.solver.solve_functional_differential(problem, plan, jnp.asarray(0.0))
 
 
-def test_functional_differential_collocation_scenario_3() -> None:
+def test_missing_boundary_constraint_is_reported_as_underdetermined() -> None:
     problem = phx.solver.FunctionalDifferentialBoundaryProblem(
         lambda time, state, values, args: jnp.ones_like(state)
     )
@@ -217,6 +232,9 @@ def test_functional_differential_collocation_scenario_3() -> None:
 
     with pytest.raises(ValueError, match="underdetermined"):
         phx.solver.solve_functional_differential(problem, plan, jnp.asarray(0.0))
+
+
+def test_functional_argument_outside_global_interval_fails_explicitly() -> None:
     problem = phx.solver.FunctionalDifferentialBoundaryProblem(
         lambda time, state, values, args: values[0],
         argument_times=lambda time, state, args: jnp.asarray([time + 2.0]),
@@ -230,6 +248,9 @@ def test_functional_differential_collocation_scenario_3() -> None:
         match="outside the declared mesh interval",
     ):
         phx.solver.solve_functional_differential(problem, plan, jnp.asarray(0.0))
+
+
+def test_functional_collocation_solve_is_jittable() -> None:
     problem = phx.solver.FunctionalDifferentialBoundaryProblem(
         lambda time, state, values, rate: rate,
         boundary=lambda left, right, trajectory, rate: left,
@@ -243,6 +264,9 @@ def test_functional_differential_collocation_scenario_3() -> None:
     )
 
     assert jnp.allclose(solve_endpoint(jnp.asarray(2.5)), 2.5, atol=2e-9)
+
+
+def test_nonlinear_nonconvergence_is_returned_when_throw_is_disabled() -> None:
     problem = phx.solver.FunctionalDifferentialBoundaryProblem(
         lambda time, state, values, args: state**2 + 1.0,
         boundary=_left_boundary(),

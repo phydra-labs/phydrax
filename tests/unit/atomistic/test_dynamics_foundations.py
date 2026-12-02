@@ -76,7 +76,7 @@ def _runtime(*, step_size: Any = 1.0e-3, cell: Any = None, topology: Any = None)
     return units, system, dynamics, thermodynamic
 
 
-def test_dynamics_foundations_scenario_1() -> None:
+def test_unit_system_is_complete_and_derived_from_unit_definitions() -> None:
     units = phx.atomistic.AtomisticUnitSystem.electronvolt_angstrom_dalton_femtosecond()
     assert units.scale.length_unit == ANGSTROM
     assert units.scale.energy_unit == ELECTRONVOLT
@@ -96,11 +96,17 @@ def test_dynamics_foundations_scenario_1() -> None:
     ambiguous["kinetic_to_energy"] = units.kinetic_to_energy
     with pytest.raises(ValueError, match="canonical fields"):
         phx.atomistic.AtomisticUnitSystem.from_dict(ambiguous)
+
+
+def test_scale_rejects_molar_energy_and_reduced_units_are_not_si_convertible() -> None:
     with pytest.raises(ValueError, match="ordinary ENERGY"):
         phx.atomistic.AtomisticScaleContract(ANGSTROM, KILOCALORIE_PER_MOLE)
     reduced = phx.atomistic.AtomisticUnitSystem.reduced()
     with pytest.raises(ValueError, match="reference system"):
         conversion_factor(reduced.scale.length_unit, ANGSTROM)
+
+
+def test_system_identity_is_independent_of_initial_positions() -> None:
     units = phx.atomistic.AtomisticUnitSystem.reduced()
     structure_a = phx.atomistic.AtomicStructure(
         # ty: ignore[invalid-argument-type]

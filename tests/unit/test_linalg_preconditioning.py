@@ -46,7 +46,9 @@ def _coordinate_term(global_space: Any, local_space: Any, row: Any) -> Any:
     )
 
 
-def test_linalg_preconditioning_scenario_1() -> None:
+def test_additive_and_multiplicative_subspace_corrections_match_dense_references() -> (
+    None
+):
     space = la.ArraySpace((2,), dtype=jnp.float64)
     local = la.ArraySpace((1,), dtype=jnp.float64)
     matrix = jnp.asarray([[4.0, 1.0], [1.0, 3.0]])
@@ -127,6 +129,9 @@ def test_linalg_preconditioning_scenario_1() -> None:
         )
     with pytest.raises(ValueError, match="at least one"):
         la.AdditiveSubspaceCorrectionBuilder(())
+
+
+def test_chebyshev_preconditioner_is_fixed_degree_matrix_free_and_jittable() -> None:
     diagonal = jnp.asarray([2.0, 3.0, 5.0])
     operator = la.DiagonalLinearOperator(
         diagonal,

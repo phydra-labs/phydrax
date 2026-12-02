@@ -770,6 +770,60 @@ def _cell_components(
     return tuple(tuple(groups[key]) for key in sorted(groups))
 
 
+def _canonical_cut_complex_faces(
+    connectivity: PolyhedralConnectivity,
+    component_shells: Sequence[tuple[_Face, ...]],
+    inverse_order: np.ndarray,
+    global_vertex: Callable[[_Vertex], int],
+    /,
+) -> tuple[list[tuple[int, int, _Face]], list[int]]:
+    """Pair fragment faces and join each oriented owner to its canonical mesh row."""
+    face_incidents: dict[tuple[tuple[Any, ...], ...], list[tuple[int, _Face]]] = {}
+    for component, shell in enumerate(component_shells):
+        for face in shell:
+            face_incidents.setdefault(_fragment_face_key(face), []).append(
+                (int(inverse_order[component]), face)
+            )
+    face_records: list[tuple[int, int, _Face]] = []
+    for key in sorted(face_incidents, key=repr):
+        incidents = face_incidents[key]
+        if len(incidents) == 1:
+            owner, face = incidents[0]
+            if face.kind == _FACE_INTERNAL:
+                raise ValueError("Unpaired internal face remains in cut complex.")
+            face_records.append((owner, -1, face))
+        elif len(incidents) == 2:
+            (first_owner, first_face), (second_owner, second_face) = incidents
+            if first_owner == second_owner:
+                raise ValueError("One cut component repeats a global face.")
+            if first_owner < second_owner:
+                face_records.append((first_owner, second_owner, first_face))
+            else:
+                face_records.append((second_owner, first_owner, second_face))
+        else:
+            raise ValueError("Cut-complex face has more than two incident components.")
+    face_offsets = np.asarray(connectivity.face_vertex_offsets, dtype=np.int32)
+    face_vertices = np.asarray(connectivity.face_vertex_values, dtype=np.int32)
+    mesh_face_lookup = {
+        tuple(
+            sorted(
+                int(value)
+                for value in face_vertices[
+                    int(face_offsets[index]) : int(face_offsets[index + 1])
+                ]
+            )
+        ): index
+        for index in range(connectivity.face_count)
+    }
+    face_mesh_records = []
+    for _, _, face in face_records:
+        key = tuple(sorted(global_vertex(vertex) for vertex in face.vertices))
+        if key not in mesh_face_lookup:
+            raise RuntimeError("Cut-complex face is absent from its canonical mesh.")
+        face_mesh_records.append(mesh_face_lookup[key])
+    return face_records, face_mesh_records
+
+
 def _finalize_cut_complex(
     plan: MultivaluedCutCellPlan,
     hierarchy: CanonicalPatchHierarchy,
@@ -816,49 +870,9 @@ def _finalize_cut_complex(
         tuple(component_tetrahedra[int(index)]) for index in component_order
     )
 
-    face_incidents: dict[tuple[tuple[Any, ...], ...], list[tuple[int, _Face]]] = {}
-    for component, shell in enumerate(component_shells):
-        for face in shell:
-            face_incidents.setdefault(_fragment_face_key(face), []).append(
-                (int(inverse_order[component]), face)
-            )
-    face_records: list[tuple[int, int, _Face]] = []
-    for key in sorted(face_incidents, key=repr):
-        incidents = face_incidents[key]
-        if len(incidents) == 1:
-            owner, face = incidents[0]
-            if face.kind == _FACE_INTERNAL:
-                raise ValueError("Unpaired internal face remains in cut complex.")
-            face_records.append((owner, -1, face))
-        elif len(incidents) == 2:
-            (first_owner, first_face), (second_owner, second_face) = incidents
-            if first_owner == second_owner:
-                raise ValueError("One cut component repeats a global face.")
-            if first_owner < second_owner:
-                face_records.append((first_owner, second_owner, first_face))
-            else:
-                face_records.append((second_owner, first_owner, second_face))
-        else:
-            raise ValueError("Cut-complex face has more than two incident components.")
-    face_offsets = np.asarray(connectivity.face_vertex_offsets, dtype=np.int32)
-    face_vertices = np.asarray(connectivity.face_vertex_values, dtype=np.int32)
-    mesh_face_lookup = {
-        tuple(
-            sorted(
-                int(value)
-                for value in face_vertices[
-                    int(face_offsets[index]) : int(face_offsets[index + 1])
-                ]
-            )
-        ): index
-        for index in range(connectivity.face_count)
-    }
-    face_mesh_records = []
-    for _, _, face in face_records:
-        key = tuple(sorted(global_vertex(vertex) for vertex in face.vertices))
-        if key not in mesh_face_lookup:
-            raise RuntimeError("Cut-complex face is absent from its canonical mesh.")
-        face_mesh_records.append(mesh_face_lookup[key])
+    face_records, face_mesh_records = _canonical_cut_complex_faces(
+        connectivity, component_shells, inverse_order, global_vertex
+    )
 
     active_component_count = len(component_faces)
     component_capacity = len(leaf_cells) * self.resources.maximum_components_per_cell

@@ -47,10 +47,8 @@ from dataclasses import replace
 from pathlib import Path, PurePath
 from typing import Any
 
-# ty: ignore[unresolved-import]
-from phydrax.interchange._resource import read_bounded_resource, ResourceLimits
-
 from phydrax._external_runtime import ExternalRuntimeError, PinnedExecutable
+from phydrax.interchange import read_bounded_resource, ResourceLimits
 from phydrax.interchange._device_design import DeviceQualificationError, DeviceSource
 from phydrax.interchange.geant4_detector_design import (
     GYMDetectorProfile,

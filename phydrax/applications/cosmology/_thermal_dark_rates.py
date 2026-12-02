@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from enum import IntEnum
+from typing import NamedTuple
 
 import equinox as eqx
 import jax
@@ -149,6 +150,24 @@ class ThermalKernelEvidence(StrictModule, NonTrainableState):
     evidence_id: str = eqx.field(static=True)
 
 
+class _ThermalTableChecks(NamedTuple):
+    species_ids: tuple[str, ...]
+    channel_ids: tuple[str, ...]
+    finite: bool
+    axes_monotone: bool
+    nonnegative_widths: bool
+    nonnegative_spectral: bool
+    nonnegative_rates: bool
+    covariance_symmetric: bool
+    covariance_psd: bool
+    consistent: bool
+    stable: bool
+    entropy_residual: float
+    energy_residual: float
+    minimum_heat_capacity: float
+    qualified: bool
+
+
 class ThermalKernelArtifact(StrictModule, NonTrainableState):
     """Complete thermal tables with units, frame, rights, and provenance.
 
@@ -192,80 +211,14 @@ class ThermalKernelArtifact(StrictModule, NonTrainableState):
     frame_realization_id: str = eqx.field(static=True)
     artifact_id: str = eqx.field(static=True)
 
-    @checked
-    def __init__(
-        self,
-        temperature: ArrayLike,
-        momentum: ArrayLike,
-        frequency: ArrayLike,
-        thermal_masses: ArrayLike,
-        widths: ArrayLike,
-        self_energies: ArrayLike,
-        spectral_functions: ArrayLike,
-        screening_longitudinal: ArrayLike,
-        screening_transverse: ArrayLike,
-        rates: ArrayLike,
-        pressure: ArrayLike,
-        energy_density: ArrayLike,
-        entropy_density: ArrayLike,
-        eos_covariance: ArrayLike,
-        units: RelativisticUnitContract,
-        frame: LocalRelativisticFramePlan,
-        /,
-        *,
+    @staticmethod
+    def _check_represented_tables(
+        arrays: tuple[np.ndarray, ...],
         species_plan_ids: Sequence[str],
         rate_channel_ids: Sequence[str],
-        source_kind: str,
-        source_manifest: ReferenceArtifactManifest | None = None,
-        source_artifact: ScientificArtifactEnvelope | None = None,
-        commercial_use: bool = False,
-        redistribution: bool = False,
-        training_use: bool = False,
-        export: bool = False,
-        thermodynamic_tolerance: float = 5.0e-3,
-        covariance_tolerance: float = 1.0e-12,
-    ) -> None:
-        if (
-            not isinstance(frame, LocalRelativisticFramePlan)
-            or frame.units.contract_id != units.contract_id
-        ):
-            raise ValueError("Thermal kernel frame and unit contract disagree.")
-        if frame.geometry.leading_shape != ():
-            raise ValueError(
-                "Thermal kernel tables require one scalar local-frame realization."
-            )
-        source_kind_ = str(source_kind).strip()
-        if source_kind_ not in ("native-analytic", "external-table"):
-            raise ValueError("source_kind must be 'native-analytic' or 'external-table'.")
-        rights_values = (commercial_use, redistribution, training_use, export)
-        if any(not isinstance(value, bool) for value in rights_values):
-            raise TypeError("Thermal-kernel requested-use flags must be Boolean.")
-        requested = tuple(
-            zip(
-                ("commercial_use", "redistribution", "training_use", "export"),
-                rights_values,
-                strict=True,
-            )
-        )
-        arrays = tuple(
-            np.asarray(value)
-            for value in (
-                temperature,
-                momentum,
-                frequency,
-                thermal_masses,
-                widths,
-                self_energies,
-                spectral_functions,
-                screening_longitudinal,
-                screening_transverse,
-                rates,
-                pressure,
-                energy_density,
-                entropy_density,
-                eos_covariance,
-            )
-        )
+        thermodynamic_tolerance: float,
+        covariance_tolerance: float,
+    ) -> _ThermalTableChecks:
         (
             temperature_,
             momentum_,
@@ -412,53 +365,128 @@ class ThermalKernelArtifact(StrictModule, NonTrainableState):
             and consistent
             and stable
         )
+        return _ThermalTableChecks(
+            species_ids,
+            channel_ids,
+            finite,
+            axes_monotone,
+            nonnegative_widths,
+            nonnegative_spectral,
+            nonnegative_rates,
+            covariance_symmetric,
+            covariance_psd,
+            consistent,
+            stable,
+            entropy_residual,
+            energy_residual,
+            minimum_heat_capacity,
+            qualified,
+        )
+
+    @checked
+    def __init__(
+        self,
+        temperature: ArrayLike,
+        momentum: ArrayLike,
+        frequency: ArrayLike,
+        thermal_masses: ArrayLike,
+        widths: ArrayLike,
+        self_energies: ArrayLike,
+        spectral_functions: ArrayLike,
+        screening_longitudinal: ArrayLike,
+        screening_transverse: ArrayLike,
+        rates: ArrayLike,
+        pressure: ArrayLike,
+        energy_density: ArrayLike,
+        entropy_density: ArrayLike,
+        eos_covariance: ArrayLike,
+        units: RelativisticUnitContract,
+        frame: LocalRelativisticFramePlan,
+        /,
+        *,
+        species_plan_ids: Sequence[str],
+        rate_channel_ids: Sequence[str],
+        source_kind: str,
+        source_manifest: ReferenceArtifactManifest | None = None,
+        source_artifact: ScientificArtifactEnvelope | None = None,
+        commercial_use: bool = False,
+        redistribution: bool = False,
+        training_use: bool = False,
+        export: bool = False,
+        thermodynamic_tolerance: float = 5.0e-3,
+        covariance_tolerance: float = 1.0e-12,
+    ) -> None:
+        if (
+            not isinstance(frame, LocalRelativisticFramePlan)
+            or frame.units.contract_id != units.contract_id
+        ):
+            raise ValueError("Thermal kernel frame and unit contract disagree.")
+        if frame.geometry.leading_shape != ():
+            raise ValueError(
+                "Thermal kernel tables require one scalar local-frame realization."
+            )
+        source_kind_ = str(source_kind).strip()
+        if source_kind_ not in ("native-analytic", "external-table"):
+            raise ValueError("source_kind must be 'native-analytic' or 'external-table'.")
+        rights_values = (commercial_use, redistribution, training_use, export)
+        if any(not isinstance(value, bool) for value in rights_values):
+            raise TypeError("Thermal-kernel requested-use flags must be Boolean.")
+        requested = tuple(
+            zip(
+                ("commercial_use", "redistribution", "training_use", "export"),
+                rights_values,
+                strict=True,
+            )
+        )
+        arrays = tuple(
+            np.asarray(value)
+            for value in (
+                temperature,
+                momentum,
+                frequency,
+                thermal_masses,
+                widths,
+                self_energies,
+                spectral_functions,
+                screening_longitudinal,
+                screening_transverse,
+                rates,
+                pressure,
+                energy_density,
+                entropy_density,
+                eos_covariance,
+            )
+        )
+        (
+            species_ids,
+            channel_ids,
+            finite,
+            axes_monotone,
+            nonnegative_widths,
+            nonnegative_spectral,
+            nonnegative_rates,
+            covariance_symmetric,
+            covariance_psd,
+            consistent,
+            stable,
+            entropy_residual,
+            energy_residual,
+            minimum_heat_capacity,
+            qualified,
+        ) = self._check_represented_tables(
+            arrays,
+            species_plan_ids,
+            rate_channel_ids,
+            thermodynamic_tolerance,
+            covariance_tolerance,
+        )
         payload = thermal_kernel_payload_bytes(
             *arrays,
             species_plan_ids=species_ids,
             rate_channel_ids=channel_ids,
         )
-        if source_kind_ == "external-table":
-            if not isinstance(source_manifest, ReferenceArtifactManifest):
-                raise TypeError(
-                    "External thermal tables require ReferenceArtifactManifest."
-                )
-            if not isinstance(source_artifact, ScientificArtifactEnvelope):
-                raise TypeError(
-                    "External thermal tables require ScientificArtifactEnvelope."
-                )
-            source_manifest.require_rights(**dict(requested))
-            source_manifest.verify_bytes(payload)
-            if (
-                source_artifact.status != "complete"
-                or source_artifact.artifact_kind != "thermal-kernel-tables"
-                or source_artifact.content_digest != source_manifest.checksum
-                or source_artifact.license_id != source_manifest.license_id
-                or source_manifest.manifest_id not in source_artifact.parent_artifact_ids
-            ):
-                raise ValueError(
-                    "Thermal table envelope disagrees with manifest digest, license, or lineage."
-                )
-            differentiation = "external-table-stop-gradient"
-            source_identity = source_artifact.artifact_id
-        else:
-            if source_manifest is not None or source_artifact is not None:
-                raise ValueError(
-                    "Native analytic thermal artifacts cannot claim an external table source."
-                )
-            if any(rights_values):
-                raise ValueError(
-                    "Native analytic thermal artifacts do not accept external requested-use flags."
-                )
-            differentiation = "native-generated-table-stop-gradient"
-            source_identity = "native-analytic"
-        requested_use_id = canonical_fingerprint(
-            {
-                "kind": "thermal-kernel-requested-use",
-                "source": None
-                if source_manifest is None
-                else source_manifest.manifest_id,
-                "rights": dict(requested),
-            }
+        differentiation, source_identity, requested_use_id = self._bind_source(
+            source_kind_, source_manifest, source_artifact, payload, requested
         )
         evidence_id = canonical_fingerprint(
             {
@@ -519,8 +547,8 @@ class ThermalKernelArtifact(StrictModule, NonTrainableState):
         self.source_manifest = source_manifest
         self.source_artifact = source_artifact
         self.evidence = evidence
-        self.species_count = species_count
-        self.rate_count = rates_.shape[0]
+        self.species_count = len(species_ids)
+        self.rate_count = len(channel_ids)
         self.species_plan_ids = species_ids
         self.rate_channel_ids = channel_ids
         self.source_kind = source_kind_
@@ -545,6 +573,59 @@ class ThermalKernelArtifact(StrictModule, NonTrainableState):
                 "rate_channel_ids": list(channel_ids),
             }
         )
+
+    @staticmethod
+    def _bind_source(
+        source_kind: str,
+        source_manifest: ReferenceArtifactManifest | None,
+        source_artifact: ScientificArtifactEnvelope | None,
+        payload: bytes,
+        requested: tuple[tuple[str, bool], ...],
+    ) -> tuple[str, str, str]:
+        if source_kind == "external-table":
+            if not isinstance(source_manifest, ReferenceArtifactManifest):
+                raise TypeError(
+                    "External thermal tables require ReferenceArtifactManifest."
+                )
+            if not isinstance(source_artifact, ScientificArtifactEnvelope):
+                raise TypeError(
+                    "External thermal tables require ScientificArtifactEnvelope."
+                )
+            source_manifest.require_rights(**dict(requested))
+            source_manifest.verify_bytes(payload)
+            if (
+                source_artifact.status != "complete"
+                or source_artifact.artifact_kind != "thermal-kernel-tables"
+                or source_artifact.content_digest != source_manifest.checksum
+                or source_artifact.license_id != source_manifest.license_id
+                or source_manifest.manifest_id not in source_artifact.parent_artifact_ids
+            ):
+                raise ValueError(
+                    "Thermal table envelope disagrees with manifest digest, license, or lineage."
+                )
+            differentiation = "external-table-stop-gradient"
+            source_identity = source_artifact.artifact_id
+        else:
+            if source_manifest is not None or source_artifact is not None:
+                raise ValueError(
+                    "Native analytic thermal artifacts cannot claim an external table source."
+                )
+            if any(value for _, value in requested):
+                raise ValueError(
+                    "Native analytic thermal artifacts do not accept external requested-use flags."
+                )
+            differentiation = "native-generated-table-stop-gradient"
+            source_identity = "native-analytic"
+        requested_use_id = canonical_fingerprint(
+            {
+                "kind": "thermal-kernel-requested-use",
+                "source": None
+                if source_manifest is None
+                else source_manifest.manifest_id,
+                "rights": dict(requested),
+            }
+        )
+        return differentiation, source_identity, requested_use_id
 
 
 class HTLPolarizationEvidence(StrictModule):

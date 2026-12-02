@@ -489,7 +489,6 @@ class InMemoryOperatorCaseSource(OperatorCaseSource):
 
     def case_metadata(self, index: int, /) -> OperatorCaseMetadata:
         batch = self._batch(index)
-        assert self.dataset.provenance is not None
         return OperatorCaseMetadata(
             inputs={
                 name: _input_geometry_only(samples)
@@ -511,7 +510,6 @@ class InMemoryOperatorCaseSource(OperatorCaseSource):
         position = int(index)
         batch = self._batch(position)
         targets = self.dataset.targets.take(position, axis=0)
-        assert self.dataset.provenance is not None
         provenance = self.dataset.provenance[position]
         case_log_weight = float(np.asarray(self.dataset.case_log_weights)[position])
         case_active = bool(np.asarray(self.dataset.case_mask)[position])

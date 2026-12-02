@@ -1538,84 +1538,7 @@ def _decode_output(
             raise ValueError("Monodromy result identity or loop inventory mismatch.")
         return evidence
     if operation is HomotopyGeometryOperation.IMAGE_DEGREE:
-        _strict_fields(
-            value,
-            {
-                "source_system_id",
-                "map_id",
-                "source_dimension",
-                "image_dimension",
-                "source_slice_matrix",
-                "source_slice_offset",
-                "image_slice_matrix",
-                "image_slice_offset",
-                "source_points",
-                "image_points",
-                "residual_norms",
-                "image_degree",
-            },
-            "image-degree result",
-        )
-        payload = request.payload
-        source_slice_matrix = _complex_array(
-            value["source_slice_matrix"], "source_slice_matrix", 2
-        )
-        source_slice_offset = _complex_array(
-            value["source_slice_offset"], "source_slice_offset", 1
-        )
-        image_slice_matrix = _complex_array(
-            value["image_slice_matrix"], "image_slice_matrix", 2
-        )
-        image_slice_offset = _complex_array(
-            value["image_slice_offset"], "image_slice_offset", 1
-        )
-        source_points = _complex_array(value["source_points"], "source_points", 2)
-        image_points = _complex_array(value["image_points"], "image_points", 2)
-        residuals = _real_array(value["residual_norms"], "residual_norms", 1)
-        map_values = _evaluate_map_payload(payload, source_points)
-        source_residuals = _maximum_residuals(request.system, source_points)
-        graph_residuals = np.max(np.abs(image_points - map_values), axis=1, initial=0.0)
-        source_slice_residuals = np.max(
-            np.abs(source_points @ source_slice_matrix.T + source_slice_offset),
-            axis=1,
-            initial=0.0,
-        )
-        image_slice_residuals = np.max(
-            np.abs(image_points @ image_slice_matrix.T + image_slice_offset),
-            axis=1,
-            initial=0.0,
-        )
-        observed_residuals = np.maximum.reduce(
-            (
-                source_residuals,
-                graph_residuals,
-                source_slice_residuals,
-                image_slice_residuals,
-            )
-        )
-        _require_residual_match(residuals, observed_residuals, "Pseudo-witness")
-        pseudo = PseudoWitnessSet(
-            str(value["source_system_id"]),
-            str(value["map_id"]),
-            value["source_dimension"],
-            value["image_dimension"],
-            source_slice_matrix,
-            source_slice_offset,
-            image_slice_matrix,
-            image_slice_offset,
-            source_points,
-            image_points,
-            residuals,
-            image_degree=value["image_degree"],
-        )
-        if (
-            pseudo.source_system_id != request.system_id
-            or pseudo.map_id != payload["map_id"]
-            or pseudo.source_dimension != payload["source_dimension"]
-            or pseudo.image_dimension != payload["image_dimension"]
-        ):
-            raise ValueError("Pseudo-witness result identity or dimensions mismatch.")
-        return pseudo
+        return _decode_image_degree(request, value)
     _strict_fields(
         value,
         {
@@ -1660,6 +1583,89 @@ def _decode_output(
             "Membership result query, tolerance, or witness identity mismatch."
         )
     return evidence
+
+
+def _decode_image_degree(
+    request: HomotopyGeometryRequest, value: Mapping[str, Any], /
+) -> PseudoWitnessSet:
+    _strict_fields(
+        value,
+        {
+            "source_system_id",
+            "map_id",
+            "source_dimension",
+            "image_dimension",
+            "source_slice_matrix",
+            "source_slice_offset",
+            "image_slice_matrix",
+            "image_slice_offset",
+            "source_points",
+            "image_points",
+            "residual_norms",
+            "image_degree",
+        },
+        "image-degree result",
+    )
+    payload = request.payload
+    source_slice_matrix = _complex_array(
+        value["source_slice_matrix"], "source_slice_matrix", 2
+    )
+    source_slice_offset = _complex_array(
+        value["source_slice_offset"], "source_slice_offset", 1
+    )
+    image_slice_matrix = _complex_array(
+        value["image_slice_matrix"], "image_slice_matrix", 2
+    )
+    image_slice_offset = _complex_array(
+        value["image_slice_offset"], "image_slice_offset", 1
+    )
+    source_points = _complex_array(value["source_points"], "source_points", 2)
+    image_points = _complex_array(value["image_points"], "image_points", 2)
+    residuals = _real_array(value["residual_norms"], "residual_norms", 1)
+    map_values = _evaluate_map_payload(payload, source_points)
+    source_residuals = _maximum_residuals(request.system, source_points)
+    graph_residuals = np.max(np.abs(image_points - map_values), axis=1, initial=0.0)
+    source_slice_residuals = np.max(
+        np.abs(source_points @ source_slice_matrix.T + source_slice_offset),
+        axis=1,
+        initial=0.0,
+    )
+    image_slice_residuals = np.max(
+        np.abs(image_points @ image_slice_matrix.T + image_slice_offset),
+        axis=1,
+        initial=0.0,
+    )
+    observed_residuals = np.maximum.reduce(
+        (
+            source_residuals,
+            graph_residuals,
+            source_slice_residuals,
+            image_slice_residuals,
+        )
+    )
+    _require_residual_match(residuals, observed_residuals, "Pseudo-witness")
+    pseudo = PseudoWitnessSet(
+        str(value["source_system_id"]),
+        str(value["map_id"]),
+        value["source_dimension"],
+        value["image_dimension"],
+        source_slice_matrix,
+        source_slice_offset,
+        image_slice_matrix,
+        image_slice_offset,
+        source_points,
+        image_points,
+        residuals,
+        image_degree=value["image_degree"],
+    )
+    if (
+        pseudo.source_system_id != request.system_id
+        or pseudo.map_id != payload["map_id"]
+        or pseudo.source_dimension != payload["source_dimension"]
+        or pseudo.image_dimension != payload["image_dimension"]
+    ):
+        raise ValueError("Pseudo-witness result identity or dimensions mismatch.")
+    return pseudo
 
 
 def _validate_path_targets(
@@ -1707,18 +1713,14 @@ def _validate_path_targets(
     allowed_by_batch: dict[str, set[int]] = {}
     for path in request.paths:
         allowed_by_batch.setdefault(path.batch_id, set()).add(path.source_index)
-    if any(
-        record.target_index is None
-        or record.target_index not in allowed_by_batch[record.batch_id]
-        for record in successful
-    ):
-        raise ValueError(
-            "Successful transport path target index is absent from its batch inventory."
-        )
     successful_by_batch: dict[str, list[int]] = {}
     for record in successful:
-        assert record.target_index is not None
-        successful_by_batch.setdefault(record.batch_id, []).append(record.target_index)
+        target = record.target_index
+        if target is None or target not in allowed_by_batch[record.batch_id]:
+            raise ValueError(
+                "Successful transport path target index is absent from its batch inventory."
+            )
+        successful_by_batch.setdefault(record.batch_id, []).append(target)
     if any(len(values) != len(set(values)) for values in successful_by_batch.values()):
         raise ValueError("Successful path targets must be unique within each batch.")
 

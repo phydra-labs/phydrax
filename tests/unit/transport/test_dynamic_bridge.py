@@ -56,7 +56,7 @@ def _problem(initial: Any, terminal: Any, matrix: Any, *, times: Any = (0.0, 1.0
     )
 
 
-def test_dynamic_bridge_scenario_1() -> None:
+def test_reference_equal_endpoints_preserve_stationary_reference() -> None:
     matrix = jnp.asarray([[0.75, 0.25], [0.25, 0.75]])
     problem = _problem([0.5, 0.5], [0.5, 0.5], matrix)
     result = phx.transport.dynamic.solve_schrodinger_bridge(problem)
@@ -66,6 +66,9 @@ def test_dynamic_bridge_scenario_1() -> None:
     assert result.provenance.reference_process == "finite-reference"
     assert jnp.allclose(result.controlled_transition_probabilities[0], matrix)
     assert jnp.allclose(result.marginal_probabilities, 0.5)
+
+
+def test_analytic_two_state_bridge_matches_cross_ratio_solution() -> None:
     matrix = jnp.asarray([[0.75, 0.25], [0.25, 0.75]])
     problem = _problem([0.5, 0.5], [0.75, 0.25], matrix)
     solver = phx.transport.dynamic.SchrodingerBridgeSolver(
@@ -93,6 +96,9 @@ def test_dynamic_bridge_scenario_1() -> None:
         )
     )
     assert jnp.allclose(result.diagnostics.path_kl, explicit_kl, atol=1e-10)
+
+
+def test_deterministic_feasible_and_infeasible_support_are_explicit() -> None:
     identity = jnp.eye(2)
     feasible = phx.transport.dynamic.solve_schrodinger_bridge(
         _problem([1.0, 0.0], [1.0, 0.0], identity)
@@ -112,7 +118,7 @@ def test_dynamic_bridge_scenario_1() -> None:
         phx.transport.dynamic.BridgeInferenceAdapter(infeasible)
 
 
-def test_dynamic_bridge_scenario_2() -> None:
+def test_dynamic_schrodinger_bridge_matches_endpoint_marginals() -> None:
     flip = jnp.asarray([[0.0, 1.0], [1.0, 0.0]])
     problem = _problem([1.0, 0.0], [0.0, 1.0], flip)
     result = phx.transport.dynamic.solve_schrodinger_bridge(problem)
@@ -131,6 +137,9 @@ def test_dynamic_bridge_scenario_2() -> None:
     ]:
         with pytest.raises(ValueError, match="times"):
             _problem([0.5, 0.5], [0.5, 0.5], jnp.eye(2), times=times)
+
+
+def test_dynamic_bridge_rejects_transition_without_compatible_conditioning() -> None:
     sampler_only = phx.stochastic.CallableTransitionKernel(
         lambda key, state, _t0, _t1, _context: state,
         state_shape=(),
@@ -146,12 +155,14 @@ def test_dynamic_bridge_scenario_2() -> None:
             CONTEXT,
         )
 
+
+def test_dynamic_bridge_rejects_unnormalized_endpoint_measure() -> None:
     problem = _problem([0.5, 0.5], [0.5, 0.5], [[0.6, 0.6], [0.4, 0.4]])
     with pytest.raises(Exception, match="not normalized"):
         phx.transport.dynamic.solve_schrodinger_bridge(problem)
 
 
-def test_dynamic_bridge_scenario_3() -> None:
+def test_endpoint_recovery_normalization_and_controlled_kernel_density() -> None:
     matrix = jnp.asarray([[0.8, 0.2], [0.3, 0.7]])
     problem = _problem([0.2, 0.8], [0.65, 0.35], matrix, times=(0.0, 0.5, 1.0))
     result = phx.transport.dynamic.solve_schrodinger_bridge(problem)
@@ -173,6 +184,9 @@ def test_dynamic_bridge_scenario_3() -> None:
         )
     )
     assert jnp.allclose(jnp.sum(density), 1.0)
+
+
+def test_sampling_replay_prefix_stability_and_empirical_marginals() -> None:
     problem = _problem(
         [0.7, 0.3],
         [0.25, 0.75],
@@ -191,6 +205,9 @@ def test_dynamic_bridge_scenario_3() -> None:
     paths = result.sample_paths(jr.key(8), sample_shape=(64,))
     assert paths.shape == (64, 3)
     assert jnp.all(jnp.isfinite(result.path_log_prob(paths)))
+
+
+def test_named_cases_are_solved_independently_without_cross_case_mass() -> None:
     states = jnp.asarray([0.0, 1.0])
     initial = phx.integration.discrete(
         states,
@@ -311,7 +328,7 @@ def test_physical_mass_mask_and_vector_event_shape_are_preserved() -> None:
     assert result.provenance.time_grid == "physical-bridge-grid"
 
 
-def test_dynamic_bridge_scenario_4() -> None:
+def test_normalized_density_endpoint_has_unit_physical_mass() -> None:
     states = jnp.asarray([0.0, 1.0])
     base = phx.integration.discrete(
         states,
@@ -332,6 +349,9 @@ def test_dynamic_bridge_scenario_4() -> None:
     assert jnp.allclose(problem.initial.mass, 1.0)
     assert jnp.allclose(problem.terminal.mass, 1.0)
     assert jnp.allclose(problem.mass, 1.0)
+
+
+def test_dynamic_transport_public_catalog_is_intentional_and_complete() -> None:
     expected = {
         "BridgeInferenceAdapter",
         "BridgePathLawDiagnostics",

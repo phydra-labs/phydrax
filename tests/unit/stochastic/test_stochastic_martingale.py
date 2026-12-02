@@ -23,7 +23,7 @@ def _deterministic_trajectory() -> Any:
     )
 
 
-def test_stochastic_martingale_scenario_1() -> None:
+def test_martingale_increments_match_exact_compensator_and_stop() -> None:
     trajectory = _deterministic_trajectory()
     problem = phx.stochastic.MartingaleProblem(
         lambda state: state,
@@ -44,6 +44,9 @@ def test_stochastic_martingale_scenario_1() -> None:
     assert jnp.array_equal(stopped.interval_valid[:, :2], jnp.ones((3, 2), bool))
     assert not jnp.any(stopped.interval_valid[:, 2:])
     assert jnp.allclose(phx.stochastic.predictable_bracket_increments(residuals), 0.0)
+
+
+def test_martingale_formulation_checks_spde_solution_concept() -> None:
     trajectory = _deterministic_trajectory()
     trajectory = phx.stochastic.StochasticTrajectory(
         trajectory.times,
@@ -62,6 +65,9 @@ def test_stochastic_martingale_scenario_1() -> None:
 
     with pytest.raises(ValueError, match="do not support"):
         phx.stochastic.martingale_increments(trajectory, problem)
+
+
+def test_quadratic_covariation_and_moment_loss_preserve_event_shape() -> None:
     trajectory = _deterministic_trajectory()
     problem = phx.stochastic.MartingaleProblem(
         lambda state: jnp.concatenate((state, state**2)),

@@ -62,7 +62,11 @@ struct TetQualityRequest {
   bool absolute_size_limit = false;
   // Cosine of the largest allowed interior dihedral; -1 disables the cap.
   double upper_angle_cosine = -1.0;
+  std::uint64_t max_ring_workspace_bytes = 64ULL << 20;
+  std::uint64_t* required_ring_workspace_bytes = nullptr;
 };
+// Logical peak for initially empty reconnection scratch; false denotes index overflow.
+bool edge_ring_workspace_bytes(std::size_t valence, std::uint64_t& bytes);
 // Assess current cells without changing the mesh or its stored unmet records.
 std::int32_t evaluate_mesh_quality(const TetMesh& mesh, const TetQualityRequest& request,
                                    std::vector<TetUnmetRecord>& records,

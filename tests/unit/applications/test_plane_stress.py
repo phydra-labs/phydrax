@@ -50,7 +50,7 @@ def _jacobian_constraint(deformation: Any) -> Any:
     return jnp.linalg.det(deformation) - 1.0
 
 
-def test_plane_stress_scenario_1() -> None:
+def test_plane_stress_root_implicit_derivative_and_schur_tangent() -> None:
     plan = BlockDiagonalPlaneStressReductionPlan()
     law = _law()
     deformation = jnp.asarray([[1.12, 0.06], [0.02, 0.93]])
@@ -79,6 +79,9 @@ def test_plane_stress_scenario_1() -> None:
         rtol=3.0e-7,
         atol=3.0e-8,
     )
+
+
+def test_plane_stress_batches_and_reports_bracket_and_input_failures() -> None:
     law = _law()
     plan = BlockDiagonalPlaneStressReductionPlan()
     batch = jnp.asarray(
@@ -107,6 +110,9 @@ def test_plane_stress_scenario_1() -> None:
     assert not bool(invalid.successful)
     assert invalid.failure == int(PlaneStressFailure.INVALID_INPUT)
     assert not bool(jnp.isfinite(invalid.reference_energy_density))
+
+
+def test_plane_stress_fe_form_compiles_at_identity() -> None:
     vertices = jnp.asarray([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
     cells = jnp.asarray([[0, 1, 3], [1, 2, 3]], dtype=jnp.int32)
     mesh = phx.discretization.CellMesh.from_triangles(vertices, cells)
@@ -124,6 +130,9 @@ def test_plane_stress_scenario_1() -> None:
 
     for leaf in jax.tree.leaves(residual):
         np.testing.assert_allclose(leaf, 0.0, atol=2.0e-10)
+
+
+def test_reference_thickness_scales_areal_response_but_not_closure_root() -> None:
     plan = BlockDiagonalPlaneStressReductionPlan()
     law = _law()
     deformation = jnp.asarray([[1.08, 0.04], [0.01, 0.96]])
@@ -145,6 +154,9 @@ def test_plane_stress_scenario_1() -> None:
         thick.kinematics.current_thickness,
         2.75 * unit.kinematics.current_thickness,
     )
+
+
+def test_mpm_reduction_matches_pointwise_energy_stress_root_and_tangent() -> None:
     law = _law()
     plan = BlockDiagonalPlaneStressReductionPlan()
     deformation = jnp.asarray([[[1.12, 0.06], [0.02, 0.93]]])

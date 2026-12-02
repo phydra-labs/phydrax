@@ -8,11 +8,13 @@ from abc import abstractmethod
 from collections.abc import Callable, Mapping
 from typing import Any, Literal, Protocol, TYPE_CHECKING, TypeAlias
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
 import jax.tree_util as jtu
 from jax import Array
+from jax.core import Tracer
 
 import phydrax.axes as cx
 from phydrax.domain import GridBatch, GridSampling, PointBatch, PointSampling
@@ -21,6 +23,7 @@ from ..._doc import DOC_KEY0
 from ..._frozendict import frozendict
 from ..._sampling import DesignLike, resolve_design, UnitDesign
 from ..._strict import StrictModule
+from ..._validation import finite_real_scalar, positive_finite_float
 from ...typing import parse, PRNGKey
 
 
@@ -62,6 +65,27 @@ def _point_sampling(constraint: PointwiseSamplingTerm, /) -> PointSampling:
     return sampling
 
 
+def _admit_scores(data: Array, /) -> Array:
+    invalid = jnp.any(~jnp.isfinite(data) | (data < 0.0))
+    message = "Active collocation scores must be finite and nonnegative."
+    if isinstance(data, Tracer):
+        return eqx.error_if(data, invalid, message)
+    if bool(invalid):
+        raise ValueError(message)
+    return data
+
+
+def _shifted_log_signal(
+    scores: Array, exponent: Array, epsilon: Array, /
+) -> tuple[Array, Array]:
+    values = _admit_scores(scores)
+    log_value = jnp.logaddexp(jnp.log(values), jnp.log(epsilon))
+    maximum = jnp.max(log_value)
+    # Shift BEFORE exponentiation: even an enormous finite exponent leaves
+    # the maximizing lane at zero, rather than collapsing unrelated winners.
+    return (log_value - maximum) * exponent, maximum * exponent
+
+
 @jax.jit
 def _normalized_importance(
     scores: Array,
@@ -75,19 +99,7 @@ def _normalized_importance(
     """Normalize nonnegative residual scores with a uniform ESS guard."""
     values = jnp.asarray(scores, dtype=jnp.float64)
     count = values.shape[0]
-    values = jnp.nan_to_num(
-        values,
-        nan=0.0,
-        posinf=jnp.finfo(values.dtype).max,
-        neginf=0.0,
-    )
-    log_signal = exponent * jnp.log(jnp.maximum(values, 0.0) + epsilon)
-    log_signal = jnp.nan_to_num(
-        log_signal,
-        nan=0.0,
-        posinf=jnp.finfo(values.dtype).max,
-        neginf=-jnp.finfo(values.dtype).max,
-    )
+    log_signal, _ = _shifted_log_signal(values, exponent, epsilon)
     signal_probability = jax.nn.softmax(log_signal)
     uniform_probability = jnp.asarray(1.0 / count, dtype=values.dtype)
     signal_concentration = jnp.sum(signal_probability * signal_probability)
@@ -270,7 +282,9 @@ class CollocationPolicy(AbstractCollocationPolicy):
             raise ValueError("refresh_every must be positive.")
         if int(candidate_multiplier) <= 0:
             raise ValueError("candidate_multiplier must be positive.")
-        if float(exponent) < 0.0 or float(uniform_floor) < 0.0:
+        exponent = finite_real_scalar(exponent, "exponent")
+        uniform_floor = finite_real_scalar(uniform_floor, "uniform_floor")
+        if exponent < 0.0 or uniform_floor < 0.0:
             raise ValueError("exponent and uniform_floor must be non-negative.")
         if not 0.0 <= float(min_replace_fraction) <= 1.0:
             raise ValueError("min_replace_fraction must lie in [0, 1].")
@@ -280,8 +294,7 @@ class CollocationPolicy(AbstractCollocationPolicy):
             raise ValueError("initial_active_fraction must lie in (0, 1].")
         if not 0.0 < float(refinement_fraction) <= 1.0:
             raise ValueError("refinement_fraction must lie in (0, 1].")
-        if float(epsilon) <= 0.0:
-            raise ValueError("epsilon must be positive.")
+        epsilon = positive_finite_float(epsilon, "epsilon")
         self.algorithm = algorithm
         self.refresh_every = int(refresh_every)
         self.sampler = resolve_design(sampler)
@@ -395,13 +408,7 @@ class CollocationPolicy(AbstractCollocationPolicy):
         axis, n = _single_axis_and_size(batch)
         _validate_axis_field(score, axis=axis, size=n, name="pointwise score")
         data = jax.lax.stop_gradient(jnp.asarray(score.data, dtype=jnp.float64))
-        data = jnp.nan_to_num(
-            data,
-            nan=0.0,
-            posinf=jnp.finfo(data.dtype).max,
-            neginf=0.0,
-        )
-        return cx.AxisArray(jnp.maximum(data, 0.0), dims=score.dims)
+        return cx.AxisArray(_admit_scores(data), axes=score.layout)
 
     def _refresh_r3(
         self,
@@ -491,11 +498,17 @@ class CollocationPolicy(AbstractCollocationPolicy):
             key=jr.fold_in(key, 2),
         )
         score_data = jnp.asarray(scores.data, dtype=jnp.float64)
-        powered = jnp.power(score_data + self.epsilon, self.exponent)
-        density = (
-            powered / jnp.maximum(jnp.mean(powered), self.epsilon) + self.uniform_floor
+        centered, peak = _shifted_log_signal(score_data, self.exponent, self.epsilon)
+        log_mean = jax.scipy.special.logsumexp(centered) - jnp.log(
+            jnp.asarray(candidate_n, dtype=score_data.dtype)
         )
-        probabilities = density / jnp.sum(density)
+        log_scale = jnp.minimum(-log_mean, peak - jnp.log(self.epsilon))
+        logits = jnp.where(
+            self.uniform_floor > 0.0,
+            jnp.logaddexp(centered + log_scale, jnp.log(self.uniform_floor)),
+            centered,
+        )
+        probabilities = jax.nn.softmax(logits)
         idx = jr.choice(
             jr.fold_in(key, 3),
             candidate_n,

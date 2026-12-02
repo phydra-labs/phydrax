@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -102,6 +103,25 @@ def run_incompressible_spectral_benchmark(
     method = phx.discretization.PseudospectralMethodPlan(
         dealiasing=phx.discretization.PaddingDealiasingPlan(2)
     )
+    periodic_record, periodic_finite = _measure_periodic_spectral_route(
+        count, method, repeat_count
+    )
+    channel_record, channel_finite, channel_successful = _measure_channel_stokes_route(
+        nx, ny, nz, method
+    )
+    finite = periodic_finite and channel_finite
+    return IncompressibleSpectralBenchmarkRecord(
+        kind="incompressible-spectral-smoke-performance",
+        periodic=periodic_record(),
+        channel=channel_record(),
+        finite=finite,
+        smoke_successful=finite and channel_successful,
+    )
+
+
+def _measure_periodic_spectral_route(
+    count: int, method: phx.discretization.PseudospectralMethodPlan, repeat_count: int
+) -> tuple[Callable[[], dict[str, Any]], bool]:
     periodic_space = phx.discretization.TensorSpectralPlan(
         (
             phx.discretization.FourierBasisPlan(count),
@@ -148,6 +168,41 @@ def run_incompressible_spectral_benchmark(
         & jnp.isfinite(periodic_diagnostics.energy_balance_defect)
     )
 
+    def record() -> dict[str, Any]:
+        return {
+            "route": periodic.resolved_method,
+            "problem_id": periodic_problem.problem_id,
+            "discretization_plan_id": periodic_space.plan_id,
+            "discretization_prepared_id": periodic_space.prepared_id,
+            "method_id": method.method_id,
+            "method_prepared_id": periodic.spatial_method.prepared_id,
+            "projector_id": periodic.projector.projector_id,
+            "compilation_id": periodic.compilation_id,
+            "execution": _execution_record(periodic_state),
+            "storage": storage,
+            "raw_invariants": {
+                "divergence_norm": float(periodic_divergence),
+                "advective_energy_rate": float(
+                    periodic_diagnostics.advective_energy_rate
+                ),
+                "energy_balance_defect": float(
+                    periodic_diagnostics.energy_balance_defect
+                ),
+                "finite": periodic_finite,
+            },
+            "informational_timings_ms": {
+                "first_jit": float(first_jit),
+                "steady_mean": float(steady),
+                "repeats": repeat_count,
+            },
+        }
+
+    return record, periodic_finite
+
+
+def _measure_channel_stokes_route(
+    nx: int, ny: int, nz: int, method: phx.discretization.PseudospectralMethodPlan
+) -> tuple[Callable[[], dict[str, Any]], bool, bool]:
     channel_space = phx.discretization.TensorSpectralPlan(
         (
             phx.discretization.FourierBasisPlan(nx),
@@ -227,71 +282,43 @@ def run_incompressible_spectral_benchmark(
         prescribed_result.successful & flux_result.successful & sbdf.successful
     )
 
-    periodic_record = {
-        "route": periodic.resolved_method,
-        "problem_id": periodic_problem.problem_id,
-        "discretization_plan_id": periodic_space.plan_id,
-        "discretization_prepared_id": periodic_space.prepared_id,
-        "method_id": method.method_id,
-        "method_prepared_id": periodic.spatial_method.prepared_id,
-        "projector_id": periodic.projector.projector_id,
-        "compilation_id": periodic.compilation_id,
-        "execution": _execution_record(periodic_state),
-        "storage": storage,
-        "raw_invariants": {
-            "divergence_norm": float(periodic_divergence),
-            "advective_energy_rate": float(periodic_diagnostics.advective_energy_rate),
-            "energy_balance_defect": float(periodic_diagnostics.energy_balance_defect),
-            "finite": periodic_finite,
-        },
-        "informational_timings_ms": {
-            "first_jit": float(first_jit),
-            "steady_mean": float(steady),
-            "repeats": repeat_count,
-        },
-    }
-    channel_report = prescribed.report
-    channel_record = {
-        "route": prescribed_plan.route,
-        "problem_id": channel_problem.problem_id,
-        "discretization_plan_id": channel_space.plan_id,
-        "discretization_prepared_id": channel_space.prepared_id,
-        "method_id": method.method_id,
-        "method_prepared_id": channel.spatial_method.prepared_id,
-        "stokes_plan_id": prescribed_plan.plan_id,
-        "stokes_prepared_id": prescribed.prepared_id,
-        "preparation_report_id": channel_report.report_id,
-        "compilation_id": channel.compilation_id,
-        "execution": _execution_record(couette_modal),
-        "resources": _channel_resource_record(channel_report),
-        "raw_invariants": {
-            "couette_maximum_error": float(couette_error),
-            "fixed_flux_error": float(flux_error),
-            "divergence_norm": float(prescribed_result.diagnostics.divergence_norm),
-            "momentum_constraint_residual": float(
-                prescribed_result.diagnostics.momentum_constraint_residual
-            ),
-            "wall_residual": float(prescribed_result.diagnostics.wall_residual),
-            "pressure_gauge_residual": float(
-                prescribed_result.diagnostics.pressure_gauge_residual
-            ),
-            "sbdf2_state_error": float(sbdf_error),
-            "finite": channel_finite,
-            "solver_successful": channel_successful,
-        },
-        "informational_timings_ms": {
-            "prepare": float(channel_prepare),
-            "solve": float(channel_solve),
-        },
-    }
-    finite = periodic_finite and channel_finite
-    return IncompressibleSpectralBenchmarkRecord(
-        kind="incompressible-spectral-smoke-performance",
-        periodic=periodic_record,
-        channel=channel_record,
-        finite=finite,
-        smoke_successful=finite and channel_successful,
-    )
+    def record() -> dict[str, Any]:
+        channel_report = prescribed.report
+        return {
+            "route": prescribed_plan.route,
+            "problem_id": channel_problem.problem_id,
+            "discretization_plan_id": channel_space.plan_id,
+            "discretization_prepared_id": channel_space.prepared_id,
+            "method_id": method.method_id,
+            "method_prepared_id": channel.spatial_method.prepared_id,
+            "stokes_plan_id": prescribed_plan.plan_id,
+            "stokes_prepared_id": prescribed.prepared_id,
+            "preparation_report_id": channel_report.report_id,
+            "compilation_id": channel.compilation_id,
+            "execution": _execution_record(couette_modal),
+            "resources": _channel_resource_record(channel_report),
+            "raw_invariants": {
+                "couette_maximum_error": float(couette_error),
+                "fixed_flux_error": float(flux_error),
+                "divergence_norm": float(prescribed_result.diagnostics.divergence_norm),
+                "momentum_constraint_residual": float(
+                    prescribed_result.diagnostics.momentum_constraint_residual
+                ),
+                "wall_residual": float(prescribed_result.diagnostics.wall_residual),
+                "pressure_gauge_residual": float(
+                    prescribed_result.diagnostics.pressure_gauge_residual
+                ),
+                "sbdf2_state_error": float(sbdf_error),
+                "finite": channel_finite,
+                "solver_successful": channel_successful,
+            },
+            "informational_timings_ms": {
+                "prepare": float(channel_prepare),
+                "solve": float(channel_solve),
+            },
+        }
+
+    return record, channel_finite, channel_successful
 
 
 def packed_dns_storage_metrics(

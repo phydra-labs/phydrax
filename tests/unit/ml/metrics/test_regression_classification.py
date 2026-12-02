@@ -337,7 +337,7 @@ def test_classification_contracts() -> None:
     assert jnp.all(jnp.isfinite(compiled_loss))
 
 
-def test_regression_classification_scenario_1() -> None:
+def test_hard_and_smooth_classification_semantics_are_distinct() -> None:
     target = jnp.array([0, 1, 1])
     probability = jnp.array([[0.8, 0.2], [0.3, 0.7], [0.4, 0.6]])
     hard = metrics.accuracy_score(target, jnp.argmax(probability, axis=-1))
@@ -359,6 +359,9 @@ def test_regression_classification_scenario_1() -> None:
     assert jnp.allclose(hard_gradient, 0.0)
     assert jnp.any(jnp.abs(smooth_gradient) > 0.0)
     assert jnp.all(jnp.isfinite(smooth_gradient))
+
+
+def test_smooth_classification_catalog_matches_expected_count_wrappers() -> None:
     target = jnp.array([0, 1, 1])
     probability = jnp.array([[0.8, 0.2], [0.3, 0.7], [0.4, 0.6]])
 

@@ -33,7 +33,7 @@ type _ScipyBoundary = (
 )
 
 
-def test_piecewise_scenario_1() -> None:
+def test_piecewise_linear_interpolation_preserves_value_and_axis_support() -> None:
     public = linear_interpolate(
         jnp.asarray([0.0, 1.0]),
         jnp.asarray([2.0, 4.0]),
@@ -154,6 +154,9 @@ def test_piecewise_scenario_1() -> None:
     assert jnp.allclose(strict.values, -7.0)
     assert jnp.array_equal(renormalized.support, jnp.asarray([True, True]))
     assert jnp.allclose(renormalized.values, jnp.asarray([0.0, 8.0]))
+
+
+def test_nearest_interpolation_respects_tie_policy() -> None:
     nodes = jnp.asarray([0.0, 1.0, 2.0, 3.0])
     values = jnp.arange(4.0)
     query = jnp.asarray([0.5, 1.5, -1.0, 4.0])
@@ -168,6 +171,9 @@ def test_piecewise_scenario_1() -> None:
     assert jnp.allclose(lower.values, jnp.asarray([0.0, 1.0, -1.0, -1.0]))
     assert jnp.array_equal(lower.support, jnp.asarray([True, True, False, False]))
     assert jnp.allclose(round_even.values, jnp.asarray([0.0, 2.0, 0.0, 3.0]))
+
+
+def test_hermite_and_linear_interpolation_handle_local_segments() -> None:
     nodes = jnp.asarray([0.0, 1.0, 2.0])
     values = nodes**2
     invalid_orders: tuple[object, ...] = (True, 1.5, "1")
@@ -197,13 +203,16 @@ def test_piecewise_scenario_1() -> None:
         linear_interpolate(nodes, matrix, 0.5, axis=2)
 
 
-def test_piecewise_scenario_2() -> None:
+def test_local_cubic_slopes_use_one_sided_and_secant_average_rules() -> None:
     nodes = jnp.asarray([0.0, 1.0, 3.0, 6.0])
     values = jnp.asarray([0.0, 2.0, 8.0, 20.0])
 
     slopes = local_cubic_slopes(nodes, values)
 
     assert jnp.allclose(slopes, jnp.asarray([2.0, 2.5, 3.5, 4.0]))
+
+
+def test_cubic_hermite_value_and_derivatives_match_interior_quadratic() -> None:
     nodes = jnp.asarray([0.0, 1.0, 2.0, 3.0])
     values = nodes**2
     query = jnp.asarray([1.25, 1.5, 1.75])
@@ -219,6 +228,9 @@ def test_piecewise_scenario_2() -> None:
         jax.jacfwd(lambda q: cubic_hermite_interpolate(nodes, values, q).values)(query),
         jnp.diag(2.0 * query),
     )
+
+
+def test_single_node_piecewise_methods_are_constant_and_complex_safe() -> None:
     nodes = jnp.asarray([2.0])
     values = jnp.asarray([[1.0 + 2.0j, 3.0 - 4.0j]])
     query = jnp.asarray([-1.0, 2.0, 5.0])

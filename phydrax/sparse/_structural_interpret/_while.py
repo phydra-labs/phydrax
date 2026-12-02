@@ -52,7 +52,8 @@ def _prop_while(
     n_carry = len(eqn.outvars)
     body_consts = eqn.invars[cond_nconsts : cond_nconsts + body_nconsts]
     carry_init = eqn.invars[body_nconsts + cond_nconsts :]
-    assert len(carry_init) == n_carry
+    if len(carry_init) != n_carry:
+        raise ValueError("While equation carry input and output counts must agree.")
 
     # One scope for this loop (see ``_nested_scope``); only body consts are
     # loop invariant, so carry is never forwarded as a known value.

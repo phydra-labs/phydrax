@@ -1207,8 +1207,10 @@ class ArrayDiscreteSystemPlant(AbstractDiscretePlant):
                     flat_parameters if self.uses_parameters else None,
                 )
             else:
-                assert commands is not None
-                assert self.system.input_layout is not None
+                if commands is None or self.system.input_layout is None:
+                    raise RuntimeError(
+                        "A controlled plant requires validated commands and layout."
+                    )
                 command_axes = 0 if self.control_schema.case_ndim else None
                 flat_commands = (
                     jnp.reshape(

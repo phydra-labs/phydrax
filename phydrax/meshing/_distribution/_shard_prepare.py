@@ -6,8 +6,9 @@
 
 from __future__ import annotations
 
+from fractions import Fraction
 from math import prod
-from typing import Any, final, TYPE_CHECKING
+from typing import Any, final, NamedTuple, TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -45,8 +46,10 @@ from ._shard_geometry import (
 
 
 if TYPE_CHECKING:
+    from ...discretization.fem._reference import FiniteElementSpec
     from ...graph._distributed_partition import DistributedGraphPartitionResult
     from ...lifecycle import (
+        Composition,
         CompositionEntry,
         CompositionRole,
         CompositionTransport,
@@ -181,6 +184,74 @@ def _partition_owner_local_periodic_candidate(
     return result
 
 
+def _validate_keyed_owner_buckets(
+    target_owners: dict[tuple[int, ...], int],
+    source_queries: dict[tuple[int, ...], list[tuple[int, int]]],
+    local_target_rows: list[np.ndarray],
+    target_incoming: dict[int, np.ndarray],
+    local_source_rows: list[np.ndarray],
+    source_incoming: dict[int, np.ndarray],
+    /,
+    *,
+    parts: int,
+    rank: int,
+    message_width: int,
+    source_count: int,
+    require_exact_coverage: bool,
+    allow_duplicate_queries: bool,
+) -> None:
+    """Decode target declarations before requests and verify the bucket's key coverage."""
+    for row in local_target_rows:
+        key = tuple(int(value) for value in row[:-1])
+        owner = int(row[-1])
+        if not 0 <= owner < parts or key in target_owners:
+            raise ValueError(
+                "Keyed target owner directory has duplicate or invalid rows."
+            )
+        target_owners[key] = owner
+    for rows in target_incoming.values():
+        bank = np.asarray(rows, dtype=np.int64)
+        if bank.ndim != 2 or bank.shape[1] != message_width:
+            raise ValueError("Keyed target owner messages have the wrong layout.")
+        for row in bank:
+            key = tuple(int(value) for value in row[:-1])
+            owner = int(row[-1])
+            if not 0 <= owner < parts or key in target_owners:
+                raise ValueError(
+                    "Keyed target owner directory has duplicate or invalid rows."
+                )
+            target_owners[key] = owner
+    for row in local_source_rows:
+        key = tuple(int(value) for value in row[:-1])
+        source_row = int(row[-1])
+        if not 0 <= source_row < source_count:
+            raise ValueError("Keyed source lookup contains an invalid local row.")
+        requests = source_queries.setdefault(key, [])
+        if requests and not allow_duplicate_queries:
+            raise ValueError("Keyed source lookup contains duplicate entity keys.")
+        requests.append((rank, source_row))
+    for sender, rows in source_incoming.items():
+        bank = np.asarray(rows, dtype=np.int64)
+        if bank.ndim != 2 or bank.shape[1] != message_width:
+            raise ValueError("Keyed source lookup messages have the wrong layout.")
+        for row in bank:
+            key = tuple(int(value) for value in row[:-1])
+            source_row = int(row[-1])
+            if source_row < 0:
+                raise ValueError("Keyed source lookup contains an invalid local row.")
+            requests = source_queries.setdefault(key, [])
+            if requests and not allow_duplicate_queries:
+                raise ValueError("Keyed source lookup contains duplicate entity keys.")
+            requests.append((int(sender), source_row))
+    if require_exact_coverage:
+        if target_owners.keys() != source_queries.keys():
+            raise ValueError(
+                "Keyed source and target owner maps do not cover the same entity IDs."
+            )
+    elif not source_queries.keys() <= target_owners.keys():
+        raise ValueError("A requested keyed owner is absent from the target directory.")
+
+
 def _owner_local_keyed_target_owners(
     source_keys: np.ndarray,
     target_keys: np.ndarray,
@@ -270,59 +341,20 @@ def _owner_local_keyed_target_owners(
     source_queries: dict[tuple[int, ...], list[tuple[int, int]]] = {}
     local_error = None
     try:
-        for row in local_target_rows:
-            key = tuple(int(value) for value in row[:-1])
-            owner = int(row[-1])
-            if not 0 <= owner < parts or key in target_owners:
-                raise ValueError(
-                    "Keyed target owner directory has duplicate or invalid rows."
-                )
-            target_owners[key] = owner
-        for rows in target_incoming.values():
-            bank = np.asarray(rows, dtype=np.int64)
-            if bank.ndim != 2 or bank.shape[1] != message_width:
-                raise ValueError("Keyed target owner messages have the wrong layout.")
-            for row in bank:
-                key = tuple(int(value) for value in row[:-1])
-                owner = int(row[-1])
-                if not 0 <= owner < parts or key in target_owners:
-                    raise ValueError(
-                        "Keyed target owner directory has duplicate or invalid rows."
-                    )
-                target_owners[key] = owner
-        for row in local_source_rows:
-            key = tuple(int(value) for value in row[:-1])
-            source_row = int(row[-1])
-            if not 0 <= source_row < source_keys.shape[0]:
-                raise ValueError("Keyed source lookup contains an invalid local row.")
-            requests = source_queries.setdefault(key, [])
-            if requests and not allow_duplicate_queries:
-                raise ValueError("Keyed source lookup contains duplicate entity keys.")
-            requests.append((rank, source_row))
-        for sender, rows in source_incoming.items():
-            bank = np.asarray(rows, dtype=np.int64)
-            if bank.ndim != 2 or bank.shape[1] != message_width:
-                raise ValueError("Keyed source lookup messages have the wrong layout.")
-            for row in bank:
-                key = tuple(int(value) for value in row[:-1])
-                source_row = int(row[-1])
-                if source_row < 0:
-                    raise ValueError("Keyed source lookup contains an invalid local row.")
-                requests = source_queries.setdefault(key, [])
-                if requests and not allow_duplicate_queries:
-                    raise ValueError(
-                        "Keyed source lookup contains duplicate entity keys."
-                    )
-                requests.append((int(sender), source_row))
-        if require_exact_coverage:
-            if target_owners.keys() != source_queries.keys():
-                raise ValueError(
-                    "Keyed source and target owner maps do not cover the same entity IDs."
-                )
-        elif not source_queries.keys() <= target_owners.keys():
-            raise ValueError(
-                "A requested keyed owner is absent from the target directory."
-            )
+        _validate_keyed_owner_buckets(
+            target_owners,
+            source_queries,
+            local_target_rows,
+            target_incoming,
+            local_source_rows,
+            source_incoming,
+            parts=parts,
+            rank=rank,
+            message_width=message_width,
+            source_count=source_keys.shape[0],
+            require_exact_coverage=require_exact_coverage,
+            allow_duplicate_queries=allow_duplicate_queries,
+        )
     except Exception as error:
         local_error = f"{type(error).__name__}: {error}"
     _owner_group_fail_if_any(
@@ -731,6 +763,151 @@ class OwnerLocalTopologyTransferRoute(StrictModule, NonTrainableState):
         )
 
 
+def _require_target_keyed_value_layout(
+    transfer: OwnerLocalGraphKeyedStateTransfer,
+    request_keys: np.ndarray,
+    target_array: Array | np.ndarray,
+    storage_values: np.ndarray,
+    implementation_id: str | None,
+    execution_group: ExecutionGroup,
+    axis_name: str,
+    /,
+) -> tuple[tuple[int, ...], int]:
+    """Agree on the logical values and exact wire layout before owner lookup."""
+    value_kind = "typed-prng-key" if implementation_id is not None else "array"
+    storage_tail_shape = storage_values.shape[1:]
+    logical_tail_shape = target_array.shape[1:]
+    row_width = prod(storage_tail_shape) * storage_values.dtype.itemsize
+    header_id = canonical_fingerprint(
+        {
+            "kind": "owner-local-target-local-keyed-values",
+            "transfer": transfer.transfer_id,
+            "target_directory": transfer.target_directory_id,
+            "key_identity": transfer.key_identity_id,
+            "key_width": request_keys.shape[1],
+            "value_kind": value_kind,
+            "value_implementation": implementation_id,
+            "logical_tail_shape": logical_tail_shape,
+            "storage_dtype": storage_values.dtype.str,
+            "storage_tail_shape": storage_tail_shape,
+        }
+    )
+    header_rows = _owner_group_allgather(
+        np.frombuffer(bytes.fromhex(header_id), dtype=np.uint8),
+        execution_group,
+        f"{axis_name}_layout",
+    )
+    if any(
+        np.asarray(row, dtype=np.uint8).tobytes().hex() != header_id
+        for row in header_rows
+    ):
+        raise ValueError("Target-local keyed value declarations differ across ranks.")
+    return storage_tail_shape, row_width
+
+
+def _encode_target_keyed_value_requests(
+    request_keys: np.ndarray,
+    owner_by_request: np.ndarray,
+    values_by_key: dict[tuple[int, ...], bytes],
+    local_results: list[bytes | None],
+    /,
+    *,
+    rank: int,
+    parts: int,
+    request_width: int,
+) -> tuple[np.ndarray, ...]:
+    """Fulfill locally owned slots and build remote key/row requests."""
+    outgoing_requests: list[list[np.ndarray]] = [[] for _ in range(parts)]
+    for row, key_row in enumerate(request_keys):
+        key = tuple(int(value) for value in key_row)
+        owner = int(owner_by_request[row])
+        if owner == rank:
+            try:
+                local_results[row] = values_by_key[key]
+            except KeyError as error:
+                raise ValueError(
+                    "Local target owner lacks a requested keyed value."
+                ) from error
+        else:
+            key_bytes = np.asarray(key, dtype="<i8").view(np.uint8)
+            row_bytes = np.asarray([row], dtype="<i8").view(np.uint8)
+            outgoing_requests[owner].append(np.concatenate((key_bytes, row_bytes)))
+    return tuple(
+        np.stack(rows) if rows else np.zeros((0, request_width), dtype=np.uint8)
+        for rows in outgoing_requests
+    )
+
+
+def _serve_target_keyed_value_requests(
+    incoming_requests: dict[int, np.ndarray],
+    values_by_key: dict[tuple[int, ...], bytes],
+    replies: list[list[np.ndarray]],
+    key_byte_width: int,
+    request_width: int,
+    /,
+) -> None:
+    """Append replies from this owner, retaining the requester's row numbers."""
+    for requester, messages in incoming_requests.items():
+        bank = np.asarray(messages, dtype=np.uint8)
+        if bank.ndim != 2 or bank.shape[1] != request_width:
+            raise ValueError("Target-local value request layout is invalid.")
+        for message in bank:
+            key = tuple(
+                int(value)
+                for value in np.frombuffer(
+                    message[:key_byte_width].tobytes(), dtype="<i8"
+                )
+            )
+            row = int(np.frombuffer(message[key_byte_width:].tobytes(), dtype="<i8")[0])
+            if row < 0 or key not in values_by_key:
+                raise ValueError("A target value owner lacks a requested entity key.")
+            row_bytes = np.asarray([row], dtype="<i8").view(np.uint8)
+            value_bytes = np.frombuffer(values_by_key[key], dtype=np.uint8)
+            replies[int(requester)].append(np.concatenate((row_bytes, value_bytes)))
+
+
+def _decode_target_keyed_value_replies(
+    incoming_replies: dict[int, np.ndarray],
+    local_results: list[bytes | None],
+    reply_width: int,
+    storage_values: np.ndarray,
+    /,
+) -> np.ndarray:
+    """Fill remote slots and restore storage rows in the original request order."""
+    row_width = reply_width - 8
+    storage_tail_shape = storage_values.shape[1:]
+    for messages in incoming_replies.values():
+        bank = np.asarray(messages, dtype=np.uint8)
+        if bank.ndim != 2 or bank.shape[1] != reply_width:
+            raise ValueError("Target-local value reply layout is invalid.")
+        for message in bank:
+            row = int(np.frombuffer(message[:8].tobytes(), dtype="<i8")[0])
+            if not 0 <= row < len(local_results) or local_results[row] is not None:
+                raise ValueError("Target-local value replies are duplicated or invalid.")
+            local_results[row] = bytes(message[8:])
+    if any(value is None for value in local_results):
+        raise ValueError("Target-local keyed value requests were not fully answered.")
+    if row_width and local_results:
+        result_bytes = np.stack(
+            [
+                np.frombuffer(value, dtype=np.uint8)
+                for value in local_results
+                if value is not None
+            ]
+        )
+        result_storage = (
+            result_bytes.reshape(-1)
+            .view(storage_values.dtype)
+            .reshape((len(local_results), *storage_tail_shape))
+        )
+    else:
+        result_storage = np.empty(
+            (len(local_results), *storage_tail_shape),
+            dtype=storage_values.dtype,
+        )
+    return result_storage
+
+
 @final
 class OwnerLocalGraphKeyedStateTransfer(StrictModule, NonTrainableState):
     """Exact owner-local keyed-row migration and lifecycle ownership evidence."""
@@ -1017,34 +1194,15 @@ class OwnerLocalGraphKeyedStateTransfer(StrictModule, NonTrainableState):
             "target-local keyed values",
         )
 
-        value_kind = "typed-prng-key" if implementation_id is not None else "array"
-        storage_tail_shape = storage_values.shape[1:]
-        logical_tail_shape = target_array.shape[1:]
-        row_width = prod(storage_tail_shape) * storage_values.dtype.itemsize
-        header_id = canonical_fingerprint(
-            {
-                "kind": "owner-local-target-local-keyed-values",
-                "transfer": self.transfer_id,
-                "target_directory": self.target_directory_id,
-                "key_identity": self.key_identity_id,
-                "key_width": request_keys.shape[1],
-                "value_kind": value_kind,
-                "value_implementation": implementation_id,
-                "logical_tail_shape": logical_tail_shape,
-                "storage_dtype": storage_values.dtype.str,
-                "storage_tail_shape": storage_tail_shape,
-            }
-        )
-        header_rows = _owner_group_allgather(
-            np.frombuffer(bytes.fromhex(header_id), dtype=np.uint8),
+        storage_tail_shape, row_width = _require_target_keyed_value_layout(
+            self,
+            request_keys,
+            target_array,
+            storage_values,
+            implementation_id,
             execution_group,
-            f"{axis_name}_layout",
+            axis_name,
         )
-        if any(
-            np.asarray(row, dtype=np.uint8).tobytes().hex() != header_id
-            for row in header_rows
-        ):
-            raise ValueError("Target-local keyed value declarations differ across ranks.")
 
         owned_keys = np.asarray(self.target_entity_keys, dtype=np.int64)
         owner_by_request = _owner_local_keyed_target_owners(
@@ -1071,29 +1229,17 @@ class OwnerLocalGraphKeyedStateTransfer(StrictModule, NonTrainableState):
         }
         key_byte_width = 8 * owned_keys.shape[1]
         request_width = key_byte_width + 8
-        outgoing_requests: list[list[np.ndarray]] = [[] for _ in range(self.part_count)]
         local_results: list[bytes | None] = [None] * request_keys.shape[0]
         local_error = None
         try:
-            for row, key_row in enumerate(request_keys):
-                key = tuple(int(value) for value in key_row)
-                owner = int(owner_by_request[row])
-                if owner == rank:
-                    try:
-                        local_results[row] = values_by_key[key]
-                    except KeyError as error:
-                        raise ValueError(
-                            "Local target owner lacks a requested keyed value."
-                        ) from error
-                else:
-                    key_bytes = np.asarray(key, dtype="<i8").view(np.uint8)
-                    row_bytes = np.asarray([row], dtype="<i8").view(np.uint8)
-                    outgoing_requests[owner].append(
-                        np.concatenate((key_bytes, row_bytes))
-                    )
-            request_banks = tuple(
-                np.stack(rows) if rows else np.zeros((0, request_width), dtype=np.uint8)
-                for rows in outgoing_requests
+            request_banks = _encode_target_keyed_value_requests(
+                request_keys,
+                owner_by_request,
+                values_by_key,
+                local_results,
+                rank=rank,
+                parts=self.part_count,
+                request_width=request_width,
             )
         except Exception as error:
             local_error = f"{type(error).__name__}: {error}"
@@ -1113,29 +1259,9 @@ class OwnerLocalGraphKeyedStateTransfer(StrictModule, NonTrainableState):
         replies: list[list[np.ndarray]] = [[] for _ in range(self.part_count)]
         local_error = None
         try:
-            for requester, messages in incoming_requests.items():
-                bank = np.asarray(messages, dtype=np.uint8)
-                if bank.ndim != 2 or bank.shape[1] != request_width:
-                    raise ValueError("Target-local value request layout is invalid.")
-                for message in bank:
-                    key = tuple(
-                        int(value)
-                        for value in np.frombuffer(
-                            message[:key_byte_width].tobytes(), dtype="<i8"
-                        )
-                    )
-                    row = int(
-                        np.frombuffer(message[key_byte_width:].tobytes(), dtype="<i8")[0]
-                    )
-                    if row < 0 or key not in values_by_key:
-                        raise ValueError(
-                            "A target value owner lacks a requested entity key."
-                        )
-                    row_bytes = np.asarray([row], dtype="<i8").view(np.uint8)
-                    value_bytes = np.frombuffer(values_by_key[key], dtype=np.uint8)
-                    replies[int(requester)].append(
-                        np.concatenate((row_bytes, value_bytes))
-                    )
+            _serve_target_keyed_value_requests(
+                incoming_requests, values_by_key, replies, key_byte_width, request_width
+            )
         except Exception as error:
             local_error = f"{type(error).__name__}: {error}"
         _owner_group_fail_if_any(
@@ -1154,42 +1280,9 @@ class OwnerLocalGraphKeyedStateTransfer(StrictModule, NonTrainableState):
         )
         local_error = None
         try:
-            for messages in incoming_replies.values():
-                bank = np.asarray(messages, dtype=np.uint8)
-                if bank.ndim != 2 or bank.shape[1] != reply_width:
-                    raise ValueError("Target-local value reply layout is invalid.")
-                for message in bank:
-                    row = int(np.frombuffer(message[:8].tobytes(), dtype="<i8")[0])
-                    if (
-                        not 0 <= row < len(local_results)
-                        or local_results[row] is not None
-                    ):
-                        raise ValueError(
-                            "Target-local value replies are duplicated or invalid."
-                        )
-                    local_results[row] = bytes(message[8:])
-            if any(value is None for value in local_results):
-                raise ValueError(
-                    "Target-local keyed value requests were not fully answered."
-                )
-            if row_width and local_results:
-                result_bytes = np.stack(
-                    [
-                        np.frombuffer(value, dtype=np.uint8)
-                        for value in local_results
-                        if value is not None
-                    ]
-                )
-                result_storage = (
-                    result_bytes.reshape(-1)
-                    .view(storage_values.dtype)
-                    .reshape((request_keys.shape[0], *storage_tail_shape))
-                )
-            else:
-                result_storage = np.empty(
-                    (request_keys.shape[0], *storage_tail_shape),
-                    dtype=storage_values.dtype,
-                )
+            result_storage = _decode_target_keyed_value_replies(
+                incoming_replies, local_results, reply_width, storage_values
+            )
         except Exception as error:
             local_error = f"{type(error).__name__}: {error}"
             result_storage = np.empty(
@@ -1209,7 +1302,7 @@ class OwnerLocalGraphKeyedStateTransfer(StrictModule, NonTrainableState):
         return jnp.asarray(result_storage)
 
 
-def _transfer_owner_local_graph_keyed_values(
+def _admit_owner_local_keyed_state(
     evidence: OwnerLocalGraphMigrationEvidence | OwnerLocalTopologyTransferRoute,
     source_entry: CompositionEntry,
     source_entity_keys: ArrayLike,
@@ -1220,24 +1313,25 @@ def _transfer_owner_local_graph_keyed_values(
     execution_group: ExecutionGroup,
     /,
     *,
+    rank: int,
+    parts: int,
     target_structure_id: str,
     key_identity_id: str,
     axis_name: str,
-    value_fiber_shape: tuple[int, ...] | None = None,
-) -> OwnerLocalGraphKeyedStateTransfer:
-    import jax
-
+    value_fiber_shape: tuple[int, ...] | None,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    Array | np.ndarray,
+    np.ndarray,
+    str | None,
+    tuple[int, ...],
+    object | None,
+]:
+    """Collectively admit the exact owned keys and logical/storage value rows."""
     from ...lifecycle import CompositionEntry
-
-    if not isinstance(execution_group, ExecutionGroup):
-        raise TypeError("execution_group must be ExecutionGroup.")
-    members = execution_group.spec.process_indices
-    try:
-        rank = members.index(jax.process_index())
-    except ValueError as error:
-        raise ValueError(
-            "The current process is outside the graph migration group."
-        ) from error
 
     def key_rows(value: ArrayLike, name: str, /) -> np.ndarray:
         raw = np.asarray(value)
@@ -1304,7 +1398,7 @@ def _transfer_owner_local_graph_keyed_values(
             )
         if (
             execution_group.spec.group_id != evidence.group_id
-            or len(members) != evidence.part_count
+            or parts != evidence.part_count
             or rank != evidence.local_rank
             or not isinstance(axis_name, str)
             or not axis_name.strip()
@@ -1355,18 +1449,36 @@ def _transfer_owner_local_graph_keyed_values(
         f"{axis_name}_input",
         "owner-local keyed state input",
     )
+    return (
+        source_keys,
+        target_keys,
+        source_owners,
+        target_owners,
+        source_value_array,
+        values,
+        value_implementation_id,
+        logical_tail_shape,
+        value_implementation,
+    )
 
-    parts = len(members)
-    key_width = source_keys.shape[1]
+
+def _owner_local_keyed_layout_identity(
+    evidence: OwnerLocalGraphMigrationEvidence | OwnerLocalTopologyTransferRoute,
+    source_entry: CompositionEntry,
+    execution_group: ExecutionGroup,
+    /,
+    *,
+    target_structure_id: str,
+    key_identity_id: str,
+    axis_name: str,
+    key_width: int,
+    value_kind: str,
+    value_implementation_id: str | None,
+    logical_tail_shape: tuple[int, ...],
+    values: np.ndarray,
+) -> tuple[str, str]:
+    """Require all ranks to agree on the route, source entry and wire layout."""
     storage_tail_shape = values.shape[1:]
-    logical_fiber_width = prod(logical_tail_shape) if logical_tail_shape else 1
-    storage_fiber_width = prod(storage_tail_shape) if storage_tail_shape else 1
-    row_width = (
-        storage_fiber_width
-        if value_implementation_id is not None
-        else logical_fiber_width
-    ) * values.dtype.itemsize
-    value_kind = "typed-prng-key" if value_implementation_id is not None else "array"
     common_migration_id = (
         evidence.evidence_id
         if isinstance(evidence, OwnerLocalTopologyTransferRoute)
@@ -1428,7 +1540,24 @@ def _transfer_owner_local_graph_keyed_values(
             "Owner-local keyed state declarations differ across ranks: "
             f"{', '.join(differing)}."
         )
+    return common_migration_id, route_identity_id
 
+
+def _owner_local_keyed_map_identities(
+    source_entry: CompositionEntry,
+    source_keys: np.ndarray,
+    target_keys: np.ndarray,
+    source_owners: np.ndarray,
+    target_owners: np.ndarray,
+    execution_group: ExecutionGroup,
+    /,
+    *,
+    common_migration_id: str,
+    key_identity_id: str,
+    axis_name: str,
+) -> tuple[str, str, str, str]:
+    """Bind both owner maps after proving an identical global key set."""
+    key_width = source_keys.shape[1]
     key_set_header = {
         "migration": common_migration_id,
         "key_identity": key_identity_id,
@@ -1502,16 +1631,25 @@ def _transfer_owner_local_graph_keyed_values(
         execution_group,
         f"{axis_name}_target_owners",
     )
-    target_owner_by_source_row = _owner_local_keyed_target_owners(
-        source_keys,
-        target_keys,
-        target_owners,
-        rank,
-        execution_group,
-        key_identity_id,
-        f"{axis_name}_directory",
-    )
+    return source_key_set_id, target_key_set_id, source_owner_map_id, target_owner_map_id
 
+
+def _exchange_owner_local_keyed_state(
+    source_keys: np.ndarray,
+    target_keys: np.ndarray,
+    target_owner_by_source_row: np.ndarray,
+    values: np.ndarray,
+    execution_group: ExecutionGroup,
+    /,
+    *,
+    rank: int,
+    parts: int,
+    axis_name: str,
+    row_width: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exchange keyed row bytes and require exact target coverage before returning."""
+    key_width = source_keys.shape[1]
+    storage_tail_shape = values.shape[1:]
     values = np.ascontiguousarray(values)
     byte_rows = (
         values.view(np.uint8).reshape((source_keys.shape[0], row_width))
@@ -1603,8 +1741,29 @@ def _transfer_owner_local_graph_keyed_values(
         f"{axis_name}_decode",
         "owner-local keyed state values",
     )
+    return values, target_storage_values
 
-    target_storage_values = np.ascontiguousarray(target_storage_values)
+
+def _owner_local_keyed_content_roots(
+    source_entry: CompositionEntry,
+    source_keys: np.ndarray,
+    target_keys: np.ndarray,
+    values: np.ndarray,
+    target_storage_values: np.ndarray,
+    execution_group: ExecutionGroup,
+    /,
+    *,
+    common_migration_id: str,
+    route_identity_id: str,
+    key_identity_id: str,
+    axis_name: str,
+    row_width: int,
+    value_kind: str,
+    value_implementation_id: str | None,
+    logical_tail_shape: tuple[int, ...],
+) -> tuple[str, str]:
+    """Fingerprint the source and target key-to-bytes relation, not row placement."""
+    storage_tail_shape = values.shape[1:]
     source_value_rows = (
         values.view(np.uint8).reshape((source_keys.shape[0], row_width))
         if row_width
@@ -1661,6 +1820,141 @@ def _transfer_owner_local_graph_keyed_values(
         source_entry.revision_id,
         execution_group,
         f"{axis_name}_target_content",
+    )
+    return source_content_root, target_content_root
+
+
+def _transfer_owner_local_graph_keyed_values(
+    evidence: OwnerLocalGraphMigrationEvidence | OwnerLocalTopologyTransferRoute,
+    source_entry: CompositionEntry,
+    source_entity_keys: ArrayLike,
+    source_owner_ranks: ArrayLike,
+    source_values: ArrayLike,
+    target_entity_keys: ArrayLike,
+    target_owner_ranks: ArrayLike,
+    execution_group: ExecutionGroup,
+    /,
+    *,
+    target_structure_id: str,
+    key_identity_id: str,
+    axis_name: str,
+    value_fiber_shape: tuple[int, ...] | None = None,
+) -> OwnerLocalGraphKeyedStateTransfer:
+    import jax
+
+    if not isinstance(execution_group, ExecutionGroup):
+        raise TypeError("execution_group must be ExecutionGroup.")
+    members = execution_group.spec.process_indices
+    try:
+        rank = members.index(jax.process_index())
+    except ValueError as error:
+        raise ValueError(
+            "The current process is outside the graph migration group."
+        ) from error
+
+    parts = len(members)
+    (
+        source_keys,
+        target_keys,
+        source_owners,
+        target_owners,
+        source_value_array,
+        values,
+        value_implementation_id,
+        logical_tail_shape,
+        value_implementation,
+    ) = _admit_owner_local_keyed_state(
+        evidence,
+        source_entry,
+        source_entity_keys,
+        source_owner_ranks,
+        source_values,
+        target_entity_keys,
+        target_owner_ranks,
+        execution_group,
+        rank=rank,
+        parts=parts,
+        target_structure_id=target_structure_id,
+        key_identity_id=key_identity_id,
+        axis_name=axis_name,
+        value_fiber_shape=value_fiber_shape,
+    )
+    key_width = source_keys.shape[1]
+    storage_tail_shape = values.shape[1:]
+    logical_fiber_width = prod(logical_tail_shape) if logical_tail_shape else 1
+    storage_fiber_width = prod(storage_tail_shape) if storage_tail_shape else 1
+    row_width = (
+        storage_fiber_width
+        if value_implementation_id is not None
+        else logical_fiber_width
+    ) * values.dtype.itemsize
+    value_kind = "typed-prng-key" if value_implementation_id is not None else "array"
+    common_migration_id, route_identity_id = _owner_local_keyed_layout_identity(
+        evidence,
+        source_entry,
+        execution_group,
+        target_structure_id=target_structure_id,
+        key_identity_id=key_identity_id,
+        axis_name=axis_name,
+        key_width=key_width,
+        value_kind=value_kind,
+        value_implementation_id=value_implementation_id,
+        logical_tail_shape=logical_tail_shape,
+        values=values,
+    )
+    (
+        source_key_set_id,
+        target_key_set_id,
+        source_owner_map_id,
+        target_owner_map_id,
+    ) = _owner_local_keyed_map_identities(
+        source_entry,
+        source_keys,
+        target_keys,
+        source_owners,
+        target_owners,
+        execution_group,
+        common_migration_id=common_migration_id,
+        key_identity_id=key_identity_id,
+        axis_name=axis_name,
+    )
+    target_owner_by_source_row = _owner_local_keyed_target_owners(
+        source_keys,
+        target_keys,
+        target_owners,
+        rank,
+        execution_group,
+        key_identity_id,
+        f"{axis_name}_directory",
+    )
+
+    values, target_storage_values = _exchange_owner_local_keyed_state(
+        source_keys,
+        target_keys,
+        target_owner_by_source_row,
+        values,
+        execution_group,
+        rank=rank,
+        parts=parts,
+        axis_name=axis_name,
+        row_width=row_width,
+    )
+    target_storage_values = np.ascontiguousarray(target_storage_values)
+    source_content_root, target_content_root = _owner_local_keyed_content_roots(
+        source_entry,
+        source_keys,
+        target_keys,
+        values,
+        target_storage_values,
+        execution_group,
+        common_migration_id=common_migration_id,
+        route_identity_id=route_identity_id,
+        key_identity_id=key_identity_id,
+        axis_name=axis_name,
+        row_width=row_width,
+        value_kind=value_kind,
+        value_implementation_id=value_implementation_id,
+        logical_tail_shape=logical_tail_shape,
     )
     target_value_array = (
         jax.random.wrap_key_data(
@@ -1821,7 +2115,17 @@ def partition_owner_local_graph(
     )
 
 
-def prepare_owner_local_cell_shard(
+class _OwnedSimplexRows(NamedTuple):
+    dimension: int
+    arity: int
+    owned_ids: np.ndarray
+    owned_vertices: np.ndarray
+    vertex_ids: np.ndarray
+    vertex_points: np.ndarray
+    entity_tables: list[dict[tuple[int, ...], int]]
+
+
+def _admit_owned_simplex_rows(
     part_name: str,
     source_id: str,
     source_revision: str,
@@ -1829,136 +2133,101 @@ def prepare_owner_local_cell_shard(
     block_name: str,
     cell_kind: str,
     rows: OwnerLocalCellShardRows,
-    execution_group: ExecutionGroup,
     /,
-    *,
-    axis_name: str = "owner_local_cell_shard",
-) -> Any:
-    """Publish one rank's owned simplices plus their exact face-neighbor halo.
-
-    Each rank supplies only its owned rows. Face neighbors are resolved through
-    hash-sharded facet records and their rows are requested from their owners;
-    vertex owners are elected as the minimum incident-cell owner. No rank
-    gathers the global mesh, and the returned rank-local ``MeshAssembly``
-    carries a non-serial ``OwnerLocalCellGeometry`` with a bound owner
-    directory, coordinate map, and accepted part authority.
-    """
-    from fractions import Fraction
-    from itertools import combinations
-
-    import jax
-
+) -> _OwnedSimplexRows:
+    """Validate the simplex rows and exact IDs for their owned subentities."""
     from ..._physical import SpatialCoordinateContract
-    from ...discretization._view_support import OwnerLocalCellGeometry
-    from ...discretization.fem._reference import lagrange_element
-    from ...lifecycle import Composition, CompositionEntry
-    from .._assembly import MeshAssembly, MeshPartManifest
 
-    if not isinstance(execution_group, ExecutionGroup):
-        raise TypeError("execution_group must be ExecutionGroup.")
-    members = execution_group.spec.process_indices
-    if not execution_group.is_member or jax.process_index() not in members:
-        raise ValueError("Owner-local shards require a member of the execution group.")
-    rank = members.index(jax.process_index())
-    parts = len(members)
-    axis = str(axis_name).strip()
-    if not axis:
-        raise ValueError("axis_name must be non-empty.")
-    declaration = {
-        "part_name": part_name,
-        "source_id": source_id,
-        "source_revision": source_revision,
-        "coordinate_contract": getattr(coordinate_contract, "spatial_id", None),
-        "block_name": block_name,
-        "cell_kind": cell_kind,
-    }
-    local_error = None
-    try:
-        if (
-            not isinstance(coordinate_contract, SpatialCoordinateContract)
-            or any(
-                not isinstance(value, str) or not value.strip()
-                for value in (part_name, source_id, source_revision, block_name)
-            )
-            or cell_kind not in _OWNER_LOCAL_SHARD_SIMPLICES
-            or not isinstance(rows, OwnerLocalCellShardRows)
-        ):
-            raise TypeError(
-                "Owner-local shards need typed simplex rows and full source identities."
-            )
-        dimension = _OWNER_LOCAL_SHARD_SIMPLICES[cell_kind]
-        arity = dimension + 1
-        owned_ids = np.asarray(rows.cell_ids)
-        owned_vertices = np.asarray(rows.cell_vertex_ids)
-        vertex_ids = np.asarray(rows.vertex_ids)
-        vertex_points = np.asarray(rows.vertex_coordinates)
-        if (
-            owned_ids.ndim != 1
-            or owned_ids.dtype.kind not in "iu"
-            or np.any(owned_ids < 0)
-            or np.unique(owned_ids).size != owned_ids.size
-            or owned_vertices.shape != (owned_ids.size, arity)
-            or owned_vertices.dtype.kind not in "iu"
-            or vertex_ids.ndim != 1
-            or vertex_ids.dtype.kind not in "iu"
-            or np.any(vertex_ids < 0)
-            or np.unique(vertex_ids).size != vertex_ids.size
-            or vertex_points.shape != (vertex_ids.size, dimension)
-            or vertex_points.dtype != np.float64
-            or not np.all(np.isfinite(vertex_points))
-            or set(owned_vertices.reshape(-1).tolist()) != set(vertex_ids.tolist())
-            or any(
-                np.unique(row).size != arity for row in owned_vertices.astype(np.int64)
-            )
-            or len(rows.entity_keys) != dimension - 1
-            or len(rows.entity_ids) != dimension - 1
-        ):
-            raise ValueError("Owner-local shard rows are malformed.")
-        owned_ids = owned_ids.astype(np.int64)
-        owned_vertices = owned_vertices.astype(np.int64)
-        vertex_ids = vertex_ids.astype(np.int64)
-        entity_tables: list[dict[tuple[int, ...], int]] = []
-        for degree, (keys_value, ids_value) in enumerate(
-            zip(rows.entity_keys, rows.entity_ids, strict=True), start=1
-        ):
-            keys = np.asarray(keys_value)
-            ids = np.asarray(ids_value)
-            if (
-                keys.ndim != 2
-                or keys.shape[1] != degree + 1
-                or keys.dtype.kind not in "iu"
-                or ids.shape != (keys.shape[0],)
-                or ids.dtype.kind not in "iu"
-                or np.any(ids < 0)
-                or np.unique(ids).size != ids.size
-                or np.any(np.diff(keys, axis=1) <= 0)
-            ):
-                raise ValueError("Owner-local shard entity tables are malformed.")
-            table = {
-                tuple(int(value) for value in key): int(identifier)
-                for key, identifier in zip(keys, ids, strict=True)
-            }
-            if len(table) != keys.shape[0] or any(
-                key not in table for key in _shard_entity_keys(owned_vertices, degree)
-            ):
-                raise ValueError(
-                    "Owner-local shard entity tables omit an owned-cell entity."
-                )
-            entity_tables.append(table)
-    except Exception as error:
-        local_error = f"{type(error).__name__}: {error}"
-    _owner_group_fail_if_any(local_error, execution_group, f"{axis}_input", "shard input")
-    differing = _owner_group_differing_declarations(
-        declaration, execution_group, f"{axis}_declaration"
-    )
-    if differing:
-        raise ValueError(
-            "Owner-local shard declarations differ across owners: " + ", ".join(differing)
+    if (
+        not isinstance(coordinate_contract, SpatialCoordinateContract)
+        or any(
+            not isinstance(value, str) or not value.strip()
+            for value in (part_name, source_id, source_revision, block_name)
         )
-    point_by_id = {
-        int(identifier): vertex_points[row] for row, identifier in enumerate(vertex_ids)
-    }
+        or cell_kind not in _OWNER_LOCAL_SHARD_SIMPLICES
+        or not isinstance(rows, OwnerLocalCellShardRows)
+    ):
+        raise TypeError(
+            "Owner-local shards need typed simplex rows and full source identities."
+        )
+    dimension = _OWNER_LOCAL_SHARD_SIMPLICES[cell_kind]
+    arity = dimension + 1
+    owned_ids = np.asarray(rows.cell_ids)
+    owned_vertices = np.asarray(rows.cell_vertex_ids)
+    vertex_ids = np.asarray(rows.vertex_ids)
+    vertex_points = np.asarray(rows.vertex_coordinates)
+    if (
+        owned_ids.ndim != 1
+        or owned_ids.dtype.kind not in "iu"
+        or np.any(owned_ids < 0)
+        or np.unique(owned_ids).size != owned_ids.size
+        or owned_vertices.shape != (owned_ids.size, arity)
+        or owned_vertices.dtype.kind not in "iu"
+        or vertex_ids.ndim != 1
+        or vertex_ids.dtype.kind not in "iu"
+        or np.any(vertex_ids < 0)
+        or np.unique(vertex_ids).size != vertex_ids.size
+        or vertex_points.shape != (vertex_ids.size, dimension)
+        or vertex_points.dtype != np.float64
+        or not np.all(np.isfinite(vertex_points))
+        or set(owned_vertices.reshape(-1).tolist()) != set(vertex_ids.tolist())
+        or any(np.unique(row).size != arity for row in owned_vertices.astype(np.int64))
+        or len(rows.entity_keys) != dimension - 1
+        or len(rows.entity_ids) != dimension - 1
+    ):
+        raise ValueError("Owner-local shard rows are malformed.")
+    owned_ids = owned_ids.astype(np.int64)
+    owned_vertices = owned_vertices.astype(np.int64)
+    vertex_ids = vertex_ids.astype(np.int64)
+    entity_tables: list[dict[tuple[int, ...], int]] = []
+    for degree, (keys_value, ids_value) in enumerate(
+        zip(rows.entity_keys, rows.entity_ids, strict=True), start=1
+    ):
+        keys = np.asarray(keys_value)
+        ids = np.asarray(ids_value)
+        if (
+            keys.ndim != 2
+            or keys.shape[1] != degree + 1
+            or keys.dtype.kind not in "iu"
+            or ids.shape != (keys.shape[0],)
+            or ids.dtype.kind not in "iu"
+            or np.any(ids < 0)
+            or np.unique(ids).size != ids.size
+            or np.any(np.diff(keys, axis=1) <= 0)
+        ):
+            raise ValueError("Owner-local shard entity tables are malformed.")
+        table = {
+            tuple(int(value) for value in key): int(identifier)
+            for key, identifier in zip(keys, ids, strict=True)
+        }
+        if len(table) != keys.shape[0] or any(
+            key not in table for key in _shard_entity_keys(owned_vertices, degree)
+        ):
+            raise ValueError("Owner-local shard entity tables omit an owned-cell entity.")
+        entity_tables.append(table)
+    return _OwnedSimplexRows(
+        dimension,
+        arity,
+        owned_ids,
+        owned_vertices,
+        vertex_ids,
+        vertex_points,
+        entity_tables,
+    )
 
+
+def _resolve_shard_facet_neighbors(
+    owned_rows: _OwnedSimplexRows,
+    rank: int,
+    parts: int,
+    execution_group: ExecutionGroup,
+    axis: str,
+    /,
+) -> dict[int, dict[int, int]]:
+    """Pair manifold facet rows at their hash owners before addressing halo cells."""
+    dimension = owned_rows.dimension
+    owned_ids = owned_rows.owned_ids
+    owned_vertices = owned_rows.owned_vertices
     # Facet records route to a hash bucket by their smallest vertex ID; the
     # bucket pairs the (at most two) incident cells and answers each owner.
     facet_rows = np.asarray(
@@ -2022,7 +2291,27 @@ def prepare_owner_local_cell_shard(
                 boundary_facets.add(tuple(int(value) for value in row[3:]))
             else:
                 neighbors[cell][neighbor] = neighbor_owner
+    return neighbors
 
+
+def _exchange_simplex_shard_halo(
+    owned_rows: _OwnedSimplexRows,
+    neighbors: dict[int, dict[int, int]],
+    point_by_id: dict[int, np.ndarray],
+    rank: int,
+    parts: int,
+    execution_group: ExecutionGroup,
+    axis: str,
+    /,
+) -> tuple[dict[int, np.ndarray], dict[int, int]]:
+    """Fetch halo cells from their owners and verify shared point and entity rows."""
+    from itertools import combinations
+
+    dimension = owned_rows.dimension
+    arity = owned_rows.arity
+    owned_ids = owned_rows.owned_ids
+    owned_vertices = owned_rows.owned_vertices
+    entity_tables = owned_rows.entity_tables
     # Halo rows (vertices, exact coordinate bits, and closure entity IDs) come
     # only from each halo cell's owner.
     halo_owner = {
@@ -2130,7 +2419,36 @@ def prepare_owner_local_cell_shard(
     _owner_group_fail_if_any(
         local_error, execution_group, f"{axis}_halo_merge", "shard halo merge"
     )
+    return cell_vertex_by_id, cell_owner_by_id
 
+
+class _ResidentSimplexRows(NamedTuple):
+    cell_ids: np.ndarray
+    cell_owner_ranks: np.ndarray
+    owned: np.ndarray
+    resident_vertex_ids: np.ndarray
+    vertex_row: dict[int, int]
+    vertex_owner_ranks: np.ndarray
+    coordinates: np.ndarray
+    exact_coordinates: tuple[tuple[Fraction, ...], ...]
+    local_cells: np.ndarray
+    cell_measures: np.ndarray
+
+
+def _compact_simplex_shard_residency(
+    owned_rows: _OwnedSimplexRows,
+    cell_vertex_by_id: dict[int, np.ndarray],
+    cell_owner_by_id: dict[int, int],
+    point_by_id: dict[int, np.ndarray],
+    rank: int,
+    execution_group: ExecutionGroup,
+    axis: str,
+    /,
+) -> _ResidentSimplexRows:
+    """Elect vertex owners, then build compact coordinate rows and simplex measures."""
+    dimension = owned_rows.dimension
+    arity = owned_rows.arity
+    vertex_ids = owned_rows.vertex_ids
     cell_ids = np.asarray(sorted(cell_vertex_by_id), dtype=np.int64)
     cell_owner_ranks = np.asarray(
         [cell_owner_by_id[int(cell)] for cell in cell_ids], dtype=np.int32
@@ -2170,7 +2488,63 @@ def prepare_owner_local_cell_shard(
         [_shard_simplex_measure(coordinates[row]) for row in local_cells],
         dtype=np.float64,
     )
+    return _ResidentSimplexRows(
+        cell_ids,
+        cell_owner_ranks,
+        owned,
+        resident_vertex_ids,
+        vertex_row,
+        vertex_owner_ranks,
+        coordinates,
+        exact_coordinates,
+        local_cells,
+        cell_measures,
+    )
 
+
+class _SimplexShardAuthority(NamedTuple):
+    topology_id: str
+    map_id: str
+    geometry_layout_id: str
+    geometry_id: str
+    source_mesh_id: str
+    part_id: str
+    element: FiniteElementSpec
+    vertex_owned: np.ndarray
+    bound_directory: ShardedOwnerDirectoryWitness
+    part_authority: CompositionEntry
+    accepted_composition: Composition
+
+
+def _bind_simplex_shard_authority(
+    part_name: str,
+    source_id: str,
+    source_revision: str,
+    coordinate_contract: Any,
+    block_name: str,
+    cell_kind: str,
+    owned_rows: _OwnedSimplexRows,
+    resident: _ResidentSimplexRows,
+    rank: int,
+    execution_group: ExecutionGroup,
+    axis: str,
+    /,
+) -> _SimplexShardAuthority:
+    """Bind global topology and exact coordinates, then issue accepted local authority."""
+    from ...discretization.fem._reference import lagrange_element
+    from ...lifecycle import Composition, CompositionEntry
+    from .._assembly import MeshPartManifest
+
+    dimension = owned_rows.dimension
+    owned_ids = owned_rows.owned_ids
+    owned_vertices = owned_rows.owned_vertices
+    entity_tables = owned_rows.entity_tables
+    resident_vertex_ids = resident.resident_vertex_ids
+    vertex_owner_ranks = resident.vertex_owner_ranks
+    coordinates = resident.coordinates
+    exact_coordinates = resident.exact_coordinates
+    cell_ids = resident.cell_ids
+    cell_owner_ranks = resident.cell_owner_ranks
     topology_id = _owner_local_multiset_identity(
         "owner-local-shard-topology",
         {"cell_kind": cell_kind, "block": block_name},
@@ -2312,7 +2686,43 @@ def prepare_owner_local_cell_shard(
         (source_entry, bound_directory.composition_entry(), part_authority),
         boundary_id=part_id,
     )
+    return _SimplexShardAuthority(
+        topology_id,
+        map_id,
+        geometry_layout_id,
+        geometry_id,
+        source_mesh_id,
+        part_id,
+        element,
+        vertex_owned,
+        bound_directory,
+        part_authority,
+        accepted_composition,
+    )
 
+
+def _simplex_shard_graph_and_closure(
+    owned_rows: _OwnedSimplexRows,
+    resident: _ResidentSimplexRows,
+    topology_id: str,
+    cell_vertex_by_id: dict[int, np.ndarray],
+    neighbors: dict[int, dict[int, int]],
+    /,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    list[int],
+    list[int],
+    dict[int, str],
+    dict[int, np.ndarray],
+    dict[int, np.ndarray],
+    dict[int, np.ndarray],
+]:
+    """Build the owned CSR graph and the canonical vertex closure of resident cells."""
+    dimension, arity = owned_rows.dimension, owned_rows.arity
+    owned_ids, entity_tables = owned_rows.owned_ids, owned_rows.entity_tables
+    cell_ids, local_cells = resident.cell_ids, resident.local_cells
+    resident_vertex_ids, vertex_row = resident.resident_vertex_ids, resident.vertex_row
     graph_ids = np.asarray(sorted(int(cell) for cell in owned_ids), dtype=np.int64)
     graph_offsets = np.zeros((graph_ids.size + 1,), dtype=np.int64)
     graph_neighbors: list[int] = []
@@ -2363,6 +2773,77 @@ def prepare_owner_local_cell_shard(
         0, arity * (cell_ids.size + 1), arity, dtype=np.int64
     )
     entity_vertex_values[dimension] = local_cells.reshape(-1).astype(np.int32)
+    return (
+        graph_ids,
+        graph_offsets,
+        graph_neighbors,
+        graph_neighbor_owners,
+        entity_set_ids,
+        local_entity_ids,
+        entity_vertex_offsets,
+        entity_vertex_values,
+    )
+
+
+def _publish_simplex_shard(
+    part_name: str,
+    source_id: str,
+    source_revision: str,
+    coordinate_contract: Any,
+    block_name: str,
+    cell_kind: str,
+    owned_rows: _OwnedSimplexRows,
+    resident: _ResidentSimplexRows,
+    authority: _SimplexShardAuthority,
+    cell_vertex_by_id: dict[int, np.ndarray],
+    neighbors: dict[int, dict[int, int]],
+    rank: int,
+    execution_group: ExecutionGroup,
+    axis: str,
+    /,
+) -> MeshAssembly:
+    """Publish exact graph/closure records with the accepted shard authority."""
+    from ...discretization._view_support import OwnerLocalCellGeometry
+    from .._assembly import MeshAssembly, MeshPartManifest
+
+    dimension = owned_rows.dimension
+    (
+        cell_ids,
+        cell_owner_ranks,
+        owned,
+        resident_vertex_ids,
+        _,
+        vertex_owner_ranks,
+        coordinates,
+        exact_coordinates,
+        local_cells,
+        cell_measures,
+    ) = resident
+    (
+        topology_id,
+        map_id,
+        geometry_layout_id,
+        geometry_id,
+        source_mesh_id,
+        part_id,
+        element,
+        vertex_owned,
+        bound_directory,
+        part_authority,
+        accepted_composition,
+    ) = authority
+    (
+        graph_ids,
+        graph_offsets,
+        graph_neighbors,
+        graph_neighbor_owners,
+        entity_set_ids,
+        local_entity_ids,
+        entity_vertex_offsets,
+        entity_vertex_values,
+    ) = _simplex_shard_graph_and_closure(
+        owned_rows, resident, topology_id, cell_vertex_by_id, neighbors
+    )
     cell_rows = np.arange(cell_ids.size, dtype=np.int64)
     blocks: tuple[dict[str, Any], ...] = ()
     if cell_ids.size:
@@ -2462,7 +2943,7 @@ def prepare_owner_local_cell_shard(
         "owner_directory_witness": bound_directory,
     }
     local_error = None
-    assembly: Any = None
+    assembly: MeshAssembly | None = None
     try:
         view = OwnerLocalCellGeometry.from_owner_local_result(record)
         part = MeshPart(part_name, view, coordinate_contract=coordinate_contract)
@@ -2483,3 +2964,116 @@ def prepare_owner_local_cell_shard(
     if assembly is None:
         raise RuntimeError("Owner-local shard publication returned no assembly.")
     return assembly
+
+
+def prepare_owner_local_cell_shard(
+    part_name: str,
+    source_id: str,
+    source_revision: str,
+    coordinate_contract: Any,
+    block_name: str,
+    cell_kind: str,
+    rows: OwnerLocalCellShardRows,
+    execution_group: ExecutionGroup,
+    /,
+    *,
+    axis_name: str = "owner_local_cell_shard",
+) -> Any:
+    """Publish one rank's owned simplices plus their exact face-neighbor halo.
+
+    Each rank supplies only its owned rows. Face neighbors are resolved through
+    hash-sharded facet records and their rows are requested from their owners;
+    vertex owners are elected as the minimum incident-cell owner. No rank
+    gathers the global mesh, and the returned rank-local ``MeshAssembly``
+    carries a non-serial ``OwnerLocalCellGeometry`` with a bound owner
+    directory, coordinate map, and accepted part authority.
+    """
+    import jax
+
+    if not isinstance(execution_group, ExecutionGroup):
+        raise TypeError("execution_group must be ExecutionGroup.")
+    members = execution_group.spec.process_indices
+    if not execution_group.is_member or jax.process_index() not in members:
+        raise ValueError("Owner-local shards require a member of the execution group.")
+    rank = members.index(jax.process_index())
+    parts = len(members)
+    axis = str(axis_name).strip()
+    if not axis:
+        raise ValueError("axis_name must be non-empty.")
+    declaration = {
+        "part_name": part_name,
+        "source_id": source_id,
+        "source_revision": source_revision,
+        "coordinate_contract": getattr(coordinate_contract, "spatial_id", None),
+        "block_name": block_name,
+        "cell_kind": cell_kind,
+    }
+    local_error = None
+    try:
+        owned_rows = _admit_owned_simplex_rows(
+            part_name,
+            source_id,
+            source_revision,
+            coordinate_contract,
+            block_name,
+            cell_kind,
+            rows,
+        )
+    except Exception as error:
+        local_error = f"{type(error).__name__}: {error}"
+    _owner_group_fail_if_any(local_error, execution_group, f"{axis}_input", "shard input")
+    differing = _owner_group_differing_declarations(
+        declaration, execution_group, f"{axis}_declaration"
+    )
+    if differing:
+        raise ValueError(
+            "Owner-local shard declarations differ across owners: " + ", ".join(differing)
+        )
+    point_by_id = {
+        int(identifier): owned_rows.vertex_points[row]
+        for row, identifier in enumerate(owned_rows.vertex_ids)
+    }
+    neighbors = _resolve_shard_facet_neighbors(
+        owned_rows, rank, parts, execution_group, axis
+    )
+    cell_vertex_by_id, cell_owner_by_id = _exchange_simplex_shard_halo(
+        owned_rows, neighbors, point_by_id, rank, parts, execution_group, axis
+    )
+    resident = _compact_simplex_shard_residency(
+        owned_rows,
+        cell_vertex_by_id,
+        cell_owner_by_id,
+        point_by_id,
+        rank,
+        execution_group,
+        axis,
+    )
+    authority = _bind_simplex_shard_authority(
+        part_name,
+        source_id,
+        source_revision,
+        coordinate_contract,
+        block_name,
+        cell_kind,
+        owned_rows,
+        resident,
+        rank,
+        execution_group,
+        axis,
+    )
+    return _publish_simplex_shard(
+        part_name,
+        source_id,
+        source_revision,
+        coordinate_contract,
+        block_name,
+        cell_kind,
+        owned_rows,
+        resident,
+        authority,
+        cell_vertex_by_id,
+        neighbors,
+        rank,
+        execution_group,
+        axis,
+    )

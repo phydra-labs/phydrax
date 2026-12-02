@@ -226,7 +226,7 @@ def test_constraint_contracts() -> None:
         )
 
 
-def test_games_constraint_foundation_scenario_1() -> None:
+def test_ordered_constraints_validate_partition_members_and_order() -> None:
     partition = PlayerControlPartition(("alpha", "beta"), (1, 1))
     unknown = _trajectory_block(
         lambda trajectory, args: trajectory.final_state[..., 0],
@@ -253,6 +253,9 @@ def test_games_constraint_foundation_scenario_1() -> None:
     )
     with pytest.raises(ValueError, match="partition order"):
         OpenLoopGameConstraints(partition, (reversed_participants,))
+
+
+def test_nonfinite_residual_is_case_local_and_scoped_to_shared_participants() -> None:
     partition = PlayerControlPartition(("alpha", "beta"), (1, 1))
     shared_beta = _trajectory_block(
         lambda trajectory, args: trajectory.final_state[..., 0],

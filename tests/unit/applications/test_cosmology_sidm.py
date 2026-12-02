@@ -129,7 +129,7 @@ def _case(
     return sidm, pm, state, neighborhood
 
 
-def test_cosmology_sidm_scenario_1() -> None:
+def test_zero_cross_section_is_exactly_equivalent_to_particle_mesh() -> None:
     sidm, pm, state, _ = _case(cross_section=0.0)
     expected = pm.rollout(cosmology.FLRWBackground(1.0, 0.3), state)
     actual = sidm.rollout(cosmology.FLRWBackground(1.0, 0.3), state, jr.key(17))
@@ -142,6 +142,9 @@ def test_cosmology_sidm_scenario_1() -> None:
     )
     assert not jnp.any(actual.diagnostics.first_half_collisions.accepted_pairs)
     assert not jnp.any(actual.diagnostics.second_half_collisions.accepted_pairs)
+
+
+def test_probability_evidence_has_explicit_a_time_and_kernel_scaling() -> None:
     sidm, _, state, _ = _case(cross_section=1.0e-4)
     short = sidm.collide(state, jr.key(2), 4, 0.01)
     long = sidm.collide(state, jr.key(2), 4, 0.02)
@@ -176,6 +179,9 @@ def test_cosmology_sidm_scenario_1() -> None:
         rtol=0.0,
         atol=0.0,
     )
+
+
+def test_probability_knudsen_mass_and_capacity_violations_roll_back_atomically() -> None:
     high_probability, _, state, _ = _case(cross_section=1.0)
     probability_failure = high_probability.collide(state, jr.key(8), 0, 100.0)
     assert not bool(probability_failure.diagnostics.probability_valid)
@@ -249,6 +255,9 @@ def test_cosmology_sidm_scenario_1() -> None:
         finite_failure.accepted_state.canonical_momenta,
         nonfinite_state.canonical_momenta,
     )
+
+
+def test_pair_events_are_reorder_stable_endpoint_disjoint_and_conservative() -> None:
     sidm, pm, state, neighborhood = _case(cross_section=0.01)
     base = neighborhood.pair_relation
     permutation = jnp.arange(base.capacity - 1, -1, -1)

@@ -519,7 +519,10 @@ class LearnedFunctionFrame(AbstractBasisTrunk):
                 values.shape,
             )
             return jnp.where(mask, values, jnp.zeros_like(values))
-        assert self.basis_model is not None
+        if self.basis_model is None:
+            raise RuntimeError(
+                "A learned frame needs its basis model when no evaluator is supplied."
+            )
         if not query.geometry_case_shape:
             coordinates, usable = _frame_coordinates(query, self.coord_dim, ())
             flat_basis = _evaluate_pointwise_model(
@@ -729,34 +732,13 @@ class LearnedFunctionFrame(AbstractBasisTrunk):
             normalized_weights[..., None] / float(self.channels),
             cases + samples.sample_shape + (self.channels,),
         )
-        equation_count = prod(samples.sample_shape) * self.channels
-        design = metric_basis.reshape(cases + (equation_count, self.rank))
-        response = metric_target.reshape(cases + (equation_count,))
-        weights = equation_weights.reshape(cases + (equation_count,))
-        case_count = prod(cases) if cases else 1
-        flat_design = design.reshape((case_count, equation_count, self.rank))
-        flat_response = response.reshape((case_count, equation_count))
-        flat_weights = weights.reshape((case_count, equation_count))
-
-        def solve_case(
-            matrix: Array, values: Array, equation_weight: Array
-        ) -> WeightedLeastSquaresResult:
-            return solve_weighted_least_squares(
-                matrix,
-                values,
-                weights=equation_weight,
-                center=False,
-                scale=resolved_policy.scale_frame,
-                ridge=resolved_policy.ridge,
-                rcond=resolved_policy.rcond,
-                min_samples=1,
-                max_features=self.rank,
-            )
-
-        linear_result = jax.vmap(solve_case)(
-            flat_design,
-            flat_response,
-            flat_weights,
+        linear_result = self._solve_projection(
+            metric_basis,
+            metric_target,
+            equation_weights,
+            cases,
+            prod(samples.sample_shape) * self.channels,
+            resolved_policy,
         )
         coefficients = linear_result.raw_coefficients.reshape(cases + (self.rank,))
         singular_values = linear_result.singular_values.reshape(
@@ -860,6 +842,40 @@ class LearnedFunctionFrame(AbstractBasisTrunk):
             case_shape=cases,
             frame_id=self.frame_id,
             method="weighted-scaled-ridge-svd",
+        )
+
+    def _solve_projection(
+        self,
+        basis: Array,
+        target: Array,
+        weights: Array,
+        cases: tuple[int, ...],
+        equation_count: int,
+        policy: FunctionProjectionPolicy,
+        /,
+    ) -> WeightedLeastSquaresResult:
+        """Flatten case/site/channel layout into independent weighted equations."""
+        case_count = prod(cases) if cases else 1
+
+        def solve_case(
+            matrix: Array, values: Array, equation_weight: Array
+        ) -> WeightedLeastSquaresResult:
+            return solve_weighted_least_squares(
+                matrix,
+                values,
+                weights=equation_weight,
+                center=False,
+                scale=policy.scale_frame,
+                ridge=policy.ridge,
+                rcond=policy.rcond,
+                min_samples=1,
+                max_features=self.rank,
+            )
+
+        return jax.vmap(solve_case)(
+            basis.reshape((case_count, equation_count, self.rank)),
+            target.reshape((case_count, equation_count)),
+            weights.reshape((case_count, equation_count)),
         )
 
     def frozen(self) -> "LearnedFunctionFrame":

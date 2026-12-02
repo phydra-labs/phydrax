@@ -406,6 +406,23 @@ def test_complete_rotation_evaluation_and_geometry_gradient() -> None:
     )
 
 
+def test_dense_translation_refuses_quartic_table_before_preparation() -> None:
+    plan = LaplaceMultipolePlan3D(
+        _POINTS,
+        jnp.full(3, -4.0),
+        jnp.full(3, 4.0),
+        depth=2,
+        expansion_order=64,
+        translation_route="dense",
+        maximum_coefficient_bytes=1 << 20,
+    )
+    with pytest.raises(
+        ValueError,
+        match="Dense translation preparation requires.*maximum_coefficient_bytes",
+    ):
+        plan.prepare()
+
+
 def test_rotation_resource_and_kernel_refusals() -> None:
     with pytest.raises(ValueError, match="at most 8"):
         _prepared(9)

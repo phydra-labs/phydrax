@@ -107,6 +107,212 @@ class FDAMRFillPatchResult(StrictModule):
         return self.workspaces
 
 
+def _fill_patch_time_fraction(
+    coarse_old_time: ArrayLike, coarse_new_time: ArrayLike, fill_time: ArrayLike, /
+) -> Array:
+    """Admit interpolation times identically for local and distributed FillPatch."""
+    dtype = jnp.result_type(coarse_old_time, coarse_new_time, fill_time, 1.0)
+    old_time = jnp.asarray(coarse_old_time, dtype=dtype)
+    new_time = jnp.asarray(coarse_new_time, dtype=dtype)
+    target_time = jnp.asarray(fill_time, dtype=dtype)
+    scale = jnp.maximum(
+        1.0,
+        jnp.maximum(
+            jnp.abs(old_time),
+            jnp.maximum(jnp.abs(new_time), jnp.abs(target_time)),
+        ),
+    )
+    tolerance = 16.0 * jnp.finfo(dtype).eps * scale
+    span = new_time - old_time
+    same_time = jnp.abs(span) <= tolerance
+    denominator = jnp.where(same_time, 1.0, span)
+    alpha = jnp.where(same_time, 0.0, (target_time - old_time) / denominator)
+    invalid_time = (
+        ~jnp.isfinite(old_time)
+        | ~jnp.isfinite(new_time)
+        | ~jnp.isfinite(target_time)
+        | (span < -tolerance)
+        | (target_time < old_time - tolerance)
+        | (target_time > new_time + tolerance)
+        | (same_time & (jnp.abs(target_time - old_time) > tolerance))
+    )
+    alpha = eqx.error_if(
+        alpha,
+        invalid_time,
+        "FillPatch time must lie within the coarse old/new interval.",
+    )
+    return jnp.clip(alpha, 0.0, 1.0)
+
+
+def _classify_fill_patch(
+    topology: BlockHierarchyTopology, level: int, dimension: int, /
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Resolve each active destination before preparing any coarse stencil."""
+    level_plan = topology.plan.levels[level]
+    block_shape = level_plan.block_shape
+    padded_shape = tuple(
+        size + 2 * width
+        for size, width in zip(block_shape, level_plan.halo_width, strict=True)
+    )
+    route_shape = (level_plan.maximum_blocks,) + padded_shape
+    sources = np.full(route_shape, int(FillPatchSource.INACTIVE), dtype=np.int8)
+    source_slots = np.full(route_shape, -1, dtype=np.int32)
+    source_local = np.full(route_shape + (dimension,), -1, dtype=np.int32)
+    mapped_global = np.full(route_shape + (dimension,), -1, dtype=np.int32)
+    metadata = topology.levels[level]
+    count = int(np.count_nonzero(np.asarray(metadata.active)))
+    logical = np.asarray(metadata.logical_indices, dtype=np.int32)
+    global_shape = topology.plan.global_cell_shapes[level]
+    logical_to_slot = {tuple(logical[slot]): slot for slot in range(count)}
+    ratio = None if level == 0 else topology.plan.levels[level - 1].refinement_ratio
+    periodic_axes = topology.plan.periodic_axes
+    for slot in range(count):
+        block_origin = tuple(
+            int(index) * size
+            for index, size in zip(logical[slot], block_shape, strict=True)
+        )
+        for padded_index in np.ndindex(padded_shape):
+            local = tuple(
+                index - width
+                for index, width in zip(padded_index, level_plan.halo_width, strict=True)
+            )
+            route_index = (slot,) + padded_index
+            if all(
+                0 <= index < size for index, size in zip(local, block_shape, strict=True)
+            ):
+                sources[route_index] = int(FillPatchSource.INTERIOR)
+                source_slots[route_index] = slot
+                source_local[route_index] = local
+                mapped_global[route_index] = tuple(
+                    origin + index
+                    for origin, index in zip(block_origin, local, strict=True)
+                )
+                continue
+            mapped = [
+                origin + index for origin, index in zip(block_origin, local, strict=True)
+            ]
+            wrapped, physical = _map_fill_patch_boundary(
+                mapped, global_shape, periodic_axes
+            )
+            if physical:
+                sources[route_index] = int(FillPatchSource.PHYSICAL_BOUNDARY)
+                continue
+            mapped_tuple = tuple(mapped)
+            mapped_global[route_index] = mapped_tuple
+            source_logical = tuple(
+                index // size
+                for index, size in zip(mapped_tuple, block_shape, strict=True)
+            )
+            same_slot = logical_to_slot.get(source_logical)
+            if same_slot is not None:
+                sources[route_index] = int(
+                    FillPatchSource.PERIODIC if wrapped else FillPatchSource.SAME_LEVEL
+                )
+                source_slots[route_index] = same_slot
+                source_local[route_index] = tuple(
+                    index % size
+                    for index, size in zip(mapped_tuple, block_shape, strict=True)
+                )
+                continue
+            if ratio is not None:
+                coarse_index = tuple(index // ratio for index in mapped_tuple)
+                if topology.cell_is_active(level - 1, coarse_index):
+                    sources[route_index] = int(FillPatchSource.COARSE_TIME_INTERPOLATED)
+                    continue
+            sources[route_index] = int(FillPatchSource.UNRESOLVED)
+    if np.any(sources == int(FillPatchSource.UNRESOLVED)):
+        raise ValueError(
+            "Prepared FillPatch rejected an unresolved interior/coarse route; increase proper nesting or coverage."
+        )
+    return sources, source_slots, source_local, mapped_global
+
+
+def _map_fill_patch_boundary(
+    coordinate: list[int], shape: tuple[int, ...], periodic_axes: tuple[bool, ...], /
+) -> tuple[bool, bool]:
+    """Wrap periodic axes in place and flag any physical-boundary crossing."""
+    wrapped = False
+    physical = False
+    for axis, extent in enumerate(shape):
+        if 0 <= coordinate[axis] < extent:
+            continue
+        if periodic_axes[axis]:
+            coordinate[axis] %= extent
+            wrapped = True
+        else:
+            physical = True
+    return wrapped, physical
+
+
+def _prepare_coarse_donors(
+    topology: BlockHierarchyTopology,
+    level: int,
+    dimension: int,
+    sources: np.ndarray,
+    mapped_global: np.ndarray,
+    /,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compile the coarse limiter stencil without changing source classification."""
+    route_shape = sources.shape
+    donor_count = 3**dimension
+    slots = np.full(route_shape + (donor_count,), -1, dtype=np.int32)
+    local_indices = np.full(route_shape + (donor_count, dimension), -1, dtype=np.int32)
+    valid = np.zeros(route_shape + (donor_count,), dtype=np.bool_)
+    children = np.full(route_shape + (dimension,), -1, dtype=np.int32)
+    if level == 0:
+        return slots, local_indices, valid, children
+    coarse_plan = topology.plan.levels[level - 1]
+    ratio = coarse_plan.refinement_ratio
+    if ratio is None:
+        return slots, local_indices, valid, children
+    metadata = topology.levels[level - 1]
+    count = int(np.count_nonzero(np.asarray(metadata.active)))
+    logical = np.asarray(metadata.logical_indices, dtype=np.int32)
+    logical_to_slot = {tuple(logical[slot]): slot for slot in range(count)}
+    block_shape = coarse_plan.block_shape
+    global_shape = topology.plan.global_cell_shapes[level - 1]
+    periodic_axes = topology.plan.periodic_axes
+    offsets = tuple(
+        tuple(index - 1 for index in stencil_index)
+        for stencil_index in np.ndindex((3,) * dimension)
+    )
+    for route_row in np.argwhere(
+        sources == int(FillPatchSource.COARSE_TIME_INTERPOLATED)
+    ):
+        route_index = tuple(route_row)
+        fine_global = tuple(mapped_global[route_index])
+        coarse_center = tuple(value // ratio for value in fine_global)
+        children[route_index] = tuple(value % ratio for value in fine_global)
+        for donor, offset in enumerate(offsets):
+            donor_global = [
+                center + delta
+                for center, delta in zip(coarse_center, offset, strict=True)
+            ]
+            for axis, extent in enumerate(global_shape):
+                if periodic_axes[axis]:
+                    donor_global[axis] %= extent
+                else:
+                    donor_global[axis] = min(max(donor_global[axis], 0), extent - 1)
+            donor_logical = tuple(
+                index // size
+                for index, size in zip(donor_global, block_shape, strict=True)
+            )
+            slot = logical_to_slot.get(donor_logical)
+            if slot is None:
+                raise ValueError(
+                    "Prepared FillPatch rejected a missing active interior "
+                    "coarse limiter donor; increase proper nesting."
+                )
+            donor_route = route_index + (donor,)
+            slots[donor_route] = slot
+            local_indices[donor_route] = tuple(
+                index % size
+                for index, size in zip(donor_global, block_shape, strict=True)
+            )
+            valid[donor_route] = True
+    return slots, local_indices, valid, children
+
+
 class FDAMRFillPatchPlan(StrictModule, NonTrainableState):
     """Prepared, source-classified cell-centered FillPatch routes for one AMR level."""
 
@@ -154,162 +360,15 @@ class FDAMRFillPatchPlan(StrictModule, NonTrainableState):
                 raise ValueError(
                     "FillPatch transfer ratio must match adjacent AMR levels."
                 )
-        level_plan = topology.plan.levels[level_]
-        padded_shape = tuple(
-            size + 2 * width
-            for size, width in zip(
-                level_plan.block_shape, level_plan.halo_width, strict=True
-            )
+        sources, source_slots, source_local, mapped_global = _classify_fill_patch(
+            topology, level_, dimension
         )
-        route_shape = (level_plan.maximum_blocks,) + padded_shape
-        sources = np.full(route_shape, int(FillPatchSource.INACTIVE), dtype=np.int8)
-        source_slots = np.full(route_shape, -1, dtype=np.int32)
-        source_local = np.full(route_shape + (dimension,), -1, dtype=np.int32)
-        mapped_global = np.full(route_shape + (dimension,), -1, dtype=np.int32)
-        metadata = topology.levels[level_]
-        count = int(np.count_nonzero(np.asarray(metadata.active)))
-        logical = np.asarray(metadata.logical_indices, dtype=np.int32)
-        global_shape = topology.plan.global_cell_shapes[level_]
-        block_shape = level_plan.block_shape
-        logical_to_slot = {tuple(logical[slot]): slot for slot in range(count)}
-        ratio = None if level_ == 0 else topology.plan.levels[level_ - 1].refinement_ratio
-        for slot in range(count):
-            block_origin = tuple(
-                int(index) * size
-                for index, size in zip(logical[slot], block_shape, strict=True)
-            )
-            for padded_index in np.ndindex(padded_shape):
-                local = tuple(
-                    index - width
-                    for index, width in zip(
-                        padded_index, level_plan.halo_width, strict=True
-                    )
-                )
-                route_index = (slot,) + padded_index
-                if all(
-                    0 <= index < size
-                    for index, size in zip(local, block_shape, strict=True)
-                ):
-                    sources[route_index] = int(FillPatchSource.INTERIOR)
-                    source_slots[route_index] = slot
-                    source_local[route_index] = local
-                    mapped_global[route_index] = tuple(
-                        origin + index
-                        for origin, index in zip(block_origin, local, strict=True)
-                    )
-                    continue
-                raw_global = [
-                    origin + index
-                    for origin, index in zip(block_origin, local, strict=True)
-                ]
-                mapped = list(raw_global)
-                wrapped = False
-                physical = False
-                for axis, extent in enumerate(global_shape):
-                    if 0 <= mapped[axis] < extent:
-                        continue
-                    if topology.plan.periodic_axes[axis]:
-                        mapped[axis] %= extent
-                        wrapped = True
-                    else:
-                        physical = True
-                if physical:
-                    sources[route_index] = int(FillPatchSource.PHYSICAL_BOUNDARY)
-                    continue
-                mapped_tuple = tuple(mapped)
-                mapped_global[route_index] = mapped_tuple
-                source_logical = tuple(
-                    index // size
-                    for index, size in zip(mapped_tuple, block_shape, strict=True)
-                )
-                same_slot = logical_to_slot.get(source_logical)
-                if same_slot is not None:
-                    sources[route_index] = int(
-                        FillPatchSource.PERIODIC
-                        if wrapped
-                        else FillPatchSource.SAME_LEVEL
-                    )
-                    source_slots[route_index] = same_slot
-                    source_local[route_index] = tuple(
-                        index % size
-                        for index, size in zip(mapped_tuple, block_shape, strict=True)
-                    )
-                    continue
-                if level_ > 0 and ratio is not None:
-                    coarse_index = tuple(index // ratio for index in mapped_tuple)
-                    if topology.cell_is_active(level_ - 1, coarse_index):
-                        sources[route_index] = int(
-                            FillPatchSource.COARSE_TIME_INTERPOLATED
-                        )
-                        continue
-                sources[route_index] = int(FillPatchSource.UNRESOLVED)
-        if np.any(sources == int(FillPatchSource.UNRESOLVED)):
-            raise ValueError(
-                "Prepared FillPatch rejected an unresolved interior/coarse route; increase proper nesting or coverage."
-            )
-        donor_count = 3**dimension
-        coarse_donor_slots = np.full(route_shape + (donor_count,), -1, dtype=np.int32)
-        coarse_donor_local = np.full(
-            route_shape + (donor_count, dimension), -1, dtype=np.int32
-        )
-        coarse_donor_valid = np.zeros(route_shape + (donor_count,), dtype=np.bool_)
-        coarse_child_indices = np.full(route_shape + (dimension,), -1, dtype=np.int32)
-        if level_ > 0 and ratio is not None:
-            coarse_metadata = topology.levels[level_ - 1]
-            coarse_count = int(np.count_nonzero(np.asarray(coarse_metadata.active)))
-            coarse_logical = np.asarray(coarse_metadata.logical_indices, dtype=np.int32)
-            coarse_logical_to_slot = {
-                tuple(coarse_logical[slot]): slot for slot in range(coarse_count)
-            }
-            coarse_block_shape = topology.plan.levels[level_ - 1].block_shape
-            coarse_global_shape = topology.plan.global_cell_shapes[level_ - 1]
-            stencil_offsets = tuple(
-                tuple(index - 1 for index in stencil_index)
-                for stencil_index in np.ndindex((3,) * dimension)
-            )
-            coarse_routes = np.argwhere(
-                sources == int(FillPatchSource.COARSE_TIME_INTERPOLATED)
-            )
-            for route_row in coarse_routes:
-                route_index = tuple(route_row)
-                fine_global = tuple(mapped_global[route_index])
-                coarse_center = tuple(value // ratio for value in fine_global)
-                coarse_child_indices[route_index] = tuple(
-                    value % ratio for value in fine_global
-                )
-                for donor, offset in enumerate(stencil_offsets):
-                    donor_global = [
-                        center + delta
-                        for center, delta in zip(coarse_center, offset, strict=True)
-                    ]
-                    for axis, extent in enumerate(coarse_global_shape):
-                        if topology.plan.periodic_axes[axis]:
-                            donor_global[axis] %= extent
-                        else:
-                            donor_global[axis] = min(
-                                max(donor_global[axis], 0), extent - 1
-                            )
-                    donor_logical = tuple(
-                        index // size
-                        for index, size in zip(
-                            donor_global, coarse_block_shape, strict=True
-                        )
-                    )
-                    donor_slot = coarse_logical_to_slot.get(donor_logical)
-                    if donor_slot is None:
-                        raise ValueError(
-                            "Prepared FillPatch rejected a missing active interior "
-                            "coarse limiter donor; increase proper nesting."
-                        )
-                    donor_route = route_index + (donor,)
-                    coarse_donor_slots[donor_route] = donor_slot
-                    coarse_donor_local[donor_route] = tuple(
-                        index % size
-                        for index, size in zip(
-                            donor_global, coarse_block_shape, strict=True
-                        )
-                    )
-                    coarse_donor_valid[donor_route] = True
+        (
+            coarse_donor_slots,
+            coarse_donor_local,
+            coarse_donor_valid,
+            coarse_child_indices,
+        ) = _prepare_coarse_donors(topology, level_, dimension, sources, mapped_global)
         physical_mask = sources == int(FillPatchSource.PHYSICAL_BOUNDARY)
         self.topology = topology
         self.level = level_
@@ -406,37 +465,7 @@ class FDAMRFillPatchPlan(StrictModule, NonTrainableState):
         )
         valid = same_mask
         if self.level > 0:
-            dtype = jnp.result_type(coarse_old_time, coarse_new_time, fill_time, 1.0)
-            old_time = jnp.asarray(coarse_old_time, dtype=dtype)
-            new_time = jnp.asarray(coarse_new_time, dtype=dtype)
-            target_time = jnp.asarray(fill_time, dtype=dtype)
-            scale = jnp.maximum(
-                1.0,
-                jnp.maximum(
-                    jnp.abs(old_time),
-                    jnp.maximum(jnp.abs(new_time), jnp.abs(target_time)),
-                ),
-            )
-            tolerance = 16.0 * jnp.finfo(dtype).eps * scale
-            span = new_time - old_time
-            same_time = jnp.abs(span) <= tolerance
-            denominator = jnp.where(same_time, 1.0, span)
-            alpha = jnp.where(same_time, 0.0, (target_time - old_time) / denominator)
-            invalid_time = (
-                ~jnp.isfinite(old_time)
-                | ~jnp.isfinite(new_time)
-                | ~jnp.isfinite(target_time)
-                | (span < -tolerance)
-                | (target_time < old_time - tolerance)
-                | (target_time > new_time + tolerance)
-                | (same_time & (jnp.abs(target_time - old_time) > tolerance))
-            )
-            alpha = eqx.error_if(
-                alpha,
-                invalid_time,
-                "FillPatch time must lie within the coarse old/new interval.",
-            )
-            alpha = jnp.clip(alpha, 0.0, 1.0)
+            alpha = _fill_patch_time_fraction(coarse_old_time, coarse_new_time, fill_time)
             old_donors = self._coarse_donor_values(coarse_old)
             new_donors = self._coarse_donor_values(coarse_new)
             donors = old_donors + alpha * (new_donors - old_donors)

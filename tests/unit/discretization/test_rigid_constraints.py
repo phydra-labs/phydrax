@@ -4,6 +4,7 @@
 
 
 import math
+from collections.abc import Callable
 from typing import Any
 
 import equinox as eqx
@@ -78,7 +79,7 @@ def _constant_load(force: Any, torque: Any) -> Any:
     return evaluate
 
 
-def test_rigid_constraints_scenario_1() -> None:
+def test_joint_plan_validation_and_static_scope() -> None:
     with pytest.raises(ValueError, match="nonzero"):
         phx.discretization.HingeJointSetPlan(
             jnp.asarray([1]),
@@ -130,6 +131,9 @@ def test_rigid_constraints_scenario_1() -> None:
     )
     with pytest.raises(ValueError, match="rows exceed"):
         overconstrained.prepare(one_mobile, one_reference)
+
+
+def test_fixed_and_hinge_residuals_are_objective_and_preserve_hinge_spin() -> None:
     _, bodies = _prepared_bodies(3, fixed_mask=[True, False, False])
     reference = _reference(
         bodies,
@@ -179,6 +183,9 @@ def test_rigid_constraints_scenario_1() -> None:
     residuals = graph.residuals(axial_state)
     assert jnp.max(jnp.abs(residuals.hinge_axis)) < 1.0e-12
     assert jnp.min(graph.hinge_alignment(axial_state)) > 0.99
+
+
+def test_fixed_joint_projects_pose_and_velocity_globally() -> None:
     _, bodies = _prepared_bodies(2, fixed_mask=[True, False])
     reference = _reference(bodies, [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
     graph = phx.discretization.RigidJointGraphPlan(
@@ -213,6 +220,9 @@ def test_rigid_constraints_scenario_1() -> None:
         result.accepted_state.kinematics.orientation[0], state.kinematics.orientation[0]
     )
     assert result.evaluation.diagnostics.quaternion_defect <= 1.0e-12
+
+
+def test_empty_graph_matches_unconstrained_rigid_kdk() -> None:
     _, bodies = _prepared_bodies(2, fixed_mask=[False, False])
     reference = _reference(bodies, [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
     force = jnp.asarray([[1.0, 0.0, 0.0], [0.0, -2.0, 0.0]])
@@ -513,30 +523,35 @@ def test_rigid_body_drift_masks_fixed_body_orientation() -> None:
     np.testing.assert_allclose(drifted_2d.orientation[1], [0.1], atol=1.0e-15)
 
 
-def test_rigid_body_kdk_gyroscopic_modes_precession_and_stability() -> None:
-    # Axisymmetric torque-free top (I_perp = 1.0, I_par = 2.5) with a fixed companion body.
-    i_perp = 1.0
-    i_par = 2.5
+def _torque_free_pair(
+    inertia: Array, angular_velocity: Array
+) -> tuple[
+    phx.discretization.PreparedRigidBodySet,
+    phx.discretization.RigidBodyKinematics,
+    phx.discretization.RigidBodyLoad,
+    Callable[
+        [Array, phx.discretization.RigidBodyKinematics, object],
+        phx.discretization.RigidBodyLoad,
+    ],
+]:
     ids = jnp.asarray([100, 101], dtype=jnp.int64)
     particles = phx.discretization.ParticleSetPlan(
         ids,
         jnp.asarray([1.0, 1.0], dtype=jnp.float64),
         ambient_dimension=3,
     ).prepare()
-    inertia_top = jnp.diag(jnp.asarray([i_perp, i_perp, i_par], dtype=jnp.float64))
     bodies = phx.discretization.RigidBodySetPlan(
         jnp.zeros((2,), dtype=jnp.int32),
-        jnp.stack((inertia_top, inertia_top), axis=0),
+        jnp.stack((inertia, inertia), axis=0),
         fixed_mask=jnp.asarray([True, False], dtype=jnp.bool_),
     ).prepare(particles)
 
-    omega_body_0 = jnp.asarray([1.2, -0.5, 2.0], dtype=jnp.float64)
     q0 = jnp.asarray([[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]], dtype=jnp.float64)
     kin0 = bodies.kinematics(
         jnp.asarray([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=jnp.float64),
         jnp.zeros((2, 3), dtype=jnp.float64),
         q0,
-        jnp.stack((jnp.zeros((3,), dtype=jnp.float64), omega_body_0), axis=0),
+        jnp.stack((jnp.zeros((3,), dtype=jnp.float64), angular_velocity), axis=0),
     )
     zero_load = phx.discretization.RigidBodyLoad(
         jnp.zeros((2, 3), dtype=jnp.float64),
@@ -544,10 +559,19 @@ def test_rigid_body_kdk_gyroscopic_modes_precession_and_stability() -> None:
     )
 
     def zero_load_fn(
-        time: Array, kinematics: phx.discretization.RigidBodyKinematics, args: Any
+        time: Array, kinematics: phx.discretization.RigidBodyKinematics, args: object
     ) -> phx.discretization.RigidBodyLoad:
         del time, kinematics, args
         return zero_load
+
+    return bodies, kin0, zero_load, zero_load_fn
+
+
+def test_gyroscopic_modes_match_analytic_torque_free_precession() -> None:
+    i_perp, i_par = 1.0, 2.5
+    inertia_top = jnp.diag(jnp.asarray([i_perp, i_perp, i_par], dtype=jnp.float64))
+    omega_body_0 = jnp.asarray([1.2, -0.5, 2.0], dtype=jnp.float64)
+    bodies, kin0, zero_load, zero_load_fn = _torque_free_pair(inertia_top, omega_body_0)
 
     steps = 200
     dt = jnp.asarray(2.0e-3, dtype=jnp.float64)
@@ -640,19 +664,12 @@ def test_rigid_body_kdk_gyroscopic_modes_precession_and_stability() -> None:
             )
             assert abs(ef - e0) / e0 < 1.0e-12
 
-    # Large-step energy preservation: Cayley stays machine-exact while explicit diverges.
+
+def test_cayley_preserves_energy_when_explicit_large_steps_are_unstable() -> None:
     inertia_tri = jnp.diag(jnp.asarray([1.0, 2.0, 3.5], dtype=jnp.float64))
-    bodies_tri = phx.discretization.RigidBodySetPlan(
-        jnp.zeros((2,), dtype=jnp.int32),
-        jnp.stack((inertia_tri, inertia_tri), axis=0),
-        fixed_mask=jnp.asarray([True, False], dtype=jnp.bool_),
-    ).prepare(particles)
     omega_large = jnp.asarray([0.6, 2.5, -0.8], dtype=jnp.float64)
-    kin_tri = bodies_tri.kinematics(
-        jnp.asarray([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=jnp.float64),
-        jnp.zeros((2, 3), dtype=jnp.float64),
-        q0,
-        jnp.stack((jnp.zeros((3,), dtype=jnp.float64), omega_large), axis=0),
+    bodies_tri, kin_tri, zero_load, zero_load_fn = _torque_free_pair(
+        inertia_tri, omega_large
     )
     e0_tri = float(0.5 * jnp.dot(omega_large, inertia_tri @ omega_large))
     large_dt = jnp.asarray(0.25, dtype=jnp.float64)
@@ -696,7 +713,9 @@ def test_rigid_body_kdk_gyroscopic_modes_precession_and_stability() -> None:
         or float(jnp.max(jnp.abs(energies_explicit - e0_tri)) / e0_tri) > 1.0
     )
 
-    # 2D parity: explicit, cayley, and symplectic modes match identically.
+
+def test_gyroscopic_modes_agree_for_planar_rotation() -> None:
+    dt = jnp.asarray(2.0e-3, dtype=jnp.float64)
     _, bodies_2d = _prepared_bodies(2, fixed_mask=[True, False], dimension=2)
     ref_2d = _reference(bodies_2d, [[0.0, 0.0], [1.0, 0.0]])
     force_2d = jnp.asarray([[0.0, 0.0], [1.0, -0.5]], dtype=jnp.float64)
@@ -744,7 +763,12 @@ def test_rigid_body_kdk_gyroscopic_modes_precession_and_stability() -> None:
         atol=1.0e-15,
     )
 
-    # Negative step size propagates Cayley failure into RigidBodyStepResult.successful.
+
+def test_gyroscopic_step_refuses_invalid_time_and_rotation_policy() -> None:
+    inertia = jnp.diag(jnp.asarray([1.0, 1.0, 2.5], dtype=jnp.float64))
+    omega = jnp.asarray([1.2, -0.5, 2.0], dtype=jnp.float64)
+    bodies, kin0, zero_load, zero_load_fn = _torque_free_pair(inertia, omega)
+    dt = jnp.asarray(2.0e-3, dtype=jnp.float64)
     bad_step = phx.discretization.rigid_body_kick_drift_kick(
         bodies,
         kin0,

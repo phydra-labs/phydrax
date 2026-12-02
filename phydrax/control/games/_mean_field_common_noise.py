@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from enum import IntEnum
 from math import isfinite, prod
 from typing import Any, Callable, Hashable, Sequence
@@ -569,6 +570,238 @@ def _global_failure_status(
     return next(status for status in priority if status in statuses)
 
 
+@dataclass(slots=True)
+class _ConditionalLawStep:
+    current_ess: Array
+    cluster_count: int
+    status: CommonNoiseMeanFieldStatus
+    response: FrozenLawBestResponseResult | None = None
+    response_valid: bool | None = None
+    induced: EmpiricalMeanField | None = None
+    compatible_induced: bool = False
+    induced_ess: Array | None = None
+    induced_valid: bool | None = None
+    distance: Array | None = None
+
+
+def _evaluate_conditional_law_step(
+    problem: CommonNoiseMeanFieldProblem,
+    plan: CommonNoiseMeanFieldPlan,
+    flow: EmpiricalMeanField,
+    history: Any,
+    labels: tuple[Hashable, ...],
+    used_flow_ids: set[str],
+    used_source_path_ids: set[str],
+    dtype: jnp.dtype,
+    args: Any,
+    /,
+) -> _ConditionalLawStep:
+    current_valid, current_ess, cluster_count = _cluster_evidence(flow, labels)
+    step = _ConditionalLawStep(
+        current_ess, cluster_count, CommonNoiseMeanFieldStatus.INVALID_INDUCED_LAW
+    )
+    if cluster_count < plan.minimum_independent_clusters:
+        step.status = CommonNoiseMeanFieldStatus.INSUFFICIENT_INDEPENDENT_CLUSTERS
+        return step
+    if not bool(current_valid):
+        return step
+    if float(current_ess) < plan.minimum_effective_sample_size:
+        step.status = CommonNoiseMeanFieldStatus.LOW_EFFECTIVE_SAMPLE_SIZE
+        return step
+
+    response = problem.best_response(flow, history, args)
+    if not isinstance(response, FrozenLawBestResponseResult):
+        step.status = CommonNoiseMeanFieldStatus.INVALID_BEST_RESPONSE
+        return step
+    step.response = response
+    step.response_valid = (
+        bool(response.valid)
+        and int(response.status) == int(FrozenLawBestResponseStatus.SUCCESS)
+        and bool(response.law_evidence_valid)
+        and bool(response.effective_sample_size_sufficient)
+        and _best_response_matches_flow(response, flow)
+    )
+    if not step.response_valid:
+        step.status = CommonNoiseMeanFieldStatus.INVALID_BEST_RESPONSE
+        return step
+
+    induced = problem.induced_flow(response, history, args)
+    if not isinstance(induced, EmpiricalMeanField):
+        return step
+    step.induced = induced
+    step.compatible_induced = (
+        _compatible_flows(flow, induced) and len(labels) == induced.num_particles
+    )
+    if not step.compatible_induced:
+        step.induced_valid = False
+        return step
+    induced_valid, induced_ess, induced_cluster_count = _cluster_evidence(induced, labels)
+    step.induced_ess = induced_ess
+    identity_is_new = _induced_identity_is_new(
+        flow, induced, response, used_flow_ids, used_source_path_ids
+    )
+    step.induced_valid = (
+        bool(induced_valid) and induced_cluster_count == cluster_count and identity_is_new
+    )
+    if not step.induced_valid:
+        return step
+    used_flow_ids.add(induced.mean_field_id)
+    if induced.source_path_id is not None:
+        used_source_path_ids.add(induced.source_path_id)
+    if float(induced_ess) < plan.minimum_effective_sample_size:
+        step.status = CommonNoiseMeanFieldStatus.LOW_EFFECTIVE_SAMPLE_SIZE
+        return step
+
+    distance = jnp.asarray(
+        problem.law_distance(flow, induced, history, args), dtype=dtype
+    )
+    if distance.shape != ():
+        step.status = CommonNoiseMeanFieldStatus.INVALID_LAW_DISTANCE
+        return step
+    step.distance = distance
+    if not bool(jnp.isfinite(distance)):
+        step.status = CommonNoiseMeanFieldStatus.NONFINITE_LAW_DISTANCE
+    elif float(distance) < 0.0:
+        step.status = CommonNoiseMeanFieldStatus.INVALID_LAW_DISTANCE
+    else:
+        step.status = (
+            CommonNoiseMeanFieldStatus.SUCCESS
+            if float(distance) <= plan.consistency_tolerance
+            else CommonNoiseMeanFieldStatus.MAX_ITERATIONS
+        )
+    return step
+
+
+def _build_conditional_mixture(
+    problem: CommonNoiseMeanFieldProblem,
+    plan: CommonNoiseMeanFieldPlan,
+    flow: EmpiricalMeanField,
+    induced: EmpiricalMeanField,
+    labels: tuple[Hashable, ...],
+    iteration: int,
+    history: Any,
+    used_flow_ids: set[str],
+    args: Any,
+    /,
+) -> tuple[EmpiricalMeanField, tuple[Hashable, ...]] | CommonNoiseMeanFieldStatus:
+    mixture_builder = problem.law_mixture
+    if mixture_builder is None:  # guarded by the preflight requirement
+        raise RuntimeError("Missing law_mixture after validation.")
+    mixture = mixture_builder(flow, induced, plan.damping, iteration, history, args)
+    if not isinstance(mixture, EmpiricalMeanField):
+        return CommonNoiseMeanFieldStatus.INVALID_LAW_MIXTURE
+    law_mixture_valid, expected_order, mixture_order = _law_mixture_evidence(
+        flow, induced, mixture, plan.damping, used_flow_ids
+    )
+    if not law_mixture_valid or expected_order is None or mixture_order is None:
+        return CommonNoiseMeanFieldStatus.INVALID_LAW_MIXTURE
+    mixture_labels = _aligned_mixture_cluster_labels(
+        flow, induced, labels, expected_order, mixture_order
+    )
+    mixture_valid, mixture_ess, mixture_cluster_count = _cluster_evidence(
+        mixture, mixture_labels
+    )
+    if not bool(mixture_valid):
+        return CommonNoiseMeanFieldStatus.INVALID_LAW_MIXTURE
+    if mixture_cluster_count < plan.minimum_independent_clusters:
+        return CommonNoiseMeanFieldStatus.INSUFFICIENT_INDEPENDENT_CLUSTERS
+    if float(mixture_ess) < plan.minimum_effective_sample_size:
+        return CommonNoiseMeanFieldStatus.LOW_EFFECTIVE_SAMPLE_SIZE
+    used_flow_ids.add(mixture.mean_field_id)
+    return mixture, mixture_labels
+
+
+class _ConditionalRunHistory:
+    """Fixed-capacity scenario receipts, including incomplete attempt evidence."""
+
+    def __init__(self, capacity: int, scenario_count: int, dtype: jnp.dtype, /) -> None:
+        shape = (capacity, scenario_count)
+        self.distance_history = jnp.full(shape, jnp.nan, dtype=dtype)
+        self.aggregate_distance_history = jnp.full((capacity,), jnp.nan, dtype=dtype)
+        self.maximum_distance_history = jnp.full((capacity,), jnp.nan, dtype=dtype)
+        self.current_ess_history = jnp.full(shape, jnp.nan, dtype=dtype)
+        self.induced_ess_history = jnp.full(shape, jnp.nan, dtype=dtype)
+        self.cluster_count_history = jnp.zeros(shape, dtype=jnp.int32)
+        self.best_response_validity = jnp.zeros(shape, dtype=jnp.bool_)
+        self.induced_flow_validity = jnp.zeros(shape, dtype=jnp.bool_)
+        self.consistency_validity = jnp.zeros(shape, dtype=jnp.bool_)
+        self.scenario_iteration_validity = jnp.zeros(shape, dtype=jnp.bool_)
+        self.iteration_validity = jnp.zeros((capacity,), dtype=jnp.bool_)
+        self.scenario_status_history = jnp.full(
+            shape,
+            int(CommonNoiseMeanFieldStatus.ZERO_PROBABILITY_SCENARIO),
+            dtype=jnp.int32,
+        )
+        self.current_flow_ids: list[list[str | None]] = [
+            [None] * scenario_count for _ in range(capacity)
+        ]
+        self.induced_flow_ids: list[list[str | None]] = [
+            [None] * scenario_count for _ in range(capacity)
+        ]
+        self.current_source_ids: list[list[str | None]] = [
+            [None] * scenario_count for _ in range(capacity)
+        ]
+        self.induced_source_ids: list[list[str | None]] = [
+            [None] * scenario_count for _ in range(capacity)
+        ]
+        self.response_path_ids: list[list[str | None]] = [
+            [None] * scenario_count for _ in range(capacity)
+        ]
+        self.response_flow_ids: list[list[str | None]] = [
+            [None] * scenario_count for _ in range(capacity)
+        ]
+        self.response_history_ids: list[list[str | None]] = [
+            [None] * scenario_count for _ in range(capacity)
+        ]
+
+    def record_step(
+        self,
+        iteration: int,
+        scenario_index: int,
+        history_id: str,
+        step: _ConditionalLawStep,
+        /,
+    ) -> None:
+        slot = (iteration, scenario_index)
+        self.current_ess_history = self.current_ess_history.at[slot].set(step.current_ess)
+        self.cluster_count_history = self.cluster_count_history.at[slot].set(
+            step.cluster_count
+        )
+        if step.response is not None:
+            response = step.response
+            self.response_path_ids[iteration][scenario_index] = response.paths.path_id
+            self.response_flow_ids[iteration][scenario_index] = response.flow_id
+            self.response_history_ids[iteration][scenario_index] = history_id
+        if step.response_valid is not None:
+            self.best_response_validity = self.best_response_validity.at[slot].set(
+                step.response_valid
+            )
+        if step.induced is not None:
+            self.induced_flow_ids[iteration][scenario_index] = step.induced.mean_field_id
+            if step.compatible_induced:
+                self.induced_source_ids[iteration][scenario_index] = (
+                    step.induced.source_path_id
+                )
+        if step.induced_ess is not None:
+            self.induced_ess_history = self.induced_ess_history.at[slot].set(
+                step.induced_ess
+            )
+        if step.induced_valid is not None:
+            self.induced_flow_validity = self.induced_flow_validity.at[slot].set(
+                step.induced_valid
+            )
+        if step.distance is not None:
+            self.distance_history = self.distance_history.at[slot].set(step.distance)
+        if step.status in (
+            CommonNoiseMeanFieldStatus.SUCCESS,
+            CommonNoiseMeanFieldStatus.MAX_ITERATIONS,
+        ):
+            self.consistency_validity = self.consistency_validity.at[slot].set(True)
+            self.scenario_iteration_validity = self.scenario_iteration_validity.at[
+                slot
+            ].set(True)
+
+
 def solve_common_noise_mean_field_fixed_point(
     problem: CommonNoiseMeanFieldProblem,
     plan: CommonNoiseMeanFieldPlan,
@@ -599,42 +832,7 @@ def solve_common_noise_mean_field_fixed_point(
     dtype = inexact_result_type(
         *(flow.particles for flow in problem.initial_conditional_flows)
     )
-    shape = (capacity, scenario_count)
-    distance_history = jnp.full(shape, jnp.nan, dtype=dtype)
-    aggregate_distance_history = jnp.full((capacity,), jnp.nan, dtype=dtype)
-    maximum_distance_history = jnp.full((capacity,), jnp.nan, dtype=dtype)
-    current_ess_history = jnp.full(shape, jnp.nan, dtype=dtype)
-    induced_ess_history = jnp.full(shape, jnp.nan, dtype=dtype)
-    cluster_count_history = jnp.zeros(shape, dtype=jnp.int32)
-    best_response_validity = jnp.zeros(shape, dtype=jnp.bool_)
-    induced_flow_validity = jnp.zeros(shape, dtype=jnp.bool_)
-    consistency_validity = jnp.zeros(shape, dtype=jnp.bool_)
-    scenario_iteration_validity = jnp.zeros(shape, dtype=jnp.bool_)
-    iteration_validity = jnp.zeros((capacity,), dtype=jnp.bool_)
-    scenario_status_history = jnp.full(
-        shape, int(CommonNoiseMeanFieldStatus.ZERO_PROBABILITY_SCENARIO), dtype=jnp.int32
-    )
-    current_flow_ids: list[list[str | None]] = [
-        [None] * scenario_count for _ in range(capacity)
-    ]
-    induced_flow_ids: list[list[str | None]] = [
-        [None] * scenario_count for _ in range(capacity)
-    ]
-    current_source_ids: list[list[str | None]] = [
-        [None] * scenario_count for _ in range(capacity)
-    ]
-    induced_source_ids: list[list[str | None]] = [
-        [None] * scenario_count for _ in range(capacity)
-    ]
-    response_path_ids: list[list[str | None]] = [
-        [None] * scenario_count for _ in range(capacity)
-    ]
-    response_flow_ids: list[list[str | None]] = [
-        [None] * scenario_count for _ in range(capacity)
-    ]
-    response_history_ids: list[list[str | None]] = [
-        [None] * scenario_count for _ in range(capacity)
-    ]
+    history = _ConditionalRunHistory(capacity, scenario_count, dtype)
 
     supported = problem.scenario_probabilities > 0.0
     current = list(problem.initial_conditional_flows)
@@ -666,157 +864,40 @@ def solve_common_noise_mean_field_fixed_point(
 
         for scenario_index in range(scenario_count):
             flow = current[scenario_index]
-            current_flow_ids[iteration][scenario_index] = flow.mean_field_id
-            current_source_ids[iteration][scenario_index] = flow.source_path_id
+            history.current_flow_ids[iteration][scenario_index] = flow.mean_field_id
+            history.current_source_ids[iteration][scenario_index] = flow.source_path_id
             if not bool(supported[scenario_index]):
                 continue
-            history = problem.common_histories[scenario_index]
-            labels = current_labels[scenario_index]
-            current_valid, current_ess, cluster_count = _cluster_evidence(flow, labels)
-            current_ess_history = current_ess_history.at[iteration, scenario_index].set(
-                current_ess
-            )
-            cluster_count_history = cluster_count_history.at[
-                iteration, scenario_index
-            ].set(cluster_count)
-            if cluster_count < plan.minimum_independent_clusters:
-                iteration_statuses[scenario_index] = (
-                    CommonNoiseMeanFieldStatus.INSUFFICIENT_INDEPENDENT_CLUSTERS
-                )
-                continue
-            if not bool(current_valid):
-                iteration_statuses[scenario_index] = (
-                    CommonNoiseMeanFieldStatus.INVALID_INDUCED_LAW
-                )
-                continue
-            if float(current_ess) < plan.minimum_effective_sample_size:
-                iteration_statuses[scenario_index] = (
-                    CommonNoiseMeanFieldStatus.LOW_EFFECTIVE_SAMPLE_SIZE
-                )
-                continue
-
-            response = problem.best_response(flow, history, args)
-            if not isinstance(response, FrozenLawBestResponseResult):
-                iteration_statuses[scenario_index] = (
-                    CommonNoiseMeanFieldStatus.INVALID_BEST_RESPONSE
-                )
-                continue
-            response_this_iteration[scenario_index] = response
-            final_responses[scenario_index] = response
-            response_path_ids[iteration][scenario_index] = response.paths.path_id
-            response_flow_ids[iteration][scenario_index] = response.flow_id
-            response_history_ids[iteration][scenario_index] = problem.common_history_ids[
-                scenario_index
-            ]
-            response_valid = (
-                bool(response.valid)
-                and int(response.status) == int(FrozenLawBestResponseStatus.SUCCESS)
-                and bool(response.law_evidence_valid)
-                and bool(response.effective_sample_size_sufficient)
-                and _best_response_matches_flow(response, flow)
-            )
-            best_response_validity = best_response_validity.at[
-                iteration, scenario_index
-            ].set(response_valid)
-            if not response_valid:
-                iteration_statuses[scenario_index] = (
-                    CommonNoiseMeanFieldStatus.INVALID_BEST_RESPONSE
-                )
-                continue
-
-            induced = problem.induced_flow(response, history, args)
-            if not isinstance(induced, EmpiricalMeanField):
-                iteration_statuses[scenario_index] = (
-                    CommonNoiseMeanFieldStatus.INVALID_INDUCED_LAW
-                )
-                continue
-            induced_this_iteration[scenario_index] = induced
-            final_induced[scenario_index] = induced
-            induced_flow_ids[iteration][scenario_index] = induced.mean_field_id
-            if (
-                not _compatible_flows(flow, induced)
-                or len(labels) != induced.num_particles
-            ):
-                induced_flow_validity = induced_flow_validity.at[
-                    iteration, scenario_index
-                ].set(False)
-                iteration_statuses[scenario_index] = (
-                    CommonNoiseMeanFieldStatus.INVALID_INDUCED_LAW
-                )
-                continue
-            induced_source_ids[iteration][scenario_index] = induced.source_path_id
-            induced_valid, induced_ess, induced_cluster_count = _cluster_evidence(
-                induced, labels
-            )
-            induced_ess_history = induced_ess_history.at[iteration, scenario_index].set(
-                induced_ess
-            )
-            identity_is_new = _induced_identity_is_new(
+            step = _evaluate_conditional_law_step(
+                problem,
+                plan,
                 flow,
-                induced,
-                response,
+                problem.common_histories[scenario_index],
+                current_labels[scenario_index],
                 used_flow_ids,
                 used_source_path_ids,
+                dtype,
+                args,
             )
-            law_valid = (
-                bool(induced_valid)
-                and induced_cluster_count == cluster_count
-                and identity_is_new
+            history.record_step(
+                iteration,
+                scenario_index,
+                problem.common_history_ids[scenario_index],
+                step,
             )
-            induced_flow_validity = induced_flow_validity.at[
-                iteration, scenario_index
-            ].set(law_valid)
-            if not law_valid:
-                iteration_statuses[scenario_index] = (
-                    CommonNoiseMeanFieldStatus.INVALID_INDUCED_LAW
-                )
-                continue
-            used_flow_ids.add(induced.mean_field_id)
-            if induced.source_path_id is not None:
-                used_source_path_ids.add(induced.source_path_id)
-            if float(induced_ess) < plan.minimum_effective_sample_size:
-                iteration_statuses[scenario_index] = (
-                    CommonNoiseMeanFieldStatus.LOW_EFFECTIVE_SAMPLE_SIZE
-                )
-                continue
+            if step.response is not None:
+                response_this_iteration[scenario_index] = step.response
+                final_responses[scenario_index] = step.response
+            if step.induced is not None:
+                induced_this_iteration[scenario_index] = step.induced
+                final_induced[scenario_index] = step.induced
+            if step.distance is not None:
+                final_distances = final_distances.at[scenario_index].set(step.distance)
+            iteration_statuses[scenario_index] = step.status
 
-            distance = jnp.asarray(
-                problem.law_distance(flow, induced, history, args), dtype=dtype
-            )
-            if distance.shape != ():
-                iteration_statuses[scenario_index] = (
-                    CommonNoiseMeanFieldStatus.INVALID_LAW_DISTANCE
-                )
-                continue
-            distance_history = distance_history.at[iteration, scenario_index].set(
-                distance
-            )
-            final_distances = final_distances.at[scenario_index].set(distance)
-            if not bool(jnp.isfinite(distance)):
-                iteration_statuses[scenario_index] = (
-                    CommonNoiseMeanFieldStatus.NONFINITE_LAW_DISTANCE
-                )
-                continue
-            if float(distance) < 0.0:
-                iteration_statuses[scenario_index] = (
-                    CommonNoiseMeanFieldStatus.INVALID_LAW_DISTANCE
-                )
-                continue
-            consistency_validity = consistency_validity.at[iteration, scenario_index].set(
-                True
-            )
-            scenario_iteration_validity = scenario_iteration_validity.at[
-                iteration, scenario_index
-            ].set(True)
-            iteration_statuses[scenario_index] = (
-                CommonNoiseMeanFieldStatus.SUCCESS
-                if float(distance) <= plan.consistency_tolerance
-                else CommonNoiseMeanFieldStatus.MAX_ITERATIONS
-            )
-
-        scenario_status_history = scenario_status_history.at[iteration].set(
-            jnp.asarray([int(value) for value in iteration_statuses], dtype=jnp.int32)
-        )
+        history.scenario_status_history = history.scenario_status_history.at[
+            iteration
+        ].set(jnp.asarray([int(value) for value in iteration_statuses], dtype=jnp.int32))
         final_scenario_statuses = iteration_statuses
         supported_statuses = [
             iteration_statuses[index]
@@ -855,75 +936,26 @@ def solve_common_noise_mean_field_fixed_point(
                     next_current[scenario_index] = induced
                     continue
 
-                mixture_builder = problem.law_mixture
-                if mixture_builder is None:  # guarded by the preflight requirement
-                    raise RuntimeError("Missing law_mixture after validation.")
-                flow = current[scenario_index]
-                history = problem.common_histories[scenario_index]
-                mixture = mixture_builder(
-                    flow, induced, plan.damping, iteration, history, args
+                mixed = _build_conditional_mixture(
+                    problem,
+                    plan,
+                    current[scenario_index],
+                    induced,
+                    current_labels[scenario_index],
+                    iteration,
+                    problem.common_histories[scenario_index],
+                    used_flow_ids,
+                    args,
                 )
-                if not isinstance(mixture, EmpiricalMeanField):
-                    scenario_iteration_validity = scenario_iteration_validity.at[
-                        iteration, scenario_index
-                    ].set(False)
-                    iteration_statuses[scenario_index] = (
-                        CommonNoiseMeanFieldStatus.INVALID_LAW_MIXTURE
+                if isinstance(mixed, CommonNoiseMeanFieldStatus):
+                    history.scenario_iteration_validity = (
+                        history.scenario_iteration_validity.at[
+                            iteration, scenario_index
+                        ].set(False)
                     )
+                    iteration_statuses[scenario_index] = mixed
                     continue
-                labels = current_labels[scenario_index]
-                (
-                    law_mixture_valid,
-                    expected_order,
-                    mixture_order,
-                ) = _law_mixture_evidence(
-                    flow, induced, mixture, plan.damping, used_flow_ids
-                )
-                if (
-                    not law_mixture_valid
-                    or expected_order is None
-                    or mixture_order is None
-                ):
-                    scenario_iteration_validity = scenario_iteration_validity.at[
-                        iteration, scenario_index
-                    ].set(False)
-                    iteration_statuses[scenario_index] = (
-                        CommonNoiseMeanFieldStatus.INVALID_LAW_MIXTURE
-                    )
-                    continue
-                mixture_labels = _aligned_mixture_cluster_labels(
-                    flow, induced, labels, expected_order, mixture_order
-                )
-                mixture_valid, mixture_ess, mixture_cluster_count = _cluster_evidence(
-                    mixture, mixture_labels
-                )
-                if not bool(mixture_valid):
-                    scenario_iteration_validity = scenario_iteration_validity.at[
-                        iteration, scenario_index
-                    ].set(False)
-                    iteration_statuses[scenario_index] = (
-                        CommonNoiseMeanFieldStatus.INVALID_LAW_MIXTURE
-                    )
-                    continue
-                if mixture_cluster_count < plan.minimum_independent_clusters:
-                    scenario_iteration_validity = scenario_iteration_validity.at[
-                        iteration, scenario_index
-                    ].set(False)
-                    iteration_statuses[scenario_index] = (
-                        CommonNoiseMeanFieldStatus.INSUFFICIENT_INDEPENDENT_CLUSTERS
-                    )
-                    continue
-                if float(mixture_ess) < plan.minimum_effective_sample_size:
-                    scenario_iteration_validity = scenario_iteration_validity.at[
-                        iteration, scenario_index
-                    ].set(False)
-                    iteration_statuses[scenario_index] = (
-                        CommonNoiseMeanFieldStatus.LOW_EFFECTIVE_SAMPLE_SIZE
-                    )
-                    continue
-                next_current[scenario_index] = mixture
-                next_labels[scenario_index] = mixture_labels
-                used_flow_ids.add(mixture.mean_field_id)
+                next_current[scenario_index], next_labels[scenario_index] = mixed
 
             mixture_failures = [
                 iteration_statuses[index]
@@ -936,7 +968,9 @@ def solve_common_noise_mean_field_fixed_point(
                 )
             ]
             if mixture_failures:
-                scenario_status_history = scenario_status_history.at[iteration].set(
+                history.scenario_status_history = history.scenario_status_history.at[
+                    iteration
+                ].set(
                     jnp.asarray(
                         [int(value) for value in iteration_statuses], dtype=jnp.int32
                     )
@@ -945,11 +979,13 @@ def solve_common_noise_mean_field_fixed_point(
                 status = _global_failure_status(mixture_failures)
                 break
 
-        iteration_validity = iteration_validity.at[iteration].set(True)
+        history.iteration_validity = history.iteration_validity.at[iteration].set(True)
         accepted_iterations += 1
         accepted_iteration = iteration
-        conditional_distances = distance_history[iteration]
-        aggregate_distance_history = aggregate_distance_history.at[iteration].set(
+        conditional_distances = history.distance_history[iteration]
+        history.aggregate_distance_history = history.aggregate_distance_history.at[
+            iteration
+        ].set(
             jnp.sum(
                 jnp.where(
                     supported,
@@ -958,9 +994,9 @@ def solve_common_noise_mean_field_fixed_point(
                 )
             )
         )
-        maximum_distance_history = maximum_distance_history.at[iteration].set(
-            jnp.max(jnp.where(supported, conditional_distances, -jnp.inf))
-        )
+        history.maximum_distance_history = history.maximum_distance_history.at[
+            iteration
+        ].set(jnp.max(jnp.where(supported, conditional_distances, -jnp.inf)))
         if all_converged:
             status = CommonNoiseMeanFieldStatus.SUCCESS
             final_induced = induced_this_iteration
@@ -988,18 +1024,18 @@ def solve_common_noise_mean_field_fixed_point(
         conditional_flows=tuple(current),
         induced_conditional_flows=tuple(final_induced),
         best_response_results=tuple(final_responses),
-        distance_history=distance_history,
-        aggregate_distance_history=aggregate_distance_history,
-        maximum_conditional_distance_history=maximum_distance_history,
-        current_effective_sample_size_history=current_ess_history,
-        induced_effective_sample_size_history=induced_ess_history,
-        independent_cluster_count_history=cluster_count_history,
-        best_response_validity_history=best_response_validity,
-        induced_flow_validity_history=induced_flow_validity,
-        consistency_validity_history=consistency_validity,
-        scenario_iteration_validity_history=scenario_iteration_validity,
-        iteration_validity_history=iteration_validity,
-        scenario_status_history=scenario_status_history,
+        distance_history=history.distance_history,
+        aggregate_distance_history=history.aggregate_distance_history,
+        maximum_conditional_distance_history=history.maximum_distance_history,
+        current_effective_sample_size_history=history.current_ess_history,
+        induced_effective_sample_size_history=history.induced_ess_history,
+        independent_cluster_count_history=history.cluster_count_history,
+        best_response_validity_history=history.best_response_validity,
+        induced_flow_validity_history=history.induced_flow_validity,
+        consistency_validity_history=history.consistency_validity,
+        scenario_iteration_validity_history=history.scenario_iteration_validity,
+        iteration_validity_history=history.iteration_validity,
+        scenario_status_history=history.scenario_status_history,
         scenario_statuses=jnp.asarray(
             [int(value) for value in final_scenario_statuses], dtype=jnp.int32
         ),
@@ -1017,14 +1053,14 @@ def solve_common_noise_mean_field_fixed_point(
         common_histories=problem.common_histories,
         scenario_ids=problem.scenario_ids,
         common_history_ids=problem.common_history_ids,
-        current_flow_ids=tuple(tuple(row) for row in current_flow_ids),
-        induced_flow_ids=tuple(tuple(row) for row in induced_flow_ids),
-        current_source_path_ids=tuple(tuple(row) for row in current_source_ids),
-        induced_source_path_ids=tuple(tuple(row) for row in induced_source_ids),
-        best_response_path_ids=tuple(tuple(row) for row in response_path_ids),
-        best_response_flow_ids=tuple(tuple(row) for row in response_flow_ids),
+        current_flow_ids=tuple(tuple(row) for row in history.current_flow_ids),
+        induced_flow_ids=tuple(tuple(row) for row in history.induced_flow_ids),
+        current_source_path_ids=tuple(tuple(row) for row in history.current_source_ids),
+        induced_source_path_ids=tuple(tuple(row) for row in history.induced_source_ids),
+        best_response_path_ids=tuple(tuple(row) for row in history.response_path_ids),
+        best_response_flow_ids=tuple(tuple(row) for row in history.response_flow_ids),
         best_response_common_history_ids=tuple(
-            tuple(row) for row in response_history_ids
+            tuple(row) for row in history.response_history_ids
         ),
         problem_id=problem.problem_id,
         plan_id=plan.plan_id,

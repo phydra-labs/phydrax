@@ -70,7 +70,7 @@ def _small_spde() -> Any:
     )
 
 
-def test_fokker_planck_approximation_scenario_1() -> None:
+def test_path_ensemble_has_fixed_output_grid_replay_and_backend_evidence() -> None:
     problem = _brownian_problem()
     plan = _ensemble_plan()
     first = solve_stochastic_path_ensemble(
@@ -86,6 +86,9 @@ def test_fokker_planck_approximation_scenario_1() -> None:
     assert first.temporal_evidence is not None
     assert first.realization_id == replay.realization_id
     assert jnp.array_equal(first.states, replay.states)
+
+
+def test_path_ensemble_requires_identity_for_opaque_execution_objects() -> None:
     grid = phx.dynamics.TimeGrid(
         jnp.asarray([0.0, 0.05, 0.1]), time_id="opaque-event-grid"
     )
@@ -116,6 +119,9 @@ def test_fokker_planck_approximation_scenario_1() -> None:
     )
     assert first.plan_id == replay.plan_id
     assert first.plan_id != changed.plan_id
+
+
+def test_path_ensemble_rejects_realization_capacity_mismatch() -> None:
     problem = _brownian_problem()
     wrong = phx.stochastic.WienerRealization.independent(
         jr.key(2),
@@ -130,6 +136,9 @@ def test_fokker_planck_approximation_scenario_1() -> None:
             _ensemble_plan(path_count=4),
             realization=wrong,
         )
+
+
+def test_path_ensemble_identity_includes_initial_state_content_and_absence() -> None:
     problem = _brownian_problem()
     plan = _ensemble_plan(path_count=2)
     absent = prepare_stochastic_path_ensemble(problem, plan, key=jr.key(11))
@@ -182,6 +191,9 @@ def test_fokker_planck_approximation_scenario_1() -> None:
     changed_result = solve_stochastic_path_ensemble(changed)
     assert first_result.result_id == replay_result.result_id
     assert first_result.result_id != changed_result.result_id
+
+
+def test_particle_fokker_planck_returns_normalized_empirical_weak_laws() -> None:
     plan = ParticleFokkerPlanckPlan(
         _ensemble_plan(path_count=16),
         (
@@ -198,6 +210,9 @@ def test_fokker_planck_approximation_scenario_1() -> None:
     assert result.observable_means.shape == (2, 3)
     assert result.weak_residuals.shape == (2, 2)
     assert jnp.all(jnp.isfinite(result.sampling_errors))
+
+
+def test_finite_spde_family_reports_coupled_cauchy_and_tail_evidence() -> None:
     spde = _small_spde()
     coarse_grid = phx.dynamics.TimeGrid(
         jnp.asarray([0.0, 0.1]), time_id="coarse-time-grid"

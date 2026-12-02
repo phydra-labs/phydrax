@@ -19,6 +19,7 @@ from jax.typing import ArrayLike
 
 from phydrax._strict import StrictModule
 
+from .._fingerprint import iter_array_bytes
 from ..linalg import (
     ArraySpace,
     FunctionLinearOperator,
@@ -62,10 +63,12 @@ def _update_configuration_digest(digest: hashlib._Hash, value: Any, /) -> None:
     digest.update(b"\0")
     for leaf in jax.tree.leaves(value):
         if eqx.is_array(leaf):
-            array = np.ascontiguousarray(np.asarray(jax.device_get(leaf)))
+            # Preserve the original scalar-as-one-element-vector framing.
+            array = np.atleast_1d(np.asarray(jax.device_get(leaf)))
             digest.update(str(array.dtype).encode("ascii"))
             digest.update(repr(array.shape).encode("ascii"))
-            digest.update(array.tobytes())
+            for chunk in iter_array_bytes(array):
+                digest.update(chunk)
         elif callable(leaf):
             digest.update(_callable_identifier(leaf).encode("utf-8"))
         elif isinstance(leaf, (str, bool, int, float, complex, np.generic)):

@@ -41,7 +41,7 @@ def _termination(*, tolerance: Any = 1e-6, steps: Any = 30) -> Any:
     )
 
 
-def test_pde_constrained_optimization_scenario_1() -> None:
+def test_least_squares_state_solver_satisfies_frozen_state_equation() -> None:
     problem = _state_design_problem()
     result = problem.solve_state(jnp.array([1.25]), jnp.array([0.0]))
 
@@ -49,6 +49,9 @@ def test_pde_constrained_optimization_scenario_1() -> None:
     assert result.successful
     assert result.residual_norm < 1e-12
     assert result.diagnostics.residual_evaluations > 0
+
+
+def test_state_design_methods_recover_analytic_kkt_solution() -> None:
     for method in [phx.optim.ReducedAdjoint(), phx.optim.SimultaneousKKT()]:
         result = phx.optim.solve_state_design(
             _state_design_problem(),
@@ -66,6 +69,11 @@ def test_pde_constrained_optimization_scenario_1() -> None:
         assert result.diagnostics.dual_feasibility < 1e-6
         assert result.adjoint is not None
         assert result.provenance.matrix_free
+
+
+def test_state_and_adjoint_acceptance_use_measured_defects_not_solver_status_alone() -> (
+    None
+):
     policy = phx.optim.StateAcceptancePolicy(
         state_relative_tolerance=0.0,
         state_absolute_tolerance=1e-6,
@@ -95,6 +103,9 @@ def test_pde_constrained_optimization_scenario_1() -> None:
     assert adjoint_evidence.status_accepted
     assert adjoint_evidence.transpose_defect_norm > adjoint_evidence.threshold
     assert not adjoint_evidence.accepted
+
+
+def test_reduced_adjoint_projects_bound_constrained_design() -> None:
     problem = _state_design_problem(bounds=phx.optim.Bounds(0.0, 1.0))
     result = phx.optim.solve_state_design(
         problem,
@@ -108,6 +119,9 @@ def test_pde_constrained_optimization_scenario_1() -> None:
     np.testing.assert_allclose(result.design, jnp.array([1.0]), atol=2e-5)
     assert result.status == phx.optim.OptimizationStatus.SUCCESS
     assert result.diagnostics.primal_feasibility < 1e-6
+
+
+def test_reduced_adjoint_rejected_trial_preserves_last_accepted_pair() -> None:
     problem = _state_design_problem()
     result = phx.optim.solve_state_design(
         problem,
@@ -129,6 +143,9 @@ def test_pde_constrained_optimization_scenario_1() -> None:
     assert int(result.diagnostics.constraint_evaluations) == 2
     assert float(result.diagnostics.accepted_step_size) == 0.0
     assert float(result.diagnostics.final_step_norm) == 0.0
+
+
+def test_reduced_adjoint_evaluation_budget_gates_whole_outer_iterations() -> None:
     termination = phx.optim.OptimizationTermination(
         absolute_optimality=1e-7,
         relative_optimality=0.0,

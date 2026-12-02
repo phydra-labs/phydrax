@@ -17,7 +17,7 @@ from phydrax.solver._delay_capabilities import (
 )
 
 
-def test_delay_capability_closure_scenario_1() -> None:
+def test_brownian_consistent_step_doubling_retains_only_accepted_states() -> None:
     policy = AdaptiveStochasticDelayPolicy(1.0e-3, 1.0e-5, 0.05, 0.25, 16, 8)
 
     state, evidence, _ = adaptive_stochastic_delay_step_doubling(
@@ -37,6 +37,9 @@ def test_delay_capability_closure_scenario_1() -> None:
     assert evidence.accepted_count == 2
     assert not evidence.capacity_exceeded
     assert jnp.all(evidence.accepted_attempts[evidence.attempt_active])
+
+
+def test_exact_exponential_memory_and_certified_tail_evidence() -> None:
     term = ExponentialConvolutionDelay(
         "kernel",
         jnp.asarray([2.0]),
@@ -63,6 +66,9 @@ def test_delay_capability_closure_scenario_1() -> None:
     )
     assert evidence.valid & evidence.truncated
     assert jnp.allclose(value, 0.25)
+
+
+def test_archived_primal_backsolve_reports_advanced_coverage() -> None:
     times = jnp.linspace(-0.25, 1.0, 6)
     states = jnp.exp(times)[:, None]
     tape = DelayPrimalTape(

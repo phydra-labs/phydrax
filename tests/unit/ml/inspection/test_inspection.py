@@ -139,7 +139,9 @@ def _batch(case: Any = False) -> Any:
     )
 
 
-def test_inspection_scenario_1() -> None:
+def test_partial_dependence_and_ice_are_structured_weighted_case_aware_and_differentiable() -> (
+    None
+):
     model = _QuadraticModel(jnp.array([2.0, -1.0]), jnp.array([0.5, 0.0]))
     batch = _batch(case=True)
     grid = jnp.array([-1.0, 0.0, 1.0])
@@ -157,6 +159,9 @@ def test_inspection_scenario_1() -> None:
         jnp.array([1.5, 2.0, 2.5]) * 2,
         atol=1e-5,
     )
+
+
+def test_permutation_importance_is_keyed_deterministic_masked_and_structured() -> None:
     batch = _batch(case=True)
     model = _LinearModel(jnp.array([3.0, 0.2]), 1.0)
     first = permutation_importance(model, batch, key=jax.random.key(1), repeats=4)
@@ -170,6 +175,9 @@ def test_inspection_scenario_1() -> None:
         permutation_importance(model, batch, key=None)
     with pytest.raises(ValueError, match="greater than one"):
         permutation_importance(model, batch, key=jax.random.key(0), repeats=1)
+
+
+def test_gradient_jacobian_hessian_jit_vmap_and_grad_contracts() -> None:
     model = _QuadraticModel(jnp.array([2.0, -1.0]), jnp.array([0.5, 3.0]))
     points = jnp.array([[1.0, 2.0], [2.0, -1.0]])
     gradient = gradient_sensitivity(model, points)
@@ -191,7 +199,9 @@ def test_inspection_scenario_1() -> None:
     assert jax.grad(lambda x: jnp.sum(model(x)))(points).shape == points.shape
 
 
-def test_inspection_scenario_2() -> None:
+def test_complex_sensitivity_requires_explicit_holomorphic_semantics_and_blockwise_fails() -> (
+    None
+):
     points = jnp.array([[1.0 + 1.0j, 2.0 - 1.0j]])
     with pytest.raises(TypeError, match="holomorphic=True"):
         jacobian_sensitivity(_HolomorphicSquare(), points)
@@ -203,6 +213,9 @@ def test_inspection_scenario_2() -> None:
         jacobian_sensitivity(
             _LinearModel(jnp.ones((2,))), jnp.ones((2, 2), dtype=jnp.int32)
         )
+
+
+def test_leverage_and_cooks_diagnostics_preserve_cases_masks_and_complex_values() -> None:
     batch = _batch(case=True)
     model = _LinearModel(jnp.array([3.0, 0.2]), 1.0)
     diagnostics = leverage_and_cooks_distance(model, batch)
@@ -219,6 +232,9 @@ def test_inspection_scenario_2() -> None:
     complex_batch = MLBatch(complex_x, complex_model(complex_x))
     complex_diagnostics = leverage_and_cooks_distance(complex_model, complex_batch)
     assert jnp.all(jnp.isfinite(complex_diagnostics.leverage))
+
+
+def test_influence_functions_obey_derivative_contract_and_return_jax_arrays() -> None:
     model = _QuadraticModel(jnp.array([1.0, -0.5]), jnp.array([0.1, 0.2]))
     x = jnp.array([[-1.0, 0.0], [0.0, 1.0], [1.0, 2.0], [2.0, -1.0]])
     targets = model(x) + jnp.array([0.1, -0.1, 0.2, -0.2])
@@ -247,6 +263,9 @@ def test_inspection_scenario_2() -> None:
     )
     with pytest.raises(TypeError, match="real parameterization"):
         influence_functions(complex_result, batch)
+
+
+def test_influence_functions_perturb_only_parameters_and_carry_solve_evidence() -> None:
     x = jnp.array([[-1.0, 0.5], [0.0, 1.0], [1.0, 2.0], [2.0, -1.0], [0.5, 0.0]])
     targets = jnp.array([0.3, -0.2, 1.1, 0.4, -0.5])
     weights = jnp.array([1.0, 2.0, 1.0, 0.5, 1.5])

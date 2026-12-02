@@ -9,8 +9,13 @@ import jax.numpy as jnp
 import numpy as np
 
 import phydrax as phx
+from phydrax._execution_resources import ExecutionGroupSpec
 from phydrax._execution_runtime import ExecutionGroup
+from phydrax._model._structure import (
+    FiniteVolumeOwnerLocalRepartitionContextArchiveRecipe,
+)
 from phydrax.discretization._periodic_cell import PeriodicCell
+from phydrax.discretization._view_support import OwnerLocalCellGeometry
 from phydrax.meshing._assembly import MeshAssembly
 from phydrax.meshing._contracts import (
     CellFamilyPolicy,
@@ -230,110 +235,25 @@ def _fv_cold_compact_banks(banks: Any, rows: np.ndarray, /) -> tuple[Any, ...]:
     return banks.material[rows], banks.history[rows], banks.keys[rows], banks.clock[rows]
 
 
-def _write_native_owner_local_fv_repartition_archive(
-    artifact_root: str,
+def _fv_repartition_recipe(
+    group_spec: ExecutionGroupSpec,
+    part_names: tuple[str, ...],
+    donor_name: str,
+    receptor_name: str,
+    source_views: dict[str, OwnerLocalCellGeometry],
+    source_specifications: tuple[SurfaceMeshingSpec, ...],
+    source_overset_specs: tuple[OversetPartSpec, ...],
+    source_overset_policy: OversetPolicy,
+    receptor_specification: SurfaceMeshingSpec,
     /,
-) -> None:
-    import json
-    from pathlib import Path
-
-    from jax.experimental import multihost_utils
-
-    from phydrax._execution_resources import ExecutionGroupSpec
-    from phydrax._execution_runtime import ExecutionGroup
-    from phydrax._fingerprint import canonical_fingerprint
-    from phydrax._model._structure import (
-        FiniteVolumeOwnerLocalRepartitionContextArchiveRecipe,
-    )
-    from phydrax.discretization._view_support import OwnerLocalCellGeometry
+) -> tuple[
+    phx.equations.EulerSystem, FiniteVolumeOwnerLocalRepartitionContextArchiveRecipe
+]:
     from phydrax.graph._partition import GraphPartitionPlan
-    from phydrax.lifecycle import Composition, CompositionEntry
-    from phydrax.meshing._assembly import MeshAssembly
-    from phydrax.meshing._model_codec import write_model_artifact
-    from phydrax.solver._finite_volume_runtime import (
-        FiniteVolumeStepPolicy,
-    )
+    from phydrax.solver._finite_volume_runtime import FiniteVolumeStepPolicy
 
-    devices = tuple(sorted(jax.devices(), key=lambda device: device.process_index))
-    process_indices = tuple(device.process_index for device in devices)
-    if (
-        jax.process_count() != 3
-        or process_indices != (0, 1, 2)
-        or len(jax.local_devices()) != 1
-    ):
-        raise RuntimeError("FV archive writer requires three fresh process owners.")
-    rank = jax.process_index()
-    group_spec = ExecutionGroupSpec(
-        "native-owner-local-fv-cold-context",
-        process_indices,
-        tuple((device.process_index, device.id) for device in devices),
-        mesh_axes=(("owner_local_fv_archive", 3),),
-    )
-    group = ExecutionGroup(group_spec, devices)
-    donor_name, receptor_name = "fv-archive-donor", "fv-archive-receptor"
-    donor_points = np.asarray(
-        ((0.11, 0.13), (0.58, 0.17), (0.31, 0.62), (0.84, 0.77)),
-        dtype=np.float64,
-    )
-    receptor_points = np.asarray(
-        ((0.19, 0.21), (0.63, 0.11), (0.23, 0.70), (0.77, 0.83)),
-        dtype=np.float64,
-    )
-    point_owners = np.asarray((1, 1, 0, 0), dtype=np.int32)
-    donor_assembly = _owner_local_periodic_assembly(
-        donor_name, donor_points, point_owners, group
-    )
-    receptor_assembly = _owner_local_periodic_assembly(
-        receptor_name, receptor_points, point_owners, group
-    )
-    source_assembly = MeshAssembly(
-        (*donor_assembly.parts, *receptor_assembly.parts),
-        global_parts=(
-            *donor_assembly.part_manifest,
-            *receptor_assembly.part_manifest,
-        ),
-        local_rank=rank,
-    )
-    source_parts = {part.name: part for part in source_assembly.parts}
-    source_views: dict[str, OwnerLocalCellGeometry] = {}
-    for name, part in source_parts.items():
-        view = part.carrier
-        if type(view) is not OwnerLocalCellGeometry:
-            raise TypeError(
-                "FV archive writer requires canonical owner-local source views."
-            )
-        source_views[name] = view
-    part_names = tuple(source_assembly.global_part_names)
-    source_specifications = tuple(
-        _finite_volume_archive_surface_spec(source_views[name].source_value)
-        for name in part_names
-    )
-    receptor_boundary = _finite_volume_archive_boundary_scope(
-        source_views[receptor_name],
-        rank,
-    )
-    source_overset_specs = tuple(
-        OversetPartSpec(
-            donor_name,
-            priority=2,
-            owner_rank=0,
-        )
-        if name == donor_name
-        else OversetPartSpec(
-            receptor_name,
-            boundary=receptor_boundary,
-            priority=1,
-            owner_rank=1,
-        )
-        for name in part_names
-    )
-    source_overset_policy = OversetPolicy(
-        fringe_layers=1,
-        donor_priority="part-priority",
-    )
-    receptor_specification = source_specifications[part_names.index(receptor_name)]
     target_graph_plan = GraphPartitionPlan(
-        len(process_indices),
+        len(group_spec.process_indices),
         target_shares=np.asarray((0.0, 0.0, 1.0), dtype=np.float64),
         maximum_imbalance=1.0,
         require_nonempty=False,
@@ -413,18 +333,104 @@ def _write_native_owner_local_fv_repartition_archive(
         expected_target_epoch_id="",
         expected_target_artifacts_id="",
     )
+    return system, context
+
+
+def _prepare_fv_archive_fixture(
+    group: ExecutionGroup, rank: int, /
+) -> tuple[phx.equations.EulerSystem, str, MeshingScope | None, dict[str, Any]]:
+    group_spec = group.spec
+    donor_name, receptor_name = "fv-archive-donor", "fv-archive-receptor"
+    donor_points = np.asarray(
+        ((0.11, 0.13), (0.58, 0.17), (0.31, 0.62), (0.84, 0.77)),
+        dtype=np.float64,
+    )
+    receptor_points = np.asarray(
+        ((0.19, 0.21), (0.63, 0.11), (0.23, 0.70), (0.77, 0.83)),
+        dtype=np.float64,
+    )
+    point_owners = np.asarray((1, 1, 0, 0), dtype=np.int32)
+    donor_assembly = _owner_local_periodic_assembly(
+        donor_name, donor_points, point_owners, group
+    )
+    receptor_assembly = _owner_local_periodic_assembly(
+        receptor_name, receptor_points, point_owners, group
+    )
+    source_assembly = MeshAssembly(
+        (*donor_assembly.parts, *receptor_assembly.parts),
+        global_parts=(
+            *donor_assembly.part_manifest,
+            *receptor_assembly.part_manifest,
+        ),
+        local_rank=rank,
+    )
+    source_parts = {part.name: part for part in source_assembly.parts}
+    source_views: dict[str, OwnerLocalCellGeometry] = {}
+    for name, part in source_parts.items():
+        view = part.carrier
+        if type(view) is not OwnerLocalCellGeometry:
+            raise TypeError(
+                "FV archive writer requires canonical owner-local source views."
+            )
+        source_views[name] = view
+    part_names = tuple(source_assembly.global_part_names)
+    source_specifications = tuple(
+        _finite_volume_archive_surface_spec(source_views[name].source_value)
+        for name in part_names
+    )
+    receptor_boundary = _finite_volume_archive_boundary_scope(
+        source_views[receptor_name],
+        rank,
+    )
+    source_overset_specs = tuple(
+        OversetPartSpec(
+            donor_name,
+            priority=2,
+            owner_rank=0,
+        )
+        if name == donor_name
+        else OversetPartSpec(
+            receptor_name,
+            boundary=receptor_boundary,
+            priority=1,
+            owner_rank=1,
+        )
+        for name in part_names
+    )
+    source_overset_policy = OversetPolicy(
+        fringe_layers=1,
+        donor_priority="part-priority",
+    )
+    receptor_specification = source_specifications[part_names.index(receptor_name)]
+    system, context = _fv_repartition_recipe(
+        group_spec,
+        part_names,
+        donor_name,
+        receptor_name,
+        source_views,
+        source_specifications,
+        source_overset_specs,
+        source_overset_policy,
+        receptor_specification,
+    )
     bundle = _finite_volume_archive_build_context(
         context,
         group,
         validate_expected=False,
         sources={_FV_ARCHIVE_SOURCE_ID: _finite_volume_archive_driven_source},
     )
-    context = bundle["context"]
-    source_runtime = bundle["source_runtime"]
-    source_views = bundle["source_views"]
-    source_geometry = bundle["source_geometry"]
-    source_cell_ids = bundle["source_cell_ids"]
-    receptor_view = source_views[receptor_name]
+    return system, receptor_name, receptor_boundary, bundle
+
+
+def _prove_fv_archive_scope_migration(
+    bundle: dict[str, Any],
+    receptor_name: str,
+    receptor_boundary: MeshingScope | None,
+    receptor_view: Any,
+    group: ExecutionGroup,
+    rank: int,
+    /,
+) -> None:
     from phydrax.meshing._overset_exchange import _owner_local_all_gather_rows
 
     def owned_blanking_rows(connectivity: Any, view: Any, axis: str) -> np.ndarray:
@@ -560,9 +566,18 @@ def _write_native_owner_local_fv_repartition_archive(
             "fv_archive_target_blanking",
         ),
     )
-    # The writer only needs the source runtime and the serialized target recipe;
-    # release the rebuilt target dynamics before compiling either PDE step.
-    del bundle
+
+
+def _accept_fv_archive_source(
+    source_runtime: Any,
+    source_geometry: Any,
+    system: phx.equations.EulerSystem,
+    source_cell_ids: Any,
+    receptor_view: Any,
+    /,
+) -> tuple[Any, Any, Any, np.ndarray, np.ndarray, tuple[Any, ...]]:
+    from jax.experimental import multihost_utils
+
     cell_ids = np.asarray(source_geometry.cell_global_ids, dtype=np.int64)
     primitive = np.zeros((cell_ids.size, 4), dtype=np.float64)
     primitive[:, 0] = 1.0 + (cell_ids % 19) * 0.01
@@ -622,6 +637,25 @@ def _write_native_owner_local_fv_repartition_archive(
         expected_state_id=state_id,
     )
     bank_values = _fv_cold_compact_banks(accepted_banks, rows)
+    return accepted, accepted_banks, token, rows, history_cell_ids, bank_values
+
+
+def _publish_fv_archive(
+    artifact_root: str,
+    rank: int,
+    context: Any,
+    token: Any,
+    system: phx.equations.EulerSystem,
+    history_cell_ids: np.ndarray,
+    bank_values: tuple[Any, ...],
+    /,
+) -> None:
+    from pathlib import Path
+
+    from phydrax._fingerprint import canonical_fingerprint
+    from phydrax.lifecycle import Composition, CompositionEntry
+    from phydrax.meshing._model_codec import write_model_artifact
+
     bank_specs = tuple(
         phx.solver.FiniteVolumeOwnerLocalCellStateBankSpec(entry_id, history_cell_ids, 0)
         for entry_id in _FV_COLD_BANK_IDS
@@ -706,6 +740,24 @@ def _write_native_owner_local_fv_repartition_archive(
         artifact,
         limits=None,
     )
+
+
+def _advance_uninterrupted_fv_reference(
+    artifact_root: str,
+    rank: int,
+    source_runtime: Any,
+    accepted: Any,
+    accepted_banks: Any,
+    history_cell_ids: np.ndarray,
+    rows: np.ndarray,
+    /,
+) -> None:
+    from pathlib import Path
+
+    from phydrax.discretization.finite_volume._driven_euler_source import (
+        advance_driven_euler_banks,
+    )
+
     reference, reference_banks = source_runtime.advance_with_auxiliary(
         accepted.runtime_state,
         accepted_banks,
@@ -726,6 +778,64 @@ def _write_native_owner_local_fv_repartition_archive(
         keys=np.asarray(jax.random.key_data(reference_values[2])),
         clock=np.asarray(reference_values[3]),
     )
+
+
+def _write_native_owner_local_fv_repartition_archive(
+    artifact_root: str,
+    /,
+) -> None:
+    import json
+
+    from jax.experimental import multihost_utils
+
+    devices = tuple(sorted(jax.devices(), key=lambda device: device.process_index))
+    process_indices = tuple(device.process_index for device in devices)
+    if (
+        jax.process_count() != 3
+        or process_indices != (0, 1, 2)
+        or len(jax.local_devices()) != 1
+    ):
+        raise RuntimeError("FV archive writer requires three fresh process owners.")
+    rank = jax.process_index()
+    group_spec = ExecutionGroupSpec(
+        "native-owner-local-fv-cold-context",
+        process_indices,
+        tuple((device.process_index, device.id) for device in devices),
+        mesh_axes=(("owner_local_fv_archive", 3),),
+    )
+    group = ExecutionGroup(group_spec, devices)
+    system, receptor_name, receptor_boundary, bundle = _prepare_fv_archive_fixture(
+        group, rank
+    )
+    context = bundle["context"]
+    source_runtime = bundle["source_runtime"]
+    source_views = bundle["source_views"]
+    source_geometry = bundle["source_geometry"]
+    source_cell_ids = bundle["source_cell_ids"]
+    receptor_view = source_views[receptor_name]
+    _prove_fv_archive_scope_migration(
+        bundle, receptor_name, receptor_boundary, receptor_view, group, rank
+    )
+    # The writer only needs the source runtime and the serialized target recipe;
+    # release the rebuilt target dynamics before compiling either PDE step.
+    del bundle
+    accepted, accepted_banks, token, rows, history_cell_ids, bank_values = (
+        _accept_fv_archive_source(
+            source_runtime, source_geometry, system, source_cell_ids, receptor_view
+        )
+    )
+    _publish_fv_archive(
+        artifact_root, rank, context, token, system, history_cell_ids, bank_values
+    )
+    _advance_uninterrupted_fv_reference(
+        artifact_root,
+        rank,
+        source_runtime,
+        accepted,
+        accepted_banks,
+        history_cell_ids,
+        rows,
+    )
     multihost_utils.sync_global_devices("finite-volume-context-archive-written")
     print(
         json.dumps(
@@ -742,15 +852,7 @@ def _write_native_owner_local_fv_repartition_archive(
     )
 
 
-def _read_native_owner_local_fv_repartition_archive(
-    artifact_root: str,
-    /,
-) -> None:
-    import json
-    from pathlib import Path
-
-    from jax.experimental import multihost_utils
-
+def _restore_fv_archive_context(value: Any, restored_context: dict[str, Any], /) -> Any:
     from phydrax._fingerprint import canonical_fingerprint
     from phydrax._model._structure import (
         FiniteVolumeOwnerLocalCellStateBankArchiveRecipe,
@@ -758,7 +860,6 @@ def _read_native_owner_local_fv_repartition_archive(
         FiniteVolumeRuntimeStateArchiveRecipe,
     )
     from phydrax.lifecycle import Composition, CompositionEntry
-    from phydrax.meshing._model_codec import read_model_artifact
     from phydrax.solver._finite_volume_archive_context import (
         _rebuild_finite_volume_runtime_state_archive_recipe,
     )
@@ -767,149 +868,137 @@ def _read_native_owner_local_fv_repartition_archive(
         FiniteVolumeValidatedRuntimeState,
     )
 
-    rank = jax.process_index()
-    archive_path = Path(artifact_root) / f"owner-local-fv-state-{rank}.phx"
-    restored_context: dict[str, Any] = {}
+    expected_entries = {
+        "finite-volume/context",
+        "finite-volume/state",
+        *_FV_COLD_BANK_IDS,
+        "finite-volume/cell-state-bank-layouts",
+    }
+    if not isinstance(value, Composition) or set(value.entry_ids) != expected_entries:
+        raise TypeError("Cold FV archive lost its exact typed context/state entries.")
+    entries = {entry.entry_id: entry for entry in value.entries}
+    stored_context_entry = entries["finite-volume/context"]
+    stored_context = stored_context_entry.value
+    if type(stored_context) is not FiniteVolumeOwnerLocalRepartitionContextArchiveRecipe:
+        raise TypeError("Cold FV archive lost its callable-free runtime context recipe.")
+    group = _finite_volume_archive_execution_group(stored_context)
+    validated_context = _finite_volume_archive_rebuild_context_views(
+        stored_context, group
+    )
+    bundle = _finite_volume_archive_build_context(
+        validated_context,
+        group,
+        validate_expected=True,
+        sources={_FV_ARCHIVE_SOURCE_ID: _finite_volume_archive_driven_source},
+    )
+    if (
+        stored_context_entry.revision_id != bundle["context"].expected_source_runtime_id
+        or stored_context_entry.structure_id != bundle["context"].expected_source_epoch_id
+        or stored_context_entry.semantics_id
+        != bundle["context"].expected_source_connectivity_id
+    ):
+        raise ValueError("Cold FV context Composition identity changed.")
 
-    def restore_archive(value: Any, /) -> Any:
-        expected_entries = {
-            "finite-volume/context",
-            "finite-volume/state",
-            *_FV_COLD_BANK_IDS,
-            "finite-volume/cell-state-bank-layouts",
-        }
-        if not isinstance(value, Composition) or set(value.entry_ids) != expected_entries:
-            raise TypeError("Cold FV archive lost its exact typed context/state entries.")
-        entries = {entry.entry_id: entry for entry in value.entries}
-        stored_context_entry = entries["finite-volume/context"]
-        stored_context = stored_context_entry.value
-        if (
-            type(stored_context)
-            is not FiniteVolumeOwnerLocalRepartitionContextArchiveRecipe
-        ):
-            raise TypeError(
-                "Cold FV archive lost its callable-free runtime context recipe."
-            )
-        group = _finite_volume_archive_execution_group(stored_context)
-        validated_context = _finite_volume_archive_rebuild_context_views(
-            stored_context, group
-        )
-        bundle = _finite_volume_archive_build_context(
-            validated_context,
-            group,
-            validate_expected=True,
-            sources={_FV_ARCHIVE_SOURCE_ID: _finite_volume_archive_driven_source},
-        )
-        if (
-            stored_context_entry.revision_id
-            != bundle["context"].expected_source_runtime_id
-            or stored_context_entry.structure_id
-            != bundle["context"].expected_source_epoch_id
-            or stored_context_entry.semantics_id
-            != bundle["context"].expected_source_connectivity_id
-        ):
-            raise ValueError("Cold FV context Composition identity changed.")
-
-        stored_state_entry = entries["finite-volume/state"]
-        state_recipe = stored_state_entry.value
-        if type(state_recipe) is not FiniteVolumeRuntimeStateArchiveRecipe:
-            raise TypeError("Cold FV archive lost its accepted-state recipe.")
-        token = _rebuild_finite_volume_runtime_state_archive_recipe(
-            state_recipe, bundle["source_runtime"]
-        )
-        if not isinstance(token, FiniteVolumeValidatedRuntimeState):
-            raise TypeError("FV archive restore did not produce its validated token.")
-        raw_schemas = entries["finite-volume/cell-state-bank-layouts"].value
-        if (
-            not isinstance(raw_schemas, tuple)
-            or len(raw_schemas) != len(_FV_COLD_BANK_IDS)
-            or any(
-                type(schema) is not FiniteVolumeOwnerLocalCellStateBankArchiveRecipe
-                for schema in raw_schemas
-            )
-        ):
-            raise TypeError("Cold FV archive lost its explicit cell-bank schemas.")
-        bank_specs = tuple(
-            FiniteVolumeOwnerLocalCellStateBankSpec(
-                schema.entry_id, schema.cell_ids, schema.cell_axis
-            )
+    stored_state_entry = entries["finite-volume/state"]
+    state_recipe = stored_state_entry.value
+    if type(state_recipe) is not FiniteVolumeRuntimeStateArchiveRecipe:
+        raise TypeError("Cold FV archive lost its accepted-state recipe.")
+    token = _rebuild_finite_volume_runtime_state_archive_recipe(
+        state_recipe, bundle["source_runtime"]
+    )
+    if not isinstance(token, FiniteVolumeValidatedRuntimeState):
+        raise TypeError("FV archive restore did not produce its validated token.")
+    raw_schemas = entries["finite-volume/cell-state-bank-layouts"].value
+    if (
+        not isinstance(raw_schemas, tuple)
+        or len(raw_schemas) != len(_FV_COLD_BANK_IDS)
+        or any(
+            type(schema) is not FiniteVolumeOwnerLocalCellStateBankArchiveRecipe
             for schema in raw_schemas
         )
-        if tuple(spec.entry_id for spec in bank_specs) != _FV_COLD_BANK_IDS:
-            raise ValueError("Cold FV bank schema identities changed.")
-        schema_revision = canonical_fingerprint(
-            {
-                "kind": "finite-volume-cell-state-bank-layouts",
-                "schemas": tuple(
-                    (
-                        spec.entry_id,
-                        tuple(map(int, np.asarray(spec.cell_ids).reshape(-1))),
-                        spec.cell_axis,
-                    )
-                    for spec in bank_specs
-                ),
-            }
+    ):
+        raise TypeError("Cold FV archive lost its explicit cell-bank schemas.")
+    bank_specs = tuple(
+        FiniteVolumeOwnerLocalCellStateBankSpec(
+            schema.entry_id, schema.cell_ids, schema.cell_axis
         )
-        for name, spec in zip(_FV_COLD_BANK_NAMES, bank_specs, strict=True):
-            entry = entries[spec.entry_id]
-            if (
-                spec.cell_axis != 0
-                or entry.value.shape[0] != np.asarray(spec.cell_ids).size
-                or entry.revision_id
-                != _finite_volume_cell_state_bank_revision(spec, entry.value)
-                or entry.structure_id != bundle["source_runtime"].geometry_layout_id
-                or entry.semantics_id != f"driven-euler-{name}"
-            ):
-                raise ValueError("Cold FV bank identity or rows changed.")
-        if (
-            entries["finite-volume/cell-state-bank-layouts"].revision_id
-            != schema_revision
-            or stored_state_entry.revision_id != token.state_id
-            or stored_state_entry.structure_id
-            != token.runtime_state.content_state.geometry_layout_id
-            or stored_state_entry.semantics_id != bundle["system"].system_id
-        ):
-            raise ValueError("Cold FV state/context identity changed.")
-
-        replacements = {
-            "finite-volume/context": bundle["context"],
-            "finite-volume/state": token,
-            "finite-volume/cell-state-bank-layouts": bank_specs,
-        }
-        rebuilt_entries = tuple(
-            CompositionEntry(
-                replacements.get(stored.entry_id, stored.value),
-                entry_id=stored.entry_id,
-                role=stored.role,
-                owner_id=stored.owner_id,
-                structure_id=stored.structure_id,
-                revision_id=stored.revision_id,
-                semantics_id=stored.semantics_id,
-                dependencies=stored.dependencies,
-            )
-            for stored in value.entries
-        )
-        rebuilt = Composition(rebuilt_entries, boundary_id=value.boundary_id)
-        if (
-            rebuilt.composition_id != value.composition_id
-            or rebuilt.structure_id != value.structure_id
-        ):
-            raise ValueError("Cold FV context Composition identity changed.")
-        restored_context.update(
-            {
-                **bundle,
-                "token": token,
-                "bank_specs": bank_specs,
-            }
-        )
-        return rebuilt
-
-    composition = read_model_artifact(
-        archive_path,
-        expected_type=Composition,
-        restore=restore_archive,
-        limits=None,
+        for schema in raw_schemas
     )
+    if tuple(spec.entry_id for spec in bank_specs) != _FV_COLD_BANK_IDS:
+        raise ValueError("Cold FV bank schema identities changed.")
+    schema_revision = canonical_fingerprint(
+        {
+            "kind": "finite-volume-cell-state-bank-layouts",
+            "schemas": tuple(
+                (
+                    spec.entry_id,
+                    tuple(map(int, np.asarray(spec.cell_ids).reshape(-1))),
+                    spec.cell_axis,
+                )
+                for spec in bank_specs
+            ),
+        }
+    )
+    for name, spec in zip(_FV_COLD_BANK_NAMES, bank_specs, strict=True):
+        entry = entries[spec.entry_id]
+        if (
+            spec.cell_axis != 0
+            or entry.value.shape[0] != np.asarray(spec.cell_ids).size
+            or entry.revision_id
+            != _finite_volume_cell_state_bank_revision(spec, entry.value)
+            or entry.structure_id != bundle["source_runtime"].geometry_layout_id
+            or entry.semantics_id != f"driven-euler-{name}"
+        ):
+            raise ValueError("Cold FV bank identity or rows changed.")
+    if (
+        entries["finite-volume/cell-state-bank-layouts"].revision_id != schema_revision
+        or stored_state_entry.revision_id != token.state_id
+        or stored_state_entry.structure_id
+        != token.runtime_state.content_state.geometry_layout_id
+        or stored_state_entry.semantics_id != bundle["system"].system_id
+    ):
+        raise ValueError("Cold FV state/context identity changed.")
+
+    replacements = {
+        "finite-volume/context": bundle["context"],
+        "finite-volume/state": token,
+        "finite-volume/cell-state-bank-layouts": bank_specs,
+    }
+    rebuilt_entries = tuple(
+        CompositionEntry(
+            replacements.get(stored.entry_id, stored.value),
+            entry_id=stored.entry_id,
+            role=stored.role,
+            owner_id=stored.owner_id,
+            structure_id=stored.structure_id,
+            revision_id=stored.revision_id,
+            semantics_id=stored.semantics_id,
+            dependencies=stored.dependencies,
+        )
+        for stored in value.entries
+    )
+    rebuilt = Composition(rebuilt_entries, boundary_id=value.boundary_id)
+    if (
+        rebuilt.composition_id != value.composition_id
+        or rebuilt.structure_id != value.structure_id
+    ):
+        raise ValueError("Cold FV context Composition identity changed.")
+    restored_context.update(
+        {
+            **bundle,
+            "token": token,
+            "bank_specs": bank_specs,
+        }
+    )
+    return rebuilt
+
+
+def _commit_cold_fv_repartition(
+    composition: Any, restored_context: dict[str, Any], /
+) -> tuple[Any, Any]:
+    from phydrax._fingerprint import canonical_fingerprint
+    from phydrax.lifecycle import Composition, CompositionEntry
+
     context = restored_context["context"]
     group = restored_context["group"]
     source_runtime = restored_context["source_runtime"]
@@ -965,6 +1054,15 @@ def _read_native_owner_local_fv_repartition_archive(
         owner_local_part_name=context.receptor_part_name,
         cell_state_banks=bank_specs,
     )
+    return token, repartitioned
+
+
+def _prove_cold_fv_repartition_placement(
+    token: Any, repartitioned: Any, restored_context: dict[str, Any], /
+) -> tuple[np.ndarray, tuple[Any, ...], Any, Any, np.ndarray, np.ndarray, np.ndarray]:
+    from jax.experimental import multihost_utils
+
+    context = restored_context["context"]
     accepted_flags = np.asarray(
         multihost_utils.process_allgather(
             np.asarray((int(bool(np.asarray(repartitioned.accepted))),), dtype=np.int32)
@@ -1021,32 +1119,28 @@ def _read_native_owner_local_fv_repartition_archive(
         raise ValueError("Cold FV graph plan did not replay its declared target owners.")
     if target_ids.size == 0 and np.any(receptor_owner_mask):
         raise ValueError("Cold FV empty target owner retained owned state rows.")
-    from phydrax.discretization.finite_volume._driven_euler_source import (
-        advance_driven_euler_banks,
+    return (
+        target_ids,
+        migrated_banks,
+        source_epoch,
+        target_epoch,
+        target_owner_mask,
+        receptor_owner_mask,
+        target_counts,
     )
 
-    runtime = repartitioned.successor_runtime
-    target_rows = _fv_cold_rows(runtime, target_ids)
-    full_banks = _fv_cold_full_banks(runtime, target_ids, migrated_banks)
-    next_step, next_banks = runtime.advance_with_auxiliary(
-        repartitioned.runtime_state,
-        full_banks,
-        advance_driven_euler_banks,
-        args=full_banks.select_rows(runtime.dynamics.source_cell_indices),
-    )
-    next_step_flags = np.asarray(
-        multihost_utils.process_allgather(
-            np.asarray((int(bool(np.asarray(next_step.accepted))),), dtype=np.int32)
-        )
-    ).reshape((-1,))
-    if not np.all(next_step_flags == 1):
-        raise ValueError("Cold FV repartitioned runtime did not accept its next solve.")
-    next_state = next_step.runtime_state
-    prior_content = np.asarray(
-        repartitioned.runtime_state.content_state.conservative_content
-    )
-    next_content = np.asarray(next_state.content_state.conservative_content)
-    compact_next = _fv_cold_compact_banks(next_banks, target_rows)
+
+def _prove_cold_fv_uninterrupted_reference(
+    artifact_root: str,
+    target_ids: np.ndarray,
+    target_rows: np.ndarray,
+    migrated_banks: tuple[Any, ...],
+    compact_next: tuple[Any, ...],
+    next_content: np.ndarray,
+    /,
+) -> None:
+    from pathlib import Path
+
     if target_ids.size:
         for name, before, after in zip(
             _FV_COLD_BANK_NAMES, migrated_banks, compact_next, strict=True
@@ -1080,6 +1174,23 @@ def _read_native_owner_local_fv_repartition_archive(
             )
         for item in references:
             item.close()
+
+
+def _prove_cold_fv_bank_sensitivity_and_rollback(
+    runtime: Any,
+    repartitioned: Any,
+    full_banks: Any,
+    target_ids: np.ndarray,
+    target_rows: np.ndarray,
+    prior_content: np.ndarray,
+    next_content: np.ndarray,
+    /,
+) -> None:
+    from jax.experimental import multihost_utils
+
+    from phydrax.discretization.finite_volume._driven_euler_source import (
+        advance_driven_euler_banks,
+    )
 
     # Perturb each restored input independently and run the real native solve.
     variants = (
@@ -1157,6 +1268,18 @@ def _read_native_owner_local_fv_repartition_archive(
         if name == "keys":
             before, after = jax.random.key_data(before), jax.random.key_data(after)
         np.testing.assert_array_equal(np.asarray(before), np.asarray(after))
+
+
+def _prove_cold_fv_admissibility(
+    next_step: Any,
+    target_ids: np.ndarray,
+    receptor_owner_mask: np.ndarray,
+    prior_content: np.ndarray,
+    next_content: np.ndarray,
+    /,
+) -> None:
+    from jax.experimental import multihost_utils
+
     owner_mask = receptor_owner_mask
     if (
         prior_content.shape != next_content.shape
@@ -1191,6 +1314,19 @@ def _read_native_owner_local_fv_repartition_archive(
     ).reshape((-1,))
     if admissible_flags.shape != (3,) or admissible_flags[2] != 1:
         raise ValueError("Cold FV next solve lacks positive admissibility evidence.")
+
+
+def _prove_cold_fv_conservation(
+    next_step: Any,
+    next_state: Any,
+    target_epoch: Any,
+    target_owner_mask: np.ndarray,
+    prior_content: np.ndarray,
+    next_content: np.ndarray,
+    /,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    from jax.experimental import multihost_utils
+
     from phydrax.discretization._conservation_ledger import (
         AcceptedConservationIntegralLedger,
     )
@@ -1242,6 +1378,97 @@ def _read_native_owner_local_fv_repartition_archive(
         )
     ):
         raise ValueError("Cold FV next solve has invalid native balance evidence.")
+    return global_source, global_boundary, global_net, global_delta
+
+
+def _read_native_owner_local_fv_repartition_archive(
+    artifact_root: str,
+    /,
+) -> None:
+    import json
+    from pathlib import Path
+
+    from jax.experimental import multihost_utils
+
+    from phydrax.lifecycle import Composition
+    from phydrax.meshing._model_codec import read_model_artifact
+
+    rank = jax.process_index()
+    archive_path = Path(artifact_root) / f"owner-local-fv-state-{rank}.phx"
+    restored_context: dict[str, Any] = {}
+
+    def restore_archive(value: Any, /) -> Any:
+        return _restore_fv_archive_context(value, restored_context)
+
+    composition = read_model_artifact(
+        archive_path,
+        expected_type=Composition,
+        restore=restore_archive,
+        limits=None,
+    )
+    context = restored_context["context"]
+    token, repartitioned = _commit_cold_fv_repartition(composition, restored_context)
+    (
+        target_ids,
+        migrated_banks,
+        source_epoch,
+        target_epoch,
+        target_owner_mask,
+        receptor_owner_mask,
+        target_counts,
+    ) = _prove_cold_fv_repartition_placement(token, repartitioned, restored_context)
+    from phydrax.discretization.finite_volume._driven_euler_source import (
+        advance_driven_euler_banks,
+    )
+
+    runtime = repartitioned.successor_runtime
+    target_rows = _fv_cold_rows(runtime, target_ids)
+    full_banks = _fv_cold_full_banks(runtime, target_ids, migrated_banks)
+    next_step, next_banks = runtime.advance_with_auxiliary(
+        repartitioned.runtime_state,
+        full_banks,
+        advance_driven_euler_banks,
+        args=full_banks.select_rows(runtime.dynamics.source_cell_indices),
+    )
+    next_step_flags = np.asarray(
+        multihost_utils.process_allgather(
+            np.asarray((int(bool(np.asarray(next_step.accepted))),), dtype=np.int32)
+        )
+    ).reshape((-1,))
+    if not np.all(next_step_flags == 1):
+        raise ValueError("Cold FV repartitioned runtime did not accept its next solve.")
+    next_state = next_step.runtime_state
+    prior_content = np.asarray(
+        repartitioned.runtime_state.content_state.conservative_content
+    )
+    next_content = np.asarray(next_state.content_state.conservative_content)
+    compact_next = _fv_cold_compact_banks(next_banks, target_rows)
+    _prove_cold_fv_uninterrupted_reference(
+        artifact_root, target_ids, target_rows, migrated_banks, compact_next, next_content
+    )
+
+    _prove_cold_fv_bank_sensitivity_and_rollback(
+        runtime,
+        repartitioned,
+        full_banks,
+        target_ids,
+        target_rows,
+        prior_content,
+        next_content,
+    )
+    _prove_cold_fv_admissibility(
+        next_step, target_ids, receptor_owner_mask, prior_content, next_content
+    )
+    global_source, global_boundary, global_net, global_delta = (
+        _prove_cold_fv_conservation(
+            next_step,
+            next_state,
+            target_epoch,
+            target_owner_mask,
+            prior_content,
+            next_content,
+        )
+    )
     if (
         int(np.asarray(next_state.accepted_step))
         != int(np.asarray(repartitioned.runtime_state.accepted_step)) + 1

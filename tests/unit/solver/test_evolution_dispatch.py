@@ -75,15 +75,21 @@ def _scalar_training_solver() -> FunctionalSolver:
     return FunctionalSolver(functions={"u": field}, terms=(term,))
 
 
-def test_evolution_dispatch_scenario_1() -> None:
+def test_native_evolution_strategy_requires_antithetic_population() -> None:
     with pytest.raises(ValueError, match="even integer"):
         phx.optim.OpenEvolutionStrategy(3)
+
+
+def test_unrelated_optimizer_object_is_rejected_before_training() -> None:
     with pytest.raises(TypeError, match="Optax transformation"):
         solve(
             _DUMMY_SOLVER,
             optim=object(),
             config=FunctionalSolveConfig(num_iter=1),
         )
+
+
+def test_evaluation_parameters_remains_optax_only_for_evolution() -> None:
     algorithm = phx.optim.OpenEvolutionStrategy(8)
 
     with pytest.raises(ValueError, match="only for Optax"):

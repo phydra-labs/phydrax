@@ -50,6 +50,87 @@ if TYPE_CHECKING:
 _PROVEN_ROOTS: LiveProofLedger[tuple[bool, ...]] = LiveProofLedger()
 
 
+def _require_layer_root_prism_coordinates(
+    carrier_source: NativeLayerCoreSource,
+    carrier_mesh: CellMesh,
+    carrier_geometry: CellGeometrySpec,
+    carrier: ExactPlcCellGeometrySource,
+    layer_root_partition: ReferenceCellPartition,
+    /,
+) -> None:
+    """Prove the complete authored prism partition against the exact retained coordinate carrier."""
+    if not isinstance(layer_root_partition, ReferenceCellPartition):
+        raise TypeError(
+            "Layer root geometry requires the exact authored prism partition."
+        )
+    validate_reference_cell_partition(layer_root_partition)
+    authored_mesh = carrier_source.layers.mesh
+    if any(block.cell_kind != "prism" for block in authored_mesh.blocks):
+        raise ValueError("Conforming root ancestry requires original prism layers.")
+    expected_source_ids = {
+        int(identifier)
+        for block in authored_mesh.blocks
+        for identifier in np.asarray(block.global_ids, dtype=np.int64)
+    }
+    expected_target_ids = {
+        int(identifier)
+        for block in carrier_mesh.blocks
+        if block.cell_kind == "prism"
+        for identifier in np.asarray(block.global_ids, dtype=np.int64)
+    }
+    source_ids = {
+        int(identifier)
+        for group in layer_root_partition.maps
+        for identifier in np.asarray(group.source_cell_ids, dtype=np.int64)
+    }
+    target_ids = {
+        int(identifier)
+        for group in layer_root_partition.maps
+        for identifier in np.asarray(group.target_cell_ids, dtype=np.int64)
+    }
+    if source_ids != expected_source_ids or target_ids != expected_target_ids:
+        raise ValueError(
+            "Layer root partition does not cover the actual authored and root prisms."
+        )
+    authored_geometry = CellGeometrySpec.affine(authored_mesh)
+    authored_resolved = authored_geometry.resolve(authored_mesh)
+    root_resolved = carrier_geometry.resolve(carrier_mesh)
+    authored_maps = _geometry_map_expressions(
+        authored_mesh, authored_geometry, (authored_resolved[0], authored_resolved[1])
+    )
+    root_maps = _geometry_map_expressions(
+        carrier_mesh, carrier_geometry, (root_resolved[0], root_resolved[1])
+    )
+    carrier_rows = {
+        int(identifier): carrier.exact_coordinates[row]
+        for row, identifier in enumerate(
+            np.asarray(carrier.vertex_global_ids, dtype=np.int64)
+        )
+    }
+    vertex_ids = np.asarray(carrier_mesh.vertex_global_ids, dtype=np.int64)
+    for block in carrier_mesh.blocks:
+        reference_vertices = tuple(
+            tuple(Fraction(float(value)) for value in point)
+            for point in reference_cell_topology(block.cell_kind).vertices
+        )
+        identifiers = np.asarray(block.global_ids, dtype=np.int64)
+        # This evaluates the actual exact source map at every reference
+        # vertex, without constructing each full symbolic cell polynomial.
+        values = carrier_geometry.evaluate_exact(
+            carrier_mesh, identifiers, (reference_vertices,) * len(identifiers)
+        )
+        for cell, cell_values in zip(block.vertices, values, strict=True):
+            for vertex, actual in zip(cell, cell_values, strict=True):
+                if tuple(actual) != carrier_rows[int(vertex_ids[int(vertex)])]:
+                    raise ValueError(
+                        "Curved root vertex differs from its exact source carrier."
+                    )
+    for group in layer_root_partition.maps:
+        _require_exact_reference_group(
+            authored_maps, root_maps, group, exact_reference_cell_vertices(group)
+        )
+
+
 @final
 class LayerCoreRootGeometry(StrictModule, NonTrainableState):
     """The original accepted root mesh and geometry, not a replacement source.
@@ -180,76 +261,9 @@ class LayerCoreRootGeometry(StrictModule, NonTrainableState):
             carrier_specification,
             column_certification,
         )
-        if not isinstance(layer_root_partition, ReferenceCellPartition):
-            raise TypeError(
-                "Layer root geometry requires the exact authored prism partition."
-            )
-        validate_reference_cell_partition(layer_root_partition)
-        authored_mesh = carrier_source.layers.mesh
-        if any(block.cell_kind != "prism" for block in authored_mesh.blocks):
-            raise ValueError("Conforming root ancestry requires original prism layers.")
-        expected_source_ids = {
-            int(identifier)
-            for block in authored_mesh.blocks
-            for identifier in np.asarray(block.global_ids, dtype=np.int64)
-        }
-        expected_target_ids = {
-            int(identifier)
-            for block in carrier_mesh.blocks
-            if block.cell_kind == "prism"
-            for identifier in np.asarray(block.global_ids, dtype=np.int64)
-        }
-        source_ids = {
-            int(identifier)
-            for group in layer_root_partition.maps
-            for identifier in np.asarray(group.source_cell_ids, dtype=np.int64)
-        }
-        target_ids = {
-            int(identifier)
-            for group in layer_root_partition.maps
-            for identifier in np.asarray(group.target_cell_ids, dtype=np.int64)
-        }
-        if source_ids != expected_source_ids or target_ids != expected_target_ids:
-            raise ValueError(
-                "Layer root partition does not cover the actual authored and root prisms."
-            )
-        authored_geometry = CellGeometrySpec.affine(authored_mesh)
-        authored_resolved = authored_geometry.resolve(authored_mesh)
-        root_resolved = carrier_geometry.resolve(carrier_mesh)
-        authored_maps = _geometry_map_expressions(
-            authored_mesh, authored_geometry, (authored_resolved[0], authored_resolved[1])
+        _require_layer_root_prism_coordinates(
+            carrier_source, carrier_mesh, carrier_geometry, carrier, layer_root_partition
         )
-        root_maps = _geometry_map_expressions(
-            carrier_mesh, carrier_geometry, (root_resolved[0], root_resolved[1])
-        )
-        carrier_rows = {
-            int(identifier): carrier.exact_coordinates[row]
-            for row, identifier in enumerate(
-                np.asarray(carrier.vertex_global_ids, dtype=np.int64)
-            )
-        }
-        vertex_ids = np.asarray(carrier_mesh.vertex_global_ids, dtype=np.int64)
-        for block in carrier_mesh.blocks:
-            reference_vertices = tuple(
-                tuple(Fraction(float(value)) for value in point)
-                for point in reference_cell_topology(block.cell_kind).vertices
-            )
-            identifiers = np.asarray(block.global_ids, dtype=np.int64)
-            # This evaluates the actual exact source map at every reference
-            # vertex, without constructing each full symbolic cell polynomial.
-            values = carrier_geometry.evaluate_exact(
-                carrier_mesh, identifiers, (reference_vertices,) * len(identifiers)
-            )
-            for cell, cell_values in zip(block.vertices, values, strict=True):
-                for vertex, actual in zip(cell, cell_values, strict=True):
-                    if tuple(actual) != carrier_rows[int(vertex_ids[int(vertex)])]:
-                        raise ValueError(
-                            "Curved root vertex differs from its exact source carrier."
-                        )
-        for group in layer_root_partition.maps:
-            _require_exact_reference_group(
-                authored_maps, root_maps, group, exact_reference_cell_vertices(group)
-            )
         mapped_chart_bank_equal = False
         if mapped:
             if reference_regions is None:

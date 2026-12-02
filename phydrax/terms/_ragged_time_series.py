@@ -452,7 +452,8 @@ class RaggedTimeSeriesDataTerm(AbstractSamplingTerm):
     @property
     def _layout(self) -> SampleLayout:
         layout = self.sampling.layout
-        assert layout is not None
+        if layout is None:
+            raise RuntimeError("Ragged trajectory sampling requires a normalized layout.")
         return layout
 
     def sample(

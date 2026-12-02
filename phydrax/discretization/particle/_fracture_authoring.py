@@ -778,12 +778,10 @@ def _transform_cell(
     /,
 ) -> _ConvexCell:
     """Apply an invertible 3x3 linear transformation to a convex polygonal cell."""
-    verts = (cell.vertices @ linear.T).copy()
-    inv_t = np.linalg.inv(linear).T
-    normals: list[np.ndarray] = []
-    for normal in cell.normals:
-        mapped = inv_t @ normal
-        normals.append(mapped / float(np.linalg.norm(mapped)))
+    verts = cell.vertices @ linear.T
+    normal_columns = np.asarray(cell.normals, dtype=linear.dtype).reshape((-1, 3)).T
+    mapped = np.linalg.solve(linear.T, normal_columns).T
+    normals = list(mapped / np.linalg.norm(mapped, axis=1, keepdims=True))
     return _ConvexCell(vertices=verts, faces=list(cell.faces), normals=normals)
 
 

@@ -189,7 +189,7 @@ def test_semidiscrete_heat_replays_realization_and_changes_with_key() -> None:
     assert not jnp.array_equal(first.states, changed.states)
 
 
-def test_spde_solver_scenario_1() -> None:
+def test_two_dimensional_tensor_state_preserves_channels_and_noise_axes() -> None:
     # ty: ignore[invalid-argument-type]
     x_axis = phx.discretization.FourierAxisSpec(4).materialize(0.0, 1.0)
     # ty: ignore[invalid-argument-type]
@@ -243,6 +243,9 @@ def test_spde_solver_scenario_1() -> None:
     )
     assert solution.states.shape == (4, 1, 4, 5, 2)
     assert jnp.all(jnp.isfinite(solution.states))
+
+
+def test_refined_grid_changes_discretization_and_basis_provenance() -> None:
     coarse = _periodic_discretization(6)
     refined = _periodic_discretization(10)
     coarse_basis = phx.stochastic.SpatialNoiseBasis.from_spectrum(coarse, 0.02, rank=2)
@@ -252,6 +255,9 @@ def test_spde_solver_scenario_1() -> None:
     assert coarse_basis.basis_id != refined_basis.basis_id
     assert coarse_basis.field_space_id == coarse.field_spaces[0].field_space_id
     assert refined_basis.field_space_id == refined.field_spaces[0].field_space_id
+
+
+def test_semidiscrete_stratonovich_geometric_noise_matches_analytic_moments() -> None:
     discretization = _periodic_discretization(2)
     initial = jnp.asarray([1.0, 1.5])
     rate, noise, duration = 0.2, 0.4, 0.2

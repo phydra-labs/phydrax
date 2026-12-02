@@ -72,6 +72,16 @@ def graph_problem(size: int) -> optim.ResidualGraphProblem:
     )
 
 
+def _wide_graph(size: int) -> optim.ResidualGraphProblem:
+    block = optim.ParameterBlock(lambda x: x, lambda x, new: new, block_id="coordinates")
+    residual = optim.ResidualBlock(
+        lambda values, args: values[0] ** 2 + 2 * values[0] - 1,
+        (block.block_id,),
+        block_id="all-coordinates",
+    )
+    return optim.ResidualGraphProblem((block,), (residual,), problem_id=f"wide-{size}")
+
+
 def _graph(graph: optim.ResidualGraphProblem, point: Array) -> AbstractLinearOperator:
     return optim.linearize_residual_graph(graph, point).curvature
 
@@ -135,6 +145,12 @@ def _entry(
     if name == "curvature":
         curvature = _graph(graph, point)
         return materialize(curvature, MaterializationPolicy()) if baseline else curvature
+    if name == "wide-curvature":
+        curvature = _graph(graph, point)
+        if baseline:
+            dense = materialize(curvature, MaterializationPolicy())
+            return dense, dense @ jnp.ones_like(point)
+        return curvature, curvature.mv(jnp.ones_like(point))
     if name == "sensitivity-certification":
         return _certification(point)
     return _sensitivity(point, baseline)
@@ -157,6 +173,20 @@ def main() -> None:
     parser.add_argument("--baseline", action="store_true")
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--case",
+        choices=(
+            "curvature",
+            "wide-curvature",
+            "sensitivity",
+            "sensitivity-certification",
+        ),
+    )
+    parser.add_argument(
+        "--baseline-record",
+        type=Path,
+        default=Path(__file__).with_name("memory_optim_curvature_baseline.json"),
+    )
     options = parser.parse_args()
     cases: list[dict[str, Any]] = []
     names = (
@@ -164,15 +194,22 @@ def main() -> None:
         if options.baseline
         else ("curvature", "sensitivity", "sensitivity-certification")
     )
+    if options.case is not None:
+        if options.baseline and options.case == "sensitivity-certification":
+            parser.error("sensitivity-certification has no dense baseline")
+        names = (options.case,)
+    environment = capture_environment()
     for size in options.sizes:
-        graph = graph_problem(size)
+        graph = (
+            _wide_graph(size) if options.case == "wide-curvature" else graph_problem(size)
+        )
         point = jnp.zeros((size,), dtype=jnp.float64)
         for name in names:
             entry = _ENTRY
             args = (
                 graph,
                 point
-                if name == "curvature"
+                if name in ("curvature", "wide-curvature")
                 else jnp.zeros((2 * size,), dtype=jnp.float64),
                 options.baseline,
                 name,
@@ -183,6 +220,10 @@ def main() -> None:
             result, warm = measure_repeated(
                 lambda: executable(*args), warmup=1, repeats=1
             )
+            if name == "wide-curvature" and not bool(jnp.all(result[1] == 4.0)):
+                raise ValueError(
+                    "Wide-factor curvature disagrees with the analytic diagonal."
+                )
             _, host_peak = host_allocation_peak(lambda: entry(*args))
             evidence = compiler_evidence(
                 executable.compiled.cost_analysis(),
@@ -232,15 +273,27 @@ def main() -> None:
         )
     gates = {}
     if not options.baseline:
-        baseline_record = json.loads(
-            Path(__file__).with_name("memory_optim_curvature_baseline.json").read_text()
-        )
-        for name in ("curvature", "sensitivity"):
-            previous = [
-                case
+        baseline_record = json.loads(options.baseline_record.read_text())
+        for name in names:
+            if name == "sensitivity-certification":
+                continue
+            reference = {
+                case["capacity"]: case
                 for case in baseline_record["cases"]
-                if case["name"] == name and case["capacity"] in options.sizes
-            ]
+                if case["name"] == name
+            }
+            if (
+                not baseline_record["baseline"]
+                or baseline_record["environment"]["fingerprint"]
+                != environment.fingerprint
+                or any(n not in reference for n in options.sizes)
+            ):
+                gates[name] = {
+                    "decision": "unavailable",
+                    "reason": "No matching dense reference at every requested capacity in this environment.",
+                }
+                continue
+            previous = [reference[n] for n in options.sizes]
             candidate = [case for case in cases if case["name"] == name]
             gates[name] = evaluate_memory_gate(
                 options.sizes,
@@ -263,7 +316,7 @@ def main() -> None:
                     ("environment", "cases"),
                 )
             ),
-            "environment": asdict(capture_environment()),
+            "environment": asdict(environment),
             "baseline": options.baseline,
             "cases": cases,
             "logical_scaling_exponents": exponents,

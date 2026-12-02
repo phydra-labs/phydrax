@@ -133,7 +133,8 @@ class QuantumPOVM(StrictModule):
                     .at[row, column]
                     .set(1.0)
                 )
-                real = real.at[column, row].set(1.0 if row != column else 1.0)
+                if row != column:
+                    real = real.at[column, row].set(1.0)
                 projected = space.project(real)
                 if float(space.inner(projected, projected)) > tolerance:
                     basis.append(projected)

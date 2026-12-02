@@ -8,7 +8,7 @@ import pytest
 import phydrax as phx
 
 
-def test_structured_training_scenario_1() -> None:
+def test_ising_and_potts_constructors_preserve_declared_scores_and_cardinality() -> None:
     ising = phx.pgm.ising_factor_graph(
         jnp.asarray([0.2, -0.1]),
         jnp.asarray([[0, 1]]),
@@ -31,6 +31,9 @@ def test_structured_training_scenario_1() -> None:
 
     assert exact.map_assignment.dtype == jnp.int32
     assert int(exact.map_assignment[0]) == 280
+
+
+def test_logical_and_cardinality_factors_match_declared_hard_semantics() -> None:
     variables = phx.pgm.DiscreteVariableGroup("x", shape=(3,), num_states=2)
     logical = phx.pgm.LogicalFactorGroup(
         (
@@ -52,6 +55,9 @@ def test_structured_training_scenario_1() -> None:
     assert jnp.isfinite(phx.pgm.factor_graph_log_score(graph, jnp.asarray([1, 0, 1])))
     assert jnp.isneginf(phx.pgm.factor_graph_log_score(graph, jnp.asarray([1, 1, 1])))
     assert jnp.isneginf(phx.pgm.factor_graph_log_score(graph, jnp.asarray([1, 0, 0])))
+
+
+def test_factor_graph_moments_return_empirical_configuration_probabilities() -> None:
     graph = phx.pgm.ising_factor_graph(
         jnp.zeros((2,)),
         jnp.asarray([[0, 1]]),
@@ -71,6 +77,40 @@ def test_structured_training_scenario_1() -> None:
         match="outside graph support",
     ):
         phx.pgm.factor_graph_moments(graph, jnp.asarray([[0, 2]]))
+
+
+def test_cardinality_cavity_gradient_matches_dense_enumeration_with_impossible_counts() -> (
+    None
+):
+    from itertools import product
+
+    from phydrax.pgm._structured_messages import cardinality_factor_messages
+
+    variables = phx.pgm.DiscreteVariableGroup("nodes", shape=(4,), num_states=2)
+    selections = tuple(phx.pgm.VariableSelection(variables, [i]) for i in range(4))
+    policy = jnp.asarray([[-jnp.inf, 0.4, -0.7, 0.1, -jnp.inf]])
+    group = phx.pgm.BinaryCardinalityFactorGroup(selections, policy)
+    incoming = jnp.asarray([[0.0, 0.2], [0.3, -0.7], [0.4, 0.2], [1.2, -0.1]])
+
+    def structured(values: jax.Array) -> jax.Array:
+        return cardinality_factor_messages(
+            group, tuple(v[None, :] for v in values), mode="sum"
+        )[0][0, 1]
+
+    states = jnp.asarray(tuple(product((0, 1), repeat=3)), dtype=jnp.int32)
+
+    def reference(values: jax.Array) -> jax.Array:
+        scores = jnp.sum(values[jnp.arange(1, 4)[None, :], states], axis=1)
+        total = jnp.sum(states, axis=1)
+        logits = jnp.stack(
+            [jax.scipy.special.logsumexp(scores + policy[0, total + i]) for i in (0, 1)]
+        )
+        return (logits - jnp.max(logits))[1]
+
+    assert jnp.allclose(structured(incoming), reference(incoming))
+    assert jnp.allclose(
+        jax.grad(structured)(incoming), jax.grad(reference)(incoming), atol=1e-12
+    )
 
 
 def test_exact_likelihood_and_contrastive_divergence_have_correct_values_and_gradients() -> (

@@ -29,7 +29,7 @@ def _cell(**kwargs: Any) -> Any:
     )
 
 
-def test_artificial_lif_scenario_1() -> None:
+def test_lif_previous_spike_drive_and_single_spike_overflow() -> None:
     for reset_mode in ("subtract", "hard"):
         cell = _cell(reset_mode=reset_mode)
         state, spikes = cell.step((jnp.array([0.2]), jnp.array([1.0])), jnp.array([8.0]))
@@ -43,6 +43,9 @@ def test_artificial_lif_scenario_1() -> None:
         np.testing.assert_array_equal(duplicate_spikes, [0.0])
         for actual, expected in zip(unchanged, state, strict=True):
             np.testing.assert_array_equal(actual, expected)
+
+
+def test_spike_tangent_matches_declared_estimator_not_binary_finite_difference() -> None:
     for family in ("fast_sigmoid", "triangular"):
         width = 0.5
         cell = _cell(surrogate=family, surrogate_width=width)
@@ -67,6 +70,9 @@ def test_artificial_lif_scenario_1() -> None:
         )
         _, zero_tangent = jax.jvp(function, (2.0 * charged,), (jnp.zeros_like(charged),))
         np.testing.assert_array_equal(zero_tangent, jnp.zeros_like(charged))
+
+
+def test_detached_reset_blocks_only_reset_spike_tangent() -> None:
     for reset_mode in ("subtract", "hard"):
         for detach in (False, True):
             cell = _cell(reset_mode=reset_mode, detach_reset=detach, surrogate_width=0.5)

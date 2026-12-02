@@ -26,6 +26,7 @@ from .._fingerprint import array_tree_fingerprint
 from .._numerics import log_normalize, weight_ess
 from .._strict import StrictModule
 from .._trainable import ArrayRole, require_parameter_roles
+from ..graph import segment_logsumexp
 from ..stochastic._state_space import state_space_key, StateSpaceProblem
 from ..typing import parse, PRNGKey
 from ._checkpoint import (
@@ -955,19 +956,6 @@ def bootstrap_particle_filter(
     return result
 
 
-def _segment_logsumexp(values: Array, labels: Array, segment_count: int, /) -> Array:
-    maximum = (
-        jnp.full((segment_count,), -jnp.inf, dtype=values.dtype).at[labels].max(values)
-    )
-    shifted = jnp.where(
-        jnp.isfinite(values),
-        jnp.exp(values - maximum[labels]),
-        0.0,
-    )
-    total = jnp.zeros((segment_count,), dtype=values.dtype).at[labels].add(shifted)
-    return jnp.where(total > 0.0, maximum + jnp.log(total), -jnp.inf)
-
-
 def full_particle_smoother(
     result: ParticleFilterResult,
     /,
@@ -1026,7 +1014,7 @@ def full_particle_smoother(
                     lambda item: item,
                     current_lineage,
                 )
-                grouped = _segment_logsumexp(
+                grouped = segment_logsumexp(
                     terminal_weights,
                     _stop_indices(current_lineage),
                     count,

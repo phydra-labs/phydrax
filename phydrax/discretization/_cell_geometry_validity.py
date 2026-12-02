@@ -37,9 +37,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import IntEnum
 from fractions import Fraction
-from functools import cache
+from functools import cache, reduce
 from itertools import product
-from typing import Any, assert_never, NamedTuple, NoReturn, SupportsIndex
+from typing import Any, assert_never, NamedTuple, NoReturn, SupportsIndex, TypeGuard
 
 import equinox as eqx
 import jax
@@ -1858,6 +1858,19 @@ def _interval_jacobian_certificate(
     return CellValidityStatus.CERTIFIED_VALID, lower, upper, 0
 
 
+def _quadratic_tetra_polynomials(
+    expressions: tuple[Expression, ...], /
+) -> TypeGuard[tuple[Polynomial, ...]]:
+    return all(
+        isinstance(value, dict)
+        and all(
+            len(exponent) == 3 and sum(exponent) <= 2 and type(coefficient) is Fraction
+            for exponent, coefficient in value.items()
+        )
+        for value in expressions
+    )
+
+
 def _interval_quadratic_simplex_certificate(
     expressions: tuple[Expression, ...],
     domain: BernsteinDomain,
@@ -1866,25 +1879,10 @@ def _interval_quadratic_simplex_certificate(
     /,
 ) -> _ExactCellValidity | None:
     """Prove a quadratic tetrahedral map from exact affine-Jacobian bounds."""
-    if (
-        domain != "simplex"
-        or dimension != 3
-        or len(expressions) != 3
-        or any(isinstance(value, RationalPolynomial) for value in expressions)
-    ):
+    if domain != "simplex" or dimension != 3 or len(expressions) != 3:
         return None
-    if not all(
-        isinstance(value, dict)
-        and all(
-            len(exponent) == 3 and sum(exponent) <= 2 and type(coefficient) is Fraction
-            for exponent, coefficient in value.items()
-        )
-        for value in expressions
-    ) or not any(
-        sum(exponent) == 2
-        for value in expressions
-        if isinstance(value, dict)
-        for exponent in value
+    if not _quadratic_tetra_polynomials(expressions) or not any(
+        sum(exponent) == 2 for value in expressions for exponent in value
     ):
         return None
     vertices = (
@@ -1895,7 +1893,6 @@ def _interval_quadratic_simplex_certificate(
     )
     rows = []
     for value in expressions:
-        assert isinstance(value, dict)
         row = []
         for axis in range(3):
             slope = derivative(value, axis)
@@ -1976,14 +1973,7 @@ def _quadratic_tetra_block_screen(
         or point_bounds[0].shape != point_bounds[1].shape
     ):
         return None
-    if not all(
-        isinstance(value, dict)
-        and all(
-            len(exponent) == 3 and sum(exponent) <= 2 and type(coefficient) is Fraction
-            for exponent, coefficient in value.items()
-        )
-        for value in basis
-    ):
+    if not _quadratic_tetra_polynomials(basis):
         return None
     vertices = (
         (Fraction(0), Fraction(0), Fraction(0)),
@@ -1994,7 +1984,6 @@ def _quadratic_tetra_block_screen(
     gradient_lower = np.empty((10, 3, 4), dtype=np.float64)
     gradient_upper = np.empty_like(gradient_lower)
     for dof, value in enumerate(basis):
-        assert isinstance(value, dict)
         for axis in range(3):
             slope = derivative(value, axis)
             for vertex, point in enumerate(vertices):
@@ -2040,19 +2029,22 @@ def _quadratic_tetra_block_screen(
         chunk = routes[start:stop]
         jacobian = []
         for axis in range(3):
-            total = None
-            for dof in range(10):
-                points = (
-                    point_bounds[0][chunk[:, dof], None, :],
-                    point_bounds[1][chunk[:, dof], None, :],
-                )
-                weights = (
-                    gradient_lower[dof, axis][None, :, None],
-                    gradient_upper[dof, axis][None, :, None],
-                )
-                term = interval_multiply(points, weights)
-                total = term if total is None else interval_add(total, term)
-            assert total is not None
+            total = reduce(
+                interval_add,
+                (
+                    interval_multiply(
+                        (
+                            point_bounds[0][chunk[:, dof], None, :],
+                            point_bounds[1][chunk[:, dof], None, :],
+                        ),
+                        (
+                            gradient_lower[dof, axis][None, :, None],
+                            gradient_upper[dof, axis][None, :, None],
+                        ),
+                    )
+                    for dof in range(10)
+                ),
+            )
             jacobian.append((np.min(total[0], axis=1), np.max(total[1], axis=1)))
         matrix = tuple(
             tuple(
@@ -2061,17 +2053,23 @@ def _quadratic_tetra_block_screen(
             )
             for row in range(3)
         )
-        determinant = None
-        for column in range(3):
-            first = interval_multiply(
-                matrix[1][(column + 1) % 3], matrix[2][(column + 2) % 3]
-            )
-            second = interval_multiply(
-                matrix[1][(column + 2) % 3], matrix[2][(column + 1) % 3]
-            )
-            term = interval_multiply(matrix[0][column], interval_subtract(first, second))
-            determinant = term if determinant is None else interval_add(determinant, term)
-        assert determinant is not None
+        determinant = reduce(
+            interval_add,
+            (
+                interval_multiply(
+                    matrix[0][column],
+                    interval_subtract(
+                        interval_multiply(
+                            matrix[1][(column + 1) % 3], matrix[2][(column + 2) % 3]
+                        ),
+                        interval_multiply(
+                            matrix[1][(column + 2) % 3], matrix[2][(column + 1) % 3]
+                        ),
+                    ),
+                )
+                for column in range(3)
+            ),
+        )
         floor_bound = (floor, floor)
         for column in range(3):
             norm_squared = interval_add(
@@ -3562,6 +3560,195 @@ def _certify_native_affine_tetrahedra(
     )
 
 
+type _RoundingChart = tuple[
+    tuple[Expression, ...], tuple[Expression, ...], tuple[bytes, bytes]
+]
+
+
+def _is_fraction_polynomial(value: Expression, /) -> bool:
+    return isinstance(value, dict) and all(
+        type(coefficient) is Fraction for coefficient in value.values()
+    )
+
+
+def _common_rounding_denominator(
+    basis: tuple[Expression, ...], /
+) -> tuple[bool, Polynomial | None]:
+    if not basis:
+        return False, None
+    first = basis[0]
+    if all(_is_fraction_polynomial(value) for value in basis):
+        return True, None
+    if not isinstance(first, RationalPolynomial):
+        return False, None
+    if all(
+        isinstance(value, RationalPolynomial)
+        and value.denominator == first.denominator
+        and all(type(coefficient) is Fraction for coefficient in value.numerator.values())
+        for value in basis
+    ) and all(
+        type(coefficient) is Fraction for coefficient in first.denominator.values()
+    ):
+        return True, dict(first.denominator)
+    return False, None
+
+
+def _rounding_chart_pair(
+    element: PerCellRestrictedCellGeometryElement, row: int, /
+) -> tuple[tuple[Expression, ...], tuple[Expression, ...]] | None:
+    source = coordinate_reference_arguments(element, cell_row=row)
+    execution = _execution_reference_arguments(element, cell_row=row)
+    if source is None or execution is None:
+        return None
+    return source, execution
+
+
+def _rounding_chart_key(
+    kind: str,
+    source: tuple[Expression, ...],
+    execution: tuple[Expression, ...],
+    /,
+) -> tuple[bytes, bytes] | None:
+    source_digest = _map_digest(kind, source)
+    execution_digest = _map_digest(kind, execution)
+    if source_digest is None or execution_digest is None:
+        return None
+    return source_digest, execution_digest
+
+
+def _admit_rounding_chart_order(
+    element: PerCellRestrictedCellGeometryElement, count: int, /
+) -> tuple[bool, list[tuple[int, _RoundingChart]] | None]:
+    """Admit all rows in source order before reordering commutative proof work."""
+    equal_root_bases = False
+    try:
+        source_basis = coordinate_source_basis(element.source_element)
+        execution_basis = coordinate_execution_basis(element.source_element)
+        equal_root_bases = _expression_sequence_evidence_equal(
+            source_basis, execution_basis
+        )
+        source_ok, source_denominator = _common_rounding_denominator(source_basis)
+        execution_ok, execution_denominator = _common_rounding_denominator(
+            execution_basis
+        )
+        if not (source_ok and execution_ok):
+            return equal_root_bases, None
+        rows = []
+        for row in range(count):
+            pair = _rounding_chart_pair(element, row)
+            if pair is None or not all(
+                _is_fraction_polynomial(value) for chart in pair for value in chart
+            ):
+                return equal_root_bases, None
+            source, execution = pair
+            key = _rounding_chart_key(element.cell_kind, source, execution)
+            if key is None:
+                return equal_root_bases, None
+            if (
+                source_denominator is not None and not compose(source_denominator, source)
+            ) or (
+                execution_denominator is not None
+                and not compose(execution_denominator, execution)
+            ):
+                return equal_root_bases, None
+            rows.append((row, (source, execution, key)))
+    except (OverflowError, TypeError, ValueError):
+        return equal_root_bases, None
+    rows.sort(key=lambda value: (value[1][2], value[0]))
+    return equal_root_bases, rows
+
+
+def _element_execution_rounding(
+    element: ScalarCoordinateElement, count: int, /
+) -> tuple[bool, ExactScalar, bool]:
+    """Compare source and execution bases, reusing only exactly equal chart pairs."""
+    charts: OrderedDict[
+        tuple[bytes, bytes],
+        tuple[tuple[Expression, ...], tuple[Expression, ...], bool, ExactScalar],
+    ] = OrderedDict()
+    equal_root_bases = False
+    admitted = None
+    if isinstance(element, PerCellRestrictedCellGeometryElement):
+        equal_root_bases, admitted = _admit_rounding_chart_order(element, count)
+    work_rows = (
+        admitted
+        if admitted is not None
+        else (
+            (row, None)
+            # The basis of a plain finite element is the same in every cell.
+            for row in range(
+                min(count, 1) if type(element) is FiniteElementSpec else count
+            )
+        )
+    )
+    distinct = False
+    unsupported = False
+    maximum_error: ExactScalar = Fraction(0)
+    for row, chart in work_rows:
+        if isinstance(element, PerCellRestrictedCellGeometryElement):
+            try:
+                pair = _rounding_chart_pair(element, row) if chart is None else chart[:2]
+                if pair is not None:
+                    source_chart, execution_chart = pair
+                    if equal_root_bases and _expression_sequence_evidence_equal(
+                        source_chart, execution_chart
+                    ):
+                        continue
+                    if chart is None:
+                        key = _rounding_chart_key(
+                            element.cell_kind, source_chart, execution_chart
+                        )
+                        if key is not None:
+                            chart = (source_chart, execution_chart, key)
+                    if chart is not None:
+                        key = chart[2]
+                        cached = charts.get(key)
+                        if (
+                            cached is not None
+                            and _expression_sequence_evidence_equal(
+                                source_chart, cached[0]
+                            )
+                            and _expression_sequence_evidence_equal(
+                                execution_chart, cached[1]
+                            )
+                        ):
+                            charts.move_to_end(key)
+                            distinct = distinct or cached[2]
+                            maximum_error = max(maximum_error, cached[3])
+                            continue
+            except (OverflowError, TypeError, ValueError):
+                pass
+        try:
+            source_basis = coordinate_source_basis(element, cell_row=row)
+            execution_basis = coordinate_execution_basis(element, cell_row=row)
+        except (OverflowError, TypeError, ValueError):
+            distinct = True
+            unsupported = True
+            continue
+        different = not _expression_sequence_evidence_equal(source_basis, execution_basis)
+        rounding_error = _element_basis_rounding_error(
+            source_basis, execution_basis, element.topological_dimension
+        )
+        if chart is not None:
+            source_chart, execution_chart, key = chart
+            charts[key] = (source_chart, execution_chart, different, rounding_error)
+            if len(charts) > 64:
+                charts.popitem(last=False)
+        distinct = distinct or different
+        maximum_error = max(maximum_error, rounding_error)
+    return distinct, maximum_error, unsupported
+
+
+def _join_block_certificates(blocks: list[_BlockCertificate], /) -> _BlockCertificate:
+    return _BlockCertificate(
+        np.concatenate([block.status for block in blocks]),
+        np.concatenate([block.lower for block in blocks]),
+        np.concatenate([block.upper for block in blocks]),
+        np.concatenate([block.depth for block in blocks]),
+        np.concatenate([block.apex_flags() for block in blocks]),
+    )
+
+
 def certify_cell_geometry_validity(
     geometry: CellMesh | CellGeometrySpec,
     /,
@@ -3658,187 +3845,13 @@ def certify_cell_geometry_validity(
     for name, element, route in zip(names, elements, routes, strict=True):
         if not isinstance(element, ScalarCoordinateElement):
             continue
-        chart_rounding: OrderedDict[
-            tuple[bytes, bytes],
-            tuple[tuple[Expression, ...], tuple[Expression, ...], bool, ExactScalar],
-        ] = OrderedDict()
-        equal_root_bases = False
-        admitted_rows: list[
-            tuple[
-                int, tuple[Expression, ...], tuple[Expression, ...], tuple[bytes, bytes]
-            ]
-        ] = []
-        reorder_safe = False
-        if isinstance(element, PerCellRestrictedCellGeometryElement):
-            try:
-                source_root = coordinate_source_basis(element.source_element)
-                execution_root = coordinate_execution_basis(element.source_element)
-                equal_root_bases = _expression_sequence_evidence_equal(
-                    source_root, execution_root
-                )
-
-                def rational_denominator(
-                    basis: tuple[Expression, ...],
-                ) -> tuple[bool, Polynomial | None]:
-                    if not basis:
-                        return False, None
-                    first = basis[0]
-                    if all(
-                        isinstance(value, dict)
-                        and all(
-                            type(coefficient) is Fraction
-                            for coefficient in value.values()
-                        )
-                        for value in basis
-                    ):
-                        return True, None
-                    if not isinstance(first, RationalPolynomial):
-                        return False, None
-                    if all(
-                        isinstance(value, RationalPolynomial)
-                        and value.denominator == first.denominator
-                        and all(
-                            type(coefficient) is Fraction
-                            for coefficient in value.numerator.values()
-                        )
-                        for value in basis
-                    ) and all(
-                        type(coefficient) is Fraction
-                        for coefficient in first.denominator.values()
-                    ):
-                        return True, dict(first.denominator)
-                    return False, None
-
-                source_ok, source_denominator = rational_denominator(source_root)
-                execution_ok, execution_denominator = rational_denominator(execution_root)
-                reorder_safe = source_ok and execution_ok
-                if reorder_safe:
-                    # Admit every row in its original order before scheduling
-                    # any commutative rounding-maximum work out of order.
-                    for row in range(route.shape[0]):
-                        source_chart = coordinate_reference_arguments(
-                            element, cell_row=row
-                        )
-                        execution_chart = _execution_reference_arguments(
-                            element, cell_row=row
-                        )
-                        if (
-                            source_chart is None
-                            or execution_chart is None
-                            or not all(
-                                isinstance(value, dict)
-                                and all(
-                                    type(coefficient) is Fraction
-                                    for coefficient in value.values()
-                                )
-                                for value in (*source_chart, *execution_chart)
-                            )
-                        ):
-                            reorder_safe = False
-                            break
-                        source_digest = _map_digest(element.cell_kind, source_chart)
-                        execution_digest = _map_digest(element.cell_kind, execution_chart)
-                        if source_digest is None or execution_digest is None:
-                            reorder_safe = False
-                            break
-                        if (
-                            source_denominator is not None
-                            and not compose(source_denominator, source_chart)
-                        ) or (
-                            execution_denominator is not None
-                            and not compose(execution_denominator, execution_chart)
-                        ):
-                            reorder_safe = False
-                            break
-                        admitted_rows.append(
-                            (
-                                row,
-                                source_chart,
-                                execution_chart,
-                                (source_digest, execution_digest),
-                            )
-                        )
-            except (OverflowError, TypeError, ValueError):
-                reorder_safe = False
-        work_rows = (
-            sorted(admitted_rows, key=lambda value: (value[3], value[0]))
-            if reorder_safe
-            else (
-                (row, None, None, None)
-                # The basis of a plain finite element is the same in every cell.
-                for row in range(
-                    min(route.shape[0], 1)
-                    if type(element) is FiniteElementSpec
-                    else route.shape[0]
-                )
-            )
+        different, rounding_error, has_unsupported_basis = _element_execution_rounding(
+            element, route.shape[0]
         )
-        for row, source_chart, execution_chart, chart_key in work_rows:
-            if isinstance(element, PerCellRestrictedCellGeometryElement):
-                try:
-                    if source_chart is None or execution_chart is None:
-                        source_chart = coordinate_reference_arguments(
-                            element, cell_row=row
-                        )
-                        execution_chart = _execution_reference_arguments(
-                            element, cell_row=row
-                        )
-                    if source_chart is not None and execution_chart is not None:
-                        if equal_root_bases and _expression_sequence_evidence_equal(
-                            source_chart, execution_chart
-                        ):
-                            continue
-                        if chart_key is None:
-                            source_digest = _map_digest(element.cell_kind, source_chart)
-                            execution_digest = _map_digest(
-                                element.cell_kind, execution_chart
-                            )
-                            if source_digest is not None and execution_digest is not None:
-                                chart_key = (source_digest, execution_digest)
-                        if chart_key is not None:
-                            cached = chart_rounding.get(chart_key)
-                            if (
-                                cached is not None
-                                and _expression_sequence_evidence_equal(
-                                    source_chart, cached[0]
-                                )
-                                and _expression_sequence_evidence_equal(
-                                    execution_chart, cached[1]
-                                )
-                            ):
-                                chart_rounding.move_to_end(chart_key)
-                                distinct_source = distinct_source or cached[2]
-                                element_rounding_error = max(
-                                    element_rounding_error, cached[3]
-                                )
-                                continue
-                except (OverflowError, TypeError, ValueError):
-                    pass
-            try:
-                source_basis = coordinate_source_basis(element, cell_row=row)
-                execution_basis = coordinate_execution_basis(element, cell_row=row)
-            except (OverflowError, TypeError, ValueError):
-                distinct_source = True
-                unsupported.add(name)
-                continue
-            different = not _expression_sequence_evidence_equal(
-                source_basis, execution_basis
-            )
-            rounding_error = _element_basis_rounding_error(
-                source_basis, execution_basis, element.topological_dimension
-            )
-            if chart_key is not None:
-                assert source_chart is not None and execution_chart is not None
-                chart_rounding[chart_key] = (
-                    source_chart,
-                    execution_chart,
-                    different,
-                    rounding_error,
-                )
-                if len(chart_rounding) > 64:
-                    chart_rounding.popitem(last=False)
-            distinct_source = distinct_source or different
-            element_rounding_error = max(element_rounding_error, rounding_error)
+        if has_unsupported_basis:
+            unsupported.add(name)
+        distinct_source = distinct_source or different
+        element_rounding_error = max(element_rounding_error, rounding_error)
     tables = None
     polyhedral_points = None
     cursor = 0
@@ -3992,23 +4005,9 @@ def certify_cell_geometry_validity(
             source_blocks.append(source_certificate)
         cursor += cell_count
         offsets.append(cursor)
-    execution_proof = _BlockCertificate(
-        np.concatenate([block.status for block in blocks]),
-        np.concatenate([block.lower for block in blocks]),
-        np.concatenate([block.upper for block in blocks]),
-        np.concatenate([block.depth for block in blocks]),
-        np.concatenate([block.apex_flags() for block in blocks]),
-    )
+    execution_proof = _join_block_certificates(blocks)
     source_proof = (
-        _BlockCertificate(
-            np.concatenate([block.status for block in source_blocks]),
-            np.concatenate([block.lower for block in source_blocks]),
-            np.concatenate([block.upper for block in source_blocks]),
-            np.concatenate([block.depth for block in source_blocks]),
-            np.concatenate([block.apex_flags() for block in source_blocks]),
-        )
-        if distinct_source
-        else execution_proof
+        _join_block_certificates(source_blocks) if distinct_source else execution_proof
     )
     if not distinct_source:
         digests[:, 1] = digests[:, 0]

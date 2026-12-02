@@ -109,7 +109,7 @@ def test_runtime_bias_freezes_its_trained_committee_but_keeps_coordinate_respons
     )
 
 
-def test_learned_free_energy_bias_scenario_1() -> None:
+def test_restrained_mean_force_reports_valid_estimate_and_uncertainty() -> None:
     centers = jnp.asarray([[-1.0], [0.0], [1.0]])
     # ty: ignore[invalid-argument-type]
     plan = phx.atomistic.sampling.RestrainedMeanForcePlan(centers, [10.0])
@@ -125,6 +125,9 @@ def test_learned_free_energy_bias_scenario_1() -> None:
     assert jnp.all(jnp.isfinite(data.gradient_standard_error))
     assert data.free_energy_gradients[0, 0] > 0.0
     assert data.free_energy_gradients[2, 0] < 0.0
+
+
+def test_learned_mean_force_fit_matches_heldout_validation() -> None:
     centers = jnp.linspace(-1.5, 1.5, 21)[:, None]
     data = phx.atomistic.sampling.MeanForceData(
         centers,
@@ -145,6 +148,9 @@ def test_learned_free_energy_bias_scenario_1() -> None:
     assert bool(result.valid)
     assert result.validation_loss[-1] < 0.1
     assert jnp.isfinite(result.model(jnp.asarray([0.4]))[0])
+
+
+def test_free_energy_bias_committee_preserves_uncertainty_and_trust() -> None:
     system, dynamics, thermodynamic, state = _runtime()
     distance = phx.atomistic.sampling.CollectiveVariablePlan(
         phx.atomistic.sampling.CollectiveVariableKind.DISTANCE, [0, 1]

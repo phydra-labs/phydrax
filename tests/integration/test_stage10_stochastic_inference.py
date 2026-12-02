@@ -42,7 +42,7 @@ def _linear_gaussian_problem() -> Any:
     )
 
 
-def test_stage10_stochastic_inference_scenario_1() -> None:
+def test_particle_and_ensemble_filters_recover_analytic_kalman_moments() -> None:
     problem = _linear_gaussian_problem()
     exact = phx.uq.kalman_filter(problem)
     particles = phx.uq.bootstrap_particle_filter(
@@ -74,6 +74,9 @@ def test_stage10_stochastic_inference_scenario_1() -> None:
     assert jnp.abs(particle_variance - exact_variance) < 0.03
     assert jnp.abs(ensemble_mean - exact_mean) < 0.05
     assert jnp.abs(ensemble_variance - exact_variance) < 0.03
+
+
+def test_heat_bsde_discrete_residual_refines_at_analytic_rate() -> None:
     realization = phx.stochastic.WienerRealization(
         jr.key(82),
         (1,),

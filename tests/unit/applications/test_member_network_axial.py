@@ -52,7 +52,7 @@ def _inputs(structure: Any, definition: Any, load: Any, rest_length: Any) -> Any
     )
 
 
-def test_member_network_axial_scenario_1() -> None:
+def test_product_state_geometry_composes_euclidean_blocks() -> None:
     geometry = phx.metrix.ProductStateGeometry(
         (
             phx.metrix.ProductStateGeometryBlock(
@@ -68,6 +68,9 @@ def test_member_network_axial_scenario_1() -> None:
     assert bool(geometry.contains(state))
     assert jnp.allclose(geometry.retract(state, step), state + step)
     assert geometry.split_point(state)[0] == pytest.approx(jnp.asarray((1.0, 2.0)))
+
+
+def test_tension_only_cable_slackens_and_retensions_with_active_set_evidence() -> None:
     structure, definition, problem, initial = _axial_problem(cable=True, rest_length=1.1)
     slack_inputs = _inputs(structure, definition, 0.0, 1.1)
     plan = mn.plan_member_network(problem, slack_inputs, initial)
@@ -90,6 +93,9 @@ def test_member_network_axial_scenario_1() -> None:
     assert tension.equilibrium.state.assembly.axial_force[0] == pytest.approx(
         5.0, abs=1e-7
     )
+
+
+def test_force_density_bridge_infers_compatible_rest_lengths() -> None:
     structure = sm.ForceDensityStructure.from_edges(
         jnp.asarray(((0, 1), (1, 2)), dtype=jnp.int32),
         3,

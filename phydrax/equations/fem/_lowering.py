@@ -403,16 +403,6 @@ def _resolve_dense_cell_quadrature(
     return volume_data.points, volume_data.weights, None
 
 
-def _collocated(reference: PreparedFiniteElementReference | None) -> bool:
-    if reference is None or reference.tensor_tabulation is None:
-        return False
-    return all(
-        factor.shape[0] == factor.shape[1]
-        and np.allclose(np.asarray(factor), np.eye(factor.shape[0]))
-        for factor in reference.tensor_tabulation.basis_factors
-    )
-
-
 def _select_local_kernel(
     requested: str,
     realization: str,
@@ -422,7 +412,7 @@ def _select_local_kernel(
 ) -> str:
     action_kind = _action_kind(action)
     tensor = reference is not None and reference.tensor_tabulation is not None
-    collocated = _collocated(reference)
+    collocated = reference is not None and reference.collocated
     if action_kind == "functional":
         if requested not in ("auto", "dense"):
             raise ValueError(

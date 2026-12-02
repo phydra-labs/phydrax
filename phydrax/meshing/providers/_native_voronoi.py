@@ -311,82 +311,15 @@ def _projected_ray_candidates(
     return np.concatenate(seed_parts), np.concatenate(tri_parts)
 
 
-def _classify_plc_seed_regions(
-    source: NativePlcSource,
-    triangles: np.ndarray,
-    triangle_facets: np.ndarray,
-    seeds: np.ndarray,
+def _refuse_plc_boundary_seeds(
+    seeds_f64: np.ndarray,
+    tri_pts: np.ndarray,
+    tri_min: np.ndarray,
+    tri_max: np.ndarray,
+    get_exact_seed: Callable[[int], _ExactPoint3],
+    get_exact_tri: Callable[[int], _ExactTriangle3],
     /,
-) -> np.ndarray:
-    """Classify 3D seed points against exact PLC source regions (-1 outside).
-
-    Uses a triangle BVH and interval-certified float64 filters before exact
-    rational point-in-triangle and generic-direction ray winding checks against
-    every declared PLC region shell. Seeds lying on any PLC boundary or
-    interface triangle are refused.
-    """
-    complex_ = source.complex
-    vertices_f64 = np.asarray(complex_.vertices, dtype=np.float64)
-    tri_rows = np.asarray(triangles, dtype=np.int64)
-    seeds_f64 = np.asarray(seeds, dtype=np.float64)
-    region_count = len(complex_.region_ids)
-    seed_count = seeds_f64.shape[0]
-    tri_count = tri_rows.shape[0]
-    result = np.full((seed_count,), -1, dtype=np.int64)
-    if seed_count == 0 or tri_count == 0:
-        return result
-
-    regions = np.asarray(complex_.facet_regions, dtype=np.int64)[
-        np.asarray(triangle_facets, dtype=np.int64)
-    ]
-    exact_vertices: dict[int, _ExactPoint3] = {}
-    exact_tris: dict[int, _ExactTriangle3] = {}
-    exact_normals: dict[int, _ExactPoint3] = {}
-    exact_seeds: dict[int, _ExactPoint3] = {}
-
-    def get_exact_vertex(vertex_idx: int, /) -> _ExactPoint3:
-        point = exact_vertices.get(vertex_idx)
-        if point is None:
-            row = vertices_f64[vertex_idx]
-            point = (
-                Fraction.from_float(float(row[0])),
-                Fraction.from_float(float(row[1])),
-                Fraction.from_float(float(row[2])),
-            )
-            exact_vertices[vertex_idx] = point
-        return point
-
-    def get_exact_tri(tri_idx: int, /) -> _ExactTriangle3:
-        tri = exact_tris.get(tri_idx)
-        if tri is None:
-            a, b, c = tri_rows[tri_idx].tolist()
-            tri = (get_exact_vertex(a), get_exact_vertex(b), get_exact_vertex(c))
-            exact_tris[tri_idx] = tri
-        return tri
-
-    def get_exact_normal(tri_idx: int, /) -> _ExactPoint3:
-        normal = exact_normals.get(tri_idx)
-        if normal is None:
-            tri = get_exact_tri(tri_idx)
-            normal = _cross3(_sub3(tri[1], tri[0]), _sub3(tri[2], tri[0]))
-            exact_normals[tri_idx] = normal
-        return normal
-
-    def get_exact_seed(seed_row: int, /) -> _ExactPoint3:
-        query = exact_seeds.get(seed_row)
-        if query is None:
-            row = seeds_f64[seed_row]
-            query = (
-                Fraction.from_float(float(row[0])),
-                Fraction.from_float(float(row[1])),
-                Fraction.from_float(float(row[2])),
-            )
-            exact_seeds[seed_row] = query
-        return query
-
-    tri_pts = vertices_f64[tri_rows]
-    tri_min = np.min(tri_pts, axis=1)
-    tri_max = np.max(tri_pts, axis=1)
+) -> None:
     # 1. Point-on-triangle boundary rejection via 3D AABB BVH + exact orient3d filter.
     box_seeds, box_tris = _bvh_all_pairs(seeds_f64, seeds_f64, tri_min, tri_max)
     if box_seeds.size:
@@ -412,6 +345,23 @@ def _classify_plc_seed_regions(
                         stage="volume_meshing",
                     )
 
+
+def _plc_seed_shell_windings(
+    vertices_f64: np.ndarray,
+    tri_rows: np.ndarray,
+    tri_pts: np.ndarray,
+    tri_max: np.ndarray,
+    seeds_f64: np.ndarray,
+    regions: np.ndarray,
+    region_count: int,
+    exact_normals: dict[int, _ExactPoint3],
+    get_exact_normal: Callable[[int], _ExactPoint3],
+    get_exact_seed: Callable[[int], _ExactPoint3],
+    get_exact_tri: Callable[[int], _ExactTriangle3],
+    /,
+) -> list[list[int] | None]:
+    seed_count = seeds_f64.shape[0]
+    tri_count = tri_rows.shape[0]
     # 2. Precompute directed-interval triangle edge vectors and normals once.
     tri_e1 = _interval_pair(
         interval_subtract((tri_pts[:, 1], tri_pts[:, 1]), (tri_pts[:, 0], tri_pts[:, 0]))
@@ -530,6 +480,102 @@ def _classify_plc_seed_regions(
             else:
                 next_pending.append(seed_row)
         pending_seeds = next_pending
+    return windings_by_seed
+
+
+def _classify_plc_seed_regions(
+    source: NativePlcSource,
+    triangles: np.ndarray,
+    triangle_facets: np.ndarray,
+    seeds: np.ndarray,
+    /,
+) -> np.ndarray:
+    """Classify 3D seed points against exact PLC source regions (-1 outside).
+
+    Uses a triangle BVH and interval-certified float64 filters before exact
+    rational point-in-triangle and generic-direction ray winding checks against
+    every declared PLC region shell. Seeds lying on any PLC boundary or
+    interface triangle are refused.
+    """
+    complex_ = source.complex
+    vertices_f64 = np.asarray(complex_.vertices, dtype=np.float64)
+    tri_rows = np.asarray(triangles, dtype=np.int64)
+    seeds_f64 = np.asarray(seeds, dtype=np.float64)
+    region_count = len(complex_.region_ids)
+    seed_count = seeds_f64.shape[0]
+    tri_count = tri_rows.shape[0]
+    result = np.full((seed_count,), -1, dtype=np.int64)
+    if seed_count == 0 or tri_count == 0:
+        return result
+
+    regions = np.asarray(complex_.facet_regions, dtype=np.int64)[
+        np.asarray(triangle_facets, dtype=np.int64)
+    ]
+    exact_vertices: dict[int, _ExactPoint3] = {}
+    exact_tris: dict[int, _ExactTriangle3] = {}
+    exact_normals: dict[int, _ExactPoint3] = {}
+    exact_seeds: dict[int, _ExactPoint3] = {}
+
+    def get_exact_vertex(vertex_idx: int, /) -> _ExactPoint3:
+        point = exact_vertices.get(vertex_idx)
+        if point is None:
+            row = vertices_f64[vertex_idx]
+            point = (
+                Fraction.from_float(float(row[0])),
+                Fraction.from_float(float(row[1])),
+                Fraction.from_float(float(row[2])),
+            )
+            exact_vertices[vertex_idx] = point
+        return point
+
+    def get_exact_tri(tri_idx: int, /) -> _ExactTriangle3:
+        tri = exact_tris.get(tri_idx)
+        if tri is None:
+            a, b, c = tri_rows[tri_idx].tolist()
+            tri = (get_exact_vertex(a), get_exact_vertex(b), get_exact_vertex(c))
+            exact_tris[tri_idx] = tri
+        return tri
+
+    def get_exact_normal(tri_idx: int, /) -> _ExactPoint3:
+        normal = exact_normals.get(tri_idx)
+        if normal is None:
+            tri = get_exact_tri(tri_idx)
+            normal = _cross3(_sub3(tri[1], tri[0]), _sub3(tri[2], tri[0]))
+            exact_normals[tri_idx] = normal
+        return normal
+
+    def get_exact_seed(seed_row: int, /) -> _ExactPoint3:
+        query = exact_seeds.get(seed_row)
+        if query is None:
+            row = seeds_f64[seed_row]
+            query = (
+                Fraction.from_float(float(row[0])),
+                Fraction.from_float(float(row[1])),
+                Fraction.from_float(float(row[2])),
+            )
+            exact_seeds[seed_row] = query
+        return query
+
+    tri_pts = vertices_f64[tri_rows]
+    tri_min = np.min(tri_pts, axis=1)
+    tri_max = np.max(tri_pts, axis=1)
+    _refuse_plc_boundary_seeds(
+        seeds_f64, tri_pts, tri_min, tri_max, get_exact_seed, get_exact_tri
+    )
+
+    windings_by_seed = _plc_seed_shell_windings(
+        vertices_f64,
+        tri_rows,
+        tri_pts,
+        tri_max,
+        seeds_f64,
+        regions,
+        region_count,
+        exact_normals,
+        get_exact_normal,
+        get_exact_seed,
+        get_exact_tri,
+    )
 
     for seed_row, windings in enumerate(windings_by_seed):
         if windings is None:

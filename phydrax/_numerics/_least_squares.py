@@ -339,7 +339,10 @@ def _solve_prepared_least_squares(
         ),
     )
     singular_values = linear_result.diagnostics.singular_values
-    assert singular_values is not None
+    if singular_values is None:
+        raise RuntimeError(
+            "The dense SVD least-squares result lacks its singular spectrum."
+        )
     rank = jnp.asarray(linear_result.diagnostics.rank).reshape(-1)[0]
     condition_estimate = jnp.asarray(
         linear_result.diagnostics.condition_estimate

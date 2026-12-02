@@ -67,6 +67,7 @@ from .._organization import MeshLabel
 from .._polyhedral_adaptation import (
     adapt_polyhedral_mesh,
     PolyhedralAdaptationOperation,
+    PolyhedralAdaptationOutcome,
     PolyhedralAdaptationRequest,
 )
 from .._result import CellMeshingResult
@@ -747,6 +748,103 @@ def _is_power_provider_label(name: str, /) -> bool:
     )
 
 
+def _republish_polyhedral_regeneration(
+    prepared: PreparedMeshAdaptation,
+    request: PolyhedralAdaptationRequest,
+    outcome: PolyhedralAdaptationOutcome,
+    user_labels: tuple[MeshLabel, ...],
+    /,
+) -> _NativeTarget:
+    """Rebuild a source-owned regeneration with its authored labels before acceptance."""
+    source = prepared.source
+    from ..._meshcore import meshcore_identity
+    from .._canonical import _accept_native_construction, _NATIVE_PROVIDER
+    from ..providers._native import NativeMeshingProvider
+    from ..providers._native_options import NativeMeshingOptions
+    from ..providers._native_polyhedral import _PreparedNativePolyhedral
+
+    if (
+        outcome.construction is None
+        or request.regeneration_source is None
+        or request.volume_specification is None
+    ):
+        raise ValueError("Regeneration omitted its authored construction.")
+    plan = NativeMeshingProvider(
+        NativeMeshingOptions(
+            "plc_restricted_power",
+            polyhedral_schedule=request.schedule,
+        )
+    ).plan(
+        request.regeneration_source,
+        request.volume_specification,
+        coordinate_contract=source.coordinate_contract,
+    )
+    if not isinstance(plan.prepared, _PreparedNativePolyhedral):
+        raise TypeError("Regeneration requires the native polyhedral publisher.")
+    construction = plan.prepared.publish(outcome.construction)
+    if user_labels:
+        published_names = {label.name for label in construction.organization.labels}
+        inherited_user_labels: list[MeshLabel] = []
+        for label in user_labels:
+            if label.name in published_names:
+                raise ValueError(
+                    f"Regenerated power publication already owns label {label.name!r}."
+                )
+            inherited_user_labels.append(
+                MeshLabel(
+                    label.name,
+                    _inherited_scope(
+                        label.scope,
+                        outcome.lineage,
+                        outcome.target_mesh,
+                        label.name,
+                    ),
+                )
+            )
+        construction = dataclasses.replace(
+            construction,
+            organization=dataclasses.replace(
+                construction.organization,
+                labels=(
+                    *construction.organization.labels,
+                    *inherited_user_labels,
+                ),
+            ),
+        )
+    target = _accept_native_construction(
+        construction,
+        request.volume_specification,
+        _NATIVE_PROVIDER,
+        meshcore_identity(),
+        canonical_fingerprint(
+            {
+                "kind": "polyhedral-regeneration-publication",
+                "plan": plan.plan_id,
+                "request": request.request_id,
+                "construction": outcome.construction.construction_id,
+                "target_mesh": outcome.target_mesh.mesh_id,
+            }
+        ),
+        plan.route,
+    )
+    from .. import _adaptation as _adaptation_pkg
+
+    return _adaptation_pkg._finish_certified_native_target(
+        prepared,
+        outcome.target_mesh,
+        target,
+        MeshTransitionKind.REMESH,
+        outcome.lineage,
+        outcome.vertex_stencil,
+        None,
+        (),
+        None,
+        conservative=False,
+        linear_transfer=False,
+        surface_chart_witness=None,
+    )
+
+
 def _execute_polyhedral_route(prepared: PreparedMeshAdaptation, /) -> _RouteOutcome:
     request = prepared.request
     if not isinstance(request, PolyhedralAdaptationRequest):
@@ -851,91 +949,8 @@ def _execute_polyhedral_route(prepared: PreparedMeshAdaptation, /) -> _RouteOutc
             prepared, evidence, outcome.hierarchy, status=MeshAdaptationStatus.UNCHANGED
         )
     if republish_regeneration:
-        from ..._meshcore import meshcore_identity
-        from .._canonical import _accept_native_construction, _NATIVE_PROVIDER
-        from ..providers._native import NativeMeshingProvider
-        from ..providers._native_options import NativeMeshingOptions
-        from ..providers._native_polyhedral import _PreparedNativePolyhedral
-
-        if (
-            outcome.construction is None
-            or request.regeneration_source is None
-            or request.volume_specification is None
-        ):
-            raise ValueError("Regeneration omitted its authored construction.")
-        plan = NativeMeshingProvider(
-            NativeMeshingOptions(
-                "plc_restricted_power",
-                polyhedral_schedule=request.schedule,
-            )
-        ).plan(
-            request.regeneration_source,
-            request.volume_specification,
-            coordinate_contract=source.coordinate_contract,
-        )
-        if not isinstance(plan.prepared, _PreparedNativePolyhedral):
-            raise TypeError("Regeneration requires the native polyhedral publisher.")
-        construction = plan.prepared.publish(outcome.construction)
-        if user_labels:
-            published_names = {label.name for label in construction.organization.labels}
-            inherited_user_labels: list[MeshLabel] = []
-            for label in user_labels:
-                if label.name in published_names:
-                    raise ValueError(
-                        f"Regenerated power publication already owns label {label.name!r}."
-                    )
-                inherited_user_labels.append(
-                    MeshLabel(
-                        label.name,
-                        _inherited_scope(
-                            label.scope,
-                            outcome.lineage,
-                            outcome.target_mesh,
-                            label.name,
-                        ),
-                    )
-                )
-            construction = dataclasses.replace(
-                construction,
-                organization=dataclasses.replace(
-                    construction.organization,
-                    labels=(
-                        *construction.organization.labels,
-                        *inherited_user_labels,
-                    ),
-                ),
-            )
-        target = _accept_native_construction(
-            construction,
-            request.volume_specification,
-            _NATIVE_PROVIDER,
-            meshcore_identity(),
-            canonical_fingerprint(
-                {
-                    "kind": "polyhedral-regeneration-publication",
-                    "plan": plan.plan_id,
-                    "request": request.request_id,
-                    "construction": outcome.construction.construction_id,
-                    "target_mesh": outcome.target_mesh.mesh_id,
-                }
-            ),
-            plan.route,
-        )
-        from .. import _adaptation as _adaptation_pkg
-
-        native = _adaptation_pkg._finish_certified_native_target(
-            prepared,
-            outcome.target_mesh,
-            target,
-            MeshTransitionKind.REMESH,
-            outcome.lineage,
-            outcome.vertex_stencil,
-            None,
-            (),
-            None,
-            conservative=False,
-            linear_transfer=False,
-            surface_chart_witness=None,
+        native = _republish_polyhedral_regeneration(
+            prepared, request, outcome, user_labels
         )
     else:
         native = _finalize_native(

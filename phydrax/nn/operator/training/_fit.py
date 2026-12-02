@@ -77,6 +77,7 @@ from ...._training_objective import (
     _combine_objective_contributions,
     _ObjectiveAccumulator,
     _ObjectiveContribution,
+    _observed_objective_metrics,
 )
 from ...._tree_math import tree_negative, tree_where
 from ....optim import (
@@ -1143,6 +1144,34 @@ def _validate_operator_fit_configuration(
     specified_terms = () if loss_terms is None else tuple(loss_terms)
     if any(not isinstance(term, AbstractOperatorLossTerm) for term in specified_terms):
         raise TypeError("loss_terms must contain AbstractOperatorLossTerm instances.")
+    _validate_operator_update_routes(
+        specified_terms,
+        gradient_accumulation,
+        gradient_composition,
+        include_model_losses,
+        loss_scale_policy,
+        update_alignment,
+    )
+    if (
+        any(isinstance(term, TargetOperatorConsistencyLoss) for term in specified_terms)
+        and target_policy is None
+    ):
+        raise ValueError(
+            "TargetOperatorConsistencyLoss requires a delayed or EMA target policy."
+        )
+    return resolved_evaluation_parameters_id, specified_terms
+
+
+def _validate_operator_update_routes(
+    specified_terms: tuple[AbstractOperatorLossTerm, ...],
+    gradient_accumulation: int,
+    gradient_composition: ConflictFreeGradientPolicy | None,
+    include_model_losses: bool,
+    loss_scale_policy: OperatorLossScalePolicy | None,
+    update_alignment: ConflictFreeUpdatePolicy | None,
+    /,
+) -> None:
+    """Admit only the objective and gradient combinations supported by the update route."""
     if int(gradient_accumulation) > 1:
         unsupported = tuple(
             term.name for term in specified_terms if term.accumulation_kind != "case_mean"
@@ -1185,14 +1214,6 @@ def _validate_operator_fit_configuration(
             raise ValueError(
                 "Operator update alignment does not yet support dynamic loss scaling."
             )
-    if (
-        any(isinstance(term, TargetOperatorConsistencyLoss) for term in specified_terms)
-        and target_policy is None
-    ):
-        raise ValueError(
-            "TargetOperatorConsistencyLoss requires a delayed or EMA target policy."
-        )
-    return resolved_evaluation_parameters_id, specified_terms
 
 
 def _resolve_operator_fit_optimizer(
@@ -1245,6 +1266,238 @@ def _accumulate(
 
 _compiled_attempt = eqx.filter_jit(_attempt)
 _compiled_accumulate = eqx.filter_jit(_accumulate)
+
+
+def _rollout_loss_contribution(
+    term: SupervisedOperatorRolloutLoss | ResidualOperatorRolloutLoss,
+    evaluated_model: AbstractOperatorModel,
+    scanned: tuple[Any, ...] | None,
+    bound_route: OperatorRolloutRoute | None,
+    active_rollout_horizon: int | None,
+    context: OperatorLossContext,
+    reduction_dtype: jnp.dtype,
+    key: PRNGKey,
+    step: jax.Array,
+    training: bool,
+    /,
+) -> _ObjectiveContribution:
+    if scanned is None or bound_route is None or active_rollout_horizon is None:
+        raise ValueError(
+            "Recurrent loss contribution requires an executed rollout with an active horizon."
+        )
+    execution_predictions, physical_predictions, execution_batches, physical_batches = (
+        scanned
+    )
+    depth_contributions = []
+    empty_targets = OperatorTargetBatch(
+        {},
+        case_axes=context.execution_batch.case_axes,
+        case_shape=context.execution_batch.case_shape,
+    )
+    for depth in range(int(active_rollout_horizon)):
+        time_weight = jnp.asarray(
+            term.time_weights[depth],
+            dtype=reduction_dtype,
+        )
+        physical_step_prediction = _scan_step_value(
+            physical_predictions,
+            depth,
+        )
+        physical_step_batch = _scan_step_value(physical_batches, depth)
+        if isinstance(term, SupervisedOperatorRolloutLoss):
+            predicted = physical_step_prediction.field(bound_route.task_field)
+            truth = context.physical_targets.field(term.target_fields[depth])
+            query = physical_step_batch.query(predicted.query_name)
+            mask = query.mask_array(case_shape=physical_step_batch.case_shape)
+            trailing = (1,) * (predicted.values.ndim - mask.ndim)
+            expanded_mask = mask.reshape(mask.shape + trailing)
+            prediction_values = jnp.where(
+                expanded_mask,
+                predicted.values,
+                0.0,
+            )
+            target_values = jnp.where(
+                expanded_mask,
+                truth.values,
+                0.0,
+            )
+            per_case = operator_l2_loss(
+                prediction_values,
+                target_values,
+                query,
+                squared=True,
+                reduction="none",
+            )
+            case_value = _weighted_case_reduction(
+                per_case,
+                context,
+                "mean",
+            )
+            contribution = _case_mean_contribution(
+                jnp.asarray(term.weight, dtype=reduction_dtype) * case_value,
+                context,
+            )
+        else:
+            execution_step_prediction = _scan_step_value(
+                execution_predictions,
+                depth,
+            )
+            execution_step_batch = _scan_step_value(execution_batches, depth)
+            residual_context = OperatorLossContext(
+                execution_prediction=execution_step_prediction,
+                execution_batch=execution_step_batch,
+                execution_targets=empty_targets,
+                physical_prediction=physical_step_prediction,
+                physical_batch=physical_step_batch,
+                physical_targets=empty_targets,
+                normalization=context.normalization,
+                case_log_weights=context.case_log_weights,
+                case_mask=context.case_mask,
+                sampling_probabilities=context.sampling_probabilities,
+                task=context.task,
+            )
+            residual = term.residual_term.contribution(
+                evaluated_model,
+                physical_step_prediction,
+                physical_step_batch,
+                empty_targets,
+                key=derive_key(
+                    key,
+                    SampleAddress(
+                        _FIT_OBJECTIVE_ID,
+                        "residual-rollout",
+                        target=(term.name,),
+                    ),
+                    depth,
+                ),
+                step=step,
+                training=training,
+                context=residual_context,
+            )
+            contribution = _ObjectiveContribution(
+                jnp.asarray(term.weight, dtype=reduction_dtype) * residual.numerator,
+                residual.support,
+                residual.log_scale,
+            )
+        depth_contributions.append(
+            _ObjectiveContribution(
+                contribution.numerator * time_weight,
+                contribution.support * time_weight,
+                contribution.log_scale,
+            )
+        )
+    return _combine_objective_contributions(tuple(depth_contributions))
+
+
+class _PrivateBatchPreparation(NamedTuple):
+    gradient: _PreparedPrivateGradient
+    batch_static: OperatorBatch
+    targets_static: OperatorTargetBatch
+    physical_batch_static: OperatorBatch
+    physical_targets_static: OperatorTargetBatch
+    execution_schema: Mapping[str, Any]
+    physical_schema: Mapping[str, Any]
+
+
+def _placed_epoch(
+    loader: OperatorBatchLoader,
+    epoch: int,
+    /,
+    *,
+    place: Callable[[OperatorTrainingBatch], OperatorTrainingBatch],
+    private: _PrivateBatchPreparation | None,
+    start_batch: int = 0,
+    retained_first: OperatorTrainingBatch | None = None,
+) -> Iterator[OperatorTrainingBatch]:
+    if private is not None:
+        if epoch != 0 or retained_first is not None:
+            raise ValueError(
+                "Private sampler execution uses one fixed iteration schedule."
+            )
+        for step, indices in enumerate(
+            private.gradient.batch_iterator(loader.source.size, start_step=start_batch),
+            start=start_batch,
+        ):
+            batch = place(
+                prepare_private_operator_batch(
+                    loader, private.gradient, indices, step=step
+                )
+            )
+            physical = (
+                batch.batch if batch.physical_batch is None else batch.physical_batch
+            )
+            targets = (
+                batch.targets
+                if batch.physical_targets is None
+                else batch.physical_targets
+            )
+            if (
+                operator_fit_schema(batch.batch, target=batch.targets)
+                != private.execution_schema
+                or operator_fit_schema(physical, target=targets)
+                != private.physical_schema
+            ):
+                raise ValueError(
+                    "Private operator batches changed static structure or semantics."
+                )
+            yield batch
+        return
+    retained = None
+    if retained_first is not None:
+        if retained_first.epoch != epoch or retained_first.batch_index != start_batch:
+            raise ValueError("Retained training probe does not match the resume cursor.")
+        retained = place(retained_first)
+        start_batch += 1
+    with loader.epoch(epoch, start_batch=start_batch) as batches:
+        if retained is not None:
+            yield retained
+        for batch in batches:
+            yield place(batch)
+
+
+def _resume_probe(
+    metadata: Mapping[str, Any] | None,
+    data_contract: Mapping[str, Any],
+    loader: OperatorBatchLoader,
+    epochs: int,
+    private: _PreparedPrivateGradient | None,
+    /,
+) -> tuple[int, int, tuple[int, ...]]:
+    epoch = batch = 0
+    if metadata is not None:
+        if metadata.get("data_contract") != data_contract:
+            raise ValueError("Operator fit checkpoint data contract mismatch.")
+        progress = metadata.get("progress")
+        if not isinstance(progress, dict):
+            raise ValueError("Operator fit checkpoint progress is missing or invalid.")
+        if private is not None:
+            if (
+                not 0
+                <= int(progress["update_step"])
+                <= private.training_plan.mechanism.iterations
+            ):
+                raise ValueError("Private checkpoint step is outside its mechanism.")
+            return 0, 0, (0,)
+        epoch, batch = int(progress["epoch"]), int(progress["next_batch_index"])
+        if epoch < 0:
+            raise ValueError("Operator fit checkpoint epoch is invalid.")
+        plan = loader.epoch_plan(epoch)
+        if not 0 <= batch <= plan.batch_count:
+            raise ValueError("Operator fit checkpoint batch cursor is invalid.")
+        prior_epoch = epoch
+        if batch == plan.batch_count:
+            epoch, batch = epoch + 1, 0
+        if epoch >= epochs:
+            epoch, batch = max(0, epochs - 1), 0
+        if epoch != prior_epoch:
+            plan = loader.epoch_plan(epoch)
+    elif private is not None:
+        return 0, 0, (0,)
+    else:
+        plan = loader.epoch_plan(0)
+    if plan.batch_count == 0:
+        raise ValueError("Training data must contain at least one batch.")
+    return epoch, batch, plan.batch(batch)
 
 
 def fit_operator(
@@ -1422,7 +1675,6 @@ def fit_operator(
         )
     checkpoint = None if checkpoint_path is None else Path(checkpoint_path)
     resume_metadata: dict[str, Any] | None = None
-    resume_probe: tuple[int, int] | None = None
     if checkpoint is not None and resume and (checkpoint / "manifest.json").is_file():
         resume_metadata = read_training_checkpoint_metadata(
             checkpoint, format=_FIT_CHECKPOINT_FORMAT
@@ -1433,51 +1685,20 @@ def fit_operator(
             None if raw_validation_loader is None else raw_validation_loader.fingerprint
         ),
     }
-    if resume_metadata is not None:
-        metadata = resume_metadata
-        data_contract = metadata.get("data_contract")
-        if data_contract != current_data_contract:
-            raise ValueError("Operator fit checkpoint data contract mismatch.")
-        saved_progress = metadata.get("progress")
-        if not isinstance(saved_progress, dict):
-            raise ValueError("Operator fit checkpoint progress is missing or invalid.")
-        if private_prepared is not None:
-            assert privacy is not None
-            probe_epoch = 0
-            probe_batch = 0
-            saved_step = int(saved_progress["update_step"])
-            if not 0 <= saved_step <= privacy.mechanism.iterations:
-                raise ValueError("Private checkpoint step is outside its mechanism.")
-        else:
-            probe_epoch = int(saved_progress["epoch"])
-            probe_batch = int(saved_progress["next_batch_index"])
-            if probe_epoch < 0:
-                raise ValueError("Operator fit checkpoint epoch is invalid.")
-            plan = raw_train_loader.epoch_plan(probe_epoch)
-            if probe_batch < 0 or probe_batch > plan.batch_count:
-                raise ValueError("Operator fit checkpoint batch cursor is invalid.")
-            if probe_batch == plan.batch_count:
-                probe_epoch += 1
-                probe_batch = 0
-                plan = raw_train_loader.epoch_plan(probe_epoch)
-            if probe_epoch >= int(epochs):
-                probe_epoch = max(0, int(epochs) - 1)
-                probe_batch = 0
-                plan = raw_train_loader.epoch_plan(probe_epoch)
-            if plan.batch_count == 0:
-                raise ValueError("Training data must contain at least one batch.")
-            resume_probe = (probe_epoch, probe_batch)
-    elif private_prepared is not None:
-        probe_epoch = 0
-        probe_batch = 0
-    else:
-        plan = raw_train_loader.epoch_plan(0)
-        if plan.batch_count == 0:
-            raise ValueError("Training data must contain at least one batch.")
-        probe_epoch = 0
-        probe_batch = 0
+    probe_epoch, probe_batch, probe_indices = _resume_probe(
+        resume_metadata,
+        current_data_contract,
+        raw_train_loader,
+        int(epochs),
+        private_prepared,
+    )
+    resume_probe = (
+        (probe_epoch, probe_batch)
+        if resume_metadata is not None and private_prepared is None
+        else None
+    )
     first_raw = raw_train_loader.prepare_indices(
-        (0,) if private_prepared is not None else plan.batch(probe_batch),
+        probe_indices,
         epoch=probe_epoch,
         batch_index=probe_batch,
     )
@@ -1501,23 +1722,19 @@ def fit_operator(
     model = resolved_dtype.cast_model(model)
     if sharding_policy is not None:
         model = replicate_operator_model(model, sharding_policy)
-    if parameter_paths is None:
+    if parameter_subspace is None:
+        training_tree: AbstractOperatorModel | SubspaceTrainingTree = model
         effective_parameter_shapes: tuple[tuple[int, ...], ...] = ()
         effective_parameter_dtypes: tuple[str, ...] = ()
         effective_parameter_dimension = None
     else:
-        assert parameter_subspace is not None
         effective_subspace = parameter_subspace.rebase(model, exact_dtype=False)
         validate_low_rank_subspace(model, effective_subspace)
         effective_parameter_shapes = effective_subspace.leaf_shapes
         effective_parameter_dtypes = effective_subspace.leaf_dtypes
         effective_parameter_dimension = effective_subspace.total_dimension
 
-    training_tree = (
-        model
-        if parameter_paths is None
-        else SubspaceTrainingTree.from_subspace(effective_subspace)
-    )
+        training_tree = SubspaceTrainingTree.from_subspace(effective_subspace)
 
     def fit_model(
         tree: AbstractOperatorModel | SubspaceTrainingTree,
@@ -1555,14 +1772,15 @@ def fit_operator(
             "normalization must be an OperatorNormalizationPolicy, 'fit', or None."
         )
 
-    first = _place_batch(
-        first_raw,
+    place_batch = functools.partial(
+        _place_batch,
         task=task,
         normalization=resolved_normalization,
         dtype_policy=resolved_dtype,
         sharding_policy=sharding_policy,
         target_aliases=target_aliases,
     )
+    first = place_batch(first_raw)
     physical_first = first.batch if first.physical_batch is None else first.physical_batch
     physical_targets = (
         first.targets if first.physical_targets is None else first.physical_targets
@@ -1646,11 +1864,19 @@ def fit_operator(
             (SupervisedOperatorRolloutLoss, ResidualOperatorRolloutLoss),
         )
     )
+    rollout_binding = None
     if rollout_terms:
-        assert task is not None
-        assert rollout_route is not None
-        assert rollout_policy is not None
-        assert output_binding is not None
+        if (
+            task is None
+            or rollout_route is None
+            or rollout_policy is None
+            or output_binding is None
+            or output_routes is None
+        ):
+            raise ValueError(
+                "Operator rollout losses require a bound task, output ports, rollout route and policy."
+            )
+        rollout_binding = (task, rollout_route, rollout_policy, output_routes)
         _validate_rollout_route(
             rollout_route,
             task,
@@ -1688,7 +1914,10 @@ def fit_operator(
                 resolved_dtype,
             )
             return raw_prediction, raw_prediction
-        assert output_routes is not None
+        if output_routes is None:
+            raise ValueError(
+                "Task-bound operator prediction requires resolved output ports."
+            )
         return _evaluate_operator_step(
             evaluated_model,
             batch,
@@ -1711,7 +1940,6 @@ def fit_operator(
 
     parameters = partition_parameters(training_tree)[0]
     if private_prepared is not None:
-        assert privacy is not None
         parameter_arrays = tuple(
             leaf for leaf in jax.tree.leaves(parameters) if eqx.is_array(leaf)
         )
@@ -1721,7 +1949,10 @@ def fit_operator(
             raise ValueError(
                 "The initial private operator profile supports real parameters."
             )
-        if any(leaf.dtype.name != privacy.mechanism.dtype for leaf in parameter_arrays):
+        if any(
+            leaf.dtype.name != private_prepared.training_plan.mechanism.dtype
+            for leaf in parameter_arrays
+        ):
             raise ValueError(
                 "Every private trainable parameter must use the mechanism dtype."
             )
@@ -1780,23 +2011,17 @@ def fit_operator(
         evaluated_model = resolved_dtype.compute_model(storage_model)
         scanned = None
         model_key = derive_key(key, _MODEL_ADDRESS)
-        if rollout_terms:
-            assert task is not None
-            assert rollout_route is not None
-            assert rollout_policy is not None
-            if not (output_routes is not None):
-                raise RuntimeError(
-                    "Internal invariant failed: output_routes is not None."
-                )
+        if rollout_binding is not None:
+            rollout_task, bound_route, bound_policy, bound_outputs = rollout_binding
             _, scanned = _operator_rollout_scan(
                 _operator_prediction,
                 evaluated_model,
                 physical_batch,
                 batch,
-                rollout_route,
-                rollout_policy,
-                task,
-                output_routes,
+                bound_route,
+                bound_policy,
+                rollout_task,
+                bound_outputs,
                 output_pipeline,
                 resolved_normalization,
                 resolved_dtype,
@@ -1804,14 +2029,8 @@ def fit_operator(
                 model_key,
                 active_horizon=active_rollout_horizon,
             )
-            (
-                execution_predictions,
-                physical_predictions,
-                execution_batches,
-                physical_batches,
-            ) = scanned
-            execution_prediction = _scan_step_value(execution_predictions, 0)
-            physical_prediction = _scan_step_value(physical_predictions, 0)
+            execution_prediction = _scan_step_value(scanned[0], 0)
+            physical_prediction = _scan_step_value(scanned[1], 0)
         else:
             execution_prediction, physical_prediction = predict_for_loss(
                 evaluated_model,
@@ -1848,117 +2067,20 @@ def fit_operator(
             target_physical_prediction=target_physical_prediction,
         )
 
-        def recurrent_contribution(
-            term: SupervisedOperatorRolloutLoss | ResidualOperatorRolloutLoss,
-        ) -> _ObjectiveContribution:
-            assert scanned is not None
-            assert rollout_policy is not None
-            assert rollout_route is not None
-            assert active_rollout_horizon is not None
-            depth_contributions = []
-            empty_targets = OperatorTargetBatch(
-                {},
-                case_axes=batch.case_axes,
-                case_shape=batch.case_shape,
-            )
-            for depth in range(int(active_rollout_horizon)):
-                time_weight = jnp.asarray(
-                    term.time_weights[depth],
-                    dtype=reduction_dtype,
-                )
-                physical_step_prediction = _scan_step_value(
-                    physical_predictions,
-                    depth,
-                )
-                physical_step_batch = _scan_step_value(physical_batches, depth)
-                if isinstance(term, SupervisedOperatorRolloutLoss):
-                    predicted = physical_step_prediction.field(rollout_route.task_field)
-                    truth = physical_targets.field(term.target_fields[depth])
-                    query = physical_step_batch.query(predicted.query_name)
-                    mask = query.mask_array(case_shape=physical_step_batch.case_shape)
-                    trailing = (1,) * (predicted.values.ndim - mask.ndim)
-                    expanded_mask = mask.reshape(mask.shape + trailing)
-                    prediction_values = jnp.where(
-                        expanded_mask,
-                        predicted.values,
-                        0.0,
-                    )
-                    target_values = jnp.where(
-                        expanded_mask,
-                        truth.values,
-                        0.0,
-                    )
-                    per_case = operator_l2_loss(
-                        prediction_values,
-                        target_values,
-                        query,
-                        squared=True,
-                        reduction="none",
-                    )
-                    case_value = _weighted_case_reduction(
-                        per_case,
-                        context,
-                        "mean",
-                    )
-                    contribution = _case_mean_contribution(
-                        jnp.asarray(term.weight, dtype=reduction_dtype) * case_value,
-                        context,
-                    )
-                else:
-                    execution_step_prediction = _scan_step_value(
-                        execution_predictions,
-                        depth,
-                    )
-                    execution_step_batch = _scan_step_value(execution_batches, depth)
-                    residual_context = OperatorLossContext(
-                        execution_prediction=execution_step_prediction,
-                        execution_batch=execution_step_batch,
-                        execution_targets=empty_targets,
-                        physical_prediction=physical_step_prediction,
-                        physical_batch=physical_step_batch,
-                        physical_targets=empty_targets,
-                        normalization=resolved_normalization,
-                        case_log_weights=case_log_weights,
-                        case_mask=case_mask,
-                        sampling_probabilities=sampling_probabilities,
-                        task=task,
-                    )
-                    residual = term.residual_term.contribution(
-                        evaluated_model,
-                        physical_step_prediction,
-                        physical_step_batch,
-                        empty_targets,
-                        key=derive_key(
-                            key,
-                            SampleAddress(
-                                _FIT_OBJECTIVE_ID,
-                                "residual-rollout",
-                                target=(term.name,),
-                            ),
-                            depth,
-                        ),
-                        step=step,
-                        training=training,
-                        context=residual_context,
-                    )
-                    contribution = _ObjectiveContribution(
-                        jnp.asarray(term.weight, dtype=reduction_dtype)
-                        * residual.numerator,
-                        residual.support,
-                        residual.log_scale,
-                    )
-                depth_contributions.append(
-                    _ObjectiveContribution(
-                        contribution.numerator * time_weight,
-                        contribution.support * time_weight,
-                        contribution.log_scale,
-                    )
-                )
-            return _combine_objective_contributions(tuple(depth_contributions))
-
         term_contributions = tuple(
             (
-                recurrent_contribution(term)
+                _rollout_loss_contribution(
+                    term,
+                    evaluated_model,
+                    scanned,
+                    rollout_route,
+                    active_rollout_horizon,
+                    context,
+                    reduction_dtype,
+                    key,
+                    step,
+                    training,
+                )
                 if isinstance(
                     term,
                     (SupervisedOperatorRolloutLoss, ResidualOperatorRolloutLoss),
@@ -2007,12 +2129,19 @@ def fit_operator(
         )
         return total, components
 
-    _, private_batch_static = eqx.partition(first.batch, eqx.is_array)
-    _, private_targets_static = eqx.partition(first.targets, eqx.is_array)
-    _, private_physical_batch_static = eqx.partition(physical_first, eqx.is_array)
-    _, private_physical_targets_static = eqx.partition(physical_targets, eqx.is_array)
-    private_execution_schema = operator_fit_schema(first.batch, target=first.targets)
-    private_physical_schema = operator_fit_schema(physical_first, target=physical_targets)
+    private_batches = (
+        None
+        if private_prepared is None
+        else _PrivateBatchPreparation(
+            private_prepared,
+            eqx.filter(first.batch, eqx.is_array, inverse=True),
+            eqx.filter(first.targets, eqx.is_array, inverse=True),
+            eqx.filter(physical_first, eqx.is_array, inverse=True),
+            eqx.filter(physical_targets, eqx.is_array, inverse=True),
+            operator_fit_schema(first.batch, target=first.targets),
+            operator_fit_schema(physical_first, target=physical_targets),
+        )
+    )
     has_targets = target_policy is not None
 
     def payload_models(
@@ -2173,13 +2302,13 @@ def fit_operator(
         )
 
     def private_contribution(
+        private: _PrivateBatchPreparation,
         parameters_: PyTree,
         model_state: PyTree,
         fixed: PyTree,
         payload: _OperatorFitPayload,
         keys: TrainingKeys,
     ) -> _ObjectiveEvaluation:
-        assert private_prepared is not None
 
         def private_objective(
             current_parameters: PyTree,
@@ -2196,13 +2325,13 @@ def fit_operator(
             step: jax.Array,
             active_rollout_horizon: int | None,
         ) -> jax.Array:
-            batch = eqx.combine(batch_arrays, private_batch_static)
-            targets = eqx.combine(target_arrays, private_targets_static)
+            batch = eqx.combine(batch_arrays, private.batch_static)
+            targets = eqx.combine(target_arrays, private.targets_static)
             physical_batch = eqx.combine(
-                physical_batch_arrays, private_physical_batch_static
+                physical_batch_arrays, private.physical_batch_static
             )
             physical_targets_ = eqx.combine(
-                physical_target_arrays, private_physical_targets_static
+                physical_target_arrays, private.physical_targets_static
             )
             current_model = fit_model(
                 combine_parameters(current_parameters, model_state, fixed)
@@ -2229,7 +2358,7 @@ def fit_operator(
             )
             return total.numerator
 
-        clipped_gradient_fn = private_prepared.clipped_grad(
+        clipped_gradient_fn = private.gradient.clipped_grad(
             private_objective,
             argnums=0,
             batch_argnums=2,
@@ -2282,7 +2411,7 @@ def fit_operator(
             payload.active_horizon,
             is_padding_example=payload.is_padding_example,
         )
-        gradient = private_prepared.privatize(
+        gradient = private.gradient.privatize(
             clipped_gradient, keys.attempt_key(_PRIVACY_NOISE_KEY_SITE)
         )
         zero = jnp.asarray(0.0, dtype=reduction_dtype)
@@ -2305,8 +2434,10 @@ def fit_operator(
         payload: _OperatorFitPayload,
         keys: TrainingKeys,
     ) -> _ObjectiveEvaluation:
-        if private_prepared is not None:
-            return private_contribution(parameters_, model_state, fixed, payload, keys)
+        if private_batches is not None:
+            return private_contribution(
+                private_batches, parameters_, model_state, fixed, payload, keys
+            )
         if gradient_composition is not None or update_alignment is not None:
             return component_contribution(parameters_, model_state, fixed, payload, keys)
         return direct_contribution(parameters_, model_state, fixed, payload, keys)
@@ -2407,107 +2538,14 @@ def fit_operator(
             for accumulator, contribution in zip(accumulators, contributions, strict=True)
         ]
 
-    def prepared_epoch(
-        loader: OperatorBatchLoader,
-        epoch: int,
-        *,
-        start_batch: int = 0,
-        retained_first: OperatorTrainingBatch | None = None,
-    ) -> Iterator[OperatorTrainingBatch]:
-        if private_prepared is not None:
-            if int(epoch) != 0 or retained_first is not None:
-                raise ValueError(
-                    "Private sampler execution uses one fixed iteration schedule."
-                )
-            selected_batches = private_prepared.batch_iterator(
-                loader.source.size,
-                start_step=int(start_batch),
-            )
-            for batch_index, indices in enumerate(
-                selected_batches,
-                start=int(start_batch),
-            ):
-                raw = prepare_private_operator_batch(
-                    loader,
-                    private_prepared,
-                    indices,
-                    step=batch_index,
-                )
-                placed = _place_batch(
-                    raw,
-                    task=task,
-                    normalization=resolved_normalization,
-                    dtype_policy=resolved_dtype,
-                    sharding_policy=sharding_policy,
-                    target_aliases=target_aliases,
-                )
-                placed_physical_batch = (
-                    placed.batch
-                    if placed.physical_batch is None
-                    else placed.physical_batch
-                )
-                placed_physical_targets = (
-                    placed.targets
-                    if placed.physical_targets is None
-                    else placed.physical_targets
-                )
-                if (
-                    operator_fit_schema(
-                        placed.batch,
-                        target=placed.targets,
-                    )
-                    != private_execution_schema
-                    or operator_fit_schema(
-                        placed_physical_batch,
-                        target=placed_physical_targets,
-                    )
-                    != private_physical_schema
-                ):
-                    raise ValueError(
-                        "Private operator batches changed static structure or semantics."
-                    )
-                yield placed
-            return
-        next_batch = int(start_batch)
-        retained_batch = None
-        if retained_first is not None:
-            if (
-                retained_first.epoch != int(epoch)
-                or retained_first.batch_index != next_batch
-            ):
-                raise ValueError(
-                    "Retained training probe does not match the resume cursor."
-                )
-            retained_batch = _place_batch(
-                retained_first,
-                task=task,
-                normalization=resolved_normalization,
-                dtype_policy=resolved_dtype,
-                sharding_policy=sharding_policy,
-                target_aliases=target_aliases,
-            )
-            next_batch += 1
-        with loader.epoch(epoch, start_batch=next_batch) as batches:
-            if retained_batch is not None:
-                yield retained_batch
-            for raw in batches:
-                yield _place_batch(
-                    raw,
-                    task=task,
-                    normalization=resolved_normalization,
-                    dtype_policy=resolved_dtype,
-                    sharding_policy=sharding_policy,
-                    target_aliases=target_aliases,
-                )
-
     def resolved_active_horizon(step: int) -> int | None:
-        if not rollout_terms:
+        if rollout_binding is None:
             return None
-        assert rollout_policy is not None
+        policy = rollout_binding[2]
+        if policy.initial_horizon == policy.maximum_horizon <= 2**31 - 1:
+            return policy.maximum_horizon
         return int(
-            jax.device_get(
-                rollout_policy.active_horizon(jnp.asarray(step, dtype=jnp.float64))
-            )
+            jax.device_get(policy.active_horizon(jnp.asarray(step, dtype=jnp.float32)))
         )
 
     def evaluate(
@@ -2519,7 +2557,9 @@ def fit_operator(
         metric_accumulators = [_ObjectiveAccumulator() for _ in metric_names]
         batch_count = 0
         active_rollout_horizon = resolved_active_horizon(step)
-        for batch_index, training_batch in enumerate(prepared_epoch(loader, 0)):
+        for batch_index, training_batch in enumerate(
+            _placed_epoch(loader, 0, place=place_batch, private=private_batches)
+        ):
             total, components = loss_components(
                 current_model,
                 target_model,
@@ -2561,14 +2601,7 @@ def fit_operator(
             batch_count += 1
         if batch_count == 0:
             raise ValueError("Evaluation data must contain at least one batch.")
-        return {
-            name: float(jax.device_get(accumulator.value))
-            for name, accumulator in zip(
-                metric_names,
-                metric_accumulators,
-                strict=True,
-            )
-        }
+        return _observed_objective_metrics(metric_names, metric_accumulators)
 
     maximum_steps = (
         (
@@ -2707,8 +2740,10 @@ def fit_operator(
 
     initial_metrics: dict[str, float]
     if resume_metadata is not None:
-        assert checkpoint is not None
-        assert kernel is not None and kernel_state is not None
+        if checkpoint is None or kernel is None or kernel_state is None:
+            raise ValueError(
+                "Operator checkpoint resume requires its path and initialized training kernel."
+            )
         if resume_metadata.get("fit_contract") != fit_contract:
             raise ValueError("Operator fit checkpoint contract mismatch.")
         loaded = load_training_checkpoint(
@@ -2734,10 +2769,13 @@ def fit_operator(
         if progress.update_step > maximum_steps:
             raise ValueError("Checkpoint step exceeds the requested training ceiling.")
         root_key = kernel_state.root_key
-        if private_prepared is not None:
+        if private_batches is not None:
+            # Bind the restricted sampler to the checkpoint's root, never the
+            # unrelated key supplied by the caller for this resume invocation.
             private_prepared = replace(
-                private_prepared, sampler_seed=_private_sampler_seed(root_key)
+                private_batches.gradient, sampler_seed=_private_sampler_seed(root_key)
             )
+            private_batches = private_batches._replace(gradient=private_prepared)
         control = TrainingController(
             total_steps=maximum_steps,
             algorithm_id="operator-training",
@@ -2766,7 +2804,7 @@ def fit_operator(
                 0,
             )
         )
-        if raw_validation_loader is not None:
+        if raw_validation_loader is not None and validation_config is not None:
             validation_metrics = evaluate(
                 evaluation_model,
                 target_model_of(kernel_state),
@@ -2775,7 +2813,6 @@ def fit_operator(
             )
             validation_steps.append(0)
             validation_history.append(validation_metrics)
-            assert validation_config is not None
             if validation_config.monitor not in validation_metrics:
                 raise KeyError(
                     f"Unknown validation monitor {validation_config.monitor!r}."
@@ -2793,7 +2830,8 @@ def fit_operator(
     def save_progress(training_seconds: float, *, emit_event: bool = True) -> None:
         if checkpoint is None or not at_accepted_boundary:
             return
-        assert kernel is not None and kernel_state is not None
+        if kernel is None or kernel_state is None:
+            raise ValueError("Checkpointed operator fits require trainable parameters.")
         primary = sharding_policy is None or sharding_policy.is_primary_process
         if not primary:
             sharding_policy.synchronize(
@@ -2834,21 +2872,21 @@ def fit_operator(
             )
 
     def consider_validation(
+        policy: OperatorValidationPolicy,
         metrics: Mapping[str, float],
         current_evaluation_model: AbstractOperatorModel,
         /,
     ) -> None:
         nonlocal best_model
-        assert validation_config is not None
-        score = float(metrics[validation_config.monitor])
+        score = float(metrics[policy.monitor])
         control.progress, strict_better = _update_validation_selection(
             control.progress,
             score,
             step=control.progress.update_step,
-            mode=validation_config.mode,
-            minimum_delta=validation_config.minimum_delta,
-            relative_minimum_delta=validation_config.relative_minimum_delta,
-            patience=validation_config.patience,
+            mode=policy.mode,
+            minimum_delta=policy.minimum_delta,
+            relative_minimum_delta=policy.relative_minimum_delta,
+            patience=policy.patience,
         )
         if strict_better:
             best_model = current_evaluation_model
@@ -2867,7 +2905,10 @@ def fit_operator(
     control.emit(TrainingIterationKind.RUN_START, metrics=initial_metrics)
     with logger_context as tensorboard, TrainingSignalGuard() as signal_guard:
         if not control.progress.stopped_early and kernel is not None:
-            assert kernel_state is not None
+            if kernel_state is None:
+                raise RuntimeError(
+                    "Prepared operator training kernel has no initialized state."
+                )
             window_microsteps = 0
             window_metrics = [_ObjectiveAccumulator() for _ in metric_names]
             for epoch in range(control.progress.epoch, int(epochs)):
@@ -2878,9 +2919,11 @@ def fit_operator(
                 retained_first = (
                     first_raw if resume_probe == (epoch, epoch_start_batch) else None
                 )
-                for training_batch in prepared_epoch(
+                for training_batch in _placed_epoch(
                     raw_train_loader,
                     epoch,
+                    place=place_batch,
+                    private=private_batches,
                     start_batch=epoch_start_batch,
                     retained_first=retained_first,
                 ):
@@ -3000,14 +3043,7 @@ def fit_operator(
                     metrics = (
                         {}
                         if private_prepared is not None
-                        else {
-                            name: float(jax.device_get(accumulator.value))
-                            for name, accumulator in zip(
-                                metric_names,
-                                closed_metrics,
-                                strict=True,
-                            )
-                        }
+                        else _observed_objective_metrics(metric_names, closed_metrics)
                     )
                     if update_alignment is not None:
                         metrics.update(_alignment_metrics(kernel_state.rule_state))
@@ -3047,7 +3083,9 @@ def fit_operator(
                             raise KeyError(
                                 f"Unknown validation monitor {validation_config.monitor!r}."
                             )
-                        consider_validation(validation_metrics, evaluation_model)
+                        consider_validation(
+                            validation_config, validation_metrics, evaluation_model
+                        )
                         control.emit(
                             TrainingIterationKind.VALIDATION,
                             metrics=validation_metrics,
@@ -3092,7 +3130,7 @@ def fit_operator(
         )
         validation_steps.append(control.progress.update_step)
         validation_history.append(validation_metrics)
-        consider_validation(validation_metrics, evaluation_model)
+        consider_validation(validation_config, validation_metrics, evaluation_model)
     selected_model = (
         best_model
         if validation_config is not None and validation_config.select_best
@@ -3117,8 +3155,7 @@ def fit_operator(
     )
 
     trained = None
-    if task is not None:
-        assert evidence is not None
+    if task is not None and evidence is not None:
         trained = TrainedOperator(
             selected_model,
             task,

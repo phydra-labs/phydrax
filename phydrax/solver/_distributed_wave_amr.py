@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from functools import partial
 from math import pi, prod
 from typing import Any, TypeAlias
 
@@ -476,6 +477,212 @@ class _PackedCompositeRoutes(StrictModule, NonTrainableState):
         self.level_jump_edge_count = int(np.count_nonzero(level_jump))
         self.dynamic_array_bytes = int(dynamic_bytes)
         self.route_id = route_id
+
+
+def _certify_distributed_wave_decision(
+    axis: str,
+    initial_scale: Array,
+    end_scale: Array,
+    kick_value: Array,
+    drift_value: Array,
+    finite: Array,
+    first_gravity: _PoissonResult,
+    second_gravity: _PoissonResult,
+    kinetic: _KrylovResult,
+    self_adjoint: Array,
+    probability_error: Array,
+    resolved_phase: Array,
+    halo_complete: Array,
+    adjoint_tolerance: float,
+    norm_tolerance: float,
+    maximum_phase: float,
+    /,
+) -> tuple[Array, Array, Array, Array, Array, Array, Array]:
+    """Take one collective acceptance vote in exactly the existing order."""
+    initial_poisson = first_gravity[-1]
+    final_poisson = second_gravity[-1]
+    poisson_closed = initial_poisson & final_poisson
+    kinetic_closed = kinetic[5]
+    cayley_closed = kinetic[6]
+    adjoint_closed = self_adjoint <= adjoint_tolerance
+    norm_closed = probability_error <= norm_tolerance
+    phase_closed = resolved_phase <= maximum_phase
+    local_accept = (
+        finite
+        & poisson_closed
+        & kinetic_closed
+        & cayley_closed
+        & adjoint_closed
+        & norm_closed
+        & phase_closed
+        & halo_complete
+        & (end_scale > initial_scale)
+        & jnp.isfinite(end_scale)
+        & jnp.isfinite(kick_value)
+        & jnp.isfinite(drift_value)
+    )
+    agreement = _global_agreement(local_accept, axis)
+    accepted = _global_all(local_accept, axis) & agreement
+    status = jnp.where(
+        ~finite,
+        1,
+        jnp.where(
+            ~poisson_closed,
+            2,
+            jnp.where(
+                ~kinetic_closed,
+                3,
+                jnp.where(
+                    ~cayley_closed,
+                    4,
+                    jnp.where(
+                        ~adjoint_closed,
+                        5,
+                        jnp.where(
+                            ~norm_closed,
+                            6,
+                            jnp.where(
+                                ~phase_closed,
+                                7,
+                                jnp.where(
+                                    ~agreement,
+                                    8,
+                                    jnp.where(~halo_complete, 9, 0),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    ).astype(jnp.int32)
+    return (
+        initial_poisson,
+        final_poisson,
+        poisson_closed,
+        kinetic_closed,
+        agreement,
+        accepted,
+        status,
+    )
+
+
+def _solve_wave_collective_krylov(
+    action: Callable[[Array], Array],
+    rhs: Array,
+    *,
+    gauge: bool,
+    inner: Callable[[Array, Array], Array],
+    project: Callable[[Array], Array],
+    finite_local: Callable[[Array], Array],
+    global_norm: Callable[[Array], Array],
+    axis: str,
+    absolute_tolerance: float,
+    relative_tolerance: float,
+    maximum_steps: int,
+) -> _KrylovResult:
+    """Solve on owned rows with the same weighted global admissibility and gauge."""
+    initial = jnp.zeros_like(rhs)
+    residual = project(rhs) if gauge else rhs
+    direction = residual
+    squared = jnp.real(inner(residual, residual))
+    rhs_norm = global_norm(rhs)
+    tolerance = jnp.maximum(absolute_tolerance, relative_tolerance * rhs_norm)
+    valid = _global_all(
+        finite_local(rhs)
+        & jnp.isfinite(squared)
+        & (squared >= 0.0)
+        & jnp.isfinite(rhs_norm),
+        axis,
+    )
+
+    def condition(carry: _KrylovCarry) -> Array:
+        iteration, _, _, _, residual_squared, okay = carry
+        return (
+            (iteration < maximum_steps)
+            & okay
+            & (residual_squared > tolerance * tolerance)
+        )
+
+    def body(carry: _KrylovCarry) -> _KrylovCarry:
+        iteration, solution, residual_, direction_, old_squared, okay = carry
+        image = action(direction_)
+        denominator = jnp.real(inner(direction_, image))
+        step_valid = _global_all(
+            jnp.isfinite(denominator)
+            & (denominator > 0.0)
+            & jnp.isfinite(old_squared)
+            & (old_squared >= 0.0),
+            axis,
+        )
+        alpha = jnp.where(step_valid, old_squared / denominator, 0.0)
+        candidate_solution = solution + alpha * direction_
+        candidate_residual = residual_ - alpha * image
+        if gauge:
+            candidate_solution = project(candidate_solution)
+            candidate_residual = project(candidate_residual)
+        new_squared = jnp.real(inner(candidate_residual, candidate_residual))
+        candidate_valid = (
+            okay
+            & step_valid
+            & _global_all(
+                finite_local(candidate_solution)
+                & finite_local(candidate_residual)
+                & jnp.isfinite(new_squared)
+                & (new_squared >= 0.0),
+                axis,
+            )
+        )
+        beta = jnp.where(
+            candidate_valid & (old_squared > 0.0),
+            new_squared / old_squared,
+            0.0,
+        )
+        candidate_direction = candidate_residual + beta * direction_
+        return (
+            iteration + 1,
+            jnp.where(candidate_valid, candidate_solution, solution),
+            jnp.where(candidate_valid, candidate_residual, residual_),
+            jnp.where(candidate_valid, candidate_direction, direction_),
+            jnp.where(candidate_valid, new_squared, old_squared),
+            candidate_valid,
+        )
+
+    iteration, solution, _, _, _, valid = jax.lax.while_loop(
+        condition,
+        body,
+        (
+            jnp.asarray(0, dtype=jnp.int32),
+            initial,
+            residual,
+            direction,
+            squared,
+            valid,
+        ),
+    )
+    if gauge:
+        solution = project(solution)
+    residual_value = action(solution) - rhs
+    if gauge:
+        residual_value = project(residual_value)
+    residual_norm = global_norm(residual_value)
+    finite = valid & _global_all(
+        finite_local(solution)
+        & finite_local(residual_value)
+        & jnp.isfinite(residual_norm),
+        axis,
+    )
+    converged = finite & (residual_norm <= tolerance)
+    relative = residual_norm / jnp.where(rhs_norm > 0.0, rhs_norm, 1.0)
+    return (
+        solution,
+        iteration,
+        residual_norm,
+        rhs_norm,
+        relative,
+        finite,
+        converged,
+    )
 
 
 class PreparedDistributedWaveAMR(StrictModule, NonTrainableState):
@@ -1256,31 +1463,8 @@ class PreparedDistributedWaveAMR(StrictModule, NonTrainableState):
             drift,
         )
 
-    def _step_program(
-        self,
-        checked: DistributedWaveAMRState,
-        end: Array,
-        kick: Array,
-        drift: Array,
-        /,
-    ) -> DistributedWaveAMRResult:
-        axis = self.hierarchy.partition.axis_name
-        routes = self.routes
-        halo = routes.halo
-        dimension = len(self.hierarchy.topology.plan.grid.shape)
-        relative_tolerance = self.solve_relative_tolerance
-        absolute_tolerance = self.solve_absolute_tolerance
-        maximum_steps = self.maximum_solve_steps
-        mass = self.boson_mass
-        gravity_constant = self.gravitational_constant
-        hbar = self.reduced_planck_constant
-        norm_tolerance = self.norm_relative_tolerance
-        adjoint_tolerance = self.self_adjoint_tolerance
-        maximum_phase = self.maximum_phase_radians
-        spectral_upper = self.kinetic_spectral_upper_bound
-        local_shapes = routes.level_local_shapes
-        local_sizes = routes.level_local_sizes
-        real_dtype = self.real_dtype
+    def _check_wave_fillpatch_routes(self, checked: DistributedWaveAMRState, /) -> Array:
+        """Check all required same-level, coarse/fine, and interface carriers."""
         fillpatch_routes_ok = jnp.asarray(True)
         for level in range(len(checked.psi)):
             routed_values = (
@@ -1315,6 +1499,31 @@ class PreparedDistributedWaveAMR(StrictModule, NonTrainableState):
                 fillpatch_routes_ok = fillpatch_routes_ok & jnp.all(
                     jnp.isfinite(jnp.where(route_valid, routed, 0.0))
                 )
+        return fillpatch_routes_ok
+
+    def _bind_wave_shard_program(
+        self,
+    ) -> Callable[
+        [tuple[Array, ...], Array, Array, Array, Array, Array], _LocalStepOutput
+    ]:
+        """Bind a fixed owner-computes kernel to this hierarchy and its collective routes."""
+        axis = self.hierarchy.partition.axis_name
+        routes = self.routes
+        halo = routes.halo
+        dimension = len(self.hierarchy.topology.plan.grid.shape)
+        relative_tolerance = self.solve_relative_tolerance
+        absolute_tolerance = self.solve_absolute_tolerance
+        maximum_steps = self.maximum_solve_steps
+        mass = self.boson_mass
+        gravity_constant = self.gravitational_constant
+        hbar = self.reduced_planck_constant
+        norm_tolerance = self.norm_relative_tolerance
+        adjoint_tolerance = self.self_adjoint_tolerance
+        maximum_phase = self.maximum_phase_radians
+        spectral_upper = self.kinetic_spectral_upper_bound
+        local_shapes = routes.level_local_shapes
+        local_sizes = routes.level_local_sizes
+        real_dtype = self.real_dtype
 
         def local_step(
             level_values: tuple[Array, ...],
@@ -1389,110 +1598,17 @@ class PreparedDistributedWaveAMR(StrictModule, NonTrainableState):
             def finite_local(value: Array) -> Array:
                 return jnp.all(jnp.isfinite(jnp.where(owned, value, 0.0)))
 
-            def pcg(
-                action: Callable[[Array], Array], rhs: Array, *, gauge: bool
-            ) -> _KrylovResult:
-                initial = jnp.zeros_like(rhs)
-                residual = project(rhs) if gauge else rhs
-                direction = residual
-                squared = jnp.real(inner(residual, residual))
-                rhs_norm = global_norm(rhs)
-                tolerance = jnp.maximum(absolute_tolerance, relative_tolerance * rhs_norm)
-                valid = _global_all(
-                    finite_local(rhs)
-                    & jnp.isfinite(squared)
-                    & (squared >= 0.0)
-                    & jnp.isfinite(rhs_norm),
-                    axis,
-                )
-
-                def condition(carry: _KrylovCarry) -> Array:
-                    iteration, _, _, _, residual_squared, okay = carry
-                    return (
-                        (iteration < maximum_steps)
-                        & okay
-                        & (residual_squared > tolerance * tolerance)
-                    )
-
-                def body(carry: _KrylovCarry) -> _KrylovCarry:
-                    iteration, solution, residual_, direction_, old_squared, okay = carry
-                    image = action(direction_)
-                    denominator = jnp.real(inner(direction_, image))
-                    step_valid = _global_all(
-                        jnp.isfinite(denominator)
-                        & (denominator > 0.0)
-                        & jnp.isfinite(old_squared)
-                        & (old_squared >= 0.0),
-                        axis,
-                    )
-                    alpha = jnp.where(step_valid, old_squared / denominator, 0.0)
-                    candidate_solution = solution + alpha * direction_
-                    candidate_residual = residual_ - alpha * image
-                    if gauge:
-                        candidate_solution = project(candidate_solution)
-                        candidate_residual = project(candidate_residual)
-                    new_squared = jnp.real(inner(candidate_residual, candidate_residual))
-                    candidate_valid = (
-                        okay
-                        & step_valid
-                        & _global_all(
-                            finite_local(candidate_solution)
-                            & finite_local(candidate_residual)
-                            & jnp.isfinite(new_squared)
-                            & (new_squared >= 0.0),
-                            axis,
-                        )
-                    )
-                    beta = jnp.where(
-                        candidate_valid & (old_squared > 0.0),
-                        new_squared / old_squared,
-                        0.0,
-                    )
-                    candidate_direction = candidate_residual + beta * direction_
-                    return (
-                        iteration + 1,
-                        jnp.where(candidate_valid, candidate_solution, solution),
-                        jnp.where(candidate_valid, candidate_residual, residual_),
-                        jnp.where(candidate_valid, candidate_direction, direction_),
-                        jnp.where(candidate_valid, new_squared, old_squared),
-                        candidate_valid,
-                    )
-
-                iteration, solution, _, _, _, valid = jax.lax.while_loop(
-                    condition,
-                    body,
-                    (
-                        jnp.asarray(0, dtype=jnp.int32),
-                        initial,
-                        residual,
-                        direction,
-                        squared,
-                        valid,
-                    ),
-                )
-                if gauge:
-                    solution = project(solution)
-                residual_value = action(solution) - rhs
-                if gauge:
-                    residual_value = project(residual_value)
-                residual_norm = global_norm(residual_value)
-                finite = valid & _global_all(
-                    finite_local(solution)
-                    & finite_local(residual_value)
-                    & jnp.isfinite(residual_norm),
-                    axis,
-                )
-                converged = finite & (residual_norm <= tolerance)
-                relative = residual_norm / jnp.where(rhs_norm > 0.0, rhs_norm, 1.0)
-                return (
-                    solution,
-                    iteration,
-                    residual_norm,
-                    rhs_norm,
-                    relative,
-                    finite,
-                    converged,
-                )
+            pcg = partial(
+                _solve_wave_collective_krylov,
+                inner=inner,
+                project=project,
+                finite_local=finite_local,
+                global_norm=global_norm,
+                axis=axis,
+                absolute_tolerance=absolute_tolerance,
+                relative_tolerance=relative_tolerance,
+                maximum_steps=maximum_steps,
+            )
 
             def solve_poisson(wave: Array) -> _PoissonResult:
                 density = jnp.where(owned, mass * jnp.abs(wave) ** 2, 0.0)
@@ -1685,64 +1801,33 @@ class PreparedDistributedWaveAMR(StrictModule, NonTrainableState):
                 & jnp.isfinite(potential_energy),
                 axis,
             )
-            initial_poisson = first_gravity[-1]
-            final_poisson = second_gravity[-1]
-            poisson_closed = initial_poisson & final_poisson
-            kinetic_closed = kinetic[5]
-            cayley_closed = kinetic[6]
-            adjoint_closed = self_adjoint <= adjoint_tolerance
-            norm_closed = probability_error <= norm_tolerance
-            phase_closed = resolved_phase <= maximum_phase
-            local_accept = (
-                finite
-                & poisson_closed
-                & kinetic_closed
-                & cayley_closed
-                & adjoint_closed
-                & norm_closed
-                & phase_closed
-                & halo_complete
-                & (end_scale > initial_scale)
-                & jnp.isfinite(end_scale)
-                & jnp.isfinite(kick_value)
-                & jnp.isfinite(drift_value)
+            (
+                initial_poisson,
+                final_poisson,
+                poisson_closed,
+                kinetic_closed,
+                agreement,
+                accepted,
+                status,
+            ) = _certify_distributed_wave_decision(
+                axis,
+                initial_scale,
+                end_scale,
+                kick_value,
+                drift_value,
+                finite,
+                first_gravity,
+                second_gravity,
+                kinetic,
+                self_adjoint,
+                probability_error,
+                resolved_phase,
+                halo_complete,
+                adjoint_tolerance,
+                norm_tolerance,
+                maximum_phase,
             )
-            agreement = _global_agreement(local_accept, axis)
-            accepted = _global_all(local_accept, axis) & agreement
             committed = jnp.where(accepted, candidate, wave)
-            status = jnp.where(
-                ~finite,
-                1,
-                jnp.where(
-                    ~poisson_closed,
-                    2,
-                    jnp.where(
-                        ~kinetic_closed,
-                        3,
-                        jnp.where(
-                            ~cayley_closed,
-                            4,
-                            jnp.where(
-                                ~adjoint_closed,
-                                5,
-                                jnp.where(
-                                    ~norm_closed,
-                                    6,
-                                    jnp.where(
-                                        ~phase_closed,
-                                        7,
-                                        jnp.where(
-                                            ~agreement,
-                                            8,
-                                            jnp.where(~halo_complete, 9, 0),
-                                        ),
-                                    ),
-                                ),
-                            ),
-                        ),
-                    ),
-                ),
-            ).astype(jnp.int32)
             candidate_packed = split_packed(to_packed(candidate))
             committed_packed = split_packed(to_packed(committed))
             first_potential = split_packed(to_packed(first_gravity[0]))
@@ -1809,80 +1894,16 @@ class PreparedDistributedWaveAMR(StrictModule, NonTrainableState):
                 scalar_evidence,
             )
 
-        level_specs = tuple(_part_spec(axis, value.ndim) for value in checked.psi)
-        scalar_spec = PartitionSpec()
-        evidence_specs = (
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-            scalar_spec,
-        )
-        mapped = jax.shard_map(
-            local_step,
-            mesh=self.hierarchy.mesh,
-            in_specs=(
-                level_specs,
-                scalar_spec,
-                scalar_spec,
-                scalar_spec,
-                scalar_spec,
-                scalar_spec,
-            ),
-            out_specs=(
-                level_specs,
-                level_specs,
-                level_specs,
-                level_specs,
-                level_specs,
-                level_specs,
-                evidence_specs,
-            ),
-            check_vma=False,
-        )
+        return local_step
+
+    def _publish_distributed_wave_step(
+        self,
+        checked: DistributedWaveAMRState,
+        end: Array,
+        output: _LocalStepOutput,
+        /,
+    ) -> DistributedWaveAMRResult:
+        """Publish distinct packed candidate and globally committed state with the exact votes."""
         (
             candidate_values,
             committed_values,
@@ -1891,14 +1912,7 @@ class PreparedDistributedWaveAMR(StrictModule, NonTrainableState):
             second_potential,
             second_source,
             evidence,
-        ) = mapped(
-            checked.psi,
-            checked.scale_factor,
-            end,
-            kick,
-            drift,
-            fillpatch_routes_ok,
-        )
+        ) = output
         (
             initial_probability,
             final_probability,
@@ -2061,6 +2075,269 @@ class PreparedDistributedWaveAMR(StrictModule, NonTrainableState):
             self.execution_id,
             result_id,
         )
+
+    def _step_program(
+        self,
+        checked: DistributedWaveAMRState,
+        end: Array,
+        kick: Array,
+        drift: Array,
+        /,
+    ) -> DistributedWaveAMRResult:
+        axis = self.hierarchy.partition.axis_name
+        fillpatch_routes_ok = self._check_wave_fillpatch_routes(checked)
+        local_step = self._bind_wave_shard_program()
+
+        level_specs = tuple(_part_spec(axis, value.ndim) for value in checked.psi)
+        scalar_spec = PartitionSpec()
+        evidence_specs = (
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+            scalar_spec,
+        )
+        mapped = jax.shard_map(
+            local_step,
+            mesh=self.hierarchy.mesh,
+            in_specs=(
+                level_specs,
+                scalar_spec,
+                scalar_spec,
+                scalar_spec,
+                scalar_spec,
+                scalar_spec,
+            ),
+            out_specs=(
+                level_specs,
+                level_specs,
+                level_specs,
+                level_specs,
+                level_specs,
+                level_specs,
+                evidence_specs,
+            ),
+            check_vma=False,
+        )
+        output = mapped(
+            checked.psi, checked.scale_factor, end, kick, drift, fillpatch_routes_ok
+        )
+        return self._publish_distributed_wave_step(checked, end, output)
+
+
+def _prepare_wave_overlap_stencil(
+    source: PreparedDistributedWaveAMR,
+    target: PreparedDistributedWaveAMR,
+    transition: BlockFieldTopologyTransition,
+    /,
+) -> tuple[
+    int,
+    int,
+    np.ndarray,
+    np.ndarray,
+    list[list[tuple[int, float]]],
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    int,
+]:
+    """Bind leaf overlap and periodic phase reconstruction before compiling owner routes."""
+    source_storage = []
+    source_offsets = []
+    next_offset = 0
+    for level_plan in transition.source_topology.plan.levels:
+        source_offsets.append(next_offset)
+        next_offset += level_plan.maximum_blocks * prod(level_plan.block_shape)
+    for level, slot, local in zip(
+        np.asarray(transition.source_levels),
+        np.asarray(transition.source_slots),
+        np.asarray(transition.source_local),
+        strict=True,
+    ):
+        source_storage.append(
+            source_offsets[int(level)]
+            + int(slot)
+            * prod(transition.source_topology.plan.levels[int(level)].block_shape)
+            + int(local)
+        )
+    if not np.array_equal(
+        np.asarray(source_storage, dtype=np.int32),
+        np.asarray(source.routes.entity_storage_indices),
+    ):
+        raise ValueError(
+            "Distributed topology transfer source leaf ordering is inconsistent."
+        )
+    source_count = source.routes.halo.entity_count
+    target_count = target.routes.halo.entity_count
+    leaf_routes = transition.leaf_routes
+    relation_source = np.asarray(leaf_routes.relation.source_indices, dtype=np.int32)
+    relation_target = np.asarray(leaf_routes.relation.target_indices, dtype=np.int32)
+    relation_weights = np.asarray(leaf_routes.weights)
+    relation_valid = np.asarray(leaf_routes.relation.valid, dtype=np.bool_)
+    if (
+        leaf_routes.relation.source_size != source_count
+        or leaf_routes.relation.target_size != target_count
+    ):
+        raise ValueError(
+            "Distributed topology overlap relation does not cover leaf entities."
+        )
+
+    source_owner = np.asarray(source.routes.halo.entity_owner, dtype=np.int32)
+    target_owner = np.asarray(target.routes.halo.entity_owner, dtype=np.int32)
+    source_centers = _entity_centers(
+        transition.source_topology,
+        np.asarray(source.routes.entity_storage_indices, dtype=np.int32),
+    )
+    target_centers = _entity_centers(
+        transition.target_topology,
+        np.asarray(target.routes.entity_storage_indices, dtype=np.int32),
+    )
+    dimension = source_centers.shape[1]
+    bounds = np.asarray(
+        [
+            np.asarray(axis.bounds)
+            for axis in transition.source_topology.plan.grid.structured_axes
+        ],
+        dtype=np.float64,
+    )
+    lengths = bounds[:, 1] - bounds[:, 0]
+
+    nearest = np.zeros((target_count,), dtype=np.int32)
+    best_weight = np.full((target_count,), -np.inf)
+    overlap_by_target: list[list[tuple[int, float]]] = [[] for _ in range(target_count)]
+    for source_index, target_index, weight, valid in zip(
+        relation_source,
+        relation_target,
+        relation_weights,
+        relation_valid,
+        strict=True,
+    ):
+        if not valid:
+            continue
+        source_index_ = int(source_index)
+        target_index_ = int(target_index)
+        weight_ = float(weight)
+        overlap_by_target[target_index_].append((source_index_, weight_))
+        if weight_ > best_weight[target_index_]:
+            nearest[target_index_] = source_index_
+            best_weight[target_index_] = weight_
+    if np.any(~np.isfinite(best_weight)):
+        raise ValueError(
+            "Distributed phase transfer lacks source coverage for a target leaf."
+        )
+
+    plus = np.broadcast_to(
+        np.arange(source_count, dtype=np.int32)[:, None],
+        (source_count, dimension),
+    ).copy()
+    minus = plus.copy()
+    plus_area = np.full(plus.shape, -np.inf)
+    minus_area = np.full(minus.shape, -np.inf)
+    for left, right, edge_axis, area in zip(
+        np.asarray(source.routes.global_edge_left),
+        np.asarray(source.routes.global_edge_right),
+        np.asarray(source.routes.global_edge_axis),
+        np.asarray(source.routes.global_edge_area),
+        strict=True,
+    ):
+        left_ = int(left)
+        right_ = int(right)
+        axis_ = int(edge_axis)
+        area_ = float(area)
+        if area_ > plus_area[left_, axis_]:
+            plus[left_, axis_] = right_
+            plus_area[left_, axis_] = area_
+        if area_ > minus_area[right_, axis_]:
+            minus[right_, axis_] = left_
+            minus_area[right_, axis_] = area_
+    if np.any(~np.isfinite(plus_area)) or np.any(~np.isfinite(minus_area)):
+        raise ValueError(
+            "Distributed phase transfer source face neighbors are incomplete."
+        )
+    coordinate_difference = np.stack(
+        tuple(
+            (
+                source_centers[plus[:, axis], axis]
+                - source_centers[:, axis]
+                - np.round(
+                    (source_centers[plus[:, axis], axis] - source_centers[:, axis])
+                    / lengths[axis]
+                )
+                * lengths[axis]
+            )
+            - (
+                source_centers[minus[:, axis], axis]
+                - source_centers[:, axis]
+                - np.round(
+                    (source_centers[minus[:, axis], axis] - source_centers[:, axis])
+                    / lengths[axis]
+                )
+                * lengths[axis]
+            )
+            for axis in range(dimension)
+        ),
+        axis=1,
+    )
+    target_displacement = target_centers - source_centers[nearest]
+    target_displacement -= np.round(target_displacement / lengths) * lengths
+    return (
+        source_count,
+        target_count,
+        source_owner,
+        target_owner,
+        overlap_by_target,
+        nearest,
+        plus,
+        minus,
+        target_displacement,
+        coordinate_difference,
+        dimension,
+    )
 
 
 class PreparedDistributedWaveAMRTopologyTransition(StrictModule, NonTrainableState):
@@ -2277,146 +2554,19 @@ class PreparedDistributedWaveAMRTopologyTransition(StrictModule, NonTrainableSta
             raise ValueError(
                 "Distributed topology transfer requires consecutive epochs on one mesh with one physics identity."
             )
-        source_storage = []
-        source_offsets = []
-        next_offset = 0
-        for level_plan in transition.source_topology.plan.levels:
-            source_offsets.append(next_offset)
-            next_offset += level_plan.maximum_blocks * prod(level_plan.block_shape)
-        for level, slot, local in zip(
-            np.asarray(transition.source_levels),
-            np.asarray(transition.source_slots),
-            np.asarray(transition.source_local),
-            strict=True,
-        ):
-            source_storage.append(
-                source_offsets[int(level)]
-                + int(slot)
-                * prod(transition.source_topology.plan.levels[int(level)].block_shape)
-                + int(local)
-            )
-        if not np.array_equal(
-            np.asarray(source_storage, dtype=np.int32),
-            np.asarray(source.routes.entity_storage_indices),
-        ):
-            raise ValueError(
-                "Distributed topology transfer source leaf ordering is inconsistent."
-            )
-        source_count = source.routes.halo.entity_count
-        target_count = target.routes.halo.entity_count
-        leaf_routes = transition.leaf_routes
-        relation_source = np.asarray(leaf_routes.relation.source_indices, dtype=np.int32)
-        relation_target = np.asarray(leaf_routes.relation.target_indices, dtype=np.int32)
-        relation_weights = np.asarray(leaf_routes.weights)
-        relation_valid = np.asarray(leaf_routes.relation.valid, dtype=np.bool_)
-        if (
-            leaf_routes.relation.source_size != source_count
-            or leaf_routes.relation.target_size != target_count
-        ):
-            raise ValueError(
-                "Distributed topology overlap relation does not cover leaf entities."
-            )
-
-        source_owner = np.asarray(source.routes.halo.entity_owner, dtype=np.int32)
-        target_owner = np.asarray(target.routes.halo.entity_owner, dtype=np.int32)
-        source_centers = _entity_centers(
-            transition.source_topology,
-            np.asarray(source.routes.entity_storage_indices, dtype=np.int32),
-        )
-        target_centers = _entity_centers(
-            transition.target_topology,
-            np.asarray(target.routes.entity_storage_indices, dtype=np.int32),
-        )
-        dimension = source_centers.shape[1]
-        bounds = np.asarray(
-            [
-                np.asarray(axis.bounds)
-                for axis in transition.source_topology.plan.grid.structured_axes
-            ],
-            dtype=np.float64,
-        )
-        lengths = bounds[:, 1] - bounds[:, 0]
-
-        nearest = np.zeros((target_count,), dtype=np.int32)
-        best_weight = np.full((target_count,), -np.inf)
-        overlap_by_target: list[list[tuple[int, float]]] = [
-            [] for _ in range(target_count)
-        ]
-        for source_index, target_index, weight, valid in zip(
-            relation_source,
-            relation_target,
-            relation_weights,
-            relation_valid,
-            strict=True,
-        ):
-            if not valid:
-                continue
-            source_index_ = int(source_index)
-            target_index_ = int(target_index)
-            weight_ = float(weight)
-            overlap_by_target[target_index_].append((source_index_, weight_))
-            if weight_ > best_weight[target_index_]:
-                nearest[target_index_] = source_index_
-                best_weight[target_index_] = weight_
-        if np.any(~np.isfinite(best_weight)):
-            raise ValueError(
-                "Distributed phase transfer lacks source coverage for a target leaf."
-            )
-
-        plus = np.broadcast_to(
-            np.arange(source_count, dtype=np.int32)[:, None],
-            (source_count, dimension),
-        ).copy()
-        minus = plus.copy()
-        plus_area = np.full(plus.shape, -np.inf)
-        minus_area = np.full(minus.shape, -np.inf)
-        for left, right, edge_axis, area in zip(
-            np.asarray(source.routes.global_edge_left),
-            np.asarray(source.routes.global_edge_right),
-            np.asarray(source.routes.global_edge_axis),
-            np.asarray(source.routes.global_edge_area),
-            strict=True,
-        ):
-            left_ = int(left)
-            right_ = int(right)
-            axis_ = int(edge_axis)
-            area_ = float(area)
-            if area_ > plus_area[left_, axis_]:
-                plus[left_, axis_] = right_
-                plus_area[left_, axis_] = area_
-            if area_ > minus_area[right_, axis_]:
-                minus[right_, axis_] = left_
-                minus_area[right_, axis_] = area_
-        if np.any(~np.isfinite(plus_area)) or np.any(~np.isfinite(minus_area)):
-            raise ValueError(
-                "Distributed phase transfer source face neighbors are incomplete."
-            )
-        coordinate_difference = np.stack(
-            tuple(
-                (
-                    source_centers[plus[:, axis], axis]
-                    - source_centers[:, axis]
-                    - np.round(
-                        (source_centers[plus[:, axis], axis] - source_centers[:, axis])
-                        / lengths[axis]
-                    )
-                    * lengths[axis]
-                )
-                - (
-                    source_centers[minus[:, axis], axis]
-                    - source_centers[:, axis]
-                    - np.round(
-                        (source_centers[minus[:, axis], axis] - source_centers[:, axis])
-                        / lengths[axis]
-                    )
-                    * lengths[axis]
-                )
-                for axis in range(dimension)
-            ),
-            axis=1,
-        )
-        target_displacement = target_centers - source_centers[nearest]
-        target_displacement -= np.round(target_displacement / lengths) * lengths
+        (
+            source_count,
+            target_count,
+            source_owner,
+            target_owner,
+            overlap_by_target,
+            nearest,
+            plus,
+            minus,
+            target_displacement,
+            coordinate_difference,
+            dimension,
+        ) = _prepare_wave_overlap_stencil(source, target, transition)
 
         adjacency_records: set[tuple[int, int]] = set()
         for target_entity in range(target_count):

@@ -322,16 +322,13 @@ class OperatorCorrectionBinding(StrictModule, ExplicitFreeze):
         correction_field = trained_operator.task.field_by_name[field_name]
         if not correction_field.is_target or correction_field.is_classification:
             raise ValueError("Correction field must be a regression target field.")
-        assert correction_field.query_name is not None
-        assert correction_field.output_spec is not None
-        query = template.query(correction_field.query_name)
+        query_name, output_spec = correction_field._target_binding()
+        query = template.query(query_name)
         if query.support_id != model_correction_space.support_id:
             raise ValueError(
                 "Correction query support must match model_correction_space."
             )
-        expected_output_shape = (
-            query.sample_shape + correction_field.output_spec.channel_shape
-        )
+        expected_output_shape = query.sample_shape + output_spec.channel_shape
         if expected_output_shape != model_correction_space.vector_space.shape:
             raise ValueError(
                 "Correction query and output channels must match the model correction space."

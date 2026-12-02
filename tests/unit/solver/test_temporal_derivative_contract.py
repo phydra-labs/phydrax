@@ -30,7 +30,7 @@ def _levels(contract: Any) -> Any:
     return tuple(contract.level(surface) for surface in SURFACES)
 
 
-def test_temporal_derivative_contract_scenario_1() -> None:
+def test_temporal_form_selects_the_derivative_route() -> None:
     for form, route, conditions in (
         ("discretize-then-optimize", DerivativeRoute.UNROLLED, ()),
         (
@@ -49,6 +49,9 @@ def test_temporal_derivative_contract_scenario_1() -> None:
         assert contract.route is route
         assert _levels(contract) == (GradientLevel.SMOOTH, GradientLevel.SMOOTH)
         assert contract.conditions == conditions
+
+
+def test_temporal_semantics_weaken_levels_and_add_conditions() -> None:
     for overrides, levels, conditions in (
         (
             {"decision_semantics": "frozen-adaptive-schedule"},
@@ -81,6 +84,9 @@ def test_temporal_derivative_contract_scenario_1() -> None:
         assert contract.route is DerivativeRoute.UNROLLED
         assert _levels(contract) == (levels, levels)
         assert contract.conditions == conditions
+
+
+def test_unknown_or_unsupported_temporal_derivatives_are_stopped() -> None:
     for overrides in (
         {"form": "unknown"},
         {"orientations": ()},
@@ -93,6 +99,9 @@ def test_temporal_derivative_contract_scenario_1() -> None:
 
         assert contract.route is DerivativeRoute.STOPPED
         assert contract.supported_surfaces == ()
+
+
+def test_adaptive_diffrax_solve_exposes_its_frozen_schedule_contract() -> None:
     problem = phx.solver.DifferentialProblem(
         lambda time, state, rate: -rate * state,
         jnp.asarray([1.0]),

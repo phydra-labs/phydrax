@@ -85,7 +85,7 @@ from phydrax.linalg import (
 from tools import distributed_substrate_benchmark as substrate
 
 
-def test_distributed_execution_substrate_scenario_1() -> None:
+def test_runtime_environment_contract_binds_execution_resources() -> None:
     root = Path(__file__).parents[2]
     environment = pxconfig.environment(
         pxconfig.RuntimeConfig(cpu_collectives_implementation="gloo")
@@ -111,6 +111,9 @@ def test_distributed_execution_substrate_scenario_1() -> None:
         text=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_resource_inventory_requires_declared_devices() -> None:
     first = ResourceInventory(
         2,
         0,
@@ -128,6 +131,9 @@ def test_distributed_execution_substrate_scenario_1() -> None:
         ),
     )
     assert first.inventory_id == second.inventory_id
+
+
+def test_distributed_execution_plan_payload_preserves_group_identity() -> None:
     inventory = _inventory()
     requirements = ExecutionRequirements(
         "distributed-test",
@@ -199,7 +205,7 @@ def _inventory() -> ResourceInventory:
     )
 
 
-def test_distributed_execution_substrate_scenario_2() -> None:
+def test_execution_group_partition_preserves_declared_owner_ranges() -> None:
     parent = ExecutionGroupSpec(
         "root",
         (0, 1),
@@ -212,6 +218,9 @@ def test_distributed_execution_substrate_scenario_2() -> None:
     assert set(groups[0].device_keys) | set(groups[1].device_keys) == set(
         parent.device_keys
     )
+
+
+def test_distributed_linear_operator_matches_serial_pairing() -> None:
     operator = DistributedLinearOperator(
         lambda value: 4.0 * value,
         lambda value: 4.0 * value,
@@ -284,6 +293,9 @@ def test_distributed_execution_substrate_scenario_2() -> None:
         np.testing.assert_allclose(result.value, jnp.asarray([1.0, 2.0, 3.0, 0.0]))
         assert bool(result.converged)
         assert result.residual_norm < 1.0e-10
+
+
+def test_distributed_linear_operator_rejects_incompatible_partition() -> None:
     operator = DistributedLinearOperator(
         lambda value: 5.0 * value,
         lambda value: 5.0 * value,

@@ -49,6 +49,15 @@ def economy_svd(
     return left, singular_values, right_adjoint
 
 
+def right_singular_system(matrix: Array, /) -> tuple[Array, Array]:
+    """Singular values and a complete right frame, without a tall square left frame."""
+    if matrix.shape[-1] > matrix.shape[-2]:
+        _, values, rows = jax.lax.linalg.svd(matrix, full_matrices=True)
+    else:
+        _, values, rows = economy_svd(matrix)
+    return values, rows
+
+
 def economy_svd_workspace_bytes(rows: int, columns: int, itemsize: int, /) -> int:
     """Conservative QR, square-driver, lifting, and alignment scratch bound.
 

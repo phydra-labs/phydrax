@@ -533,7 +533,6 @@ class OperatorBatchLoader:
                 )
                 physical_targets = physical_targets.map_values(jax.device_put)
             targets = targets.map_values(jax.device_put)
-        assert selected.provenance is not None
         return OperatorTrainingBatch(
             batch=batch,
             targets=targets,

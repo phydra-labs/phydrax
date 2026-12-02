@@ -10,7 +10,7 @@ from phydrax.enforcement import (
 from phydrax.linalg import ArraySpace
 
 
-def test_linear_representation_closure_scenario_1() -> None:
+def test_explicit_linear_representation_round_trips_without_model_introspection() -> None:
     field_spec = ProductFieldSpec(
         (FieldSpec("u", ArrayCodomain.from_shape((2,), dtype="float64")),)
     )
@@ -33,6 +33,11 @@ def test_linear_representation_closure_scenario_1() -> None:
     assert jnp.allclose(replaced["u"], jnp.asarray([3.0, 4.0]))
     assert representation.certificate.zero_preserving
     assert representation.certificate.round_trip_exact
+
+
+def test_replacement_preserves_unrepresented_fields_and_composes_disjoint_children() -> (
+    None
+):
     representation = ProductLinearRepresentation(
         (_representation("u"), _representation("v"))
     )

@@ -7,6 +7,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -246,25 +247,71 @@ def _rank_condition(
     /,
 ) -> tuple[Array, Array]:
     root_weight = jnp.sqrt(weights / jnp.maximum(jnp.sum(weights), 1.0))
-    ranks = []
-    conditions = []
-    for output in range(support.shape[0]):
-        weighted = root_weight[:, None] * matrix * support[output][None, :]
+
+    def assess(active: Array) -> tuple[Array, Array]:
+        weighted = root_weight[:, None] * matrix * active[None, :]
         singular = jnp.linalg.svd(weighted, compute_uv=False)
         largest = jnp.max(singular, initial=0.0)
         tolerance = largest * jnp.finfo(singular.dtype).eps * max(matrix.shape)
         retained = singular > tolerance
         rank = jnp.sum(retained).astype(jnp.int32)
-        active_count = jnp.sum(support[output]).astype(jnp.int32)
+        active_count = jnp.sum(active).astype(jnp.int32)
         smallest = jnp.min(jnp.where(retained, singular, jnp.inf), initial=jnp.inf)
         condition = jnp.where(
             (active_count > 0) & (rank == active_count),
             largest / smallest,
             jnp.inf,
         )
-        ranks.append(rank)
-        conditions.append(condition)
-    return jnp.stack(tuple(ranks)), jnp.stack(tuple(conditions))
+        return rank, condition
+
+    # Sequential device mapping keeps scratch space at one weighted design.
+    return jax.lax.map(assess, support)
+
+
+def _solve_structured_support(
+    active_mask: Array,
+    hessian: Array,
+    moment: Array,
+    constraint: Array,
+    constraint_rhs: Array,
+    /,
+) -> Array:
+    active_indices = np.flatnonzero(np.asarray(active_mask))
+    coefficient_count = active_mask.size
+    if active_indices.size == 0:
+        dtype = jnp.result_type(hessian, moment, constraint_rhs)
+        return jnp.zeros((coefficient_count,), dtype=dtype)
+    indices = jnp.asarray(active_indices)
+    reduced_hessian = hessian[indices[:, None], indices[None, :]]
+    reduced_moment = moment[indices]
+    reduced_constraint = constraint[:, indices]
+    if reduced_constraint.shape[0] == 0:
+        solve_dtype = jnp.result_type(reduced_hessian, reduced_moment)
+        matrix = reduced_hessian.astype(solve_dtype)
+        right = reduced_moment.astype(solve_dtype)
+    else:
+        solve_dtype = jnp.result_type(
+            reduced_hessian, reduced_constraint, reduced_moment, constraint_rhs
+        )
+        reduced_hessian = reduced_hessian.astype(solve_dtype)
+        reduced_constraint = reduced_constraint.astype(solve_dtype)
+        rows = reduced_constraint.shape[0]
+        zero = jnp.zeros((rows, rows), dtype=solve_dtype)
+        matrix = jnp.block(
+            [
+                [reduced_hessian, jnp.conj(jnp.swapaxes(reduced_constraint, 0, 1))],
+                [reduced_constraint, zero],
+            ]
+        )
+        right = jnp.concatenate((reduced_moment, constraint_rhs)).astype(solve_dtype)
+    reduced = solve(
+        LeastSquaresProblem(DenseLinearOperator(matrix)),
+        right,
+        policy=LinearSolvePolicy(DenseSVD()),
+    ).value
+    if reduced_constraint.shape[0]:
+        reduced = reduced[: active_indices.size]
+    return jnp.zeros((coefficient_count,), dtype=reduced.dtype).at[indices].set(reduced)
 
 
 class StructuredSequentialThresholdedLeastSquares(AbstractSparseRegression):
@@ -389,65 +436,10 @@ class StructuredSequentialThresholdedLeastSquares(AbstractSparseRegression):
         group_history = []
         converged = False
 
-        def solve_active(active_mask: Array) -> Array:
-            active_indices = np.flatnonzero(np.asarray(active_mask))
-            coefficient_dtype = jnp.result_type(hessian, moment, constraint_rhs)
-            if active_indices.size == 0:
-                return jnp.zeros((coefficient_count,), dtype=coefficient_dtype)
-            indices = jnp.asarray(active_indices)
-            reduced_hessian = hessian[indices[:, None], indices[None, :]]
-            reduced_moment = moment[indices]
-            reduced_constraint = normalized_constraint[:, indices]
-            if reduced_constraint.shape[0] == 0:
-                solve_dtype = jnp.result_type(reduced_hessian, reduced_moment)
-                reduced = solve(
-                    LeastSquaresProblem(
-                        DenseLinearOperator(reduced_hessian.astype(solve_dtype))
-                    ),
-                    reduced_moment.astype(solve_dtype),
-                    policy=LinearSolvePolicy(DenseSVD()),
-                ).value
-            else:
-                solve_dtype = jnp.result_type(
-                    reduced_hessian,
-                    reduced_constraint,
-                    reduced_moment,
-                    constraint_rhs,
-                )
-                reduced_hessian = reduced_hessian.astype(solve_dtype)
-                reduced_constraint = reduced_constraint.astype(solve_dtype)
-                zero = jnp.zeros(
-                    (
-                        reduced_constraint.shape[0],
-                        reduced_constraint.shape[0],
-                    ),
-                    dtype=solve_dtype,
-                )
-                kkt = jnp.block(
-                    [
-                        [
-                            reduced_hessian,
-                            jnp.conj(jnp.swapaxes(reduced_constraint, 0, 1)),
-                        ],
-                        [reduced_constraint, zero],
-                    ]
-                )
-                right = jnp.concatenate((reduced_moment, constraint_rhs)).astype(
-                    solve_dtype
-                )
-                reduced = solve(
-                    LeastSquaresProblem(DenseLinearOperator(kkt)),
-                    right,
-                    policy=LinearSolvePolicy(DenseSVD()),
-                ).value[: active_indices.size]
-            return (
-                jnp.zeros((coefficient_count,), dtype=reduced.dtype)
-                .at[indices]
-                .set(reduced)
-            )
-
         for _ in range(self.max_iterations):
-            coefficients = solve_active(active)
+            coefficients = _solve_structured_support(
+                active, hessian, moment, normalized_constraint, constraint_rhs
+            )
             group_norms = jnp.stack(
                 tuple(
                     jnp.linalg.norm(coefficients[jnp.asarray(group)]) for group in groups
@@ -491,7 +483,9 @@ class StructuredSequentialThresholdedLeastSquares(AbstractSparseRegression):
                 break
             active = next_active
         if not converged:
-            coefficients = solve_active(active)
+            coefficients = _solve_structured_support(
+                active, hessian, moment, normalized_constraint, constraint_rhs
+            )
         physical = (physical_scale * coefficients).reshape(
             (design.output_size, design.num_features)
         )

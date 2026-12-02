@@ -56,7 +56,7 @@ def _parameters() -> Any:
     return NeoHookeanParameters.from_shear_bulk(3.0, 11.0)
 
 
-def test_finite_strain_scenario_1() -> None:
+def test_finite_strain_kinematics_energy_stress_and_tangent_are_ad_consistent() -> None:
     for dimension in [2, 3]:
         deformation = _deformation(dimension)
         parameters = _parameters()
@@ -99,6 +99,9 @@ def test_finite_strain_scenario_1() -> None:
             rtol=3e-11,
             atol=3e-11,
         )
+
+
+def test_finite_strain_and_material_admissibility_are_explicit() -> None:
     inverted = jnp.diag(jnp.asarray((-1.0, 1.0)))
     inverted_response = neo_hookean_response(inverted, _parameters())
     assert not bool(inverted_response.kinematic_admissible)
@@ -117,6 +120,9 @@ def test_finite_strain_scenario_1() -> None:
         NeoHookeanParameters(2.0, -2.0)
     with pytest.raises(ValueError, match="2x2 or 3x3"):
         finite_strain_kinematics(jnp.ones((2, 3)))
+
+
+def test_nanson_area_and_stress_transforms_are_exact_inverses() -> None:
     for dimension in [2, 3]:
         deformation = _deformation(dimension)
         parameters = _parameters()
@@ -139,6 +145,9 @@ def test_finite_strain_scenario_1() -> None:
         np.testing.assert_allclose(
             restored_piola, response.first_piola, rtol=2e-12, atol=2e-12
         )
+
+
+def test_volumetric_potential_derivatives_match_declared_stress() -> None:
     for kind in ["jacobian", "logarithmic"]:
         for dimension in [2, 3]:
             deformation = _deformation(dimension)

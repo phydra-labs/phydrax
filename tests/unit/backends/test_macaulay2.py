@@ -201,13 +201,18 @@ def test_response_identity_mismatch_is_distinct_from_malformed_output(
         parse_macaulay2_result(_encoded(payload), prepared)
 
 
-def test_macaulay2_scenario_1() -> None:
+def test_unavailable_provider_requires_explicit_environment_and_has_no_fallback() -> None:
     availability = macaulay2_availability()
 
     assert not availability.available
     assert "discovery is disabled" in availability.reason
     with pytest.raises(BackendUnavailableError, match="macaulay2"):
         availability.require("algebraic.exact.groebner_basis")
+
+
+def test_exact_symbolic_resource_limits_refuse_oversized_dimensions_before_prepare() -> (
+    None
+):
     system = _bivariate_system()
 
     with pytest.raises(ValueError, match="variable_count"):

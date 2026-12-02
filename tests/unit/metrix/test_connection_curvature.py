@@ -15,7 +15,7 @@ def _polar_metric() -> Any:
     return chart, metric
 
 
-def test_connection_curvature_scenario_1() -> None:
+def test_polar_connection_intrinsic_operators_and_geodesics() -> None:
     _, metric = _polar_metric()
     point = jnp.array([2.0, 0.3])
     coefficients = phx.metrix.LeviCivitaConnection(metric).coefficients(point)
@@ -59,6 +59,9 @@ def test_connection_curvature_scenario_1() -> None:
         phx.metrix.geodesic_rhs(metric, state),
         jnp.concatenate((velocity, acceleration)),
     )
+
+
+def test_flat_polar_curvature_vanishes_in_batches_and_under_jit() -> None:
     _, metric = _polar_metric()
     points = jnp.array([[1.2, 0.1], [2.0, -0.3], [3.5, 0.8]])
 
@@ -70,6 +73,9 @@ def test_connection_curvature_scenario_1() -> None:
     assert jnp.allclose(riemann, 0.0, atol=1e-9)
     assert jnp.allclose(ricci, 0.0, atol=1e-9)
     assert jnp.allclose(scalar, 0.0, atol=1e-9)
+
+
+def test_hyperbolic_plane_has_negative_constant_curvature() -> None:
     chart = phx.metrix.CoordinateChart("half_plane", ("x", "y"))
     metric = phx.metrix.diagonal_metric(
         lambda q: jnp.ones(2) / q[1] ** 2,

@@ -394,6 +394,256 @@ class ProteinNucleicAffinityInputs:
         standard_states = tuple(standard_state_ids)
         cases = tuple(case_ids)
         preparations = tuple(preparation_ids)
+        shared_lineage = self._admit_observation_ids(
+            conditions,
+            independent,
+            standard_states,
+            cases,
+            preparations,
+            shared_sampling_lineage_ids,
+        )
+        n = len(conditions)
+        energy_components, component_errors, observed, observation_error = (
+            self._recorded_energy_columns(
+                bound_free_energy,
+                unbound_protein_free_energy,
+                unbound_nucleic_free_energy,
+                standard_state_correction,
+                bound_standard_error,
+                unbound_protein_standard_error,
+                unbound_nucleic_standard_error,
+                observed_binding_free_energy,
+                observation_standard_error,
+            )
+        )
+        correction_error, covariance, prediction_error = self._admit_affinity_uncertainty(
+            n,
+            energy_components,
+            component_errors,
+            observed,
+            observation_error,
+            components_conditionally_independent,
+            standard_state_standard_error,
+            component_covariance,
+        )
+        self._require_observation_lineage(
+            fit,
+            cases,
+            independent,
+            preparations,
+            conditions,
+            bound_sampling_reference,
+            unbound_sampling_reference,
+            binding_measurement_reference,
+        )
+        predicted = (
+            energy_components[0]
+            - energy_components[1]
+            - energy_components[2]
+            + energy_components[3]
+        )
+        prediction_id = self._supplied_prediction_identity(
+            fit,
+            cases,
+            conditions,
+            standard_states,
+            energy_components,
+            component_errors,
+            covariance,
+            bound_sampling_reference,
+            unbound_sampling_reference,
+        )
+        observation_id = self._observation_identity(
+            fit,
+            cases,
+            independent,
+            preparations,
+            conditions,
+            standard_states,
+            observed,
+            observation_error,
+            binding_measurement_reference,
+            energy_unit,
+        )
+        object.__setattr__(self, "condition_ids", conditions)
+        object.__setattr__(self, "case_ids", cases)
+        object.__setattr__(self, "preparation_ids", preparations)
+        object.__setattr__(self, "independent_unit_ids", independent)
+        object.__setattr__(self, "standard_state_ids", standard_states)
+        object.__setattr__(self, "predicted_binding_free_energy", jnp.asarray(predicted))
+        object.__setattr__(
+            self,
+            "prediction_standard_error",
+            None if prediction_error is None else jnp.asarray(prediction_error),
+        )
+        object.__setattr__(
+            self,
+            "component_covariance",
+            None if covariance is None else jnp.asarray(covariance),
+        )
+        object.__setattr__(
+            self,
+            "components_conditionally_independent",
+            components_conditionally_independent,
+        )
+        object.__setattr__(self, "observed_binding_free_energy", jnp.asarray(observed))
+        object.__setattr__(
+            self, "observation_standard_error", jnp.asarray(observation_error)
+        )
+        object.__setattr__(self, "energy_unit", energy_unit)
+        object.__setattr__(self, "bound_sampling_reference", bound_sampling_reference)
+        object.__setattr__(self, "unbound_sampling_reference", unbound_sampling_reference)
+        object.__setattr__(
+            self, "binding_measurement_reference", binding_measurement_reference
+        )
+        object.__setattr__(self, "shared_sampling_lineage_ids", shared_lineage)
+        object.__setattr__(self, "fit_source_manifest_ids", fit.source_manifest_ids)
+        object.__setattr__(self, "fit_independent_unit_ids", fit.independent_unit_ids)
+        object.__setattr__(self, "fit_preparation_ids", fit.preparation_ids)
+        object.__setattr__(self, "campaign_id", fit.campaign.campaign_id)
+        object.__setattr__(self, "campaign_criteria_ids", fit.campaign.criteria_ids)
+        object.__setattr__(self, "model_id", fit.model_id)
+        object.__setattr__(self, "fit_id", fit.fit_id)
+        object.__setattr__(self, "fit_integrity_ids", fit.fit_integrity_ids)
+        object.__setattr__(self, "prediction_id", prediction_id)
+        object.__setattr__(self, "observation_id", observation_id)
+        object.__setattr__(
+            self,
+            "input_id",
+            canonical_fingerprint(
+                {
+                    "kind": "protein-nucleic-affinity-inputs",
+                    "prediction": prediction_id,
+                    "observation": observation_id,
+                    "campaign": fit.campaign.campaign_id,
+                    "model": fit.model_id,
+                    "fit": fit.fit_id,
+                    "cases": cases,
+                    "preparations": preparations,
+                    "conditions": conditions,
+                    "independent_units": independent,
+                    "standard_states": standard_states,
+                    "energy_components": tuple(
+                        array_tree_fingerprint(array) for array in energy_components
+                    ),
+                    "component_errors": tuple(
+                        array_tree_fingerprint(array) for array in component_errors
+                    ),
+                    "standard_state_standard_error": (
+                        None
+                        if correction_error is None
+                        else array_tree_fingerprint(correction_error)
+                    ),
+                    "component_covariance": (
+                        None if covariance is None else array_tree_fingerprint(covariance)
+                    ),
+                    "components_conditionally_independent": (
+                        components_conditionally_independent
+                    ),
+                    "observed": array_tree_fingerprint(observed),
+                    "observation_standard_error": array_tree_fingerprint(
+                        observation_error
+                    ),
+                    "unit": energy_unit.unit_id,
+                    "references": tuple(
+                        None if item is None else item.manifest_id
+                        for item in (
+                            bound_sampling_reference,
+                            unbound_sampling_reference,
+                            binding_measurement_reference,
+                        )
+                    ),
+                    "shared_sampling_lineage_ids": shared_lineage,
+                }
+            ),
+        )
+
+    @staticmethod
+    def _supplied_prediction_identity(
+        fit: ProteinNucleicModelFit,
+        cases: tuple[str, ...],
+        conditions: tuple[str, ...],
+        standard_states: tuple[str, ...],
+        energy_components: tuple[np.ndarray, ...],
+        component_errors: tuple[np.ndarray, ...],
+        covariance: np.ndarray | None,
+        bound_sampling_reference: ReferenceArtifactManifest | None,
+        unbound_sampling_reference: ReferenceArtifactManifest | None,
+    ) -> str:
+        return canonical_fingerprint(
+            {
+                "kind": "protein-nucleic-affinity-prediction",
+                "campaign": fit.campaign.campaign_id,
+                "model": fit.model_id,
+                "fit": fit.fit_id,
+                "cases": cases,
+                "conditions": conditions,
+                "standard_states": standard_states,
+                "energy_components": tuple(
+                    array_tree_fingerprint(array) for array in energy_components
+                ),
+                "component_errors": tuple(
+                    array_tree_fingerprint(array) for array in component_errors
+                ),
+                "component_covariance": (
+                    None if covariance is None else array_tree_fingerprint(covariance)
+                ),
+                "bound_source": (
+                    None
+                    if bound_sampling_reference is None
+                    else bound_sampling_reference.manifest_id
+                ),
+                "unbound_source": (
+                    None
+                    if unbound_sampling_reference is None
+                    else unbound_sampling_reference.manifest_id
+                ),
+            }
+        )
+
+    @staticmethod
+    def _recorded_energy_columns(
+        bound_free_energy: ArrayLike,
+        unbound_protein_free_energy: ArrayLike,
+        unbound_nucleic_free_energy: ArrayLike,
+        standard_state_correction: ArrayLike,
+        bound_standard_error: ArrayLike,
+        unbound_protein_standard_error: ArrayLike,
+        unbound_nucleic_standard_error: ArrayLike,
+        observed_binding_free_energy: ArrayLike,
+        observation_standard_error: ArrayLike,
+    ) -> tuple[tuple[np.ndarray, ...], tuple[np.ndarray, ...], np.ndarray, np.ndarray]:
+        energy_components = tuple(
+            np.asarray(value, dtype=np.float64)
+            for value in (
+                bound_free_energy,
+                unbound_protein_free_energy,
+                unbound_nucleic_free_energy,
+                standard_state_correction,
+            )
+        )
+        component_errors = tuple(
+            np.asarray(value, dtype=np.float64)
+            for value in (
+                bound_standard_error,
+                unbound_protein_standard_error,
+                unbound_nucleic_standard_error,
+            )
+        )
+        observed = np.asarray(observed_binding_free_energy, dtype=np.float64)
+        observed_error = np.asarray(observation_standard_error, dtype=np.float64)
+        return energy_components, component_errors, observed, observed_error
+
+    @staticmethod
+    def _admit_observation_ids(
+        conditions: tuple[str, ...],
+        independent: tuple[str, ...],
+        standard_states: tuple[str, ...],
+        cases: tuple[str, ...],
+        preparations: tuple[str, ...],
+        shared_sampling_lineage_ids: tuple[str, ...],
+    ) -> tuple[str, ...]:
+
         shared_lineage = tuple(
             sorted(
                 _identifier(value, "shared_sampling_lineage_id")
@@ -425,25 +675,19 @@ class ProteinNucleicAffinityInputs:
             raise ValueError(
                 "Affinity rows require exact condition, independent-unit, and standard-state IDs."
             )
-        energy_components = tuple(
-            np.asarray(value, dtype=np.float64)
-            for value in (
-                bound_free_energy,
-                unbound_protein_free_energy,
-                unbound_nucleic_free_energy,
-                standard_state_correction,
-            )
-        )
-        component_errors = tuple(
-            np.asarray(value, dtype=np.float64)
-            for value in (
-                bound_standard_error,
-                unbound_protein_standard_error,
-                unbound_nucleic_standard_error,
-            )
-        )
-        observed = np.asarray(observed_binding_free_energy, dtype=np.float64)
-        observation_error = np.asarray(observation_standard_error, dtype=np.float64)
+        return shared_lineage
+
+    @staticmethod
+    def _admit_affinity_uncertainty(
+        n: int,
+        energy_components: tuple[np.ndarray, ...],
+        component_errors: tuple[np.ndarray, ...],
+        observed: np.ndarray,
+        observation_error: np.ndarray,
+        components_conditionally_independent: bool,
+        standard_state_standard_error: ArrayLike | None,
+        component_covariance: ArrayLike | None,
+    ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
         if any(
             array.shape != (n,) or not np.all(np.isfinite(array))
             for array in (
@@ -540,6 +784,19 @@ class ProteinNucleicAffinityInputs:
             )
         else:
             prediction_error = None
+        return correction_error, covariance, prediction_error
+
+    @staticmethod
+    def _require_observation_lineage(
+        fit: ProteinNucleicModelFit,
+        cases: tuple[str, ...],
+        independent: tuple[str, ...],
+        preparations: tuple[str, ...],
+        conditions: tuple[str, ...],
+        bound_sampling_reference: ReferenceArtifactManifest | None,
+        unbound_sampling_reference: ReferenceArtifactManifest | None,
+        binding_measurement_reference: ReferenceArtifactManifest | None,
+    ) -> None:
         for reference in (
             bound_sampling_reference,
             unbound_sampling_reference,
@@ -573,43 +830,21 @@ class ProteinNucleicAffinityInputs:
                 raise ValueError(
                     "Locked affinity observation identity does not match the campaign."
                 )
-        predicted = (
-            energy_components[0]
-            - energy_components[1]
-            - energy_components[2]
-            + energy_components[3]
-        )
-        prediction_id = canonical_fingerprint(
-            {
-                "kind": "protein-nucleic-affinity-prediction",
-                "campaign": fit.campaign.campaign_id,
-                "model": fit.model_id,
-                "fit": fit.fit_id,
-                "cases": cases,
-                "conditions": conditions,
-                "standard_states": standard_states,
-                "energy_components": tuple(
-                    array_tree_fingerprint(array) for array in energy_components
-                ),
-                "component_errors": tuple(
-                    array_tree_fingerprint(array) for array in component_errors
-                ),
-                "component_covariance": (
-                    None if covariance is None else array_tree_fingerprint(covariance)
-                ),
-                "bound_source": (
-                    None
-                    if bound_sampling_reference is None
-                    else bound_sampling_reference.manifest_id
-                ),
-                "unbound_source": (
-                    None
-                    if unbound_sampling_reference is None
-                    else unbound_sampling_reference.manifest_id
-                ),
-            }
-        )
-        observation_id = canonical_fingerprint(
+
+    @staticmethod
+    def _observation_identity(
+        fit: ProteinNucleicModelFit,
+        cases: tuple[str, ...],
+        independent: tuple[str, ...],
+        preparations: tuple[str, ...],
+        conditions: tuple[str, ...],
+        standard_states: tuple[str, ...],
+        observed: np.ndarray,
+        observation_error: np.ndarray,
+        binding_measurement_reference: ReferenceArtifactManifest | None,
+        energy_unit: UnitDefinition,
+    ) -> str:
+        return canonical_fingerprint(
             {
                 "kind": "locked-protein-nucleic-affinity-observation",
                 "campaign": fit.campaign.campaign_id,
@@ -627,98 +862,6 @@ class ProteinNucleicAffinityInputs:
                 ),
                 "unit": energy_unit.unit_id,
             }
-        )
-        object.__setattr__(self, "condition_ids", conditions)
-        object.__setattr__(self, "case_ids", cases)
-        object.__setattr__(self, "preparation_ids", preparations)
-        object.__setattr__(self, "independent_unit_ids", independent)
-        object.__setattr__(self, "standard_state_ids", standard_states)
-        object.__setattr__(self, "predicted_binding_free_energy", jnp.asarray(predicted))
-        object.__setattr__(
-            self,
-            "prediction_standard_error",
-            None if prediction_error is None else jnp.asarray(prediction_error),
-        )
-        object.__setattr__(
-            self,
-            "component_covariance",
-            None if covariance is None else jnp.asarray(covariance),
-        )
-        object.__setattr__(
-            self,
-            "components_conditionally_independent",
-            components_conditionally_independent,
-        )
-        object.__setattr__(self, "observed_binding_free_energy", jnp.asarray(observed))
-        object.__setattr__(
-            self, "observation_standard_error", jnp.asarray(observation_error)
-        )
-        object.__setattr__(self, "energy_unit", energy_unit)
-        object.__setattr__(self, "bound_sampling_reference", bound_sampling_reference)
-        object.__setattr__(self, "unbound_sampling_reference", unbound_sampling_reference)
-        object.__setattr__(
-            self, "binding_measurement_reference", binding_measurement_reference
-        )
-        object.__setattr__(self, "shared_sampling_lineage_ids", shared_lineage)
-        object.__setattr__(self, "fit_source_manifest_ids", fit.source_manifest_ids)
-        object.__setattr__(self, "fit_independent_unit_ids", fit.independent_unit_ids)
-        object.__setattr__(self, "fit_preparation_ids", fit.preparation_ids)
-        object.__setattr__(self, "campaign_id", fit.campaign.campaign_id)
-        object.__setattr__(self, "campaign_criteria_ids", fit.campaign.criteria_ids)
-        object.__setattr__(self, "model_id", fit.model_id)
-        object.__setattr__(self, "fit_id", fit.fit_id)
-        object.__setattr__(self, "fit_integrity_ids", fit.fit_integrity_ids)
-        object.__setattr__(self, "prediction_id", prediction_id)
-        object.__setattr__(self, "observation_id", observation_id)
-        object.__setattr__(
-            self,
-            "input_id",
-            canonical_fingerprint(
-                {
-                    "kind": "protein-nucleic-affinity-inputs",
-                    "prediction": prediction_id,
-                    "observation": observation_id,
-                    "campaign": fit.campaign.campaign_id,
-                    "model": fit.model_id,
-                    "fit": fit.fit_id,
-                    "cases": cases,
-                    "preparations": preparations,
-                    "conditions": conditions,
-                    "independent_units": independent,
-                    "standard_states": standard_states,
-                    "energy_components": tuple(
-                        array_tree_fingerprint(array) for array in energy_components
-                    ),
-                    "component_errors": tuple(
-                        array_tree_fingerprint(array) for array in component_errors
-                    ),
-                    "standard_state_standard_error": (
-                        None
-                        if correction_error is None
-                        else array_tree_fingerprint(correction_error)
-                    ),
-                    "component_covariance": (
-                        None if covariance is None else array_tree_fingerprint(covariance)
-                    ),
-                    "components_conditionally_independent": (
-                        components_conditionally_independent
-                    ),
-                    "observed": array_tree_fingerprint(observed),
-                    "observation_standard_error": array_tree_fingerprint(
-                        observation_error
-                    ),
-                    "unit": energy_unit.unit_id,
-                    "references": tuple(
-                        None if item is None else item.manifest_id
-                        for item in (
-                            bound_sampling_reference,
-                            unbound_sampling_reference,
-                            binding_measurement_reference,
-                        )
-                    ),
-                    "shared_sampling_lineage_ids": shared_lineage,
-                }
-            ),
         )
 
     @property

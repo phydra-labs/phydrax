@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from math import isfinite
-from typing import Any, TypeAlias, TypeVar
+from typing import Any, TypeVar
 
 import equinox as eqx
 import jax
@@ -23,6 +23,9 @@ from ..linalg import (
     LeastSquaresProblem as LinearLeastSquaresProblem,
     LinearSolveStatus,
     materialize,
+    plan as plan_linear,
+    prepare_linearization,
+    PreparedLinearization,
     PyTreeSpace,
     solve as solve_linear,
 )
@@ -39,7 +42,6 @@ from ._nls_planner import (
     LeastSquaresRoutePlan,
     LeastSquaresRoutePolicy,
     plan_least_squares_route,
-    prepare_schur_plan,
     SchurComplementPlan,
     solve_schur_system,
 )
@@ -54,24 +56,39 @@ from ._robust_losses import robustify_residual, squared_tree_norm
 
 
 _T = TypeVar("_T")
-# (robust residual, objective, gradient, curvature, indices, robust, clipped,
-#  jacobian nonzeros, finite)
-_BlockLinearization: TypeAlias = tuple[
-    PyTree[Array], Array, Array, Array, Array, Array, Array, Array, Array
+
+
+class _FactorCurvature(StrictModule):
+    linearization: PreparedLinearization
+    first: Array
+    radial_correction: Array
+    radial: Array
+
+    def __call__(self, vector: Array) -> Array:
+        tape = self.linearization
+        image = tape.jvp(vector)
+        normal = jnp.conj(tape.vjp(jnp.conj(image)))
+        return self.first * normal + self.radial_correction * self.radial * jnp.vdot(
+            self.radial, vector
+        )
+
+
+type _BlockLinearization = tuple[
+    PyTree[Array], Array, Array, _FactorCurvature, Array, Array, Array, Array, Array
 ]
 
 
 class _BlockCurvatureAction(StrictModule):
     """Factor-local curvature with deterministic factor-order accumulation."""
 
-    blocks: tuple[Array, ...]
+    blocks: tuple[_FactorCurvature, ...]
     indices: tuple[Array, ...]
     dimension: int = eqx.field(static=True)
 
     def __call__(self, vector: Array, /) -> Array:
         result = jnp.zeros((self.dimension,), dtype=vector.dtype)
         for block, indices in zip(self.blocks, self.indices, strict=True):
-            result = result.at[indices].add(block @ vector[indices])
+            result = result.at[indices].add(block(vector[indices]))
         return result
 
 
@@ -84,7 +101,7 @@ class ResidualGraphLinearization(StrictModule):
     curvature: AbstractLinearOperator
     robust_blocks: Array
     clipped_curvature_blocks: Array
-    structural_jacobian_nonzeros: Array
+    jacobian_support_upper_bound: Array
     finite: Array
 
 
@@ -98,9 +115,15 @@ class ResidualGraphSolveEvidence(StrictModule):
     curvature_model: str = eqx.field(static=True)
     robust_blocks: Array
     clipped_curvature_blocks: Array
-    structural_jacobian_nonzeros: Array
+    jacobian_support_upper_bound: Array
     linear_solves: Array
     linear_iterations: Array
+    last_linear_status: Array
+    last_linear_residual_norm: Array
+    partition_pivot_solves: Array
+    partition_back_substitutions: Array
+    partition_nested_applications: Array
+    partition_nested_iterations: Array
 
 
 class _ResidualGraphIterationState(StrictModule):
@@ -117,6 +140,9 @@ class _ResidualGraphIterationState(StrictModule):
     jacobian_evaluations: Array
     step_norm: Array
     ratio: Array
+    last_linear_status: Array
+    last_linear_residual_norm: Array
+    partition_work: Array
 
 
 def _variable_layout(
@@ -206,19 +232,15 @@ def _block_linearization(
         )
         return PyTreeSpace(weighted).flatten(weighted), weighted
 
-    zero = jnp.zeros((local_offset,), dtype=jax.tree.leaves(parameters)[0].dtype)
-    if local_offset:
-        jacobian, weighted = jax.jacfwd(
-            flat_weighted,
-            has_aux=True,
-        )(zero)
-        flat_residual = PyTreeSpace(weighted).flatten(weighted)
-    else:
-        flat_residual, weighted = flat_weighted(zero)
-        jacobian = jnp.zeros(
-            (flat_residual.size, 0),
-            dtype=flat_residual.dtype,
-        )
+    dtype = jnp.result_type(*(leaf.dtype for leaf in jax.tree.leaves(parameters)))
+    zero = jnp.zeros((local_offset,), dtype=dtype)
+    tape = prepare_linearization(
+        flat_weighted,
+        zero,
+        has_aux=True,
+        linearization_id=f"{graph.problem_id}/{block.block_id}:tangent",
+    )
+    flat_residual, weighted = tape.primal, tape.auxiliary
     squared_norm = squared_tree_norm(weighted)
     if block.loss is None:
         rho = squared_norm
@@ -235,13 +257,10 @@ def _block_linearization(
         robust = jnp.asarray(True)
     raw_curvature = first + 2.0 * second * squared_norm
     radial_curvature = jnp.maximum(raw_curvature, 0.0)
-    radial = (
-        jnp.conj(jacobian.T) @ flat_residual / jnp.sqrt(jnp.maximum(squared_norm, 1e-30))
-    )
-    local_gradient = first * (jnp.conj(jacobian.T) @ flat_residual)
-    local_curvature = first * (jnp.conj(jacobian.T) @ jacobian) + (
-        radial_curvature - first
-    ) * jnp.outer(radial, jnp.conj(radial))
+    projected = jnp.conj(tape.vjp(jnp.conj(flat_residual)))
+    radial = projected / jnp.sqrt(jnp.maximum(squared_norm, 1e-30))
+    local_gradient = first * projected
+    local_curvature = _FactorCurvature(tape, first, radial_curvature - first, radial)
     indices = (
         jnp.concatenate(global_indices)
         if global_indices
@@ -249,10 +268,10 @@ def _block_linearization(
     )
     finite = (
         jnp.all(jnp.isfinite(flat_residual))
-        & jnp.all(jnp.isfinite(jacobian))
         & jnp.isfinite(rho)
         & jnp.all(jnp.isfinite(local_gradient))
-        & jnp.all(jnp.isfinite(local_curvature))
+        & jnp.isfinite(radial_curvature)
+        & jnp.all(jnp.isfinite(radial))
     )
     return (
         robust_residual,
@@ -262,11 +281,12 @@ def _block_linearization(
         indices,
         robust,
         robust & (raw_curvature < 0.0),
-        jnp.count_nonzero(jacobian),
+        jnp.asarray(local_offset * flat_residual.size, dtype=jnp.int64),
         finite,
     )
 
 
+@eqx.filter_jit
 def linearize_residual_graph(
     graph: ResidualGraphProblem,
     parameters: PyTree[Any],
@@ -277,14 +297,14 @@ def linearize_residual_graph(
     if not isinstance(graph, ResidualGraphProblem):
         raise TypeError("graph must be ResidualGraphProblem.")
     values, spaces, slices, dimension = _variable_layout(graph, parameters)
-    dtype = jax.tree.leaves(parameters)[0].dtype
+    dtype = jnp.result_type(*(leaf.dtype for leaf in jax.tree.leaves(parameters)))
     gradient = jnp.zeros((dimension,), dtype=dtype)
     curvature_blocks = []
     curvature_indices = []
     objective = jnp.asarray(0.0, dtype=dtype)
     robust_blocks = jnp.asarray(0, dtype=jnp.int32)
     clipped_blocks = jnp.asarray(0, dtype=jnp.int32)
-    nonzeros = jnp.asarray(0, dtype=jnp.int32)
+    support = jnp.asarray(0, dtype=jnp.int64)
     finite = jnp.asarray(True)
     residuals = []
     for block in graph.residual_blocks:
@@ -296,18 +316,18 @@ def linearize_residual_graph(
             indices,
             robust,
             clipped,
-            block_nonzeros,
+            block_support,
             block_finite,
         ) = _block_linearization(graph, parameters, block, values, spaces, slices, args)
         residuals.append(residual)
         objective = objective + block_objective
         if indices.size:
             gradient = gradient.at[indices].add(block_gradient)
-            curvature_blocks.append(0.5 * (block_curvature + jnp.conj(block_curvature.T)))
+            curvature_blocks.append(block_curvature)
             curvature_indices.append(indices)
         robust_blocks = robust_blocks + robust.astype(jnp.int32)
         clipped_blocks = clipped_blocks + clipped.astype(jnp.int32)
-        nonzeros = nonzeros + block_nonzeros.astype(jnp.int32)
+        support = support + block_support
         finite = finite & block_finite
     action = _BlockCurvatureAction(
         tuple(curvature_blocks), tuple(curvature_indices), dimension
@@ -327,7 +347,7 @@ def linearize_residual_graph(
         curvature,
         robust_blocks,
         clipped_blocks,
-        nonzeros,
+        support,
         finite,
     )
 
@@ -338,18 +358,33 @@ def _solve_route(
     route: LeastSquaresRoutePlan,
     schur: SchurComplementPlan | None,
     /,
-) -> tuple[Array, Array, Array]:
+) -> tuple[Array, Array, Array, Array, Array, Array]:
     match route.route:
-        case "schur":
+        case "schur" | "block-fgmres":
             if schur is None:
                 raise ValueError("Schur route requires a SchurComplementPlan.")
-            step = solve_schur_system(matrix, gradient, schur)
-            return step, jnp.asarray(1, dtype=jnp.int32), jnp.all(jnp.isfinite(step))
+            result = solve_schur_system(matrix, gradient, schur)
+            work = jnp.stack(
+                (
+                    result.pivot_solves,
+                    result.back_substitutions,
+                    result.nested_applications,
+                    result.nested_iterations,
+                )
+            )
+            return (
+                result.step,
+                result.iterations,
+                result.successful,
+                result.status,
+                result.residual_norm,
+                work,
+            )
         case "dense-qr" | "dense-svd":
             matrix = DenseLinearOperator(
                 materialize(matrix, route.linear_policy.materialization)
             )
-        case "sparse-qr" | "lsmr":
+        case "lsmr":
             pass
         case _:
             raise ValueError("Unsupported residual-graph solve route.")
@@ -368,6 +403,9 @@ def _solve_route(
         result.value,
         result.diagnostics.iterations,
         usable & jnp.all(jnp.isfinite(result.value)),
+        result.status,
+        result.diagnostics.residual_norm,
+        jnp.zeros(4, dtype=jnp.int32),
     )
 
 
@@ -421,11 +459,49 @@ def solve_residual_graph(
         args=args,
     )
     route = plan_least_squares_route(prepared, policy=route_policy)
-    schur = prepare_schur_plan(prepared) if route.route == "schur" else None
+    schur = route.schur
+
+    def required_workspace(parameters: PyTree[Any]) -> int:
+        # Shape-trace the actual retraction, factor tapes and solver. No numerical
+        # candidate is evaluated before the workset is admitted.
+        tape = linearize_residual_graph(graph, parameters, args)
+        tape_bytes = sum(
+            leaf.size * leaf.dtype.itemsize
+            for leaf in jax.tree.leaves(tape)
+            if eqx.is_array(leaf)
+        )
+        damping_buffers = 4 * tape.gradient.nbytes
+        if schur is not None:
+            solve_bytes = schur.workspace_bytes
+        else:
+            damped = tape.curvature + damping_ * IdentityLinearOperator(
+                tape.curvature.source
+            )
+            cost = plan_linear(
+                LinearLeastSquaresProblem(damped), route.linear_policy
+            ).candidates[-1]
+            solve_bytes = (
+                cost.additional_matrix_bytes
+                + cost.factorization_bytes
+                + max(
+                    cost.preparation_workspace_bytes,
+                    cost.solve_workspace_bytes_per_rhs
+                    + cost.operator_apply_workspace_bytes_per_rhs
+                    + cost.krylov_basis_bytes_per_rhs,
+                )
+            )
+        # Solving the committed model and holding both candidate and committed
+        # tapes are distinct phases of the iteration, not simultaneous peaks.
+        return damping_buffers + tape_bytes + max(solve_bytes, tape_bytes)
+
+    route.linear_policy.materialization.require_workspace(
+        eqx.filter_eval_shape(required_workspace, initial_parameters)
+    )
     _, spaces, slices, dimension = _variable_layout(graph, initial_parameters)
     model = linearize_residual_graph(graph, initial_parameters, args)
     initial_optimality = jnp.linalg.norm(model.gradient, ord=jnp.inf)
     dtype = model.objective.dtype
+    model, model_program = eqx.partition(model, eqx.is_array)
     state = _ResidualGraphIterationState(
         parameters=initial_parameters,
         model=model,
@@ -440,6 +516,9 @@ def solve_residual_graph(
         jacobian_evaluations=jnp.asarray(1, dtype=jnp.int32),
         step_norm=jnp.asarray(0.0, dtype=dtype),
         ratio=jnp.asarray(jnp.nan, dtype=dtype),
+        last_linear_status=jnp.asarray(-1, dtype=jnp.int32),
+        last_linear_residual_norm=jnp.asarray(jnp.nan, dtype=dtype),
+        partition_work=jnp.zeros(4, dtype=jnp.int32),
     )
     evaluation_limit = (
         termination_.maximum_steps + 1
@@ -476,14 +555,26 @@ def solve_residual_graph(
         active = entry_status == int(OptimizationStatus.ITERATING)
 
         def attempt(value: _ResidualGraphIterationState) -> _ResidualGraphIterationState:
-            matrix = value.model.curvature + value.damping * IdentityLinearOperator(
-                value.model.curvature.source
+            active_model = eqx.combine(value.model, model_program)
+            matrix = active_model.curvature + value.damping * IdentityLinearOperator(
+                active_model.curvature.source
             )
-            step, route_iterations, usable = _solve_route(
-                matrix,
-                value.model.gradient,
-                route,
-                schur,
+            step, route_iterations, usable, native_status, residual_norm, work = (
+                _solve_route(
+                    matrix,
+                    value.model.gradient,
+                    route,
+                    schur,
+                )
+            )
+            value = eqx.tree_at(
+                lambda item: (
+                    item.last_linear_status,
+                    item.last_linear_residual_norm,
+                    item.partition_work,
+                ),
+                value,
+                (native_status, residual_norm, value.partition_work + work),
             )
 
             def failed_linear_solve(
@@ -527,7 +618,7 @@ def solve_residual_graph(
                 )
                 predicted = -jnp.real(
                     jnp.vdot(operand.model.gradient, step)
-                ) - 0.5 * jnp.real(jnp.vdot(step, operand.model.curvature.mv(step)))
+                ) - 0.5 * jnp.real(jnp.vdot(step, active_model.curvature.mv(step)))
                 actual = operand.model.objective - candidate_model.objective
                 ratio = actual / jnp.maximum(predicted, 1e-30)
                 accept = (
@@ -543,7 +634,7 @@ def solve_residual_graph(
                 )
                 selected_model = select_tree(
                     accept,
-                    candidate_model,
+                    eqx.filter(candidate_model, eqx.is_array),
                     operand.model,
                 )
                 damping = jnp.where(
@@ -582,6 +673,9 @@ def solve_residual_graph(
                     jacobian_evaluations=operand.jacobian_evaluations + 1,
                     step_norm=step_norm,
                     ratio=ratio,
+                    last_linear_status=operand.last_linear_status,
+                    last_linear_residual_norm=operand.last_linear_residual_norm,
+                    partition_work=operand.partition_work,
                 )
 
             return jax.lax.cond(
@@ -655,9 +749,12 @@ def solve_residual_graph(
         "block-robust-psd-clipped",
         model.robust_blocks,
         model.clipped_curvature_blocks,
-        model.structural_jacobian_nonzeros,
+        model.jacobian_support_upper_bound,
         jnp.asarray(linear_solves, dtype=jnp.int32),
         jnp.asarray(linear_iterations, dtype=jnp.int32),
+        state.last_linear_status,
+        state.last_linear_residual_norm,
+        *state.partition_work,
     )
     diagnostics = OptimizationDiagnostics(
         iterations=iterations,
@@ -680,7 +777,7 @@ def solve_residual_graph(
         method="residual-graph-gauss-newton",
         backend="phydrax-native",
         globalization="levenberg-marquardt-ratio",
-        matrix_free=route.route == "lsmr",
+        matrix_free=route.route in ("lsmr", "block-fgmres"),
         implicit_differentiation=False,
         notes=(
             f"route={route.route};plan={route.plan_id};"

@@ -276,6 +276,16 @@ class PDEExpression:
             raise ValueError("Only wedge accepts fiber-product metadata.")
         object.__setattr__(self, "product", product)
 
+    def _require_operand[T](self, value: T | None, role: str, /) -> T:
+        # Which optional metadata is required depends on the selected lowering.
+        # For instance, an exterior derivative may infer its coordinate whereas
+        # an explicitly coordinate-bound spatial derivative may not.
+        if value is None:
+            raise ValueError(
+                f"PDE operation {self.op!r} requires {role} metadata for this lowering."
+            )
+        return value
+
     @classmethod
     def constant(
         cls,

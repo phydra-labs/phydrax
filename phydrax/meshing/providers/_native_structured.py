@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from fractions import Fraction
 from itertools import combinations
 from typing import final
@@ -1334,71 +1335,17 @@ def _structured_curve_witness(
     )
 
 
-def _anchor_proved_planar_boundary(
-    source: NativeStructuredSource,
-    specification: SurfaceMeshingSpec,
-    combined: MultiblockConstruction,
+def _match_proved_planar_vertices(
+    query: ParametricCurveBoundarySource,
     witness: SourceBoundaryChartWitness,
+    source_points: np.ndarray,
+    endpoint_rows: list[tuple[int, ...]],
+    tolerance: float,
     /,
-) -> MultiblockConstruction:
-    """Retain PWL vertices only after unique source-chart/chain classification."""
-    from collections import Counter
-    from dataclasses import replace
-
+) -> tuple[dict[int, int], dict[int, int]]:
     from ...geometry._rational import fraction_down, fraction_up
     from ...geometry._source_boundary_records import _fractions_from_chart_tokens
-    from ...geometry._source_fidelity import validate_source_fidelity_witness
 
-    domain, query = source.domain, source.fidelity_source
-    mesh, geometry = combined.mesh, combined.geometry
-    if (
-        not isinstance(domain, PiecewiseLinearDomain)
-        or not isinstance(query, ParametricCurveBoundarySource)
-        or (mesh.topological_dimension, mesh.ambient_dimension) != (2, 2)
-        or len(domain.region_ids) != 1
-        or geometry.source_map is not None
-        or geometry.restriction_source is not None
-    ):
-        return combined
-    tolerance = _effective_maximum_deviation(source, specification)
-    if tolerance is None or tolerance <= 0.0:
-        return combined
-    source_points = np.asarray(domain.vertices, dtype=np.float64)
-    target_points = np.asarray(mesh.coordinates, dtype=np.float64)
-    cell_rows = {
-        int(identifier): (block, row)
-        for block in mesh.blocks
-        for row, identifier in enumerate(np.asarray(block.global_ids, dtype=np.int64))
-    }
-    endpoint_rows = []
-    for row, (identifier, local_facet) in enumerate(
-        zip(witness.cell_global_ids, witness.local_entity_indices, strict=True)
-    ):
-        block, cell_row = cell_rows[int(identifier)]
-        topology = reference_cell_topology(block.cell_kind)
-        local_vertices = topology.entities[1][int(local_facet)]
-        exact_reference = _fractions_from_chart_tokens(
-            witness.target_reference_rational_tokens, row
-        )
-        expected_reference = tuple(
-            tuple(Fraction.from_float(float(value)) for value in topology.vertices[index])
-            for index in local_vertices
-        )
-        if exact_reference != expected_reference:
-            return combined
-        vertices = np.asarray(block.vertices[cell_row], dtype=np.int64)
-        endpoint_rows.append(tuple(int(vertices[index]) for index in local_vertices))
-    target_boundary = {vertex for edge in endpoint_rows for vertex in edge}
-    if len(target_boundary) == source_points.shape[0] and {
-        tuple(target_points[row].tolist()) for row in target_boundary
-    } == {tuple(point) for point in source_points.tolist()}:
-        return combined
-    validate_source_fidelity_witness(mesh, geometry, query, witness)
-    if any(
-        tuple(path) != domain.region_occurrence_paths[0]
-        for path in witness.occurrence_paths
-    ):
-        raise ValueError("PWL source and curve occurrence paths are not uniquely bound.")
     exact_source = tuple(
         tuple(Fraction.from_float(float(value)) for value in point)
         for point in source_points
@@ -1480,6 +1427,66 @@ def _anchor_proved_planar_boundary(
                 raise ValueError("Two target vertices claim one PWL source vertex.")
     if set(used_source) != set(range(source_points.shape[0])):
         raise ValueError("Structured curve charts omit an authored PWL source vertex.")
+    return assignments, used_source
+
+
+def _verify_exact_cycle_anchors(
+    expected_edges: Mapping[tuple[int, ...], int],
+    assignments: dict[int, int],
+    used_source: dict[int, int],
+    source_points: np.ndarray,
+    target_points: np.ndarray,
+    /,
+) -> None:
+    source_by_point = {}
+    for row, point in enumerate(source_points.tolist()):
+        key = tuple(point)
+        if key in source_by_point:
+            raise ValueError("PWL source has an ambiguous exact endpoint anchor.")
+        source_by_point[key] = row
+    for target_vertex, source_row in assignments.items():
+        exact_row = source_by_point.get(tuple(target_points[target_vertex].tolist()))
+        if exact_row is not None and exact_row != source_row:
+            raise ValueError(
+                "Exact endpoint anchors disagree with certified source charts."
+            )
+    successors = {}
+    for (first, last), count in expected_edges.items():
+        if count != 1 or first in successors:
+            raise ValueError("PWL source chain is not a unique oriented cycle bank.")
+        successors[first] = last
+    if set(successors) != set(used_source) or set(successors.values()) != set(successors):
+        raise ValueError("PWL source chain is incomplete or has ambiguous incidence.")
+    remaining = set(successors)
+    while remaining:
+        start = min(remaining)
+        current = start
+        has_anchor = False
+        while current in remaining:
+            remaining.remove(current)
+            target_vertex = used_source[current]
+            has_anchor = has_anchor or np.array_equal(
+                target_points[target_vertex], source_points[current]
+            )
+            current = successors[current]
+        if current != start or not has_anchor:
+            raise ValueError(
+                "PWL source cycle lacks a unique exact common endpoint anchor."
+            )
+
+
+def _verify_planar_anchor_cycles(
+    domain: PiecewiseLinearDomain,
+    endpoint_rows: list[tuple[int, ...]],
+    target_boundary: set[int],
+    source_points: np.ndarray,
+    target_points: np.ndarray,
+    assignments: dict[int, int],
+    used_source: dict[int, int],
+    /,
+) -> None:
+    from collections import Counter
+
     expected_edges = Counter()
     for edge, sides in zip(
         domain.facets.tolist(), domain.facet_regions.tolist(), strict=True
@@ -1520,41 +1527,86 @@ def _anchor_proved_planar_boundary(
         raise ValueError(
             "Certified curve matches do not reproduce the oriented PWL source chain."
         )
-    source_by_point = {}
-    for row, point in enumerate(source_points.tolist()):
-        key = tuple(point)
-        if key in source_by_point:
-            raise ValueError("PWL source has an ambiguous exact endpoint anchor.")
-        source_by_point[key] = row
-    for target_vertex, source_row in assignments.items():
-        exact_row = source_by_point.get(tuple(target_points[target_vertex].tolist()))
-        if exact_row is not None and exact_row != source_row:
-            raise ValueError(
-                "Exact endpoint anchors disagree with certified source charts."
-            )
-    successors = {}
-    for (first, last), count in expected_edges.items():
-        if count != 1 or first in successors:
-            raise ValueError("PWL source chain is not a unique oriented cycle bank.")
-        successors[first] = last
-    if set(successors) != set(used_source) or set(successors.values()) != set(successors):
-        raise ValueError("PWL source chain is incomplete or has ambiguous incidence.")
-    remaining = set(successors)
-    while remaining:
-        start = min(remaining)
-        current = start
-        has_anchor = False
-        while current in remaining:
-            remaining.remove(current)
-            target_vertex = used_source[current]
-            has_anchor = has_anchor or np.array_equal(
-                target_points[target_vertex], source_points[current]
-            )
-            current = successors[current]
-        if current != start or not has_anchor:
-            raise ValueError(
-                "PWL source cycle lacks a unique exact common endpoint anchor."
-            )
+    _verify_exact_cycle_anchors(
+        expected_edges, assignments, used_source, source_points, target_points
+    )
+
+
+def _anchor_proved_planar_boundary(
+    source: NativeStructuredSource,
+    specification: SurfaceMeshingSpec,
+    combined: MultiblockConstruction,
+    witness: SourceBoundaryChartWitness,
+    /,
+) -> MultiblockConstruction:
+    """Retain PWL vertices only after unique source-chart/chain classification."""
+    from dataclasses import replace
+
+    from ...geometry._source_boundary_records import _fractions_from_chart_tokens
+    from ...geometry._source_fidelity import validate_source_fidelity_witness
+
+    domain, query = source.domain, source.fidelity_source
+    mesh, geometry = combined.mesh, combined.geometry
+    if (
+        not isinstance(domain, PiecewiseLinearDomain)
+        or not isinstance(query, ParametricCurveBoundarySource)
+        or (mesh.topological_dimension, mesh.ambient_dimension) != (2, 2)
+        or len(domain.region_ids) != 1
+        or geometry.source_map is not None
+        or geometry.restriction_source is not None
+    ):
+        return combined
+    tolerance = _effective_maximum_deviation(source, specification)
+    if tolerance is None or tolerance <= 0.0:
+        return combined
+    source_points = np.asarray(domain.vertices, dtype=np.float64)
+    target_points = np.asarray(mesh.coordinates, dtype=np.float64)
+    cell_rows = {
+        int(identifier): (block, row)
+        for block in mesh.blocks
+        for row, identifier in enumerate(np.asarray(block.global_ids, dtype=np.int64))
+    }
+    endpoint_rows = []
+    for row, (identifier, local_facet) in enumerate(
+        zip(witness.cell_global_ids, witness.local_entity_indices, strict=True)
+    ):
+        block, cell_row = cell_rows[int(identifier)]
+        topology = reference_cell_topology(block.cell_kind)
+        local_vertices = topology.entities[1][int(local_facet)]
+        exact_reference = _fractions_from_chart_tokens(
+            witness.target_reference_rational_tokens, row
+        )
+        expected_reference = tuple(
+            tuple(Fraction.from_float(float(value)) for value in topology.vertices[index])
+            for index in local_vertices
+        )
+        if exact_reference != expected_reference:
+            return combined
+        vertices = np.asarray(block.vertices[cell_row], dtype=np.int64)
+        endpoint_rows.append(tuple(int(vertices[index]) for index in local_vertices))
+    target_boundary = {vertex for edge in endpoint_rows for vertex in edge}
+    if len(target_boundary) == source_points.shape[0] and {
+        tuple(target_points[row].tolist()) for row in target_boundary
+    } == {tuple(point) for point in source_points.tolist()}:
+        return combined
+    validate_source_fidelity_witness(mesh, geometry, query, witness)
+    if any(
+        tuple(path) != domain.region_occurrence_paths[0]
+        for path in witness.occurrence_paths
+    ):
+        raise ValueError("PWL source and curve occurrence paths are not uniquely bound.")
+    assignments, used_source = _match_proved_planar_vertices(
+        query, witness, source_points, endpoint_rows, tolerance
+    )
+    _verify_planar_anchor_cycles(
+        domain,
+        endpoint_rows,
+        target_boundary,
+        source_points,
+        target_points,
+        assignments,
+        used_source,
+    )
     elements, routes, _ = geometry.resolve(mesh)
     geometry_points = np.array(geometry.coordinates, dtype=np.float64)
     dof_assignments = {}

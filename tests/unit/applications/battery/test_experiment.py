@@ -332,7 +332,7 @@ def _explicit_segmented_reference() -> Any:
     return jnp.concatenate((first_solution.states[:, 0], second_solution.states[1:, 0]))
 
 
-def test_experiment_scenario_1() -> None:
+def test_adaptive_battery_experiment_matches_segmented_event_reference() -> None:
     protocol = _event_protocol(node_side="left")
     solve_plan = BatteryDiffraxSolvePlan(
         solver=dfx.Tsit5(),
@@ -362,6 +362,9 @@ def test_experiment_scenario_1() -> None:
     )
     np.testing.assert_allclose(result.outputs.values[5:], 0.0)
     assert np.all(np.isinf(np.asarray(result.outputs.times_s[5:])))
+
+
+def test_fixed_battery_experiment_captures_voltage_stop() -> None:
     protocol = _event_protocol()
     fixed = BatteryDiffraxSolvePlan(
         solver=dfx.Tsit5(),
@@ -381,6 +384,9 @@ def test_experiment_scenario_1() -> None:
     )
     with pytest.raises(ValueError, match="every protocol transition"):
         prepare_battery_experiment(_experiment(protocol, unaligned))
+
+
+def test_battery_protocol_discontinuous_current_preserves_guard_direction() -> None:
     protocol = BatteryProtocolPlan(
         (
             CurrentStepPlan(
@@ -640,7 +646,7 @@ def test_dae_contracts() -> None:
     assert not bool(jnp.any(result.outputs.valid[3:]))
 
 
-def test_experiment_scenario_2() -> None:
+def test_transition_normalization_retains_distinct_nearby_save_nodes() -> None:
     protocol = BatteryProtocolPlan((CurrentStepPlan(0.1), RestStepPlan(0.1)))
     boundary = protocol.boundary_times_s[1]
     offset = 64.0 * np.finfo(boundary.dtype).eps * boundary
@@ -654,6 +660,9 @@ def test_experiment_scenario_2() -> None:
         prepared.integration_time_grid.times,
         jnp.asarray((0.0, boundary - offset, boundary, boundary + offset, 0.2)),
     )
+
+
+def test_finite_native_trajectory_fails_when_model_ledger_fails() -> None:
     protocol = BatteryProtocolPlan((CurrentStepPlan(1.0),))
     result = (
         _experiment(
@@ -670,6 +679,9 @@ def test_experiment_scenario_2() -> None:
     assert bool(jnp.all(result.outputs.valid))
     assert int(result.application_status) == int(BatteryRunStatus.MODEL_LEDGER_FAILED)
     assert not bool(result.successful)
+
+
+def test_domain_and_native_failures_are_distinct_fail_closed_statuses() -> None:
     protocol = BatteryProtocolPlan((CurrentStepPlan(1.0), RestStepPlan(2.0)))
     values = BatteryProtocolValues(protocol, jnp.asarray((1.0,)))
     domain_plan = BatteryDiffraxSolvePlan(dt0=0.2)
@@ -694,7 +706,7 @@ def test_experiment_scenario_2() -> None:
     )
 
 
-def test_experiment_scenario_3() -> None:
+def test_result_provenance_is_exactly_bound_to_preparation_and_candidate() -> None:
     protocol = BatteryProtocolPlan((CurrentStepPlan(1.0), RestStepPlan(2.0)))
     prepared = _experiment(
         protocol,
@@ -746,6 +758,9 @@ def test_experiment_scenario_3() -> None:
     )
     np.testing.assert_allclose(result.native_solution.times, np.asarray((0.0, 1.0, 3.0)))
     np.testing.assert_allclose(result.outputs.times_s, np.asarray((0.0, 3.0)))
+
+
+def test_unsupported_controller_and_outputs_are_refused_before_execution() -> None:
     with pytest.raises(ValueError, match="adaptive controllers or explicit"):
         BatteryDiffraxSolvePlan(
             solver=dfx.Tsit5(),
@@ -766,6 +781,9 @@ def test_experiment_scenario_3() -> None:
     )
     with pytest.raises(ValueError, match="power_w"):
         plan.prepare()
+
+
+def test_failed_active_dae_segment_invalidates_replay_derivatives() -> None:
     protocol = BatteryProtocolPlan((CurrentStepPlan(1.0),))
     profile, support = _candidate(dae=True)
     prepared = BatteryExperimentPlan(

@@ -423,6 +423,58 @@ def _require_profile_corner_maps(
             )
 
 
+def _bind_swept_periodic_profile(
+    profile: CellMesh,
+    control: SweepControl,
+    source_geometry: CellGeometrySpec,
+    mesh: CellMesh,
+    coordinates: np.ndarray,
+    output_blocks: list[CellBlock],
+    vertex_stride: int,
+    node_layers: int,
+    /,
+) -> CellMesh:
+    """Prove exact commutation with all deck generators before binding swept quotient vertices."""
+    periodic = profile.periodic_topology
+    if periodic is not None:
+        if profile.ambient_dimension != 3 or control.kind is not SweepMapKind.EXTRUSION:
+            raise ValueError(
+                "A periodic sweep currently requires an ambient-3 extrusion profile."
+            )
+        # A single deck action must apply at every station, not just at the
+        # profile vertices.  Exact invariance of the extrusion direction under
+        # each linear generator proves that the two affine maps commute.
+        axis = tuple(Fraction.from_float(float(value)) for value in control.axis)
+        generators, _ = exact_periodic_generators(periodic.cell)
+        for generator in generators:
+            if any(
+                sum(generator[row][column] * axis[column] for column in range(3))
+                != axis[row]
+                for row in range(3)
+            ):
+                raise ValueError(
+                    "The periodic group does not preserve the extrusion direction."
+                )
+        periodic.require_exact_geometry(profile, source_geometry)
+        representatives = np.asarray(periodic.vertex_representatives, dtype=np.int64)
+        shifts = np.asarray(periodic.vertex_shifts, dtype=np.int64)
+        swept_periodic = PeriodicMeshTopology(
+            mesh,
+            periodic.cell,
+            (
+                representatives[None, :] + vertex_stride * np.arange(node_layers)[:, None]
+            ).ravel(),
+            np.tile(shifts, (node_layers, 1)),
+        )
+        mesh = CellMesh(
+            coordinates,
+            tuple(output_blocks),
+            vertex_global_ids=np.arange(coordinates.shape[0], dtype=np.int64),
+            periodic_topology=swept_periodic,
+        )
+    return mesh
+
+
 @checked
 def construct_sweep(
     profile: CellMesh,
@@ -580,43 +632,16 @@ def construct_sweep(
         tuple(output_blocks),
         vertex_global_ids=np.arange(coordinates.shape[0], dtype=np.int64),
     )
-    periodic = profile.periodic_topology
-    if periodic is not None:
-        if profile.ambient_dimension != 3 or control.kind is not SweepMapKind.EXTRUSION:
-            raise ValueError(
-                "A periodic sweep currently requires an ambient-3 extrusion profile."
-            )
-        # A single deck action must apply at every station, not just at the
-        # profile vertices.  Exact invariance of the extrusion direction under
-        # each linear generator proves that the two affine maps commute.
-        axis = tuple(Fraction.from_float(float(value)) for value in control.axis)
-        generators, _ = exact_periodic_generators(periodic.cell)
-        for generator in generators:
-            if any(
-                sum(generator[row][column] * axis[column] for column in range(3))
-                != axis[row]
-                for row in range(3)
-            ):
-                raise ValueError(
-                    "The periodic group does not preserve the extrusion direction."
-                )
-        periodic.require_exact_geometry(profile, source_geometry)
-        representatives = np.asarray(periodic.vertex_representatives, dtype=np.int64)
-        shifts = np.asarray(periodic.vertex_shifts, dtype=np.int64)
-        swept_periodic = PeriodicMeshTopology(
-            mesh,
-            periodic.cell,
-            (
-                representatives[None, :] + vertex_stride * np.arange(node_layers)[:, None]
-            ).ravel(),
-            np.tile(shifts, (node_layers, 1)),
-        )
-        mesh = CellMesh(
-            coordinates,
-            tuple(output_blocks),
-            vertex_global_ids=np.arange(coordinates.shape[0], dtype=np.int64),
-            periodic_topology=swept_periodic,
-        )
+    mesh = _bind_swept_periodic_profile(
+        profile,
+        control,
+        source_geometry,
+        mesh,
+        coordinates,
+        output_blocks,
+        vertex_stride,
+        node_layers,
+    )
     return SweepConstruction(
         mesh,
         geometry,

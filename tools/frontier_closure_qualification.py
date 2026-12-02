@@ -33,6 +33,7 @@ from phydrax.operators.quantum.lattice import (
     OrbitSectorResourcePolicy,
     prepare_finite_group_irrep,
     prepare_finite_group_irrep_basis,
+    PreparedFiniteGroupIrrepBasis,
     SectorBasisResourcePolicy,
     SU2SectorResourcePolicy,
 )
@@ -129,48 +130,7 @@ def _qualify_pmp() -> tuple[dict[str, bool], dict[str, object]]:
 
 
 def run_qualification() -> dict[str, object]:
-    sector_resources = SectorBasisResourcePolicy(
-        maximum_dimension=32,
-        maximum_table_bytes=1_000_000,
-    )
-    direct = FixedBosonNumberBasis(
-        ("a", "b", "c"),
-        (2, 2, 2),
-        1,
-        resources=sector_resources,
-    )
-    rotation = MonomialConfigurationGenerator(
-        "r", direct.site_ids, direct.site_dimensions, (1, 2, 0), order=3
-    )
-    reflection = MonomialConfigurationGenerator(
-        "s", direct.site_ids, direct.site_dimensions, (1, 0, 2), order=2
-    )
-    action = FiniteGroupActionPlan(
-        direct,
-        (rotation, reflection),
-        OrbitSectorResourcePolicy(
-            maximum_group_order=6,
-            maximum_orbit_dimension=8,
-            maximum_table_bytes=1_000_000,
-        ),
-    )
-    angle = 2.0 * np.pi / 3.0
-    irrep = prepare_finite_group_irrep(
-        action,
-        FiniteGroupIrrepPlan(
-            "standard",
-            {
-                "r": np.asarray(
-                    (
-                        (np.cos(angle), -np.sin(angle)),
-                        (np.sin(angle), np.cos(angle)),
-                    )
-                ),
-                "s": np.diag((1.0, -1.0)),
-            },
-        ),
-    )
-    irrep_basis = prepare_finite_group_irrep_basis(irrep)
+    irrep_basis = _prepare_irrep_covariance_witness()
 
     virasoro = cb.prepare_virasoro_elliptic_block(
         cb.VirasoroEllipticBlockPlan(
@@ -190,36 +150,7 @@ def run_qualification() -> dict[str, object]:
         supersymmetric_lattice.ScalablePfaffianPlan(maximum_dimension=16),
     )
 
-    metric = np.tile(np.eye(2, dtype="complex128"), (2, 1, 1))
-    ricci = complex_geometry.evaluate_calabi_yau_ricci(
-        complex_geometry.KahlerMetricJet(
-            metric,
-            np.zeros((2, 2, 2, 2), complex),
-            np.zeros((2, 2, 2, 2), complex),
-            np.zeros((2, 2, 2, 2, 2), complex),
-            ("first", "second"),
-        ),
-        maximum_ricci_norm=1e-13,
-    )
-    quintic_system = SparsePolynomialSystem.from_coo(
-        ("z0", "z1", "z2", "z3", "z4"),
-        ("quintic",),
-        (0, 0, 0, 0, 0),
-        tuple(tuple(int(row == column) * 5 for column in range(5)) for row in range(5)),
-        np.ones(5),
-    )
-    quintic = complex_geometry.assess_projective_variety(
-        complex_geometry.ProjectiveVarietyPlan(
-            "hypersurface",
-            quintic_system,
-            (1, 1, 1, 1, 1),
-            (5,),
-        ),
-        np.asarray(
-            ((1.0, np.exp(1j * np.pi / 5.0), 0.0, 0.0, 0.0),),
-            dtype="complex128",
-        ),
-    )
+    ricci, quintic = _prepare_complex_geometry_witnesses()
 
     radial_points = np.linspace(0.0, np.pi / 2.0 - 0.05, 33)
     ads_plan = nr.SphericalConformalAdSPlan(
@@ -280,29 +211,7 @@ def run_qualification() -> dict[str, object]:
         )
     )
 
-    time = np.linspace(-2.0, 2.0, 16, endpoint=False)
-    envelope_plan = wave.CoupledEnvelopePlan(
-        time,
-        # ty: ignore[invalid-argument-type]
-        (0.0,),
-        # ty: ignore[invalid-argument-type]
-        (0.0,),
-        # ty: ignore[invalid-argument-type]
-        (10.0,),
-        np.zeros((1, 16)),
-        np.zeros((1, 16)),
-        np.zeros(1),
-        np.zeros((1, 1, 1, 1)),
-        np.zeros((1, 1, 1)),
-        np.zeros((1, 1, 1)),
-        np.ones(16),
-        np.zeros(1),
-        raman_fraction=0.0,
-        propagation_distance=0.02,
-        step_size=0.01,
-    )
-    envelope_initial = np.exp(-(time**2))[None, None, None, :]
-    envelope = wave.propagate_coupled_envelope(envelope_plan, envelope_initial)
+    envelope, envelope_initial = _prepare_coupled_envelope_witness()
 
     spin_resources = SU2SectorResourcePolicy(
         maximum_product_dimension=10_000,
@@ -364,6 +273,115 @@ def run_qualification() -> dict[str, object]:
         "successful": successful,
         "claim": "bounded-native-closure-evidence-with-explicit-permanent-scientific-nonclaims",
     }
+
+
+def _prepare_irrep_covariance_witness() -> PreparedFiniteGroupIrrepBasis:
+    sector_resources = SectorBasisResourcePolicy(
+        maximum_dimension=32,
+        maximum_table_bytes=1_000_000,
+    )
+    direct = FixedBosonNumberBasis(
+        ("a", "b", "c"),
+        (2, 2, 2),
+        1,
+        resources=sector_resources,
+    )
+    rotation = MonomialConfigurationGenerator(
+        "r", direct.site_ids, direct.site_dimensions, (1, 2, 0), order=3
+    )
+    reflection = MonomialConfigurationGenerator(
+        "s", direct.site_ids, direct.site_dimensions, (1, 0, 2), order=2
+    )
+    action = FiniteGroupActionPlan(
+        direct,
+        (rotation, reflection),
+        OrbitSectorResourcePolicy(
+            maximum_group_order=6,
+            maximum_orbit_dimension=8,
+            maximum_table_bytes=1_000_000,
+        ),
+    )
+    angle = 2.0 * np.pi / 3.0
+    irrep = prepare_finite_group_irrep(
+        action,
+        FiniteGroupIrrepPlan(
+            "standard",
+            {
+                "r": np.asarray(
+                    (
+                        (np.cos(angle), -np.sin(angle)),
+                        (np.sin(angle), np.cos(angle)),
+                    )
+                ),
+                "s": np.diag((1.0, -1.0)),
+            },
+        ),
+    )
+    irrep_basis = prepare_finite_group_irrep_basis(irrep)
+    return irrep_basis
+
+
+def _prepare_complex_geometry_witnesses() -> tuple[
+    complex_geometry.CalabiYauRicciEvidence, complex_geometry.ProjectiveVarietyEvidence
+]:
+    metric = np.tile(np.eye(2, dtype="complex128"), (2, 1, 1))
+    ricci = complex_geometry.evaluate_calabi_yau_ricci(
+        complex_geometry.KahlerMetricJet(
+            metric,
+            np.zeros((2, 2, 2, 2), complex),
+            np.zeros((2, 2, 2, 2), complex),
+            np.zeros((2, 2, 2, 2, 2), complex),
+            ("first", "second"),
+        ),
+        maximum_ricci_norm=1e-13,
+    )
+    quintic_system = SparsePolynomialSystem.from_coo(
+        ("z0", "z1", "z2", "z3", "z4"),
+        ("quintic",),
+        (0, 0, 0, 0, 0),
+        tuple(tuple(int(row == column) * 5 for column in range(5)) for row in range(5)),
+        np.ones(5),
+    )
+    quintic = complex_geometry.assess_projective_variety(
+        complex_geometry.ProjectiveVarietyPlan(
+            "hypersurface",
+            quintic_system,
+            (1, 1, 1, 1, 1),
+            (5,),
+        ),
+        np.asarray(
+            ((1.0, np.exp(1j * np.pi / 5.0), 0.0, 0.0, 0.0),),
+            dtype="complex128",
+        ),
+    )
+    return ricci, quintic
+
+
+def _prepare_coupled_envelope_witness() -> tuple[wave.CoupledEnvelopeRun, np.ndarray]:
+    time = np.linspace(-2.0, 2.0, 16, endpoint=False)
+    envelope_plan = wave.CoupledEnvelopePlan(
+        time,
+        # ty: ignore[invalid-argument-type]
+        (0.0,),
+        # ty: ignore[invalid-argument-type]
+        (0.0,),
+        # ty: ignore[invalid-argument-type]
+        (10.0,),
+        np.zeros((1, 16)),
+        np.zeros((1, 16)),
+        np.zeros(1),
+        np.zeros((1, 1, 1, 1)),
+        np.zeros((1, 1, 1)),
+        np.zeros((1, 1, 1)),
+        np.ones(16),
+        np.zeros(1),
+        raman_fraction=0.0,
+        propagation_distance=0.02,
+        step_size=0.01,
+    )
+    envelope_initial = np.exp(-(time**2))[None, None, None, :]
+    envelope = wave.propagate_coupled_envelope(envelope_plan, envelope_initial)
+    return envelope, envelope_initial
 
 
 def main() -> None:

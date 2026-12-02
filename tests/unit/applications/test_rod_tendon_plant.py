@@ -159,7 +159,7 @@ def _context(state: Any, duration: float = 1.0e-4) -> Any:
     return PlantStepContext(state.time, state.time + step, state.step_index)
 
 
-def test_rod_tendon_plant_scenario_1() -> None:
+def test_rod_tendon_plant_commands_preserve_immutable_reset_state() -> None:
     for count in (1, 3):
         plant = _plant(count)
         parameters, source = _reset(plant)
@@ -189,6 +189,9 @@ def test_rod_tendon_plant_scenario_1() -> None:
             assert after.free_length == pytest.approx(
                 float(before.free_length) + 1.0e-4 * rate
             )
+
+
+def test_rod_tendon_plant_rejection_preserves_checkpoint_lineage() -> None:
     plant = _plant()
     parameters, source = _reset(plant)
     result = plant.step(_context(source), source, plant.command((0.25,)), parameters)
@@ -227,7 +230,7 @@ def test_rod_tendon_plant_scenario_1() -> None:
             assert bool(integration.evidence.linear_solve_successful)
 
 
-def test_rod_tendon_plant_scenario_2() -> None:
+def test_sensor_sampling_is_part_of_reset_and_step_atomic_commit() -> None:
     plant = _plant(sensor=True)
     parameters, source = _reset(plant)
 
@@ -254,6 +257,11 @@ def test_rod_tendon_plant_scenario_2() -> None:
     assert bool(decoded_sensor.initialized)
     assert any("sample_epoch" in path for path in encoded.mode_paths)
     assert any("initialized" in path for path in encoded.mode_paths)
+
+
+def test_late_sensor_invalidity_rolls_back_mechanics_actuator_sensor_clock_and_key() -> (
+    None
+):
     plant = _plant(sensor=True)
     parameters, source = _reset(plant)
     broken = eqx.tree_at(
@@ -275,6 +283,9 @@ def test_rod_tendon_plant_scenario_2() -> None:
         jax.random.key_data(result.accepted_state.key),
         jax.random.key_data(source.key),
     )
+
+
+def test_exact_state_and_control_codecs_are_bound_to_plant_identities() -> None:
     plant = _plant(count=3)
     state_encoded = plant.state_codec.encode_point(plant.initial_state)
     state_decoded = plant.state_codec.decode_point(state_encoded)

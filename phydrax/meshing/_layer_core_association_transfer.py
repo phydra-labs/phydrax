@@ -71,7 +71,10 @@ from ._layer_core_carrier_witness import (
 from ._layer_core_mapped_replay import replay_mapped_root_associations
 from ._layer_core_root_geometry import ComputedLayerCoreRoot, LayerCoreRootGeometry
 from ._layer_core_segment_overlay import replay_source_edge_face_overlays
-from ._layer_source_association_replay import replay_layer_source_associations
+from ._layer_source_association_replay import (
+    LayerAssociationReplay,
+    replay_layer_source_associations,
+)
 from ._lineage import MeshLineage, VertexInterpolationStencil
 from ._result import CellMeshingResult
 from .providers._native_sources import NativeLayerCoreSource
@@ -727,6 +730,33 @@ class NativeLayerCoreAssociationTransfer(StrictModule, NonTrainableState):
         )
         if layer_regions is not None:
             records.append(layer_regions)
+        self._append_replayed_wall_rows(
+            mesh, geometry, layer, primary_token, validated_scoped, records
+        )
+        domain = self.source.mapped_domain
+        if domain is not None:
+            records.extend(
+                replay_mapped_root_associations(
+                    domain,
+                    mesh,
+                    geometry,
+                    source=self.source,
+                    specification=self.specification,
+                    root=root,
+                    computed_root=computed_root,
+                )
+            )
+        return tuple(records)
+
+    def _append_replayed_wall_rows(
+        self,
+        mesh: CellMesh,
+        geometry: CellGeometrySpec,
+        layer: LayerAssociationReplay,
+        primary_token: ValidatedSourceFidelityWitness,
+        validated_scoped: tuple[ValidatedSourceFidelityWitness, ...],
+        records: list[GeometryAssociation],
+    ) -> None:
         authored = (
             self.source
             if self.source.reference_source is None
@@ -802,20 +832,6 @@ class NativeLayerCoreAssociationTransfer(StrictModule, NonTrainableState):
                     self.specification.maximum_deviation,
                 )
             )
-        domain = self.source.mapped_domain
-        if domain is not None:
-            records.extend(
-                replay_mapped_root_associations(
-                    domain,
-                    mesh,
-                    geometry,
-                    source=self.source,
-                    specification=self.specification,
-                    root=root,
-                    computed_root=computed_root,
-                )
-            )
-        return tuple(records)
 
     def validate_source(self, source: CellMeshingResult, /) -> None:
         self._validate_source(source, computed_root=None)

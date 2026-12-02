@@ -728,35 +728,17 @@ def _status_counts(status: jax.Array) -> dict[str, int]:
     }
 
 
-def _qualification() -> tuple[
-    dict[str, Any],
-    closure_data.PreparedLearnedEnergyEquilibriumBinding,
-    tuple[jax.Array, jax.Array, jax.Array],
-]:
-    material = equations.IdealGasMaterial(1.4, 1.0)
-    quadrature = discrete_velocity.d2v17_quadrature(dtype=jnp.float64)
-    equilibrium_plan = discrete_velocity.PositiveEnergyEquilibriumPlan(quadrature)
-    schema = _flow_schema()
-    primitive, conserved, metadata = _corpus(material)
-    total_energy, _, target_flux = _physical_targets(conserved, material)
-    corpus_oracle = jax.jit(lambda energy, flux: equilibrium_plan.solve(energy, flux))
-    oracle, oracle_generation_seconds = measure_synchronized(
-        lambda: corpus_oracle(total_energy, target_flux)
-    )
-    dataset, conserved_samples = _prepare_dataset(
-        conserved,
-        oracle.dual,
-        metadata,
-        schema,
-        equilibrium_plan,
-        material,
-    )
-
-    (training_result, training_seconds) = measure_synchronized(
-        lambda: _train(dataset, equilibrium_plan, material)
-    )
-    best_model, training = training_result
-    training["wall_seconds"] = training_seconds
+def _prepare_learned_binding(
+    best_model: phx.nn.models.MLP,
+    dataset: closure_data.PreparedEnergyEquilibriumDataset,
+    equilibrium_plan: discrete_velocity.PositiveEnergyEquilibriumPlan,
+    material: equations.IdealGasMaterial,
+    schema: closure_data.FlowStateSchema,
+    primitive: jax.Array,
+    conserved: jax.Array,
+    /,
+) -> tuple[closure_data.PreparedLearnedEnergyEquilibriumBinding, str, float, float]:
+    quadrature = equilibrium_plan.quadrature
     kinetic_method = equations.smooth_compressible_d2v17_method(
         material, equations.ConstantTransport(0.03, 0.04), dtype=jnp.float64
     )
@@ -838,28 +820,22 @@ def _qualification() -> tuple[
         training_preparation_id=dataset.preparation_id,
     )
     binding = binding_plan.prepare(best_model, numeric_revision)
-
-    test, test_inputs = _evaluate_test(binding, dataset, equilibrium_plan, material)
-    reference_density = jnp.asarray(1.0, dtype=jnp.float64)
-    reference_pressure = (
-        reference_density
-        * material.gas_constant
-        * equilibrium_plan.quadrature.reference_temperature
+    return (
+        binding,
+        kinetic_method.method_id,
+        minimum_particle_equilibrium,
+        maximum_particle_stress_residual,
     )
-    gradient_state = jnp.asarray(
-        (
-            reference_density,
-            0.0,
-            0.0,
-            reference_density
-            * material.specific_internal_energy(reference_density, reference_pressure),
-        ),
-        dtype=jnp.float64,
-    )
-    gradient = _gradient_check(binding, material, gradient_state)
-    collision = _collision_checks(binding, equilibrium_plan, material, test_inputs[0])
-    runtime = _runtime_benchmarks(binding, equilibrium_plan, conserved, material)
 
+
+def _oracle_record(
+    equilibrium_plan: discrete_velocity.PositiveEnergyEquilibriumPlan,
+    oracle: discrete_velocity.EnergyEquilibriumResult,
+    oracle_generation_seconds: float,
+    conserved: jax.Array,
+    total_energy: jax.Array,
+    /,
+) -> dict[str, Any]:
     oracle_relative_energy_error = (
         jnp.abs(oracle.evidence.total_energy_residual) / total_energy
     )
@@ -879,7 +855,15 @@ def _qualification() -> tuple[
         "minimum_population": float(jnp.min(oracle.populations)),
         "all_populations_positive": bool(jnp.all(oracle.populations > 0.0)),
     }
+    return oracle_record
 
+
+def _dataset_record(
+    dataset: closure_data.PreparedEnergyEquilibriumDataset,
+    conserved_samples: tuple[closure_data.ClosureSample, ...],
+    primitive: jax.Array,
+    /,
+) -> dict[str, Any]:
     split_groups = {
         "train": sorted({pair.conserved.key.case_id for pair in dataset.train_pairs}),
         "validation": sorted(
@@ -934,7 +918,21 @@ def _qualification() -> tuple[
         "normalizer_mean": [float(value) for value in dataset.normalizer.mean],
         "normalizer_scale": [float(value) for value in dataset.normalizer.scale],
     }
+    return data_record
 
+
+def _equilibrium_gates(
+    data_record: dict[str, Any],
+    oracle_record: dict[str, Any],
+    training: dict[str, Any],
+    test: dict[str, Any],
+    gradient: dict[str, Any],
+    collision: dict[str, Any],
+    runtime: dict[str, Any],
+    maximum_particle_stress_residual: float,
+    minimum_particle_equilibrium: float,
+    /,
+) -> dict[str, bool]:
     gates = {
         "dataset_alignment_and_leakage_safety": bool(
             data_record["groups_pairwise_disjoint"]
@@ -1006,6 +1004,85 @@ def _qualification() -> tuple[
         ),
         "runtime_batch_256": bool(runtime["256"]["performance_claim"]["made"]),
     }
+    return gates
+
+
+def _qualification() -> tuple[
+    dict[str, Any],
+    closure_data.PreparedLearnedEnergyEquilibriumBinding,
+    tuple[jax.Array, jax.Array, jax.Array],
+]:
+    material = equations.IdealGasMaterial(1.4, 1.0)
+    quadrature = discrete_velocity.d2v17_quadrature(dtype=jnp.float64)
+    equilibrium_plan = discrete_velocity.PositiveEnergyEquilibriumPlan(quadrature)
+    schema = _flow_schema()
+    primitive, conserved, metadata = _corpus(material)
+    total_energy, _, target_flux = _physical_targets(conserved, material)
+    corpus_oracle = jax.jit(lambda energy, flux: equilibrium_plan.solve(energy, flux))
+    oracle, oracle_generation_seconds = measure_synchronized(
+        lambda: corpus_oracle(total_energy, target_flux)
+    )
+    dataset, conserved_samples = _prepare_dataset(
+        conserved,
+        oracle.dual,
+        metadata,
+        schema,
+        equilibrium_plan,
+        material,
+    )
+
+    (training_result, training_seconds) = measure_synchronized(
+        lambda: _train(dataset, equilibrium_plan, material)
+    )
+    best_model, training = training_result
+    training["wall_seconds"] = training_seconds
+    (
+        binding,
+        kinetic_method_id,
+        minimum_particle_equilibrium,
+        maximum_particle_stress_residual,
+    ) = _prepare_learned_binding(
+        best_model, dataset, equilibrium_plan, material, schema, primitive, conserved
+    )
+    binding_plan = binding.plan
+    support = binding_plan.support
+
+    test, test_inputs = _evaluate_test(binding, dataset, equilibrium_plan, material)
+    reference_density = jnp.asarray(1.0, dtype=jnp.float64)
+    reference_pressure = (
+        reference_density
+        * material.gas_constant
+        * equilibrium_plan.quadrature.reference_temperature
+    )
+    gradient_state = jnp.asarray(
+        (
+            reference_density,
+            0.0,
+            0.0,
+            reference_density
+            * material.specific_internal_energy(reference_density, reference_pressure),
+        ),
+        dtype=jnp.float64,
+    )
+    gradient = _gradient_check(binding, material, gradient_state)
+    collision = _collision_checks(binding, equilibrium_plan, material, test_inputs[0])
+    runtime = _runtime_benchmarks(binding, equilibrium_plan, conserved, material)
+
+    oracle_record = _oracle_record(
+        equilibrium_plan, oracle, oracle_generation_seconds, conserved, total_energy
+    )
+    data_record = _dataset_record(dataset, conserved_samples, primitive)
+    gates = _equilibrium_gates(
+        data_record,
+        oracle_record,
+        training,
+        test,
+        gradient,
+        collision,
+        runtime,
+        maximum_particle_stress_residual,
+        minimum_particle_equilibrium,
+    )
 
     report = {
         "tool": "learned_energy_equilibrium_qualification",
@@ -1047,12 +1124,12 @@ def _qualification() -> tuple[
             "partition": dataset.partition.partition_id,
             "normalizer": dataset.normalizer.normalizer_id,
             "normalizer_provenance": dataset.normalizer.provenance.provenance_id,
-            "semantic_provenance": semantic.semantic_id,
-            "numeric_revision": numeric_revision.revision_id,
+            "semantic_provenance": binding_plan.semantic_id,
+            "numeric_revision": binding.numeric_revision.revision_id,
             "binding_plan": binding_plan.plan_id,
             "prepared_binding": binding.prepared_id,
             "support": support.support_id,
-            "kinetic_method": kinetic_method.method_id,
+            "kinetic_method": kinetic_method_id,
         },
         "environment": capture_environment().to_dict(),
         "thresholds": THRESHOLDS,

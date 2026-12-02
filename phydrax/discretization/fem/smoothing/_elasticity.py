@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 from jax import Array
 from jax.typing import ArrayLike
@@ -167,7 +168,8 @@ def assemble_smoothing_stiffness(
         raise ValueError("Local smoothing tensors must match patch count.")
     global_size = 2 * int(global_node_count)
     result = jnp.zeros((global_size, global_size), dtype=local.dtype)
-    for patch in range(layout.dof_routes.shape[0]):
+
+    def assemble(patch: int, current: Array) -> Array:
         nodes = layout.dof_routes[patch]
         valid = layout.dof_valid[patch]
         flat = (2 * nodes[:, None] + jnp.arange(2)[None, :]).reshape((-1,))
@@ -175,8 +177,9 @@ def assemble_smoothing_stiffness(
         safe = jnp.where(active, flat, 0)
         mask = active[:, None] & active[None, :]
         values = jnp.where(mask, local[patch], 0.0)
-        result = result.at[safe[:, None], safe[None, :]].add(values)
-    return result
+        return current.at[safe[:, None], safe[None, :]].add(values)
+
+    return jax.lax.fori_loop(0, layout.dof_routes.shape[0], assemble, result)
 
 
 def smoothing_internal_force(

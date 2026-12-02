@@ -388,6 +388,79 @@ class LinearCapillaryBridgePlan(AbstractDEMCohesionPlan):
         return response, next_history
 
 
+def _bagheri_capillary_response(
+    dimensionless_volume: Array,
+    safe_angle: Array,
+    safe_radius: Array,
+    safe_critical: Array,
+    separation: Array,
+    gap: Array,
+    tension: Array,
+    active: Array,
+    /,
+) -> tuple[Array, Array, Array, Array]:
+    """Evaluate the Bagheri force and its derivative and analytic primitive."""
+    volume_log = jnp.log(dimensionless_volume)
+    a_separation = (
+        -0.3319 * dimensionless_volume**0.4974 + 0.6717 * dimensionless_volume**0.1995
+    )
+    b_separation = 13.84 * dimensionless_volume ** (
+        -0.3909
+    ) - 12.11 * dimensionless_volume ** (-0.3945)
+    a_contact = 0.4158 * dimensionless_volume**0.2835 + 0.6474
+    b_contact = -0.2087 * dimensionless_volume**0.3113 + 2.267
+    contact_scale = 1.0 - a_contact * jnp.sin(safe_angle) ** b_contact
+    a_angle = -0.007815 * volume_log**2 - 0.2105 * volume_log - 1.426
+    b_angle = -1.78 * dimensionless_volume**0.8351 + 0.6669 * dimensionless_volume ** (
+        -0.01391
+    )
+    c_angle = a_angle * safe_angle**3 + b_angle * safe_angle + 1.0
+    q = c_angle * b_separation
+    denominator = 1.0 + a_separation * q * separation + q * separation**2
+    numerator = 1.0 + a_separation * separation
+    shape = numerator / denominator
+    contact_force = (
+        2.0
+        * jnp.pi
+        * tension
+        * safe_radius
+        * (1.0 - 0.3823 * dimensionless_volume**0.2586)
+        * contact_scale
+    )
+    force = jnp.where(active, -contact_force * shape, 0.0)
+    shape_derivative = (
+        a_separation * denominator - numerator * (a_separation * q + 2.0 * q * separation)
+    ) / denominator**2
+    stiffness = jnp.where(
+        active & (gap > 0.0), -contact_force * shape_derivative / safe_critical, 0.0
+    )
+
+    discriminant = 4.0 * q - (a_separation * q) ** 2
+    safe_discriminant = jnp.maximum(discriminant, jnp.finfo(gap.dtype).tiny)
+    root = jnp.sqrt(safe_discriminant)
+
+    def primitive(value: Array) -> Array:
+        polynomial = 1.0 + a_separation * q * value + q * value**2
+        return a_separation / (2.0 * q) * jnp.log(polynomial) + 2.0 * (
+            1.0 - 0.5 * a_separation**2
+        ) / root * jnp.arctan((2.0 * q * value + a_separation * q) / root)
+
+    contact_potential = (
+        -contact_force
+        * safe_critical
+        * (primitive(jnp.ones_like(separation)) - primitive(separation))
+    )
+    zero_gap_potential = (
+        -contact_force
+        * safe_critical
+        * (primitive(jnp.ones_like(separation)) - primitive(jnp.zeros_like(separation)))
+    )
+    potential = jnp.where(
+        gap <= 0.0, zero_gap_potential + contact_force * gap, contact_potential
+    )
+    return force, stiffness, potential, discriminant
+
+
 class BagheriCapillaryBridgePlan(AbstractDEMCohesionPlan):
     """Finite-volume capillary bridge fit with an analytic branch potential."""
 
@@ -593,72 +666,15 @@ class BagheriCapillaryBridgePlan(AbstractDEMCohesionPlan):
         bridge_volume = jnp.where(active, bridge_volume, 0.0)
         separation = jnp.clip(normalized_separation, 0.0, 1.0)
 
-        volume_log = jnp.log(dimensionless_volume)
-        a_separation = (
-            -0.3319 * dimensionless_volume**0.4974 + 0.6717 * dimensionless_volume**0.1995
-        )
-        b_separation = 13.84 * dimensionless_volume ** (
-            -0.3909
-        ) - 12.11 * dimensionless_volume ** (-0.3945)
-        a_contact = 0.4158 * dimensionless_volume**0.2835 + 0.6474
-        b_contact = -0.2087 * dimensionless_volume**0.3113 + 2.267
-        contact_scale = 1.0 - a_contact * jnp.sin(safe_angle) ** b_contact
-        a_angle = -0.007815 * volume_log**2 - 0.2105 * volume_log - 1.426
-        b_angle = (
-            -1.78 * dimensionless_volume** 0.8351
-            + 0.6669 * dimensionless_volume ** (-0.01391)
-        )
-        c_angle = a_angle * safe_angle**3 + b_angle * safe_angle + 1.0
-        q = c_angle * b_separation
-        denominator = 1.0 + a_separation * q * separation + q * separation**2
-        numerator = 1.0 + a_separation * separation
-        shape = numerator / denominator
-        contact_force = (
-            2.0
-            * jnp.pi
-            * tension
-            * safe_radius
-            * (1.0 - 0.3823 * dimensionless_volume**0.2586)
-            * contact_scale
-        )
-        force = jnp.where(active, -contact_force * shape, 0.0)
-        shape_derivative = (
-            a_separation * denominator
-            - numerator * (a_separation * q + 2.0 * q * separation)
-        ) / denominator**2
-        stiffness = jnp.where(
-            active & (batch.gap > 0.0),
-            -contact_force * shape_derivative / safe_critical,
-            0.0,
-        )
-
-        discriminant = 4.0 * q - (a_separation * q) ** 2
-        safe_discriminant = jnp.maximum(discriminant, jnp.finfo(batch.gap.dtype).tiny)
-        root = jnp.sqrt(safe_discriminant)
-
-        def primitive(value: Array) -> Array:
-            polynomial = 1.0 + a_separation * q * value + q * value**2
-            return a_separation / (2.0 * q) * jnp.log(polynomial) + 2.0 * (
-                1.0 - 0.5 * a_separation**2
-            ) / root * jnp.arctan((2.0 * q * value + a_separation * q) / root)
-
-        contact_potential = (
-            -contact_force
-            * safe_critical
-            * (primitive(jnp.ones_like(separation)) - primitive(separation))
-        )
-        zero_gap_potential = (
-            -contact_force
-            * safe_critical
-            * (
-                primitive(jnp.ones_like(separation))
-                - primitive(jnp.zeros_like(separation))
-            )
-        )
-        potential = jnp.where(
-            batch.gap <= 0.0,
-            zero_gap_potential + contact_force * batch.gap,
-            contact_potential,
+        force, stiffness, potential, discriminant = _bagheri_capillary_response(
+            dimensionless_volume,
+            safe_angle,
+            safe_radius,
+            safe_critical,
+            separation,
+            batch.gap,
+            tension,
+            active,
         )
         surface_area = bagheri_capillary_bridge_surface_area(
             safe_radius,

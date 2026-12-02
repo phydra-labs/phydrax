@@ -62,6 +62,7 @@ from ._spaces import (
 if TYPE_CHECKING:
     from ._policies import LinearSolvePolicy
     from ._prepared import PreparedLinearSolve
+    from ._problems import LeastSquaresProblem, LinearSystem
     from ._results import LinearSolveResult
 
 
@@ -1108,6 +1109,7 @@ def _backend_preparation_failed(state: Any, /) -> Array:
         DenseCholeskyState,
         DenseLUState,
         DenseMixedPrecisionLUState,
+        DenseQRState,
     )
     from .backends._jax_structured import StructuredState
     from .backends._native_refinement import NativeRefinementState
@@ -1116,6 +1118,8 @@ def _backend_preparation_failed(state: Any, /) -> Array:
         return jnp.any(state.singular)
     if isinstance(state, DenseCholeskyState):
         return jnp.any(state.invalid)
+    if isinstance(state, DenseQRState):
+        return jnp.any(state.rank < state.r.shape[-1])
     if isinstance(state, StructuredState):
         return _structured_prepared_failed(state.prepared)
     if isinstance(state, CudssFactorState):
@@ -1138,6 +1142,20 @@ def _backend_preparation_failed(state: Any, /) -> Array:
     return jnp.asarray(False, dtype=jnp.bool_)
 
 
+def _inverse_problem_type(
+    policy: LinearSolvePolicy, /
+) -> type[LinearSystem] | type[LeastSquaresProblem]:
+    from ._policies import DenseQR
+    from ._problems import LeastSquaresProblem, LinearSystem
+
+    # Only unweighted, full-rank square QR denotes an inverse action.
+    return (
+        LeastSquaresProblem
+        if isinstance(policy.method, DenseQR) and policy.rank.require_full_rank
+        else LinearSystem
+    )
+
+
 @final
 class LinearSolvePreconditioner(AbstractPreconditioner):
     """Approximate inverse backed by one prepared native linear solve."""
@@ -1157,7 +1175,7 @@ class LinearSolvePreconditioner(AbstractPreconditioner):
     ) -> None:
         from ._policies import LinearSolvePolicy
         from ._prepared import PreparedLinearSolve
-        from ._problems import LinearSystem
+        from ._problems import LeastSquaresProblem
         from ._runtime import prepare
         from .backends._jax_dense import DenseMixedPrecisionLUState
 
@@ -1170,15 +1188,24 @@ class LinearSolvePreconditioner(AbstractPreconditioner):
         policy_ = LinearSolvePolicy() if policy is None else policy
         if not isinstance(policy_, LinearSolvePolicy):
             raise TypeError("policy must be a LinearSolvePolicy or None.")
+        problem_type = _inverse_problem_type(policy_)
         if prepared is None:
-            prepared_ = prepare(LinearSystem(operator), policy_)
+            prepared_ = prepare(problem_type(operator), policy_)
         else:
             if not isinstance(prepared, PreparedLinearSolve):
                 raise TypeError("prepared must be a PreparedLinearSolve or None.")
-            if not isinstance(prepared.problem, LinearSystem):
+            if not isinstance(prepared.problem, problem_type):
                 raise TypeError(
-                    "LinearSolvePreconditioner requires a prepared LinearSystem solve."
+                    f"Inverse policy requires a prepared {problem_type.__name__} solve."
                 )
+            if prepared.problem.nullspace_policy is not None or (
+                isinstance(prepared.problem, LeastSquaresProblem)
+                and (
+                    prepared.problem.weights is not None
+                    or prepared.problem.regularizer is not None
+                )
+            ):
+                raise ValueError("Inverse action requires an unmodified square problem.")
             prepared_op = prepared.problem.operator
             if not prepared_op.source.compatible(
                 operator.source
@@ -1189,6 +1216,10 @@ class LinearSolvePreconditioner(AbstractPreconditioner):
             if prepared_op.operator_id != operator.operator_id:
                 raise ValueError(
                     "prepared problem operator identity must match operator.operator_id."
+                )
+            if prepared_op is not operator:
+                raise ValueError(
+                    "Prepared factors must be bound to the supplied operator instance; refresh or bind the new coefficients first."
                 )
             if prepared.plan.policy is not policy_:
                 from ._plans import _policy_configuration
@@ -1327,8 +1358,18 @@ class LinearSolvePreconditioner(AbstractPreconditioner):
     ) -> PyTree[Array]:
         """Apply the adjoint linear solve reusing prepared factors and preconditioners."""
         from ._runtime import solve_adjoint
+        from .backends._jax_dense import _square_qr_inverse_adjoint, DenseQRState
 
         del iteration
+        if isinstance(self.prepared.state, DenseQRState):
+            coordinates = self.space.flatten(self.space.riesz(residual))
+            dual = _square_qr_inverse_adjoint(self.prepared.state, coordinates)
+            failed = self.preparation_failed | ~jnp.all(jnp.isfinite(dual))
+            return self.space.inverse_riesz(
+                self.space.unflatten(
+                    jnp.where(failed, jnp.full_like(dual, jnp.nan), dual)
+                )
+            )
         return self._mask_failed_result(solve_adjoint(self.prepared, residual))
 
     def cost_for(

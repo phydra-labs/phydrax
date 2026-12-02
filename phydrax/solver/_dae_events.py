@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from enum import IntEnum
 from typing import Any, cast
 
@@ -743,7 +744,20 @@ def _consistency_candidate(
     )
 
 
-def localize_dae_event(
+@dataclass(frozen=True, slots=True)
+class _LocalizedDAERoot:
+    time: Array
+    state: Array
+    state_rate: Array
+    guard_residual: Array
+    occurred: Array
+    localized: Array
+    grazing: Array
+    finite: Array
+    domain_failures: Array
+
+
+def _localize_dae_event_root(
     prepared: PreparedDAEEventPlan,
     event_index: int,
     left_time: Array,
@@ -755,10 +769,9 @@ def localize_dae_event(
     order: Array,
     right_state: Array,
     args: Any,
-    solve_policy: DAESolvePolicy,
     /,
-) -> DAEEventTransition:
-    """Solve the shortened BDF stage and scalar guard as one implicit root."""
+) -> _LocalizedDAERoot:
+    """Solve and certify the coupled shortened BDF stage and guard root."""
 
     scheduled = prepared.plan.schedule.events[event_index]
     guard = scheduled.guard.guard
@@ -872,6 +885,53 @@ def localize_dae_event(
         & (guard_residual <= prepared.plan.event_tolerance)
         & (~grazing)
     )
+    return _LocalizedDAERoot(
+        event_time,
+        state_before,
+        state_rate_before,
+        guard_residual,
+        occurred,
+        localized,
+        grazing,
+        finite_guards & root_time_valid & raw_state_finite & rate_finite,
+        root.diagnostics.domain_failures,
+    )
+
+
+def localize_dae_event(
+    prepared: PreparedDAEEventPlan,
+    event_index: int,
+    left_time: Array,
+    right_time: Array,
+    state_history: Array,
+    rate_history: Array,
+    history_times: Array,
+    history_depth: Array,
+    order: Array,
+    right_state: Array,
+    args: Any,
+    solve_policy: DAESolvePolicy,
+    /,
+) -> DAEEventTransition:
+    """Localize the coupled root, then certify its reset and consistency."""
+    crossing = _localize_dae_event_root(
+        prepared,
+        event_index,
+        left_time,
+        right_time,
+        state_history,
+        rate_history,
+        history_times,
+        history_depth,
+        order,
+        right_state,
+        args,
+    )
+    event_time = crossing.time
+    state_before = crossing.state
+    state_rate_before = crossing.state_rate
+    localized = crossing.localized
+    scheduled = prepared.plan.schedule.events[event_index]
     reset = prepared.plan.reset_maps[event_index]
     state_guess, rate_guess = _domain_cond(
         localized,
@@ -954,10 +1014,7 @@ def localize_dae_event(
     post_norm = _masked_rms(post, jnp.ones(post.shape, dtype=jnp.bool_))
     successful = localized & consistency.admissible
     finite = (
-        finite_guards
-        & root_time_valid
-        & raw_state_finite
-        & rate_finite
+        crossing.finite
         & reset_finite
         & jnp.isfinite(pre_norm)
         & jnp.isfinite(post_norm)
@@ -966,13 +1023,13 @@ def localize_dae_event(
     )
     successful = successful & finite
     status = jnp.where(
-        ~occurred,
+        ~crossing.occurred,
         int(DAEEventStatus.NOT_RUN),
         jnp.where(
             ~finite,
             int(DAEEventStatus.NONFINITE),
             jnp.where(
-                grazing,
+                crossing.grazing,
                 int(DAEEventStatus.GRAZING),
                 jnp.where(
                     ~localized,
@@ -987,7 +1044,7 @@ def localize_dae_event(
         ),
     ).astype(jnp.int32)
     return DAEEventTransition(
-        occurred,
+        crossing.occurred,
         successful,
         jnp.asarray(scheduled.guard.terminal),
         jnp.asarray(event_index, dtype=jnp.int32),
@@ -996,7 +1053,7 @@ def localize_dae_event(
         state_rate_before,
         consistency.initialization.state,
         consistency.initialization.state_rate,
-        guard_residual,
+        crossing.guard_residual,
         pre_norm,
         post_norm,
         consistency.weighted_correction_norm,
@@ -1007,7 +1064,7 @@ def localize_dae_event(
         jnp.asarray(False),
         successful,
         status,
-        root.diagnostics.domain_failures + consistency.initialization.domain_failures,
+        crossing.domain_failures + consistency.initialization.domain_failures,
     )
 
 
@@ -1423,6 +1480,9 @@ def certify_dae_regularity(
     centers = 0.5 * (plan.domain.lower + plan.domain.upper)
     minimum = []
     variation = []
+    policy = FactorizationPolicy("svd")
+    # Enclosures may be concrete host callbacks with different square sizes
+    # per cell. Preserve provider order and factor only one declared cell at a time.
     for cell in range(centers.shape[0]):
         matrix, bound = plan.enclosure(centers[cell], args)
         matrix_ = jnp.asarray(matrix)
@@ -1433,7 +1493,7 @@ def certify_dae_regularity(
             )
         factorization = factorize(
             DenseLinearOperator(matrix_, operator_id=f"{plan.operator_id}:cell:{cell}"),
-            FactorizationPolicy("svd"),
+            policy,
         )
         singular_values = factorization.singular_values()
         minimum.append(jnp.min(singular_values))

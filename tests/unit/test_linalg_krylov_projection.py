@@ -28,7 +28,7 @@ def _self_adjoint_properties(*, positive_definite: Any = False) -> Any:
     )
 
 
-def test_linalg_krylov_projection_scenario_1() -> None:
+def test_krylov_projection_plan_costs_and_resource_rejection() -> None:
     operator = la.DiagonalLinearOperator(
         jnp.arange(1.0, 6.0),
         operator_id="projection-cost-operator",
@@ -51,6 +51,9 @@ def test_linalg_krylov_projection_scenario_1() -> None:
     )
     with pytest.raises(ValueError, match="storage estimate"):
         la.plan_krylov_projection(operator, constrained)
+
+
+def test_krylov_projection_reuse_rejects_wrong_operator_start_and_unbound_state() -> None:
     matrix = jnp.asarray([[2.0, 1.0], [0.0, 3.0]])
     operator = la.DenseLinearOperator(matrix, operator_id="projection-binding")
     initial = jnp.asarray([1.0, -1.0])
@@ -82,6 +85,9 @@ def test_linalg_krylov_projection_scenario_1() -> None:
             initial,
             decomposition=prepared.decomposition,
         )
+
+
+def test_krylov_projection_refresh_preserves_plan_identity_and_rebuilds_state() -> None:
     first_matrix = jnp.asarray([[3.0, 1.0], [0.0, 2.0]])
     first_operator = la.DenseLinearOperator(
         first_matrix,
@@ -122,6 +128,9 @@ def test_linalg_krylov_projection_scenario_1() -> None:
         rtol=1e-11,
         atol=1e-11,
     )
+
+
+def test_prepared_krylov_projection_preserves_relation_and_projects_vectors() -> None:
     matrix = jnp.asarray(
         [
             [4.0, 1.0, 0.0, 0.0],
@@ -159,6 +168,9 @@ def test_linalg_krylov_projection_scenario_1() -> None:
         vector,
         atol=1e-12,
     )
+
+
+def test_complex_arnoldi_projection_is_metric_correct_and_reusable() -> None:
     matrix = jnp.asarray([[1.0 + 1.0j, 2.0 - 0.5j], [0.25j, 3.0 - 1.0j]])
     operator = la.DenseLinearOperator(
         matrix,

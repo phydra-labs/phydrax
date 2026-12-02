@@ -368,10 +368,9 @@ class OrdinalCumulativeLinkLikelihood(AbstractLikelihood):
 
     def _cumulative_logits(self, prediction: ArrayLike, /) -> Array:
         values = jnp.asarray(prediction, dtype=jnp.float64)
-        if self.prediction_mode == "location":
+        if self.thresholds is not None:
             if values.ndim >= 1 and values.shape[-1] == 1:
                 values = values[..., 0]
-            assert self.thresholds is not None
             return self.thresholds - values[..., None]
         if values.ndim < 1 or values.shape[-1] != self.class_count - 1:
             raise ValueError(

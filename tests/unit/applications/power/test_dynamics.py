@@ -78,7 +78,7 @@ def _order4(generator: Any = "unit") -> Any:
     )
 
 
-def test_dynamics_scenario_1() -> None:
+def test_smib_power_flow_initializes_classical_and_order_four_equilibria() -> None:
     for machine in (_classical(), _order4()):
         compiled = _network()
         pf = solve_power_flow(compiled)
@@ -109,6 +109,9 @@ def test_dynamics_scenario_1() -> None:
         result = simulate_power_dynamics(initialized, np.linspace(0.0, 0.02, 5))
         assert result.valid
         assert jnp.allclose(result.final_state, state, rtol=1e-6, atol=1e-7)
+
+
+def test_power_dynamics_initializes_multimachine_equilibrium() -> None:
     compiled = compile_network(
         PowerNetwork(
             buses=(Bus("reference"), Bus("plant")),
@@ -149,6 +152,9 @@ def test_dynamics_scenario_1() -> None:
     result = simulate_power_dynamics(initialized, np.linspace(0.0, 0.01, 3))
     assert result.valid
     assert jnp.allclose(result.final_state, initialized.problem.initial_state, atol=1e-7)
+
+
+def test_power_switching_preserves_differential_state_and_closes_consistency() -> None:
     compiled = _network()
     initialized = initialize_smib(
         compiled, solve_power_flow(compiled), _classical(), infinite_bus="grid"
@@ -196,6 +202,9 @@ def test_dynamics_scenario_1() -> None:
         atol=1e-12,
     )
     assert abs(result.final_state[0] - initialized.problem.initial_state[0]) > 1e-6
+
+
+def test_power_switching_failed_event_rolls_back_before_segment() -> None:
     compiled = _network()
     initialized = initialize_smib(
         compiled, solve_power_flow(compiled), _classical(), infinite_bus="grid"
@@ -217,7 +226,7 @@ def test_dynamics_scenario_1() -> None:
     assert jnp.array_equal(result.final_state, initialized.problem.initial_state)
 
 
-def test_dynamics_scenario_2() -> None:
+def test_inadmissible_restart_is_not_adopted_and_later_work_is_not_run() -> None:
     compiled = _network()
     initialized = initialize_smib(
         compiled, solve_power_flow(compiled), _classical(), infinite_bus="grid"
@@ -243,6 +252,9 @@ def test_dynamics_scenario_2() -> None:
     assert all(segment.status == "not_run" for segment in result.segments[1:])
     assert jnp.array_equal(result.final_state, failed.before)
     assert jnp.allclose(result.final_time, 0.02)
+
+
+def test_source_free_island_failure_is_explicit() -> None:
     compiled = compile_network(
         PowerNetwork(
             buses=(Bus("grid"), Bus("machine"), Bus("load")),
@@ -274,6 +286,9 @@ def test_dynamics_scenario_2() -> None:
     assert not result.events[0].applied
     assert result.segments[-1].status == "not_run"
     assert jnp.array_equal(result.final_state, result.events[0].before)
+
+
+def test_unsupported_machine_coverage_and_controller_limits_fail_closed() -> None:
     compiled = _network()
     pf = solve_power_flow(compiled)
     with pytest.raises(ValueError, match="unknown generator"):
@@ -293,7 +308,7 @@ def test_dynamics_scenario_2() -> None:
         PowerEvent(0.0, "fault", "machine", admittance=complex(float("inf")))
 
 
-def test_dynamics_scenario_3() -> None:
+def test_external_reference_is_explicit_and_pf_must_balance_this_network() -> None:
     compiled = _network()
     pf = solve_power_flow(compiled)
     with pytest.raises(ValueError, match="explicit infinite bus"):
@@ -312,6 +327,11 @@ def test_dynamics_scenario_3() -> None:
     )
     with pytest.raises(ValueError, match="inconsistent with the supplied network"):
         initialize_smib(changed, pf, _classical(), infinite_bus="grid")
+
+
+def test_load_fidelity_preserves_pq_by_default_and_impedance_only_when_requested() -> (
+    None
+):
     compiled = _network()
     pf = solve_power_flow(compiled)
     pq = initialize_smib(compiled, pf, _classical(), infinite_bus="grid")
@@ -335,6 +355,11 @@ def test_dynamics_scenario_3() -> None:
     result = simulate_power_dynamics(impedance, np.linspace(0.0, 0.01, 3))
     assert result.valid
     assert result.load_model == "constant_impedance"
+
+
+def test_off_grid_events_preserve_requested_samples_with_native_adaptive_default() -> (
+    None
+):
     compiled = _network()
     initialized = initialize_smib(
         compiled, solve_power_flow(compiled), _classical(), infinite_bus="grid"

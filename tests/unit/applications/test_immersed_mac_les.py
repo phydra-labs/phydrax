@@ -272,7 +272,7 @@ def test_fixed_immersed_contracts() -> None:
         wrong_wall.prepare(momentum, molecular_viscosity=0.01)
 
 
-def test_immersed_mac_les_scenario_1() -> None:
+def test_vector_wall_stress_changes_normal_constrained_step_trajectory() -> None:
     discretization, _, _, _, baseline_plan, baseline = _route(wall=False)
     _, _, _, _, wall_plan, wall_dynamics = _route(wall=True)
     state = baseline.pack_velocity(
@@ -300,6 +300,9 @@ def test_immersed_mac_les_scenario_1() -> None:
     assert jnp.linalg.norm(baseline_step.projection.marker_slip) < 2.0e-7
     assert jnp.linalg.norm(wall_step.projection.marker_slip) < 2.0e-7
     assert jnp.linalg.norm(wall_step.state - baseline_step.state) > 1.0e-12
+
+
+def test_immersed_methods_apply_sgs_project_and_restart_sbdf2_history() -> None:
     discretization, operators, _, _, plan, dynamics = _route(coefficient=0.12)
     velocity = tuple(0.03 * value for value in _taylor_green(discretization))
     state = dynamics.project_state(velocity)
@@ -356,6 +359,9 @@ def test_immersed_mac_les_scenario_1() -> None:
     )
     assert jnp.linalg.norm(advanced.projection.divergence_after) < 2.0e-7
     assert jnp.linalg.norm(advanced.projection.marker_slip) < 2.0e-7
+
+
+def test_immersed_les_step_ledger_closes_impulse_and_transfer_work() -> None:
     discretization, _, _, _, plan, dynamics = _route(coefficient=0.08)
     velocity = tuple(0.05 * value for value in _taylor_green(discretization))
     state = dynamics.pack_velocity(velocity)

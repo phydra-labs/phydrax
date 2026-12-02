@@ -72,7 +72,7 @@ def _labels(problem: Any, plan: Any, *, valid: Any = None, control: Any = False)
     )
 
 
-def test_feynman_kac_objective_scenario_1() -> None:
+def test_fixed_regression_objective_trains_a_global_value_parameter() -> None:
     problem = _problem()
     plan = _plan()
     labels = _labels(problem, plan)
@@ -101,6 +101,9 @@ def test_feynman_kac_objective_scenario_1() -> None:
     assert initial > 3.9
     assert final < 1e-6
     assert objective.diagnostics(trained.functions, batch=labels).passed
+
+
+def test_control_targets_can_train_against_value_autodiff() -> None:
     problem = _problem()
     plan = _plan(control=True)
     labels = _labels(problem, plan, control=True)
@@ -116,6 +119,9 @@ def test_feynman_kac_objective_scenario_1() -> None:
     value = domain.Function("t", "x")(lambda time, state: jnp.asarray([state[0]]))
 
     assert jnp.allclose(objective.loss({"value": value}, batch=labels), 0.0)
+
+
+def test_zero_valid_mass_and_provenance_mismatch_fail_early() -> None:
     problem = _problem()
     plan = _plan()
     invalid = _labels(problem, plan, valid=jnp.zeros((3,), dtype="bool"))

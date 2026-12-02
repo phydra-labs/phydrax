@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Hashable, Iterable, Sequence
+from collections.abc import Callable, Hashable, Iterable, Sequence
 from typing import Any, cast, SupportsFloat, SupportsIndex, TypeAlias, TypedDict
 
 import equinox as eqx
@@ -37,6 +37,11 @@ from ._spec import (
 
 _Term: TypeAlias = tuple[SupportsIndex, SupportsFloat]
 _Row: TypeAlias = tuple[dict[int, float], float]
+type _BalanceRows = dict[str, list[list[_Term]]]
+type _CapacityLookup = Callable[
+    [Source | Converter | Inventory, str, float, Horizon, int],
+    tuple[float, list[tuple[np.int64, float]], float],
+]
 
 
 class _ProgramData(TypedDict):
@@ -253,6 +258,53 @@ def _lower(
     accounting = chronology.accounting_weight
     keys, slices = information_keys(spec), chronology.slices()
     b = _Builder(scaling)
+    investment_vars = _lower_investment_rows(spec, b, exact)
+
+    def capacity(
+        asset: Source | Converter | Inventory,
+        dimension: str,
+        base: float,
+        h: Horizon,
+        stage: int,
+    ) -> tuple[float, list[tuple[np.int64, float]], float]:
+        fixed, maximum = base, base
+        terms: list[tuple[np.int64, float]] = []
+        for investment in spec.investments:
+            if (
+                investment.asset == asset.name
+                and investment.dimension == dimension
+                and investment.active(h, chronology, stage)
+            ):
+                fixed += investment.existing_capacity
+                maximum += investment.existing_capacity + investment.maximum
+                if investment.maximum:
+                    terms.append((investment_vars[investment.name], -1))
+        return fixed, terms, maximum
+
+    balances, demand_rhs = _lower_point_demand_rows(spec, b, n, weight, keys)
+    emission_terms = _lower_generation_rows(
+        spec, b, n, exact, weight, accounting, keys, slices, balances, capacity
+    )
+    _lower_inventory_rows(spec, b, n, exact, dt, weight, keys, slices, balances, capacity)
+    for point in spec.points:
+        for t in range(n):
+            b.row(
+                f"balance/{point.name}/{t}",
+                balances[point.name][t],
+                demand_rhs[point.name][t],
+                equality=True,
+                scale=scaling.balance,
+            )
+    if spec.policy.emissions_limit is not None:
+        b.row("policy/emissions", emission_terms, spec.policy.emissions_limit)
+    return b.program(), tuple(b.variables), tuple(b.rows), tuple(b.binary)
+
+
+def _lower_investment_rows(
+    spec: EnergySystem, b: _Builder, exact: bool
+) -> dict[str, np.int64]:
+    chronology = spec.chronology
+    scaling = b.scaling
     investment_vars: dict[str, np.int64] = {}
     budget_terms: list[_Term] = []
     for investment in spec.investments:
@@ -301,32 +353,19 @@ def _lower(
     if spec.policy.investment_budget is not None:
         b.row("policy/investment-budget", budget_terms, spec.policy.investment_budget)
 
-    def capacity(
-        asset: Source | Converter | Inventory,
-        dimension: str,
-        base: float,
-        h: Horizon,
-        stage: int,
-    ) -> tuple[float, list[tuple[np.int64, float]], float]:
-        fixed, maximum = base, base
-        terms: list[tuple[np.int64, float]] = []
-        for investment in spec.investments:
-            if (
-                investment.asset == asset.name
-                and investment.dimension == dimension
-                and investment.active(h, chronology, stage)
-            ):
-                fixed += investment.existing_capacity
-                maximum += investment.existing_capacity + investment.maximum
-                if investment.maximum:
-                    terms.append((investment_vars[investment.name], -1))
-        return fixed, terms, maximum
+    return investment_vars
 
-    balances: dict[str, list[list[_Term]]] = {
-        point.name: [[] for _ in range(n)] for point in spec.points
-    }
+
+def _lower_point_demand_rows(
+    spec: EnergySystem,
+    b: _Builder,
+    n: int,
+    weight: npt.NDArray[np.float64],
+    keys: Sequence[Hashable],
+) -> tuple[_BalanceRows, dict[str, npt.NDArray[np.float64]]]:
+    scaling = b.scaling
+    balances: _BalanceRows = {point.name: [[] for _ in range(n)] for point in spec.points}
     demand_rhs = {point.name: np.zeros(n) for point in spec.points}
-    emission_terms: list[_Term] = []
     for point in spec.points:
         spill = b.variable(
             f"spill/{point.name}",
@@ -352,6 +391,24 @@ def _lower(
         for t in range(n):
             balances[demand.point][t].append((unserved[t], 1))
 
+    return balances, demand_rhs
+
+
+def _lower_generation_rows(
+    spec: EnergySystem,
+    b: _Builder,
+    n: int,
+    exact: bool,
+    weight: npt.NDArray[np.float64],
+    accounting: npt.NDArray[np.float64],
+    keys: Sequence[Hashable],
+    slices: dict[str, slice],
+    balances: _BalanceRows,
+    capacity: _CapacityLookup,
+) -> list[_Term]:
+    chronology = spec.chronology
+    scaling = b.scaling
+    emission_terms: list[_Term] = []
     # ``kind`` is "source" exactly for records drawn from ``spec.sources``.
     for asset, kind in [
         *((a, "source") for a in spec.sources),
@@ -400,48 +457,9 @@ def _lower(
                 keys=keys,
             )
         for h in chronology.horizons:
-            region = slices[h.name]
-            for t in range(region.start, region.stop):
-                fixed, terms, maximum = capacity(
-                    asset, "power", asset.capacity, h, h.stage_start + t - region.start
-                )
-                av = availability[t]
-                b.row(
-                    f"capacity/{asset.name}/{t}",
-                    [(flow[t], 1), *((i, v * av) for i, v in terms)],
-                    fixed * av,
-                )
-                if on is not None and start is not None:
-                    b.row(
-                        f"commit-upper/{asset.name}/{t}",
-                        ((flow[t], 1), (on[t], -maximum * av)),
-                    )
-                    b.row(
-                        f"commit-lower/{asset.name}/{t}",
-                        [
-                            (flow[t], -1),
-                            (on[t], maximum * av),
-                            *((i, -v * asset.minimum_fraction * av) for i, v in terms),
-                        ],
-                        (maximum - asset.minimum_fraction * fixed) * av,
-                    )
-                    previous = None if t == region.start else on[t - 1]
-                    previous_on = float(asset.initially_on) if previous is None else 0.0
-                    b.row(
-                        f"startup-lower/{asset.name}/{t}",
-                        [
-                            (on[t], 1),
-                            (start[t], -1),
-                            *([] if previous is None else [(previous, -1)]),
-                        ],
-                        previous_on,
-                    )
-                    b.row(f"startup-on/{asset.name}/{t}", ((start[t], 1), (on[t], -1)))
-                    b.row(
-                        f"startup-off/{asset.name}/{t}",
-                        [(start[t], 1), *([] if previous is None else [(previous, 1)])],
-                        1 - previous_on,
-                    )
+            _lower_generation_horizon_rows(
+                b, asset, h, slices[h.name], availability, flow, on, start, capacity
+            )
         for t in range(n):
             emission_terms.append((flow[t], accounting[t] * emissions[t]))
             if kind == "source":
@@ -452,6 +470,77 @@ def _lower(
                 for t in range(n):
                     balances[port.point][t].append((flow[t], coefficients[t]))
 
+    return emission_terms
+
+
+def _lower_generation_horizon_rows(
+    b: _Builder,
+    asset: Source | Converter,
+    h: Horizon,
+    region: slice,
+    availability: npt.NDArray[np.float64],
+    flow: npt.NDArray[np.int64],
+    on: npt.NDArray[np.int64] | None,
+    start: npt.NDArray[np.int64] | None,
+    capacity: _CapacityLookup,
+) -> None:
+    for t in range(region.start, region.stop):
+        fixed, terms, maximum = capacity(
+            asset, "power", asset.capacity, h, h.stage_start + t - region.start
+        )
+        av = availability[t]
+        b.row(
+            f"capacity/{asset.name}/{t}",
+            [(flow[t], 1), *((i, v * av) for i, v in terms)],
+            fixed * av,
+        )
+        if on is not None and start is not None:
+            b.row(
+                f"commit-upper/{asset.name}/{t}",
+                ((flow[t], 1), (on[t], -maximum * av)),
+            )
+            b.row(
+                f"commit-lower/{asset.name}/{t}",
+                [
+                    (flow[t], -1),
+                    (on[t], maximum * av),
+                    *((i, -v * asset.minimum_fraction * av) for i, v in terms),
+                ],
+                (maximum - asset.minimum_fraction * fixed) * av,
+            )
+            previous = None if t == region.start else on[t - 1]
+            previous_on = float(asset.initially_on) if previous is None else 0.0
+            b.row(
+                f"startup-lower/{asset.name}/{t}",
+                [
+                    (on[t], 1),
+                    (start[t], -1),
+                    *([] if previous is None else [(previous, -1)]),
+                ],
+                previous_on,
+            )
+            b.row(f"startup-on/{asset.name}/{t}", ((start[t], 1), (on[t], -1)))
+            b.row(
+                f"startup-off/{asset.name}/{t}",
+                [(start[t], 1), *([] if previous is None else [(previous, 1)])],
+                1 - previous_on,
+            )
+
+
+def _lower_inventory_rows(
+    spec: EnergySystem,
+    b: _Builder,
+    n: int,
+    exact: bool,
+    dt: npt.NDArray[np.float64],
+    weight: npt.NDArray[np.float64],
+    keys: Sequence[Hashable],
+    slices: dict[str, slice],
+    balances: _BalanceRows,
+    capacity: _CapacityLookup,
+) -> None:
+    chronology = spec.chronology
+    scaling = b.scaling
     for store in spec.inventories:
         throughput = weight * profile(store.throughput_cost, n, "throughput cost")
         charge = b.variable(
@@ -571,18 +660,6 @@ def _lower(
                     equality=True,
                     scale=scaling.dynamics,
                 )
-    for point in spec.points:
-        for t in range(n):
-            b.row(
-                f"balance/{point.name}/{t}",
-                balances[point.name][t],
-                demand_rhs[point.name][t],
-                equality=True,
-                scale=scaling.balance,
-            )
-    if spec.policy.emissions_limit is not None:
-        b.row("policy/emissions", emission_terms, spec.policy.emissions_limit)
-    return b.program(), tuple(b.variables), tuple(b.rows), tuple(b.binary)
 
 
 def compile_energy_system(

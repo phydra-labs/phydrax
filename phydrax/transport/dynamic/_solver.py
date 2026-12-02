@@ -399,23 +399,20 @@ def _ipf_case(
 
 
 def _messages(
-    log_transitions: Array,
-    log_a: Array,
-    log_b: Array,
-    reference_initial: Array,
-    /,
+    log_transitions: Array, log_a: Array, log_b: Array, reference_initial: Array, /
 ) -> tuple[Array, Array]:
-    forward = [_safe_log(reference_initial) + log_a]
-    for step in range(log_transitions.shape[0]):
-        forward.append(
-            jsp.special.logsumexp(forward[-1][:, None] + log_transitions[step], axis=-2)
-        )
-    backward = [log_b]
-    for step in range(log_transitions.shape[0] - 1, -1, -1):
-        backward.append(
-            jsp.special.logsumexp(log_transitions[step] + backward[-1][None, :], axis=-1)
-        )
-    return jnp.stack(forward, axis=0), jnp.stack(backward[::-1], axis=0)
+    def forward(current: Array, transition: Array) -> tuple[Array, Array]:
+        value = jsp.special.logsumexp(current[:, None] + transition, axis=-2)
+        return value, value
+
+    def backward(current: Array, transition: Array) -> tuple[Array, Array]:
+        value = jsp.special.logsumexp(transition + current[None, :], axis=-1)
+        return value, value
+
+    initial = _safe_log(reference_initial) + log_a
+    _, tail = jax.lax.scan(forward, initial, log_transitions)
+    _, prefix = jax.lax.scan(backward, log_b, log_transitions, reverse=True)
+    return jnp.concatenate((initial[None], tail)), jnp.concatenate((prefix, log_b[None]))
 
 
 def _doob_and_marginals(
@@ -423,24 +420,20 @@ def _doob_and_marginals(
 ) -> tuple[Array, Array, Array]:
     log_normalizer = jsp.special.logsumexp(forward[0] + backward[0])
     marginals = jnp.exp(forward + backward - log_normalizer)
-    probabilities = []
-    valid_rows = []
-    for step in range(log_transitions.shape[0]):
-        denominator = backward[step]
+
+    def doob(entry: tuple[Array, Array, Array]) -> tuple[Array, Array]:
+        transition, denominator, successor = entry
         row_valid = jnp.isfinite(denominator)
         log_controlled = (
-            log_transitions[step] + backward[step + 1][None, :] - denominator[:, None]
+            transition
+            + successor[None, :]
+            - jnp.where(row_valid, denominator, 0.0)[:, None]
         )
-        doob = jnp.exp(jnp.where(row_valid[:, None], log_controlled, -jnp.inf))
-        # The reference row is the canonical normalized extension on polar states.
-        extended = jnp.where(row_valid[:, None], doob, jnp.exp(log_transitions[step]))
-        probabilities.append(extended)
-        valid_rows.append(row_valid)
-    return (
-        jnp.stack(probabilities, axis=0),
-        marginals,
-        jnp.stack(valid_rows, axis=0),
-    )
+        controlled = jnp.exp(jnp.where(row_valid[:, None], log_controlled, -jnp.inf))
+        return jnp.where(row_valid[:, None], controlled, jnp.exp(transition)), row_valid
+
+    kernels, valid = jax.lax.map(doob, (log_transitions, backward[:-1], backward[1:]))
+    return kernels, marginals, valid
 
 
 def _solve_bridge(

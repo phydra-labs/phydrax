@@ -94,7 +94,7 @@ def _moved(
     )
 
 
-def test_rigid_joint_laws_scenario_1() -> None:
+def test_law_plans_validate_physics_fingerprints_and_hard_compatibility() -> None:
     _, _, graph = _prepared_mechanism()
     with pytest.raises(ValueError, match="positive semidefinite"):
         CompliantRigidJointLawPlan(
@@ -178,6 +178,9 @@ def test_rigid_joint_laws_scenario_1() -> None:
         hard_fixed.prepare(graph)
     with pytest.raises(ValueError, match="incompatible joint IDs"):
         hard_ball.prepare(graph)
+
+
+def test_damping_is_nonnegative_and_removes_mechanical_power() -> None:
     _, reference, graph = _prepared_mechanism()
     law = DissipativeRigidJointLawPlan(
         # ty: ignore[invalid-argument-type]
@@ -201,6 +204,9 @@ def test_rigid_joint_laws_scenario_1() -> None:
     assert jnp.allclose(mechanical_power, -evaluation.dissipation_rate)
     assert jnp.allclose(evaluation.load.torque[1], -evaluation.load.torque[2])
     assert evaluation.evidence.valid
+
+
+def test_zero_law_is_exact_zero_baseline() -> None:
     _, reference, graph = _prepared_mechanism()
     law = CompliantRigidJointLawPlan(
         jnp.empty((0,), dtype=jnp.int64),
@@ -247,7 +253,7 @@ def test_compliance_energy_gradient_and_equal_opposite_wrench() -> None:
     assert evaluation.evidence.valid
 
 
-def test_rigid_joint_laws_scenario_2() -> None:
+def test_hinge_effort_has_consistent_sign_work_and_unwrapped_state() -> None:
     _, reference, graph = _prepared_mechanism()
     # ty: ignore[invalid-argument-type]
     motor = RigidJointEffortMotorPlan([30], effort_limit=5.0).prepare(graph)
@@ -293,6 +299,9 @@ def test_rigid_joint_laws_scenario_2() -> None:
     compiled = eqx.filter_jit(motor.evaluate)(kinematics, command, state)
     assert jnp.allclose(compiled.load.torque, evaluation.load.torque)
     assert compiled.evidence.valid
+
+
+def test_pd_servo_saturates_and_reports_source_power() -> None:
     _, reference, graph = _prepared_mechanism()
     servo = RigidJointPDServoPlan(
         # ty: ignore[invalid-argument-type]
@@ -310,6 +319,9 @@ def test_rigid_joint_laws_scenario_2() -> None:
     assert jnp.allclose(evaluation.saturation_margin, jnp.asarray([[-8.0]]))
     assert jnp.allclose(evaluation.actuator_source_power, 1.0)
     assert evaluation.evidence.valid
+
+
+def test_chart_and_nonfinite_failures_are_explicit_and_rollback_state() -> None:
     _, reference, graph = _prepared_mechanism()
     # ty: ignore[invalid-argument-type]
     motor = RigidJointEffortMotorPlan([30], effort_limit=2.0).prepare(graph)

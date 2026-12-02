@@ -11,10 +11,10 @@ from enum import StrEnum
 from math import isfinite
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
-import jax.scipy as jsp
 import numpy as np
-from jax import Array
+from jax import Array, core as jax_core
 from jax.typing import ArrayLike
 
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
@@ -26,8 +26,14 @@ from ...linalg import (
     DenseSVD,
     LeastSquaresProblem,
     LinearSolvePolicy,
+    matrix_exponential_action,
+    MatrixFunctionDiagnostics,
+    MatrixFunctionProvenance,
     OperatorProperties,
+    prepare_taylor_exponential_action,
+    PreparedTaylorExponentialAction,
     solve,
+    TaylorExponentialPolicy,
 )
 from ...linalg.eigen import DenseEigh, Eigenproblem, eigensolve, EigenSolvePolicy
 from .._optimization import _require_structure_matches_system
@@ -534,20 +540,29 @@ class ReactionNetworkResult(StrictModule, NonTrainableState):
     positivity_residual: Array
     successful: Array
     plan_id: str = eqx.field(static=True)
+    action_status: Array
+    action_diagnostics: MatrixFunctionDiagnostics
+    action_provenance: MatrixFunctionProvenance
 
 
 class ReactionNetworkPlan(StrictModule, NonTrainableState):
-    generator: Array
+    action: PreparedTaylorExponentialAction
     conservation_tolerance: float = eqx.field(static=True)
     plan_id: str = eqx.field(static=True)
 
     def __init__(
-        self, rate_matrix: ArrayLike, /, *, conservation_tolerance: float = 1.0e-12
+        self,
+        rate_matrix: ArrayLike,
+        /,
+        *,
+        conservation_tolerance: float = 1.0e-12,
+        action_policy: TaylorExponentialPolicy | None = None,
     ) -> None:
         rates_host = np.asarray(rate_matrix)
         tolerance = float(conservation_tolerance)
         if (
             rates_host.ndim != 2
+            or rates_host.shape[0] == 0
             or rates_host.shape[0] != rates_host.shape[1]
             or not np.issubdtype(rates_host.dtype, np.floating)
             or np.any(~np.isfinite(rates_host))
@@ -564,15 +579,30 @@ class ReactionNetworkPlan(StrictModule, NonTrainableState):
         residual = jnp.max(jnp.abs(jnp.sum(generator, axis=0)), initial=0.0)
         if bool(residual > tolerance):
             raise ValueError("Reaction generator does not conserve total population.")
-        self.generator = generator
+        policy = (
+            TaylorExponentialPolicy(error_tolerance=1e-14)
+            if action_policy is None
+            else action_policy
+        )
+        self.action = prepare_taylor_exponential_action(
+            DenseLinearOperator(generator), policy
+        )
         self.conservation_tolerance = tolerance
         self.plan_id = canonical_fingerprint(
             {
                 "kind": "reaction-network-plan",
                 "rate_matrix": array_tree_fingerprint(rates_host),
                 "conservation_tolerance": tolerance.hex(),
+                "action": self.action.plan.plan_id,
             }
         )
+
+    @property
+    def generator(self) -> Array:
+        operator = self.action.operator
+        if not isinstance(operator, DenseLinearOperator):
+            raise RuntimeError("Prepared reaction network lost its dense generator.")
+        return operator.matrix
 
     def propagate(
         self, initial_populations: ArrayLike, times: ArrayLike, /
@@ -582,25 +612,39 @@ class ReactionNetworkPlan(StrictModule, NonTrainableState):
         if (
             initial.shape != (self.generator.shape[0],)
             or times_.ndim != 1
-            or bool(jnp.any(times_ < 0.0))
             or times_.size == 0
-            or bool(jnp.any(~jnp.isfinite(times_)))
-            or bool(jnp.any(~jnp.isfinite(initial)))
-            or bool(jnp.any(initial < 0.0))
-            or bool(jnp.sum(initial) <= 0.0)
         ):
             raise ValueError(
                 "Reaction populations or times do not align with the network."
             )
-        populations = jnp.stack(
-            tuple(jsp.linalg.expm(time * self.generator) @ initial for time in times_)
+        invalid = (
+            jnp.any(~jnp.isfinite(times_) | (times_ < 0.0))
+            | jnp.any(~jnp.isfinite(initial) | (initial < 0.0))
+            | (jnp.sum(initial) <= 0.0)
         )
+        if isinstance(invalid, jax_core.Tracer):
+            initial = eqx.error_if(
+                initial, invalid, "Invalid reaction populations or times."
+            )
+        elif bool(invalid):
+            raise ValueError(
+                "Reaction populations or times do not align with the network."
+            )
+        actions = jax.lax.map(
+            lambda t: matrix_exponential_action(self.action, initial, t), times_
+        )
+        populations = actions.value
+        if not isinstance(populations, Array):
+            raise RuntimeError(
+                "A dense reaction generator must return array populations."
+            )
         conservation = jnp.max(
             jnp.abs(jnp.sum(populations, axis=1) - jnp.sum(initial)), initial=0.0
         )
         positivity = jnp.maximum(0.0, -jnp.min(populations))
         successful = (
             jnp.all(jnp.isfinite(populations))
+            & jnp.all(actions.successful)
             & (conservation <= self.conservation_tolerance)
             & (positivity <= self.conservation_tolerance)
         )
@@ -612,6 +656,9 @@ class ReactionNetworkPlan(StrictModule, NonTrainableState):
             positivity,
             successful,
             self.plan_id,
+            actions.status,
+            actions.diagnostics,
+            actions.provenance,
         )
 
 

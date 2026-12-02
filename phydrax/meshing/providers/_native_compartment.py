@@ -120,10 +120,9 @@ def _source_region_key(
     return matches[0]
 
 
-def _normalize_label_field_source(
+def _admit_label_field_surface(
     result: LabelFieldSurfaceExtractionResult, /
-) -> _LabelFieldPlcNormalization:
-    """Bind accepted surface witnesses to an explicit, lineage-keyed PLC."""
+) -> tuple[MultiRegionSurfaceSeed, MultiRegionSurfaceTopology, np.ndarray, str, str]:
     if not isinstance(result, LabelFieldSurfaceExtractionResult):
         raise TypeError("result must be a LabelFieldSurfaceExtractionResult.")
     seed = result.candidate_seed
@@ -201,6 +200,18 @@ def _normalize_label_field_source(
         raise _label_field_failure(
             "Label-field validation does not certify the retained source positions."
         )
+    return seed, topology, positions, geometry_id, validation.evidence_id
+
+
+def _normalize_label_field_source(
+    result: LabelFieldSurfaceExtractionResult, /
+) -> _LabelFieldPlcNormalization:
+    """Bind accepted surface witnesses to an explicit, lineage-keyed PLC."""
+    seed, topology, positions, geometry_id, validation_id = _admit_label_field_surface(
+        result
+    )
+    lineage = result.lineage
+    evidence = result.evidence
 
     source_keys = seed.vertex_source_keys
     if source_keys is None or len(source_keys) != topology.vertex_count:
@@ -274,7 +285,7 @@ def _normalize_label_field_source(
             "lineage": lineage.lineage_id,
             "topology": topology.topology_id,
             "topology_lineage": topology.lineage_id,
-            "surface_validation": validation.evidence_id,
+            "surface_validation": validation_id,
             "extraction_evidence": evidence.evidence_id,
             "surface_geometry": geometry_id,
             "source_keys": source_keys,

@@ -376,12 +376,11 @@ class QuantileRegressorRecipe(AbstractRecipe):
         prepared = prepare_supervised(
             batch, weight_policy=self.weight_policy, require_real=True
         )
-        if prepared.design.sparse:
+        design = prepared.design.dense
+        if design is None:
             raise TypeError(
                 "dense-qp quantile fitting requires dense features; use fixed-subgradient for SparseFeatures."
             )
-        design = prepared.design.dense
-        assert design is not None
         dtype = jnp.result_type(
             parameter_dtype(prepared), self.quantile, self.l2_strength
         )

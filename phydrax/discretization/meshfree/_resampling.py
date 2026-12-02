@@ -277,7 +277,7 @@ class SurfaceResamplingPolicy(StrictModule):
             index = int(np.argmax(np.asarray(query.distances)[:, 0]))
             return (
                 np.concatenate((x, probe[index : index + 1]), axis=0),
-                np.ones(x.shape[0], dtype=bool),
+                np.ones(x.shape[0], dtype=np.bool_),
                 index,
             )
         if relax is None:
@@ -285,7 +285,7 @@ class SurfaceResamplingPolicy(StrictModule):
         proposed = np.asarray(relax(jnp.asarray(x)), dtype=np.float64)
         if proposed.shape != x.shape:
             raise ValueError("Relaxation must preserve compact geometry shape.")
-        return proposed, np.ones(x.shape[0], dtype=bool), None
+        return proposed, np.ones(x.shape[0], dtype=np.bool_), None
 
 
 __all__ = ["SurfaceQualityEvidence", "SurfaceResamplingPolicy", "SurfaceResamplingResult"]

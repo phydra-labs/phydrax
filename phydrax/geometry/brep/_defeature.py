@@ -500,6 +500,86 @@ def _polynomial_bounds(
     return (fraction_down(lower), fraction_up(upper))
 
 
+type _EntityImages = tuple[tuple[BRepEntityId, BRepEntityId], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _LocalDefeatureLineage:
+    face_images: _EntityImages
+    edge_images: _EntityImages
+    vertex_images: _EntityImages
+    solid_images: _EntityImages
+    created_entity_sources: tuple[tuple[BRepEntityId, tuple[BRepEntityId, ...]], ...]
+    graph: AssociationGraph
+    names: RecipeEntityNames | None
+
+
+def _local_defeature_lineage(
+    model: BRepModel,
+    target: BRepModel,
+    index: int,
+    operation: BRepDefeatureOperation,
+    patch: AbstractSurfacePatch,
+    faces: _Images,
+    edges: _Images,
+    recipe_names: RecipeEntityNames | None,
+) -> _LocalDefeatureLineage:
+    face_images = _entity_images(model, target, "face", dict(faces))
+    edge_images = _entity_images(model, target, "edge", dict(edges))
+    vertex_indices = _vertex_images(model, target, edges)
+    vertex_images = _entity_images(model, target, "vertex", dict(vertex_indices))
+    solid_indices = ((0, 0),)
+    solid_images = _entity_images(model, target, "solid", dict(solid_indices))
+    if operation == "hole":
+        caps, _ = _hole_boundary(model, index)
+        support_faces = (index, *caps)
+    elif operation == "fillet" and isinstance(patch, TorusPatch):
+        plane_face, cylinder_face, *_ = _torus_junction(model, index)
+        support_faces = (index, plane_face, cylinder_face)
+    else:
+        sides, caps, _, _ = _plane_junction(model, index, operation)
+        support_faces = (index, *sides, *caps)
+    support_ids = tuple(
+        dict.fromkeys(model.face_ids[face_index] for face_index in support_faces)
+    )
+    mapped_target_ids = {
+        target_id
+        for pairs in (face_images, edge_images, vertex_images, solid_images)
+        for _, target_id in pairs
+    }
+    created_entity_sources = tuple(
+        (target_id, support_ids)
+        for target_id in (
+            *target.face_ids,
+            *target.edge_ids,
+            *target.vertex_ids,
+            *target.solid_ids,
+        )
+        if target_id not in mapped_target_ids
+    )
+    graph = _association_graph_for_images(
+        model,
+        target,
+        {
+            "solid": dict(solid_indices),
+            "face": dict(faces),
+            "edge": dict(edges),
+            "vertex": dict(vertex_indices),
+        },
+        f"defeature-{operation}",
+    )
+    names = _transport_names(recipe_names, target, faces, edges)
+    return _LocalDefeatureLineage(
+        face_images,
+        edge_images,
+        vertex_images,
+        solid_images,
+        created_entity_sources,
+        graph,
+        names,
+    )
+
+
 @checked
 def brep_defeature(
     model: BRepModel,
@@ -640,51 +720,9 @@ def brep_defeature(
             model=None,
         )
 
-    face_images = _entity_images(model, target, "face", dict(faces))
-    edge_images = _entity_images(model, target, "edge", dict(edges))
-    vertex_indices = _vertex_images(model, target, edges)
-    vertex_images = _entity_images(model, target, "vertex", dict(vertex_indices))
-    solid_indices = ((0, 0),)
-    solid_images = _entity_images(model, target, "solid", dict(solid_indices))
-    if operation_ == "hole":
-        caps, _ = _hole_boundary(model, index)
-        support_faces = (index, *caps)
-    elif operation_ == "fillet" and isinstance(patch, TorusPatch):
-        plane_face, cylinder_face, *_ = _torus_junction(model, index)
-        support_faces = (index, plane_face, cylinder_face)
-    else:
-        sides, caps, _, _ = _plane_junction(model, index, operation_)
-        support_faces = (index, *sides, *caps)
-    support_ids = tuple(
-        dict.fromkeys(model.face_ids[face_index] for face_index in support_faces)
+    lineage = _local_defeature_lineage(
+        model, target, index, operation_, patch, faces, edges, recipe_names
     )
-    mapped_target_ids = {
-        target_id
-        for pairs in (face_images, edge_images, vertex_images, solid_images)
-        for _, target_id in pairs
-    }
-    created_entity_sources = tuple(
-        (target_id, support_ids)
-        for target_id in (
-            *target.face_ids,
-            *target.edge_ids,
-            *target.vertex_ids,
-            *target.solid_ids,
-        )
-        if target_id not in mapped_target_ids
-    )
-    association_graph = _association_graph_for_images(
-        model,
-        target,
-        {
-            "solid": dict(solid_indices),
-            "face": dict(faces),
-            "edge": dict(edges),
-            "vertex": dict(vertex_indices),
-        },
-        f"defeature-{operation_}",
-    )
-    names = _transport_names(recipe_names, target, faces, edges)
     return BRepDefeatureResult(
         status="certified",
         reason="native local extension and certified shape change",
@@ -700,13 +738,13 @@ def brep_defeature(
         intersection_rounding_bounds=rounding,
         g1_angle_bounds=g1[1],
         g1_edges=g1[0],
-        face_images=face_images,
-        edge_images=edge_images,
-        vertex_images=vertex_images,
-        solid_images=solid_images,
-        created_entity_sources=created_entity_sources,
-        association_graph=association_graph,
-        recipe_names=names,
+        face_images=lineage.face_images,
+        edge_images=lineage.edge_images,
+        vertex_images=lineage.vertex_images,
+        solid_images=lineage.solid_images,
+        created_entity_sources=lineage.created_entity_sources,
+        association_graph=lineage.graph,
+        recipe_names=lineage.names,
     )
 
 

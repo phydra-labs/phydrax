@@ -95,7 +95,10 @@ from ...discretization.particle._articulated_bilateral import (
     PreparedBilateralConstraints,
     recover_bilateral_impulses,
 )
-from ...discretization.particle._articulated_mass import PreparedArticulatedMass
+from ...discretization.particle._articulated_mass import (
+    ArticulatedMassProductResult,
+    PreparedArticulatedMass,
+)
 from ...discretization.particle._articulated_multidof_laws import (
     PreparedD6JointLimits,
 )
@@ -114,11 +117,13 @@ from ...discretization.particle._reduced_articulation import (
 from ...discretization.particle._reduced_dynamics import (
     reduced_energy,
     reduced_semi_implicit_velocity_euler_step,
+    ReducedEnergyResult,
     ReducedSemiImplicitVelocityEulerStepPolicy,
     ReducedSemiImplicitVelocityEulerStepResult,
 )
 from ...discretization.particle._rigid_joint_coordinates import (
     LiftedJointCoordinateState,
+    LiftedJointCoordinateUpdate,
     PreparedLiftedJointCoordinates,
 )
 from ...discretization.particle._rigid_joint_laws import (
@@ -1587,6 +1592,86 @@ def _stop_block_layout(
     return stop_capacity, stop_hinge, md_cap, ft_cap, st_cap, width, layout
 
 
+class _FreeArticulatedSegment(NamedTuple):
+    dtype: np.dtype
+    policy: ArticulatedContactStepPolicy
+    articulation: PreparedReducedArticulation
+    principal: Array
+    winding: LiftedJointCoordinateState
+    velocity0: Array
+    start: Array
+    effort: Array
+    diag_aug: Array | None
+    dynamics_q: Array
+    free: ReducedSemiImplicitVelocityEulerStepResult
+    mass: PreparedArticulatedMass
+    free_velocity_raw: Array
+    free_velocity: Array
+    input_ok: Array
+    dynamics_ok: Array
+    bilateral: PreparedBilateralConstraints | None
+    inv_mass_op: AbstractLinearOperator
+    arm_diag: Array
+    imp_damp_diag: Array
+    energy0: ReducedEnergyResult
+    energy_free: ReducedEnergyResult
+    half: Array
+    e0_tot: Array
+    ef_kin: Array
+    ef_tot: Array
+    free_work: Array
+    predictor_defect: Array
+    allowed_defect: Array
+    free_energy_ok: Array
+    certificate: ContactCertificatePolicy
+    block_tolerance: Array
+    free_end: Array
+    free_advance: LiftedJointCoordinateUpdate
+
+
+class _ArticulatedSegmentResponse(NamedTuple):
+    velocity1: Array
+    impulse: Array
+    route_epoch: ContactCandidateEpoch | None
+    coverage_epoch: ContactCandidateEpoch | None
+    path: AdmissiblePathEvidence | None
+    root: ArticulatedContactRootEvidence
+    segment_peak_watermarks: ContactCapacityWatermarks | None
+    segment_cone_iters: Array
+    bypass: Array
+    search_ok: Array
+    narrow_ok: Array
+    initially_inadmissible: Array
+    invalid_geometry: Array
+    stop_initial_ok: Array
+
+
+class _ArticulatedSegmentEndpoint(NamedTuple):
+    end: Array
+    advance: LiftedJointCoordinateUpdate
+    end_principal: Array
+    rows: ArticulatedRouteGeometry | None
+    branch: Array
+    margin: Array
+    physical: Array
+    law: Array
+    keys: Array
+    block_valid: Array
+    gaps: Array
+    cone_ok: Array
+    cone_certificate: ContactConeCertificate | None
+    response_certificate: ContactConeCertificate | None
+    bilateral_work: Array
+    correction: Array
+    mass_correction: ArticulatedMassProductResult
+    momentum_energy: Array
+    mass_actions_ok: Array
+    momentum_ok: Array
+    gaps_ok: Array
+    stop_path_gap: Array
+    path_ok: Array
+
+
 class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
     """Prepared native articulated contact/limit step of one robot model.
 
@@ -1800,12 +1885,49 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             )
         )
         self.catalogue_id = contact.catalogue_id
+        self.step_id = self._step_identity(
+            articulation, coordinates, geometry, contact.contact_free_geometry
+        )
+        self.program_id = canonical_fingerprint(
+            {"kind": "articulated-contact-step-program", "step": self.step_id}
+        )
+
+    def _step_identity(
+        self,
+        articulation: PreparedReducedArticulation,
+        coordinates: PreparedLiftedJointCoordinates,
+        geometry: ArticulatedCollisionGeometry | None,
+        contact_free_geometry: str | None,
+        /,
+    ) -> str:
+        search = self.search
+        stops = self.stops
+        motors = self.motors
+        damping = self.damping
+        policy = self.policy
+        layout = self.layout
+        mode = self.actuation_mode
+        history = self.history_capacity
+        armature = self.armature
+        drives = self.drives
+        joint_friction = self.joint_friction
+        velocity_limits = self.velocity_limits
+        loop_graph = self.loop_graph
+        mimics = self.mimics
+        bilateral_policy = self.bilateral_policy
+        multidof_limits = self.multidof_limits
+        fixed_tendons = self.fixed_tendons
+        spatial_tendons = self.spatial_tendons
+        use_sparse_mass = self.use_sparse_mass
+        enable_torsional_friction = self.enable_torsional_friction
+        min_r_tors = self.min_torsional_patch_radius
+        r_patch = self.torsional_patch_radius
         step_payload: dict[str, Any] = {
             "kind": "prepared-articulated-contact-step",
             "articulation": articulation.prepared_id,
             "coordinates": coordinates.prepared_id,
             "geometry": None if geometry is None else geometry.geometry_id,
-            "contact_free_geometry": contact.contact_free_geometry,
+            "contact_free_geometry": contact_free_geometry,
             "search": None if search is None else search.plan_id,
             "stops": None if stops is None else stops.prepared_id,
             "motors": None if motors is None else motors.prepared_id,
@@ -1879,10 +2001,7 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
                     }
                 )
             step_payload["extended_laws"] = ext_payload
-        self.step_id = canonical_fingerprint(step_payload)
-        self.program_id = canonical_fingerprint(
-            {"kind": "articulated-contact-step-program", "step": self.step_id}
-        )
+        return canonical_fingerprint(step_payload)
 
     # ------------------------------------------------------------------ owners
 
@@ -3185,18 +3304,45 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         material_revision: Array,
         /,
     ) -> tuple[ArticulatedContactSource, ArticulatedContactSegmentEvidence]:
-        """Attempt one segment from a provisional source; return target and evidence.
+        """Advance a candidate, recertify its endpoint, and publish atomically."""
+        predictor = self._predict_free_segment(
+            source, step_size, fraction, actuation, gravity
+        )
+        selected = self._select_segment_response(
+            source, step_size, geometry_revision, material_revision, predictor
+        )
+        endpoint = self._recertify_segment_endpoint(
+            step_size, fraction, predictor, selected
+        )
+        ledger, contact_work_ok, energy_ok, identity_residual = (
+            self._segment_energy_evidence(
+                step_size, fraction, gravity, predictor, selected, endpoint
+            )
+        )
+        return self._publish_segment(
+            source,
+            step_size,
+            fraction,
+            geometry_revision,
+            material_revision,
+            predictor,
+            selected,
+            endpoint,
+            ledger,
+            contact_work_ok,
+            energy_ok,
+            identity_residual,
+        )
 
-        Deliberately straight-line: the stages (native predictor, exact
-        contact-free attempt, coupled root, endpoint recertification, energy
-        ledger, manifold history, first-failure status, evidence record) share
-        one set of segment locals, and the evidence record must report exactly
-        the values each certificate used. The physical acceptance order is the
-        ``_first_failure`` table near the end; extracting stages would require
-        passing those intermediate arrays back and forth and would hide that
-        one-to-one correspondence between certificates and evidence fields.
-        """
-
+    def _predict_free_segment(
+        self,
+        source: ArticulatedContactSource,
+        step_size: Array,
+        fraction: Array,
+        actuation: Array,
+        gravity: Array,
+        /,
+    ) -> _FreeArticulatedSegment:
         dtype = self.dtype
         policy = self.policy
         articulation = self.articulation
@@ -3328,9 +3474,65 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         free_advance = self.coordinates.advance(
             principal, winding, free_velocity, step_size
         )
+        return _FreeArticulatedSegment(
+            dtype,
+            policy,
+            articulation,
+            principal,
+            winding,
+            velocity0,
+            start,
+            effort,
+            diag_aug,
+            dynamics_q,
+            free,
+            mass,
+            free_velocity_raw,
+            free_velocity,
+            input_ok,
+            dynamics_ok,
+            bilateral,
+            inv_mass_op,
+            arm_diag,
+            imp_damp_diag,
+            energy0,
+            energy_free,
+            half,
+            e0_tot,
+            ef_kin,
+            ef_tot,
+            free_work,
+            predictor_defect,
+            allowed_defect,
+            free_energy_ok,
+            certificate,
+            block_tolerance,
+            free_end,
+            free_advance,
+        )
 
-        # Exact contact-free attempt on the native smooth trajectory.
-        stops_end = self.contact_capacity + self.stop_capacity
+    def _select_segment_response(
+        self,
+        source: ArticulatedContactSource,
+        step_size: Array,
+        geometry_revision: Array,
+        material_revision: Array,
+        predictor: _FreeArticulatedSegment,
+        /,
+    ) -> _ArticulatedSegmentResponse:
+        dtype = predictor.dtype
+        policy = predictor.policy
+        start = predictor.start
+        mass = predictor.mass
+        free_velocity = predictor.free_velocity
+        input_ok = predictor.input_ok
+        dynamics_ok = predictor.dynamics_ok
+        inv_mass_op = predictor.inv_mass_op
+        free_energy_ok = predictor.free_energy_ok
+        certificate = predictor.certificate
+        block_tolerance = predictor.block_tolerance
+        free_end = predictor.free_end
+        free_advance = predictor.free_advance
         zero_impulse = jnp.zeros((self.block_count, self.block_width), dtype=dtype)
         (
             free_epoch,
@@ -3484,8 +3686,52 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
                 segment_peak_watermarks,
                 segment_cone_iters,
             ) = bypass_branch(None)
+        return _ArticulatedSegmentResponse(
+            velocity1,
+            impulse,
+            route_epoch,
+            coverage_epoch,
+            path,
+            root,
+            segment_peak_watermarks,
+            segment_cone_iters,
+            bypass,
+            search_ok,
+            narrow_ok,
+            initially_inadmissible,
+            invalid_geometry,
+            stop_initial_ok,
+        )
 
-        # Independent recertification of the actual endpoint and trajectory.
+    def _recertify_segment_endpoint(
+        self,
+        step_size: Array,
+        fraction: Array,
+        predictor: _FreeArticulatedSegment,
+        selected: _ArticulatedSegmentResponse,
+        /,
+    ) -> _ArticulatedSegmentEndpoint:
+        stops_end = self.contact_capacity + self.stop_capacity
+        dtype = predictor.dtype
+        policy = predictor.policy
+        articulation = predictor.articulation
+        principal = predictor.principal
+        winding = predictor.winding
+        start = predictor.start
+        diag_aug = predictor.diag_aug
+        dynamics_q = predictor.dynamics_q
+        mass = predictor.mass
+        free_velocity_raw = predictor.free_velocity_raw
+        free_velocity = predictor.free_velocity
+        bilateral = predictor.bilateral
+        inv_mass_op = predictor.inv_mass_op
+        half = predictor.half
+        certificate = predictor.certificate
+        block_tolerance = predictor.block_tolerance
+        velocity1 = selected.velocity1
+        impulse = selected.impulse
+        route_epoch = selected.route_epoch
+        path = selected.path
         end = self._advance_lifted(start, velocity1, step_size)
         advance = self.coordinates.advance(principal, winding, velocity1, step_size)
         end_principal = advance.configuration
@@ -3584,8 +3830,72 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
                 jnp.where(self.stops.row_valid, path_gaps, jnp.inf), initial=jnp.inf
             )
         path_ok = stop_path_ok & (jnp.asarray(True) if path is None else path.successful)
+        return _ArticulatedSegmentEndpoint(
+            end,
+            advance,
+            end_principal,
+            rows,
+            branch,
+            margin,
+            physical,
+            law,
+            keys,
+            block_valid,
+            gaps,
+            cone_ok,
+            cone_certificate,
+            response_certificate,
+            bilateral_work,
+            correction,
+            mass_correction,
+            momentum_energy,
+            mass_actions_ok,
+            momentum_ok,
+            gaps_ok,
+            stop_path_gap,
+            path_ok,
+        )
 
-        # Mechanical-energy ledger (plan section 3.4) with native energy owners.
+    def _segment_energy_evidence(
+        self,
+        step_size: Array,
+        fraction: Array,
+        gravity: Array,
+        predictor: _FreeArticulatedSegment,
+        selected: _ArticulatedSegmentResponse,
+        endpoint: _ArticulatedSegmentEndpoint,
+        /,
+    ) -> tuple[ArticulatedContactEnergyLedger, Array, Array, Array]:
+        dtype = predictor.dtype
+        policy = predictor.policy
+        articulation = predictor.articulation
+        velocity0 = predictor.velocity0
+        effort = predictor.effort
+        diag_aug = predictor.diag_aug
+        dynamics_q = predictor.dynamics_q
+        free = predictor.free
+        mass = predictor.mass
+        free_velocity_raw = predictor.free_velocity_raw
+        arm_diag = predictor.arm_diag
+        imp_damp_diag = predictor.imp_damp_diag
+        energy0 = predictor.energy0
+        energy_free = predictor.energy_free
+        half = predictor.half
+        e0_tot = predictor.e0_tot
+        ef_kin = predictor.ef_kin
+        ef_tot = predictor.ef_tot
+        free_work = predictor.free_work
+        predictor_defect = predictor.predictor_defect
+        allowed_defect = predictor.allowed_defect
+        velocity1 = selected.velocity1
+        impulse = selected.impulse
+        bypass = selected.bypass
+        end_principal = endpoint.end_principal
+        physical = endpoint.physical
+        cone_certificate = endpoint.cone_certificate
+        bilateral_work = endpoint.bilateral_work
+        correction = endpoint.correction
+        mass_correction = endpoint.mass_correction
         energy1 = reduced_energy(articulation, end_principal, velocity1, gravity)
         arm_e1 = half * jnp.sum(arm_diag * velocity1 * velocity1)
         e1_kin = energy1.kinetic + arm_e1
@@ -3693,8 +4003,33 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             discretization,
             roundoff,
         )
+        return ledger, contact_work_ok, energy_ok, identity_residual
 
-        # Mechanical history: observe the accepted endpoint, record responses.
+    def _publish_segment(
+        self,
+        source: ArticulatedContactSource,
+        step_size: Array,
+        fraction: Array,
+        geometry_revision: Array,
+        material_revision: Array,
+        predictor: _FreeArticulatedSegment,
+        selected: _ArticulatedSegmentResponse,
+        endpoint: _ArticulatedSegmentEndpoint,
+        ledger: ArticulatedContactEnergyLedger,
+        contact_work_ok: Array,
+        energy_ok: Array,
+        identity_residual: Array,
+        /,
+    ) -> tuple[ArticulatedContactSource, ArticulatedContactSegmentEvidence]:
+        dtype = predictor.dtype
+        policy = predictor.policy
+        velocity1 = selected.velocity1
+        impulse = selected.impulse
+        root = selected.root
+        advance = endpoint.advance
+        rows = endpoint.rows
+        block_valid = endpoint.block_valid
+        cone_certificate = endpoint.cone_certificate
         contacts = self.contact_capacity
         (
             target_history,
@@ -3706,10 +4041,10 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         ) = self._segment_update_history(
             source,
             rows,
-            end,
+            endpoint.end,
             impulse,
-            branch,
-            physical,
+            endpoint.branch,
+            endpoint.physical,
             step_size,
             geometry_revision,
             material_revision,
@@ -3719,63 +4054,76 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         finite = (
             jnp.all(jnp.isfinite(velocity1))
             & jnp.all(jnp.isfinite(impulse))
-            & jnp.all(jnp.isfinite(end))
+            & jnp.all(jnp.isfinite(endpoint.end))
             & jnp.isfinite(identity_residual)
         )
         route_feature_ok = jnp.asarray(True)
         if rows is not None:
             route_feature_ok = ~jnp.any(rows.failed) & rows.finite
         search_final_ok = root.search_successful & (
-            jnp.asarray(True) if coverage_epoch is None else coverage_epoch.successful
+            jnp.asarray(True)
+            if selected.coverage_epoch is None
+            else selected.coverage_epoch.successful
         )
         root_attempted = root.attempted
         root_ok = ~root_attempted | (root.status == int(NonlinearStatus.SUCCESS))
         status = _first_failure(
             (
-                (input_ok, ArticulatedContactStepStatus.INVALID_INPUT),
-                (dynamics_ok, ArticulatedContactStepStatus.FREE_DYNAMICS_FAILED),
+                (predictor.input_ok, ArticulatedContactStepStatus.INVALID_INPUT),
                 (
-                    search_ok & search_final_ok,
+                    predictor.dynamics_ok,
+                    ArticulatedContactStepStatus.FREE_DYNAMICS_FAILED,
+                ),
+                (
+                    selected.search_ok & search_final_ok,
                     ArticulatedContactStepStatus.SEARCH_INCOMPLETE,
                 ),
                 (
-                    narrow_ok & root.narrow_phase_successful,
+                    selected.narrow_ok & root.narrow_phase_successful,
                     ArticulatedContactStepStatus.NARROW_PHASE_FAILED,
                 ),
                 (
-                    ~initially_inadmissible & stop_initial_ok,
+                    ~selected.initially_inadmissible & selected.stop_initial_ok,
                     ArticulatedContactStepStatus.INITIALLY_INADMISSIBLE,
                 ),
-                (~invalid_geometry, ArticulatedContactStepStatus.INVALID_GEOMETRY),
+                (
+                    ~selected.invalid_geometry,
+                    ArticulatedContactStepStatus.INVALID_GEOMETRY,
+                ),
                 (
                     advance.within_range,
                     ArticulatedContactStepStatus.WINDING_RANGE_EXCEEDED,
                 ),
                 (history_ok, ArticulatedContactStepStatus.HISTORY_FAILED),
-                (mass_actions_ok, ArticulatedContactStepStatus.MASS_RESPONSE_FAILED),
+                (
+                    endpoint.mass_actions_ok,
+                    ArticulatedContactStepStatus.MASS_RESPONSE_FAILED,
+                ),
                 (root_ok, ArticulatedContactStepStatus.ROOT_NOT_CONVERGED),
                 (
                     root.routes_stable,
                     ArticulatedContactStepStatus.ROUTE_REBUILD_EXHAUSTED,
                 ),
                 (
-                    path_ok & route_feature_ok,
+                    endpoint.path_ok & route_feature_ok,
                     ArticulatedContactStepStatus.PATH_NOT_ADMISSIBLE,
                 ),
-                (cone_ok, ArticulatedContactStepStatus.CONE_FAILED),
+                (endpoint.cone_ok, ArticulatedContactStepStatus.CONE_FAILED),
                 (
-                    momentum_ok & advance.successful,
+                    endpoint.momentum_ok & advance.successful,
                     ArticulatedContactStepStatus.MOMENTUM_INVALID,
                 ),
-                (gaps_ok, ArticulatedContactStepStatus.GAP_INVALID),
+                (endpoint.gaps_ok, ArticulatedContactStepStatus.GAP_INVALID),
                 (contact_work_ok, ArticulatedContactStepStatus.CONTACT_WORK_INVALID),
                 (energy_ok & finite, ArticulatedContactStepStatus.ENERGY_INVALID),
             )
         )
         successful = status == int(ArticulatedContactStepStatus.SUCCESS)
-        block_margin = jnp.min(jnp.where(block_valid, margin, jnp.inf), initial=jnp.inf)
+        block_margin = jnp.min(
+            jnp.where(block_valid, endpoint.margin, jnp.inf), initial=jnp.inf
+        )
         branch_qualified = jnp.all(
-            ~block_valid | (branch != int(ContactConeBranch.UNCLASSIFIED))
+            ~block_valid | (endpoint.branch != int(ContactConeBranch.UNCLASSIFIED))
         ) & (block_margin > policy.derivative_margin_factor)
         feature_qualified = (
             jnp.asarray(True)
@@ -3796,7 +4144,7 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         )
         active = block_valid & (impulse[:, 0] > impulse_tolerance)
         target = ArticulatedContactSource(
-            end_principal,
+            endpoint.end_principal,
             advance.candidate_state.winding,
             velocity1,
             target_history,
@@ -3807,32 +4155,32 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         evidence = ArticulatedContactSegmentEvidence(
             step_size,
             fraction,
-            bypass,
-            free.status,
-            free_energy_ok,
-            mass.status,
+            selected.bypass,
+            predictor.free.status,
+            predictor.free_energy_ok,
+            predictor.mass.status,
             root,
-            route_epoch,
-            coverage_epoch,
-            path,
-            stop_path_gap,
+            selected.route_epoch,
+            selected.coverage_epoch,
+            selected.path,
+            endpoint.stop_path_gap,
             advance.winding_increment,
             advance.lift_residual,
-            keys,
+            endpoint.keys,
             block_valid,
             impulse,
-            branch,
-            margin,
+            endpoint.branch,
+            endpoint.margin,
             activation,
-            gaps,
-            physical,
-            law,
+            endpoint.gaps,
+            endpoint.physical,
+            endpoint.law,
             cone_certificate,
-            response_certificate,
-            momentum_energy,
-            momentum_ok,
-            gaps_ok,
-            cone_ok,
+            endpoint.response_certificate,
+            endpoint.momentum_energy,
+            endpoint.momentum_ok,
+            endpoint.gaps_ok,
+            endpoint.cone_ok,
             contact_work_ok,
             energy_ok,
             history_ok,
@@ -3845,8 +4193,8 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             ~successful & _retryable(status),
             successful,
             status,
-            segment_peak_watermarks,
-            segment_cone_iters,
+            selected.segment_peak_watermarks,
+            selected.segment_cone_iters,
         )
         return accepted_target, evidence
 

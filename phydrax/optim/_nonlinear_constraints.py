@@ -32,7 +32,7 @@ from ..linalg import (
 )
 from ._bounds import ProjectedLBFGS
 from ._iterative._base import AbstractMinimizationMethod
-from ._iterative._globalization import armijo_backtracking, ArmijoLineSearch
+from ._iterative._globalization import armijo_backtracking, ArmijoLineSearch, ArmijoResult
 from ._iterative._types import (
     ConstrainedOptimalityCertificate,
     MinimizationProblem,
@@ -1634,524 +1634,166 @@ class _SQPState(StrictModule):
     initial_optimality: Array
 
 
-def _solve_sqp(
+def _sqp_qp_trial(
     method: SQP,
-    problem: MinimizationProblem,
-    initial_parameters: PyTree[Any],
+    state: _SQPState,
+    flat_parameters: Array,
+    gradient: Array,
+    equality: Array,
+    inequality: Array,
+    equality_jacobian: Array,
+    inequality_jacobian: Array,
     /,
-    *,
-    termination: OptimizationTermination,
-    args: Any,
-) -> MinimizationResult:
-    if not problem.constraints and problem.bounds is None:
-        raise ValueError("SQP requires nonlinear constraints or parameter bounds.")
-    parameters = initial_parameters
-    if problem.bounds is not None:
-        parameters = problem.bounds.project(parameters)
-    initial_status = jnp.where(
-        _tree_allfinite(parameters),
-        int(OptimizationStatus.ITERATING),
-        int(OptimizationStatus.NONFINITE_INPUT),
-    ).astype(jnp.int32)
-    layout = _constraint_layout(problem, parameters, args)
-    flat_parameters, _ = ravel_pytree(parameters)
-    dimension = flat_parameters.size
-    if dimension > method.max_dense_dimension:
-        raise ValueError(
-            f"SQP has {dimension} variables, exceeding max_dense_dimension={method.max_dense_dimension}."
-        )
-    integer_zero = jnp.asarray(0, dtype=jnp.int32)
-    scalar_zero = jnp.asarray(0.0, dtype=flat_parameters.dtype)
-    inequality_count = layout.lower_indices.size + layout.upper_indices.size
-    initial_state = _SQPState(
-        iteration=integer_zero,
-        iterations=integer_zero,
-        parameters=parameters,
-        status=initial_status,
-        hessian=method.hessian_scale * jnp.eye(dimension, dtype=flat_parameters.dtype),
-        equality_multipliers=jnp.zeros(
-            (layout.equality_indices.size,),
-            dtype=flat_parameters.dtype,
+) -> tuple[Array, Array, Array, Array, Array]:
+    qp = QuadraticProgram(
+        state.hessian,
+        gradient,
+        equality_matrix=equality_jacobian,
+        equality_rhs=-equality,
+        inequality_matrix=inequality_jacobian,
+        inequality_rhs=-inequality,
+    )
+    qp_result = solve_quadratic_program(
+        qp,
+        policy=ConvexSolvePolicy(
+            DensePrimalDualQP(max_kkt_dimension=method.max_dense_dimension),
+            termination=ConvexTermination(
+                absolute=method.qp_tolerance,
+                maximum_steps=method.qp_maximum_steps,
+            ),
+            regularization=method.qp_regularization,
         ),
-        inequality_multipliers=jnp.zeros(
-            (inequality_count,),
-            dtype=flat_parameters.dtype,
+    )
+    qp_success = (
+        (qp_result.status == int(ConvexProgramStatus.OPTIMAL))
+        & qp_result.valid
+        & jnp.all(jnp.isfinite(qp_result.primal))
+    )
+    equality_trial_multipliers = jnp.where(
+        qp_success,
+        qp_result.equality_dual,
+        state.equality_multipliers,
+    )
+    inequality_trial_multipliers = jnp.where(
+        qp_success,
+        qp_result.inequality_dual,
+        state.inequality_multipliers,
+    )
+    multiplier_scale = jnp.maximum(
+        jnp.max(
+            jnp.abs(qp_result.equality_dual),
+            initial=0.0,
         ),
-        merit_penalty=jnp.asarray(
-            method.merit_penalty,
-            dtype=flat_parameters.dtype,
+        jnp.max(
+            qp_result.inequality_dual,
+            initial=0.0,
         ),
-        filter_objectives=jnp.full(
-            (termination.maximum_steps + 1,),
-            jnp.inf,
-            dtype=flat_parameters.dtype,
-        ),
-        filter_violations=jnp.full(
-            (termination.maximum_steps + 1,),
-            jnp.inf,
-            dtype=flat_parameters.dtype,
-        ),
-        filter_size=integer_zero,
-        objective_evaluations=integer_zero,
-        gradient_evaluations=integer_zero,
-        constraint_evaluations=jnp.asarray(
-            len(problem.constraints),
-            dtype=jnp.int32,
-        ),
-        accepted_steps=integer_zero,
-        rejected_steps=integer_zero,
-        globalization_evaluations=integer_zero,
-        direction_fallbacks=integer_zero,
-        final_step_norm=scalar_zero,
-        accepted_rate=scalar_zero,
-        initial_optimality=jnp.asarray(jnp.nan, dtype=flat_parameters.dtype),
+    )
+    merit_penalty = jnp.where(
+        qp_success,
+        jnp.maximum(state.merit_penalty, 1.0 + multiplier_scale),
+        state.merit_penalty,
+    )
+    qp_direction = jnp.where(
+        qp_success,
+        qp_result.primal,
+        jnp.zeros_like(flat_parameters),
+    )
+    return (
+        qp_success,
+        equality_trial_multipliers,
+        inequality_trial_multipliers,
+        merit_penalty,
+        qp_direction,
     )
 
-    def condition(state: _SQPState) -> Array:
-        within_evaluations = (
-            jnp.asarray(True)
-            if termination.maximum_evaluations is None
-            else state.objective_evaluations < termination.maximum_evaluations
-        )
-        return (
-            (state.status == int(OptimizationStatus.ITERATING))
-            & (state.iteration < termination.maximum_steps)
-            & within_evaluations
-        )
 
-    def body(state: _SQPState) -> _SQPState:
-        (
-            flat_parameters,
-            unravel,
-            value,
-            gradient,
-            equality,
-            inequality,
-            equality_jacobian,
-            inequality_jacobian,
-        ) = _derivatives(problem, layout, state.parameters, args)
-        objective_evaluations = state.objective_evaluations + 1
-        gradient_evaluations = state.gradient_evaluations + 1
-        constraint_evaluations = state.constraint_evaluations + 2 * len(
-            problem.constraints
-        )
-        _, _, _, optimality = _kkt_metrics(
+def _sqp_accepted_curvature(
+    method: SQP,
+    problem: MinimizationProblem,
+    layout: _ConstraintLayout,
+    state: _SQPState,
+    search: ArmijoResult | _FilterSearchResult,
+    candidate_parameters: PyTree[Any],
+    candidate_flat: Array,
+    flat_parameters: Array,
+    lagrangian_gradients: tuple[Array, Array],
+    multipliers: tuple[Array, Array],
+    termination: OptimizationTermination,
+    final_step_norm: Array,
+    args: Any,
+    /,
+) -> tuple[Array, Array, Array, Array, Array]:
+    previous_lagrangian_gradient, next_lagrangian_gradient = lagrangian_gradients
+    equality_multipliers, inequality_multipliers = multipliers
+    step_coordinates = candidate_flat - flat_parameters
+    gradient_change = next_lagrangian_gradient - previous_lagrangian_gradient
+    if method.hessian_update == "exact":
+        hessian = _exact_lagrangian_hessian(
             problem,
-            state.parameters,
-            unravel,
-            gradient,
-            equality,
-            inequality,
-            equality_jacobian,
-            inequality_jacobian,
-            state.equality_multipliers,
-            state.inequality_multipliers,
+            layout,
+            candidate_parameters,
+            equality_multipliers,
+            inequality_multipliers,
+            args,
         )
-        initial_optimality = jnp.where(
-            state.iteration == 0,
-            optimality,
-            state.initial_optimality,
+    elif method.hessian_update == "sr1":
+        hessian = _sr1_update(
+            state.hessian,
+            step_coordinates,
+            gradient_change,
         )
-        finite_model = (
-            jnp.isfinite(value)
-            & jnp.isfinite(optimality)
-            & jnp.all(jnp.isfinite(gradient))
+    else:
+        hessian = _bfgs_update(
+            state.hessian,
+            step_coordinates,
+            gradient_change,
         )
-        converged = optimality <= termination.optimality_threshold(initial_optimality)
-
-        def finish_model(_: None) -> _SQPState:
-            return _SQPState(
-                iteration=state.iteration,
-                iterations=state.iterations,
-                parameters=state.parameters,
-                status=jnp.where(
-                    finite_model,
-                    int(OptimizationStatus.SUCCESS),
-                    int(OptimizationStatus.NONFINITE_EVALUATION),
-                ).astype(jnp.int32),
-                hessian=state.hessian,
-                equality_multipliers=state.equality_multipliers,
-                inequality_multipliers=state.inequality_multipliers,
-                merit_penalty=state.merit_penalty,
-                filter_objectives=state.filter_objectives,
-                filter_violations=state.filter_violations,
-                filter_size=state.filter_size,
-                objective_evaluations=objective_evaluations,
-                gradient_evaluations=gradient_evaluations,
-                constraint_evaluations=constraint_evaluations,
-                accepted_steps=state.accepted_steps,
-                rejected_steps=(state.rejected_steps + (~finite_model).astype(jnp.int32)),
-                globalization_evaluations=state.globalization_evaluations,
-                direction_fallbacks=state.direction_fallbacks,
-                final_step_norm=state.final_step_norm,
-                accepted_rate=state.accepted_rate,
-                initial_optimality=initial_optimality,
+    stagnated = final_step_norm <= termination.step_threshold(
+        jnp.linalg.norm(candidate_flat)
+    )
+    if method.filter_globalization is None:
+        accepted_filter_objectives = state.filter_objectives
+        accepted_filter_violations = state.filter_violations
+        accepted_filter_size = state.filter_size
+    else:
+        # The filter branch above produced this search result.
+        if not (isinstance(search, _FilterSearchResult)):
+            raise RuntimeError(
+                "Internal invariant failed: isinstance(search, _FilterSearchResult)."
             )
-
-        def take_step(_operand: None) -> _SQPState:
-            qp = QuadraticProgram(
-                state.hessian,
-                gradient,
-                equality_matrix=equality_jacobian,
-                equality_rhs=-equality,
-                inequality_matrix=inequality_jacobian,
-                inequality_rhs=-inequality,
-            )
-            qp_result = solve_quadratic_program(
-                qp,
-                policy=ConvexSolvePolicy(
-                    DensePrimalDualQP(max_kkt_dimension=method.max_dense_dimension),
-                    termination=ConvexTermination(
-                        absolute=method.qp_tolerance,
-                        maximum_steps=method.qp_maximum_steps,
-                    ),
-                    regularization=method.qp_regularization,
-                ),
-            )
-            qp_success = (
-                (qp_result.status == int(ConvexProgramStatus.OPTIMAL))
-                & qp_result.valid
-                & jnp.all(jnp.isfinite(qp_result.primal))
-            )
-            equality_trial_multipliers = jnp.where(
-                qp_success,
-                qp_result.equality_dual,
-                state.equality_multipliers,
-            )
-            inequality_trial_multipliers = jnp.where(
-                qp_success,
-                qp_result.inequality_dual,
-                state.inequality_multipliers,
-            )
-            multiplier_scale = jnp.maximum(
-                jnp.max(
-                    jnp.abs(qp_result.equality_dual),
-                    initial=0.0,
-                ),
-                jnp.max(
-                    qp_result.inequality_dual,
-                    initial=0.0,
-                ),
-            )
-            merit_penalty = jnp.where(
-                qp_success,
-                jnp.maximum(state.merit_penalty, 1.0 + multiplier_scale),
-                state.merit_penalty,
-            )
-            qp_direction = jnp.where(
-                qp_success,
-                qp_result.primal,
-                jnp.zeros_like(flat_parameters),
-            )
-
-            def merit(candidate: Array) -> Array:
-                candidate_parameters = unravel(candidate)
-                candidate_value = problem.value(candidate_parameters, args)[0]
-                candidate_equality, candidate_inequality = _canonical_constraints(
-                    problem,
-                    layout,
-                    candidate_parameters,
-                    args,
-                )
-                return candidate_value + merit_penalty * _constraint_l1(
-                    candidate_equality,
-                    candidate_inequality,
-                )
-
-            merit_value, merit_gradient = jax.value_and_grad(merit)(flat_parameters)
-            next_objective_evaluations = objective_evaluations + 1
-            next_gradient_evaluations = gradient_evaluations + 1
-            next_constraint_evaluations = constraint_evaluations + len(
-                problem.constraints
-            )
-            qp_directional = jnp.vdot(merit_gradient, qp_direction).real
-            if method.filter_globalization is None:
-                qp_direction_usable = (
-                    qp_success
-                    & jnp.all(jnp.isfinite(qp_direction))
-                    & jnp.isfinite(qp_directional)
-                    & (qp_directional < 0.0)
-                )
-            else:
-                qp_direction_usable = (
-                    qp_success
-                    & jnp.all(jnp.isfinite(qp_direction))
-                    & jnp.isfinite(qp_directional)
-                )
-            fallback_direction = -merit_gradient
-            if problem.bounds is not None:
-                projected = problem.bounds.project(
-                    unravel(flat_parameters + fallback_direction)
-                )
-                projected_flat, _ = ravel_pytree(projected)
-                fallback_direction = projected_flat - flat_parameters
-            direction = jnp.where(
-                qp_direction_usable,
-                qp_direction,
-                fallback_direction,
-            )
-            directional = jnp.vdot(merit_gradient, direction).real
-            direction_fallbacks = state.direction_fallbacks + (
-                ~qp_direction_usable
-            ).astype(jnp.int32)
-            usable_direction = (
-                jnp.isfinite(merit_value)
-                & jnp.all(jnp.isfinite(merit_gradient))
-                & jnp.all(jnp.isfinite(direction))
-                & jnp.isfinite(directional)
-                & (
-                    (directional < 0.0)
-                    if method.filter_globalization is None
-                    else jnp.asarray(True)
-                )
-            )
-
-            def reject_direction(_: None) -> _SQPState:
-                return _SQPState(
-                    iteration=state.iteration,
-                    iterations=state.iterations,
-                    parameters=state.parameters,
-                    status=jnp.asarray(
-                        int(OptimizationStatus.RESTORATION_FAILED),
-                        dtype=jnp.int32,
-                    ),
-                    hessian=state.hessian,
-                    equality_multipliers=state.equality_multipliers,
-                    inequality_multipliers=state.inequality_multipliers,
-                    merit_penalty=merit_penalty,
-                    filter_objectives=state.filter_objectives,
-                    filter_violations=state.filter_violations,
-                    filter_size=state.filter_size,
-                    objective_evaluations=next_objective_evaluations,
-                    gradient_evaluations=next_gradient_evaluations,
-                    constraint_evaluations=next_constraint_evaluations,
-                    accepted_steps=state.accepted_steps,
-                    rejected_steps=state.rejected_steps + 1,
-                    globalization_evaluations=state.globalization_evaluations,
-                    direction_fallbacks=direction_fallbacks,
-                    final_step_norm=state.final_step_norm,
-                    accepted_rate=state.accepted_rate,
-                    initial_optimality=initial_optimality,
-                )
-
-            def globalize(_: None) -> _SQPState:
-                if method.filter_globalization is None:
-                    search = armijo_backtracking(
-                        merit,
-                        flat_parameters,
-                        merit_value,
-                        direction,
-                        directional,
-                        step=lambda base, tangent, rate: base + rate * tangent,
-                        contains=lambda candidate: (
-                            jnp.all(jnp.isfinite(candidate))
-                            if problem.bounds is None
-                            else problem.bounds.contains(unravel(candidate))
-                        ),
-                        policy=method.line_search,
-                    )
-                    derivative_evaluations = jnp.asarray(0, dtype=jnp.int32)
-                else:
-                    search = _filter_backtracking(
-                        problem,
-                        layout,
-                        unravel,
-                        flat_parameters,
-                        value,
-                        equality,
-                        inequality,
-                        direction,
-                        jnp.vdot(gradient, direction).real,
-                        state.filter_objectives,
-                        state.filter_violations,
-                        state.filter_size,
-                        args,
-                        line_search=method.line_search,
-                        policy=method.filter_globalization,
-                        second_order_correction=method.second_order_correction,
-                    )
-                    derivative_evaluations = search.derivative_evaluations
-                evaluations = search.evaluations
-                search_objective_evaluations = next_objective_evaluations + evaluations
-                search_constraint_evaluations = next_constraint_evaluations + (
-                    evaluations + derivative_evaluations
-                ) * len(problem.constraints)
-                globalization_evaluations = state.globalization_evaluations + evaluations
-                final_step_norm = jnp.linalg.norm(search.parameters - flat_parameters)
-
-                def reject_search(_: None) -> _SQPState:
-                    return _SQPState(
-                        iteration=state.iteration + 1,
-                        iterations=state.iteration + 1,
-                        parameters=state.parameters,
-                        status=jnp.where(
-                            qp_success,
-                            int(OptimizationStatus.LINE_SEARCH_FAILED),
-                            int(OptimizationStatus.RESTORATION_FAILED),
-                        ).astype(jnp.int32),
-                        hessian=state.hessian,
-                        equality_multipliers=state.equality_multipliers,
-                        inequality_multipliers=state.inequality_multipliers,
-                        merit_penalty=merit_penalty,
-                        filter_objectives=state.filter_objectives,
-                        filter_violations=state.filter_violations,
-                        filter_size=state.filter_size,
-                        objective_evaluations=search_objective_evaluations,
-                        gradient_evaluations=next_gradient_evaluations,
-                        constraint_evaluations=search_constraint_evaluations,
-                        accepted_steps=state.accepted_steps,
-                        rejected_steps=state.rejected_steps + 1,
-                        globalization_evaluations=globalization_evaluations,
-                        direction_fallbacks=direction_fallbacks,
-                        final_step_norm=final_step_norm,
-                        accepted_rate=search.rate,
-                        initial_optimality=initial_optimality,
-                    )
-
-                def accept_search(_operand: None) -> _SQPState:
-                    previous_lagrangian_gradient = _lagrangian_gradient(
-                        gradient,
-                        equality_jacobian,
-                        inequality_jacobian,
-                        equality_trial_multipliers,
-                        inequality_trial_multipliers,
-                    )
-                    candidate_flat = search.parameters
-                    candidate_parameters = unravel(candidate_flat)
-                    equality_multipliers = equality_trial_multipliers
-                    inequality_multipliers = jnp.maximum(
-                        0.0,
-                        inequality_trial_multipliers,
-                    )
-                    (
-                        _,
-                        _,
-                        _,
-                        next_gradient,
-                        _,
-                        _,
-                        next_equality_jacobian,
-                        next_inequality_jacobian,
-                    ) = _derivatives(
-                        problem,
-                        layout,
-                        candidate_parameters,
-                        args,
-                    )
-                    accepted_objective_evaluations = search_objective_evaluations + 1
-                    accepted_gradient_evaluations = next_gradient_evaluations + 1
-                    accepted_constraint_evaluations = (
-                        search_constraint_evaluations + 2 * len(problem.constraints)
-                    )
-                    next_lagrangian_gradient = _lagrangian_gradient(
-                        next_gradient,
-                        next_equality_jacobian,
-                        next_inequality_jacobian,
-                        equality_multipliers,
-                        inequality_multipliers,
-                    )
-                    step_coordinates = candidate_flat - flat_parameters
-                    gradient_change = (
-                        next_lagrangian_gradient - previous_lagrangian_gradient
-                    )
-                    if method.hessian_update == "exact":
-                        hessian = _exact_lagrangian_hessian(
-                            problem,
-                            layout,
-                            candidate_parameters,
-                            equality_multipliers,
-                            inequality_multipliers,
-                            args,
-                        )
-                    elif method.hessian_update == "sr1":
-                        hessian = _sr1_update(
-                            state.hessian,
-                            step_coordinates,
-                            gradient_change,
-                        )
-                    else:
-                        hessian = _bfgs_update(
-                            state.hessian,
-                            step_coordinates,
-                            gradient_change,
-                        )
-                    stagnated = final_step_norm <= termination.step_threshold(
-                        jnp.linalg.norm(candidate_flat)
-                    )
-                    if method.filter_globalization is None:
-                        accepted_filter_objectives = state.filter_objectives
-                        accepted_filter_violations = state.filter_violations
-                        accepted_filter_size = state.filter_size
-                    else:
-                        # The filter branch above produced this search result.
-                        if not (isinstance(search, _FilterSearchResult)):
-                            raise RuntimeError(
-                                "Internal invariant failed: isinstance(search, _FilterSearchResult)."
-                            )
-                        filter_insertion = jnp.minimum(
-                            state.filter_size,
-                            state.filter_objectives.size - 1,
-                        )
-                        accepted_filter_objectives = state.filter_objectives.at[
-                            filter_insertion
-                        ].set(search.value)
-                        accepted_filter_violations = state.filter_violations.at[
-                            filter_insertion
-                        ].set(search.violation)
-                        accepted_filter_size = jnp.minimum(
-                            state.filter_size + 1,
-                            state.filter_objectives.size,
-                        )
-                    return _SQPState(
-                        iteration=state.iteration + 1,
-                        iterations=state.iteration + 1,
-                        parameters=candidate_parameters,
-                        status=jnp.where(
-                            stagnated,
-                            int(OptimizationStatus.STAGNATION),
-                            int(OptimizationStatus.ITERATING),
-                        ).astype(jnp.int32),
-                        hessian=hessian,
-                        equality_multipliers=equality_multipliers,
-                        inequality_multipliers=inequality_multipliers,
-                        merit_penalty=merit_penalty,
-                        filter_objectives=accepted_filter_objectives,
-                        filter_violations=accepted_filter_violations,
-                        filter_size=accepted_filter_size,
-                        objective_evaluations=accepted_objective_evaluations,
-                        gradient_evaluations=accepted_gradient_evaluations,
-                        constraint_evaluations=accepted_constraint_evaluations,
-                        accepted_steps=state.accepted_steps + 1,
-                        rejected_steps=state.rejected_steps,
-                        globalization_evaluations=globalization_evaluations,
-                        direction_fallbacks=direction_fallbacks,
-                        final_step_norm=final_step_norm,
-                        accepted_rate=search.rate,
-                        initial_optimality=initial_optimality,
-                    )
-
-                return jax.lax.cond(
-                    search.accepted,
-                    accept_search,
-                    reject_search,
-                    None,
-                )
-
-            return jax.lax.cond(
-                usable_direction,
-                globalize,
-                reject_direction,
-                None,
-            )
-
-        return jax.lax.cond(
-            (~finite_model) | converged,
-            finish_model,
-            take_step,
-            None,
+        filter_insertion = jnp.minimum(
+            state.filter_size,
+            state.filter_objectives.size - 1,
         )
+        accepted_filter_objectives = state.filter_objectives.at[filter_insertion].set(
+            search.value
+        )
+        accepted_filter_violations = state.filter_violations.at[filter_insertion].set(
+            search.violation
+        )
+        accepted_filter_size = jnp.minimum(
+            state.filter_size + 1,
+            state.filter_objectives.size,
+        )
+    return (
+        hessian,
+        stagnated,
+        accepted_filter_objectives,
+        accepted_filter_violations,
+        accepted_filter_size,
+    )
 
-    state = jax.lax.while_loop(condition, body, initial_state)
+
+def _sqp_result(
+    method: SQP,
+    problem: MinimizationProblem,
+    layout: _ConstraintLayout,
+    state: _SQPState,
+    termination: OptimizationTermination,
+    args: Any,
+    /,
+) -> MinimizationResult:
     if termination.maximum_evaluations is None:
         exhausted_status = int(OptimizationStatus.MAXIMUM_STEPS_REACHED)
     else:
@@ -2280,6 +1922,493 @@ def _solve_sqp(
         provenance,
         certificate=certificate,
     )
+
+
+def _admit_sqp_search_direction(
+    method: SQP,
+    problem: MinimizationProblem,
+    state: _SQPState,
+    unravel: _Unravel,
+    flat_parameters: Array,
+    merit_value: Array,
+    merit_gradient: Array,
+    qp_direction: Array,
+    qp_success: Array,
+    /,
+) -> tuple[Array, Array, Array, Array]:
+    qp_directional = jnp.vdot(merit_gradient, qp_direction).real
+    if method.filter_globalization is None:
+        qp_direction_usable = (
+            qp_success
+            & jnp.all(jnp.isfinite(qp_direction))
+            & jnp.isfinite(qp_directional)
+            & (qp_directional < 0.0)
+        )
+    else:
+        qp_direction_usable = (
+            qp_success
+            & jnp.all(jnp.isfinite(qp_direction))
+            & jnp.isfinite(qp_directional)
+        )
+    fallback_direction = -merit_gradient
+    if problem.bounds is not None:
+        projected = problem.bounds.project(unravel(flat_parameters + fallback_direction))
+        projected_flat, _ = ravel_pytree(projected)
+        fallback_direction = projected_flat - flat_parameters
+    direction = jnp.where(
+        qp_direction_usable,
+        qp_direction,
+        fallback_direction,
+    )
+    directional = jnp.vdot(merit_gradient, direction).real
+    direction_fallbacks = state.direction_fallbacks + (~qp_direction_usable).astype(
+        jnp.int32
+    )
+    usable_direction = (
+        jnp.isfinite(merit_value)
+        & jnp.all(jnp.isfinite(merit_gradient))
+        & jnp.all(jnp.isfinite(direction))
+        & jnp.isfinite(directional)
+        & (
+            (directional < 0.0)
+            if method.filter_globalization is None
+            else jnp.asarray(True)
+        )
+    )
+    return direction, directional, direction_fallbacks, usable_direction
+
+
+def _advance_sqp_iteration(
+    method: SQP,
+    problem: MinimizationProblem,
+    layout: _ConstraintLayout,
+    termination: OptimizationTermination,
+    args: Any,
+    state: _SQPState,
+    /,
+) -> _SQPState:
+    (
+        flat_parameters,
+        unravel,
+        value,
+        gradient,
+        equality,
+        inequality,
+        equality_jacobian,
+        inequality_jacobian,
+    ) = _derivatives(problem, layout, state.parameters, args)
+    objective_evaluations = state.objective_evaluations + 1
+    gradient_evaluations = state.gradient_evaluations + 1
+    constraint_evaluations = state.constraint_evaluations + 2 * len(problem.constraints)
+    _, _, _, optimality = _kkt_metrics(
+        problem,
+        state.parameters,
+        unravel,
+        gradient,
+        equality,
+        inequality,
+        equality_jacobian,
+        inequality_jacobian,
+        state.equality_multipliers,
+        state.inequality_multipliers,
+    )
+    initial_optimality = jnp.where(
+        state.iteration == 0,
+        optimality,
+        state.initial_optimality,
+    )
+    finite_model = (
+        jnp.isfinite(value) & jnp.isfinite(optimality) & jnp.all(jnp.isfinite(gradient))
+    )
+    converged = optimality <= termination.optimality_threshold(initial_optimality)
+
+    def finish_model(_: None) -> _SQPState:
+        return _SQPState(
+            iteration=state.iteration,
+            iterations=state.iterations,
+            parameters=state.parameters,
+            status=jnp.where(
+                finite_model,
+                int(OptimizationStatus.SUCCESS),
+                int(OptimizationStatus.NONFINITE_EVALUATION),
+            ).astype(jnp.int32),
+            hessian=state.hessian,
+            equality_multipliers=state.equality_multipliers,
+            inequality_multipliers=state.inequality_multipliers,
+            merit_penalty=state.merit_penalty,
+            filter_objectives=state.filter_objectives,
+            filter_violations=state.filter_violations,
+            filter_size=state.filter_size,
+            objective_evaluations=objective_evaluations,
+            gradient_evaluations=gradient_evaluations,
+            constraint_evaluations=constraint_evaluations,
+            accepted_steps=state.accepted_steps,
+            rejected_steps=(state.rejected_steps + (~finite_model).astype(jnp.int32)),
+            globalization_evaluations=state.globalization_evaluations,
+            direction_fallbacks=state.direction_fallbacks,
+            final_step_norm=state.final_step_norm,
+            accepted_rate=state.accepted_rate,
+            initial_optimality=initial_optimality,
+        )
+
+    def take_step(_operand: None) -> _SQPState:
+        (
+            qp_success,
+            equality_trial_multipliers,
+            inequality_trial_multipliers,
+            merit_penalty,
+            qp_direction,
+        ) = _sqp_qp_trial(
+            method,
+            state,
+            flat_parameters,
+            gradient,
+            equality,
+            inequality,
+            equality_jacobian,
+            inequality_jacobian,
+        )
+
+        def merit(candidate: Array) -> Array:
+            candidate_parameters = unravel(candidate)
+            candidate_value = problem.value(candidate_parameters, args)[0]
+            candidate_equality, candidate_inequality = _canonical_constraints(
+                problem,
+                layout,
+                candidate_parameters,
+                args,
+            )
+            return candidate_value + merit_penalty * _constraint_l1(
+                candidate_equality,
+                candidate_inequality,
+            )
+
+        merit_value, merit_gradient = jax.value_and_grad(merit)(flat_parameters)
+        next_objective_evaluations = objective_evaluations + 1
+        next_gradient_evaluations = gradient_evaluations + 1
+        next_constraint_evaluations = constraint_evaluations + len(problem.constraints)
+        direction, directional, direction_fallbacks, usable_direction = (
+            _admit_sqp_search_direction(
+                method,
+                problem,
+                state,
+                unravel,
+                flat_parameters,
+                merit_value,
+                merit_gradient,
+                qp_direction,
+                qp_success,
+            )
+        )
+
+        def reject_direction(_: None) -> _SQPState:
+            return _SQPState(
+                iteration=state.iteration,
+                iterations=state.iterations,
+                parameters=state.parameters,
+                status=jnp.asarray(
+                    int(OptimizationStatus.RESTORATION_FAILED),
+                    dtype=jnp.int32,
+                ),
+                hessian=state.hessian,
+                equality_multipliers=state.equality_multipliers,
+                inequality_multipliers=state.inequality_multipliers,
+                merit_penalty=merit_penalty,
+                filter_objectives=state.filter_objectives,
+                filter_violations=state.filter_violations,
+                filter_size=state.filter_size,
+                objective_evaluations=next_objective_evaluations,
+                gradient_evaluations=next_gradient_evaluations,
+                constraint_evaluations=next_constraint_evaluations,
+                accepted_steps=state.accepted_steps,
+                rejected_steps=state.rejected_steps + 1,
+                globalization_evaluations=state.globalization_evaluations,
+                direction_fallbacks=direction_fallbacks,
+                final_step_norm=state.final_step_norm,
+                accepted_rate=state.accepted_rate,
+                initial_optimality=initial_optimality,
+            )
+
+        def globalize(_: None) -> _SQPState:
+            if method.filter_globalization is None:
+                search = armijo_backtracking(
+                    merit,
+                    flat_parameters,
+                    merit_value,
+                    direction,
+                    directional,
+                    step=lambda base, tangent, rate: base + rate * tangent,
+                    contains=lambda candidate: (
+                        jnp.all(jnp.isfinite(candidate))
+                        if problem.bounds is None
+                        else problem.bounds.contains(unravel(candidate))
+                    ),
+                    policy=method.line_search,
+                )
+                derivative_evaluations = jnp.asarray(0, dtype=jnp.int32)
+            else:
+                search = _filter_backtracking(
+                    problem,
+                    layout,
+                    unravel,
+                    flat_parameters,
+                    value,
+                    equality,
+                    inequality,
+                    direction,
+                    jnp.vdot(gradient, direction).real,
+                    state.filter_objectives,
+                    state.filter_violations,
+                    state.filter_size,
+                    args,
+                    line_search=method.line_search,
+                    policy=method.filter_globalization,
+                    second_order_correction=method.second_order_correction,
+                )
+                derivative_evaluations = search.derivative_evaluations
+            evaluations = search.evaluations
+            search_objective_evaluations = next_objective_evaluations + evaluations
+            search_constraint_evaluations = next_constraint_evaluations + (
+                evaluations + derivative_evaluations
+            ) * len(problem.constraints)
+            globalization_evaluations = state.globalization_evaluations + evaluations
+            final_step_norm = jnp.linalg.norm(search.parameters - flat_parameters)
+
+            def reject_search(_: None) -> _SQPState:
+                return _SQPState(
+                    iteration=state.iteration + 1,
+                    iterations=state.iteration + 1,
+                    parameters=state.parameters,
+                    status=jnp.where(
+                        qp_success,
+                        int(OptimizationStatus.LINE_SEARCH_FAILED),
+                        int(OptimizationStatus.RESTORATION_FAILED),
+                    ).astype(jnp.int32),
+                    hessian=state.hessian,
+                    equality_multipliers=state.equality_multipliers,
+                    inequality_multipliers=state.inequality_multipliers,
+                    merit_penalty=merit_penalty,
+                    filter_objectives=state.filter_objectives,
+                    filter_violations=state.filter_violations,
+                    filter_size=state.filter_size,
+                    objective_evaluations=search_objective_evaluations,
+                    gradient_evaluations=next_gradient_evaluations,
+                    constraint_evaluations=search_constraint_evaluations,
+                    accepted_steps=state.accepted_steps,
+                    rejected_steps=state.rejected_steps + 1,
+                    globalization_evaluations=globalization_evaluations,
+                    direction_fallbacks=direction_fallbacks,
+                    final_step_norm=final_step_norm,
+                    accepted_rate=search.rate,
+                    initial_optimality=initial_optimality,
+                )
+
+            def accept_search(_operand: None) -> _SQPState:
+                previous_lagrangian_gradient = _lagrangian_gradient(
+                    gradient,
+                    equality_jacobian,
+                    inequality_jacobian,
+                    equality_trial_multipliers,
+                    inequality_trial_multipliers,
+                )
+                candidate_flat = search.parameters
+                candidate_parameters = unravel(candidate_flat)
+                equality_multipliers = equality_trial_multipliers
+                inequality_multipliers = jnp.maximum(
+                    0.0,
+                    inequality_trial_multipliers,
+                )
+                (
+                    _,
+                    _,
+                    _,
+                    next_gradient,
+                    _,
+                    _,
+                    next_equality_jacobian,
+                    next_inequality_jacobian,
+                ) = _derivatives(
+                    problem,
+                    layout,
+                    candidate_parameters,
+                    args,
+                )
+                accepted_objective_evaluations = search_objective_evaluations + 1
+                accepted_gradient_evaluations = next_gradient_evaluations + 1
+                accepted_constraint_evaluations = search_constraint_evaluations + 2 * len(
+                    problem.constraints
+                )
+                next_lagrangian_gradient = _lagrangian_gradient(
+                    next_gradient,
+                    next_equality_jacobian,
+                    next_inequality_jacobian,
+                    equality_multipliers,
+                    inequality_multipliers,
+                )
+                (
+                    hessian,
+                    stagnated,
+                    accepted_filter_objectives,
+                    accepted_filter_violations,
+                    accepted_filter_size,
+                ) = _sqp_accepted_curvature(
+                    method,
+                    problem,
+                    layout,
+                    state,
+                    search,
+                    candidate_parameters,
+                    candidate_flat,
+                    flat_parameters,
+                    (previous_lagrangian_gradient, next_lagrangian_gradient),
+                    (equality_multipliers, inequality_multipliers),
+                    termination,
+                    final_step_norm,
+                    args,
+                )
+                return _SQPState(
+                    iteration=state.iteration + 1,
+                    iterations=state.iteration + 1,
+                    parameters=candidate_parameters,
+                    status=jnp.where(
+                        stagnated,
+                        int(OptimizationStatus.STAGNATION),
+                        int(OptimizationStatus.ITERATING),
+                    ).astype(jnp.int32),
+                    hessian=hessian,
+                    equality_multipliers=equality_multipliers,
+                    inequality_multipliers=inequality_multipliers,
+                    merit_penalty=merit_penalty,
+                    filter_objectives=accepted_filter_objectives,
+                    filter_violations=accepted_filter_violations,
+                    filter_size=accepted_filter_size,
+                    objective_evaluations=accepted_objective_evaluations,
+                    gradient_evaluations=accepted_gradient_evaluations,
+                    constraint_evaluations=accepted_constraint_evaluations,
+                    accepted_steps=state.accepted_steps + 1,
+                    rejected_steps=state.rejected_steps,
+                    globalization_evaluations=globalization_evaluations,
+                    direction_fallbacks=direction_fallbacks,
+                    final_step_norm=final_step_norm,
+                    accepted_rate=search.rate,
+                    initial_optimality=initial_optimality,
+                )
+
+            return jax.lax.cond(
+                search.accepted,
+                accept_search,
+                reject_search,
+                None,
+            )
+
+        return jax.lax.cond(
+            usable_direction,
+            globalize,
+            reject_direction,
+            None,
+        )
+
+    return jax.lax.cond(
+        (~finite_model) | converged,
+        finish_model,
+        take_step,
+        None,
+    )
+
+
+def _solve_sqp(
+    method: SQP,
+    problem: MinimizationProblem,
+    initial_parameters: PyTree[Any],
+    /,
+    *,
+    termination: OptimizationTermination,
+    args: Any,
+) -> MinimizationResult:
+    if not problem.constraints and problem.bounds is None:
+        raise ValueError("SQP requires nonlinear constraints or parameter bounds.")
+    parameters = initial_parameters
+    if problem.bounds is not None:
+        parameters = problem.bounds.project(parameters)
+    initial_status = jnp.where(
+        _tree_allfinite(parameters),
+        int(OptimizationStatus.ITERATING),
+        int(OptimizationStatus.NONFINITE_INPUT),
+    ).astype(jnp.int32)
+    layout = _constraint_layout(problem, parameters, args)
+    flat_parameters, _ = ravel_pytree(parameters)
+    dimension = flat_parameters.size
+    if dimension > method.max_dense_dimension:
+        raise ValueError(
+            f"SQP has {dimension} variables, exceeding max_dense_dimension={method.max_dense_dimension}."
+        )
+    integer_zero = jnp.asarray(0, dtype=jnp.int32)
+    scalar_zero = jnp.asarray(0.0, dtype=flat_parameters.dtype)
+    inequality_count = layout.lower_indices.size + layout.upper_indices.size
+    initial_state = _SQPState(
+        iteration=integer_zero,
+        iterations=integer_zero,
+        parameters=parameters,
+        status=initial_status,
+        hessian=method.hessian_scale * jnp.eye(dimension, dtype=flat_parameters.dtype),
+        equality_multipliers=jnp.zeros(
+            (layout.equality_indices.size,),
+            dtype=flat_parameters.dtype,
+        ),
+        inequality_multipliers=jnp.zeros(
+            (inequality_count,),
+            dtype=flat_parameters.dtype,
+        ),
+        merit_penalty=jnp.asarray(
+            method.merit_penalty,
+            dtype=flat_parameters.dtype,
+        ),
+        filter_objectives=jnp.full(
+            (termination.maximum_steps + 1,),
+            jnp.inf,
+            dtype=flat_parameters.dtype,
+        ),
+        filter_violations=jnp.full(
+            (termination.maximum_steps + 1,),
+            jnp.inf,
+            dtype=flat_parameters.dtype,
+        ),
+        filter_size=integer_zero,
+        objective_evaluations=integer_zero,
+        gradient_evaluations=integer_zero,
+        constraint_evaluations=jnp.asarray(
+            len(problem.constraints),
+            dtype=jnp.int32,
+        ),
+        accepted_steps=integer_zero,
+        rejected_steps=integer_zero,
+        globalization_evaluations=integer_zero,
+        direction_fallbacks=integer_zero,
+        final_step_norm=scalar_zero,
+        accepted_rate=scalar_zero,
+        initial_optimality=jnp.asarray(jnp.nan, dtype=flat_parameters.dtype),
+    )
+
+    def condition(state: _SQPState) -> Array:
+        within_evaluations = (
+            jnp.asarray(True)
+            if termination.maximum_evaluations is None
+            else state.objective_evaluations < termination.maximum_evaluations
+        )
+        return (
+            (state.status == int(OptimizationStatus.ITERATING))
+            & (state.iteration < termination.maximum_steps)
+            & within_evaluations
+        )
+
+    state = jax.lax.while_loop(
+        condition,
+        lambda state: _advance_sqp_iteration(
+            method, problem, layout, termination, args, state
+        ),
+        initial_state,
+    )
+    return _sqp_result(method, problem, layout, state, termination, args)
 
 
 __all__ = ["AugmentedLagrangian", "FilterGlobalization", "SQP"]

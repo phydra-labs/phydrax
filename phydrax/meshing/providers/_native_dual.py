@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import final
@@ -44,12 +45,13 @@ from ...discretization._coordinate_enclosure import (
     RationalPolynomial,
     scale,
 )
-from ...discretization._exact_algebraic_geometry import rational_coefficient
+from ...discretization._exact_algebraic_geometry import ExactScalar, rational_coefficient
 from ...discretization._hexahedral import HexahedralConnectivity
 from ...discretization._mapped_locator import PreparedMappedCellLocator
 from ...discretization._nested_reference_types import (
     exact_reference_cell_vertices,
     ExactReferenceChartExpression,
+    ReferenceCellMapWitnesses,
 )
 from ...discretization._reference_cell import reference_cell_topology
 from ...geometry._curve_boundary import ParametricCurveBoundarySource
@@ -562,90 +564,137 @@ def _cell_entity_incidence(mesh: CellMesh, dimension: int, /) -> np.ndarray:
     )
 
 
-def _quad_organization(
+def _quad_source_groups(
     source: NativePlanarSource,
     specification: SurfaceMeshingSpec,
     prepared: PreparedPlanarDomain,
-    scaffold: NativeMeshConstruction,
     mesh: CellMesh,
-    supports: np.ndarray,
+    cell_ids: np.ndarray,
+    target_edge_ids: np.ndarray,
+    target_edge_sources: list[str],
+    target_vertex_ids: np.ndarray,
+    vertex_source_ids: list[str],
     /,
-) -> NativeMeshOrganization:
-    base_mesh = scaffold.mesh
-    base_edges = np.sort(_entity_vertex_rows(base_mesh, 1), axis=1)
-    base_edge_ids = np.asarray(base_mesh.entity_set(1).entity_ids, dtype=np.int64)
-    base_vertex_ids = np.asarray(base_mesh.vertex_global_ids, dtype=np.int64)
-    base_edge_row = {
-        tuple(map(int, edge)): row for row, edge in enumerate(base_edges.tolist())
+) -> tuple[tuple[MeshLabel, ...], tuple[MeshPatch, ...]]:
+    """Publish loop, embedded, and protected-feature scopes on associated output entities."""
+    labels = [MeshLabel("region:0", _mesh_scope(mesh, 2, cell_ids))]
+    prepared_edge_ids = np.asarray(prepared.source_edge_ids, dtype=np.int64)
+    prepared_loops = np.asarray(prepared.source_loops, dtype=np.int64)
+    source_edge_names = tuple(
+        source_entity_id(source.source_id, source.source_revision, "edge", int(value))
+        for value in prepared_edge_ids.tolist()
+    )
+    source_loop_by_name = {
+        name: int(loop)
+        for name, loop in zip(source_edge_names, prepared_loops.tolist(), strict=True)
     }
-    # The planar scaffold splits each dimension by association kind: curve rows
-    # carry exact parameters, piecewise-linear rows carry vertex/region strata.
-    base_edge_rows = _association_rows(scaffold.organization, base_mesh, 1)
-    base_vertex_rows = _association_rows(scaffold.organization, base_mesh, 0)
-    region_id = source.region_entity_id
-    region_path = source.source_entity_key_for_scope(
-        2, int(source.scope_entity_ids(2)[0])
-    )[1]
-    target_edges = np.sort(_entity_vertex_rows(mesh, 1), axis=1)
-    target_edge_ids = np.asarray(mesh.entity_set(1).entity_ids, dtype=np.int64)
-    target_vertex_ids = np.asarray(mesh.entity_set(0).entity_ids, dtype=np.int64)
-    vertex_row_by_id = {
-        int(identifier): row
-        for row, identifier in enumerate(
-            np.asarray(mesh.vertex_global_ids, dtype=np.int64)
+    for loop in sorted(set(prepared_loops.tolist()) - {-1}):
+        selected = np.asarray(
+            [
+                int(identifier)
+                for identifier, name in zip(
+                    target_edge_ids.tolist(),
+                    target_edge_sources,
+                    strict=True,
+                )
+                if source_loop_by_name.get(name) == loop
+            ],
+            dtype=np.int64,
         )
-    }
+        if selected.size:
+            labels_scope = _mesh_scope(mesh, 1, selected)
+            labels.append(MeshLabel(f"loop:{loop}", labels_scope))
+    embedded = np.asarray(
+        [
+            int(identifier)
+            for identifier, name in zip(
+                target_edge_ids.tolist(), target_edge_sources, strict=True
+            )
+            if source_loop_by_name.get(name) == -1
+        ],
+        dtype=np.int64,
+    )
+    if embedded.size:
+        labels.append(MeshLabel("embedded", _mesh_scope(mesh, 1, embedded)))
+    for feature in specification.protected_features:
+        selected_ids = set(np.asarray(feature.scope.entity_ids, dtype=np.int64).tolist())
+        if feature.feature_kind is FeatureKind.CURVE:
+            selected_sources = {
+                source_entity_id(source.source_id, source.source_revision, "edge", value)
+                for value in selected_ids
+            }
+            targets = np.asarray(
+                [
+                    int(identifier)
+                    for identifier, name in zip(
+                        target_edge_ids.tolist(),
+                        target_edge_sources,
+                        strict=True,
+                    )
+                    if name in selected_sources
+                ],
+                dtype=np.int64,
+            )
+            if targets.size:
+                labels.append(
+                    MeshLabel(
+                        f"feature:{feature.feature_id}", _mesh_scope(mesh, 1, targets)
+                    )
+                )
+        elif feature.feature_kind is FeatureKind.CORNER:
+            selected_sources = {
+                source_entity_id(
+                    source.source_id, source.source_revision, "vertex", value
+                )
+                for value in selected_ids
+            }
+            targets = np.asarray(
+                [
+                    int(identifier)
+                    for identifier, name in zip(
+                        target_vertex_ids.tolist(),
+                        vertex_source_ids,
+                        strict=True,
+                    )
+                    if name in selected_sources
+                ],
+                dtype=np.int64,
+            )
+            if targets.size:
+                labels.append(
+                    MeshLabel(
+                        f"feature:{feature.feature_id}", _mesh_scope(mesh, 0, targets)
+                    )
+                )
+    patches = tuple(
+        MeshPatch(f"loop:{label.name.split(':', 1)[1]}", label.scope)
+        for label in labels
+        if label.name.startswith("loop:")
+    )
+    return tuple(labels), patches
 
-    vertex_source_ids: list[str] = []
-    vertex_roles: list[GeometrySourceEntityRole | None] = []
-    vertex_residuals: list[float] = []
-    vertex_parameters = np.full((target_vertex_ids.size, 2), np.nan, dtype=np.float64)
-    vertex_points: list[Fraction | None] = []
-    vertex_paths: list[tuple[str, ...]] = []
-    for output_row, identifier in enumerate(target_vertex_ids.tolist()):
-        vertex = vertex_row_by_id[int(identifier)]
-        support = tuple(
-            int(value) for value in supports[vertex].tolist() if int(value) >= 0
-        )
-        if len(support) == 1:
-            record = base_vertex_rows.get(int(base_vertex_ids[support[0]]))
-            if record is not None:
-                association, row = record
-                vertex_source_ids.append(association.source_entity_ids[row])
-                vertex_roles.append(association.source_roles[row])
-                vertex_residuals.append(float(np.asarray(association.residuals)[row]))
-                vertex_parameters[output_row] = np.asarray(
-                    association.parameters, dtype=np.float64
-                )[row]
-                vertex_points.append(association.source_parameter_points[row])
-                vertex_paths.append(association.source_occurrence_paths[row])
-                continue
-        edge_row = (
-            base_edge_row.get(tuple(sorted(support))) if len(support) == 2 else None
-        )
-        record = (
-            None
-            if edge_row is None
-            else base_edge_rows.get(int(base_edge_ids[int(edge_row)]))
-        )
-        if record is not None:
-            association, row = record
-            interval = association.source_parameter_intervals[row]
-            if interval is not None:
-                vertex_source_ids.append(association.source_entity_ids[row])
-                vertex_roles.append(GeometrySourceEntityRole.EDGE)
-                vertex_residuals.append(float(np.asarray(association.residuals)[row]))
-                parameter = (interval[0] + interval[1]) / 2
-                vertex_parameters[output_row, 0] = float(parameter)
-                vertex_points.append(parameter)
-                vertex_paths.append(association.source_occurrence_paths[row])
-                continue
-        vertex_source_ids.append(region_id)
-        vertex_roles.append(GeometrySourceEntityRole.REGION)
-        vertex_residuals.append(0.0)
-        vertex_points.append(None)
-        vertex_paths.append(region_path)
 
+def _quad_edge_parameters(
+    supports: np.ndarray,
+    target_edges: np.ndarray,
+    target_edge_ids: np.ndarray,
+    base_edge_row: dict[tuple[int, ...], int],
+    base_edge_rows: dict[int, tuple[GeometryAssociation, int]],
+    base_edge_ids: np.ndarray,
+    base_edges: np.ndarray,
+    region_id: str,
+    region_path: tuple[str, ...],
+    /,
+) -> tuple[
+    list[str],
+    list[GeometrySourceEntityRole | None],
+    list[float],
+    np.ndarray,
+    np.ndarray,
+    list[tuple[Fraction, Fraction] | None],
+    list[tuple[str, ...]],
+]:
+    """Derive the direction and exact edge intervals before associating strata."""
     target_edge_sources: list[str] = []
     target_edge_roles: list[GeometrySourceEntityRole | None] = []
     target_edge_residuals: list[float] = []
@@ -714,6 +763,170 @@ def _quad_organization(
             target_edge_residuals.append(0.0)
             target_edge_intervals.append(None)
             target_edge_paths.append(region_path)
+    return (
+        target_edge_sources,
+        target_edge_roles,
+        target_edge_residuals,
+        target_edge_parameters,
+        target_edge_orientations,
+        target_edge_intervals,
+        target_edge_paths,
+    )
+
+
+def _quad_vertex_parameters(
+    target_vertex_ids: np.ndarray,
+    vertex_row_by_id: dict[int, int],
+    supports: np.ndarray,
+    base_vertex_rows: dict[int, tuple[GeometryAssociation, int]],
+    base_vertex_ids: np.ndarray,
+    base_edge_row: dict[tuple[int, ...], int],
+    base_edge_ids: np.ndarray,
+    base_edge_rows: dict[int, tuple[GeometryAssociation, int]],
+    region_id: str,
+    region_path: tuple[str, ...],
+    /,
+) -> tuple[
+    list[str],
+    list[GeometrySourceEntityRole | None],
+    list[float],
+    np.ndarray,
+    list[Fraction | None],
+    list[tuple[str, ...]],
+]:
+    """Preserve exact scaffold corner, edge and interior provenance for dual vertices."""
+    vertex_source_ids: list[str] = []
+    vertex_roles: list[GeometrySourceEntityRole | None] = []
+    vertex_residuals: list[float] = []
+    vertex_parameters = np.full((target_vertex_ids.size, 2), np.nan, dtype=np.float64)
+    vertex_points: list[Fraction | None] = []
+    vertex_paths: list[tuple[str, ...]] = []
+    for output_row, identifier in enumerate(target_vertex_ids.tolist()):
+        vertex = vertex_row_by_id[int(identifier)]
+        support = tuple(
+            int(value) for value in supports[vertex].tolist() if int(value) >= 0
+        )
+        if len(support) == 1:
+            record = base_vertex_rows.get(int(base_vertex_ids[support[0]]))
+            if record is not None:
+                association, row = record
+                vertex_source_ids.append(association.source_entity_ids[row])
+                vertex_roles.append(association.source_roles[row])
+                vertex_residuals.append(float(np.asarray(association.residuals)[row]))
+                vertex_parameters[output_row] = np.asarray(
+                    association.parameters, dtype=np.float64
+                )[row]
+                vertex_points.append(association.source_parameter_points[row])
+                vertex_paths.append(association.source_occurrence_paths[row])
+                continue
+        edge_row = (
+            base_edge_row.get(tuple(sorted(support))) if len(support) == 2 else None
+        )
+        record = (
+            None
+            if edge_row is None
+            else base_edge_rows.get(int(base_edge_ids[int(edge_row)]))
+        )
+        if record is not None:
+            association, row = record
+            interval = association.source_parameter_intervals[row]
+            if interval is not None:
+                vertex_source_ids.append(association.source_entity_ids[row])
+                vertex_roles.append(GeometrySourceEntityRole.EDGE)
+                vertex_residuals.append(float(np.asarray(association.residuals)[row]))
+                parameter = (interval[0] + interval[1]) / 2
+                vertex_parameters[output_row, 0] = float(parameter)
+                vertex_points.append(parameter)
+                vertex_paths.append(association.source_occurrence_paths[row])
+                continue
+        vertex_source_ids.append(region_id)
+        vertex_roles.append(GeometrySourceEntityRole.REGION)
+        vertex_residuals.append(0.0)
+        vertex_points.append(None)
+        vertex_paths.append(region_path)
+    return (
+        vertex_source_ids,
+        vertex_roles,
+        vertex_residuals,
+        vertex_parameters,
+        vertex_points,
+        vertex_paths,
+    )
+
+
+def _quad_organization(
+    source: NativePlanarSource,
+    specification: SurfaceMeshingSpec,
+    prepared: PreparedPlanarDomain,
+    scaffold: NativeMeshConstruction,
+    mesh: CellMesh,
+    supports: np.ndarray,
+    /,
+) -> NativeMeshOrganization:
+    base_mesh = scaffold.mesh
+    base_edges = np.sort(_entity_vertex_rows(base_mesh, 1), axis=1)
+    base_edge_ids = np.asarray(base_mesh.entity_set(1).entity_ids, dtype=np.int64)
+    base_vertex_ids = np.asarray(base_mesh.vertex_global_ids, dtype=np.int64)
+    base_edge_row = {
+        tuple(map(int, edge)): row for row, edge in enumerate(base_edges.tolist())
+    }
+    # The planar scaffold splits each dimension by association kind: curve rows
+    # carry exact parameters, piecewise-linear rows carry vertex/region strata.
+    base_edge_rows = _association_rows(scaffold.organization, base_mesh, 1)
+    base_vertex_rows = _association_rows(scaffold.organization, base_mesh, 0)
+    region_id = source.region_entity_id
+    region_path = source.source_entity_key_for_scope(
+        2, int(source.scope_entity_ids(2)[0])
+    )[1]
+    target_edges = np.sort(_entity_vertex_rows(mesh, 1), axis=1)
+    target_edge_ids = np.asarray(mesh.entity_set(1).entity_ids, dtype=np.int64)
+    target_vertex_ids = np.asarray(mesh.entity_set(0).entity_ids, dtype=np.int64)
+    vertex_row_by_id = {
+        int(identifier): row
+        for row, identifier in enumerate(
+            np.asarray(mesh.vertex_global_ids, dtype=np.int64)
+        )
+    }
+
+    (
+        vertex_source_ids,
+        vertex_roles,
+        vertex_residuals,
+        vertex_parameters,
+        vertex_points,
+        vertex_paths,
+    ) = _quad_vertex_parameters(
+        target_vertex_ids,
+        vertex_row_by_id,
+        supports,
+        base_vertex_rows,
+        base_vertex_ids,
+        base_edge_row,
+        base_edge_ids,
+        base_edge_rows,
+        region_id,
+        region_path,
+    )
+
+    (
+        target_edge_sources,
+        target_edge_roles,
+        target_edge_residuals,
+        target_edge_parameters,
+        target_edge_orientations,
+        target_edge_intervals,
+        target_edge_paths,
+    ) = _quad_edge_parameters(
+        supports,
+        target_edges,
+        target_edge_ids,
+        base_edge_row,
+        base_edge_rows,
+        base_edge_ids,
+        base_edges,
+        region_id,
+        region_path,
+    )
 
     vertex_set = mesh.entity_set(0)
     edge_set = mesh.entity_set(1)
@@ -812,99 +1025,16 @@ def _quad_organization(
         exact=True,
         source_roles=(GeometrySourceEntityRole.REGION,) * cell_ids.size,
     )
-    labels = [MeshLabel("region:0", _mesh_scope(mesh, 2, cell_ids))]
-    prepared_edge_ids = np.asarray(prepared.source_edge_ids, dtype=np.int64)
-    prepared_loops = np.asarray(prepared.source_loops, dtype=np.int64)
-    source_edge_names = tuple(
-        source_entity_id(source.source_id, source.source_revision, "edge", int(value))
-        for value in prepared_edge_ids.tolist()
-    )
-    source_loop_by_name = {
-        name: int(loop)
-        for name, loop in zip(source_edge_names, prepared_loops.tolist(), strict=True)
-    }
-    for loop in sorted(set(prepared_loops.tolist()) - {-1}):
-        selected = np.asarray(
-            [
-                int(identifier)
-                for identifier, name in zip(
-                    target_edge_ids.tolist(),
-                    target_edge_sources,
-                    strict=True,
-                )
-                if source_loop_by_name.get(name) == loop
-            ],
-            dtype=np.int64,
-        )
-        if selected.size:
-            labels_scope = _mesh_scope(mesh, 1, selected)
-            labels.append(MeshLabel(f"loop:{loop}", labels_scope))
-    embedded = np.asarray(
-        [
-            int(identifier)
-            for identifier, name in zip(
-                target_edge_ids.tolist(), target_edge_sources, strict=True
-            )
-            if source_loop_by_name.get(name) == -1
-        ],
-        dtype=np.int64,
-    )
-    if embedded.size:
-        labels.append(MeshLabel("embedded", _mesh_scope(mesh, 1, embedded)))
-    for feature in specification.protected_features:
-        selected_ids = set(np.asarray(feature.scope.entity_ids, dtype=np.int64).tolist())
-        if feature.feature_kind is FeatureKind.CURVE:
-            selected_sources = {
-                source_entity_id(source.source_id, source.source_revision, "edge", value)
-                for value in selected_ids
-            }
-            targets = np.asarray(
-                [
-                    int(identifier)
-                    for identifier, name in zip(
-                        target_edge_ids.tolist(),
-                        target_edge_sources,
-                        strict=True,
-                    )
-                    if name in selected_sources
-                ],
-                dtype=np.int64,
-            )
-            if targets.size:
-                labels.append(
-                    MeshLabel(
-                        f"feature:{feature.feature_id}", _mesh_scope(mesh, 1, targets)
-                    )
-                )
-        elif feature.feature_kind is FeatureKind.CORNER:
-            selected_sources = {
-                source_entity_id(
-                    source.source_id, source.source_revision, "vertex", value
-                )
-                for value in selected_ids
-            }
-            targets = np.asarray(
-                [
-                    int(identifier)
-                    for identifier, name in zip(
-                        target_vertex_ids.tolist(),
-                        vertex_source_ids,
-                        strict=True,
-                    )
-                    if name in selected_sources
-                ],
-                dtype=np.int64,
-            )
-            if targets.size:
-                labels.append(
-                    MeshLabel(
-                        f"feature:{feature.feature_id}", _mesh_scope(mesh, 0, targets)
-                    )
-                )
-    patches = tuple(
-        MeshPatch(f"loop:{label.name.split(':', 1)[1]}", label.scope)
-        for label in labels
-        if label.name.startswith("loop:")
+    labels, patches = _quad_source_groups(
+        source,
+        specification,
+        prepared,
+        mesh,
+        cell_ids,
+        target_edge_ids,
+        target_edge_sources,
+        target_vertex_ids,
+        vertex_source_ids,
     )
     return NativeMeshOrganization(
         patches=patches,
@@ -1118,23 +1248,12 @@ def _planar_scaffold_feature_witness(
     return next(iter(matches.values()))
 
 
-def _dual_quad_curve_witness(
-    mesh: CellMesh,
-    geometry: CellGeometrySpec,
-    extraction: DualExtraction,
-    query: ParametricCurveBoundarySource,
+def _scaffold_curve_parameters(
+    source_mesh: CellMesh,
     source_witness: SourceBoundaryChartWitness,
     /,
-) -> SourceBoundaryChartWitness:
-    source_mesh = extraction.source
-    if (
-        source_witness.chart_dimension != 1
-        or source_witness.reference_dimension != 2
-        or source_witness.source_query_id != query.query_id
-        or source_witness.source_id != query.source_id
-        or source_witness.source_revision != query.source_revision
-    ):
-        raise ValueError("Dual curve conversion changed its retained source chart query.")
+) -> dict[int, tuple[dict[int, Fraction], str, str, tuple[str, ...], tuple[int, ...]]]:
+    """Bind each scaffold edge to its exact authored interval and chart identity."""
     source_cell_rows: dict[int, tuple[CellBlock, int]] = {}
     for block in source_mesh.blocks:
         if not isinstance(block, CellBlock) or block.cell_kind != "triangle":
@@ -1155,7 +1274,7 @@ def _dual_quad_curve_witness(
         int(identifier): row for row, identifier in enumerate(source_edge_ids.tolist())
     }
     source_parameters_by_edge: dict[
-        int, tuple[dict[int, Fraction], str, str, tuple[str, ...]]
+        int, tuple[dict[int, Fraction], str, str, tuple[str, ...], tuple[int, ...]]
     ] = {}
     triangle_topology = reference_cell_topology("triangle")
     reference_vertices = np.asarray(triangle_topology.vertices, dtype=np.float64)
@@ -1221,12 +1340,34 @@ def _dual_quad_curve_witness(
             source_witness.source_chart_ids[row],
             source_witness.source_entity_ids[row],
             source_witness.occurrence_paths[row],
+            endpoints,
         )
         if source_edge_id in source_parameters_by_edge:
             raise ValueError(
                 "Planar curve witness duplicates a scaffold source-edge interval."
             )
         source_parameters_by_edge[source_edge_id] = ancestry
+    return source_parameters_by_edge
+
+
+def _dual_quad_curve_witness(
+    mesh: CellMesh,
+    geometry: CellGeometrySpec,
+    extraction: DualExtraction,
+    query: ParametricCurveBoundarySource,
+    source_witness: SourceBoundaryChartWitness,
+    /,
+) -> SourceBoundaryChartWitness:
+    source_mesh = extraction.source
+    if (
+        source_witness.chart_dimension != 1
+        or source_witness.reference_dimension != 2
+        or source_witness.source_query_id != query.query_id
+        or source_witness.source_id != query.source_id
+        or source_witness.source_revision != query.source_revision
+    ):
+        raise ValueError("Dual curve conversion changed its retained source chart query.")
+    source_parameters_by_edge = _scaffold_curve_parameters(source_mesh, source_witness)
 
     target_edge_ids = np.asarray(mesh.entity_set(1).entity_ids, dtype=np.int64)
     target_edge_rows = _entity_vertex_rows(mesh, 1)
@@ -1295,14 +1436,13 @@ def _dual_quad_curve_witness(
                 if source_edge_id < 0 or source_ancestry is None:
                     continue
                 seen_target_edge_ids.add(target_edge_id)
-                source_vertex_parameters, chart_id, entity_id, occurrence = (
-                    source_ancestry
-                )
-                source_edge_row = source_edge_row_by_id[source_edge_id]
-                source_edge_endpoints = tuple(
-                    int(source_vertex_ids[int(value)])
-                    for value in source_edge_rows[source_edge_row]
-                )
+                (
+                    source_vertex_parameters,
+                    chart_id,
+                    entity_id,
+                    occurrence,
+                    source_edge_endpoints,
+                ) = source_ancestry
                 source_start = source_vertex_parameters[source_edge_endpoints[0]]
                 source_stop = source_vertex_parameters[source_edge_endpoints[1]]
                 edge_vertex_rows = tuple(
@@ -1494,6 +1634,124 @@ def _cell_entity_rows(mesh: CellMesh, dimension: int, /) -> tuple[np.ndarray, np
     return identifiers, rows
 
 
+def _dual_hex_output_groups(
+    base: NativeMeshConstruction,
+    mesh: CellMesh,
+    target_parent_global_ids: np.ndarray,
+    base_associations: dict[int, GeometryAssociation],
+    base_assoc_rows: dict[int, dict[int, int]],
+    output_associations: dict[int, GeometryAssociation],
+    /,
+) -> NativeMeshOrganization:
+    """Rebind scaffold zone identity, scopes and adjacency to the output mesh."""
+    target_cell_ids = np.asarray(mesh.entity_set(3).entity_ids, dtype=np.int64)
+    zones = []
+    # Zone IDs are bound to their mesh scope, so patch adjacency must name the
+    # rebuilt output zones rather than the scaffold zones.
+    zone_ids: dict[str, str] = {}
+    for zone in base.organization.zones:
+        source_zone_cells = set(
+            np.asarray(zone.scope.entity_ids, dtype=np.int64).tolist()
+        )
+        selected = target_cell_ids[
+            np.isin(
+                target_parent_global_ids,
+                np.asarray(tuple(source_zone_cells), dtype=np.int64),
+            )
+        ]
+        if selected.size:
+            output_zone = MeshZone(
+                zone.name,
+                zone.role,
+                _mesh_scope(mesh, 3, selected),
+                material_id=zone.material_id,
+                region_role=zone.region_role,
+            )
+            zone_ids[zone.zone_id] = output_zone.zone_id
+            zones.append(output_zone)
+
+    labels = []
+    for label in base.organization.labels:
+        dimension = label.scope.entity_dimension
+        if dimension not in output_associations:
+            continue
+        base_association = base_associations[dimension]
+        selected_source_ids = {
+            base_association.source_entity_ids[
+                base_assoc_rows[dimension][int(identifier)]
+            ]
+            for identifier in np.asarray(label.scope.entity_ids, dtype=np.int64).tolist()
+            if int(identifier) in base_assoc_rows[dimension]
+        }
+        target_ids = np.asarray(mesh.entity_set(dimension).entity_ids, dtype=np.int64)
+        target_association = output_associations[dimension]
+        selected = np.asarray(
+            [
+                int(identifier)
+                for identifier, source_id in zip(
+                    target_ids.tolist(), target_association.source_entity_ids, strict=True
+                )
+                if source_id in selected_source_ids
+            ],
+            dtype=np.int64,
+        )
+        if selected.size:
+            labels.append(MeshLabel(label.name, _mesh_scope(mesh, dimension, selected)))
+
+    patches = []
+    for patch in base.organization.patches:
+        dimension = patch.scope.entity_dimension
+        if dimension not in output_associations:
+            continue
+        base_association = base_associations[dimension]
+        selected_source_ids = {
+            base_association.source_entity_ids[
+                base_assoc_rows[dimension][int(identifier)]
+            ]
+            for identifier in np.asarray(patch.scope.entity_ids, dtype=np.int64).tolist()
+            if int(identifier) in base_assoc_rows[dimension]
+        }
+        target_ids = np.asarray(mesh.entity_set(dimension).entity_ids, dtype=np.int64)
+        target_association = output_associations[dimension]
+        selected = np.asarray(
+            [
+                int(identifier)
+                for identifier, source_id in zip(
+                    target_ids.tolist(), target_association.source_entity_ids, strict=True
+                )
+                if source_id in selected_source_ids
+            ],
+            dtype=np.int64,
+        )
+        if selected.size:
+            if any(value not in zone_ids for value in patch.adjacent_zone_ids):
+                raise ValueError(
+                    "Dual patch adjacency names a scaffold zone without output cells."
+                )
+            patches.append(
+                MeshPatch(
+                    patch.name,
+                    _mesh_scope(mesh, dimension, selected),
+                    connected=patch.connected,
+                    adjacent_zone_ids=tuple(
+                        zone_ids[value] for value in patch.adjacent_zone_ids
+                    ),
+                    source_adjacent_region_ids=patch.source_adjacent_region_ids,
+                    source_adjacent_region_occurrence_paths=(
+                        patch.source_adjacent_region_occurrence_paths
+                    ),
+                )
+            )
+    return NativeMeshOrganization(
+        boundary=base.organization.boundary,
+        patches=tuple(patches),
+        zones=tuple(zones),
+        labels=tuple(labels),
+        associations=tuple(output_associations[dimension] for dimension in (3, 2, 1, 0)),
+        surface_source=base.organization.surface_source,
+    )
+
+
 def _dual_hex_organization(
     source: NativePlcSource | NativeMappedHexSource,
     base: NativeMeshConstruction,
@@ -1636,111 +1894,13 @@ def _dual_hex_organization(
             source_region_sides=tuple(region_sides),
         )
 
-    target_cell_ids = np.asarray(mesh.entity_set(3).entity_ids, dtype=np.int64)
-    zones = []
-    # Zone IDs are bound to their mesh scope, so patch adjacency must name the
-    # rebuilt output zones rather than the scaffold zones.
-    zone_ids: dict[str, str] = {}
-    for zone in base.organization.zones:
-        source_zone_cells = set(
-            np.asarray(zone.scope.entity_ids, dtype=np.int64).tolist()
-        )
-        selected = target_cell_ids[
-            np.isin(
-                target_parent_global_ids,
-                np.asarray(tuple(source_zone_cells), dtype=np.int64),
-            )
-        ]
-        if selected.size:
-            output_zone = MeshZone(
-                zone.name,
-                zone.role,
-                _mesh_scope(mesh, 3, selected),
-                material_id=zone.material_id,
-                region_role=zone.region_role,
-            )
-            zone_ids[zone.zone_id] = output_zone.zone_id
-            zones.append(output_zone)
-
-    labels = []
-    for label in base.organization.labels:
-        dimension = label.scope.entity_dimension
-        if dimension not in output_associations:
-            continue
-        base_association = base_associations[dimension]
-        selected_source_ids = {
-            base_association.source_entity_ids[
-                base_assoc_rows[dimension][int(identifier)]
-            ]
-            for identifier in np.asarray(label.scope.entity_ids, dtype=np.int64).tolist()
-            if int(identifier) in base_assoc_rows[dimension]
-        }
-        target_ids = np.asarray(mesh.entity_set(dimension).entity_ids, dtype=np.int64)
-        target_association = output_associations[dimension]
-        selected = np.asarray(
-            [
-                int(identifier)
-                for identifier, source_id in zip(
-                    target_ids.tolist(), target_association.source_entity_ids, strict=True
-                )
-                if source_id in selected_source_ids
-            ],
-            dtype=np.int64,
-        )
-        if selected.size:
-            labels.append(MeshLabel(label.name, _mesh_scope(mesh, dimension, selected)))
-
-    patches = []
-    for patch in base.organization.patches:
-        dimension = patch.scope.entity_dimension
-        if dimension not in output_associations:
-            continue
-        base_association = base_associations[dimension]
-        selected_source_ids = {
-            base_association.source_entity_ids[
-                base_assoc_rows[dimension][int(identifier)]
-            ]
-            for identifier in np.asarray(patch.scope.entity_ids, dtype=np.int64).tolist()
-            if int(identifier) in base_assoc_rows[dimension]
-        }
-        target_ids = np.asarray(mesh.entity_set(dimension).entity_ids, dtype=np.int64)
-        target_association = output_associations[dimension]
-        selected = np.asarray(
-            [
-                int(identifier)
-                for identifier, source_id in zip(
-                    target_ids.tolist(), target_association.source_entity_ids, strict=True
-                )
-                if source_id in selected_source_ids
-            ],
-            dtype=np.int64,
-        )
-        if selected.size:
-            if any(value not in zone_ids for value in patch.adjacent_zone_ids):
-                raise ValueError(
-                    "Dual patch adjacency names a scaffold zone without output cells."
-                )
-            patches.append(
-                MeshPatch(
-                    patch.name,
-                    _mesh_scope(mesh, dimension, selected),
-                    connected=patch.connected,
-                    adjacent_zone_ids=tuple(
-                        zone_ids[value] for value in patch.adjacent_zone_ids
-                    ),
-                    source_adjacent_region_ids=patch.source_adjacent_region_ids,
-                    source_adjacent_region_occurrence_paths=(
-                        patch.source_adjacent_region_occurrence_paths
-                    ),
-                )
-            )
-    return NativeMeshOrganization(
-        boundary=base.organization.boundary,
-        patches=tuple(patches),
-        zones=tuple(zones),
-        labels=tuple(labels),
-        associations=tuple(output_associations[dimension] for dimension in (3, 2, 1, 0)),
-        surface_source=base.organization.surface_source,
+    return _dual_hex_output_groups(
+        base,
+        mesh,
+        target_parent_global_ids,
+        base_associations,
+        base_assoc_rows,
+        output_associations,
     )
 
 
@@ -2145,33 +2305,17 @@ def _quad_face_pieces(
     return tuple(pieces)
 
 
-def _restricted_boundary_chart_witness(
+def _restricted_scaffold_face_charts(
     scaffold_mesh: CellMesh,
-    scaffold_geometry: CellGeometrySpec,
     scaffold_witness: SourceBoundaryChartWitness,
-    mesh: CellMesh,
-    geometry: CellGeometrySpec,
-    tolerance: float | None,
     /,
-) -> SourceBoundaryChartWitness:
-    """Compose a scaffold boundary chart witness through exact child-in-parent maps.
-
-    Every output face on a witnessed scaffold face is split into reference
-    triangles whose exact parent-reference corner images span straight
-    triangles of that face; these are clipped exactly against the scaffold's
-    source pieces, so target and source pieces partition the same face.
-    Twisted (non-parallelogram) bilinear quadrilateral faces are refined until
-    the straight correspondence stays within half the fidelity tolerance.
-    """
-    if scaffold_witness.chart_dimension != 2 or scaffold_witness.reference_dimension != 3:
-        raise ValueError(
-            "Restricted boundary witnesses compose only volume face chart witnesses."
-        )
-    restriction = geometry.restriction_source
-    if restriction is None:
-        raise ValueError(
-            "A restricted boundary witness requires the output's exact parent restriction."
-        )
+) -> tuple[
+    tuple[tuple[_ReferencePoint, _ReferencePoint, _ReferencePoint], ...],
+    dict[
+        tuple[int, int], list[tuple[tuple[_FacePoint, ...], tuple[_FacePoint, ...], int]]
+    ],
+]:
+    """Index exact source chart pieces in the declared scaffold facet coordinates."""
     scaffold_kinds = {block.cell_kind for block in scaffold_mesh.blocks}
     if len(scaffold_kinds) != 1:
         raise ValueError("Restricted boundary witnesses require one scaffold cell kind.")
@@ -2205,11 +2349,129 @@ def _restricted_boundary_chart_witness(
         pieces_by_face.setdefault((int(scaffold_ids[row]), local), []).append(
             (tuple(point for point in planar if point is not None), source_points, row)
         )
+    return scaffold_frames, pieces_by_face
 
-    reference_maps = dict(
-        zip(restriction.block_names, restriction.parent_reference_maps, strict=True)
+
+def _restricted_triangle_charts(
+    piece: tuple[_FacePoint, ...],
+    straight: tuple[_FacePoint, ...],
+    reference: tuple[_ReferencePoint, ...],
+    pieces: tuple[_FacePoint, ...],
+    source_points: tuple[_FacePoint, ...],
+    frame: tuple[_ReferencePoint, _ReferencePoint, _ReferencePoint],
+    /,
+) -> tuple[list[_ReferencePoint], list[_FacePoint], Fraction, Fraction]:
+    """Pull a common exact clipping triangle back to both charts and verify orientation."""
+    target_triangle = []
+    parameters = []
+    for point in piece:
+        weights = _face_barycentric(point, straight)
+        target_triangle.append(
+            tuple(
+                sum(
+                    (
+                        weight * corner[axis]
+                        for weight, corner in zip(weights, reference, strict=True)
+                    ),
+                    Fraction(0),
+                )
+                for axis in range(3)
+            )
+        )
+        source_weights = _face_barycentric(point, pieces)
+        parameters.append(
+            (
+                sum(
+                    (
+                        weight * value[0]
+                        for weight, value in zip(
+                            source_weights,
+                            source_points,
+                            strict=True,
+                        )
+                    ),
+                    Fraction(0),
+                ),
+                sum(
+                    (
+                        weight * value[1]
+                        for weight, value in zip(
+                            source_weights,
+                            source_points,
+                            strict=True,
+                        )
+                    ),
+                    Fraction(0),
+                ),
+            )
+        )
+    local_target = tuple(
+        _reference_face_coordinates(frame, point) for point in target_triangle
     )
-    facets = source_fidelity_owner._volume_boundary_facet_lookup(mesh)
+    if any(point is None for point in local_target):
+        raise ValueError("Restricted boundary piece leaves its target face.")
+    target_sign = _face_area2(tuple(point for point in local_target if point is not None))
+    source_sign = _face_area2(tuple(parameters))
+    if target_sign == 0 or source_sign == 0:
+        raise ValueError("Restricted boundary chart piece is degenerate.")
+    return target_triangle, parameters, target_sign, source_sign
+
+
+def _restricted_quad_face_charts(
+    corners: tuple[tuple[ExactScalar, ...], ...],
+    face_vertices: tuple[int, ...],
+    face_reference: tuple[_ReferencePoint, ...],
+    parent_frame: tuple[_ReferencePoint, _ReferencePoint, _ReferencePoint],
+    witness: ReferenceCellMapWitnesses,
+    row: int,
+    scaffold_lipschitz_squared: Callable[[int], Fraction],
+    parent_id: int,
+    tolerance: float | None,
+    /,
+) -> tuple[tuple[tuple[_FacePoint, ...], tuple[_ReferencePoint, ...]], ...]:
+    """Certify and subdivide a twisted bilinear parent-face map at its fidelity budget."""
+    face_parent = tuple(
+        tuple(
+            rational_coefficient(value, role="Parent face corner")
+            for value in corners[index]
+        )
+        for index in face_vertices
+    )
+    twist = tuple(
+        face_parent[0][axis]
+        - face_parent[1][axis]
+        + face_parent[2][axis]
+        - face_parent[3][axis]
+        for axis in range(3)
+    )
+    subdivisions = 1
+    if any(twist):
+        _require_bilinear_face_chart(
+            None
+            if witness.source_reference_chart_arguments is None
+            else witness.source_reference_chart_arguments[row],
+            face_reference,
+            face_parent,
+        )
+        subdivisions = _bilinear_face_subdivisions(
+            scaffold_lipschitz_squared(parent_id),
+            sum((value * value for value in twist), Fraction(0)),
+            tolerance,
+        )
+    return _quad_face_pieces(
+        face_reference,
+        face_parent,
+        parent_frame,
+        subdivisions,
+    )
+
+
+def _restricted_scaffold_lipschitz_lookup(
+    scaffold_mesh: CellMesh,
+    scaffold_geometry: CellGeometrySpec,
+    /,
+) -> Callable[[int], Fraction]:
+    """Bind a per-construction exact enclosure cache for twisted scaffold faces."""
     scaffold_elements, scaffold_routes, _ = scaffold_geometry.resolve(scaffold_mesh)
     scaffold_coordinates = scaffold_geometry.source_coordinates()
     scaffold_rows = {
@@ -2240,6 +2502,48 @@ def _restricted_boundary_chart_witness(
         )
         lipschitz_squared[cell_id] = value
         return value
+
+    return scaffold_lipschitz_squared
+
+
+def _restricted_boundary_chart_witness(
+    scaffold_mesh: CellMesh,
+    scaffold_geometry: CellGeometrySpec,
+    scaffold_witness: SourceBoundaryChartWitness,
+    mesh: CellMesh,
+    geometry: CellGeometrySpec,
+    tolerance: float | None,
+    /,
+) -> SourceBoundaryChartWitness:
+    """Compose a scaffold boundary chart witness through exact child-in-parent maps.
+
+    Every output face on a witnessed scaffold face is split into reference
+    triangles whose exact parent-reference corner images span straight
+    triangles of that face; these are clipped exactly against the scaffold's
+    source pieces, so target and source pieces partition the same face.
+    Twisted (non-parallelogram) bilinear quadrilateral faces are refined until
+    the straight correspondence stays within half the fidelity tolerance.
+    """
+    if scaffold_witness.chart_dimension != 2 or scaffold_witness.reference_dimension != 3:
+        raise ValueError(
+            "Restricted boundary witnesses compose only volume face chart witnesses."
+        )
+    restriction = geometry.restriction_source
+    if restriction is None:
+        raise ValueError(
+            "A restricted boundary witness requires the output's exact parent restriction."
+        )
+    scaffold_frames, pieces_by_face = _restricted_scaffold_face_charts(
+        scaffold_mesh, scaffold_witness
+    )
+
+    reference_maps = dict(
+        zip(restriction.block_names, restriction.parent_reference_maps, strict=True)
+    )
+    facets = source_fidelity_owner._volume_boundary_facet_lookup(mesh)
+    scaffold_lipschitz_squared = _restricted_scaffold_lipschitz_lookup(
+        scaffold_mesh, scaffold_geometry
+    )
 
     cell_ids: list[int] = []
     face_ids: list[int] = []
@@ -2303,39 +2607,16 @@ def _restricted_boundary_chart_witness(
                 if len(face_vertices) == 3:
                     face_pieces = ((planar_corners, face_reference),)
                 else:
-                    face_parent = tuple(
-                        tuple(
-                            rational_coefficient(value, role="Parent face corner")
-                            for value in corners[index]
-                        )
-                        for index in face_vertices
-                    )
-                    twist = tuple(
-                        face_parent[0][axis]
-                        - face_parent[1][axis]
-                        + face_parent[2][axis]
-                        - face_parent[3][axis]
-                        for axis in range(3)
-                    )
-                    subdivisions = 1
-                    if any(twist):
-                        _require_bilinear_face_chart(
-                            None
-                            if witness.source_reference_chart_arguments is None
-                            else witness.source_reference_chart_arguments[row],
-                            face_reference,
-                            face_parent,
-                        )
-                        subdivisions = _bilinear_face_subdivisions(
-                            scaffold_lipschitz_squared(parent_id),
-                            sum((value * value for value in twist), Fraction(0)),
-                            tolerance,
-                        )
-                    face_pieces = _quad_face_pieces(
+                    face_pieces = _restricted_quad_face_charts(
+                        corners,
+                        face_vertices,
                         face_reference,
-                        face_parent,
                         scaffold_frames[parent_face],
-                        subdivisions,
+                        witness,
+                        row,
+                        scaffold_lipschitz_squared,
+                        parent_id,
+                        tolerance,
                     )
                 for straight, reference in face_pieces:
                     for pieces, source_points, scaffold_row in pieces_by_face[
@@ -2346,69 +2627,16 @@ def _restricted_boundary_chart_witness(
                             piece = (clipped[0], clipped[fan], clipped[fan + 1])
                             if _face_area2(piece) == 0:
                                 continue
-                            target_triangle = []
-                            parameters = []
-                            for point in piece:
-                                weights = _face_barycentric(point, straight)
-                                target_triangle.append(
-                                    tuple(
-                                        sum(
-                                            (
-                                                weight * corner[axis]
-                                                for weight, corner in zip(
-                                                    weights, reference, strict=True
-                                                )
-                                            ),
-                                            Fraction(0),
-                                        )
-                                        for axis in range(3)
-                                    )
-                                )
-                                source_weights = _face_barycentric(point, pieces)
-                                parameters.append(
-                                    (
-                                        sum(
-                                            (
-                                                weight * value[0]
-                                                for weight, value in zip(
-                                                    source_weights,
-                                                    source_points,
-                                                    strict=True,
-                                                )
-                                            ),
-                                            Fraction(0),
-                                        ),
-                                        sum(
-                                            (
-                                                weight * value[1]
-                                                for weight, value in zip(
-                                                    source_weights,
-                                                    source_points,
-                                                    strict=True,
-                                                )
-                                            ),
-                                            Fraction(0),
-                                        ),
-                                    )
-                                )
-                            local_target = tuple(
-                                _reference_face_coordinates(frame, point)
-                                for point in target_triangle
-                            )
-                            if any(point is None for point in local_target):
-                                raise ValueError(
-                                    "Restricted boundary piece leaves its target face."
-                                )
-                            target_sign = _face_area2(
-                                tuple(
-                                    point for point in local_target if point is not None
+                            target_triangle, parameters, target_sign, source_sign = (
+                                _restricted_triangle_charts(
+                                    piece,
+                                    straight,
+                                    reference,
+                                    pieces,
+                                    source_points,
+                                    frame,
                                 )
                             )
-                            source_sign = _face_area2(tuple(parameters))
-                            if target_sign == 0 or source_sign == 0:
-                                raise ValueError(
-                                    "Restricted boundary chart piece is degenerate."
-                                )
                             cell_ids.append(cell_id)
                             face_ids.append(int(facet[0]))
                             local_faces.append(local_face)
@@ -4141,17 +4369,194 @@ def _mapped_grid_compliance(
     )
 
 
-def _mapped_face_chart_witness(
+def _mapped_chart_cross(
+    first: tuple[Fraction, Fraction], second: tuple[Fraction, Fraction], /
+) -> Fraction:
+    return first[0] * second[1] - first[1] * second[0]
+
+
+def _mapped_chart_area2(points: tuple[tuple[Fraction, Fraction], ...], /) -> Fraction:
+    return sum(
+        (
+            _mapped_chart_cross(points[row], points[(row + 1) % len(points)])
+            for row in range(len(points))
+        ),
+        Fraction(0),
+    )
+
+
+def _clip_mapped_source_triangle(
+    subject: tuple[tuple[Fraction, Fraction], ...],
+    triangle: tuple[tuple[Fraction, Fraction], ...],
+    /,
+) -> tuple[tuple[Fraction, Fraction], ...]:
+    clip = triangle if _mapped_chart_area2(triangle) > 0 else tuple(reversed(triangle))
+    polygon = list(subject)
+    for edge_row in range(3):
+        edge_start = clip[edge_row]
+        edge_end = clip[(edge_row + 1) % 3]
+        direction = (edge_end[0] - edge_start[0], edge_end[1] - edge_start[1])
+        result: list[tuple[Fraction, Fraction]] = []
+        if not polygon:
+            break
+        start = polygon[-1]
+        start_gap = _mapped_chart_cross(
+            direction,
+            (start[0] - edge_start[0], start[1] - edge_start[1]),
+        )
+        for end in polygon:
+            end_gap = _mapped_chart_cross(
+                direction,
+                (end[0] - edge_start[0], end[1] - edge_start[1]),
+            )
+            if (start_gap >= 0) != (end_gap >= 0):
+                fraction = start_gap / (start_gap - end_gap)
+                intersection = (
+                    start[0] + fraction * (end[0] - start[0]),
+                    start[1] + fraction * (end[1] - start[1]),
+                )
+                if not result or result[-1] != intersection:
+                    result.append(intersection)
+            if end_gap >= 0 and (not result or result[-1] != end):
+                result.append(end)
+            start, start_gap = end, end_gap
+        if len(result) > 1 and result[0] == result[-1]:
+            result.pop()
+        polygon = result
+    changed = True
+    while changed and len(polygon) >= 3:
+        changed = False
+        for row in range(len(polygon)):
+            previous = polygon[row - 1]
+            current = polygon[row]
+            following = polygon[(row + 1) % len(polygon)]
+            if (
+                _mapped_chart_cross(
+                    (current[0] - previous[0], current[1] - previous[1]),
+                    (following[0] - current[0], following[1] - current[1]),
+                )
+                == 0
+            ):
+                polygon.pop(row)
+                changed = True
+                break
+    return tuple(polygon)
+
+
+def _mapped_quad_coordinates(
+    point: tuple[Fraction, Fraction],
+    quad: tuple[tuple[Fraction, Fraction], ...],
+    /,
+) -> tuple[Fraction, Fraction]:
+    first = (quad[1][0] - quad[0][0], quad[1][1] - quad[0][1])
+    second = (quad[3][0] - quad[0][0], quad[3][1] - quad[0][1])
+    delta = (point[0] - quad[0][0], point[1] - quad[0][1])
+    determinant = _mapped_chart_cross(first, second)
+    if determinant == 0:
+        raise ValueError("Mapped target root-face chart is singular.")
+    return (
+        _mapped_chart_cross(delta, second) / determinant,
+        _mapped_chart_cross(first, delta) / determinant,
+    )
+
+
+def _mapped_triangle_parameters(
+    point: tuple[Fraction, Fraction],
+    triangle: tuple[tuple[Fraction, Fraction], ...],
+    /,
+) -> tuple[Fraction, Fraction]:
+    first = (triangle[1][0] - triangle[0][0], triangle[1][1] - triangle[0][1])
+    second = (triangle[2][0] - triangle[0][0], triangle[2][1] - triangle[0][1])
+    delta = (point[0] - triangle[0][0], point[1] - triangle[0][1])
+    determinant = _mapped_chart_cross(first, second)
+    if determinant == 0:
+        raise ValueError("Mapped source root-face chart is singular.")
+    return (
+        _mapped_chart_cross(delta, second) / determinant,
+        _mapped_chart_cross(first, delta) / determinant,
+    )
+
+
+def _mapped_face_overlap_charts(
+    uv_triangle: tuple[_FacePoint, ...],
+    target_uv: tuple[_FacePoint, ...],
+    source_uv: tuple[_FacePoint, ...],
+    target_reference_vertices: tuple[_ReferencePoint, ...],
+    target_local_vertices: tuple[int, ...],
+    /,
+) -> tuple[
+    tuple[_ReferencePoint, ...],
+    tuple[tuple[float, ...], ...],
+    tuple[_FacePoint, ...],
+    Fraction,
+    Fraction,
+]:
+    """Evaluate exact target and source coordinates and retain the common oriented piece."""
+    target_local_points = tuple(
+        _mapped_quad_coordinates(point, target_uv) for point in uv_triangle
+    )
+    target_reference_rational_points = tuple(
+        tuple(
+            target_reference_vertices[target_local_vertices[0]][axis]
+            + target_local_points[point_row][0]
+            * (
+                target_reference_vertices[target_local_vertices[1]][axis]
+                - target_reference_vertices[target_local_vertices[0]][axis]
+            )
+            + target_local_points[point_row][1]
+            * (
+                target_reference_vertices[target_local_vertices[3]][axis]
+                - target_reference_vertices[target_local_vertices[0]][axis]
+            )
+            for axis in range(3)
+        )
+        for point_row in range(3)
+    )
+    target_reference_points = tuple(
+        tuple(float(value) for value in point)
+        for point in target_reference_rational_points
+    )
+    source_uv_parameters = tuple(
+        _mapped_triangle_parameters(point, source_uv) for point in uv_triangle
+    )
+    target_orientation = _mapped_chart_cross(
+        (
+            target_local_points[1][0] - target_local_points[0][0],
+            target_local_points[1][1] - target_local_points[0][1],
+        ),
+        (
+            target_local_points[2][0] - target_local_points[0][0],
+            target_local_points[2][1] - target_local_points[0][1],
+        ),
+    )
+    source_orientation = _mapped_chart_cross(
+        (
+            source_uv_parameters[1][0] - source_uv_parameters[0][0],
+            source_uv_parameters[1][1] - source_uv_parameters[0][1],
+        ),
+        (
+            source_uv_parameters[2][0] - source_uv_parameters[0][0],
+            source_uv_parameters[2][1] - source_uv_parameters[0][1],
+        ),
+    )
+    if target_orientation == 0 or source_orientation == 0:
+        raise ValueError("Mapped source/target chart intersection is degenerate.")
+    return (
+        target_reference_rational_points,
+        target_reference_points,
+        source_uv_parameters,
+        target_orientation,
+        source_orientation,
+    )
+
+
+def _mapped_face_chart_rows(
     source: NativeMappedHexSource,
-    construction: MappedGridHexConstruction,
-    geometry: CellGeometrySpec,
     query: MappedReferenceBoundarySource,
     /,
-) -> SourceBoundaryChartWitness:
-    """Partition each target hex face by its exact source PLC triangle charts."""
-    mesh = construction.mesh
+) -> dict[int, list[tuple[str, int]]]:
+    """Select admitted authored chart occurrences by their stable root face."""
     relation = source.root_relation
-    controls_by_cell = _mapped_reference_cell_charts(source, construction)
     source_keys = tuple(
         zip(
             relation.polygon_source_entity_keys,
@@ -4175,110 +4580,22 @@ def _mapped_face_chart_witness(
             raise ValueError("Mapped source query chart lost its authored PLC facet key.")
         root_face_id = int(relation.polygon_root_face_global_ids[source_row])
         charts_by_root_face.setdefault(root_face_id, []).append((chart_id, source_row))
+    return charts_by_root_face
 
-    def cross2(
-        first: tuple[Fraction, Fraction], second: tuple[Fraction, Fraction], /
-    ) -> Fraction:
-        return first[0] * second[1] - first[1] * second[0]
 
-    def signed_double_area(points: tuple[tuple[Fraction, Fraction], ...], /) -> Fraction:
-        return sum(
-            (
-                cross2(points[row], points[(row + 1) % len(points)])
-                for row in range(len(points))
-            ),
-            Fraction(0),
-        )
-
-    def clip_triangle(
-        subject: tuple[tuple[Fraction, Fraction], ...],
-        triangle: tuple[tuple[Fraction, Fraction], ...],
-        /,
-    ) -> tuple[tuple[Fraction, Fraction], ...]:
-        clip = triangle if signed_double_area(triangle) > 0 else tuple(reversed(triangle))
-        polygon = list(subject)
-        for edge_row in range(3):
-            edge_start = clip[edge_row]
-            edge_end = clip[(edge_row + 1) % 3]
-            direction = (edge_end[0] - edge_start[0], edge_end[1] - edge_start[1])
-            result: list[tuple[Fraction, Fraction]] = []
-            if not polygon:
-                break
-            start = polygon[-1]
-            start_gap = cross2(
-                direction,
-                (start[0] - edge_start[0], start[1] - edge_start[1]),
-            )
-            for end in polygon:
-                end_gap = cross2(
-                    direction,
-                    (end[0] - edge_start[0], end[1] - edge_start[1]),
-                )
-                if (start_gap >= 0) != (end_gap >= 0):
-                    fraction = start_gap / (start_gap - end_gap)
-                    intersection = (
-                        start[0] + fraction * (end[0] - start[0]),
-                        start[1] + fraction * (end[1] - start[1]),
-                    )
-                    if not result or result[-1] != intersection:
-                        result.append(intersection)
-                if end_gap >= 0 and (not result or result[-1] != end):
-                    result.append(end)
-                start, start_gap = end, end_gap
-            if len(result) > 1 and result[0] == result[-1]:
-                result.pop()
-            polygon = result
-        changed = True
-        while changed and len(polygon) >= 3:
-            changed = False
-            for row in range(len(polygon)):
-                previous = polygon[row - 1]
-                current = polygon[row]
-                following = polygon[(row + 1) % len(polygon)]
-                if (
-                    cross2(
-                        (current[0] - previous[0], current[1] - previous[1]),
-                        (following[0] - current[0], following[1] - current[1]),
-                    )
-                    == 0
-                ):
-                    polygon.pop(row)
-                    changed = True
-                    break
-        return tuple(polygon)
-
-    def local_face_coordinates(
-        point: tuple[Fraction, Fraction],
-        quad: tuple[tuple[Fraction, Fraction], ...],
-        /,
-    ) -> tuple[Fraction, Fraction]:
-        first = (quad[1][0] - quad[0][0], quad[1][1] - quad[0][1])
-        second = (quad[3][0] - quad[0][0], quad[3][1] - quad[0][1])
-        delta = (point[0] - quad[0][0], point[1] - quad[0][1])
-        determinant = cross2(first, second)
-        if determinant == 0:
-            raise ValueError("Mapped target root-face chart is singular.")
-        return (
-            cross2(delta, second) / determinant,
-            cross2(first, delta) / determinant,
-        )
-
-    def source_parameters(
-        point: tuple[Fraction, Fraction],
-        triangle: tuple[tuple[Fraction, Fraction], ...],
-        /,
-    ) -> tuple[Fraction, Fraction]:
-        first = (triangle[1][0] - triangle[0][0], triangle[1][1] - triangle[0][1])
-        second = (triangle[2][0] - triangle[0][0], triangle[2][1] - triangle[0][1])
-        delta = (point[0] - triangle[0][0], point[1] - triangle[0][1])
-        determinant = cross2(first, second)
-        if determinant == 0:
-            raise ValueError("Mapped source root-face chart is singular.")
-        return (
-            cross2(delta, second) / determinant,
-            cross2(first, delta) / determinant,
-        )
-
+def _mapped_hex_face_owners(
+    mesh: CellMesh,
+    construction: MappedGridHexConstruction,
+    /,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    tuple[tuple[int, ...], ...],
+    tuple[_ReferencePoint, ...],
+    dict[int, list[tuple[int, int]]],
+]:
+    """Bind exact target face/cell incidence to the selected root ancestry."""
     target_face_rows = {
         frozenset(int(value) for value in face): row
         for row, face in enumerate(_entity_vertex_rows(mesh, 2))
@@ -4309,15 +4626,42 @@ def _mapped_face_chart_witness(
                 if face_row is None or int(target_parent_dimensions[face_row]) != 2:
                     continue
                 face_owners.setdefault(face_row, []).append((int(cell_id), local_face))
+    return (
+        target_face_entity_ids,
+        target_parent_dimensions,
+        target_parent_ids,
+        target_local_faces,
+        target_reference_vertices,
+        face_owners,
+    )
 
-    root_face_ids = np.asarray(relation.polygon_root_face_global_ids, dtype=np.int64)
+
+def _mapped_face_chart_witness(
+    source: NativeMappedHexSource,
+    construction: MappedGridHexConstruction,
+    geometry: CellGeometrySpec,
+    query: MappedReferenceBoundarySource,
+    /,
+) -> SourceBoundaryChartWitness:
+    """Partition each target hex face by its exact source PLC triangle charts."""
+    mesh = construction.mesh
+    relation = source.root_relation
+    controls_by_cell = _mapped_reference_cell_charts(source, construction)
+    charts_by_root_face = _mapped_face_chart_rows(source, query)
+
+    (
+        target_face_entity_ids,
+        target_parent_dimensions,
+        target_parent_ids,
+        target_local_faces,
+        target_reference_vertices,
+        face_owners,
+    ) = _mapped_hex_face_owners(mesh, construction)
+
     root_cells = np.asarray(relation.polygon_root_cell_global_ids, dtype=np.int64)
     root_local_faces = np.asarray(
         relation.polygon_root_local_face_indices, dtype=np.int32
     )
-    rows_by_root_face: dict[int, list[int]] = {}
-    for row, root_face_id in enumerate(root_face_ids.tolist()):
-        rows_by_root_face.setdefault(int(root_face_id), []).append(row)
     chart_cell_ids: list[int] = []
     chart_face_ids: list[int] = []
     chart_local_faces: list[int] = []
@@ -4377,15 +4721,15 @@ def _mapped_face_chart_witness(
             root_local_face,
             target_root_corners,
         )
-        target_area = abs(signed_double_area(target_uv))
+        target_area = abs(_mapped_chart_area2(target_uv))
         covered_area = Fraction(0)
         for chart_id, source_row in face_chart_entries:
             source_key = query.chart_source_key(2, chart_id)
             source_uv = query.chart_face_uv(chart_id)
-            clipped = clip_triangle(target_uv, source_uv)
+            clipped = _clip_mapped_source_triangle(target_uv, source_uv)
             if len(clipped) < 3:
                 continue
-            area = abs(signed_double_area(clipped))
+            area = abs(_mapped_chart_area2(clipped))
             if area == 0:
                 continue
             covered_area += area
@@ -4404,57 +4748,19 @@ def _mapped_face_chart_witness(
                     clipped[triangle_row],
                     clipped[triangle_row + 1],
                 )
-                target_local_points = tuple(
-                    local_face_coordinates(point, target_uv) for point in uv_triangle
+                (
+                    target_reference_rational_points,
+                    target_reference_points,
+                    source_uv_parameters,
+                    target_orientation,
+                    source_orientation,
+                ) = _mapped_face_overlap_charts(
+                    uv_triangle,
+                    target_uv,
+                    source_uv,
+                    target_reference_vertices,
+                    target_local_vertices,
                 )
-                target_reference_rational_points = tuple(
-                    tuple(
-                        target_reference_vertices[target_local_vertices[0]][axis]
-                        + target_local_points[point_row][0]
-                        * (
-                            target_reference_vertices[target_local_vertices[1]][axis]
-                            - target_reference_vertices[target_local_vertices[0]][axis]
-                        )
-                        + target_local_points[point_row][1]
-                        * (
-                            target_reference_vertices[target_local_vertices[3]][axis]
-                            - target_reference_vertices[target_local_vertices[0]][axis]
-                        )
-                        for axis in range(3)
-                    )
-                    for point_row in range(3)
-                )
-                target_reference_points = tuple(
-                    tuple(float(value) for value in point)
-                    for point in target_reference_rational_points
-                )
-                source_uv_parameters = tuple(
-                    source_parameters(point, source_uv) for point in uv_triangle
-                )
-                target_orientation = cross2(
-                    (
-                        target_local_points[1][0] - target_local_points[0][0],
-                        target_local_points[1][1] - target_local_points[0][1],
-                    ),
-                    (
-                        target_local_points[2][0] - target_local_points[0][0],
-                        target_local_points[2][1] - target_local_points[0][1],
-                    ),
-                )
-                source_orientation = cross2(
-                    (
-                        source_uv_parameters[1][0] - source_uv_parameters[0][0],
-                        source_uv_parameters[1][1] - source_uv_parameters[0][1],
-                    ),
-                    (
-                        source_uv_parameters[2][0] - source_uv_parameters[0][0],
-                        source_uv_parameters[2][1] - source_uv_parameters[0][1],
-                    ),
-                )
-                if target_orientation == 0 or source_orientation == 0:
-                    raise ValueError(
-                        "Mapped source/target chart intersection is degenerate."
-                    )
                 chart_cell_ids.append(target_cell_id)
                 chart_face_ids.append(int(target_face_entity_ids[target_face_row]))
                 chart_local_faces.append(target_local_face)
@@ -4508,16 +4814,11 @@ def _mapped_face_chart_witness(
     )
 
 
-def _mapped_edge_chart_witness(
-    source: NativeMappedHexSource,
-    construction: MappedGridHexConstruction,
-    geometry: CellGeometrySpec,
+def _mapped_edge_chart_rows(
     query: MappedReferenceBoundarySource,
     /,
-) -> SourceBoundaryChartWitness:
-    """Bind mapped target edge pieces to exact authored PLC segment charts."""
-    mesh = construction.mesh
-    controls_by_cell = _mapped_reference_cell_charts(source, construction)
+) -> dict[tuple[int, int], list[tuple[str, int]]]:
+    """Qualify authored curve chart keys and their root geometry strata."""
     relation_keys = tuple(
         zip(
             query.segment_source_entity_keys,
@@ -4540,6 +4841,45 @@ def _mapped_edge_chart_witness(
         charts_by_root_entity.setdefault((dimension, root_entity_id), []).append(
             (chart_id, relation_row)
         )
+    return charts_by_root_entity
+
+
+def _require_mapped_edge_chart_coverage(
+    charts_by_root_entity: dict[tuple[int, int], list[tuple[str, int]]],
+    intervals_by_chart: dict[str, list[tuple[Fraction, Fraction]]],
+    /,
+) -> None:
+    """Require the exact oriented target pieces to exhaust each admitted source curve chart."""
+    selected_chart_ids = {
+        chart_id for entries in charts_by_root_entity.values() for chart_id, _ in entries
+    }
+    for chart_id in selected_chart_ids:
+        ordered = sorted(intervals_by_chart.get(chart_id, ()))
+        if (
+            not ordered
+            or ordered[0][0] != 0
+            or ordered[-1][1] != 1
+            or any(
+                left[1] != right[0]
+                for left, right in zip(ordered, ordered[1:], strict=True)
+            )
+        ):
+            raise ValueError(
+                f"Mapped output edges do not exhaust source curve chart {chart_id}."
+            )
+
+
+def _mapped_edge_chart_witness(
+    source: NativeMappedHexSource,
+    construction: MappedGridHexConstruction,
+    geometry: CellGeometrySpec,
+    query: MappedReferenceBoundarySource,
+    /,
+) -> SourceBoundaryChartWitness:
+    """Bind mapped target edge pieces to exact authored PLC segment charts."""
+    mesh = construction.mesh
+    controls_by_cell = _mapped_reference_cell_charts(source, construction)
+    charts_by_root_entity = _mapped_edge_chart_rows(query)
 
     target_edge_rows = {
         frozenset(int(value) for value in edge): row
@@ -4683,23 +5023,7 @@ def _mapped_edge_chart_witness(
             intervals_by_chart.setdefault(chart_id, []).append(
                 (min(parameters), max(parameters))
             )
-    selected_chart_ids = {
-        chart_id for entries in charts_by_root_entity.values() for chart_id, _ in entries
-    }
-    for chart_id in selected_chart_ids:
-        ordered = sorted(intervals_by_chart.get(chart_id, ()))
-        if (
-            not ordered
-            or ordered[0][0] != 0
-            or ordered[-1][1] != 1
-            or any(
-                left[1] != right[0]
-                for left, right in zip(ordered, ordered[1:], strict=True)
-            )
-        ):
-            raise ValueError(
-                f"Mapped output edges do not exhaust source curve chart {chart_id}."
-            )
+    _require_mapped_edge_chart_coverage(charts_by_root_entity, intervals_by_chart)
     if not chart_cell_ids:
         raise ValueError("Mapped source query produced no target curve chart witnesses.")
     return SourceBoundaryChartWitness(

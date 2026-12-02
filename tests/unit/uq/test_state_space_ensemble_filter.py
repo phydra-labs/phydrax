@@ -45,7 +45,7 @@ def _problem(*, mask: Any = None) -> Any:
     )
 
 
-def test_state_space_ensemble_filter_scenario_1() -> None:
+def test_etkf_matches_linear_gaussian_mean_and_variance() -> None:
     problem = _problem()
     exact = phx.uq.kalman_filter(problem)
     ensemble = phx.uq.ensemble_transform_kalman_filter(
@@ -59,6 +59,9 @@ def test_state_space_ensemble_filter_scenario_1() -> None:
         variances[..., 0], exact.filtered_covariances[..., 0, 0], atol=0.04
     )
     assert jnp.all(ensemble.status == phx.uq.ENSEMBLE_FILTER_SUCCESS)
+
+
+def test_streaming_and_batch_etkf_are_identical() -> None:
     problem = _problem()
     batch = phx.uq.ensemble_transform_kalman_filter(jr.key(21), problem, ensemble_size=32)
     state = phx.uq.initialize_ensemble_filter(jr.key(21), problem, ensemble_size=32)
@@ -72,6 +75,9 @@ def test_state_space_ensemble_filter_scenario_1() -> None:
         jnp.stack([record.analysis_ensemble for record in records]),
         batch.analysis_ensembles,
     )
+
+
+def test_missing_observation_is_forecast_only_and_smoother_is_terminally_exact() -> None:
     problem = _problem(mask=jnp.asarray([[True], [False]]))
     filtered = phx.uq.ensemble_transform_kalman_filter(
         jr.key(22), problem, ensemble_size=64
@@ -85,7 +91,7 @@ def test_state_space_ensemble_filter_scenario_1() -> None:
     assert predictive.samples.data.shape == (2, 64, 1)
 
 
-def test_state_space_ensemble_filter_scenario_2() -> None:
+def test_nonlinear_gaussian_observation_and_diagnostics() -> None:
     base = _problem()
     observation = phx.stochastic.GaussianObservationModel(
         lambda state, time, context: state**2,
@@ -113,6 +119,9 @@ def test_state_space_ensemble_filter_scenario_2() -> None:
     assert diagnostics.passed
     assert jnp.all(diagnostics.effective_rank <= 1)
     assert jnp.all(diagnostics.ensemble_spread >= 0.0)
+
+
+def test_model_observation_location_requires_exact_pointwise_sizes() -> None:
     network = MLP(in_size=2, out_size=1, width_size=4, depth=1, key=jr.key(4))
     location = phx.stochastic.ModelObservationLocation(
         network, state_shape=(1,), observation_shape=(1,), time_input=True
@@ -129,6 +138,9 @@ def test_state_space_ensemble_filter_scenario_2() -> None:
         phx.stochastic.ModelObservationLocation(
             network, state_shape=(1,), observation_shape=(1,)
         )
+
+
+def test_port_declaring_observation_location_binds_declared_owner_ports() -> None:
     owner = phx.ModelPorts(
         inputs=(full_port("latent.state", (1,)), full_port("latent.time", ())),
         outputs=(full_port("sensor.reading", (1,)),),

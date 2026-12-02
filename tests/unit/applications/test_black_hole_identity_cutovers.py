@@ -37,7 +37,7 @@ def _qnm_table(
     )
 
 
-def test_black_hole_identity_cutovers_scenario_1() -> None:
+def test_schwarzschild_force_identity_binds_mass_light_scale_and_state() -> None:
     astro = phx.applications.astrodynamics
     context = _astrodynamics_context()
     baseline = astro.Schwarzschild1PNForce(4.0, context, speed_of_light=10.0)
@@ -71,6 +71,9 @@ def test_black_hole_identity_cutovers_scenario_1() -> None:
         astro.Schwarzschild1PNForce(0.0, context)
     with pytest.raises(ValueError, match=r"shape \(6,\)"):
         baseline.evaluate(0.0, jnp.ones(5))
+
+
+def test_compact_equation_of_state_and_tov_bind_table_and_grid_identity() -> None:
     compact = phx.applications.compact_objects
     pressure = np.asarray([0.0, 0.1, 0.2])
     energy = np.asarray([1.0, 1.2, 1.4])
@@ -112,6 +115,9 @@ def test_black_hole_identity_cutovers_scenario_1() -> None:
     with pytest.raises(ValueError, match="geometric units"):
         # ty: ignore[invalid-argument-type]
         compact.EquationOfStateTable([0.0, 0.1], [1.0, 1.2], unit_system="SI")
+
+
+def test_ringdown_mode_table_rejects_invalid_damping_identity_and_provenance() -> None:
     physics = phx.applications.astrophysics
     provenance = physics.ObservationDataProvenance.native("catalog")
 

@@ -22,7 +22,7 @@ from phydrax.equations.fem._robustness import (
 from phydrax.integration import GaussLegendreRule, ReferenceTriangleRule
 
 
-def test_fem_robustness_scenario_1() -> None:
+def test_conservative_subcell_projection_preserves_contents_and_constants() -> None:
     element = SimplexNodalFamily("triangle", 2).finite_element()
     plan = ConservativeSubcellPlan(element, ReferenceTriangleRule(GaussLegendreRule(6)))
     state = jnp.linspace(-0.2, 0.8, element.local_dof_count * 2).reshape(
@@ -53,6 +53,9 @@ def test_fem_robustness_scenario_1() -> None:
         rtol=0.0,
         atol=0.0,
     )
+
+
+def test_sensor_hysteresis_keeps_correction_strength_until_release() -> None:
     plan = RobustnessSensorPlan(
         activation=0.2,
         release=0.1,
@@ -68,6 +71,9 @@ def test_fem_robustness_scenario_1() -> None:
     assert retained.strength[0] > 0.0
     assert not bool(released.troubled[0])
     np.testing.assert_allclose(released.strength, 0.0, atol=0.0)
+
+
+def test_correction_ladder_selects_shared_face_rate_and_conserves_content() -> None:
     high = ConservationStageFluxRateBlock(
         jnp.asarray(((10.0,),)),
         jnp.asarray((0,), dtype=jnp.int32),

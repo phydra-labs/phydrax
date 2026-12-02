@@ -1138,6 +1138,100 @@ class CadStage:
 
     def _split_periodic_bands(self) -> None:
         """Refine all incident uses before cutting winding faces into chart loops."""
+        plans, cuts, owners = self._periodic_band_cut_requests()
+        if not plans:
+            return
+        replacements, cut_vertices = self._split_periodic_band_edges(cuts, owners)
+
+        child_to_source: dict[int, int] = {
+            child: edge for edge, children in replacements.items() for child in children
+        }
+        for face in self.faces:
+            loops = []
+            for loop in face.loops:
+                refined = []
+                for coedge in loop:
+                    children = replacements.get(coedge.edge)
+                    if children is None:
+                        refined.append(coedge)
+                        continue
+                    resolved, pcurve = self._ring_pcurve(face, coedge)
+                    for child in children if coedge.sense > 0 else reversed(children):
+                        refined.append(replace(resolved, edge=child, pcurve=pcurve))
+                loops.append(refined)
+            face.loops = loops
+        for face, phases in plans:
+            rings = face.loops
+            starts = []
+            heights = []
+            for ring, phase in zip(rings, phases, strict=True):
+                source_edge = child_to_source[ring[0].edge]
+                vertex = cut_vertices[source_edge, phase]
+                position = next(
+                    index
+                    for index, use in enumerate(ring)
+                    if self.edge_vertices[use.edge][0 if use.sense > 0 else 1] == vertex
+                )
+                ring[:] = ring[position:] + ring[:position]
+                starts.append(vertex)
+                ring_pcurve = ring[0].pcurve
+                if ring_pcurve is None:
+                    raise CadCodecInvariantError(
+                        "Periodic band subdivision requires a resolved ring p-curve."
+                    )
+                ends = self._ends(ring[0], ring_pcurve)
+                heights.append(float(ends[0, 1]))
+                target = 0.0 if ends[1, 0] > ends[0, 0] else _TWO_PI
+                shift = round((target - ends[0, 0]) / _TWO_PI)
+                for use in ring:
+                    if use.pcurve is None:
+                        raise CadCodecInvariantError(
+                            "Periodic band subdivision requires a resolved coedge p-curve."
+                        )
+                    use.pcurve = PeriodicPCurve(use.pcurve, face.patch, (shift, 0))
+            lower, upper = sorted(heights)
+            label = f"{face.label}:DERIVED:periodic-chart-identification"
+            seam_curve = SurfaceIsoparametricCurve(
+                face.patch, 0, 0.0, parameter_range=(lower, upper)
+            )
+            increasing = heights[0] < heights[1]
+            seam = self.edge(
+                seam_curve,
+                starts[0] if increasing else starts[1],
+                starts[1] if increasing else starts[0],
+                label,
+                parameter_range=(lower, upper),
+            )
+            seam_source = self._native_pcurve(seam_curve, face.patch, label)
+            sense = 1 if increasing else -1
+            face.loops = [
+                [
+                    *rings[0],
+                    StagedCoedge(
+                        seam,
+                        sense,
+                        PeriodicPCurve(seam_source, face.patch, (1, 0)),
+                        label,
+                        origin="absent",
+                    ),
+                    *rings[1],
+                    StagedCoedge(
+                        seam,
+                        -sense,
+                        PeriodicPCurve(seam_source, face.patch, (0, 0)),
+                        label,
+                        origin="absent",
+                    ),
+                ]
+            ]
+
+    def _periodic_band_cut_requests(
+        self,
+    ) -> tuple[
+        list[tuple[StagedFace, list[Fraction]]],
+        dict[int, set[Fraction]],
+        dict[int, AbstractSurfacePatch],
+    ]:
         plans = []
         cuts: dict[int, set[Fraction]] = {}
         owners: dict[int, AbstractSurfacePatch] = {}
@@ -1171,8 +1265,11 @@ class CadStage:
             for ring, phase in zip(rings, phases, strict=True):
                 cuts.setdefault(ring.edge, {Fraction()}).add(phase)
                 owners.setdefault(ring.edge, face.patch)
-        if not plans:
-            return
+        return plans, cuts, owners
+
+    def _split_periodic_band_edges(
+        self, cuts: dict[int, set[Fraction]], owners: dict[int, AbstractSurfacePatch]
+    ) -> tuple[dict[int, list[int]], dict[tuple[int, Fraction], int]]:
         replacements: dict[int, list[int]] = {}
         cut_vertices: dict[tuple[int, Fraction], int] = {}
         labels = dict(self.provenance)
@@ -1288,88 +1385,7 @@ class CadStage:
                 remapped = provenance_rekey.get(key)
                 if remapped is not None and value == labels.get(key):
                     self.provenance[idx] = (remapped, value)
-
-        child_to_source: dict[int, int] = {
-            child: edge for edge, children in replacements.items() for child in children
-        }
-        for face in self.faces:
-            loops = []
-            for loop in face.loops:
-                refined = []
-                for coedge in loop:
-                    children = replacements.get(coedge.edge)
-                    if children is None:
-                        refined.append(coedge)
-                        continue
-                    resolved, pcurve = self._ring_pcurve(face, coedge)
-                    for child in children if coedge.sense > 0 else reversed(children):
-                        refined.append(replace(resolved, edge=child, pcurve=pcurve))
-                loops.append(refined)
-            face.loops = loops
-        for face, phases in plans:
-            rings = face.loops
-            starts = []
-            heights = []
-            for ring, phase in zip(rings, phases, strict=True):
-                source_edge = child_to_source[ring[0].edge]
-                vertex = cut_vertices[source_edge, phase]
-                position = next(
-                    index
-                    for index, use in enumerate(ring)
-                    if self.edge_vertices[use.edge][0 if use.sense > 0 else 1] == vertex
-                )
-                ring[:] = ring[position:] + ring[:position]
-                starts.append(vertex)
-                ring_pcurve = ring[0].pcurve
-                if ring_pcurve is None:
-                    raise CadCodecInvariantError(
-                        "Periodic band subdivision requires a resolved ring p-curve."
-                    )
-                ends = self._ends(ring[0], ring_pcurve)
-                heights.append(float(ends[0, 1]))
-                target = 0.0 if ends[1, 0] > ends[0, 0] else _TWO_PI
-                shift = round((target - ends[0, 0]) / _TWO_PI)
-                for use in ring:
-                    if use.pcurve is None:
-                        raise CadCodecInvariantError(
-                            "Periodic band subdivision requires a resolved coedge p-curve."
-                        )
-                    use.pcurve = PeriodicPCurve(use.pcurve, face.patch, (shift, 0))
-            lower, upper = sorted(heights)
-            label = f"{face.label}:DERIVED:periodic-chart-identification"
-            seam_curve = SurfaceIsoparametricCurve(
-                face.patch, 0, 0.0, parameter_range=(lower, upper)
-            )
-            increasing = heights[0] < heights[1]
-            seam = self.edge(
-                seam_curve,
-                starts[0] if increasing else starts[1],
-                starts[1] if increasing else starts[0],
-                label,
-                parameter_range=(lower, upper),
-            )
-            seam_source = self._native_pcurve(seam_curve, face.patch, label)
-            sense = 1 if increasing else -1
-            face.loops = [
-                [
-                    *rings[0],
-                    StagedCoedge(
-                        seam,
-                        sense,
-                        PeriodicPCurve(seam_source, face.patch, (1, 0)),
-                        label,
-                        origin="absent",
-                    ),
-                    *rings[1],
-                    StagedCoedge(
-                        seam,
-                        -sense,
-                        PeriodicPCurve(seam_source, face.patch, (0, 0)),
-                        label,
-                        origin="absent",
-                    ),
-                ]
-            ]
+        return replacements, cut_vertices
 
     def _periodic_band(
         self, face: StagedFace, /

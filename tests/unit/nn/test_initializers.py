@@ -11,7 +11,7 @@ import jax.random as jr
 from phydrax.nn.layers import Linear
 
 
-def test_initializers_scenario_1() -> None:
+def test_named_initializers_match_target_variance() -> None:
     for initializer, scale, mode in (
         ("lecun_normal", 1.0, "fan_in"),
         ("lecun_uniform", 1.0, "fan_in"),
@@ -37,6 +37,9 @@ def test_initializers_scenario_1() -> None:
         assert jnp.isclose(jnp.var(layer.weight), target_variance, rtol=0.03)
         # ty: ignore[invalid-argument-type]
         assert jnp.abs(jnp.mean(layer.weight)) < 0.02 * jnp.sqrt(target_variance)
+
+
+def test_default_initializer_remains_glorot_normal() -> None:
     kwargs = {
         "in_size": 11,
         "out_size": 7,

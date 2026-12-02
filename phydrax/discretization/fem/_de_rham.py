@@ -117,6 +117,7 @@ class _CurvedIntegrationPolicy(Protocol):
 if TYPE_CHECKING:
     from ...geometry._common_root_volume_overlap import CurvedOverlapIntegrationPolicy
     from ...linalg._sparse_rank import SparseSupportRank
+    from ...meshing._periodic import PeriodicEntityOrbitMap
     from ._exact_form_moments import _PreparedReferenceChartOrientation
     from ._partition_form_moments import PartitionCell
 else:
@@ -1331,6 +1332,106 @@ def _vertex_id_orientation(vertices: tuple[int, ...], vertex_ids: np.ndarray, /)
     return -1 if inversions % 2 else 1
 
 
+def _assemble_periodic_form_orbit_routes(
+    orbit_maps: tuple[PeriodicEntityOrbitMap, ...],
+    quotient_widths: list[np.ndarray],
+    rows_by_entity: list[list[np.ndarray | None]],
+    actions_by_entity: list[list[np.ndarray | None]],
+    exact_actions_by_entity: list[list[tuple[tuple[Fraction, ...], ...] | None]],
+    /,
+) -> tuple[
+    list[np.ndarray],
+    list[np.ndarray],
+    list[np.ndarray],
+    list[np.ndarray],
+    list[np.ndarray],
+    list[np.ndarray],
+    list[int],
+]:
+    lift_rows: list[np.ndarray] = []
+    lift_columns: list[np.ndarray] = []
+    lift_values: list[np.ndarray] = []
+    collapse_rows: list[np.ndarray] = []
+    collapse_columns: list[np.ndarray] = []
+    collapse_values: list[np.ndarray] = []
+    quotient_counts: list[int] = []
+    for entity_degree, orbit in enumerate(orbit_maps):
+        widths = quotient_widths[entity_degree]
+        offsets = np.concatenate(
+            (np.asarray((0,), dtype=np.int64), np.cumsum(widths, dtype=np.int64))
+        )
+        degree_offset = sum(quotient_counts)
+        quotient_counts.append(int(offsets[-1]))
+        orbit_rows = np.asarray(orbit.lifted_to_quotient, dtype=np.int64)
+        for entity_row, (global_ids, action, exact_action) in enumerate(
+            zip(
+                rows_by_entity[entity_degree],
+                actions_by_entity[entity_degree],
+                exact_actions_by_entity[entity_degree],
+                strict=True,
+            )
+        ):
+            if global_ids is None or action is None or exact_action is None:
+                continue
+            if any(
+                coefficient != 0 and action[row, column] == 0.0
+                for row, values in enumerate(exact_action)
+                for column, coefficient in enumerate(values)
+            ):
+                raise ValueError(
+                    "Periodic exact entity action is not representable in binary64."
+                )
+            quotient_row = int(orbit_rows[entity_row])
+            local_row, local_column = np.nonzero(action)
+            if local_row.size:
+                lift_rows.append(global_ids[local_row])
+                lift_columns.append(degree_offset + offsets[quotient_row] + local_column)
+                lift_values.append(action[local_row, local_column])
+        representatives = np.asarray(orbit.representative_lifted_rows, dtype=np.int64)
+        for quotient_row, representative in enumerate(representatives):
+            width = int(widths[quotient_row])
+            if width == 0:
+                continue
+            if int(orbit_rows[representative]) != quotient_row:
+                raise ValueError(
+                    "Periodic representative does not belong to its quotient entity."
+                )
+            global_ids = rows_by_entity[entity_degree][int(representative)]
+            exact_action = exact_actions_by_entity[entity_degree][int(representative)]
+            if global_ids is None or exact_action is None:
+                raise ValueError(
+                    "Periodic representative has no exact FE entity coordinates."
+                )
+            identity = tuple(
+                tuple(Fraction(int(row == column)) for column in range(width))
+                for row in range(width)
+            )
+            inverse_exact = solve_exact(exact_action, identity)
+            inverse_action = np.asarray(inverse_exact, dtype=np.float64)
+            if any(
+                coefficient != 0 and inverse_action[row, column] == 0.0
+                for row, values in enumerate(inverse_exact)
+                for column, coefficient in enumerate(values)
+            ):
+                raise ValueError(
+                    "Periodic exact collapse action is not representable in binary64."
+                )
+            local_row, local_column = np.nonzero(inverse_action)
+            if local_row.size:
+                collapse_rows.append(degree_offset + offsets[quotient_row] + local_row)
+                collapse_columns.append(global_ids[local_column])
+                collapse_values.append(inverse_action[local_row, local_column])
+    return (
+        lift_rows,
+        lift_columns,
+        lift_values,
+        collapse_rows,
+        collapse_columns,
+        collapse_values,
+        quotient_counts,
+    )
+
+
 def _periodic_entity_coordinate_maps(
     complex: FiniteElementDeRhamComplex,
     degree: int,
@@ -1915,79 +2016,21 @@ def _periodic_entity_coordinate_maps(
         )
     del all_global_ids
 
-    lift_rows: list[np.ndarray] = []
-    lift_columns: list[np.ndarray] = []
-    lift_values: list[np.ndarray] = []
-    collapse_rows: list[np.ndarray] = []
-    collapse_columns: list[np.ndarray] = []
-    collapse_values: list[np.ndarray] = []
-    quotient_counts: list[int] = []
-    for entity_degree, orbit in enumerate(orbit_maps):
-        widths = quotient_widths[entity_degree]
-        offsets = np.concatenate(
-            (np.asarray((0,), dtype=np.int64), np.cumsum(widths, dtype=np.int64))
-        )
-        degree_offset = sum(quotient_counts)
-        quotient_counts.append(int(offsets[-1]))
-        orbit_rows = np.asarray(orbit.lifted_to_quotient, dtype=np.int64)
-        for entity_row, (global_ids, action, exact_action) in enumerate(
-            zip(
-                rows_by_entity[entity_degree],
-                actions_by_entity[entity_degree],
-                exact_actions_by_entity[entity_degree],
-                strict=True,
-            )
-        ):
-            if global_ids is None or action is None or exact_action is None:
-                continue
-            if any(
-                coefficient != 0 and action[row, column] == 0.0
-                for row, values in enumerate(exact_action)
-                for column, coefficient in enumerate(values)
-            ):
-                raise ValueError(
-                    "Periodic exact entity action is not representable in binary64."
-                )
-            quotient_row = int(orbit_rows[entity_row])
-            local_row, local_column = np.nonzero(action)
-            if local_row.size:
-                lift_rows.append(global_ids[local_row])
-                lift_columns.append(degree_offset + offsets[quotient_row] + local_column)
-                lift_values.append(action[local_row, local_column])
-        representatives = np.asarray(orbit.representative_lifted_rows, dtype=np.int64)
-        for quotient_row, representative in enumerate(representatives):
-            width = int(widths[quotient_row])
-            if width == 0:
-                continue
-            if int(orbit_rows[representative]) != quotient_row:
-                raise ValueError(
-                    "Periodic representative does not belong to its quotient entity."
-                )
-            global_ids = rows_by_entity[entity_degree][int(representative)]
-            exact_action = exact_actions_by_entity[entity_degree][int(representative)]
-            if global_ids is None or exact_action is None:
-                raise ValueError(
-                    "Periodic representative has no exact FE entity coordinates."
-                )
-            identity = tuple(
-                tuple(Fraction(int(row == column)) for column in range(width))
-                for row in range(width)
-            )
-            inverse_exact = solve_exact(exact_action, identity)
-            inverse_action = np.asarray(inverse_exact, dtype=np.float64)
-            if any(
-                coefficient != 0 and inverse_action[row, column] == 0.0
-                for row, values in enumerate(inverse_exact)
-                for column, coefficient in enumerate(values)
-            ):
-                raise ValueError(
-                    "Periodic exact collapse action is not representable in binary64."
-                )
-            local_row, local_column = np.nonzero(inverse_action)
-            if local_row.size:
-                collapse_rows.append(degree_offset + offsets[quotient_row] + local_row)
-                collapse_columns.append(global_ids[local_column])
-                collapse_values.append(inverse_action[local_row, local_column])
+    (
+        lift_rows,
+        lift_columns,
+        lift_values,
+        collapse_rows,
+        collapse_columns,
+        collapse_values,
+        quotient_counts,
+    ) = _assemble_periodic_form_orbit_routes(
+        orbit_maps,
+        quotient_widths,
+        rows_by_entity,
+        actions_by_entity,
+        exact_actions_by_entity,
+    )
 
     quotient_count = sum(quotient_counts)
     cell_orbit = orbit_maps[complex.dimension]
@@ -2446,6 +2489,151 @@ class SparseCommutingEvidence(StrictModule):
         self.roundoff_error_bounds = jnp.asarray(roundoff, dtype=jnp.float64)
 
 
+def _finite_element_transfer_evidence_identity(
+    complex_map: ComplexMap,
+    entries: tuple[SparseTransferEntryEvidence, ...],
+    commuting: tuple[SparseCommutingEvidence, ...],
+    constraints: tuple[SparseCommutingEvidence, ...],
+    sparse_operators: list[SparseCoordinateOperator],
+    integration_policy: CurvedOverlapIntegrationPolicy | None,
+    exact_integral_count: int,
+    enclosed_integral_count: int,
+    /,
+) -> str:
+    policy_id = None if integration_policy is None else integration_policy.policy_id
+    entry_payload = tuple(
+        (
+            value.degree,
+            array_tree_fingerprint(np.asarray(value.target_indices)),
+            array_tree_fingerprint(np.asarray(value.source_indices)),
+            array_tree_fingerprint(np.asarray(value.absolute_error_bounds)),
+            array_tree_fingerprint(np.asarray(value.exact_integral_counts)),
+            array_tree_fingerprint(np.asarray(value.enclosed_integral_counts)),
+        )
+        for value in entries
+    )
+
+    def operator_properties_payload(operator: SparseCoordinateOperator, /) -> str:
+        properties = operator.properties
+        return canonical_fingerprint(
+            {
+                "diagonal": properties.diagonal,
+                "triangular": properties.triangular,
+                "self_adjoint": properties.self_adjoint,
+                "positive_definite": properties.positive_definite,
+                "positive_semidefinite": properties.positive_semidefinite,
+                "block_diagonal": properties.block_diagonal,
+                "rank": properties.rank,
+                "evidence": properties.evidence,
+            }
+        )
+
+    def pairing_payload(
+        space: ArraySpace,
+        visited_operators: frozenset[int] = frozenset(),
+        /,
+    ) -> tuple[str, ...]:
+        from ...linalg._distributed import DistributedPairing
+        from ...linalg._operator_pairing import OperatorPairing
+        from ...linalg._pairings import DiagonalPairing, EuclideanPairing
+
+        pairing = space.pairing
+        payload = [type(pairing).__qualname__, pairing.pairing_id]
+        if isinstance(pairing, DiagonalPairing):
+            payload.append(canonical_fingerprint(array_tree_fingerprint(pairing.weights)))
+        elif isinstance(pairing, OperatorPairing):
+            if not isinstance(pairing.operator, SparseCoordinateOperator):
+                raise TypeError(
+                    "FE transfer operator pairings require sparse coordinate operators."
+                )
+            payload.extend(sparse_operator_payload(pairing.operator, visited_operators))
+        elif isinstance(pairing, DistributedPairing):
+            payload.append(
+                canonical_fingerprint(array_tree_fingerprint(pairing.owned_mask))
+            )
+            if pairing.weights is not None:
+                payload.append(
+                    canonical_fingerprint(array_tree_fingerprint(pairing.weights))
+                )
+        elif not isinstance(pairing, EuclideanPairing):
+            raise TypeError(
+                "FE transfer identity does not support this vector pairing type."
+            )
+        return tuple(payload)
+
+    def sparse_operator_payload(
+        operator: SparseCoordinateOperator,
+        visited_operators: frozenset[int] = frozenset(),
+        /,
+    ) -> tuple[str, ...]:
+        if not isinstance(operator, SparseCoordinateOperator):
+            raise TypeError(
+                "FE transfer identity requires authored sparse coordinate operators."
+            )
+        if id(operator) in visited_operators:
+            return ("operator-reference", operator.operator_id)
+        nested_operators = visited_operators | {id(operator)}
+        source_space = _require_array_space(operator.source)
+        target_space = _require_array_space(operator.target)
+        relation = operator.relation
+        if isinstance(relation, RowRelation):
+            relation = relation.as_edge_relation()
+        return (
+            operator.operator_id,
+            source_space.space_id,
+            target_space.space_id,
+            canonical_fingerprint(
+                array_tree_fingerprint(np.asarray(relation.source_indices))
+            ),
+            canonical_fingerprint(
+                array_tree_fingerprint(np.asarray(relation.target_indices))
+            ),
+            canonical_fingerprint(array_tree_fingerprint(np.asarray(relation.valid))),
+            canonical_fingerprint(
+                array_tree_fingerprint(np.asarray(operator.coefficients))
+            ),
+            operator_properties_payload(operator),
+            np.dtype(operator.accumulation_dtype).str,
+            canonical_fingerprint(operator.block_shape),
+            *pairing_payload(source_space, nested_operators),
+            *pairing_payload(target_space, nested_operators),
+        )
+
+    def sparse_map_payload(operator: SparseCoordinateOperator, /) -> tuple[str, ...]:
+        if not isinstance(operator.relation, EdgeRelation):
+            raise TypeError("FE transfer evidence requires edge-relation routes.")
+        return sparse_operator_payload(operator)
+
+    map_payload = tuple(sparse_map_payload(operator) for operator in sparse_operators)
+    residual_payload = tuple(
+        (
+            value.kind,
+            value.degree,
+            array_tree_fingerprint(np.asarray(value.target_indices)),
+            array_tree_fingerprint(np.asarray(value.source_indices)),
+            array_tree_fingerprint(np.asarray(value.observed_defects)),
+            array_tree_fingerprint(np.asarray(value.integration_error_bounds)),
+            array_tree_fingerprint(np.asarray(value.roundoff_error_bounds)),
+        )
+        for value in (*commuting, *constraints)
+    )
+    identity = canonical_fingerprint(
+        {
+            "kind": "finite-element-transfer-result",
+            "complex_map": complex_map.map_id,
+            "sparse_map_payload": map_payload,
+            "entry_evidence": entry_payload,
+            "residual_evidence": residual_payload,
+            "integration_policy": policy_id,
+            "integral_counts": (
+                int(exact_integral_count),
+                int(enclosed_integral_count),
+            ),
+        }
+    )
+    return identity
+
+
 @final
 class FiniteElementTransferResult(StrictModule):
     """A FE chain action with sparse integration and commuting evidence.
@@ -2560,140 +2748,15 @@ class FiniteElementTransferResult(StrictModule):
         for value in (*commuting, *constraints):
             if value.degree < 0:
                 raise ValueError("FE residual evidence degree must be nonnegative.")
-        policy_id = None if integration_policy is None else integration_policy.policy_id
-        entry_payload = tuple(
-            (
-                value.degree,
-                array_tree_fingerprint(np.asarray(value.target_indices)),
-                array_tree_fingerprint(np.asarray(value.source_indices)),
-                array_tree_fingerprint(np.asarray(value.absolute_error_bounds)),
-                array_tree_fingerprint(np.asarray(value.exact_integral_counts)),
-                array_tree_fingerprint(np.asarray(value.enclosed_integral_counts)),
-            )
-            for value in entries
-        )
-
-        def operator_properties_payload(operator: SparseCoordinateOperator, /) -> str:
-            properties = operator.properties
-            return canonical_fingerprint(
-                {
-                    "diagonal": properties.diagonal,
-                    "triangular": properties.triangular,
-                    "self_adjoint": properties.self_adjoint,
-                    "positive_definite": properties.positive_definite,
-                    "positive_semidefinite": properties.positive_semidefinite,
-                    "block_diagonal": properties.block_diagonal,
-                    "rank": properties.rank,
-                    "evidence": properties.evidence,
-                }
-            )
-
-        def pairing_payload(
-            space: ArraySpace,
-            visited_operators: frozenset[int] = frozenset(),
-            /,
-        ) -> tuple[str, ...]:
-            from ...linalg._distributed import DistributedPairing
-            from ...linalg._operator_pairing import OperatorPairing
-            from ...linalg._pairings import DiagonalPairing, EuclideanPairing
-
-            pairing = space.pairing
-            payload = [type(pairing).__qualname__, pairing.pairing_id]
-            if isinstance(pairing, DiagonalPairing):
-                payload.append(
-                    canonical_fingerprint(array_tree_fingerprint(pairing.weights))
-                )
-            elif isinstance(pairing, OperatorPairing):
-                if not isinstance(pairing.operator, SparseCoordinateOperator):
-                    raise TypeError(
-                        "FE transfer operator pairings require sparse coordinate operators."
-                    )
-                payload.extend(
-                    sparse_operator_payload(pairing.operator, visited_operators)
-                )
-            elif isinstance(pairing, DistributedPairing):
-                payload.append(
-                    canonical_fingerprint(array_tree_fingerprint(pairing.owned_mask))
-                )
-                if pairing.weights is not None:
-                    payload.append(
-                        canonical_fingerprint(array_tree_fingerprint(pairing.weights))
-                    )
-            elif not isinstance(pairing, EuclideanPairing):
-                raise TypeError(
-                    "FE transfer identity does not support this vector pairing type."
-                )
-            return tuple(payload)
-
-        def sparse_operator_payload(
-            operator: SparseCoordinateOperator,
-            visited_operators: frozenset[int] = frozenset(),
-            /,
-        ) -> tuple[str, ...]:
-            if not isinstance(operator, SparseCoordinateOperator):
-                raise TypeError(
-                    "FE transfer identity requires authored sparse coordinate operators."
-                )
-            if id(operator) in visited_operators:
-                return ("operator-reference", operator.operator_id)
-            nested_operators = visited_operators | {id(operator)}
-            source_space = _require_array_space(operator.source)
-            target_space = _require_array_space(operator.target)
-            relation = operator.relation
-            if isinstance(relation, RowRelation):
-                relation = relation.as_edge_relation()
-            return (
-                operator.operator_id,
-                source_space.space_id,
-                target_space.space_id,
-                canonical_fingerprint(
-                    array_tree_fingerprint(np.asarray(relation.source_indices))
-                ),
-                canonical_fingerprint(
-                    array_tree_fingerprint(np.asarray(relation.target_indices))
-                ),
-                canonical_fingerprint(array_tree_fingerprint(np.asarray(relation.valid))),
-                canonical_fingerprint(
-                    array_tree_fingerprint(np.asarray(operator.coefficients))
-                ),
-                operator_properties_payload(operator),
-                np.dtype(operator.accumulation_dtype).str,
-                canonical_fingerprint(operator.block_shape),
-                *pairing_payload(source_space, nested_operators),
-                *pairing_payload(target_space, nested_operators),
-            )
-
-        def sparse_map_payload(operator: SparseCoordinateOperator, /) -> tuple[str, ...]:
-            if not isinstance(operator.relation, EdgeRelation):
-                raise TypeError("FE transfer evidence requires edge-relation routes.")
-            return sparse_operator_payload(operator)
-
-        map_payload = tuple(sparse_map_payload(operator) for operator in sparse_operators)
-        residual_payload = tuple(
-            (
-                value.kind,
-                value.degree,
-                array_tree_fingerprint(np.asarray(value.target_indices)),
-                array_tree_fingerprint(np.asarray(value.source_indices)),
-                array_tree_fingerprint(np.asarray(value.observed_defects)),
-                array_tree_fingerprint(np.asarray(value.integration_error_bounds)),
-                array_tree_fingerprint(np.asarray(value.roundoff_error_bounds)),
-            )
-            for value in (*commuting, *constraints)
-        )
-        identity = canonical_fingerprint(
-            {
-                "kind": "finite-element-transfer-result",
-                "complex_map": complex_map.map_id,
-                "sparse_map_payload": map_payload,
-                "entry_evidence": entry_payload,
-                "residual_evidence": residual_payload,
-                "integration_policy": policy_id,
-                "integral_counts": (
-                    int(exact_integral_count),
-                    int(enclosed_integral_count),
-                ),
-            }
+        identity = _finite_element_transfer_evidence_identity(
+            complex_map,
+            entries,
+            commuting,
+            constraints,
+            sparse_operators,
+            integration_policy,
+            exact_integral_count,
+            enclosed_integral_count,
         )
         if expected_evidence_id is not None and expected_evidence_id != identity:
             raise ValueError(
@@ -3557,6 +3620,183 @@ def _constitutive_entries(
     )
 
 
+def _bind_form_transfer_reference_transition(
+    self: FiniteElementDeRhamComplex,
+    target: FiniteElementDeRhamComplex,
+    parent_cells: ConvertibleToArray | None,
+    reference_maps: NestedReferenceWitnesses
+    | ReferenceCellMapWitnesses
+    | Sequence[NestedReferenceWitnesses | ReferenceCellMapWitnesses]
+    | None,
+    geometry_transition: CellGeometryTransition | None,
+    /,
+) -> tuple[
+    CellGeometryTransition | None,
+    ReferenceCellPartition | None,
+    frozenset[int],
+    NestedReferenceWitnesses
+    | ReferenceCellMapWitnesses
+    | Sequence[NestedReferenceWitnesses | ReferenceCellMapWitnesses]
+    | None,
+]:
+    geometry_map_transition = None
+    coarsening_partition = None
+    partition_target_ids: frozenset[int] = frozenset()
+    if geometry_transition is not None:
+        if not isinstance(geometry_transition, CellGeometryTransition):
+            raise TypeError("geometry_transition must be a bound CellGeometryTransition.")
+        geometry_transition.require_bound(
+            self.mesh,
+            geometry_transition.source_geometry,
+            target.mesh,
+            geometry_transition.target_geometry,
+        )
+        source_geometry = geometry_transition.source_geometry
+        target_geometry = geometry_transition.target_geometry
+        if (
+            source_geometry.geometry_layout_id
+            != self.discretization.default_runtime.geometry_layout_id
+            or target_geometry.geometry_layout_id
+            != target.discretization.default_runtime.geometry_layout_id
+            or not np.array_equal(
+                np.asarray(source_geometry.resolve(self.mesh)[2], dtype=np.float64),
+                np.asarray(
+                    self.discretization.default_runtime.coordinates, dtype=np.float64
+                ),
+            )
+            or not np.array_equal(
+                np.asarray(target_geometry.resolve(target.mesh)[2], dtype=np.float64),
+                np.asarray(
+                    target.discretization.default_runtime.coordinates,
+                    dtype=np.float64,
+                ),
+            )
+        ):
+            raise ValueError(
+                "FE transfer geometry does not match its accepted coordinate transition."
+            )
+        direct_maps = geometry_transition.reference_map
+        if isinstance(direct_maps, ReferenceCellMapWitnesses):
+            direct_records = (direct_maps,)
+        elif direct_maps is None:
+            direct_records = ()
+        else:
+            direct_records = tuple(direct_maps)
+        refinement_record = geometry_transition.refinement
+        coarsening_partition = geometry_transition.coarsening_partition
+        if coarsening_partition is None and geometry_transition.coarsening is not None:
+            from .._cell_geometry_transition_types import _nested_reference_groups
+
+            # Nested fine→coarse rows are fine-target/coarse-source maps:
+            # exactly the partition orientation, proved complete below.
+            coarsening_partition = ReferenceCellPartition(
+                _nested_reference_groups(
+                    geometry_transition.coarsening,
+                    self.mesh,
+                    target.mesh,
+                    reverse=True,
+                )
+            )
+        if coarsening_partition is not None:
+            if parent_cells is not None:
+                raise ValueError(
+                    "Coarsening requires partition witnesses, not one parent per target."
+                )
+            partition_target_ids = frozenset(
+                int(identifier)
+                for group in coarsening_partition.maps
+                for identifier in np.asarray(group.source_cell_ids, dtype=np.int64)
+            )
+        retained_records = (
+            *direct_records,
+            *((refinement_record,) if refinement_record is not None else ()),
+        )
+        if not retained_records and reference_maps is not None:
+            raise ValueError(
+                "FE transfer maps must be retained by the geometry transition."
+            )
+        geometry_map_transition = geometry_transition
+
+        def target_ids_for_record(
+            record: NestedReferenceWitnesses | ReferenceCellMapWitnesses, /
+        ) -> tuple[int, ...]:
+            ids = (
+                record.target_cell_ids
+                if isinstance(record, ReferenceCellMapWitnesses)
+                else record.fine_cell_ids
+            )
+            return tuple(int(value) for value in np.asarray(ids, dtype=np.int64))
+
+        if reference_maps is not None:
+            provided_records = (
+                (reference_maps,)
+                if isinstance(
+                    reference_maps,
+                    (NestedReferenceWitnesses, ReferenceCellMapWitnesses),
+                )
+                else tuple(reference_maps)
+            )
+            if any(
+                not any(record is retained for retained in retained_records)
+                for record in provided_records
+            ):
+                raise ValueError(
+                    "FE transfer maps must be retained by the geometry transition."
+                )
+            selected_records = provided_records
+        else:
+            target_ids = {
+                int(identifier)
+                for block in target.mesh.blocks
+                for identifier in np.asarray(block.global_ids, dtype=np.int64)
+            }
+            direct_ids = tuple(
+                identifier
+                for record in direct_records
+                for identifier in target_ids_for_record(record)
+            )
+            direct_target_ids = set(direct_ids)
+            if len(direct_target_ids) != len(direct_ids):
+                raise ValueError(
+                    "Geometry transition direct maps repeat target cell IDs."
+                )
+            if not direct_target_ids <= target_ids:
+                raise ValueError(
+                    "Geometry transition direct maps reference absent target cells."
+                )
+            selected: list[NestedReferenceWitnesses | ReferenceCellMapWitnesses] = list(
+                direct_records
+            )
+            covered_target_ids = set(direct_target_ids) | set(partition_target_ids)
+            if refinement_record is not None:
+                refined_ids = target_ids_for_record(refinement_record)
+                refined_target_ids = set(refined_ids)
+                if (
+                    len(refined_target_ids) != len(refined_ids)
+                    or not refined_target_ids <= target_ids
+                ):
+                    raise ValueError(
+                        "Geometry transition refinement maps repeat or reference absent target cells."
+                    )
+                selected.append(refinement_record)
+                covered_target_ids.update(refined_target_ids)
+            selected.extend(
+                _retained_identity_reference_maps(
+                    self.discretization,
+                    target.discretization,
+                    covered_target_ids,
+                )
+            )
+            selected_records = tuple(selected)
+        reference_maps = selected_records
+    return (
+        geometry_map_transition,
+        coarsening_partition,
+        partition_target_ids,
+        reference_maps,
+    )
+
+
 @final
 class FiniteElementDeRhamComplex(AbstractCellDeRhamComplex):
     """Exact conforming polynomial forms with metric-only quadrature Riesz maps.
@@ -4128,161 +4368,14 @@ class FiniteElementDeRhamComplex(AbstractCellDeRhamComplex):
             raise ValueError(
                 "FE transfer endpoints must use the same coordinate frame and measure."
             )
-        geometry_map_transition = None
-        coarsening_partition = None
-        partition_target_ids: frozenset[int] = frozenset()
-        if geometry_transition is not None:
-            if not isinstance(geometry_transition, CellGeometryTransition):
-                raise TypeError(
-                    "geometry_transition must be a bound CellGeometryTransition."
-                )
-            geometry_transition.require_bound(
-                self.mesh,
-                geometry_transition.source_geometry,
-                target.mesh,
-                geometry_transition.target_geometry,
-            )
-            source_geometry = geometry_transition.source_geometry
-            target_geometry = geometry_transition.target_geometry
-            if (
-                source_geometry.geometry_layout_id
-                != self.discretization.default_runtime.geometry_layout_id
-                or target_geometry.geometry_layout_id
-                != target.discretization.default_runtime.geometry_layout_id
-                or not np.array_equal(
-                    np.asarray(source_geometry.resolve(self.mesh)[2], dtype=np.float64),
-                    np.asarray(
-                        self.discretization.default_runtime.coordinates, dtype=np.float64
-                    ),
-                )
-                or not np.array_equal(
-                    np.asarray(target_geometry.resolve(target.mesh)[2], dtype=np.float64),
-                    np.asarray(
-                        target.discretization.default_runtime.coordinates,
-                        dtype=np.float64,
-                    ),
-                )
-            ):
-                raise ValueError(
-                    "FE transfer geometry does not match its accepted coordinate transition."
-                )
-            direct_maps = geometry_transition.reference_map
-            if isinstance(direct_maps, ReferenceCellMapWitnesses):
-                direct_records = (direct_maps,)
-            elif direct_maps is None:
-                direct_records = ()
-            else:
-                direct_records = tuple(direct_maps)
-            refinement_record = geometry_transition.refinement
-            coarsening_partition = geometry_transition.coarsening_partition
-            if (
-                coarsening_partition is None
-                and geometry_transition.coarsening is not None
-            ):
-                from .._cell_geometry_transition_types import _nested_reference_groups
-
-                # Nested fine→coarse rows are fine-target/coarse-source maps:
-                # exactly the partition orientation, proved complete below.
-                coarsening_partition = ReferenceCellPartition(
-                    _nested_reference_groups(
-                        geometry_transition.coarsening,
-                        self.mesh,
-                        target.mesh,
-                        reverse=True,
-                    )
-                )
-            if coarsening_partition is not None:
-                if parent_cells is not None:
-                    raise ValueError(
-                        "Coarsening requires partition witnesses, not one parent per target."
-                    )
-                partition_target_ids = frozenset(
-                    int(identifier)
-                    for group in coarsening_partition.maps
-                    for identifier in np.asarray(group.source_cell_ids, dtype=np.int64)
-                )
-            retained_records = (
-                *direct_records,
-                *((refinement_record,) if refinement_record is not None else ()),
-            )
-            if not retained_records and reference_maps is not None:
-                raise ValueError(
-                    "FE transfer maps must be retained by the geometry transition."
-                )
-            geometry_map_transition = geometry_transition
-
-            def target_ids_for_record(
-                record: NestedReferenceWitnesses | ReferenceCellMapWitnesses, /
-            ) -> tuple[int, ...]:
-                ids = (
-                    record.target_cell_ids
-                    if isinstance(record, ReferenceCellMapWitnesses)
-                    else record.fine_cell_ids
-                )
-                return tuple(int(value) for value in np.asarray(ids, dtype=np.int64))
-
-            if reference_maps is not None:
-                provided_records = (
-                    (reference_maps,)
-                    if isinstance(
-                        reference_maps,
-                        (NestedReferenceWitnesses, ReferenceCellMapWitnesses),
-                    )
-                    else tuple(reference_maps)
-                )
-                if any(
-                    not any(record is retained for retained in retained_records)
-                    for record in provided_records
-                ):
-                    raise ValueError(
-                        "FE transfer maps must be retained by the geometry transition."
-                    )
-                selected_records = provided_records
-            else:
-                target_ids = {
-                    int(identifier)
-                    for block in target.mesh.blocks
-                    for identifier in np.asarray(block.global_ids, dtype=np.int64)
-                }
-                direct_ids = tuple(
-                    identifier
-                    for record in direct_records
-                    for identifier in target_ids_for_record(record)
-                )
-                direct_target_ids = set(direct_ids)
-                if len(direct_target_ids) != len(direct_ids):
-                    raise ValueError(
-                        "Geometry transition direct maps repeat target cell IDs."
-                    )
-                if not direct_target_ids <= target_ids:
-                    raise ValueError(
-                        "Geometry transition direct maps reference absent target cells."
-                    )
-                selected: list[NestedReferenceWitnesses | ReferenceCellMapWitnesses] = (
-                    list(direct_records)
-                )
-                covered_target_ids = set(direct_target_ids) | set(partition_target_ids)
-                if refinement_record is not None:
-                    refined_ids = target_ids_for_record(refinement_record)
-                    refined_target_ids = set(refined_ids)
-                    if (
-                        len(refined_target_ids) != len(refined_ids)
-                        or not refined_target_ids <= target_ids
-                    ):
-                        raise ValueError(
-                            "Geometry transition refinement maps repeat or reference absent target cells."
-                        )
-                    selected.append(refinement_record)
-                    covered_target_ids.update(refined_target_ids)
-                selected.extend(
-                    _retained_identity_reference_maps(
-                        self.discretization,
-                        target.discretization,
-                        covered_target_ids,
-                    )
-                )
-                selected_records = tuple(selected)
-            reference_maps = selected_records
+        (
+            geometry_map_transition,
+            coarsening_partition,
+            partition_target_ids,
+            reference_maps,
+        ) = _bind_form_transfer_reference_transition(
+            self, target, parent_cells, reference_maps, geometry_transition
+        )
         reference_by_target = None
         declared_parents = None
         if reference_maps is not None:

@@ -873,10 +873,7 @@ def _adi_shifts(
         values = jnp.real(values)
     dtype = jnp.result_type(coordinate_dtype, values.dtype)
     if np.dtype(dtype) != coordinate_dtype:
-        if np.issubdtype(coordinate_dtype, np.complexfloating):
-            values = values.astype(coordinate_dtype)
-        else:
-            values = values.astype(coordinate_dtype)
+        values = values.astype(coordinate_dtype)
     else:
         values = values.astype(dtype)
     return values

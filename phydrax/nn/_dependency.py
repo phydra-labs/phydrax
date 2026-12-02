@@ -225,8 +225,8 @@ class OperatorDependencySupport:
                 scale=scale,
             )
         if self.kind == "global" or other.kind == "global":
-            assert dimension is not None
-            return OperatorDependencySupport.global_(
+            return OperatorDependencySupport(
+                "global",
                 dimension,
                 scale=scale,
                 evidence=evidence,
@@ -249,8 +249,8 @@ class OperatorDependencySupport:
                 scale=scale,
             )
         if self.kind == "global" or other.kind == "global":
-            assert dimension is not None
-            return OperatorDependencySupport.global_(
+            return OperatorDependencySupport(
+                "global",
                 dimension,
                 scale=scale,
                 evidence=evidence,

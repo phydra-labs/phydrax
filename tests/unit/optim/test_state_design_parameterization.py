@@ -45,7 +45,7 @@ def _parameterization(
     )
 
 
-def test_state_design_parameterization_scenario_1() -> None:
+def test_physical_response_vjp_composes_decoder_and_preserves_constraints() -> None:
     physical = phx.optim.StateDesignProblem(
         lambda state, design, args: state - args * design["gain"],
         lambda state, design, args: 0.5 * state**2 + 0.3 * design["gain"],
@@ -82,6 +82,9 @@ def test_state_design_parameterization_scenario_1() -> None:
     lower, upper = lowered.problem.constraints[1].bounds(values[1])
     np.testing.assert_allclose(lower, 0.2)
     np.testing.assert_allclose(upper, 2.0)
+
+
+def test_latent_mma_cannot_escape_original_physical_bound() -> None:
     physical = phx.optim.StateDesignProblem(
         lambda state, design, args: state - design,
         lambda state, design, args: jnp.sum((state - 1.5) ** 2),
@@ -102,6 +105,9 @@ def test_state_design_parameterization_scenario_1() -> None:
     assert result.successful
     np.testing.assert_allclose(lowered.decode(result.design), 0.6, atol=5e-5)
     assert float(jnp.max(lowered.decode(result.design))) <= 0.60005
+
+
+def test_decoder_rejects_schema_shape_dtype_and_invalid_geometry() -> None:
     problem = phx.optim.StateDesignProblem(
         lambda state, design, args: state - design,
         lambda state, design, args: jnp.sum(state**2),

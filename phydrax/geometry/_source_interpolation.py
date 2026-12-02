@@ -21,6 +21,7 @@ from .._interpolation._bspline_extraction import (
 )
 from ..discretization._cell_geometry import (
     BarycentricCellGeometryElement,
+    CellGeometryElement,
     CellGeometrySpec,
     PerCellRestrictedCellGeometryElement,
     PolynomialComposedCellGeometryElement,
@@ -1778,93 +1779,32 @@ def _target_endpoint_upper(
     return Fraction.from_float(maximum) if math.isfinite(maximum) else None
 
 
-def certify_domain_surface_charts(
-    mesh: CellMesh,
-    geometry: CellGeometrySpec,
-    source: MeshingDomainBoundarySource,
-    witness: SourceBoundaryChartWitness,
-    patch_rows: np.ndarray,
-    target_rows: tuple[tuple[int, int], ...],
+@dataclass(frozen=True, slots=True)
+class _SourceChartEnclosures:
+    exact_surface_maps: dict[int, tuple[Polynomial, ...]]
+    exact_source_points: dict[int, tuple[tuple[ExactScalar, ...], ...]]
+    patch_bounds: dict[int, np.ndarray]
+    source_point_intervals: dict[int, tuple[np.ndarray, np.ndarray]]
+    adaptive_patches: set[int]
+
+
+def _source_chart_enclosures(
+    preparation: SourcePreparation,
+    charts: tuple[tuple[tuple[Fraction, Fraction], ...], ...],
+    grouped_rows: dict[int, list[int]],
+    plane_patches: frozenset[int],
+    findings: list[MeshCertificateFinding],
     /,
-    *,
-    tolerance: float,
-    plane_patches: frozenset[int] = frozenset(),
-    preparation: SourcePreparation | None = None,
-) -> SourceChartFidelity:
-    """Bound the two directed errors on complete affine material-chart pieces.
-
-    Rows of ``plane_patches`` are charted in their patch's `exact_plane_chart`.
-    ``preparation`` is the caller's `SourcePreparation` of the source domain.
-    Polynomial target charts may use an outward Bernstein residual bound when
-    it proves the same tolerance decision as the exact route, including with
-    adaptive source budgets. Exact target corners and affine flags are retained;
-    reported upper bounds may be wider.
-    """
-    from ..discretization._cell_geometry import CellGeometrySpec as _CellGeometrySpec
-    from ..discretization._cell_mesh import CellMesh as _CellMesh
+) -> _SourceChartEnclosures:
+    """Prepare original chart interpolation evidence independently of target geometry."""
     from ._domain_boundary import exact_plane_chart
-    from ._source_fidelity import (
-        _affine_triangle_arguments,
-        _affine_volume_triangle_arguments,
-        _box_gap_upper,
-        _exact_triangle2,
-        _exact_triangle3,
-        _polyhedral_vertex_source_coordinates,
-    )
 
-    if not isinstance(mesh, _CellMesh) or not isinstance(geometry, _CellGeometrySpec):
-        raise TypeError(
-            "Surface chart interpolation requires canonical mesh/map operands."
-        )
-    if len(patch_rows) != len(target_rows) or len(target_rows) != len(
-        witness.source_chart_ids
-    ):
-        raise ValueError("Surface chart source and target rows must align.")
-    cell_ids = np.asarray(witness.cell_global_ids, dtype=np.int64)
-    if cell_ids.shape != (len(target_rows),):
-        raise ValueError(
-            "Surface chart witness must bind every target row by its global cell ID."
-        )
-    block_global_ids = tuple(np.asarray(block.global_ids) for block in mesh.blocks)
-    for cell_id, (block_index, cell_row) in zip(
-        cell_ids.tolist(), target_rows, strict=True
-    ):
-        if int(block_global_ids[block_index][cell_row]) != int(cell_id):
-            raise ValueError(
-                "Surface chart target row changes its actual global mesh-cell identity."
-            )
-    domain = source.domain
-    preparation = SourcePreparation.of(domain, preparation)
-    elements, routes, _ = geometry.resolve(mesh)
-    coefficients = geometry.source_coordinates()
-    target_face_vertices = np.asarray(witness.target_face_vertex_global_ids)
-    polyhedral = target_face_vertices.shape[0] != 0
-    host_routes = () if polyhedral else tuple(np.asarray(route) for route in routes)
-    target_vertex_coordinates = (
-        _polyhedral_vertex_source_coordinates(mesh, geometry) if polyhedral else {}
-    )
-    charts = tuple(
-        _exact_triangle2(witness.source_parameter_chart(row))
-        for row in range(len(witness.source_chart_ids))
-    )
-    deviations = np.zeros((len(cell_ids), 2), dtype=np.float64)
-    deviations[:, 1] = math.inf
-    target_corners: list[tuple[tuple[ExactScalar, ...], ...]] = [() for _ in cell_ids]
-    target_affine: list[bool] = [False for _ in cell_ids]
-    findings: list[MeshCertificateFinding] = []
+    domain = preparation.domain
     exact_surface_maps: dict[int, tuple[Polynomial, ...]] = {}
     exact_source_points: dict[int, tuple[tuple[ExactScalar, ...], ...]] = {}
     patch_bounds: dict[int, np.ndarray] = {}
     source_point_intervals: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-    grouped_rows: dict[int, list[int]] = {}
     adaptive_patches: set[int] = set()
-    for row, patch in enumerate(patch_rows):
-        grouped_rows.setdefault(int(patch), []).append(row)
-    patch_local_row_by_witness_row = {
-        row: local_row
-        for rows in grouped_rows.values()
-        for local_row, row in enumerate(rows)
-    }
     for patch, rows in grouped_rows.items():
         surface = domain.patches[patch].surface
         try:
@@ -2040,27 +1980,52 @@ def certify_domain_surface_charts(
             continue
         patch_bounds[patch] = interpolation
         source_point_intervals[patch] = (lower, upper)
-    limit = Fraction.from_float(float(tolerance))
-    upper_max: Fraction | float = Fraction(0)
-    adaptive_rows: dict[int, list[tuple[int, Fraction, Fraction | float]]] = {}
-    physical_maps: dict[tuple[int, int], tuple[Expression, ...]] = {}
-    mapped_charts: dict[
-        tuple[int, int, tuple[tuple[Fraction, ...], ...]], tuple[Expression, ...]
-    ] = {}
+    return _SourceChartEnclosures(
+        exact_surface_maps,
+        exact_source_points,
+        patch_bounds,
+        source_point_intervals,
+        adaptive_patches,
+    )
+
+
+def _prepare_target_chart_screens(
+    dimension: int,
+    polyhedral: bool,
+    elements: tuple[CellGeometryElement, ...],
+    witness: SourceBoundaryChartWitness,
+    patch_rows: np.ndarray,
+    target_rows: tuple[tuple[int, int], ...],
+    patch_bounds: dict[int, np.ndarray],
+    coefficients: ExactCoordinateBank,
+    host_routes: tuple[np.ndarray, ...],
+    /,
+) -> tuple[
+    dict[int, tuple[tuple[tuple[ExactScalar, ...], ...], bool, Fraction] | None],
+    dict[int, tuple[np.ndarray, np.ndarray]],
+]:
+    """Batch exact target geometry screens without making fidelity decisions."""
+    from ._source_fidelity import (
+        _affine_triangle_arguments,
+        _affine_volume_triangle_arguments,
+        _exact_triangle2,
+        _exact_triangle3,
+    )
+
+    if polyhedral:
+        return {}, {}
     target_basis: dict[tuple[object, ...], _TargetChartBasis | None] = {}
 
     def prepare_target(
         row: int, block_index: int, cell_row: int, /
     ) -> _TargetChartBasis | None:
-        if polyhedral:
-            return None
         element = elements[block_index]
         if not isinstance(element, ScalarCoordinateElement):
             return None
-        if mesh.topological_dimension == 2:
+        if dimension == 2:
             reference = _exact_triangle2(witness.target_reference_chart(row))
             arguments = _affine_triangle_arguments(reference)
-        elif mesh.topological_dimension == 3:
+        elif dimension == 3:
             reference = _exact_triangle3(witness.target_reference_chart(row))
             arguments = _affine_volume_triangle_arguments(reference)
         else:
@@ -2135,6 +2100,116 @@ def certify_domain_surface_charts(
                     corner_endpoints[0][index],
                     corner_endpoints[1][index],
                 )
+    return target_screens, target_corner_bounds
+
+
+def certify_domain_surface_charts(
+    mesh: CellMesh,
+    geometry: CellGeometrySpec,
+    source: MeshingDomainBoundarySource,
+    witness: SourceBoundaryChartWitness,
+    patch_rows: np.ndarray,
+    target_rows: tuple[tuple[int, int], ...],
+    /,
+    *,
+    tolerance: float,
+    plane_patches: frozenset[int] = frozenset(),
+    preparation: SourcePreparation | None = None,
+) -> SourceChartFidelity:
+    """Bound the two directed errors on complete affine material-chart pieces.
+
+    Rows of ``plane_patches`` are charted in their patch's `exact_plane_chart`.
+    ``preparation`` is the caller's `SourcePreparation` of the source domain.
+    Polynomial target charts may use an outward Bernstein residual bound when
+    it proves the same tolerance decision as the exact route, including with
+    adaptive source budgets. Exact target corners and affine flags are retained;
+    reported upper bounds may be wider.
+    """
+    from ..discretization._cell_geometry import CellGeometrySpec as _CellGeometrySpec
+    from ..discretization._cell_mesh import CellMesh as _CellMesh
+    from ._source_fidelity import (
+        _affine_triangle_arguments,
+        _affine_volume_triangle_arguments,
+        _box_gap_upper,
+        _exact_triangle2,
+        _exact_triangle3,
+        _polyhedral_vertex_source_coordinates,
+    )
+
+    if not isinstance(mesh, _CellMesh) or not isinstance(geometry, _CellGeometrySpec):
+        raise TypeError(
+            "Surface chart interpolation requires canonical mesh/map operands."
+        )
+    if len(patch_rows) != len(target_rows) or len(target_rows) != len(
+        witness.source_chart_ids
+    ):
+        raise ValueError("Surface chart source and target rows must align.")
+    cell_ids = np.asarray(witness.cell_global_ids, dtype=np.int64)
+    if cell_ids.shape != (len(target_rows),):
+        raise ValueError(
+            "Surface chart witness must bind every target row by its global cell ID."
+        )
+    block_global_ids = tuple(np.asarray(block.global_ids) for block in mesh.blocks)
+    for cell_id, (block_index, cell_row) in zip(
+        cell_ids.tolist(), target_rows, strict=True
+    ):
+        if int(block_global_ids[block_index][cell_row]) != int(cell_id):
+            raise ValueError(
+                "Surface chart target row changes its actual global mesh-cell identity."
+            )
+    domain = source.domain
+    preparation = SourcePreparation.of(domain, preparation)
+    elements, routes, _ = geometry.resolve(mesh)
+    coefficients = geometry.source_coordinates()
+    target_face_vertices = np.asarray(witness.target_face_vertex_global_ids)
+    polyhedral = target_face_vertices.shape[0] != 0
+    host_routes = () if polyhedral else tuple(np.asarray(route) for route in routes)
+    target_vertex_coordinates = (
+        _polyhedral_vertex_source_coordinates(mesh, geometry) if polyhedral else {}
+    )
+    charts = tuple(
+        _exact_triangle2(witness.source_parameter_chart(row))
+        for row in range(len(witness.source_chart_ids))
+    )
+    deviations = np.zeros((len(cell_ids), 2), dtype=np.float64)
+    deviations[:, 1] = math.inf
+    target_corners: list[tuple[tuple[ExactScalar, ...], ...]] = [() for _ in cell_ids]
+    target_affine: list[bool] = [False for _ in cell_ids]
+    findings: list[MeshCertificateFinding] = []
+    grouped_rows: dict[int, list[int]] = {}
+    for row, patch in enumerate(patch_rows):
+        grouped_rows.setdefault(int(patch), []).append(row)
+    patch_local_row_by_witness_row = {
+        row: local_row
+        for rows in grouped_rows.values()
+        for local_row, row in enumerate(rows)
+    }
+    enclosures = _source_chart_enclosures(
+        preparation, charts, grouped_rows, plane_patches, findings
+    )
+    exact_surface_maps = enclosures.exact_surface_maps
+    exact_source_points = enclosures.exact_source_points
+    patch_bounds = enclosures.patch_bounds
+    source_point_intervals = enclosures.source_point_intervals
+    adaptive_patches = enclosures.adaptive_patches
+    limit = Fraction.from_float(float(tolerance))
+    upper_max: Fraction | float = Fraction(0)
+    adaptive_rows: dict[int, list[tuple[int, Fraction, Fraction | float]]] = {}
+    physical_maps: dict[tuple[int, int], tuple[Expression, ...]] = {}
+    mapped_charts: dict[
+        tuple[int, int, tuple[tuple[Fraction, ...], ...]], tuple[Expression, ...]
+    ] = {}
+    target_screens, target_corner_bounds = _prepare_target_chart_screens(
+        mesh.topological_dimension,
+        polyhedral,
+        elements,
+        witness,
+        patch_rows,
+        target_rows,
+        patch_bounds,
+        coefficients,
+        host_routes,
+    )
 
     def screen_target(
         row: int, patch: int, block_index: int, cell_row: int, /

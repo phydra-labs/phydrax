@@ -4,18 +4,25 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 import argparse
 import json
 import statistics
 import time
 from pathlib import Path
+from typing import Any
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 
 import phydrax as phx
-from benchmarks._runtime import capture_environment
+from benchmarks._runtime import (
+    capture_environment,
+    logical_array_bytes,
+    measure_lower_and_compile,
+    measure_repeated,
+    measure_synchronized,
+)
 
 
 _EXPONENTS = [3.42525091, 0.62391373, 0.16885540]
@@ -125,15 +132,19 @@ def benchmark(repeats: int) -> Any:
     ewald_units = (
         phx.atomistic.AtomisticUnitSystem.electronvolt_angstrom_dalton_femtosecond()
     )
-    ewald = phx.chemistry.PeriodicEwaldPlan(
-        ewald_cell,
-        ewald_units,
-        0.8,
-        real_shell=2,
-        reciprocal_shell=2,
-    ).prepare().evaluate(
-        np.asarray([[1.0, 2.5, 2.5], [4.0, 2.5, 2.5]]),
-        np.asarray([1.0, -1.0]),
+    ewald = (
+        phx.chemistry.PeriodicEwaldPlan(
+            ewald_cell,
+            ewald_units,
+            0.8,
+            real_shell=2,
+            reciprocal_shell=2,
+        )
+        .prepare()
+        .evaluate(
+            np.asarray([[1.0, 2.5, 2.5], [4.0, 2.5, 2.5]]),
+            np.asarray([1.0, -1.0]),
+        )
     )
     ewald_seconds = time.perf_counter() - started
     started = time.perf_counter()
@@ -146,11 +157,21 @@ def benchmark(repeats: int) -> Any:
         lorentzian_fwhm=0.2,
     ).evaluate([0.0], [1.0])
     profile_seconds = time.perf_counter() - started
-    started = time.perf_counter()
-    network = phx.chemistry.ReactionNetworkPlan([[0.0, 2.0], [1.0, 0.0]]).propagate(
-        [1.0, 0.0], np.linspace(0.0, 2.0, 101)
+    network_plan, network_prepare = measure_synchronized(
+        lambda: phx.chemistry.ReactionNetworkPlan(np.array([[0.0, 2.0], [1.0, 0.0]]))
     )
-    network_seconds = time.perf_counter() - started
+    initial, times = jnp.asarray([1.0, 0.0]), jnp.linspace(0.0, 2.0, 101)
+    program, compile_timing = measure_lower_and_compile(
+        lambda: jax.jit(phx.chemistry.ReactionNetworkPlan.propagate).lower(
+            network_plan, initial, times
+        ),
+        lambda lowered: lowered.compile(),
+    )
+    _, first_seconds = measure_synchronized(lambda: program(network_plan, initial, times))
+    network, warm_timing = measure_repeated(
+        lambda: program(network_plan, initial, times), warmup=0, repeats=repeats
+    )
+    memory = program.memory_analysis()
     campaigns = phx.chemistry.candidate_chemistry_qualification_campaigns()
     return {
         "native_rhf": {
@@ -198,7 +219,15 @@ def benchmark(repeats: int) -> Any:
             "successful": bool(profile.successful),
         },
         "reaction_network": {
-            "seconds": network_seconds,
+            "prepare_seconds": network_prepare,
+            "lowering_seconds": compile_timing.lowering_seconds,
+            "compile_seconds": compile_timing.compilation_seconds,
+            "first_seconds": first_seconds,
+            "warm_seconds": warm_timing.median_seconds,
+            "retained_bytes": logical_array_bytes(network_plan),
+            "temp_bytes": memory.temp_size_in_bytes,
+            "output_bytes": memory.output_size_in_bytes,
+            "code_bytes": memory.generated_code_size_in_bytes,
             "time_points": network.times.size,
             "conservation_residual": float(network.conservation_residual),
             "plan_id": network.plan_id,

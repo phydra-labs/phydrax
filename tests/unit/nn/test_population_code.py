@@ -17,7 +17,7 @@ def _neuron() -> Any:
     return ep.LeakyIntegrateAndFire(0.2, 0.01, -65.0, -50.0, -62.0, refractory_ms=2.0)
 
 
-def test_population_code_scenario_1() -> None:
+def test_physical_rate_period_matches_reset_to_threshold_and_refractory() -> None:
     neuron = _neuron()
     current = jnp.asarray([0.16, 0.3, 0.8])
     rate = pc.lif_rate_response(neuron, current)
@@ -37,6 +37,9 @@ def test_population_code_scenario_1() -> None:
         neuron, reset, 1.0, injected_current_nA=current, time_ms=4.0
     )
     np.testing.assert_allclose(still_refractory.voltage_mV, neuron.reset_mV)
+
+
+def test_zero_leak_population_uses_the_exact_perfect_integrator_limit() -> None:
     neuron = ep.LeakyIntegrateAndFire(0.2, 0.0, -65.0, -50.0, -62.0, refractory_ms=2.0)
     currents = jnp.asarray([0.1, 0.4])
     expected = 1000.0 / (2.0 + 0.2 * 12.0 / currents)
@@ -59,6 +62,11 @@ def test_population_code_scenario_1() -> None:
         jnp.diag(population.rates(jnp.asarray([[1.0], [-1.0]]))), [60.0, 90.0]
     )
     np.testing.assert_array_equal(population.rates(jnp.asarray([0.0])), [0.0, 0.0])
+
+
+def test_encoder_support_and_rate_inversion_hold_at_multidimensional_box_corners() -> (
+    None
+):
     # ty: ignore[invalid-argument-type]
     domain = HyperRectangle([-2.0, 1.0], [4.0, 5.0])
     maximum = jnp.asarray([60.0, 90.0, 130.0])
@@ -93,7 +101,7 @@ def test_population_code_scenario_1() -> None:
         )
 
 
-def test_population_code_scenario_2() -> None:
+def test_rank_diagnoses_duplicate_and_silent_neurons_without_hiding_masked_rank() -> None:
     population = pc.LIFPopulation(
         # ty: ignore[invalid-argument-type]
         HyperRectangle([-1.0], [1.0]),
@@ -130,6 +138,11 @@ def test_population_code_scenario_2() -> None:
     regularized = pc.fit_population_decoder(population, points, target, ridge=1e-3)
     assert bool(regularized.least_squares.valid)
     assert int(regularized.least_squares.rank) == 2
+
+
+def test_weighted_samples_are_scale_replication_and_padding_invariant_with_ridge() -> (
+    None
+):
     population = pc.prepare_lif_population(
         # ty: ignore[invalid-argument-type]
         HyperRectangle([-1.0], [1.0]),
@@ -184,6 +197,9 @@ def test_population_code_scenario_2() -> None:
     )
     assert not bool(empty_assessment.valid)
     assert jnp.isnan(empty_assessment.rmse)
+
+
+def test_filtered_spikes_preserve_streaming_and_separate_temporal_errors() -> None:
     population = pc.LIFPopulation(
         # ty: ignore[invalid-argument-type]
         HyperRectangle([-1.0], [1.0]),

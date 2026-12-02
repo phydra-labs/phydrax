@@ -194,7 +194,7 @@ def test_archive_rejects_zero_payload_before_publication(tmp_path: Any) -> None:
     assert not path.exists()
 
 
-def test_tensor_platform_runtime_scenario_1() -> None:
+def test_resource_refusal_is_explicit_and_typed() -> None:
     state = _mps()
     support = _support(state)
     policy = TensorNetworkResourcePolicy(
@@ -221,6 +221,9 @@ def test_tensor_platform_runtime_scenario_1() -> None:
     )
     unsupported_refusal = admit_tensor_network_resources(forecast, (unsupported,))
     assert unsupported_refusal.failure == TensorNetworkFailure.UNSUPPORTED_TUPLE
+
+
+def test_telemetry_redacts_before_persisting_or_fingerprinting() -> None:
     policy = TensorNetworkTelemetryPolicy(
         ("iteration", "operator_norm", "access_token"),
         redacted_fields=("access_token",),
@@ -237,6 +240,9 @@ def test_tensor_platform_runtime_scenario_1() -> None:
     assert dict(record.attributes)["access_token"] == "<redacted>"
     assert secret not in repr(record)
     assert record.redacted_fields == ("access_token",)
+
+
+def test_release_gate_decision_uses_computed_claim_evidence() -> None:
     state = _mps()
     support = _support(state)
     claims = (

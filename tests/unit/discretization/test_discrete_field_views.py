@@ -98,7 +98,7 @@ def _quadratic(points: Any) -> Any:
     return 1.0 + 2.0 * x - y + 0.5 * x * y + y**2
 
 
-def test_discrete_field_views_scenario_1() -> None:
+def test_cell_average_view_returns_the_containing_cell_average() -> None:
     discretization = _structured_fv()
     reconstruction = prepare_finite_volume_field_reconstruction(
         discretization, phx.discretization.PiecewiseConstantReconstruction()
@@ -124,6 +124,9 @@ def test_discrete_field_views_scenario_1() -> None:
     np.testing.assert_allclose(
         located.evaluate(state, unstructured.cell_centers).values, state, atol=1e-14
     )
+
+
+def test_cell_average_views_refuse_coordinate_derivatives() -> None:
     discretization = _structured_fv()
     reconstruction = prepare_finite_volume_field_reconstruction(
         discretization, phx.discretization.PiecewiseConstantReconstruction()
@@ -141,6 +144,9 @@ def test_discrete_field_views_scenario_1() -> None:
         prepare_finite_volume_field_reconstruction(
             discretization, phx.discretization.MUSCLReconstruction()
         )
+
+
+def test_cell_polynomial_view_is_k_exact_with_exact_derivatives_and_transpose() -> None:
     discretization = _triangulated_square()
     polynomial = phx.discretization.CellPolynomialReconstructionPlan(2).prepare(
         discretization
@@ -181,6 +187,9 @@ def test_discrete_field_views_scenario_1() -> None:
     np.testing.assert_allclose(
         pullback(cotangent)[0], reconstruction.transpose(points, cotangent), atol=1e-12
     )
+
+
+def test_structured_face_traces_follow_positive_axis_orientation() -> None:
     discretization = _structured_fv()
     reconstruction = prepare_finite_volume_field_reconstruction(
         discretization, phx.discretization.PiecewiseConstantReconstruction()
@@ -204,6 +213,9 @@ def test_discrete_field_views_scenario_1() -> None:
         view.trace(face, side="owner", cell_ids=jnp.asarray((5,)))
     with pytest.raises(ValueError, match="lie in the finite-volume grid"):
         view.trace(jnp.asarray(((1.5, 0.5),)), side="average")
+
+
+def test_structured_views_bind_only_to_an_equivalent_box() -> None:
     discretization = _structured_fv()
     square = phx.geometry.Rectangle((0.5, 0.5), (1.0, 1.0)).compile()
     reconstruction = prepare_finite_volume_field_reconstruction(
@@ -228,6 +240,9 @@ def test_discrete_field_views_scenario_1() -> None:
             phx.discretization.PiecewiseConstantReconstruction(),
             support_geometry=phx.geometry.Rectangle((0.5, 0.5), (1.0, 2.0)).compile(),
         )
+
+
+def test_unstructured_face_traces_use_the_mesh_face_orientation() -> None:
     discretization = _triangulated_square(2)
     reconstruction = prepare_finite_volume_field_reconstruction(
         discretization, phx.discretization.PiecewiseConstantReconstruction()
@@ -252,7 +267,7 @@ def test_discrete_field_views_scenario_1() -> None:
     )
 
 
-def test_discrete_field_views_scenario_2() -> None:
+def test_weno_view_is_nonlinear_and_refuses_an_algebraic_transpose() -> None:
     discretization = _triangulated_square()
     weno = phx.discretization.UnstructuredWENOZReconstructionPlan(
         2, limiter="none"
@@ -282,6 +297,9 @@ def test_discrete_field_views_scenario_2() -> None:
     )
     with pytest.raises(ValueError, match="limiter='none'"):
         prepare_finite_volume_field_reconstruction(discretization, limited)
+
+
+def test_multilinear_grid_view_matches_the_native_rectilinear_interpolant() -> None:
     discretization = _finite_difference()
     reconstruction = prepare_finite_difference_field_reconstruction(
         discretization, interpolation=MultilinearGridInterpolation()
@@ -312,6 +330,9 @@ def test_discrete_field_views_scenario_2() -> None:
     assert bool(
         reconstruction.duality_evidence(values, _FD_POINTS, jnp.arange(3.0)).valid
     )
+
+
+def test_periodic_multilinear_view_wraps_inside_the_periodic_cell_only() -> None:
     discretization = _finite_difference((8, 5), periodic=(True, False))
     reconstruction = prepare_finite_difference_field_reconstruction(
         discretization, interpolation=MultilinearGridInterpolation()

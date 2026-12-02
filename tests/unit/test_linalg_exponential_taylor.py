@@ -20,7 +20,7 @@ def _nonnormal_matrix() -> jax.Array:
     return jnp.asarray([[-1.0, 8.0, -2.0], [0.0, -2.0, 3.0], [0.0, 0.0, -4.0]])
 
 
-def test_linalg_exponential_taylor_scenario_1() -> None:
+def test_taylor_exponential_matches_dense_reference_and_reuses_preparation() -> None:
     matrix = _nonnormal_matrix()
     operator = la.DenseLinearOperator(matrix, operator_id="taylor-nonnormal")
     policy = la.TaylorExponentialPolicy(error_tolerance=1e-10)
@@ -48,6 +48,9 @@ def test_linalg_exponential_taylor_scenario_1() -> None:
         rtol=2e-9,
         atol=2e-10,
     )
+
+
+def test_taylor_estimated_planning_requires_key_and_is_replayable() -> None:
     matrix = _nonnormal_matrix()
     space = la.ArraySpace((3,), dtype=matrix.dtype)
     operator = la.FunctionLinearOperator(
@@ -64,6 +67,8 @@ def test_linalg_exponential_taylor_scenario_1() -> None:
 
     with pytest.raises(ValueError, match="key"):
         la.prepare_taylor_exponential_action(operator, policy)
+    with pytest.raises(TypeError):
+        la.prepare_taylor_exponential_action(operator, policy, key=jr.key_data(jr.key(7)))
 
     first = la.prepare_taylor_exponential_action(operator, policy, key=jr.key(7))
     replay = la.prepare_taylor_exponential_action(operator, policy, key=jr.key(7))
@@ -77,6 +82,9 @@ def test_linalg_exponential_taylor_scenario_1() -> None:
         rtol=2e-6,
         atol=2e-7,
     )
+
+
+def test_taylor_resource_refusal_is_explicit() -> None:
     matrix = _nonnormal_matrix()
     operator = la.DenseLinearOperator(matrix, operator_id="taylor-resource-refusal")
     policy = la.TaylorExponentialPolicy(
@@ -95,6 +103,9 @@ def test_linalg_exponential_taylor_scenario_1() -> None:
     assert result.status == int(la.MatrixFunctionStatus.RESOURCE_EXHAUSTED)
     assert not bool(result.successful)
     assert jnp.all(jnp.isnan(result.value))
+
+
+def test_taylor_refresh_complex_scale_and_policy_boundaries() -> None:
     matrix = _nonnormal_matrix()
     operator = la.DenseLinearOperator(matrix, operator_id="taylor-refresh")
     policy = la.TaylorExponentialPolicy(error_tolerance=1e-10)
@@ -118,6 +129,9 @@ def test_linalg_exponential_taylor_scenario_1() -> None:
         la.plan_taylor_exponential_action(
             la.DenseLinearOperator(jnp.eye(2, dtype=jnp.float16)),
         )
+
+
+def test_augmented_exponential_phi_combination_matches_dense_block_reference() -> None:
     matrix = _nonnormal_matrix()
     operator = la.DenseLinearOperator(matrix, operator_id="augmented-phi")
     state = jnp.asarray([1.0, -0.5, 0.25])
@@ -143,6 +157,9 @@ def test_linalg_exponential_taylor_scenario_1() -> None:
     assert bool(result.successful)
     assert result.provenance.kind == "exp-phi-combination"
     assert jnp.allclose(result.value, expected, rtol=2e-9, atol=2e-10)
+
+
+def test_augmented_combination_zero_scale_and_taylor_route() -> None:
     matrix = _nonnormal_matrix()
     operator = la.DenseLinearOperator(matrix, operator_id="augmented-phi-taylor")
     state = jnp.asarray([1.0, -0.5, 0.25])
@@ -174,6 +191,9 @@ def test_linalg_exponential_taylor_scenario_1() -> None:
     assert bool(zero.successful)
     assert bool(positive.successful)
     assert jnp.allclose(positive.value, expected, rtol=2e-7, atol=2e-8)
+
+
+def test_generated_taylor_thresholds_are_conservative_and_monotone() -> None:
     from phydrax.linalg._generated_exponential_taylor_thresholds import (
         TAYLOR_THRESHOLDS,
     )

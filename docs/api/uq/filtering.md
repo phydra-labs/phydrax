@@ -841,9 +841,13 @@ callables. An observation callback may return `DiagonalCovariance`; this uses
 factor-space conditioning and avoids constructing or factorizing a dense observation
 covariance while preserving the dense result.
 
-`rao_blackwellized_particle_smoother` performs full-interval FFBSi over the nonlinear
-particle system, then reruns the exact conditional Kalman/RTS recursion along each
-sampled nonlinear path. It retains the initial nonlinear particle cloud because the
+`rao_blackwellized_particle_smoother` scores a predecessor using its matched
+filter weight and Gaussian moments, the nonlinear transition density, and the
+marginal likelihood of **all** remaining observations along the selected suffix.
+A square-root message compresses that likelihood to at most the linear state
+dimension. Zero-duration transitions leave both state components unchanged.
+Conditional RTS moments are then computed along each sampled path. The smoother
+retains the initial nonlinear particle cloud because the
 first conditional transition may depend on both the sampled initial and first
 observation-time nonlinear states. The output is a conditional mixture: sampled
 nonlinear paths plus one smoothed Gaussian mean, covariance, and lag-one covariance per

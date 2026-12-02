@@ -183,7 +183,7 @@ def _exact_energy(model: Any) -> Any:
     return jnp.real(jnp.vdot(state, hamiltonian @ state) / jnp.vdot(state, state))
 
 
-def test_variational_monte_carlo_scenario_1() -> None:
+def test_variational_monte_carlo_runs_persistent_sr_and_improves_energy() -> None:
     problem = phx.solver.VariationalMonteCarloProblem(
         _TableModel(jnp.asarray([0.2, -0.1, 0.1, -0.2])),
         _operator(),
@@ -221,6 +221,9 @@ def test_variational_monte_carlo_scenario_1() -> None:
         "local_energy_real",
     }
     assert diagnostics.mean_acceptance_rate == result.final_estimate.acceptance_rate
+
+
+def test_vmc_zero_iterations_performs_only_frozen_evaluation() -> None:
     problem = phx.solver.VariationalMonteCarloProblem(
         _TableModel(jnp.asarray([0.0, 0.1, -0.1, 0.0])),
         _operator(),
@@ -244,6 +247,9 @@ def test_variational_monte_carlo_scenario_1() -> None:
     assert result.linear_results == ()
     assert result.final_estimate.successful
     assert result.final_estimate.chain_diagnostics is not None
+
+
+def test_vmc_rebinds_full_and_incremental_targets_for_each_frozen_model() -> None:
     for target_factory, target_factory_id in (
         (_full_target_factory, "table-full"),
         (_incremental_target_factory, "table-incremental"),
@@ -276,6 +282,9 @@ def test_variational_monte_carlo_scenario_1() -> None:
         assert jnp.allclose(samples.final_state.log_target, expected)
         if target_factory is _incremental_target_factory:
             assert jnp.allclose(samples.final_state.cache, expected)
+
+
+def test_vmc_rejects_estimates_from_a_tainted_incremental_chain() -> None:
     model = _TableModel(jnp.asarray([0.2, -0.1, 0.1, -0.2]))
     problem = phx.solver.VariationalMonteCarloProblem(
         model,
@@ -298,6 +307,9 @@ def test_variational_monte_carlo_scenario_1() -> None:
     assert not jnp.all(samples.final_state.valid)
     assert estimate.status == phx.solver.VMC_INVALID_SAMPLES
     assert not estimate.successful
+
+
+def test_vmc_complex_parameter_modes_are_explicit() -> None:
     real_model = _TableModel(jnp.zeros((4,)))
     complex_model = _TableModel(jnp.zeros((4,), dtype="complex128"))
 

@@ -12,7 +12,7 @@ import scipy.fft as scipy_fft
 import phydrax as phx
 
 
-def test_linalg_fast_transforms_scenario_1() -> None:
+def test_real_trigonometric_transforms_match_dense_references() -> None:
     for kind in ["dct", "dst"]:
         for transform_type in [1, 2, 3, 4]:
             transform = phx.linalg.RealTrigonometricTransform(kind, transform_type, 17)
@@ -29,6 +29,11 @@ def test_linalg_fast_transforms_scenario_1() -> None:
                 atol=2e-12,
             )
             np.testing.assert_allclose(reconstructed, values, rtol=2e-12, atol=2e-12)
+
+
+def test_tensor_fast_transform_handles_complex_intermediate_values_and_gradients() -> (
+    None
+):
     transform = phx.linalg.TensorLinearTransform(
         (
             phx.linalg.FFTLinearTransform(8),

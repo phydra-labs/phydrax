@@ -24,6 +24,7 @@ symbolic analysis serves every refreshed value set of its pattern.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
 from typing import Literal
@@ -161,7 +162,7 @@ def symmetric_entries(
     keys = high * size + low
     order = np.lexsort((conjugate, keys))
     sorted_keys = keys[order]
-    first = np.ones(order.size, dtype=bool)
+    first = np.ones(order.size, dtype=np.bool_)
     first[1:] = sorted_keys[1:] != sorted_keys[:-1]
     chosen = order[first]
     return high[chosen], low[chosen], chosen, conjugate[chosen]
@@ -452,7 +453,7 @@ def analyze_supernodal(
     update_offsets = np.zeros(supernodes + 1, dtype=np.int64)
     np.cumsum(update_sizes, out=update_offsets[1:])
     relative = np.empty(int(update_offsets[-1]), dtype=np.int64)
-    contiguous = np.zeros(supernodes, dtype=bool)
+    contiguous = np.zeros(supernodes, dtype=np.bool_)
     for node in range(supernodes):
         owner_node = int(super_parent[node])
         if owner_node == -1:
@@ -526,7 +527,7 @@ def analyze_supernodal(
         child_counts=child_counts.astype(np.int64),
         input_sources=counts.source_positions.astype(np.int64),
         input_targets=targets.astype(np.int64),
-        input_conjugate=counts.source_conjugate.astype(bool),
+        input_conjugate=counts.source_conjugate.astype(np.bool_),
         diagonal_targets=diagonal_targets.astype(np.int64),
         structural_nnz=int(counts.column_counts.sum()),
         factor_size=int(value_offsets[-1]),
@@ -597,7 +598,15 @@ def numeric_workspace_bytes(analysis: SupernodalAnalysis, itemsize: int, /) -> i
     )
 
 
-def _kernels(dtype: np.dtype, /):  # noqa: ANN202
+def _kernels(
+    dtype: np.dtype, /
+) -> tuple[
+    bool,
+    Callable[..., tuple[np.ndarray, int]],
+    Callable[..., np.ndarray],
+    Callable[..., np.ndarray],
+    Callable[..., np.ndarray],
+]:
     complex_ = np.issubdtype(dtype, np.complexfloating)
     (potrf,) = lapack.get_lapack_funcs(("potrf",), dtype=dtype)
     trsm, gemm = blas.get_blas_funcs(("trsm", "gemm"), dtype=dtype)

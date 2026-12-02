@@ -1260,6 +1260,268 @@ def _cell_relations_from_parents(
     return tuple(relations)
 
 
+def _stage_polyhedral_overlap_edit(
+    mesh: CellMesh,
+    geometry: CellGeometrySpec,
+    request: PolyhedralAdaptationRequest,
+    classes: dict[int, int],
+    protected: set[int],
+    protected_vertices: set[int],
+    protected_edges: set[int],
+    protected_cells: set[int],
+    policy: CommonRefinementPolicy,
+    /,
+) -> tuple[
+    CellMesh,
+    CellTopologyEdit,
+    CellMesh,
+    MeshLineage,
+    VertexInterpolationStencil,
+    CellGeometrySpec,
+    PreparedCommonRefinement,
+    UnstructuredFiniteVolumeDiscretization,
+    UnstructuredFiniteVolumeDiscretization,
+    UnstructuredConservativeRemapPlan,
+    dict[int, int],
+    dict[int, tuple[int, ...]],
+    PolyhedralConstruction | None,
+    tuple[int, ...],
+    float,
+]:
+    """Stage exact candidate ancestry, then issue the conservative physical-overlap transfer."""
+    construction: PolyhedralConstruction | None = None
+    changed: tuple[int, ...]
+    maximum_coordinate_rounding_error = 0.0
+    if request.operation is PolyhedralAdaptationOperation.PLANE_SPLIT:
+        (
+            candidate,
+            exact_coordinates,
+            supports,
+            parent_map,
+            target_classes,
+            changed,
+            maximum_coordinate_rounding_error,
+        ) = _split_candidate(
+            mesh,
+            geometry,
+            request,
+            protected,
+            classes,
+            protected_edges=protected_edges,
+            protected_cells=protected_cells,
+        )
+        relations = _cell_relations_from_parents(
+            mesh, candidate, parent_map, request.operation
+        )
+    elif request.operation is PolyhedralAdaptationOperation.AGGLOMERATE:
+        (
+            candidate,
+            exact_coordinates,
+            supports,
+            parent_map,
+            target_classes,
+            changed,
+        ) = _agglomerate_candidate(
+            mesh,
+            geometry,
+            request,
+            protected,
+            classes,
+            protected_vertices=protected_vertices,
+            protected_edges=protected_edges,
+            protected_cells=protected_cells,
+        )
+        relations = _cell_relations_from_parents(
+            mesh, candidate, parent_map, request.operation
+        )
+    else:
+        if protected_vertices or protected_edges or protected or protected_cells:
+            raise PolyhedralAdaptationError(
+                "Site regeneration cannot preserve selected individual protected entities.",
+                category=MeshingFailureCategory.UNSUPPORTED_COMBINATION,
+                entity_ids=tuple(
+                    sorted(
+                        protected_vertices | protected_edges | protected | protected_cells
+                    )
+                ),
+            )
+        candidate, construction = _regenerate_candidate(mesh, request)
+        exact_coordinates = ()
+        supports = None
+        parent_map = {}
+        target_classes = {}
+        changed_connectivity = candidate.connectivity
+        if not isinstance(changed_connectivity, PolyhedralConnectivity):
+            raise TypeError("Regenerated target lost polyhedral connectivity.")
+        changed = tuple(
+            int(value) for value in np.asarray(changed_connectivity.cell_global_ids)
+        )
+        relations = ()
+    edit = build_polyhedral_topology_edit(mesh, candidate, supports, relations)
+    target, lineage, stencil = assemble_topology_edit(
+        mesh,
+        edit,
+        numeric_version=candidate.numeric_version,
+    )
+    if construction is not None:
+        target_geometry = CellGeometrySpec.power(target, construction.coordinate_source)
+    else:
+        target_geometry = _bind_exact_polyhedral_geometry(
+            target, geometry, exact_coordinates
+        )
+    refinement, source_fv, target_fv, remap = _physical_transfer(mesh, target, policy)
+    if construction is not None:
+        target_classes, parent_map, overlap_relations = _region_classes_from_overlap(
+            mesh, target, refinement, classes
+        )
+        if overlap_relations:
+            edit = build_polyhedral_topology_edit(
+                mesh,
+                candidate,
+                None,
+                overlap_relations,
+            )
+            target, lineage, stencil = assemble_topology_edit(
+                mesh,
+                edit,
+                numeric_version=candidate.numeric_version,
+            )
+            target_geometry = CellGeometrySpec.power(
+                target, construction.coordinate_source
+            )
+            refinement, source_fv, target_fv, remap = _physical_transfer(
+                mesh, target, policy
+            )
+    return (
+        candidate,
+        edit,
+        target,
+        lineage,
+        stencil,
+        target_geometry,
+        refinement,
+        source_fv,
+        target_fv,
+        remap,
+        target_classes,
+        parent_map,
+        construction,
+        changed,
+        maximum_coordinate_rounding_error,
+    )
+
+
+def _bind_regenerated_polyhedral_construction(
+    construction: PolyhedralConstruction,
+    candidate: CellMesh,
+    target: CellMesh,
+    target_geometry: CellGeometrySpec,
+    /,
+) -> PolyhedralConstruction:
+    """Require regenerated authored rows and signed incidence to survive target rebinding."""
+    candidate_connectivity = candidate.connectivity
+    target_connectivity = target.connectivity
+    if (
+        not isinstance(candidate_connectivity, PolyhedralConnectivity)
+        or not isinstance(target_connectivity, PolyhedralConnectivity)
+        or not np.array_equal(
+            candidate_connectivity.cell_global_ids,
+            target_connectivity.cell_global_ids,
+        )
+        or not np.array_equal(candidate.coordinates, target.coordinates)
+        or not np.array_equal(candidate.vertex_global_ids, target.vertex_global_ids)
+    ):
+        raise ValueError("Regenerated construction rows do not match the target mesh.")
+    generated_connectivity = construction.mesh.connectivity
+    if not isinstance(generated_connectivity, PolyhedralConnectivity) or any(
+        not np.array_equal(
+            getattr(generated_connectivity, field),
+            getattr(target_connectivity, field),
+        )
+        for field in (
+            "edges",
+            "face_vertex_offsets",
+            "face_vertex_values",
+            "cell_face_offsets",
+            "cell_face_values",
+            "cell_face_sign_values",
+            "face_owner",
+            "face_neighbor",
+        )
+    ):
+        raise ValueError("Regenerated source incidence changed during target binding.")
+    construction = replace(construction, mesh=target, geometry=target_geometry)
+    return construction
+
+
+def _seal_polyhedral_adaptation_evidence(
+    request: PolyhedralAdaptationRequest,
+    mesh: CellMesh,
+    target: CellMesh,
+    hierarchy: PolyhedralAdaptationHierarchy,
+    refinement: PreparedCommonRefinement,
+    remap: UnstructuredConservativeRemapPlan,
+    changed: tuple[int, ...],
+    residual: float,
+    maximum_coordinate_rounding_error: float,
+    construction: PolyhedralConstruction | None,
+    coverage_renewal: PolyhedralCoverageRenewal | None,
+    /,
+) -> PolyhedralAdaptationEvidence:
+    """Bind exact measure, region, remap, site and renewal evidence into one immutable receipt."""
+    site_ids = () if construction is None else construction.site_ids
+    site_points = (
+        None
+        if construction is None
+        else np.asarray(construction.site_points, dtype=np.float64)
+    )
+    site_weights = (
+        None
+        if construction is None
+        else np.asarray(construction.site_weights, dtype=np.float64)
+    )
+    construction_id = None if construction is None else construction.construction_id
+    changed_cell_ids = np.asarray(changed, dtype=np.int64)
+    evidence_id = canonical_fingerprint(
+        {
+            "kind": "polyhedral-adaptation-evidence",
+            "request": request.request_id,
+            "source_mesh": mesh.mesh_id,
+            "target_mesh": target.mesh_id,
+            "changed_cell_ids": array_tree_fingerprint(changed_cell_ids),
+            "target_region_classes": array_tree_fingerprint(hierarchy.region_classes),
+            "common_refinement": refinement.refinement_id,
+            "conservative_remap": remap.plan_id,
+            "measure_residual": residual,
+            "coordinate_rounding_error": maximum_coordinate_rounding_error,
+            "construction": construction_id,
+            "site_ids": site_ids,
+            "sites": array_tree_fingerprint((site_points, site_weights)),
+            "coverage_renewal": (
+                None if coverage_renewal is None else coverage_renewal.renewal_id
+            ),
+        }
+    )
+    evidence = PolyhedralAdaptationEvidence(
+        request.operation,
+        mesh.mesh_id,
+        target.mesh_id,
+        changed_cell_ids,
+        hierarchy.region_classes,
+        refinement.refinement_id,
+        remap.plan_id,
+        residual,
+        maximum_coordinate_rounding_error,
+        construction_id,
+        site_ids,
+        site_points,
+        site_weights,
+        None if coverage_renewal is None else coverage_renewal.renewal_id,
+        evidence_id,
+    )
+    return evidence
+
+
 @checked
 def adapt_polyhedral_mesh(
     mesh: CellMesh,
@@ -1353,148 +1615,37 @@ def adapt_polyhedral_mesh(
         raise TypeError(
             "common_refinement_policy must be CommonRefinementPolicy or None."
         )
-    construction: PolyhedralConstruction | None = None
-    changed: tuple[int, ...]
-    maximum_coordinate_rounding_error = 0.0
-    if request.operation is PolyhedralAdaptationOperation.PLANE_SPLIT:
-        (
-            candidate,
-            exact_coordinates,
-            supports,
-            parent_map,
-            target_classes,
-            changed,
-            maximum_coordinate_rounding_error,
-        ) = _split_candidate(
-            mesh,
-            geometry,
-            request,
-            protected,
-            classes,
-            protected_edges=protected_edges,
-            protected_cells=protected_cells,
-        )
-        relations = _cell_relations_from_parents(
-            mesh, candidate, parent_map, request.operation
-        )
-        target_geometry_source = geometry
-    elif request.operation is PolyhedralAdaptationOperation.AGGLOMERATE:
-        (
-            candidate,
-            exact_coordinates,
-            supports,
-            parent_map,
-            target_classes,
-            changed,
-        ) = _agglomerate_candidate(
-            mesh,
-            geometry,
-            request,
-            protected,
-            classes,
-            protected_vertices=protected_vertices,
-            protected_edges=protected_edges,
-            protected_cells=protected_cells,
-        )
-        relations = _cell_relations_from_parents(
-            mesh, candidate, parent_map, request.operation
-        )
-        target_geometry_source = geometry
-    else:
-        if protected_vertices or protected_edges or protected or protected_cells:
-            raise PolyhedralAdaptationError(
-                "Site regeneration cannot preserve selected individual protected entities.",
-                category=MeshingFailureCategory.UNSUPPORTED_COMBINATION,
-                entity_ids=tuple(
-                    sorted(
-                        protected_vertices | protected_edges | protected | protected_cells
-                    )
-                ),
-            )
-        candidate, construction = _regenerate_candidate(mesh, request)
-        exact_coordinates = ()
-        supports = None
-        parent_map = {}
-        target_classes = {}
-        changed_connectivity = candidate.connectivity
-        if not isinstance(changed_connectivity, PolyhedralConnectivity):
-            raise TypeError("Regenerated target lost polyhedral connectivity.")
-        changed = tuple(
-            int(value) for value in np.asarray(changed_connectivity.cell_global_ids)
-        )
-        relations = ()
-    edit = build_polyhedral_topology_edit(mesh, candidate, supports, relations)
-    target, lineage, stencil = assemble_topology_edit(
-        mesh,
+    (
+        candidate,
         edit,
-        numeric_version=candidate.numeric_version,
+        target,
+        lineage,
+        stencil,
+        target_geometry,
+        refinement,
+        source_fv,
+        target_fv,
+        remap,
+        target_classes,
+        parent_map,
+        construction,
+        changed,
+        maximum_coordinate_rounding_error,
+    ) = _stage_polyhedral_overlap_edit(
+        mesh,
+        geometry,
+        request,
+        classes,
+        protected,
+        protected_vertices,
+        protected_edges,
+        protected_cells,
+        policy,
     )
     if construction is not None:
-        target_geometry = CellGeometrySpec.power(target, construction.coordinate_source)
-    else:
-        target_geometry = _bind_exact_polyhedral_geometry(
-            target, target_geometry_source, exact_coordinates
+        construction = _bind_regenerated_polyhedral_construction(
+            construction, candidate, target, target_geometry
         )
-    refinement, source_fv, target_fv, remap = _physical_transfer(mesh, target, policy)
-    if construction is not None:
-        target_classes, parent_map, overlap_relations = _region_classes_from_overlap(
-            mesh, target, refinement, classes
-        )
-        if overlap_relations:
-            edit = build_polyhedral_topology_edit(
-                mesh,
-                candidate,
-                None,
-                overlap_relations,
-            )
-            target, lineage, stencil = assemble_topology_edit(
-                mesh,
-                edit,
-                numeric_version=candidate.numeric_version,
-            )
-            target_geometry = CellGeometrySpec.power(
-                target, construction.coordinate_source
-            )
-            refinement, source_fv, target_fv, remap = _physical_transfer(
-                mesh, target, policy
-            )
-    if construction is not None:
-        candidate_connectivity = candidate.connectivity
-        target_connectivity = target.connectivity
-        if (
-            not isinstance(candidate_connectivity, PolyhedralConnectivity)
-            or not isinstance(target_connectivity, PolyhedralConnectivity)
-            or not np.array_equal(
-                candidate_connectivity.cell_global_ids,
-                target_connectivity.cell_global_ids,
-            )
-            or not np.array_equal(candidate.coordinates, target.coordinates)
-            or not np.array_equal(candidate.vertex_global_ids, target.vertex_global_ids)
-        ):
-            raise ValueError(
-                "Regenerated construction rows do not match the target mesh."
-            )
-        generated_connectivity = construction.mesh.connectivity
-        if not isinstance(generated_connectivity, PolyhedralConnectivity) or any(
-            not np.array_equal(
-                getattr(generated_connectivity, field),
-                getattr(target_connectivity, field),
-            )
-            for field in (
-                "edges",
-                "face_vertex_offsets",
-                "face_vertex_values",
-                "cell_face_offsets",
-                "cell_face_values",
-                "cell_face_sign_values",
-                "face_owner",
-                "face_neighbor",
-            )
-        ):
-            raise ValueError(
-                "Regenerated source incidence changed during target binding."
-            )
-        construction = replace(construction, mesh=target, geometry=target_geometry)
     target_connectivity = target.connectivity
     if not isinstance(target_connectivity, PolyhedralConnectivity):
         raise TypeError("An adapted target lost polyhedral connectivity.")
@@ -1531,56 +1682,18 @@ def adapt_polyhedral_mesh(
             refinement,
         )
     residual = _measure_residual(source_fv, target_fv, policy.coverage_tolerance)
-    site_ids = () if construction is None else construction.site_ids
-    site_points = (
-        None
-        if construction is None
-        else np.asarray(construction.site_points, dtype=np.float64)
-    )
-    site_weights = (
-        None
-        if construction is None
-        else np.asarray(construction.site_weights, dtype=np.float64)
-    )
-    construction_id = None if construction is None else construction.construction_id
-    evidence_id = canonical_fingerprint(
-        {
-            "kind": "polyhedral-adaptation-evidence",
-            "request": request.request_id,
-            "source_mesh": mesh.mesh_id,
-            "target_mesh": target.mesh_id,
-            "changed_cell_ids": array_tree_fingerprint(
-                np.asarray(changed, dtype=np.int64)
-            ),
-            "target_region_classes": array_tree_fingerprint(hierarchy.region_classes),
-            "common_refinement": refinement.refinement_id,
-            "conservative_remap": remap.plan_id,
-            "measure_residual": residual,
-            "coordinate_rounding_error": maximum_coordinate_rounding_error,
-            "construction": construction_id,
-            "site_ids": site_ids,
-            "sites": array_tree_fingerprint((site_points, site_weights)),
-            "coverage_renewal": (
-                None if coverage_renewal is None else coverage_renewal.renewal_id
-            ),
-        }
-    )
-    evidence = PolyhedralAdaptationEvidence(
-        request.operation,
-        mesh.mesh_id,
-        target.mesh_id,
-        np.asarray(changed, dtype=np.int64),
-        hierarchy.region_classes,
-        refinement.refinement_id,
-        remap.plan_id,
+    evidence = _seal_polyhedral_adaptation_evidence(
+        request,
+        mesh,
+        target,
+        hierarchy,
+        refinement,
+        remap,
+        changed,
         residual,
         maximum_coordinate_rounding_error,
-        construction_id,
-        site_ids,
-        site_points,
-        site_weights,
-        None if coverage_renewal is None else coverage_renewal.renewal_id,
-        evidence_id,
+        construction,
+        coverage_renewal,
     )
     return PolyhedralAdaptationOutcome(
         edit,

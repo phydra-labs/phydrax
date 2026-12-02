@@ -48,8 +48,11 @@ from phydrax.discretization.amr import (
     BlockHierarchyState,
     BlockLevelPlan,
     BlockLevelState,
+    BlockTopologyCompileResult,
     CompositeAMRCellLayout,
     FDAMRHierarchyPlan,
+    PreparedDistributedBlockAMRHierarchy,
+    PreparedFDAMRHierarchy,
 )
 from phydrax.discretization.finite_volume import (
     BlockAMRFiniteVolumePlan,
@@ -61,6 +64,8 @@ from phydrax.discretization.finite_volume import (
     FiniteVolumeBoundarySet,
     FiniteVolumeMethodPlan,
     PiecewiseConstantReconstruction,
+    PreparedBlockAMRFiniteVolumeDynamics,
+    PreparedCompositeAMRDiffusion,
     PreparedFiniteVolumeDynamics,
     RusanovFluxPlan,
     UnstructuredFiniteVolumeBoundarySet,
@@ -72,6 +77,7 @@ from phydrax.equations import (
     ScalarConservationSystem,
 )
 from phydrax.execution import ExecutionGroup, ExecutionGroupSpec
+from phydrax.solver import BlockAMRAdvanceResult, PreparedBlockAMRRuntime
 from tools.block_amr_qualification import (
     _boundaries,
     _cell_centers,
@@ -288,62 +294,11 @@ def _compiler_phases(
     )
     values = tuple(level.values for level in state.levels)
 
-    coarse_tags = jnp.zeros((4, 4), dtype="bool").at[1:3].set(True)
-    middle_tags = jnp.zeros((16, 2), dtype="bool").at[3, 1].set(True)
-    _, topology_phase = _host_phase(
-        "host-topology-compilation",
-        lambda: prepared.compile_topology(
-            middle.topology,
-            (coarse_tags, middle_tags),
-        ),
-        settings,
-        evidence=lambda result: {
-            "configuration": _configuration(result.topology.plan),
-            "topology": _topology_evidence(result),
-            "compiler_id": prepared.topology_compiler.compiler_id,
-            "result_id": result.result_id,
-            "route_graph_id": result.routes.route_graph_id,
-        },
-        passed=lambda result: (
-            bool(result.status.successful)
-            and result.topology.topology_id == topology.topology_id
-        ),
-    )
-    phases.append(topology_phase)
+    _measure_block_topology_phase(settings, phases, prepared, middle, refined)
 
-    finite_volume_plan = BlockAMRFiniteVolumePlan(
-        prepared,
-        _system(),
-        _method(),
-        _boundaries(periodic=True),
+    finite_volume_plan, dynamics = _measure_finite_volume_route(
+        settings, phases, prepared, refined
     )
-    dynamics, route_phase = _host_phase(
-        "host-route-preparation",
-        lambda: finite_volume_plan.prepare(topology),
-        settings,
-        evidence=lambda result: {
-            "dynamics_id": result.dynamics_id,
-            "face_route_ids": [route.block_id for route in result.face_routes],
-            "fill_patch_route_ids": [plan.plan_id for plan in result.fill_patch_plans],
-            "coarse_fine_route_pairs": [
-                list(pair) for pair in result.coarse_fine_route_pairs
-            ],
-            "face_routes": [
-                {
-                    "route_id": route.block_id,
-                    "kind": route.block_kind,
-                    "level": route.level,
-                    "axis": route.axis,
-                    "faces": route.owner_cells.size,
-                }
-                for route in result.face_routes
-            ],
-        },
-        passed=lambda result: (
-            len(result.face_routes) > 0 and len(result.coarse_fine_route_pairs) == 2
-        ),
-    )
-    phases.append(route_phase)
 
     def fill_operation(level_values: Any) -> Any:
         current = _hierarchy_from_values(topology, level_values)
@@ -409,6 +364,154 @@ def _compiler_phases(
     )
     phases.append(ledger_phase)
 
+    runtime, advanced, refluxed = _measure_accepted_reflux(
+        settings, phases, prepared, refined, state, values
+    )
+
+    operator, cycle, composite_record = _measure_composite_diffusion_phases(
+        settings, phases
+    )
+    transitioned = _measure_block_transition(settings, phases, prepared, middle)
+    distributed, packed = _measure_block_migration(
+        settings, phases, prepared, refined, values
+    )
+    checkpoint = _measure_compiler_checkpoint(settings, phases, values, advanced)
+
+    common_evidence = {
+        "configuration": _configuration(topology.plan),
+        "identifiers": {
+            "hierarchy_plan_id": topology.plan.plan_id,
+            "fd_hierarchy_plan_id": prepared.plan.plan_id,
+            "fd_prepared_id": prepared.prepared_id,
+            "topology_epoch_id": topology.epoch.epoch_id,
+            "topology_id": topology.topology_id,
+            "partition_id": topology.partition_id,
+            "topology_route_graph_id": refined.routes.route_graph_id,
+            "finite_volume_plan_id": finite_volume_plan.plan_id,
+            "finite_volume_dynamics_id": dynamics.dynamics_id,
+            "precision_policy_id": finite_volume_plan.precision.policy_id,
+            "runtime_plan_id": runtime.plan.plan_id,
+            "runtime_prepared_id": runtime.prepared_id,
+        },
+        "topology": _topology_evidence(refined),
+        "occupancy": _occupancy(topology),
+        "halo": _halo_evidence(concrete_fill),
+        "routes": {
+            "face_route_count": len(dynamics.face_routes),
+            "coarse_fine_route_pairs": [
+                list(pair) for pair in dynamics.coarse_fine_route_pairs
+            ],
+            "distributed_same_level": list(distributed.resources.same_level_routes),
+            "distributed_coarse_fine": list(distributed.resources.coarse_fine_routes),
+            "distributed_interface": list(distributed.resources.interface_routes),
+        },
+        "conservation": {
+            "stage_global_content_rate": np.asarray(
+                jnp.sum(ledger_result, axis=0)
+            ).tolist(),
+            "advance_composite_defect": float(
+                jnp.max(jnp.abs(advanced.composite_conservation_defect))
+            ),
+            "transition_residual": np.asarray(transitioned[1]).tolist(),
+        },
+        "memory": {
+            "hierarchy_state_logical_bytes": logical_array_bytes(state),
+            "fill_patch_logical_bytes": logical_array_bytes(concrete_fill),
+            "stage_logical_bytes": logical_array_bytes(concrete_stage),
+            "packed_logical_bytes": logical_array_bytes(packed),
+            "operator_logical_bytes": logical_array_bytes(operator),
+            "v_cycle_logical_bytes": logical_array_bytes(cycle),
+        },
+        "composite": composite_record(),
+        "checkpoint": checkpoint,
+        "finite_volume_result_bytes": logical_array_bytes(stage_arrays),
+        "reflux_result_bytes": logical_array_bytes(refluxed),
+        "fill_result_bytes": logical_array_bytes(fill),
+    }
+    return phases, common_evidence
+
+
+def _measure_block_topology_phase(
+    settings: BenchmarkSettings,
+    phases: list[dict[str, Any]],
+    prepared: PreparedFDAMRHierarchy,
+    middle: BlockTopologyCompileResult,
+    refined: BlockTopologyCompileResult,
+) -> None:
+    coarse_tags = jnp.zeros((4, 4), dtype="bool").at[1:3].set(True)
+    middle_tags = jnp.zeros((16, 2), dtype="bool").at[3, 1].set(True)
+    _, topology_phase = _host_phase(
+        "host-topology-compilation",
+        lambda: prepared.compile_topology(
+            middle.topology,
+            (coarse_tags, middle_tags),
+        ),
+        settings,
+        evidence=lambda result: {
+            "configuration": _configuration(result.topology.plan),
+            "topology": _topology_evidence(result),
+            "compiler_id": prepared.topology_compiler.compiler_id,
+            "result_id": result.result_id,
+            "route_graph_id": result.routes.route_graph_id,
+        },
+        passed=lambda result: (
+            bool(result.status.successful)
+            and result.topology.topology_id == refined.topology.topology_id
+        ),
+    )
+    phases.append(topology_phase)
+
+
+def _measure_finite_volume_route(
+    settings: BenchmarkSettings,
+    phases: list[dict[str, Any]],
+    prepared: PreparedFDAMRHierarchy,
+    refined: BlockTopologyCompileResult,
+) -> tuple[BlockAMRFiniteVolumePlan, PreparedBlockAMRFiniteVolumeDynamics]:
+    finite_volume_plan = BlockAMRFiniteVolumePlan(
+        prepared,
+        _system(),
+        _method(),
+        _boundaries(periodic=True),
+    )
+    dynamics, route_phase = _host_phase(
+        "host-route-preparation",
+        lambda: finite_volume_plan.prepare(refined.topology),
+        settings,
+        evidence=lambda result: {
+            "dynamics_id": result.dynamics_id,
+            "face_route_ids": [route.block_id for route in result.face_routes],
+            "fill_patch_route_ids": [plan.plan_id for plan in result.fill_patch_plans],
+            "coarse_fine_route_pairs": [
+                list(pair) for pair in result.coarse_fine_route_pairs
+            ],
+            "face_routes": [
+                {
+                    "route_id": route.block_id,
+                    "kind": route.block_kind,
+                    "level": route.level,
+                    "axis": route.axis,
+                    "faces": route.owner_cells.size,
+                }
+                for route in result.face_routes
+            ],
+        },
+        passed=lambda result: (
+            len(result.face_routes) > 0 and len(result.coarse_fine_route_pairs) == 2
+        ),
+    )
+    phases.append(route_phase)
+    return finite_volume_plan, dynamics
+
+
+def _measure_accepted_reflux(
+    settings: BenchmarkSettings,
+    phases: list[dict[str, Any]],
+    prepared: PreparedFDAMRHierarchy,
+    refined: BlockTopologyCompileResult,
+    state: BlockHierarchyState,
+    values: tuple[jax.Array, ...],
+) -> tuple[PreparedBlockAMRRuntime, BlockAMRAdvanceResult, Any]:
     runtime = _runtime(prepared, refined)
     runtime_state = runtime.initial_state(state)
     advanced = synchronize(runtime.advance(runtime_state, 0.005))
@@ -441,7 +544,17 @@ def _compiler_phases(
         ),
     )
     phases.append(reflux_phase)
+    return runtime, advanced, refluxed
 
+
+def _measure_composite_diffusion_phases(
+    settings: BenchmarkSettings,
+    phases: list[dict[str, Any]],
+) -> tuple[
+    PreparedCompositeAMRDiffusion,
+    linalg.AbstractPreconditioner,
+    Callable[[], dict[str, Any]],
+]:
     _, _, composite_result = _hierarchy(periodic=False, levels=2)
     layout = CompositeAMRCellLayout(composite_result.topology, dtype=jnp.float64)
     composite_plan = CompositeAMRDiffusionPlan(
@@ -594,6 +707,30 @@ def _compiler_phases(
     )
     phases.append(solve_phase)
 
+    def record() -> dict[str, Any]:
+        return {
+            "configuration": _configuration(composite_result.topology.plan),
+            "topology_epoch_id": composite_result.topology.epoch.epoch_id,
+            "layout_id": layout.layout_id,
+            "operator_id": operator.operator_id,
+            "route_id": composite_plan.route_fingerprint,
+            "precision_policy_id": composite_plan.precision.policy_id,
+            "physical_cells": layout.physical_cell_count,
+            "allocated_cells": layout.cell_count,
+            "solve_residual_norm": float(solved[2]),
+            "v_cycle_correction_bytes": logical_array_bytes(correction),
+            "operator_image_bytes": logical_array_bytes(image),
+        }
+
+    return operator, cycle, record
+
+
+def _measure_block_transition(
+    settings: BenchmarkSettings,
+    phases: list[dict[str, Any]],
+    prepared: PreparedFDAMRHierarchy,
+    middle: BlockTopologyCompileResult,
+) -> Any:
     initial = prepared.topology_compiler.initialize()
     transition = prepared.field_transition(
         initial.topology,
@@ -648,7 +785,17 @@ def _compiler_phases(
         ),
     )
     phases.append(transition_phase)
+    return transitioned
 
+
+def _measure_block_migration(
+    settings: BenchmarkSettings,
+    phases: list[dict[str, Any]],
+    prepared: PreparedFDAMRHierarchy,
+    refined: BlockTopologyCompileResult,
+    values: tuple[jax.Array, ...],
+) -> tuple[PreparedDistributedBlockAMRHierarchy, Any]:
+    topology = refined.topology
     partition = BlockAMRPartitionPlan(topology.plan, 2)
     distributed, distributed_prepare_phase = _host_phase(
         "host-packed-route-preparation",
@@ -715,7 +862,15 @@ def _compiler_phases(
         ),
     )
     phases.append(packed_phase)
+    return distributed, packed
 
+
+def _measure_compiler_checkpoint(
+    settings: BenchmarkSettings,
+    phases: list[dict[str, Any]],
+    values: tuple[jax.Array, ...],
+    advanced: BlockAMRAdvanceResult,
+) -> dict[str, Any]:
     checkpoint_arrays = {
         **{f"level-{index}": value for index, value in enumerate(values)},
         "time": advanced.runtime_state.time,
@@ -760,74 +915,7 @@ def _compiler_phases(
         ),
     )
     phases.append(decode_phase)
-
-    common_evidence = {
-        "configuration": _configuration(topology.plan),
-        "identifiers": {
-            "hierarchy_plan_id": topology.plan.plan_id,
-            "fd_hierarchy_plan_id": prepared.plan.plan_id,
-            "fd_prepared_id": prepared.prepared_id,
-            "topology_epoch_id": topology.epoch.epoch_id,
-            "topology_id": topology.topology_id,
-            "partition_id": topology.partition_id,
-            "topology_route_graph_id": refined.routes.route_graph_id,
-            "finite_volume_plan_id": finite_volume_plan.plan_id,
-            "finite_volume_dynamics_id": dynamics.dynamics_id,
-            "precision_policy_id": finite_volume_plan.precision.policy_id,
-            "runtime_plan_id": runtime.plan.plan_id,
-            "runtime_prepared_id": runtime.prepared_id,
-        },
-        "topology": _topology_evidence(refined),
-        "occupancy": _occupancy(topology),
-        "halo": _halo_evidence(concrete_fill),
-        "routes": {
-            "face_route_count": len(dynamics.face_routes),
-            "coarse_fine_route_pairs": [
-                list(pair) for pair in dynamics.coarse_fine_route_pairs
-            ],
-            "distributed_same_level": list(distributed.resources.same_level_routes),
-            "distributed_coarse_fine": list(distributed.resources.coarse_fine_routes),
-            "distributed_interface": list(distributed.resources.interface_routes),
-        },
-        "conservation": {
-            "stage_global_content_rate": np.asarray(
-                jnp.sum(ledger_result, axis=0)
-            ).tolist(),
-            "advance_composite_defect": float(
-                jnp.max(jnp.abs(advanced.composite_conservation_defect))
-            ),
-            "transition_residual": np.asarray(transitioned[1]).tolist(),
-        },
-        "memory": {
-            "hierarchy_state_logical_bytes": logical_array_bytes(state),
-            "fill_patch_logical_bytes": logical_array_bytes(concrete_fill),
-            "stage_logical_bytes": logical_array_bytes(concrete_stage),
-            "packed_logical_bytes": logical_array_bytes(packed),
-            "operator_logical_bytes": logical_array_bytes(operator),
-            "v_cycle_logical_bytes": logical_array_bytes(cycle),
-        },
-        "composite": {
-            "configuration": _configuration(composite_result.topology.plan),
-            "topology_epoch_id": composite_result.topology.epoch.epoch_id,
-            "layout_id": layout.layout_id,
-            "operator_id": operator.operator_id,
-            "route_id": composite_plan.route_fingerprint,
-            "precision_policy_id": composite_plan.precision.policy_id,
-            "physical_cells": layout.physical_cell_count,
-            "allocated_cells": layout.cell_count,
-            "solve_residual_norm": float(solved[2]),
-            "v_cycle_correction_bytes": logical_array_bytes(correction),
-            "operator_image_bytes": logical_array_bytes(image),
-        },
-        "checkpoint": {
-            "collection_id": encoded.collection_id,
-            "decoded_array_count": len(decoded),
-        },
-        "finite_volume_result_bytes": logical_array_bytes(stage_arrays),
-        "reflux_result_bytes": logical_array_bytes(refluxed),
-        "fill_result_bytes": logical_array_bytes(fill),
-    }
-    return phases, common_evidence
+    return {"collection_id": encoded.collection_id, "decoded_array_count": len(decoded)}
 
 
 def _block_to_dense(topology: Any, values: Any) -> jax.Array:
@@ -963,59 +1051,7 @@ def _uniform_path_comparisons(
         block_phase["status"] = "fail"
     block_phase["evidence"]["dense_residual_maximum_defect"] = block_dense_defect
 
-    depth = settings.dyadic_depth
-    capacity = (4 ** (depth + 1) - 1) // 3
-    dyadic_grid = AdaptiveDyadicGridPlan(
-        MortonAddressPlan((0.0, 0.0), (1.0, 1.0), depth),
-        cell_capacity=capacity,
-    )
-    dyadic_topology = dyadic_grid.prepare()
-    for _ in range(depth):
-        refine = dyadic_topology.leaf_active & (dyadic_topology.levels < depth)
-        dyadic_topology = dyadic_grid.adapt(
-            dyadic_topology,
-            refine_mask=refine,
-        ).accepted
-    dyadic = DyadicFiniteVolumePlan(dyadic_topology).prepare()
-    dyadic_boundaries = UnstructuredFiniteVolumeBoundarySet(
-        dyadic.boundary_patch_names,
-        {name: ExtrapolationBoundary() for name in dyadic.boundary_patch_names},
-    )
-    dyadic_method = UnstructuredFiniteVolumeMethodPlan(
-        PiecewiseConstantReconstruction(),
-        RusanovFluxPlan(),
-    )
-    dyadic_problem = ConservationProblemIR(
-        "block-amr-benchmark-dyadic-comparison",
-        "state",
-        system,
-        dyadic_boundaries,
-    )
-    dyadic_dynamics = compile_conservation_problem(
-        dyadic_problem,
-        dyadic,
-        dyadic_method,
-    ).dynamics
-    dyadic_state = jnp.ones((dyadic.cell_count, 1), dtype=jnp.float64)
-    dyadic_residual, dyadic_phase = _compiled_phase(
-        "equivalent-dyadic-finite-volume",
-        lambda value: dyadic_dynamics(jnp.asarray(0.0), value, None),
-        (dyadic_state,),
-        settings,
-        evidence={
-            "logical_cells": dyadic.cell_count,
-            "target_uniform_cells": count * count,
-            "depth": depth,
-            "cell_capacity": capacity,
-            "face_count": dyadic.face_count,
-            "path": "dyadic",
-        },
-        passed=lambda result: (
-            bool(jnp.all(jnp.isfinite(result)))
-            and float(jnp.max(jnp.abs(result))) <= 2.0e-12
-            and dyadic.cell_count == count * count
-        ),
-    )
+    dyadic_phase, dyadic_record = _measure_dyadic_comparison(settings, system, count)
 
     policy = PerformancePolicy(
         "minimize",
@@ -1092,16 +1128,79 @@ def _uniform_path_comparisons(
             "prepared_geometry_id": dense_geometry.prepared_id,
             "residual_bytes": logical_array_bytes(dense_result),
         },
-        "dyadic": {
+        "dyadic": dyadic_record(),
+    }
+    return phases, evidence
+
+
+def _measure_dyadic_comparison(
+    settings: BenchmarkSettings, system: ScalarConservationSystem, count: int
+) -> tuple[dict[str, Any], Callable[[], dict[str, Any]]]:
+    depth = settings.dyadic_depth
+    capacity = (4 ** (depth + 1) - 1) // 3
+    dyadic_grid = AdaptiveDyadicGridPlan(
+        MortonAddressPlan((0.0, 0.0), (1.0, 1.0), depth),
+        cell_capacity=capacity,
+    )
+    dyadic_topology = dyadic_grid.prepare()
+    for _ in range(depth):
+        refine = dyadic_topology.leaf_active & (dyadic_topology.levels < depth)
+        dyadic_topology = dyadic_grid.adapt(
+            dyadic_topology,
+            refine_mask=refine,
+        ).accepted
+    dyadic = DyadicFiniteVolumePlan(dyadic_topology).prepare()
+    dyadic_boundaries = UnstructuredFiniteVolumeBoundarySet(
+        dyadic.boundary_patch_names,
+        {name: ExtrapolationBoundary() for name in dyadic.boundary_patch_names},
+    )
+    dyadic_method = UnstructuredFiniteVolumeMethodPlan(
+        PiecewiseConstantReconstruction(),
+        RusanovFluxPlan(),
+    )
+    dyadic_problem = ConservationProblemIR(
+        "block-amr-benchmark-dyadic-comparison",
+        "state",
+        system,
+        dyadic_boundaries,
+    )
+    dyadic_dynamics = compile_conservation_problem(
+        dyadic_problem,
+        dyadic,
+        dyadic_method,
+    ).dynamics
+    dyadic_state = jnp.ones((dyadic.cell_count, 1), dtype=jnp.float64)
+    dyadic_residual, dyadic_phase = _compiled_phase(
+        "equivalent-dyadic-finite-volume",
+        lambda value: dyadic_dynamics(jnp.asarray(0.0), value, None),
+        (dyadic_state,),
+        settings,
+        evidence={
+            "logical_cells": dyadic.cell_count,
+            "target_uniform_cells": count * count,
+            "depth": depth,
+            "cell_capacity": capacity,
+            "face_count": dyadic.face_count,
+            "path": "dyadic",
+        },
+        passed=lambda result: (
+            bool(jnp.all(jnp.isfinite(result)))
+            and float(jnp.max(jnp.abs(result))) <= 2.0e-12
+            and dyadic.cell_count == count * count
+        ),
+    )
+
+    def record() -> dict[str, Any]:
+        return {
             "depth": depth,
             "cell_capacity": capacity,
             "active_leaves": dyadic.cell_count,
             "face_count": dyadic.face_count,
             "constant_state_defect": float(jnp.max(jnp.abs(dyadic_residual))),
             "residual_bytes": logical_array_bytes(dyadic_residual),
-        },
-    }
-    return phases, evidence
+        }
+
+    return dyadic_phase, record
 
 
 def _real_device_phase(

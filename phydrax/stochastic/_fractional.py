@@ -254,7 +254,10 @@ def _sampling_strategy(
             raise ValueError("Davies-Harte sampling requires an increasing uniform grid.")
         sampler, error = _davies_harte_sampler(process, nodes, nodes_host, step)
         if sampler is None:
-            assert error is not None
+            if error is None:
+                raise RuntimeError(
+                    "Davies-Harte preparation failed without embedding evidence."
+                )
             raise ValueError(error)
         return sampler, "davies-harte", "explicit:davies-harte"
 
@@ -269,9 +272,8 @@ def _sampling_strategy(
     num_increments = nodes.size - 1
     if num_increments < _AUTO_DAVIES_HARTE_MIN_INCREMENTS:
         return _dense_sampler(process, nodes), "dense", "auto:dense-small-grid"
-    sampler, error = _davies_harte_sampler(process, nodes, nodes_host, step)
+    sampler, _ = _davies_harte_sampler(process, nodes, nodes_host, step)
     if sampler is None:
-        assert error is not None
         return _dense_sampler(process, nodes), "dense", "auto:dense-invalid-embedding"
     return sampler, "davies-harte", "auto:davies-harte"
 

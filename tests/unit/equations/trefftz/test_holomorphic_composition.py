@@ -27,7 +27,9 @@ def _polynomial(coefficients: Any) -> Any:
     )
 
 
-def test_holomorphic_composition_scenario_1() -> None:
+def test_certificate_binds_canonical_complex_algebra_and_construction_dependencies() -> (
+    None
+):
     potential = _polynomial([[1.0, 2.0]])
     certificate = potential.holomorphic_certificate()
     assert certificate.complex_algebra_id == (
@@ -46,6 +48,9 @@ def test_holomorphic_composition_scenario_1() -> None:
             linear_in_parameters=True,
             complex_algebra_id="not-the-complex-algebra",
         )
+
+
+def test_branch_bundle_concatenates_values_jets_and_linearity() -> None:
     first = _polynomial([[1.0, 2.0, -0.5]])
     second = _polynomial([[0.3, -1.0], [2.0, 0.25]])
     bundle = phx.equations.HolomorphicBranchBundle((first, second))
@@ -62,6 +67,9 @@ def test_holomorphic_composition_scenario_1() -> None:
     assert certificate.parameter_coverage == "finite-subspace"
     assert certificate.linear_in_parameters
     assert bundle.factorization.gauge_kind == "none"
+
+
+def test_product_potential_is_harmonic_and_reports_factor_gauge() -> None:
     first = _polynomial([[1.0, 0.5], [0.2, -0.1]])
     second = _polynomial([[0.3, 0.8], [1.2, 0.4]])
     product = phx.equations.HolomorphicProductPotential(
@@ -94,6 +102,9 @@ def test_holomorphic_composition_scenario_1() -> None:
     )
     z = point[0] + 1j * point[1]
     assert jnp.allclose(product(z), scaled(z))
+
+
+def test_product_and_bundle_validate_child_contracts() -> None:
     factor = _polynomial([[1.0, 1.0]])
     with pytest.raises(ValueError, match=r"latent_rank \* branches"):
         phx.equations.HolomorphicProductPotential(

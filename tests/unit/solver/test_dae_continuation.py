@@ -34,7 +34,7 @@ def _policy() -> Any:
     )
 
 
-def test_dae_continuation_scenario_1() -> None:
+def test_segmented_continuation_matches_monolithic_accepted_history() -> None:
     problem = _problem()
     policy = _policy()
     full_grid = phx.dynamics.TimeGrid(
@@ -90,6 +90,9 @@ def test_dae_continuation_scenario_1() -> None:
     assert jnp.allclose(segmented_times, full.step_history.accepted_times[:full_count])
     assert jnp.allclose(segmented_steps, full.step_history.step_sizes[:full_count])
     assert jnp.array_equal(segmented_orders, full.step_history.orders[:full_count])
+
+
+def test_continuation_recertifies_changed_arguments_and_reports_inconsistency() -> None:
     problem = _problem()
     policy = _policy()
     first_grid = phx.dynamics.TimeGrid(
@@ -114,6 +117,9 @@ def test_dae_continuation_scenario_1() -> None:
     assert second.initialization.status == int(
         phx.solver.DAEInitializationStatus.RESIDUAL_TOO_LARGE
     )
+
+
+def test_continuation_rejects_incompatible_problem_identity() -> None:
     policy = _policy()
     first_problem = _problem(problem_id="continuation-source")
     second_problem = _problem(problem_id="continuation-target")
@@ -139,6 +145,9 @@ def test_dae_continuation_scenario_1() -> None:
             second_prepared,
             continuation=first.continuation,
         )
+
+
+def test_explicit_restart_resets_bdf_history_and_continuation_is_exclusive() -> None:
     problem = _problem()
     policy = _policy()
     first_grid = phx.dynamics.TimeGrid(

@@ -891,7 +891,8 @@ class LatentContractionModel(
             latent_b = latent_arr.reshape(tuple(latent_shape))
             acc = latent_b if acc is None else (acc * latent_b)
 
-        assert acc is not None
+        if acc is None:
+            raise RuntimeError("Nonempty latents did not produce a contraction operand.")
         if total_axes == 0:
             return jnp.sum(acc, axis=-2)
         flat = acc.reshape((-1, acc.shape[-2], acc.shape[-1]))

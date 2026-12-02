@@ -24,7 +24,7 @@ def _normal_log_density(residual: Any, covariance: Any) -> Any:
     )
 
 
-def test_measurement_likelihood_scenario_1() -> None:
+def test_affine_measurement_likelihood_matches_normalized_scalar_gaussian() -> None:
     inputs = jnp.asarray([[0.5], [1.0], [2.0]])
     targets = jnp.asarray([1.4, 2.1, 3.8])
     parameters = {"intercept": jnp.asarray(0.4), "slope": jnp.asarray(1.8)}
@@ -46,6 +46,9 @@ def test_measurement_likelihood_scenario_1() -> None:
     assert jnp.allclose(term.per_case_log_prob(parameters), expected)
     assert jnp.allclose(term.log_prob(parameters), jnp.sum(expected))
     assert jnp.allclose(eqx.filter_jit(term.log_prob)(parameters), jnp.sum(expected))
+
+
+def test_multivariate_correlated_measurement_likelihood_matches_dense_reference() -> None:
     matrix = jnp.asarray([[1.2, -0.4], [0.3, 0.8]])
     inputs = jnp.asarray([[0.2, -0.1], [1.0, 0.5], [-0.4, 0.7]])
     targets = jnp.asarray([[0.4, -0.2], [0.9, 0.8], [-0.7, 0.3]])
@@ -87,6 +90,9 @@ def test_measurement_likelihood_scenario_1() -> None:
         rtol=1e-10,
         atol=1e-10,
     )
+
+
+def test_parameter_dependent_covariances_are_jittable_and_normalized() -> None:
     inputs = jnp.zeros((4, 1))
     targets = jnp.zeros((4,))
     term = phx.uq.LinearizedGaussianMeasurementLikelihood(
@@ -127,7 +133,7 @@ def test_measurement_likelihood_scenario_1() -> None:
     )
 
 
-def test_measurement_likelihood_scenario_2() -> None:
+def test_callback_observation_covariance_is_validated_before_input_propagation() -> None:
     term = phx.uq.LinearizedGaussianMeasurementLikelihood(
         lambda slope, value: slope * value[0],
         jnp.ones((2, 1)),
@@ -137,6 +143,9 @@ def test_measurement_likelihood_scenario_2() -> None:
     )
 
     assert jnp.isneginf(term.log_prob(jnp.asarray(1.0)))
+
+
+def test_per_case_covariances_select_the_correct_external_minibatch_cases() -> None:
     inputs = jnp.arange(5.0)[:, None]
     targets = 1.3 * inputs[:, 0] + jnp.asarray([0.1, -0.2, 0.0, 0.3, -0.1])
     input_covariances = jnp.asarray([[[value]] for value in jnp.linspace(0.01, 0.05, 5)])
@@ -169,6 +178,9 @@ def test_measurement_likelihood_scenario_2() -> None:
         case_indices=jnp.asarray([8]),
     )
     assert jnp.isneginf(invalid[0])
+
+
+def test_measurement_likelihood_rejects_invalid_covariance_contracts() -> None:
     for input_covariance, observation_covariance, message in [
         (jnp.asarray([[-0.1]]), jnp.asarray([[0.1]]), "positive semidefinite"),
         (jnp.asarray([[0.1]]), jnp.asarray([[0.0]]), "positive definite"),
@@ -186,6 +198,9 @@ def test_measurement_likelihood_scenario_2() -> None:
                 input_covariance=input_covariance,
                 observation_covariance=observation_covariance,
             )
+
+
+def test_measurement_likelihood_allows_only_explicit_singular_regularization() -> None:
     term = phx.uq.LinearizedGaussianMeasurementLikelihood(
         lambda parameter, value: parameter * value[0],
         jnp.ones((2, 1)),

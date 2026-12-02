@@ -29,7 +29,7 @@ def _sphere(radius: Any = 1.0) -> Any:
     )
 
 
-def test_embedded_scenario_1() -> None:
+def test_plane_embedding_has_identity_metric_and_zero_extrinsic_curvature() -> None:
     chart = phx.metrix.CoordinateChart("plane", ("u", "v"))
     embedded = phx.metrix.EmbeddedChart(
         chart,
@@ -50,6 +50,9 @@ def test_embedded_scenario_1() -> None:
     assert jnp.allclose(embedded.second_fundamental_form(points), 0.0)
     assert jnp.allclose(embedded.mean_curvature_vector(points), 0.0)
     assert jnp.allclose(phx.metrix.scalar_curvature(metric, points), 0.0)
+
+
+def test_sphere_induced_and_extrinsic_geometry_agree() -> None:
     radius = 2.0
     embedded = _sphere(radius)
     point = jnp.array([1.1, 0.4])
@@ -77,6 +80,9 @@ def test_embedded_scenario_1() -> None:
     retracted = embedded.retract(moved)
     assert jnp.allclose(jnp.linalg.norm(retracted), radius)
     assert jnp.allclose(jax.jit(embedded.tangent_projector)(point), tangent)
+
+
+def test_normal_projector_helper_is_batched_and_rejects_zero_normals() -> None:
     normals = jnp.array([[1.0, 0.0, 0.0], [0.0, 2.0, 0.0]])
     projector = phx.metrix.tangent_projector_from_normal(normals)
 

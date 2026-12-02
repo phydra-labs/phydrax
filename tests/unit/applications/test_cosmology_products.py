@@ -69,7 +69,7 @@ def _power(
     )
 
 
-def test_cosmology_products_scenario_1() -> None:
+def test_expansion_growth_and_matter_power_products_preserve_realization() -> None:
     scale, background, provenance = _context()
     nodes = jnp.asarray([0.25, 0.5, 1.0])
     expansion = cosmology.ExpansionHistory(
@@ -93,6 +93,9 @@ def test_cosmology_products_scenario_1() -> None:
         jax.block_until_ready(
             background.realization.require_compatible(other.realization, jnp.asarray(1.0))
         )
+
+
+def test_power_descriptor_allows_signed_cross_but_not_negative_auto() -> None:
     _, background, provenance = _context()
     cross = _power(
         background,
@@ -109,6 +112,9 @@ def test_cosmology_products_scenario_1() -> None:
             [[1.0, -0.2, 0.5], [1.0, 0.1, 0.5]],
         )
         jax.block_until_ready(invalid.power_values)
+
+
+def test_linear_transfer_and_neutrino_power_reconstruction() -> None:
     scale, background, provenance = _context()
     descriptor = cosmology.LinearTransferDescriptor(
         ("density/cold_baryon", "density/massive_neutrino_total"),

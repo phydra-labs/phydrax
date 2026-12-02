@@ -370,7 +370,10 @@ class IncrementalPCA(AbstractRecipe):
                 policy=self.weight_policy,
             )
             fitted = result.as_trainable()
-            assert isinstance(fitted, IncrementalPCAModel)
+            if not isinstance(fitted, IncrementalPCAModel):
+                raise RuntimeError(
+                    "Incremental PCA initialization returned an invalid fitted model."
+                )
             current = fitted
             start = first_size
         while start < batch.sample_count:

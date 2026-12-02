@@ -12,7 +12,7 @@ import pytest
 import phydrax as phx
 
 
-def test_stationary_scenario_1() -> None:
+def test_squared_exponential_kernel_matches_analytic_pair_and_derivative() -> None:
     for kernel, expected in [
         (
             phx.kernels.SquaredExponentialKernel(length_scale=0.5),
@@ -35,6 +35,9 @@ def test_stationary_scenario_1() -> None:
         assert jnp.allclose(
             kernel.pairwise(jnp.asarray([0.1]), jnp.asarray([0.5])), expected
         )
+
+
+def test_stationary_kernel_gram_is_symmetric_and_matches_diagonal() -> None:
     coordinate = jnp.linspace(-1.0, 1.0, 13)
     points = jnp.stack((coordinate, coordinate**2), axis=1)
 
@@ -57,6 +60,9 @@ def test_stationary_scenario_1() -> None:
         )
     )(jnp.array([0.3, 0.8]))
     assert jnp.all(jnp.isfinite(gradient))
+
+
+def test_stationary_kernel_rejects_nonreal_coordinates() -> None:
     kernel = phx.kernels.SquaredExponentialKernel()
     with pytest.raises(TypeError, match="real coordinates"):
         kernel.pairwise(

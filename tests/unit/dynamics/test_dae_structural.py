@@ -54,7 +54,7 @@ def _pendulum_like_source() -> Any:
     return AcausalDAESource((DAEComponent("body", variables, equations),))
 
 
-def test_dae_structural_scenario_1() -> None:
+def test_index_three_original_constraint_audit_detects_inconsistent_state() -> None:
     source = _pendulum_like_source()
     policy = DAEStructuralPolicy(2, 1)
     compilation = compile_acausal_dae(source, policy)
@@ -69,6 +69,9 @@ def test_dae_structural_scenario_1() -> None:
     # ty: ignore[invalid-argument-type, missing-argument]
     assert jnp.allclose(compilation.system.residual(0.0, inconsistent, rate, None), 0)
     assert jnp.max(jnp.abs(compilation.residual_audit(0.0, inconsistent, rate))) > 0.2
+
+
+def test_index_one_lowering_preserves_physical_flow_and_state_derivative() -> None:
     component = DAEComponent(
         "decay",
         (DAEVariableBlock("a_flow", (), 0), DAEVariableBlock("z_state", (), 1)),
@@ -92,6 +95,9 @@ def test_dae_structural_scenario_1() -> None:
     state, rate = jnp.asarray([-1.0, 1.0]), jnp.asarray([0.0, -1.0])
     assert jnp.allclose(jax.jit(compilation.system.residual)(0.0, state, rate, None), 0)
     assert jnp.allclose(compilation.residual_audit(0.0, state, rate), 0)
+
+
+def test_structural_failure_names_unmatched_variables_and_capacity() -> None:
     component = DAEComponent(
         "singular",
         (DAEVariableBlock("x"), DAEVariableBlock("y")),
@@ -112,6 +118,9 @@ def test_dae_structural_scenario_1() -> None:
 
     with pytest.raises(ValueError, match="differentiation-capacity"):
         compile_acausal_dae(_pendulum_like_source(), DAEStructuralPolicy(1, 1))
+
+
+def test_structural_input_and_residual_scale_shape_mismatches_fail_preparation() -> None:
     layout = InputLayout(
         (2,),
         component_names=("bias", "gain"),
@@ -179,6 +188,9 @@ def test_dae_structural_scenario_1() -> None:
             input_policy=mismatched,
             problem_id="structural-layout-mismatch",
         )
+
+
+def test_missing_declared_jvp_incidence_fails_compilation() -> None:
     component = DAEComponent(
         "bad",
         (DAEVariableBlock("x", (), 1),),
@@ -197,7 +209,7 @@ def test_dae_structural_scenario_1() -> None:
         )
 
 
-def test_dae_structural_scenario_2() -> None:
+def test_input_aware_structural_dae_propagates_independent_scales_and_jits() -> None:
     layout = InputLayout(
         (2,),
         axes=("input",),
@@ -282,6 +294,9 @@ def test_dae_structural_scenario_2() -> None:
         problem_id="structural-held-problem",
     )
     assert held_problem.input_policy is held_policy
+
+
+def test_component_rejects_incidence_above_variable_derivative_order() -> None:
     with pytest.raises(ValueError, match="exceeds the declared variable maximum"):
         DAEComponent(
             "bad-order",
@@ -294,6 +309,11 @@ def test_dae_structural_scenario_2() -> None:
                 ),
             ),
         )
+
+
+def test_source_identity_includes_connection_orientation_and_tearing_fails_closed() -> (
+    None
+):
     left = DAEComponent(
         "left",
         (DAEVariableBlock("potential", (), 0),),

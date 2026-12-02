@@ -2399,9 +2399,11 @@ def _direct_forces(
     /,
 ) -> Array:
     """Source direct force head ``(R, 3)``: its ``l = 1`` output, task-denormalized."""
-    assert network.force_head is not None
+    head = network.force_head
+    if head is None:
+        raise RuntimeError("UMA direct force evaluation requires a force head.")
     references = network.references
-    direct = network.force_head(features[:, :4, :])[:, 1:4, 0].astype(reduction)
+    direct = head(features[:, :4, :])[:, 1:4, 0].astype(reduction)
     direct = (
         direct * references.force_rmsd[node_task, None]
         + references.force_mean[node_task, None]
@@ -2424,8 +2426,11 @@ def _direct_stress(
 ) -> Array:
     """Source ``MLP_Stress_Head`` ``(B, 3, 3)``: scalar trace plus ``l = 2`` part."""
     configuration = network.configuration
-    assert network.stress_head is not None and configuration.direct_stress_head
     head = network.stress_head
+    if head is None or not configuration.direct_stress_head:
+        raise RuntimeError(
+            "UMA direct stress evaluation requires an enabled stress head."
+        )
     head_coefficients = network.head_coefficients(dtype)
     scalar_head = (
         head.scalar
@@ -2527,7 +2532,8 @@ def _evaluate(
     )
     coefficients = model.mixture_coefficients(system, full_counts, counts)
     if binding is not None:
-        assert full_counts is not None
+        if full_counts is None:
+            raise RuntimeError("Bound UMA evaluation requires full species counts.")
         successful = successful & binding.matches(full_counts, charge, spin, task)
     blocks = realize(coefficients)
     geometry = _edge_geometry(model)

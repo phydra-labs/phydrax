@@ -249,9 +249,13 @@ def prepare_compact_group_hamiltonian_kernel(
     metric = None
     if geometry_kind == "pointwise-left-lie-group":
         geometry = target.geometry
-        assert isinstance(geometry, PointwiseStateGeometry)
+        if not isinstance(geometry, PointwiseStateGeometry):
+            raise RuntimeError("Matrix compact-group HMC requires a pointwise geometry.")
         group_geometry = geometry.geometry
-        assert isinstance(group_geometry, LieGroupStateGeometry)
+        if not isinstance(group_geometry, LieGroupStateGeometry):
+            raise RuntimeError(
+                "Matrix compact-group HMC requires a Lie-group factor geometry."
+            )
         if not isinstance(group_geometry.group, (UnitaryGroup, SpecialUnitaryGroup)):
             raise TypeError("Matrix compact-group HMC currently supports U(N) and SU(N).")
         metric = LieAlgebraCoordinateMetric(group_geometry.group)

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import builtins
+from collections.abc import Callable
 from typing import Any, Literal, TypeAlias
 
 import equinox as eqx
@@ -278,7 +279,8 @@ def _objective_auxiliaries(problem: PortfolioProblem, layout: _Layout) -> None:
     elif isinstance(objective, DrawdownRiskObjective):
         returns = problem.forecast.scenario_returns
         # PortfolioProblem requires rank-3 scenario paths for drawdown risk.
-        assert returns is not None
+        if returns is None:
+            raise RuntimeError("Validated drawdown risk is missing its scenario paths.")
         entries = returns.shape[0] * returns.shape[1]
         layout.add("running_peak", entries)
         layout.add("drawdown", entries)
@@ -310,6 +312,59 @@ def _path_return_map(problem: PortfolioProblem, scale: np.ndarray, /) -> np.ndar
                 returns[scenario, stage] * asset_scale
             )
     return result
+
+
+def _assemble_drawdown_rows(
+    problem: PortfolioProblem,
+    objective: DrawdownRiskObjective,
+    layout: _Layout,
+    asset_scale: np.ndarray,
+    mean_map: np.ndarray,
+    lower: np.ndarray,
+    linear: np.ndarray,
+    le: Callable[[np.ndarray, float], None],
+    /,
+) -> None:
+    forecast = problem.forecast
+    assets = asset_scale.size
+    weight_count = mean_map.size
+    variables, dtype = lower.size, lower.dtype
+    peaks = layout.slices["running_peak"]
+    drawdowns = layout.slices["drawdown"]
+    maxima = layout.slices["maximum_drawdown"]
+    lower[drawdowns], lower[maxima] = 0.0, 0.0
+    probabilities = np.asarray(forecast.scenario_probabilities, dtype=dtype)
+    linear[:weight_count] -= objective.return_weight * mean_map
+    linear[maxima] = objective.risk_weight * probabilities
+    returns = np.asarray(forecast.scenario_returns, dtype=dtype)
+    stages = returns.shape[1]
+    for scenario in range(returns.shape[0]):
+        cumulative = np.zeros((variables,), dtype=dtype)
+        for stage in range(stages):
+            start = (scenario * stages + stage) * assets
+            cumulative[start : start + assets] += returns[scenario, stage] * asset_scale
+            slot = scenario * stages + stage
+            peak = peaks.start + slot
+            draw = drawdowns.start + slot
+            row = cumulative.copy()
+            row[peak] -= 1.0
+            le(row, 0.0)
+            row = np.zeros((variables,), dtype=dtype)
+            row[peak] = -1.0
+            le(row, 0.0)
+            if stage > 0:
+                row = np.zeros((variables,), dtype=dtype)
+                row[peaks.start + slot - 1] = 1.0
+                row[peak] = -1.0
+                le(row, 0.0)
+            row = -cumulative.copy()
+            row[peak] += 1.0
+            row[draw] -= 1.0
+            le(row, 0.0)
+            row = np.zeros((variables,), dtype=dtype)
+            row[draw] = 1.0
+            row[maxima.start + scenario] = -1.0
+            le(row, 0.0)
 
 
 def _assemble_portfolio_objective(
@@ -395,8 +450,8 @@ def _assemble_portfolio_objective(
                 )
     elif isinstance(objective, FiniteScenarioKellyObjective):
         logs = layout.slices["log_growth"]
-        # Scenario objectives require scenario_returns, so path_map is built.
-        assert path_map is not None
+        if path_map is None:
+            raise RuntimeError("Validated Kelly risk is missing its scenario return map.")
         probabilities = np.asarray(forecast.scenario_probabilities, dtype=dtype)
         linear[logs] = -probabilities
         for scenario in range(forecast.scenario_count):
@@ -411,7 +466,8 @@ def _assemble_portfolio_objective(
     elif isinstance(objective, CVaRObjective):
         eta = layout.slices["cvar_threshold"].start
         excess = layout.slices["cvar_excess"]
-        assert path_map is not None
+        if path_map is None:
+            raise RuntimeError("Validated CVaR risk is missing its scenario return map.")
         probabilities = np.asarray(forecast.scenario_probabilities, dtype=dtype)
         lower[excess] = 0.0
         linear[:weight_count] -= objective.return_weight * mean_map
@@ -429,7 +485,10 @@ def _assemble_portfolio_objective(
         eta = layout.slices["entropy_location"].start
         tau = layout.slices["entropy_scale"].start
         perspective = layout.slices["entropy_perspective"]
-        assert path_map is not None
+        if path_map is None:
+            raise RuntimeError(
+                "Validated entropy risk is missing its scenario return map."
+            )
         probabilities = np.asarray(forecast.scenario_probabilities, dtype=dtype)
         radius = (
             objective.relative_entropy_radius
@@ -455,7 +514,10 @@ def _assemble_portfolio_objective(
     elif isinstance(objective, SpectralRiskObjective):
         thresholds = layout.slices["spectral_thresholds"]
         excess = layout.slices["spectral_excess"]
-        assert path_map is not None
+        if path_map is None:
+            raise RuntimeError(
+                "Validated spectral risk is missing its scenario return map."
+            )
         lower[excess] = 0.0
         probabilities = np.asarray(forecast.scenario_probabilities, dtype=dtype)
         linear[:weight_count] -= objective.return_weight * mean_map
@@ -481,44 +543,9 @@ def _assemble_portfolio_objective(
                 row[atom_excess.start + scenario] = -1.0
                 le(row, 0.0)
     elif isinstance(objective, DrawdownRiskObjective):
-        peaks = layout.slices["running_peak"]
-        drawdowns = layout.slices["drawdown"]
-        maxima = layout.slices["maximum_drawdown"]
-        lower[drawdowns], lower[maxima] = 0.0, 0.0
-        probabilities = np.asarray(forecast.scenario_probabilities, dtype=dtype)
-        linear[:weight_count] -= objective.return_weight * mean_map
-        linear[maxima] = objective.risk_weight * probabilities
-        returns = np.asarray(forecast.scenario_returns, dtype=dtype)
-        stages = returns.shape[1]
-        for scenario in range(returns.shape[0]):
-            cumulative = np.zeros((variables,), dtype=dtype)
-            for stage in range(stages):
-                start = (scenario * stages + stage) * assets
-                cumulative[start : start + assets] += (
-                    returns[scenario, stage] * asset_scale
-                )
-                slot = scenario * stages + stage
-                peak = peaks.start + slot
-                draw = drawdowns.start + slot
-                row = cumulative.copy()
-                row[peak] -= 1.0
-                le(row, 0.0)
-                row = np.zeros((variables,), dtype=dtype)
-                row[peak] = -1.0
-                le(row, 0.0)
-                if stage > 0:
-                    row = np.zeros((variables,), dtype=dtype)
-                    row[peaks.start + slot - 1] = 1.0
-                    row[peak] = -1.0
-                    le(row, 0.0)
-                row = -cumulative.copy()
-                row[peak] += 1.0
-                row[draw] -= 1.0
-                le(row, 0.0)
-                row = np.zeros((variables,), dtype=dtype)
-                row[draw] = 1.0
-                row[maxima.start + scenario] = -1.0
-                le(row, 0.0)
+        _assemble_drawdown_rows(
+            problem, objective, layout, asset_scale, mean_map, lower, linear, le
+        )
     return linear, quadratic
 
 
@@ -691,6 +718,107 @@ def _finalize_portfolio_program(
     )
 
 
+def _assemble_discrete_constraints(
+    problem: PortfolioProblem,
+    lot_counts: slice | None,
+    active: slice | None,
+    fee_active: slice | None,
+    trade_abs: slice | None,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    lower_physical: np.ndarray,
+    upper_physical: np.ndarray,
+    reference: np.ndarray,
+    flat_scale: np.ndarray,
+    linear: np.ndarray,
+    eq: Callable[[np.ndarray, float], None],
+    le: Callable[[np.ndarray, float], None],
+    /,
+) -> tuple[list[int], list[int]]:
+    forecast, constraints = problem.forecast, problem.constraints
+    tree = constraints.scenario_tree
+    assets = forecast.asset_count
+    weight_count, variables, dtype = flat_scale.size, lower.size, lower.dtype
+    copies = weight_count // assets
+    integer_indices: list[int] = []
+    binary_indices: list[int] = []
+    if lot_counts is not None:
+        if not np.all(np.isfinite(lower_physical)) or not np.all(
+            np.isfinite(upper_physical)
+        ):
+            raise ValueError("Lot constraints require finite weight bounds.")
+        lots = np.tile(np.asarray(constraints.lot_sizes, dtype=dtype), copies)
+        lower[lot_counts] = np.ceil(lower_physical / lots)
+        upper[lot_counts] = np.floor(upper_physical / lots)
+        if np.any(lower[lot_counts] > upper[lot_counts]):
+            raise ValueError("Weight bounds contain no feasible lot multiple.")
+        for index in range(weight_count):
+            row = np.zeros((variables,), dtype=dtype)
+            row[index] = flat_scale[index]
+            row[lot_counts.start + index] = -lots[index]
+            eq(row, 0.0)
+        integer_indices.extend(range(lot_counts.start, lot_counts.stop))
+
+    if active is not None:
+        if not np.all(np.isfinite(lower_physical)) or not np.all(
+            np.isfinite(upper_physical)
+        ):
+            raise ValueError("Cardinality constraints require finite weight bounds.")
+        if constraints.maximum_cardinality is None:
+            raise RuntimeError(
+                "The active-weight block has no declared cardinality limit."
+            )
+        lower[active], upper[active] = 0.0, 1.0
+        magnitude = np.maximum(np.abs(lower_physical), np.abs(upper_physical))
+        for index in range(weight_count):
+            for sign in (-1.0, 1.0):
+                row = np.zeros((variables,), dtype=dtype)
+                row[index] = sign * flat_scale[index]
+                row[active.start + index] = -magnitude[index]
+                le(row, 0.0)
+        for copy in range(copies):
+            row = np.zeros((variables,), dtype=dtype)
+            begin = active.start + copy * assets
+            row[begin : begin + assets] = 1.0
+            le(row, constraints.maximum_cardinality)
+        binary_indices.extend(range(active.start, active.stop))
+
+    if fee_active is not None:
+        if not np.all(np.isfinite(lower_physical)) or not np.all(
+            np.isfinite(upper_physical)
+        ):
+            raise ValueError("Fixed fees require finite weight bounds.")
+        if trade_abs is None:
+            raise RuntimeError("A fixed-fee block requires an absolute trade block.")
+        lower[fee_active], upper[fee_active] = 0.0, 1.0
+        stages = 1 if tree is None else tree.stage_count
+        probabilities = (
+            np.ones((1,), dtype=dtype)
+            if tree is None
+            else np.asarray(forecast.scenario_probabilities, dtype=dtype)
+        )
+        fees = np.tile(np.asarray(constraints.fixed_fees, dtype=dtype), copies)
+        for index in range(weight_count):
+            copy = index // assets
+            stage = 0 if tree is None else copy % stages
+            scenario = 0 if tree is None else copy // stages
+            movement = (
+                max(
+                    abs(lower_physical[index] - reference[index]),
+                    abs(upper_physical[index] - reference[index]),
+                )
+                if stage == 0
+                else upper_physical[index] - lower_physical[index]
+            )
+            row = np.zeros((variables,), dtype=dtype)
+            row[trade_abs.start + index] = 1.0
+            row[fee_active.start + index] = -movement
+            le(row, 0.0)
+            linear[fee_active.start + index] += fees[index] * probabilities[scenario]
+        binary_indices.extend(range(fee_active.start, fee_active.stop))
+    return integer_indices, binary_indices
+
+
 def compile_portfolio_problem(problem: PortfolioProblem, /) -> PortfolioCompiled:
     """Compile one portfolio definition to a deterministic native LP/QP/conic/MIP."""
 
@@ -811,8 +939,8 @@ def compile_portfolio_problem(problem: PortfolioProblem, /) -> PortfolioCompiled
                         eq(row, 0.0)
 
     if gross is not None:
-        # gross is allocated exactly when gross_limit is set.
-        assert constraints.gross_limit is not None
+        if constraints.gross_limit is None:
+            raise RuntimeError("The gross exposure block has no declared limit.")
         lower[gross] = 0.0
         for index in range(weight_count):
             for sign in (-1.0, 1.0):
@@ -849,80 +977,22 @@ def compile_portfolio_problem(problem: PortfolioProblem, /) -> PortfolioCompiled
                 row[begin : begin + assets] = 1.0
                 le(row, constraints.turnover_limit)
 
-    integer_indices: list[int] = []
-    binary_indices: list[int] = []
-    if lot_counts is not None:
-        if not np.all(np.isfinite(lower_physical)) or not np.all(
-            np.isfinite(upper_physical)
-        ):
-            raise ValueError("Lot constraints require finite weight bounds.")
-        lots = np.tile(np.asarray(constraints.lot_sizes, dtype=dtype), copies)
-        lower[lot_counts] = np.ceil(lower_physical / lots)
-        upper[lot_counts] = np.floor(upper_physical / lots)
-        if np.any(lower[lot_counts] > upper[lot_counts]):
-            raise ValueError("Weight bounds contain no feasible lot multiple.")
-        for index in range(weight_count):
-            row = np.zeros((variables,), dtype=dtype)
-            row[index] = flat_scale[index]
-            row[lot_counts.start + index] = -lots[index]
-            eq(row, 0.0)
-        integer_indices.extend(range(lot_counts.start, lot_counts.stop))
-
-    if active is not None:
-        if not np.all(np.isfinite(lower_physical)) or not np.all(
-            np.isfinite(upper_physical)
-        ):
-            raise ValueError("Cardinality constraints require finite weight bounds.")
-        # active is allocated exactly when maximum_cardinality is set.
-        assert constraints.maximum_cardinality is not None
-        lower[active], upper[active] = 0.0, 1.0
-        magnitude = np.maximum(np.abs(lower_physical), np.abs(upper_physical))
-        for index in range(weight_count):
-            for sign in (-1.0, 1.0):
-                row = np.zeros((variables,), dtype=dtype)
-                row[index] = sign * flat_scale[index]
-                row[active.start + index] = -magnitude[index]
-                le(row, 0.0)
-        for copy in range(copies):
-            row = np.zeros((variables,), dtype=dtype)
-            begin = active.start + copy * assets
-            row[begin : begin + assets] = 1.0
-            le(row, constraints.maximum_cardinality)
-        binary_indices.extend(range(active.start, active.stop))
-
-    if fee_active is not None:
-        if not np.all(np.isfinite(lower_physical)) or not np.all(
-            np.isfinite(upper_physical)
-        ):
-            raise ValueError("Fixed fees require finite weight bounds.")
-        # fixed_fees forces the trade_absolute block (needs_trade).
-        assert trade_abs is not None
-        lower[fee_active], upper[fee_active] = 0.0, 1.0
-        stages = 1 if tree is None else tree.stage_count
-        probabilities = (
-            np.ones((1,), dtype=dtype)
-            if tree is None
-            else np.asarray(forecast.scenario_probabilities, dtype=dtype)
-        )
-        fees = np.tile(np.asarray(constraints.fixed_fees, dtype=dtype), copies)
-        for index in range(weight_count):
-            copy = index // assets
-            stage = 0 if tree is None else copy % stages
-            scenario = 0 if tree is None else copy // stages
-            movement = (
-                max(
-                    abs(lower_physical[index] - reference[index]),
-                    abs(upper_physical[index] - reference[index]),
-                )
-                if stage == 0
-                else upper_physical[index] - lower_physical[index]
-            )
-            row = np.zeros((variables,), dtype=dtype)
-            row[trade_abs.start + index] = 1.0
-            row[fee_active.start + index] = -movement
-            le(row, 0.0)
-            linear[fee_active.start + index] += fees[index] * probabilities[scenario]
-        binary_indices.extend(range(fee_active.start, fee_active.stop))
+    integer_indices, binary_indices = _assemble_discrete_constraints(
+        problem,
+        lot_counts,
+        active,
+        fee_active,
+        trade_abs,
+        lower,
+        upper,
+        lower_physical,
+        upper_physical,
+        reference,
+        flat_scale,
+        linear,
+        eq,
+        le,
+    )
 
     linear, quadratic = _assemble_portfolio_objective(
         problem,

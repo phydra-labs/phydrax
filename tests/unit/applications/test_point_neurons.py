@@ -30,7 +30,7 @@ from phydrax.applications.electrophysiology._neurons import (
 pxconfig.configure(pxconfig.RuntimeConfig(enable_x64=True))
 
 
-def test_point_neurons_scenario_1() -> None:
+def test_lif_charge_includes_outward_synapse_affinity_and_inward_injection() -> None:
     model = LeakyIntegrateAndFire(0.2, 0.01, -65.0, -45.0, -68.0)
     initial = np.asarray([-70.0, -62.0, -55.0])
     injected = np.asarray([0.1, -0.03, 0.2])
@@ -45,6 +45,9 @@ def test_point_neurons_scenario_1() -> None:
     equilibrium = (-0.65 + injected - synaptic_offset) / total_g
     expected = equilibrium + (initial - equilibrium) * np.exp(-total_g * elapsed / 0.2)
     np.testing.assert_allclose(result.voltage_mV, expected, rtol=2.0e-13, atol=2.0e-13)
+
+
+def test_refractory_release_inside_vector_segment_preserves_exact_free_charge() -> None:
     model = LeakyIntegrateAndFire(0.2, 0.01, -65.0, -45.0, -70.0, refractory_ms=2.0)
     # ty: ignore[invalid-argument-type]
     before = initialize_point_neuron(model, [-45.0, -45.0])
@@ -56,6 +59,9 @@ def test_point_neurons_scenario_1() -> None:
     released = advance_point_neuron(model, result, 1.0, 0.2, time_ms=5.0)
     expected_second = equilibrium + (-70.0 - equilibrium) * np.exp(-0.01 / 0.2)
     np.testing.assert_allclose(released.voltage_mV[1], expected_second, atol=1.0e-12)
+
+
+def test_adex_reset_increment_and_refractory_adaptation_remain_physical() -> None:
     model = AdaptiveExponentialIntegrateAndFire(
         0.2,
         0.01,
@@ -82,6 +88,9 @@ def test_point_neurons_scenario_1() -> None:
     np.testing.assert_allclose(
         split.adaptation_nA, after_release.adaptation_nA, atol=1.0e-14
     )
+
+
+def test_adex_distinguishes_exponential_onset_from_spike_cutoff() -> None:
     with pytest.raises(ValueError):
         AdaptiveExponentialIntegrateAndFire(
             0.2,

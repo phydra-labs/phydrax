@@ -76,7 +76,7 @@ def _local_face_trace_dofs(element: Any, local_face: Any) -> Any:
     )
 
 
-def test_fem_high_order_hexahedral_topology_scenario_1() -> None:
+def test_q1_hex_routing_remains_vertex_compatible() -> None:
     mesh = _two_hex_mesh()
     dof_map = phx.discretization.FiniteElementDofMap(
         mesh,
@@ -87,26 +87,40 @@ def test_fem_high_order_hexahedral_topology_scenario_1() -> None:
     assert dof_map.global_dof_count == 12
     assert np.array_equal(dof_map.cell_dofs[0], mesh.blocks[0].vertices)
     assert np.array_equal(dof_map.dof_coordinates, mesh.coordinates)
-    for degree, global_count, entity_counts, boundary_count in (
+
+
+@pytest.mark.parametrize(
+    ("degree", "global_count", "entity_counts", "boundary_count"),
+    (
         (2, 45, (12, 20, 11, 2), 42),
         (3, 112, (12, 40, 44, 16), 92),
-    ):
-        mesh = _two_hex_mesh()
-        element = _element(degree)
-        dof_map = phx.discretization.FiniteElementDofMap(mesh, (element,))
-        field = phx.discretization.FiniteElementFieldSpec("u", element)
-        prepared = phx.discretization.FiniteElementPlan(mesh, field).prepare()
+    ),
+)
+def test_high_order_hex_global_counts_layout_and_boundary_mask(
+    degree: Any,
+    global_count: Any,
+    entity_counts: Any,
+    boundary_count: Any,
+) -> None:
+    mesh = _two_hex_mesh()
+    element = _element(degree)
+    dof_map = phx.discretization.FiniteElementDofMap(mesh, (element,))
+    field = phx.discretization.FiniteElementFieldSpec("u", element)
+    prepared = phx.discretization.FiniteElementPlan(mesh, field).prepare()
 
-        assert dof_map.association == "entity"
-        assert dof_map.global_dof_count == global_count
-        assert dof_map.entity_dof_counts == entity_counts
-        assert np.count_nonzero(dof_map.boundary_dof_mask) == boundary_count
-        assert prepared.field_spaces[0].layout.names == (
-            "vertices",
-            "edges",
-            "faces",
-            "cells",
-        )
+    assert dof_map.association == "entity"
+    assert dof_map.global_dof_count == global_count
+    assert dof_map.entity_dof_counts == entity_counts
+    assert np.count_nonzero(dof_map.boundary_dof_mask) == boundary_count
+    assert prepared.field_spaces[0].layout.names == (
+        "vertices",
+        "edges",
+        "faces",
+        "cells",
+    )
+
+
+def test_high_order_hex_routing_and_content_identity_ignore_cell_row_order() -> None:
     mesh = _two_hex_mesh()
     cells = np.asarray(mesh.blocks[0].vertices)
     reordered = _two_hex_mesh(cells=cells[::-1], global_ids=(41, 17))
@@ -121,6 +135,9 @@ def test_fem_high_order_hexahedral_topology_scenario_1() -> None:
         original_map.boundary_dof_mask,
         reordered_map.boundary_dof_mask,
     )
+
+
+def test_high_order_hex_dof_coordinates_reproduce_each_affine_cell() -> None:
     mesh = _two_hex_mesh()
     element = _element(3)
     dof_map = phx.discretization.FiniteElementDofMap(mesh, (element,))
@@ -137,6 +154,9 @@ def test_fem_high_order_hexahedral_topology_scenario_1() -> None:
         dof_map.evaluate_coordinates(mesh.coordinates),
         dof_map.dof_coordinates,
     )
+
+
+def test_shared_hex_face_trace_is_single_valued_at_p3() -> None:
     mesh = _two_hex_mesh()
     element = _element(3)
     dof_map = phx.discretization.FiniteElementDofMap(mesh, (element,))
@@ -158,7 +178,7 @@ def test_fem_high_order_hexahedral_topology_scenario_1() -> None:
     assert set(trace_routes[0].tolist()) == set(trace_routes[1].tolist())
 
 
-def test_fem_high_order_hexahedral_topology_scenario_2() -> None:
+def test_all_quadrilateral_face_orientations_have_explicit_tensor_permutations() -> None:
     expected = {
         (0, 1, 2, 3): (0, 1, 2, 3, 4, 5),
         (1, 2, 3, 0): (4, 2, 0, 5, 3, 1),
@@ -181,12 +201,18 @@ def test_fem_high_order_hexahedral_topology_scenario_2() -> None:
             tensor_permutation
         )
         assert tuple(_quadrilateral_tensor_permutation(cycle, 2, 3)) == tensor_permutation
+
+
+def test_compatible_anisotropic_hex_traces_route_globally() -> None:
     mesh = _two_hex_mesh()
     dof_map = _dof_map(mesh, (2, 3, 4))
 
     assert dof_map.global_dof_count == 100
     assert dof_map.entity_dof_counts == (12, 38, 38, 12)
     assert np.count_nonzero(dof_map.boundary_dof_mask) == 82
+
+
+def test_incompatible_anisotropic_hex_trace_requires_a_mortar() -> None:
     mesh = _two_hex_mesh(
         cells=(
             (0, 1, 2, 3, 4, 5, 6, 7),

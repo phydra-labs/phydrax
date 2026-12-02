@@ -1722,6 +1722,167 @@ def _clipping_carrier_specification(
     )
 
 
+def _admit_restricted_power_sites(
+    source: NativePlcSource | NativePolyhedralSource,
+    specification: VolumeMeshingSpec,
+    schedule: NativePolyhedralSchedule,
+    carrier: VolumeConstruction,
+    carrier_points: np.ndarray,
+    tetrahedra: np.ndarray,
+    /,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    tuple[str, ...],
+    tuple[str | None, ...],
+    np.ndarray,
+    np.ndarray | None,
+]:
+    """Bind authored weighted sites or the carrier centroid and require exact control keys."""
+    if isinstance(source, NativePolyhedralSource):
+        sites, weights, site_parents, site_ids, site_parent_ids = _source_sites(source)
+    else:
+        if not tetrahedra.shape[0]:
+            raise ValueError(
+                "Automatic power-site placement requires a recovered carrier cell."
+            )
+        sites = np.mean(carrier_points[tetrahedra[0]], axis=0, dtype=np.float64)[None, :]
+        weights = np.zeros((1,), dtype=np.float64)
+        site_parents = np.zeros((1,), dtype=np.int64)
+        site_ids = (
+            canonical_fingerprint(
+                {
+                    "kind": "plc-first-carrier-tetrahedron-centroid-site",
+                    "source_binding": source.binding_id,
+                    "carrier_mesh": carrier.mesh.mesh_id,
+                    "carrier_cell_id": int(carrier.mesh.blocks[0].global_ids[0]),
+                    "coordinates": array_tree_fingerprint(sites),
+                }
+            ),
+        )
+        site_parent_ids = (None,)
+    if set(schedule.protected_site_ids) - set(site_ids):
+        raise ValueError(
+            "protected_site_ids must identify an authored source power site."
+        )
+    targets_by_id = dict(schedule.target_site_volumes)
+    if targets_by_id and set(targets_by_id) != set(site_ids):
+        raise ValueError(
+            "target_site_volumes must identify every authored source power site."
+        )
+    targets = (
+        None
+        if not targets_by_id
+        else np.asarray(
+            [targets_by_id[site_id] for site_id in site_ids], dtype=np.float64
+        )
+    )
+    split_sites = _source_split_flags(source, specification, len(sites))
+    return sites, weights, site_parents, site_ids, site_parent_ids, split_sites, targets
+
+
+def _insert_restricted_power_sites(
+    construction: PolyhedralConstruction,
+    restricted: meshcore.RestrictedPowerCells,
+    oversized: np.ndarray,
+    previous_maximum: float | None,
+    carrier_points: np.ndarray,
+    tetrahedra: np.ndarray,
+    regular_sites: np.ndarray,
+    regular_weights: np.ndarray,
+    neighbor_offsets: np.ndarray,
+    neighbors: np.ndarray,
+    sites: np.ndarray,
+    weights: np.ndarray,
+    site_parents: np.ndarray,
+    site_ids: tuple[str, ...],
+    site_parent_ids: tuple[str | None, ...],
+    split_sites: np.ndarray,
+    targets: np.ndarray | None,
+    refinement_steps: int,
+    /,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    tuple[str, ...],
+    tuple[str | None, ...],
+    np.ndarray,
+    np.ndarray | None,
+    float,
+]:
+    """Insert unique descendants of oversized sites while conserving each parent target volume."""
+    maximum = float(np.max(construction.cell_diameter_upper))
+    if previous_maximum is not None and maximum >= previous_maximum:
+        raise PolyhedralGenerationError(
+            "site_insertion_stalled",
+            entities=tuple(map(int, oversized)),
+        )
+    connectivity = construction.mesh.connectivity
+    if isinstance(connectivity, PolyhedralConnectivity):
+        cell_order = np.asarray(connectivity.cell_global_ids, dtype=np.int64)
+    else:
+        raise TypeError("Polyhedral publication must produce polyhedral connectivity.")
+    candidates, parents, parent_cells = _refinement_candidates(
+        restricted,
+        cell_order,
+        oversized,
+        carrier_points,
+        tetrahedra,
+        regular_sites,
+        regular_weights,
+        neighbor_offsets,
+        neighbors,
+    )
+    combined_sites = np.concatenate((sites, candidates), axis=0)
+    if np.unique(combined_sites, axis=0).shape[0] != combined_sites.shape[0]:
+        raise PolyhedralGenerationError(
+            "site_insertion_stalled", entities=tuple(map(int, oversized))
+        )
+    new_site_ids = tuple(
+        _refined_site_id(site_ids[int(parent)], int(parent_cell), refinement_steps)
+        for parent, parent_cell in zip(parents, parent_cells, strict=True)
+    )
+    if len(set((*site_ids, *new_site_ids))) != len(site_ids) + len(new_site_ids):
+        raise PolyhedralGenerationError(
+            "site_insertion_stalled", entities=tuple(map(int, oversized))
+        )
+    if targets is not None:
+        new_counts = np.bincount(parents, minlength=len(sites))
+        child_targets = np.asarray(
+            [targets[parent] / (new_counts[parent] + 1) for parent in parents],
+            dtype=np.float64,
+        )
+        targets = np.concatenate(
+            (
+                targets / (new_counts + 1),
+                child_targets,
+            )
+        )
+        if np.any(targets <= 0.0):
+            raise PolyhedralGenerationError("site_volume_refinement_unresolved")
+    sites = combined_sites
+    weights = np.concatenate((weights, weights[parents]))
+    site_parents = np.concatenate((site_parents, parents))
+    site_parent_ids = (
+        *site_parent_ids,
+        *(site_ids[int(parent)] for parent in parents),
+    )
+    site_ids = (*site_ids, *new_site_ids)
+    split_sites = np.concatenate((split_sites, split_sites[parents]))
+    return (
+        sites,
+        weights,
+        site_parents,
+        site_ids,
+        site_parent_ids,
+        split_sites,
+        targets,
+        maximum,
+    )
+
+
 def generate_polyhedral_volume(
     source: NativePlcSource | NativePolyhedralSource,
     specification: VolumeMeshingSpec,
@@ -1768,45 +1929,11 @@ def generate_polyhedral_volume(
     tetrahedra, tet_face_facets, _ = _carrier_tetrahedralization(carrier)
     carrier_points = np.asarray(carrier.mesh.coordinates, dtype=np.float64)
     carrier_regions = np.asarray(carrier.cell_regions, dtype=np.int32)
-    if isinstance(source, NativePolyhedralSource):
-        sites, weights, site_parents, site_ids, site_parent_ids = _source_sites(source)
-    else:
-        if not tetrahedra.shape[0]:
-            raise ValueError(
-                "Automatic power-site placement requires a recovered carrier cell."
-            )
-        sites = np.mean(carrier_points[tetrahedra[0]], axis=0, dtype=np.float64)[None, :]
-        weights = np.zeros((1,), dtype=np.float64)
-        site_parents = np.zeros((1,), dtype=np.int64)
-        site_ids = (
-            canonical_fingerprint(
-                {
-                    "kind": "plc-first-carrier-tetrahedron-centroid-site",
-                    "source_binding": source.binding_id,
-                    "carrier_mesh": carrier.mesh.mesh_id,
-                    "carrier_cell_id": int(carrier.mesh.blocks[0].global_ids[0]),
-                    "coordinates": array_tree_fingerprint(sites),
-                }
-            ),
-        )
-        site_parent_ids = (None,)
-    if set(schedule.protected_site_ids) - set(site_ids):
-        raise ValueError(
-            "protected_site_ids must identify an authored source power site."
-        )
-    targets_by_id = dict(schedule.target_site_volumes)
-    if targets_by_id and set(targets_by_id) != set(site_ids):
-        raise ValueError(
-            "target_site_volumes must identify every authored source power site."
-        )
-    targets = (
-        None
-        if not targets_by_id
-        else np.asarray(
-            [targets_by_id[site_id] for site_id in site_ids], dtype=np.float64
+    sites, weights, site_parents, site_ids, site_parent_ids, split_sites, targets = (
+        _admit_restricted_power_sites(
+            source, specification, schedule, carrier, carrier_points, tetrahedra
         )
     )
-    split_sites = _source_split_flags(source, specification, len(sites))
 
     previous_maximum: float | None = None
     previous_volume_residual: float | None = None
@@ -1921,67 +2048,35 @@ def generate_polyhedral_volume(
         oversized = np.flatnonzero(construction.cell_diameter_upper > requested)
         if not oversized.size:
             return _bind_periodic_polyhedral_quotient(source, specification, construction)
-        maximum = float(np.max(construction.cell_diameter_upper))
-        if previous_maximum is not None and maximum >= previous_maximum:
-            raise PolyhedralGenerationError(
-                "site_insertion_stalled",
-                entities=tuple(map(int, oversized)),
-            )
-        previous_maximum = maximum
-        connectivity = construction.mesh.connectivity
-        if isinstance(connectivity, PolyhedralConnectivity):
-            cell_order = np.asarray(connectivity.cell_global_ids, dtype=np.int64)
-        else:
-            raise TypeError(
-                "Polyhedral publication must produce polyhedral connectivity."
-            )
-        candidates, parents, parent_cells = _refinement_candidates(
+        (
+            sites,
+            weights,
+            site_parents,
+            site_ids,
+            site_parent_ids,
+            split_sites,
+            targets,
+            previous_maximum,
+        ) = _insert_restricted_power_sites(
+            construction,
             restricted,
-            cell_order,
             oversized,
+            previous_maximum,
             carrier_points,
             tetrahedra,
             regular_sites,
             regular_weights,
             neighbor_offsets,
             neighbors,
+            sites,
+            weights,
+            site_parents,
+            site_ids,
+            site_parent_ids,
+            split_sites,
+            targets,
+            refinement_steps,
         )
-        combined_sites = np.concatenate((sites, candidates), axis=0)
-        if np.unique(combined_sites, axis=0).shape[0] != combined_sites.shape[0]:
-            raise PolyhedralGenerationError(
-                "site_insertion_stalled", entities=tuple(map(int, oversized))
-            )
-        new_site_ids = tuple(
-            _refined_site_id(site_ids[int(parent)], int(parent_cell), refinement_steps)
-            for parent, parent_cell in zip(parents, parent_cells, strict=True)
-        )
-        if len(set((*site_ids, *new_site_ids))) != len(site_ids) + len(new_site_ids):
-            raise PolyhedralGenerationError(
-                "site_insertion_stalled", entities=tuple(map(int, oversized))
-            )
-        if targets is not None:
-            new_counts = np.bincount(parents, minlength=len(sites))
-            child_targets = np.asarray(
-                [targets[parent] / (new_counts[parent] + 1) for parent in parents],
-                dtype=np.float64,
-            )
-            targets = np.concatenate(
-                (
-                    targets / (new_counts + 1),
-                    child_targets,
-                )
-            )
-            if np.any(targets <= 0.0):
-                raise PolyhedralGenerationError("site_volume_refinement_unresolved")
-        sites = combined_sites
-        weights = np.concatenate((weights, weights[parents]))
-        site_parents = np.concatenate((site_parents, parents))
-        site_parent_ids = (
-            *site_parent_ids,
-            *(site_ids[int(parent)] for parent in parents),
-        )
-        site_ids = (*site_ids, *new_site_ids)
-        split_sites = np.concatenate((split_sites, split_sites[parents]))
         previous_volume_residual = None
         previous_volume_site_count = len(sites)
         refinement_steps += 1

@@ -252,8 +252,9 @@ class FixedTopologyCohortBatch:
 
 
 def _case_layout(case: CardiovascularTruthCase, /) -> tuple[object, ...]:
-    assert case.operator_batch is not None
     batch = case.operator_batch
+    if batch is None:
+        raise RuntimeError("A complete cohort case must carry an operator batch.")
     return (
         tuple(batch.inputs),
         tuple((name, batch.input(name).sample_shape) for name in batch.inputs),
@@ -809,7 +810,8 @@ def prepare_learning_cohort(
     index_by_id = {case_id: index for index, case_id in enumerate(cohort.case_ids)}
     train = _take_partition(cohort.dataset, index_by_id, split.train_ids)
     calibration = _take_partition(cohort.dataset, index_by_id, split.calibration_ids)
-    assert train is not None and calibration is not None
+    if train is None or calibration is None:
+        raise RuntimeError("A cohort split must have training and calibration data.")
     interpolation_test = _take_partition(
         cohort.dataset, index_by_id, split.interpolation_test_ids
     )

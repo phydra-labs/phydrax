@@ -360,7 +360,7 @@ def test_opened_resource_set_reads_nested_manifest_names_on_each_host(
         assert opened.read_member("nested/resource.bin") == b"nested payload"
 
 
-def test_resource_substrate_scenario_1() -> None:
+def test_external_archive_preflights_paths_and_reads_exact_members() -> None:
     output = io.BytesIO()
     with zipfile.ZipFile(output, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("manifest.json", b"{}")
@@ -388,6 +388,9 @@ def test_resource_substrate_scenario_1() -> None:
             limits=_archive_limits(),
         )
     assert caught.value.reason == "policy"
+
+
+def test_external_archive_counts_directory_entries_before_member_decode() -> None:
     output = io.BytesIO()
     with zipfile.ZipFile(output, mode="w") as archive:
         archive.mkdir("one/")
@@ -413,6 +416,9 @@ def test_resource_substrate_scenario_1() -> None:
         )
 
     assert caught.value.reason == "limit"
+
+
+def test_document_decoders_reject_duplicate_json_and_xml_doctype() -> None:
     limits = _resource_limits()
     with pytest.raises(ResourceReadError):
         decode_json_resource(
@@ -436,6 +442,9 @@ def test_resource_substrate_scenario_1() -> None:
             )
         )
     assert caught.value.reason == "policy"
+
+
+def test_numpy_decoders_preflight_pickle_and_preserve_read_only_arrays() -> None:
     limits = _resource_limits()
     encoded = io.BytesIO()
     np.save(encoded, np.arange(6, dtype=np.float64).reshape(2, 3), allow_pickle=False)

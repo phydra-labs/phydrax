@@ -89,6 +89,62 @@ class MACSharpGeometryRefreshResult(StrictModule):
     plan_id: str = eqx.field(static=True)
 
 
+def _qualify_sharp_measure_refresh(
+    plan: MACExactSDFMeasurePlan,
+    previous: QualifiedSharpGeometry | None,
+    cell: Array,
+    cell_lower: Array,
+    cell_upper: Array,
+    step_size: ArrayLike | None,
+    time_: Array,
+    args: Any,
+    /,
+) -> tuple[Array, Array, Array, Array, Array]:
+    """Certify swept-measure consistency against the previous enclosure."""
+    self = plan
+    if previous is not None and (
+        not isinstance(previous, QualifiedSharpGeometry)
+        or previous.realization_id != self.plan_id
+    ):
+        raise ValueError("previous geometry belongs to another sharp measure plan.")
+    if previous is None:
+        swept = jnp.zeros_like(cell)
+        gcl_lower = jnp.zeros_like(cell)
+        gcl_upper = jnp.zeros_like(cell)
+        gcl_satisfied = jnp.asarray(True)
+        epoch = jnp.asarray(0, dtype=jnp.int32)
+    else:
+        if step_size is None:
+            raise ValueError("Refreshing sharp geometry requires step_size.")
+        step = jnp.asarray(step_size, dtype=cell.dtype).reshape(())
+        step = eqx.error_if(
+            step,
+            ~jnp.isfinite(step) | (step <= 0.0),
+            "Sharp geometry refresh requires a positive finite step size.",
+        )
+        swept = (
+            jnp.zeros_like(cell)
+            if self.swept_measure_rate_provider is None
+            else jnp.asarray(
+                self.swept_measure_rate_provider(time_, args), dtype=cell.dtype
+            )
+        )
+        if swept.shape != cell.shape:
+            raise ValueError("Swept measure provider must return one rate per cell.")
+        gcl_lower = (cell_lower - previous.cell_fluid_measure_upper) / step - swept
+        gcl_upper = (cell_upper - previous.cell_fluid_measure_lower) / step - swept
+        scale = jnp.maximum(
+            1.0,
+            jnp.maximum(
+                jnp.abs(swept), jnp.maximum(jnp.abs(gcl_lower), jnp.abs(gcl_upper))
+            ),
+        )
+        tolerance = self.gcl_tolerance * scale
+        gcl_satisfied = jnp.all((gcl_lower <= tolerance) & (gcl_upper >= -tolerance))
+        epoch = previous.epoch + jnp.asarray(1, dtype=jnp.int32)
+    return swept, gcl_lower, gcl_upper, gcl_satisfied, epoch
+
+
 class MACExactSDFMeasurePlan(StrictModule, NonTrainableState):
     """Fixed-capacity Lipschitz enclosure of structured MAC fluid measures.
 
@@ -354,46 +410,11 @@ class MACExactSDFMeasurePlan(StrictModule, NonTrainableState):
         )
         finite = jnp.all(jnp.stack(tuple(finite_terms))) & jnp.all(jnp.isfinite(cell))
 
-        if previous is not None and (
-            not isinstance(previous, QualifiedSharpGeometry)
-            or previous.realization_id != self.plan_id
-        ):
-            raise ValueError("previous geometry belongs to another sharp measure plan.")
-        if previous is None:
-            swept = jnp.zeros_like(cell)
-            gcl_lower = jnp.zeros_like(cell)
-            gcl_upper = jnp.zeros_like(cell)
-            gcl_satisfied = jnp.asarray(True)
-            epoch = jnp.asarray(0, dtype=jnp.int32)
-        else:
-            if step_size is None:
-                raise ValueError("Refreshing sharp geometry requires step_size.")
-            step = jnp.asarray(step_size, dtype=cell.dtype).reshape(())
-            step = eqx.error_if(
-                step,
-                ~jnp.isfinite(step) | (step <= 0.0),
-                "Sharp geometry refresh requires a positive finite step size.",
+        swept, gcl_lower, gcl_upper, gcl_satisfied, epoch = (
+            _qualify_sharp_measure_refresh(
+                self, previous, cell, cell_lower, cell_upper, step_size, time_, args
             )
-            swept = (
-                jnp.zeros_like(cell)
-                if self.swept_measure_rate_provider is None
-                else jnp.asarray(
-                    self.swept_measure_rate_provider(time_, args), dtype=cell.dtype
-                )
-            )
-            if swept.shape != cell.shape:
-                raise ValueError("Swept measure provider must return one rate per cell.")
-            gcl_lower = (cell_lower - previous.cell_fluid_measure_upper) / step - swept
-            gcl_upper = (cell_upper - previous.cell_fluid_measure_lower) / step - swept
-            scale = jnp.maximum(
-                1.0,
-                jnp.maximum(
-                    jnp.abs(swept), jnp.maximum(jnp.abs(gcl_lower), jnp.abs(gcl_upper))
-                ),
-            )
-            tolerance = self.gcl_tolerance * scale
-            gcl_satisfied = jnp.all((gcl_lower <= tolerance) & (gcl_upper >= -tolerance))
-            epoch = previous.epoch + jnp.asarray(1, dtype=jnp.int32)
+        )
 
         walls = []
         for axis, centers in enumerate(discretization.face_centers):

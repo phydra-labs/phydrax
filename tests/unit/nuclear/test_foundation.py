@@ -27,7 +27,7 @@ def _reference(payload: bytes, name: str = "fixture") -> Any:
     )
 
 
-def test_foundation_scenario_1() -> None:
+def test_nuclide_identity_is_independent_of_evaluated_mass_data() -> None:
     deuterium = phx.nuclear.NuclideKey(1, 2)
     species = (phx.nuclear.NuclearSpeciesKey.from_nuclide(deuterium),)
     first = phx.nuclear.NuclearSpeciesTable(
@@ -41,6 +41,9 @@ def test_foundation_scenario_1() -> None:
     assert first.table_id != second.table_id
     assert int(first.prepare().baryon_numbers[0]) == 2
     assert int(first.prepare().charge_numbers[0]) == 1
+
+
+def test_nuclear_data_provenance_binds_processing_and_rights() -> None:
     reference = _reference(b"evaluated")
     raw = phx.nuclear.NuclearDataProvenance(
         reference,
@@ -73,6 +76,9 @@ def test_foundation_scenario_1() -> None:
             "evaluation-a",
             processing_parameters={"temperature_k": 900.0},
         )
+
+
+def test_nuclear_material_state_preserves_nuclide_compositions() -> None:
     composition = phx.nuclear.NuclideComposition(
         (phx.nuclear.NuclideKey(1, 1),),
         np.asarray([1.0]),
@@ -88,6 +94,9 @@ def test_foundation_scenario_1() -> None:
 
     assert state.composition is composition
     assert state.state_id
+
+
+def test_energy_groups_and_composition_preserve_physical_semantics() -> None:
     groups = phx.nuclear.EnergyGroupStructure(
         np.asarray([0.0, 1.0, 14.0]),
         phx.units.MEGAELECTRONVOLT,
@@ -127,7 +136,7 @@ def test_foundation_scenario_1() -> None:
     assert restored.closure_residual < 1.0e-15
 
 
-def test_foundation_scenario_2() -> None:
+def test_elemental_composition_is_normalized_immutable_and_material_owned() -> None:
     water_elements = phx.nuclear.ElementalComposition(
         (1, 8),
         np.asarray([2.0 / 18.0, 16.0 / 18.0]),
@@ -166,6 +175,9 @@ def test_foundation_scenario_2() -> None:
             phx.nuclear.CompositionBasis.ATOM_FRACTION,
             "invalid-element",
         )
+
+
+def test_multigroup_source_uses_shared_measurement_contracts() -> None:
     groups = phx.nuclear.EnergyGroupStructure(
         # ty: ignore[invalid-argument-type]
         [0.0, 1.0, 2.0],
@@ -205,6 +217,9 @@ def test_foundation_scenario_2() -> None:
     assert prepared.field.values.shape == (2, 2)
     assert prepared.energy_groups.group_count == 2
     assert source.source_id == prepared.source_id
+
+
+def test_group_reaction_rate_contracts_the_energy_axis() -> None:
     cross_section = np.asarray([[1.0e-28, 2.0e-28], [3.0e-28, 4.0e-28]])
     flux = np.asarray([[1.0e18, 2.0e18], [3.0e18, 4.0e18]])
     expected = np.sum(cross_section * flux, axis=-1)

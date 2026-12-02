@@ -2436,8 +2436,10 @@ def _solve_prepared(
         axis=0,
     )
     if isinstance(policy.method, ThetaMethod):
-        assert policy.method.capabilities.order is not None
-        orders = jnp.full_like(indices, policy.method.capabilities.order)
+        order = policy.method.capabilities.order
+        if order is None:
+            raise RuntimeError("The DAE theta method must declare its fixed order.")
+        orders = jnp.full_like(indices, order)
     else:
         orders = jnp.minimum(
             jnp.asarray(policy.method.maximum_order, dtype=jnp.int32),
@@ -2623,70 +2625,8 @@ def _solve_prepared(
         consistency_operator="configured-consistency-coordinate-jacobian",
         stage_operator="implicit-stage:F_y+shift*F_ydot",
     )
-    valid_count = jnp.sum(valid, dtype=jnp.int32)
-    last_node = jnp.maximum(valid_count - 1, 0)
-    history_indices = jnp.maximum(
-        last_node - jnp.arange(6, dtype=jnp.int32),
-        0,
-    )
-    history_step_indices = jnp.maximum(
-        last_node - 1 - jnp.arange(5, dtype=jnp.int32),
-        0,
-    )
-    history_steps = step_sizes[history_step_indices]
-    history_steps = jnp.where(
-        jnp.arange(5, dtype=jnp.int32) < last_node,
-        history_steps,
-        initial_step,
-    )
-    last_step_index = jnp.maximum(last_node - 1, 0)
-    last_step = jnp.where(
-        last_node > 0,
-        step_sizes[last_step_index],
-        initial_step,
-    )
-    accepted_order = jnp.where(
-        last_node > 0,
-        orders[last_step_index],
-        jnp.asarray(1, dtype=jnp.int32),
-    )
-    if isinstance(policy.method, ThetaMethod):
-        last_alpha = 1.0 / (policy.method.theta * last_step)
-    else:
-        prior_indices = jnp.maximum(
-            last_node - 1 - jnp.arange(5, dtype=jnp.int32),
-            0,
-        )
-        last_alpha, _ = _general_bdf_shift_offset(
-            states[prior_indices],
-            times[prior_indices],
-            times[last_node],
-            accepted_order,
-        )
-    continuation = DAEContinuation(
-        time=times[last_node],
-        states=states[history_indices],
-        state_rates=state_rates[history_indices],
-        times=times[history_indices],
-        step_sizes=history_steps,
-        history_depth=jnp.minimum(valid_count, 6),
-        accepted_order=accepted_order,
-        previous_error_ratio=jnp.asarray(1.0, dtype=states.real.dtype),
-        proposed_step_size=last_step,
-        jacobian_age=jnp.asarray(0, dtype=jnp.int32),
-        last_alpha=last_alpha,
-        last_nonlinear_iterations=jnp.asarray(0, dtype=jnp.int32),
-        force_refresh=jnp.asarray(False),
-        nonlinear_solve=None,
-        problem_id=problem.problem_id,
-        input_policy_id=(
-            None if problem.input_policy is None else problem.input_policy.policy_id
-        ),
-        system_id=system.system_id,
-        method_id=policy.method.method_id,
-        initialization_id=problem.initialization.initialization_id,
-        nonlinear_method_id=policy.nonlinear_method.method_id,
-        stage_linear_plan_id=prepared.stage_linear_plan_id,
+    continuation = _archive_fixed_grid_continuation(
+        prepared, times, states, state_rates, valid, step_sizes, initial_step, orders
     )
     regularity_failed = jnp.any(
         (stage_regularity_status == int(DAERegularityStatus.NUMERICALLY_SINGULAR))
@@ -2754,6 +2694,87 @@ def _solve_prepared(
     )
 
 
+def _archive_fixed_grid_continuation(
+    prepared: PreparedDAESolve,
+    times: Array,
+    states: Array,
+    state_rates: Array,
+    valid: Array,
+    step_sizes: Array,
+    initial_step: Array,
+    orders: Array,
+    /,
+) -> DAEContinuation:
+    """Archive the last accepted fixed-grid prefix and its method history."""
+    problem = prepared.problem
+    policy = prepared.plan.policy
+    valid_count = jnp.sum(valid, dtype=jnp.int32)
+    last_node = jnp.maximum(valid_count - 1, 0)
+    history_indices = jnp.maximum(
+        last_node - jnp.arange(6, dtype=jnp.int32),
+        0,
+    )
+    history_step_indices = jnp.maximum(
+        last_node - 1 - jnp.arange(5, dtype=jnp.int32),
+        0,
+    )
+    history_steps = step_sizes[history_step_indices]
+    history_steps = jnp.where(
+        jnp.arange(5, dtype=jnp.int32) < last_node,
+        history_steps,
+        initial_step,
+    )
+    last_step_index = jnp.maximum(last_node - 1, 0)
+    last_step = jnp.where(
+        last_node > 0,
+        step_sizes[last_step_index],
+        initial_step,
+    )
+    accepted_order = jnp.where(
+        last_node > 0,
+        orders[last_step_index],
+        jnp.asarray(1, dtype=jnp.int32),
+    )
+    if isinstance(policy.method, ThetaMethod):
+        last_alpha = 1.0 / (policy.method.theta * last_step)
+    else:
+        prior_indices = jnp.maximum(
+            last_node - 1 - jnp.arange(5, dtype=jnp.int32),
+            0,
+        )
+        last_alpha, _ = _general_bdf_shift_offset(
+            states[prior_indices],
+            times[prior_indices],
+            times[last_node],
+            accepted_order,
+        )
+    return DAEContinuation(
+        time=times[last_node],
+        states=states[history_indices],
+        state_rates=state_rates[history_indices],
+        times=times[history_indices],
+        step_sizes=history_steps,
+        history_depth=jnp.minimum(valid_count, 6),
+        accepted_order=accepted_order,
+        previous_error_ratio=jnp.asarray(1.0, dtype=states.real.dtype),
+        proposed_step_size=last_step,
+        jacobian_age=jnp.asarray(0, dtype=jnp.int32),
+        last_alpha=last_alpha,
+        last_nonlinear_iterations=jnp.asarray(0, dtype=jnp.int32),
+        force_refresh=jnp.asarray(False),
+        nonlinear_solve=None,
+        problem_id=problem.problem_id,
+        input_policy_id=(
+            None if problem.input_policy is None else problem.input_policy.policy_id
+        ),
+        system_id=problem.system.system_id,
+        method_id=policy.method.method_id,
+        initialization_id=problem.initialization.initialization_id,
+        nonlinear_method_id=policy.nonlinear_method.method_id,
+        stage_linear_plan_id=prepared.stage_linear_plan_id,
+    )
+
+
 def _solve_prepared_events_primal(
     prepared: PreparedDAESolve,
     /,
@@ -2773,9 +2794,11 @@ def _solve_prepared_events_primal(
     problem = prepared.problem
     system = problem.system
     policy = prepared.plan.policy
-    assert isinstance(policy.method, BDFMethod)
     bdf_method = policy.method
-    assert prepared.events is not None
+    if not isinstance(bdf_method, BDFMethod) or prepared.events is None:
+        raise RuntimeError(
+            "Prepared DAE event execution requires a BDF method and event plan."
+        )
     times = lax.stop_gradient(prepared.time_grid.times)
     state_guess = problem.initial_state if initial_state is None else initial_state
     rate_guess = (
@@ -3397,6 +3420,35 @@ def _solve_prepared_events_primal(
         carry,
         jnp.arange(capacity, dtype=jnp.int32),
     )
+    return _finish_fixed_dae_event_solve(
+        prepared,
+        carry,
+        initialization,
+        times,
+        dtype,
+        consistency_status,
+        consistency_rank,
+        consistency_condition,
+    )
+
+
+def _finish_fixed_dae_event_solve(
+    prepared: PreparedDAESolve,
+    carry: _FixedDAEEventCarry,
+    initialization: DAEInitializationResult,
+    times: Array,
+    dtype: np.dtype,
+    consistency_status: Array,
+    consistency_rank: Array,
+    consistency_condition: Array,
+    /,
+) -> DifferentialAlgebraicSolution:
+    """Publish accepted-event, continuation, and failure evidence together."""
+    problem = prepared.problem
+    system = problem.system
+    policy = prepared.plan.policy
+    node_count = prepared.time_grid.num_points
+    state_shape = system.state_shape
     termination_status = jnp.where(
         carry.terminal_status != -1,
         carry.terminal_status,

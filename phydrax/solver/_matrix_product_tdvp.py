@@ -719,6 +719,8 @@ def solve_finite_tdvp(
         jnp.isfinite(prepared.hermiticity_history)
         & (prepared.hermiticity_history <= plan_policy.hermiticity_tolerance)
     )
+    check_norm = plan_policy.mode == "real-time" and not plan_policy.normalize
+    check_energy = plan_policy.mode == "imaginary-time"
     if not bool(jax.device_get(valid_hamiltonian)):
         status = FiniteTDVPStatus.INVALID_HAMILTONIAN
     else:
@@ -762,26 +764,30 @@ def solve_finite_tdvp(
                 & jnp.all(jnp.isfinite(discarded))
                 & jnp.isfinite(canonical_residual)
             )
-            if not bool(jax.device_get(finite)):
+            # Stop at the first failed assembled MPS, retaining that step's
+            # checkpoint and diagnostics. Two-site evolution may change bonds,
+            # so the host owns this per-step transaction, not individual flags.
+            host_finite, host_local, host_drift = jax.device_get(
+                (
+                    finite,
+                    jnp.all(converged),
+                    jnp.abs(norm - norms[0])
+                    if check_norm
+                    else energy - previous_energy
+                    if check_energy
+                    else None,
+                )
+            )
+            if not bool(host_finite):
                 status = FiniteTDVPStatus.NONFINITE_ITERATE
-                break
-            if not bool(jax.device_get(jnp.all(converged))):
+            elif not bool(host_local):
                 status = FiniteTDVPStatus.LOCAL_EXPONENTIAL_FAILED
-                break
-            if (
-                plan_policy.mode == "real-time"
-                and not plan_policy.normalize
-                and float(jax.device_get(jnp.abs(norm - norms[0])))
-                > plan_policy.norm_tolerance
-            ):
-                status = FiniteTDVPStatus.NORM_DRIFT
-                break
-            if (
-                plan_policy.mode == "imaginary-time"
-                and float(jax.device_get(energy - previous_energy))
-                > plan_policy.energy_tolerance
-            ):
-                status = FiniteTDVPStatus.ENERGY_INCREASE
+            elif host_drift is not None:
+                if check_norm and float(host_drift) > plan_policy.norm_tolerance:
+                    status = FiniteTDVPStatus.NORM_DRIFT
+                elif check_energy and float(host_drift) > plan_policy.energy_tolerance:
+                    status = FiniteTDVPStatus.ENERGY_INCREASE
+            if status != FiniteTDVPStatus.SUCCESS:
                 break
     diagnostics = FiniteTDVPDiagnostics(
         times,

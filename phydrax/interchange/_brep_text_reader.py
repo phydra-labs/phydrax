@@ -1016,111 +1016,8 @@ class _Resolver:
         return BRepAffinePlacement(rows)
 
     def assembly_graph(self) -> BRepAssemblyGraph:
-        assembly_nodes: dict[int, bool] = {}
-        assembly_content: dict[int, bool] = {}
-        state: dict[int, int] = {}
-        for start in self.reachable:
-            pending: list[tuple[int, bool]] = [(start, False)]
-            while pending:
-                number, exiting = pending.pop()
-                shape = self.decoded.shapes[number]
-                if exiting:
-                    state[number] = 2
-                    if shape.kind == "So":
-                        assembly_nodes[number] = True
-                        assembly_content[number] = True
-                    elif shape.kind in ("Co", "CS"):
-                        assembly_nodes[number] = all(
-                            child.kind == "So"
-                            or (
-                                child.kind in ("Co", "CS")
-                                and assembly_nodes[child.number]
-                            )
-                            for child in (
-                                self.decoded.shapes[reference.number]
-                                for reference in shape.children
-                            )
-                        )
-                        assembly_content[number] = not shape.children or any(
-                            assembly_content[reference.number]
-                            for reference in shape.children
-                        )
-                    else:
-                        assembly_nodes[number] = False
-                        assembly_content[number] = False
-                    continue
-                status = state.get(number, 0)
-                if status == 2:
-                    continue
-                if status == 1:
-                    raise refuse(
-                        "cyclic-reference",
-                        shape.label,
-                        f"{shape.label}.children must not revisit an active TShape; got TShapes#{number}",
-                    )
-                state[number] = 1
-                pending.append((number, True))
-                for reference in reversed(shape.children):
-                    child_state = state.get(reference.number, 0)
-                    if child_state == 1:
-                        target = self.decoded.shapes[reference.number]
-                        raise refuse(
-                            "cyclic-reference",
-                            target.label,
-                            f"{shape.label}.children must not reference an active TShape; got {target.label}",
-                        )
-                    if child_state == 0:
-                        pending.append((reference.number, False))
-
-        definitions: list[BRepAssemblyDefinition] = []
-        for number in self.reachable:
-            shape = self.decoded.shapes[number]
-            if shape.kind not in ("Co", "CS") or not assembly_nodes[number]:
-                continue
-            definition_id = f"brep-text-definition-{number}"
-            uses: list[BRepAssemblyUse] = []
-            for index, reference in enumerate(shape.children):
-                target = self.decoded.shapes[reference.number]
-                use_id = f"brep-text-use-{number}-{index}"
-                placement = self._assembly_placement(
-                    self._location(reference.location, target.label)
-                )
-                if target.kind == "So":
-                    if _sign(reference.orientation, target.label) < 0:
-                        raise refuse(
-                            "unsupported-entity",
-                            target.label,
-                            f"{target.label}.solid_orientation must be FORWARD; got {reference.orientation!r}",
-                        )
-                    solid_index = self.solids.get(reference.number)
-                    if solid_index is None:
-                        raise refuse(
-                            "inconsistent-geometry",
-                            target.label,
-                            "A source solid referenced by an assembly use was not staged.",
-                        )
-                    uses.append(
-                        BRepAssemblyUse(use_id, placement, solid_index=solid_index)
-                    )
-                else:
-                    if _sign(reference.orientation, target.label) < 0:
-                        raise refuse(
-                            "unsupported-entity",
-                            target.label,
-                            f"{target.label}.compound_orientation must be FORWARD; got {reference.orientation!r}",
-                        )
-                    uses.append(
-                        BRepAssemblyUse(
-                            use_id,
-                            placement,
-                            definition_id=f"brep-text-definition-{target.number}",
-                        )
-                    )
-                self.assembly_provenance[assembly_use_label(definition_id, use_id)] = (
-                    self._reference_label(target, (reference.location,))
-                )
-            definitions.append(BRepAssemblyDefinition(definition_id, tuple(uses)))
-            self.assembly_provenance[f"assembly-definition:{definition_id}"] = shape.label
+        assembly_nodes, assembly_content = self._classify_reachable_assembly()
+        definitions = self._bind_assembly_definitions(assembly_nodes)
 
         root = self.decoded.root
         root_shape = self.decoded.shapes[root.number]
@@ -1232,6 +1129,118 @@ class _Resolver:
         )
         self.stage.assembly_graph = graph
         return graph
+
+    def _classify_reachable_assembly(self) -> tuple[dict[int, bool], dict[int, bool]]:
+        assembly_nodes: dict[int, bool] = {}
+        assembly_content: dict[int, bool] = {}
+        state: dict[int, int] = {}
+        for start in self.reachable:
+            pending: list[tuple[int, bool]] = [(start, False)]
+            while pending:
+                number, exiting = pending.pop()
+                shape = self.decoded.shapes[number]
+                if exiting:
+                    state[number] = 2
+                    if shape.kind == "So":
+                        assembly_nodes[number] = True
+                        assembly_content[number] = True
+                    elif shape.kind in ("Co", "CS"):
+                        assembly_nodes[number] = all(
+                            child.kind == "So"
+                            or (
+                                child.kind in ("Co", "CS")
+                                and assembly_nodes[child.number]
+                            )
+                            for child in (
+                                self.decoded.shapes[reference.number]
+                                for reference in shape.children
+                            )
+                        )
+                        assembly_content[number] = not shape.children or any(
+                            assembly_content[reference.number]
+                            for reference in shape.children
+                        )
+                    else:
+                        assembly_nodes[number] = False
+                        assembly_content[number] = False
+                    continue
+                status = state.get(number, 0)
+                if status == 2:
+                    continue
+                if status == 1:
+                    raise refuse(
+                        "cyclic-reference",
+                        shape.label,
+                        f"{shape.label}.children must not revisit an active TShape; got TShapes#{number}",
+                    )
+                state[number] = 1
+                pending.append((number, True))
+                for reference in reversed(shape.children):
+                    child_state = state.get(reference.number, 0)
+                    if child_state == 1:
+                        target = self.decoded.shapes[reference.number]
+                        raise refuse(
+                            "cyclic-reference",
+                            target.label,
+                            f"{shape.label}.children must not reference an active TShape; got {target.label}",
+                        )
+                    if child_state == 0:
+                        pending.append((reference.number, False))
+        return assembly_nodes, assembly_content
+
+    def _bind_assembly_definitions(
+        self, assembly_nodes: dict[int, bool]
+    ) -> list[BRepAssemblyDefinition]:
+        definitions: list[BRepAssemblyDefinition] = []
+        for number in self.reachable:
+            shape = self.decoded.shapes[number]
+            if shape.kind not in ("Co", "CS") or not assembly_nodes[number]:
+                continue
+            definition_id = f"brep-text-definition-{number}"
+            uses: list[BRepAssemblyUse] = []
+            for index, reference in enumerate(shape.children):
+                target = self.decoded.shapes[reference.number]
+                use_id = f"brep-text-use-{number}-{index}"
+                placement = self._assembly_placement(
+                    self._location(reference.location, target.label)
+                )
+                if target.kind == "So":
+                    if _sign(reference.orientation, target.label) < 0:
+                        raise refuse(
+                            "unsupported-entity",
+                            target.label,
+                            f"{target.label}.solid_orientation must be FORWARD; got {reference.orientation!r}",
+                        )
+                    solid_index = self.solids.get(reference.number)
+                    if solid_index is None:
+                        raise refuse(
+                            "inconsistent-geometry",
+                            target.label,
+                            "A source solid referenced by an assembly use was not staged.",
+                        )
+                    uses.append(
+                        BRepAssemblyUse(use_id, placement, solid_index=solid_index)
+                    )
+                else:
+                    if _sign(reference.orientation, target.label) < 0:
+                        raise refuse(
+                            "unsupported-entity",
+                            target.label,
+                            f"{target.label}.compound_orientation must be FORWARD; got {reference.orientation!r}",
+                        )
+                    uses.append(
+                        BRepAssemblyUse(
+                            use_id,
+                            placement,
+                            definition_id=f"brep-text-definition-{target.number}",
+                        )
+                    )
+                self.assembly_provenance[assembly_use_label(definition_id, use_id)] = (
+                    self._reference_label(target, (reference.location,))
+                )
+            definitions.append(BRepAssemblyDefinition(definition_id, tuple(uses)))
+            self.assembly_provenance[f"assembly-definition:{definition_id}"] = shape.label
+        return definitions
 
     def walk(
         self,

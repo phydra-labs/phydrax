@@ -19,7 +19,11 @@ from benchmarks._memory import (
 )
 from benchmarks._runtime import capture_benchmark_identity, capture_environment
 from phydrax._execution_workset import _prepared_identity
-from phydrax._fingerprint import array_tree_fingerprint, canonical_fingerprint
+from phydrax._fingerprint import (
+    array_tree_fingerprint,
+    canonical_fingerprint,
+    numeric_array_fingerprint,
+)
 from phydrax.execution import ExecutionWorksetPlan, PoolExecutionSignature
 
 
@@ -50,6 +54,19 @@ def main() -> None:
                     "sha256": result["sha256"],
                 }
             )
+        opposite = source.astype(source.dtype.newbyteorder("S"))
+        started = perf_counter()
+        digest, peak = host_allocation_peak(lambda: numeric_array_fingerprint(opposite))
+        records.append(
+            {
+                "case": "normalized-endian",
+                "capacity": mib,
+                "input_bytes": opposite.nbytes,
+                "scratch_peak_bytes": peak,
+                "seconds": perf_counter() - started,
+                "sha256": digest,
+            }
+        )
         with TemporaryDirectory() as directory:
             path = Path(directory) / "retained.bin"
             with path.open("wb") as stream:

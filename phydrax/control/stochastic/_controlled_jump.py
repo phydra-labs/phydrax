@@ -198,22 +198,9 @@ def rollout_controlled_jumps_reference(
     observed. Capacity exhaustion is reported as an unsuccessful truncated path.
     """
 
-    if not isinstance(problem, ControlledJumpProblem):
-        raise TypeError("problem must be a ControlledJumpProblem.")
-    if not isinstance(plan, ControlledJumpPlan):
-        raise TypeError("plan must be a ControlledJumpPlan.")
-    if not isinstance(realization, PoissonClockRealization):
-        raise TypeError("realization must be a PoissonClockRealization.")
-    if not callable(policy):
-        raise TypeError("policy must be callable.")
-    identifier = _identifier(policy_id, "policy_id")
-    if realization.process_id != problem.process.process_id:
-        raise ValueError("realization process_id does not match the jump process.")
-    support = (float(plan.time_grid.times[0]), float(plan.time_grid.times[-1]))
-    if not np.allclose(realization.support, support, rtol=1.0e-7, atol=1.0e-12):
-        raise ValueError("realization support must equal the plan time-grid support.")
-    if realization.num_channels != problem.process.num_channels:
-        raise ValueError("realization channel count does not match the jump process.")
+    identifier = _require_controlled_jump_binding(
+        problem, plan, realization, policy, policy_id
+    )
 
     batch_shape = realization.sample_shape
     path_count = realization.num_paths
@@ -271,45 +258,28 @@ def rollout_controlled_jumps_reference(
             end_time = times[step + 1]
             while current_time <= end_time:
                 controlled_args = (jnp.asarray(action), problem.args)
-                raw_rates = np.asarray(
-                    problem.process.intensities(
-                        jnp.asarray(current_time), jnp.asarray(state), controlled_args
-                    )
+                rates, rates_finite = _controlled_intensities(
+                    problem, current_time, state, controlled_args, channels, tolerance
                 )
-                if np.issubdtype(raw_rates.dtype, np.complexfloating):
+                if rates is None:
                     statuses[path_index] = JUMP_INVALID_INTENSITY
-                    finite[path_index] = False
+                    finite[path_index] = rates_finite
                     failed = True
                     break
-                rates = np.asarray(raw_rates, dtype=np.float64)
-                if rates.shape != (channels,):
-                    raise ValueError(
-                        "process intensities must return exactly one channel vector for an unbatched controlled state."
-                    )
-                if not np.all(np.isfinite(rates)) or np.any(rates < -tolerance):
-                    statuses[path_index] = JUMP_INVALID_INTENSITY
-                    finite[path_index] = bool(np.all(np.isfinite(rates)))
-                    failed = True
-                    break
-                rates = np.maximum(rates, 0.0)
                 minimum_intensity[path_index] = min(
                     minimum_intensity[path_index], float(np.min(rates))
                 )
                 maximum_intensity[path_index] = max(
                     maximum_intensity[path_index], float(np.max(rates))
                 )
-                candidates = np.full((channels,), np.inf, dtype=np.float64)
-                for channel in range(channels):
-                    index = int(threshold_index[channel])
-                    if index < per_channel_capacity and rates[channel] > 0.0:
-                        remaining = (
-                            thresholds[path_index, channel, index] - integrated[channel]
-                        )
-                        candidates[channel] = (
-                            current_time + max(remaining, 0.0) / rates[channel]
-                        )
-                channel = int(np.argmin(candidates))
-                candidate_time = float(candidates[channel])
+                channel, candidate_time = _next_reaction_clock(
+                    thresholds,
+                    path_index,
+                    threshold_index,
+                    integrated,
+                    rates,
+                    current_time,
+                )
                 if candidate_time > end_time + tolerance or not np.isfinite(
                     candidate_time
                 ):
@@ -330,43 +300,22 @@ def rollout_controlled_jumps_reference(
                     failed = True
                     break
                 key = mark_keys[path_index, channel, channel_event_index]
-                mark = np.asarray(
-                    problem.process.sample_mark(
-                        key,
-                        jnp.asarray(current_time),
-                        jnp.asarray(state),
-                        jnp.asarray(channel, dtype=jnp.int32),
-                        controlled_args,
-                    )
+                outcome = _attempt_controlled_jump(
+                    problem,
+                    key,
+                    current_time,
+                    state,
+                    channel,
+                    controlled_args,
+                    mark_shape,
+                    state_shape,
                 )
-                if (
-                    mark.shape != mark_shape
-                    or np.issubdtype(mark.dtype, np.complexfloating)
-                    or not np.all(np.isfinite(mark))
-                ):
+                if outcome is None:
                     statuses[path_index] = JUMP_SOLVER_FAILURE
                     finite[path_index] = False
                     failed = True
                     break
-                raw_post = np.asarray(
-                    problem.process.jump(
-                        jnp.asarray(state),
-                        jnp.asarray(channel, dtype=jnp.int32),
-                        jnp.asarray(mark),
-                        controlled_args,
-                    )
-                )
-                if np.issubdtype(raw_post.dtype, np.complexfloating):
-                    statuses[path_index] = JUMP_SOLVER_FAILURE
-                    finite[path_index] = False
-                    failed = True
-                    break
-                post = np.asarray(raw_post, dtype=np.float64)
-                if post.shape != state_shape or not np.all(np.isfinite(post)):
-                    statuses[path_index] = JUMP_SOLVER_FAILURE
-                    finite[path_index] = False
-                    failed = True
-                    break
+                mark, post = outcome
                 event_times[path_index, event_index] = current_time
                 event_channels[path_index, event_index] = channel
                 event_marks[path_index, event_index] = mark
@@ -390,20 +339,15 @@ def rollout_controlled_jumps_reference(
         if np.isinf(minimum_intensity[path_index]):
             minimum_intensity[path_index] = 0.0
 
-    reshaped_events = JumpEventBatch(
-        jnp.asarray(event_times.reshape(batch_shape + (event_capacity,))),
-        jnp.asarray(event_channels.reshape(batch_shape + (event_capacity,))),
-        jnp.asarray(event_marks.reshape(batch_shape + (event_capacity,) + mark_shape)),
-        jnp.asarray(event_valid.reshape(batch_shape + (event_capacity,))),
-        jnp.asarray(statuses.reshape(batch_shape)),
-        mark_shape=mark_shape,
-        state_shape=state_shape,
-        pre_states=jnp.asarray(
-            pre_states.reshape(batch_shape + (event_capacity,) + state_shape)
-        ),
-        post_states=jnp.asarray(
-            post_states.reshape(batch_shape + (event_capacity,) + state_shape)
-        ),
+    reshaped_events = _publish_controlled_jump_events(
+        batch_shape,
+        event_times,
+        event_channels,
+        event_marks,
+        event_valid,
+        statuses,
+        pre_states,
+        post_states,
     )
     capacity_complete = statuses != JUMP_MAX_EVENTS
     successful = statuses == JUMP_SUCCESS
@@ -437,6 +381,144 @@ def rollout_controlled_jumps_reference(
         coupling_id=realization.coupling_id,
         same_time_order=plan.same_time_order,
     )
+
+
+def _publish_controlled_jump_events(
+    batch_shape: tuple[int, ...],
+    event_times: np.ndarray,
+    event_channels: np.ndarray,
+    event_marks: np.ndarray,
+    event_valid: np.ndarray,
+    statuses: np.ndarray,
+    pre_states: np.ndarray,
+    post_states: np.ndarray,
+) -> JumpEventBatch:
+    event_shape = batch_shape + (event_times.shape[1],)
+    mark_shape = event_marks.shape[2:]
+    state_shape = pre_states.shape[2:]
+    return JumpEventBatch(
+        jnp.asarray(event_times.reshape(event_shape)),
+        jnp.asarray(event_channels.reshape(event_shape)),
+        jnp.asarray(event_marks.reshape(event_shape + mark_shape)),
+        jnp.asarray(event_valid.reshape(event_shape)),
+        jnp.asarray(statuses.reshape(batch_shape)),
+        mark_shape=mark_shape,
+        state_shape=state_shape,
+        pre_states=jnp.asarray(pre_states.reshape(event_shape + state_shape)),
+        post_states=jnp.asarray(post_states.reshape(event_shape + state_shape)),
+    )
+
+
+def _require_controlled_jump_binding(
+    problem: ControlledJumpProblem,
+    plan: ControlledJumpPlan,
+    realization: PoissonClockRealization,
+    policy: ControlledJumpPolicy,
+    policy_id: str,
+) -> str:
+    if not isinstance(problem, ControlledJumpProblem):
+        raise TypeError("problem must be a ControlledJumpProblem.")
+    if not isinstance(plan, ControlledJumpPlan):
+        raise TypeError("plan must be a ControlledJumpPlan.")
+    if not isinstance(realization, PoissonClockRealization):
+        raise TypeError("realization must be a PoissonClockRealization.")
+    if not callable(policy):
+        raise TypeError("policy must be callable.")
+    identifier = _identifier(policy_id, "policy_id")
+    if realization.process_id != problem.process.process_id:
+        raise ValueError("realization process_id does not match the jump process.")
+    support = (float(plan.time_grid.times[0]), float(plan.time_grid.times[-1]))
+    if not np.allclose(realization.support, support, rtol=1.0e-7, atol=1.0e-12):
+        raise ValueError("realization support must equal the plan time-grid support.")
+    if realization.num_channels != problem.process.num_channels:
+        raise ValueError("realization channel count does not match the jump process.")
+    return identifier
+
+
+def _controlled_intensities(
+    problem: ControlledJumpProblem,
+    current_time: float,
+    state: np.ndarray,
+    controlled_args: tuple[Array, Any],
+    channels: int,
+    tolerance: float,
+) -> tuple[np.ndarray | None, bool]:
+    raw_rates = np.asarray(
+        problem.process.intensities(
+            jnp.asarray(current_time), jnp.asarray(state), controlled_args
+        )
+    )
+    if np.issubdtype(raw_rates.dtype, np.complexfloating):
+        return None, False
+    rates = np.asarray(raw_rates, dtype=np.float64)
+    if rates.shape != (channels,):
+        raise ValueError(
+            "process intensities must return exactly one channel vector for an unbatched controlled state."
+        )
+    finite = bool(np.all(np.isfinite(rates)))
+    if not finite or np.any(rates < -tolerance):
+        return None, finite
+    return np.maximum(rates, 0.0), True
+
+
+def _next_reaction_clock(
+    thresholds: np.ndarray,
+    path_index: int,
+    threshold_index: np.ndarray,
+    integrated: np.ndarray,
+    rates: np.ndarray,
+    current_time: float,
+) -> tuple[int, float]:
+    _, channels, per_channel_capacity = thresholds.shape
+    candidates = np.full((channels,), np.inf, dtype=np.float64)
+    for channel in range(channels):
+        index = int(threshold_index[channel])
+        if index < per_channel_capacity and rates[channel] > 0.0:
+            remaining = thresholds[path_index, channel, index] - integrated[channel]
+            candidates[channel] = current_time + max(remaining, 0.0) / rates[channel]
+    channel = int(np.argmin(candidates))
+    return channel, float(candidates[channel])
+
+
+def _attempt_controlled_jump(
+    problem: ControlledJumpProblem,
+    key: Array,
+    current_time: float,
+    state: np.ndarray,
+    channel: int,
+    controlled_args: tuple[Array, Any],
+    mark_shape: tuple[int, ...],
+    state_shape: tuple[int, ...],
+) -> tuple[np.ndarray, np.ndarray] | None:
+    mark = np.asarray(
+        problem.process.sample_mark(
+            key,
+            jnp.asarray(current_time),
+            jnp.asarray(state),
+            jnp.asarray(channel, dtype=jnp.int32),
+            controlled_args,
+        )
+    )
+    if (
+        mark.shape != mark_shape
+        or np.issubdtype(mark.dtype, np.complexfloating)
+        or not np.all(np.isfinite(mark))
+    ):
+        return None
+    raw_post = np.asarray(
+        problem.process.jump(
+            jnp.asarray(state),
+            jnp.asarray(channel, dtype=jnp.int32),
+            jnp.asarray(mark),
+            controlled_args,
+        )
+    )
+    if np.issubdtype(raw_post.dtype, np.complexfloating):
+        return None
+    post = np.asarray(raw_post, dtype=np.float64)
+    if post.shape != state_shape or not np.all(np.isfinite(post)):
+        return None
+    return mark, post
 
 
 __all__ = [

@@ -30,7 +30,7 @@ from ._patches import (
     PlanePatch,
     TorusPatch,
 )
-from ._root_bindings import BRepVertexRoot
+from ._root_bindings import BRepConicVertex, BRepVertexRoot
 from ._source_repair_roots import (
     _circle_data,
     _point_on_circle,
@@ -135,102 +135,132 @@ def _incidence(
     return uses
 
 
-def target_topology(
-    model: BRepModel,
+def _repair_cardinal_vertex(
+    geometry: BRepGeometry,
     curves: tuple[AbstractCurve, ...],
-    patches: tuple[AbstractSurfacePatch, ...],
-    pcurves: tuple[AbstractCurve, ...],
+    source_ranges: npt.NDArray[np.float64],
+    vertex: int,
+    edges: list[int],
     /,
-) -> TargetTopology:
-    """Rebuild target vertices, endpoint witnesses and chart bounds in source order.
+) -> ExactPoint:
+    """Select a single native quarter-turn only when all occurrences agree."""
+    branches: list[ExactPoint] = []
+    for edge in edges:
+        circle = curves[edge]
+        if not isinstance(circle, CircleCurve):
+            continue
+        center, first, second, radius = _circle_data(circle)
+        for endpoint, source_vertex in enumerate(geometry.edge_vertices[edge]):
+            if source_vertex != vertex:
+                continue
+            phase = float(source_ranges[edge, endpoint])
+            quarter = int(round(phase / (tau / 4)))
+            _, lower_high = period_scalar_bounds(
+                period_offset(Fraction(0), Fraction(2 * quarter - 1, 8))
+            )
+            upper_low, _ = period_scalar_bounds(
+                period_offset(Fraction(0), Fraction(2 * quarter + 1, 8))
+            )
+            phase_exact = Fraction.from_float(phase)
+            if not (
+                Fraction.from_float(float(lower_high))
+                < phase_exact
+                < Fraction.from_float(float(upper_low))
+            ):
+                raise ValueError("Source phase has an ambiguous cardinal branch.")
+            c, s = ((1, 0), (0, 1), (-1, 0), (0, -1))[quarter % 4]
+            branches.append(
+                cast(
+                    ExactPoint,
+                    tuple(
+                        center[i] + radius * (c * first[i] + s * second[i])
+                        for i in range(3)
+                    ),
+                )
+            )
+    if not branches or any(point != branches[0] for point in branches[1:]):
+        raise ValueError("Source occurrences do not select one cardinal target branch.")
+    return branches[0]
 
-    Curves are indexed by source edge, patches by face and pcurves by coedge.
-    Coincident carriers do not isolate a vertex: another incident carrier or a
-    native cardinal endpoint is required. Ambiguous nearest choices are refused.
-    """
-    geometry = model.geometry
-    if (
-        geometry is None
-        or len(curves) != len(geometry.edge_vertices)
-        or len(patches) != len(geometry.face_loops)
-        or len(pcurves) != len(geometry.coedge_edges)
-    ):
-        raise ValueError("Target carrier tables do not match source topology.")
-    _incidence(geometry, patches)
-    if any(
-        not isinstance(curve, (CircleCurve, LineCurve)) or curve.ambient_dimension != 3
-        for curve in curves
-    ):
-        raise ValueError("Unsupported target edge carrier.")
-    incident = [[] for _ in geometry.vertex_points]
-    for edge, (a, b) in enumerate(geometry.edge_vertices):
-        if not (0 <= a < len(incident) and 0 <= b < len(incident)):
-            raise ValueError("Invalid source edge vertex.")
-        incident[a].append(edge)
-        if b != a:
-            incident[b].append(edge)
-    source_points = np.asarray(geometry.vertex_points, dtype=np.float64)
-    source_ranges = np.asarray(geometry.edge_ranges, dtype=np.float64)
+
+type _RepairVertexBank = tuple[
+    list[ExactPoint],
+    list[BRepVertexRoot | None],
+    list[tuple[float, ...]],
+]
+
+
+def _choose_repair_vertex(
+    candidates: list[ExactPoint],
+    circles: list[CircleCurve],
+    lines: list[LineCurve],
+    source_point: npt.NDArray[np.float64],
+    /,
+) -> ExactPoint:
+    """Rank only roots lying on every incident carrier, refusing exact ties."""
+    valid: list[ExactPoint] = []
+    for point in candidates:
+        if point in valid or not all(
+            _point_on_circle(point, circle) for circle in circles
+        ):
+            continue
+        try:
+            for line in lines:
+                line_parameter(line, point)
+        except ValueError:
+            continue
+        valid.append(point)
+    if not valid:
+        raise ValueError(
+            "Incident target carriers have no supported common exact vertex."
+        )
+    source = tuple(Fraction.from_float(float(value)) for value in source_point)
+    ranked = sorted(
+        (sum(((point[i] - source[i]) ** 2 for i in range(3)), Fraction(0)), index)
+        for index, point in enumerate(valid)
+    )
+    if len(ranked) > 1 and ranked[0][0] == ranked[1][0]:
+        raise ValueError("Source vertex does not select a unique target root.")
+    return valid[ranked[0][1]]
+
+
+def _repair_circle_vertex_candidates(
+    circles: list[CircleCurve], lines: list[LineCurve], /
+) -> list[ExactPoint]:
+    """Enumerate isolated incident roots; a coincident circle pair adds none."""
+    candidates: list[ExactPoint] = []
+    for i, circle in enumerate(circles):
+        for other in circles[i + 1 :]:
+            try:
+                candidates.extend(circle_circle_points(circle, other))
+            except ValueError as error:
+                if "Coincident circle carriers" not in str(error):
+                    raise
+        for line in lines:
+            candidates.extend(circle_line_points(circle, line))
+    return candidates
+
+
+def _rebuild_repair_vertices(
+    geometry: BRepGeometry,
+    curves: tuple[AbstractCurve, ...],
+    incident: list[list[int]],
+    source_points: npt.NDArray[np.float64],
+    source_ranges: npt.NDArray[np.float64],
+    /,
+) -> _RepairVertexBank:
+    """Isolate and rank common carrier vertices using source hints only."""
     exact_points, vertex_roots, points = [], [], []
     for vertex, edges in enumerate(incident):
         if not edges:
             raise ValueError("Unreferenced source vertex is unsupported.")
-        circles = [curves[e] for e in edges if isinstance(curves[e], CircleCurve)]
-        lines = [curves[e] for e in edges if isinstance(curves[e], LineCurve)]
-        candidates = []
-        for i, circle in enumerate(circles):
-            for other in circles[i + 1 :]:
-                try:
-                    candidates.extend(circle_circle_points(circle, other))
-                except ValueError as error:
-                    if "Coincident circle carriers" not in str(error):
-                        raise
-            for line in lines:
-                candidates.extend(circle_line_points(circle, line))
+        circles = [curve for e in edges if isinstance(curve := curves[e], CircleCurve)]
+        lines = [curve for e in edges if isinstance(curve := curves[e], LineCurve)]
+        candidates = _repair_circle_vertex_candidates(circles, lines)
         if not candidates and circles:
-            # The completion policy explicitly replaces a rootless chart phase
-            # by its unique nearest native quarter-turn branch. This is not a
-            # claim that the rounded source phase or point was cardinal.
-            branches = []
-            for edge in edges:
-                circle = curves[edge]
-                if not isinstance(circle, CircleCurve):
-                    continue
-                center, first, second, radius = _circle_data(circle)
-                for endpoint, source_vertex in enumerate(geometry.edge_vertices[edge]):
-                    if source_vertex != vertex:
-                        continue
-                    phase = float(source_ranges[edge, endpoint])
-                    quarter = int(round(phase / (tau / 4)))
-                    _, lower_high = period_scalar_bounds(
-                        period_offset(Fraction(0), Fraction(2 * quarter - 1, 8))
-                    )
-                    upper_low, _ = period_scalar_bounds(
-                        period_offset(Fraction(0), Fraction(2 * quarter + 1, 8))
-                    )
-                    phase_exact = Fraction.from_float(phase)
-                    if (
-                        not Fraction.from_float(float(lower_high))
-                        < phase_exact
-                        < Fraction.from_float(float(upper_low))
-                    ):
-                        raise ValueError("Source phase has an ambiguous cardinal branch.")
-                    branch = quarter % 4
-                    c, s = ((1, 0), (0, 1), (-1, 0), (0, -1))[branch]
-                    branches.append(
-                        cast(
-                            ExactPoint,
-                            tuple(
-                                center[i] + radius * (c * first[i] + s * second[i])
-                                for i in range(3)
-                            ),
-                        )
-                    )
-            if not branches or any(point != branches[0] for point in branches[1:]):
-                raise ValueError(
-                    "Source occurrences do not select one cardinal target branch."
-                )
-            candidates.append(branches[0])
+            candidates.append(
+                _repair_cardinal_vertex(geometry, curves, source_ranges, vertex, edges)
+            )
         if not candidates and lines:
             for i, line in enumerate(lines):
                 for other in lines[i + 1 :]:
@@ -242,35 +272,19 @@ def target_topology(
                 endpoint = 0 if geometry.edge_vertices[edge][0] == vertex else 1
                 parameter = Fraction.from_float(float(source_ranges[edge, endpoint]))
                 candidates.append(
-                    tuple(
-                        x + parameter * d
-                        for x, d in zip(
-                            lines[0].origin_exact, lines[0].direction_exact, strict=True
-                        )
+                    cast(
+                        ExactPoint,
+                        tuple(
+                            x + parameter * d
+                            for x, d in zip(
+                                lines[0].origin_exact,
+                                lines[0].direction_exact,
+                                strict=True,
+                            )
+                        ),
                     )
                 )
-        valid = []
-        for point in candidates:
-            if point in valid or not all(_point_on_circle(point, c) for c in circles):
-                continue
-            try:
-                for line in lines:
-                    line_parameter(line, point)
-            except ValueError:
-                continue
-            valid.append(point)
-        if not valid:
-            raise ValueError(
-                "Incident target carriers have no supported common exact vertex."
-            )
-        source = tuple(Fraction.from_float(float(x)) for x in source_points[vertex])
-        ranked = sorted(
-            (sum(((p[i] - source[i]) ** 2 for i in range(3)), Fraction(0)), n)
-            for n, p in enumerate(valid)
-        )
-        if len(ranked) > 1 and ranked[0][0] == ranked[1][0]:
-            raise ValueError("Source vertex does not select a unique target root.")
-        point = valid[ranked[0][1]]
+        point = _choose_repair_vertex(candidates, circles, lines, source_points[vertex])
         binding = None
         if circles:
             edge = next(e for e in edges if curves[e] is circles[0])
@@ -280,11 +294,21 @@ def target_topology(
                 point,
                 _angle(circles[0], point, source_ranges[edge, endpoint]),
             )
-        exact_points.append(
-            point if all(isinstance(x, Fraction) for x in point) else None
-        )
+        exact_points.append(point)
         vertex_roots.append(binding)
         points.append(tuple(float(x) for x in point))
+    return exact_points, vertex_roots, points
+
+
+def _rebuild_repair_endpoint_ranges(
+    geometry: BRepGeometry,
+    curves: tuple[AbstractCurve, ...],
+    source_ranges: npt.NDArray[np.float64],
+    exact_points: list[ExactPoint],
+    vertex_roots: list[BRepVertexRoot | None],
+    /,
+) -> tuple[npt.NDArray[np.float64], list[RepairEndpointPair]]:
+    """Bind ordered endpoint parameters on each rebuilt physical edge."""
     ranges = np.empty_like(source_ranges)
     edge_roots = []
     for edge, (a, b) in enumerate(geometry.edge_vertices):
@@ -292,11 +316,7 @@ def target_topology(
         pair = []
         for end, vertex in enumerate((a, b)):
             binding = vertex_roots[vertex]
-            point = (
-                binding.primary.root.exact_point()
-                if binding is not None
-                else exact_points[vertex]
-            )
+            point = exact_points[vertex]
             if isinstance(curve, CircleCurve):
                 _, endpoint = conic_binding(
                     curve, point, _angle(curve, point, source_ranges[edge, end])
@@ -309,7 +329,10 @@ def target_topology(
                     None
                     if binding is None
                     else endpoint_on_carrier(
-                        binding.primary.root, curve, parameter_exact, point
+                        cast(BRepConicVertex, binding.primary).root,
+                        curve,
+                        parameter_exact,
+                        point,
                     )
                 )
             pair.append(endpoint)
@@ -333,6 +356,17 @@ def target_topology(
         ):
             raise ValueError("Rebuilt edge parameters are not strictly ordered.")
         edge_roots.append(cast(RepairEndpointPair, tuple(pair)))
+    return ranges, edge_roots
+
+
+def _bind_repair_coedge_roots(
+    geometry: BRepGeometry,
+    patches: tuple[AbstractSurfacePatch, ...],
+    pcurves: tuple[AbstractCurve, ...],
+    edge_roots: list[RepairEndpointPair],
+    /,
+) -> list[RepairEndpointPair]:
+    """Transfer each edge endpoint into the coedge's own chart gauge."""
     from ._boolean_core import PeriodicPCurve
 
     coedge_faces = {}
@@ -384,6 +418,17 @@ def target_topology(
             else:
                 pair.append(None)
         coedge_roots.append(cast(RepairEndpointPair, tuple(pair)))
+    return coedge_roots
+
+
+def _repair_face_boxes(
+    geometry: BRepGeometry,
+    pcurves: tuple[AbstractCurve, ...],
+    ranges: npt.NDArray[np.float64],
+    coedge_roots: list[RepairEndpointPair],
+    /,
+) -> npt.NDArray[np.float64]:
+    """Enclose rooted coedge ranges in source face/loop order."""
     bounds = []
     for loops in geometry.face_loops:
         boxes = []
@@ -407,12 +452,64 @@ def target_topology(
                 )
             )
         )
+    return np.asarray(bounds)
+
+
+def target_topology(
+    model: BRepModel,
+    curves: tuple[AbstractCurve, ...],
+    patches: tuple[AbstractSurfacePatch, ...],
+    pcurves: tuple[AbstractCurve, ...],
+    /,
+) -> TargetTopology:
+    """Rebuild target vertices, endpoint witnesses and chart bounds in source order.
+
+    Curves are indexed by source edge, patches by face and pcurves by coedge.
+    Coincident carriers do not isolate a vertex: another incident carrier or a
+    native cardinal endpoint is required. Ambiguous nearest choices are refused.
+    """
+    geometry = model.geometry
+    if (
+        geometry is None
+        or len(curves) != len(geometry.edge_vertices)
+        or len(patches) != len(geometry.face_loops)
+        or len(pcurves) != len(geometry.coedge_edges)
+    ):
+        raise ValueError("Target carrier tables do not match source topology.")
+    _incidence(geometry, patches)
+    if any(
+        not isinstance(curve, (CircleCurve, LineCurve)) or curve.ambient_dimension != 3
+        for curve in curves
+    ):
+        raise ValueError("Unsupported target edge carrier.")
+    incident = [[] for _ in geometry.vertex_points]
+    for edge, (a, b) in enumerate(geometry.edge_vertices):
+        if not (0 <= a < len(incident) and 0 <= b < len(incident)):
+            raise ValueError("Invalid source edge vertex.")
+        incident[a].append(edge)
+        if b != a:
+            incident[b].append(edge)
+    source_points = np.asarray(geometry.vertex_points, dtype=np.float64)
+    source_ranges = np.asarray(geometry.edge_ranges, dtype=np.float64)
+    exact_points, vertex_roots, points = _rebuild_repair_vertices(
+        geometry, curves, incident, source_points, source_ranges
+    )
+    ranges, edge_roots = _rebuild_repair_endpoint_ranges(
+        geometry, curves, source_ranges, exact_points, vertex_roots
+    )
+    coedge_roots = _bind_repair_coedge_roots(geometry, patches, pcurves, edge_roots)
+    bounds = _repair_face_boxes(geometry, pcurves, ranges, coedge_roots)
     return TargetTopology(
         np.asarray(points, dtype=np.float64),
-        tuple(exact_points),
+        tuple(
+            cast(tuple[Fraction, Fraction, Fraction], point)
+            if all(isinstance(value, Fraction) for value in point)
+            else None
+            for point in exact_points
+        ),
         tuple(vertex_roots),
         tuple(edge_roots),
         tuple(coedge_roots),
         ranges,
-        np.asarray(bounds),
+        bounds,
     )

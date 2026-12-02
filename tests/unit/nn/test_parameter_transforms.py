@@ -21,7 +21,7 @@ from phydrax.nn.parameters import (
 )
 
 
-def test_parameter_transforms_scenario_1() -> None:
+def test_scalar_parameter_transforms_are_strict_and_differentiable() -> None:
     raw = jnp.asarray([-3.0, 0.0, 2.0])
     positive = PositiveTransform(0.25)
     bounded = IntervalTransform(-2.0, 3.0)
@@ -33,6 +33,9 @@ def test_parameter_transforms_scenario_1() -> None:
     assert jnp.all((bounded_value > -2.0) & (bounded_value < 3.0))
     assert jnp.all(jnp.isfinite(jax.jacrev(positive)(raw)))
     assert jnp.all(jnp.isfinite(jax.jacrev(bounded)(raw)))
+
+
+def test_simplex_transform_is_strict_positive_and_identifiable() -> None:
     raw = jnp.asarray([[1.0, -2.0], [0.5, 0.25]])
     transform = SimplexTransform()
     value = jax.jit(transform)(raw)
@@ -41,6 +44,9 @@ def test_parameter_transforms_scenario_1() -> None:
     assert jnp.all(value > 0.0)
     assert jnp.allclose(jnp.sum(value, axis=-1), 1.0)
     assert jnp.all(jnp.isfinite(jax.jacrev(transform)(raw)))
+
+
+def test_matrix_projection_transforms_enforce_exact_structure() -> None:
     raw_matrix = jnp.asarray([[1.0, 2.0], [-3.0, 4.0]])
     symmetric = SymmetricTransform()(raw_matrix)
     skew = SkewSymmetricTransform()(raw_matrix)
@@ -48,6 +54,8 @@ def test_parameter_transforms_scenario_1() -> None:
     assert jnp.array_equal(skew, -skew.T)
     assert jnp.array_equal(jnp.diag(skew), jnp.zeros((2,)))
 
+
+def test_positive_definite_transform_uses_packed_coordinates() -> None:
     positive_raw = jnp.asarray([0.2, -0.4, 0.7, 0.3, -0.2, 0.1])
     positive = PositiveDefiniteTransform(1e-4)
     positive_matrix = jax.jit(positive)(positive_raw)
@@ -56,6 +64,8 @@ def test_parameter_transforms_scenario_1() -> None:
     assert jnp.min(jnp.linalg.eigvalsh(positive_matrix)) > 0.0
     assert jnp.all(jnp.isfinite(jax.jacrev(positive)(positive_raw)))
 
+
+def test_packed_skew_transform_uses_only_independent_coordinates() -> None:
     packed_raw = jnp.asarray([[1.0, -2.0, 3.0], [0.5, 0.25, -0.75]])
     packed = PackedSkewSymmetricTransform()
     packed_matrices = jax.jit(packed)(packed_raw)
@@ -70,6 +80,8 @@ def test_parameter_transforms_scenario_1() -> None:
     )
     assert jnp.all(jnp.isfinite(jax.jacrev(packed)(packed_raw)))
 
+
+def test_positive_semidefinite_transform_preserves_exact_zero_factor() -> None:
     semidefinite_raw = jnp.asarray([[0.0, 0.0, 0.0], [1.0, -2.0, 0.5]])
     semidefinite = PositiveSemidefiniteTransform()
     factors = jax.jit(semidefinite.factor)(semidefinite_raw)
@@ -80,6 +92,8 @@ def test_parameter_transforms_scenario_1() -> None:
     assert jnp.all(jnp.linalg.eigvalsh(semidefinite_matrices) >= -1e-12)
     assert jnp.all(jnp.isfinite(jax.jacrev(semidefinite)(semidefinite_raw)))
 
+
+def test_stability_transforms_enforce_continuous_and_discrete_stability() -> None:
     stability_raw = (
         jnp.asarray([[0.1, 1.2], [-0.3, 0.7]]),
         jnp.asarray([0.2, -0.1, 0.4]),
@@ -89,6 +103,8 @@ def test_parameter_transforms_scenario_1() -> None:
     discrete = SchurStableTransform(minimum_damping=1e-3, step=0.25)(stability_raw)
     assert jnp.max(jnp.abs(jnp.linalg.eigvals(discrete))) < 1.0
 
+
+def test_stiefel_transform_returns_orthonormal_columns() -> None:
     stiefel = StiefelTransform()(
         jnp.asarray([[1.0, 2.0], [0.5, -1.0], [2.5, 0.25], [-0.3, 0.8]])
     )
@@ -96,7 +112,7 @@ def test_parameter_transforms_scenario_1() -> None:
     assert jnp.allclose(stiefel.T @ stiefel, jnp.eye(2), atol=1e-12, rtol=1e-12)
 
 
-def test_parameter_transforms_scenario_2() -> None:
+def test_transformed_parameter_exposes_only_raw_coordinates_as_arrays() -> None:
     parameter = TransformedParameter(
         jnp.asarray([-1.0, 0.5]),
         PositiveTransform(0.1),
@@ -106,6 +122,8 @@ def test_parameter_transforms_scenario_2() -> None:
     assert len(leaves) == 1
     assert leaves[0] is parameter.raw
 
+
+def test_linear_applies_parameter_transforms_to_effective_weights() -> None:
     positive_layer = Linear(
         in_size=2,
         out_size=1,
@@ -141,6 +159,8 @@ def test_parameter_transforms_scenario_2() -> None:
     )
     assert stiefel_layer(jnp.ones(2)).shape == (3,)
 
+
+def test_linear_rejects_incompatible_weight_parameterizations() -> None:
     with pytest.raises(ValueError, match="shape-preserving"):
         Linear(
             in_size=2,
@@ -157,6 +177,9 @@ def test_parameter_transforms_scenario_2() -> None:
             weight_transform=PositiveTransform(),
             key=jr.key(2),
         )
+
+
+def test_transforms_reject_invalid_coordinate_shapes() -> None:
     with pytest.raises(ValueError, match="packed-triangle"):
         PositiveDefiniteTransform()(jnp.ones((4,)))
     with pytest.raises(ValueError, match="strict-triangle"):

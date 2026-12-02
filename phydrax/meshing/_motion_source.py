@@ -31,7 +31,11 @@ from ._association import (
     GeometryAssociationProvenance,
     GeometrySourceEntityRole,
 )
-from ._certification_inputs import MeshCertificationInputs, validate_fidelity_witnesses
+from ._certification_inputs import (
+    MeshCertificationInputs,
+    ScopedFidelityInput,
+    validate_fidelity_witnesses,
+)
 from ._controls import ProtectedFeature
 from ._plc_planar_support import planar_region_domain
 from ._scope import MeshingEntityKind, MeshingScope
@@ -263,85 +267,21 @@ def _rounding_bound(points: np.ndarray, shift: np.ndarray, /) -> float:
     return result
 
 
-def renew_planar_motion_source(
-    source: CellMeshingResult,
+type _PlanarMotionOccurrenceMap = dict[
+    tuple[str, tuple[str, ...]], tuple[str, tuple[str, ...]]
+]
+
+
+def _renew_scoped_planar_motion_fidelity(
+    original: MeshCertificationInputs,
+    transition: NativePlanarMotionSource,
+    successor: NativePlanarSource,
+    mapping: _PlanarMotionOccurrenceMap,
     mesh: CellMesh,
     geometry: CellGeometrySpec,
-    transition: NativePlanarMotionSource,
     /,
-) -> tuple[
-    MeshCertificationInputs,
-    tuple[ValidatedSourceFidelityWitness, ...],
-    tuple[GeometryAssociation, ...],
-]:
-    """Rebind retained planar claims after authenticating the coordinate square."""
-    report = source.certification
-    if report is None:
-        raise ValueError(
-            "Source-authorized motion requires retained source certification."
-        )
-    report.require_current(source.mesh, source.geometry)
-    original = report.inputs
-    NativePlanarMotionSource.from_stored_fields(transition)
-    old, successor = transition.source, transition.successor
-    if (
-        not isinstance(original.feature_source, NativePlanarSource)
-        or original.feature_source.binding_id != old.binding_id
-    ):
-        raise ValueError(
-            "Motion source transition does not bind the retained authored source."
-        )
-    if (
-        original.source_id != old.source_id
-        or original.source_revision != old.source_revision
-    ):
-        raise ValueError("Motion source transition binds a stale source revision.")
-    if not np.array_equal(
-        np.asarray(mesh.coordinates),
-        np.asarray(source.mesh.coordinates) + transition.translation,
-    ):
-        raise ValueError(
-            "Motion coordinates do not commute with the declared source translation."
-        )
-    if (
-        original.domain is None
-        or original.domain.domain_id != planar_region_domain(old).domain_id
-    ):
-        raise ValueError("Retained coverage domain is not the authored planar source.")
-    if source.surface_source is not None or source.region_boundary_evidence:
-        raise ValueError(
-            "Planar translation cannot transport additional surface or region-boundary authority."
-        )
-    if (
-        original.source is not None
-        or original.fidelity_witness is not None
-        or original.source_coverage_witness is not None
-    ):
-        raise ValueError(
-            "This planar motion route cannot transport the retained source witness."
-        )
-    mapping = _key_map(transition)
-    features = []
-    for feature in original.protected_features or ():
-        scope = feature.scope
-        if scope.entity_kind is not MeshingEntityKind.GEOMETRY or scope.side_records:
-            raise ValueError("Planar motion requires unsided authored geometry scopes.")
-        new_scope = MeshingScope(
-            successor.source_id,
-            successor.source_revision,
-            scope.entity_kind,
-            scope.entity_dimension,
-            successor.scope_entity_set_id(scope.entity_dimension),
-            np.asarray(scope.entity_ids),
-        )
-        features.append(
-            ProtectedFeature(
-                new_scope,
-                feature.feature_kind,
-                maximum_deviation=feature.maximum_deviation,
-                hard=feature.hard,
-            )
-        )
+) -> list[ScopedFidelityInput]:
+    """Transport exact occurrence-qualified point and curve-chart records through the authored source motion."""
     scoped = []
     for query, witness, tolerance in original.scoped_fidelity:
         if not isinstance(query, ParametricCurveBoundarySource) or not isinstance(
@@ -420,22 +360,18 @@ def renew_planar_motion_source(
                 "Planar motion requires point or curve-chart fidelity witnesses."
             )
         scoped.append((new_query, new_witness, tolerance))
-    validated = validate_fidelity_witnesses(mesh, geometry, None, None, tuple(scoped))
-    inputs = MeshCertificationInputs(
-        mesh,
-        geometry,
-        original.schedule,
-        source_id=successor.source_id,
-        source_revision=successor.source_revision,
-        domain=planar_region_domain(successor),
-        cell_regions=original.cell_regions,
-        maximum_normal_deviation=original.maximum_normal_deviation,
-        junction_vertices=original.junction_vertices,
-        protected_features=tuple(features),
-        scoped_fidelity=tuple(scoped),
-        feature_source=successor,
-        validated=validated,
-    )
+    return scoped
+
+
+def _renew_planar_motion_associations(
+    source: CellMeshingResult,
+    transition: NativePlanarMotionSource,
+    old: NativePlanarSource,
+    successor: NativePlanarSource,
+    mapping: _PlanarMotionOccurrenceMap,
+    /,
+) -> tuple[GeometryAssociation, ...]:
+    """Renew only source-owned association identities and outward-bound translation rounding."""
     source_points = old._curve_source_arrays()[0]
     rounding = _rounding_bound(
         np.asarray(source.mesh.coordinates), transition.translation
@@ -520,4 +456,108 @@ def renew_planar_motion_source(
                 provenance=GeometryAssociationProvenance.LINEAGE,
             )
         )
-    return inputs, validated, tuple(associations)
+    return tuple(associations)
+
+
+def renew_planar_motion_source(
+    source: CellMeshingResult,
+    mesh: CellMesh,
+    geometry: CellGeometrySpec,
+    transition: NativePlanarMotionSource,
+    /,
+) -> tuple[
+    MeshCertificationInputs,
+    tuple[ValidatedSourceFidelityWitness, ...],
+    tuple[GeometryAssociation, ...],
+]:
+    """Rebind retained planar claims after authenticating the coordinate square."""
+    report = source.certification
+    if report is None:
+        raise ValueError(
+            "Source-authorized motion requires retained source certification."
+        )
+    report.require_current(source.mesh, source.geometry)
+    original = report.inputs
+    NativePlanarMotionSource.from_stored_fields(transition)
+    old, successor = transition.source, transition.successor
+    if (
+        not isinstance(original.feature_source, NativePlanarSource)
+        or original.feature_source.binding_id != old.binding_id
+    ):
+        raise ValueError(
+            "Motion source transition does not bind the retained authored source."
+        )
+    if (
+        original.source_id != old.source_id
+        or original.source_revision != old.source_revision
+    ):
+        raise ValueError("Motion source transition binds a stale source revision.")
+    if not np.array_equal(
+        np.asarray(mesh.coordinates),
+        np.asarray(source.mesh.coordinates) + transition.translation,
+    ):
+        raise ValueError(
+            "Motion coordinates do not commute with the declared source translation."
+        )
+    if (
+        original.domain is None
+        or original.domain.domain_id != planar_region_domain(old).domain_id
+    ):
+        raise ValueError("Retained coverage domain is not the authored planar source.")
+    if source.surface_source is not None or source.region_boundary_evidence:
+        raise ValueError(
+            "Planar translation cannot transport additional surface or region-boundary authority."
+        )
+    if (
+        original.source is not None
+        or original.fidelity_witness is not None
+        or original.source_coverage_witness is not None
+    ):
+        raise ValueError(
+            "This planar motion route cannot transport the retained source witness."
+        )
+    mapping = _key_map(transition)
+    features = []
+    for feature in original.protected_features or ():
+        scope = feature.scope
+        if scope.entity_kind is not MeshingEntityKind.GEOMETRY or scope.side_records:
+            raise ValueError("Planar motion requires unsided authored geometry scopes.")
+        new_scope = MeshingScope(
+            successor.source_id,
+            successor.source_revision,
+            scope.entity_kind,
+            scope.entity_dimension,
+            successor.scope_entity_set_id(scope.entity_dimension),
+            np.asarray(scope.entity_ids),
+        )
+        features.append(
+            ProtectedFeature(
+                new_scope,
+                feature.feature_kind,
+                maximum_deviation=feature.maximum_deviation,
+                hard=feature.hard,
+            )
+        )
+    scoped = _renew_scoped_planar_motion_fidelity(
+        original, transition, successor, mapping, mesh, geometry
+    )
+    validated = validate_fidelity_witnesses(mesh, geometry, None, None, tuple(scoped))
+    inputs = MeshCertificationInputs(
+        mesh,
+        geometry,
+        original.schedule,
+        source_id=successor.source_id,
+        source_revision=successor.source_revision,
+        domain=planar_region_domain(successor),
+        cell_regions=original.cell_regions,
+        maximum_normal_deviation=original.maximum_normal_deviation,
+        junction_vertices=original.junction_vertices,
+        protected_features=tuple(features),
+        scoped_fidelity=tuple(scoped),
+        feature_source=successor,
+        validated=validated,
+    )
+    associations = _renew_planar_motion_associations(
+        source, transition, old, successor, mapping
+    )
+    return inputs, validated, associations

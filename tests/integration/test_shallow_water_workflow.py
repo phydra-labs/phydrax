@@ -47,7 +47,7 @@ def _periodic_compiled(
     )
 
 
-def test_shallow_water_workflow_scenario_1() -> None:
+def test_two_dimensional_dry_lake_is_stationary() -> None:
     x = (jnp.arange(10) + 0.5) / 10
     y = (jnp.arange(8) + 0.5) / 8
     xx, yy = jnp.meshgrid(x, y, indexing="ij")
@@ -63,6 +63,9 @@ def test_shallow_water_workflow_scenario_1() -> None:
     residual = compiled(0.0, state)
 
     np.testing.assert_allclose(residual, 0.0, atol=5e-12)
+
+
+def test_linearization_jvp_vjp_duality_away_from_dry_switches() -> None:
     count = 16
     bed = jnp.zeros((count,))
     compiled = _periodic_compiled((count,), bed, phx.discretization.MUSCLReconstruction())
@@ -99,6 +102,9 @@ def test_shallow_water_workflow_scenario_1() -> None:
         rtol=2e-10,
         atol=2e-10,
     )
+
+
+def test_coriolis_runtime_preserves_mass_and_converges_inertial_rotation() -> None:
     shape = (6, 6)
     bed = jnp.zeros(shape)
     source = phx.equations.ShallowWaterCoriolisSource(0.5)

@@ -9,7 +9,7 @@ import pytest
 import phydrax as phx
 
 
-def test_series_scenario_1() -> None:
+def test_support_preserves_shared_coordinates_and_disconnected_restarts() -> None:
     shared = phx.series.SeriesSupport(
         jnp.asarray([0.0, 1.0, 2.0]),
         node_valid=jnp.asarray([[True, True, True], [True, True, False]]),
@@ -41,6 +41,9 @@ def test_series_scenario_1() -> None:
             coordinate_id="invalid-time",
         )
         jax.block_until_ready(invalid.edge_valid)
+
+
+def test_sampled_series_supports_pytrees_component_masks_and_edge_values() -> None:
     support = phx.series.SeriesSupport(
         jnp.asarray([0.0, 1.0, 2.0]),
         coordinate_name="parameter",
@@ -70,6 +73,9 @@ def test_series_scenario_1() -> None:
     )
     assert edge.sample_shape == (2,)
     np.testing.assert_allclose(edge.values_for(0), [[2.0], [4.0]])
+
+
+def test_pair_view_is_lazy_and_never_crosses_disconnected_edges() -> None:
     support = phx.series.SeriesSupport(
         jnp.asarray([0.0, 1.0, 2.0, 0.0, 1.0]),
         edge_valid=jnp.asarray([True, True, False, True]),

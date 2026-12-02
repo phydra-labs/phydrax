@@ -117,6 +117,59 @@ class _PreparedBatchedTauSolve(StrictModule, NonTrainableState):
         return self.column_scale[..., None] * solution, failed
 
 
+def _recover_channel_modal_pressure(
+    self: PreparedUltrasphericalChannel,
+    dtype: np.dtype,
+    derivative_v: Array,
+    wave_square: Array,
+    safe_wave_square: Array,
+    horizontal_divergence_rhs: Array,
+    modal_rhs: Array,
+    velocity_v: Array,
+    count: int,
+    /,
+) -> tuple[Array, Array]:
+    second_derivative_v = ein.contract(
+        "ij,bj->bi",
+        self.modal_derivative.astype(dtype),
+        derivative_v,
+        backend="jax",
+    )
+    third_derivative_v = ein.contract(
+        "ij,bj->bi",
+        self.modal_derivative.astype(dtype),
+        second_derivative_v,
+        backend="jax",
+    )
+    helmholtz_derivative_v = (
+        self.shift.astype(dtype) + self.viscosity.astype(dtype) * wave_square[:, None]
+    ) * derivative_v - self.viscosity.astype(dtype) * third_derivative_v
+    pressure = (
+        -(horizontal_divergence_rhs + helmholtz_derivative_v) / safe_wave_square[:, None]
+    )
+    zero_pressure_rhs_chebyshev = (
+        modal_rhs[self.zero_mode_index, :, 1]
+        - self.shift.astype(dtype) * velocity_v[self.zero_mode_index]
+        + self.viscosity.astype(dtype) * second_derivative_v[self.zero_mode_index]
+    )
+    converted_pressure_rhs = ein.contract(
+        "ij,j->i",
+        self.chebyshev_to_c1.astype(dtype),
+        zero_pressure_rhs_chebyshev,
+        backend="jax",
+    )
+    pressure_rhs = jnp.zeros((1, count, 1), dtype=dtype)
+    pressure_rhs = pressure_rhs.at[0, : count - 1, 0].set(
+        converted_pressure_rhs[: count - 1]
+    )
+    reordered_pressure, pressure_failed = self.pressure_recovery.solve(pressure_rhs)
+    zero_pressure = jnp.concatenate(
+        (reordered_pressure[0, -1:, 0], reordered_pressure[0, :-1, 0])
+    )
+    pressure = pressure.at[self.zero_mode_index].set(zero_pressure)
+    return pressure, pressure_failed
+
+
 class PreparedUltrasphericalChannel(StrictModule, NonTrainableState):
     """Pressure-eliminated channel solve retaining primitive public fields."""
 
@@ -317,45 +370,17 @@ class PreparedUltrasphericalChannel(StrictModule, NonTrainableState):
         velocity_w = velocity_w.at[self.zero_mode_index].set(zero_w)
         velocity = jnp.stack((velocity_u, velocity_v, velocity_w), axis=-1)
 
-        second_derivative_v = ein.contract(
-            "ij,bj->bi",
-            self.modal_derivative.astype(dtype),
+        pressure, pressure_failed = _recover_channel_modal_pressure(
+            self,
+            dtype,
             derivative_v,
-            backend="jax",
+            wave_square,
+            safe_wave_square,
+            horizontal_divergence_rhs,
+            modal_rhs,
+            velocity_v,
+            count,
         )
-        third_derivative_v = ein.contract(
-            "ij,bj->bi",
-            self.modal_derivative.astype(dtype),
-            second_derivative_v,
-            backend="jax",
-        )
-        helmholtz_derivative_v = (
-            self.shift.astype(dtype) + self.viscosity.astype(dtype) * wave_square[:, None]
-        ) * derivative_v - self.viscosity.astype(dtype) * third_derivative_v
-        pressure = (
-            -(horizontal_divergence_rhs + helmholtz_derivative_v)
-            / safe_wave_square[:, None]
-        )
-        zero_pressure_rhs_chebyshev = (
-            modal_rhs[self.zero_mode_index, :, 1]
-            - self.shift.astype(dtype) * velocity_v[self.zero_mode_index]
-            + self.viscosity.astype(dtype) * second_derivative_v[self.zero_mode_index]
-        )
-        converted_pressure_rhs = ein.contract(
-            "ij,j->i",
-            self.chebyshev_to_c1.astype(dtype),
-            zero_pressure_rhs_chebyshev,
-            backend="jax",
-        )
-        pressure_rhs = jnp.zeros((1, count, 1), dtype=dtype)
-        pressure_rhs = pressure_rhs.at[0, : count - 1, 0].set(
-            converted_pressure_rhs[: count - 1]
-        )
-        reordered_pressure, pressure_failed = self.pressure_recovery.solve(pressure_rhs)
-        zero_pressure = jnp.concatenate(
-            (reordered_pressure[0, -1:, 0], reordered_pressure[0, :-1, 0])
-        )
-        pressure = pressure.at[self.zero_mode_index].set(zero_pressure)
 
         derivative_velocity = ein.contract(
             "ij,bjc->bic",
@@ -633,6 +658,36 @@ def _prepare_batched_tau_solve(
     )
 
 
+def _prepare_channel_pressure_recovery(
+    plan: ChannelStokesPlan,
+    count: int,
+    wall_scale: float,
+    complex_dtype: np.dtype,
+    quadrature_weights: Array,
+    synthesis_host: np.ndarray,
+    /,
+) -> tuple[_PreparedBatchedTauSolve, np.ndarray]:
+    pressure_diagonal = np.concatenate(
+        (wall_scale * np.arange(1, count, dtype=np.float64), np.ones((1,)))
+    )
+    pressure_bands = pressure_diagonal.reshape((1, 1, count)).astype(complex_dtype)
+    pressure_gauge = np.asarray(quadrature_weights) @ synthesis_host
+    pressure_permutation = np.concatenate(
+        (np.arange(1, count), np.zeros((1,), dtype=np.int64))
+    )
+    pressure_desired = pressure_gauge[pressure_permutation][None, None, :].astype(
+        complex_dtype
+    )
+    pressure_recovery = _prepare_batched_tau_solve(
+        pressure_bands,
+        pressure_desired,
+        count - 1,
+        upper_bandwidth=0,
+        residual_tolerance=plan.constraint_tolerance,
+    )
+    return pressure_recovery, pressure_permutation
+
+
 def prepare_ultraspherical_channel(
     plan: ChannelStokesPlan,
     shift: Array,
@@ -793,23 +848,8 @@ def prepare_ultraspherical_channel(
         residual_tolerance=plan.constraint_tolerance,
     )
 
-    pressure_diagonal = np.concatenate(
-        (wall_scale * np.arange(1, count, dtype=np.float64), np.ones((1,)))
-    )
-    pressure_bands = pressure_diagonal.reshape((1, 1, count)).astype(complex_dtype)
-    pressure_gauge = np.asarray(quadrature_weights) @ synthesis_host
-    pressure_permutation = np.concatenate(
-        (np.arange(1, count), np.zeros((1,), dtype=np.int64))
-    )
-    pressure_desired = pressure_gauge[pressure_permutation][None, None, :].astype(
-        complex_dtype
-    )
-    pressure_recovery = _prepare_batched_tau_solve(
-        pressure_bands,
-        pressure_desired,
-        count - 1,
-        upper_bandwidth=0,
-        residual_tolerance=plan.constraint_tolerance,
+    pressure_recovery, pressure_permutation = _prepare_channel_pressure_recovery(
+        plan, count, wall_scale, complex_dtype, quadrature_weights, synthesis_host
     )
 
     horizontal_scale = jnp.sqrt(

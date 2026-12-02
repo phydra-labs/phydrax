@@ -2242,7 +2242,9 @@ def _propose_mapped_physical_improvement(
             radius_edge_bound=schedule.radius_edge_bound,
             min_dihedral_degrees=schedule.minimum_dihedral_degrees,
             minimum_relative_determinant=schedule.minimum_relative_determinant,
+            max_ring_workspace_bytes=schedule.max_ring_workspace_bytes,
         )
+        run.require_ring_budget()
         if run.edit_status is not TetMeshEditStatus.APPLIED or run.status not in (
             MeshcoreStatus.OK,
             MeshcoreStatus.UNRESOLVED,

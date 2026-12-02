@@ -562,6 +562,75 @@ def _periodic_image_overlap(
     return routes, "gap" if uncovered else "covered", uncovered
 
 
+def _serve_request_lattice_translation(
+    point: np.ndarray | None,
+    images: np.ndarray | None,
+    cell_corners: np.ndarray,
+    request_row: int,
+    cell_id: int,
+    block_name: str,
+    block_locations: dict[str, tuple[np.ndarray, dict[int, list[CellInverseRefusal]]]],
+    local_rows_tuple: tuple[int, ...],
+    start: int,
+    stop: int,
+    /,
+) -> np.ndarray:
+    """Preserve typed inverse refusals and pick the first certified donor lattice image."""
+    if point is None or images is None:
+        # Frontier requests carry no requester point; overlap is evaluated
+        # over every lattice image, so the owner's own lift suffices.
+        translation = np.zeros((cell_corners.shape[1],), dtype=np.float64)
+    else:
+        candidate_cells, refusals_by_point = block_locations[block_name]
+        local_row_set = set(local_rows_tuple)
+        request_refusals = [
+            refusal
+            for image_row in range(start, stop)
+            for refusal in refusals_by_point.get(image_row, ())
+            if refusal.cell in local_row_set
+        ]
+        if request_refusals or not bool(np.all(np.isfinite(images))):
+            # Every lattice image is one query of this request row.
+            raise CellLocationRefusalError(
+                f"Donor cell {cell_id} of block {block_name!r} has an undecided "
+                "inverse map at its requester's point; refusal points index "
+                "this owner's donor-cell requests and cells the block's local "
+                "cells.",
+                tuple(
+                    sorted(
+                        (
+                            CellInverseRefusal(
+                                request_row,
+                                refusal.cell,
+                                refusal.reason,
+                                refusal.lower,
+                                refusal.upper,
+                                refusal.witness,
+                            )
+                            for refusal in request_refusals
+                        ),
+                        key=lambda refusal: (refusal.point, refusal.cell),
+                    )
+                ),
+            )
+        request_candidates = candidate_cells[start:stop]
+        if len(local_rows_tuple) == 1:
+            found = np.flatnonzero(
+                np.any(request_candidates == local_rows_tuple[0], axis=1)
+            )
+        else:
+            found = np.flatnonzero(
+                np.any(np.isin(request_candidates, local_rows_tuple), axis=1)
+            )
+        if found.size == 0:
+            raise ValueError(
+                "A requested donor cell does not contain its requester's point in "
+                "any lattice image."
+            )
+        translation = images[int(found[0])] - point[0]
+    return translation
+
+
 def _serve_requests(
     donor_view: OwnerLocalCellGeometry,
     donor_status: Mapping[int, int],
@@ -710,58 +779,18 @@ def _serve_requests(
         start,
         stop,
     ) in prepared_requests:
-        if point is None or images is None:
-            # Frontier requests carry no requester point; overlap is evaluated
-            # over every lattice image, so the owner's own lift suffices.
-            translation = np.zeros((cell_corners.shape[1],), dtype=np.float64)
-        else:
-            candidate_cells, refusals_by_point = block_locations[block_name]
-            local_row_set = set(local_rows_tuple)
-            request_refusals = [
-                refusal
-                for image_row in range(start, stop)
-                for refusal in refusals_by_point.get(image_row, ())
-                if refusal.cell in local_row_set
-            ]
-            if request_refusals or not bool(np.all(np.isfinite(images))):
-                # Every lattice image is one query of this request row.
-                raise CellLocationRefusalError(
-                    f"Donor cell {cell_id} of block {block_name!r} has an undecided "
-                    "inverse map at its requester's point; refusal points index "
-                    "this owner's donor-cell requests and cells the block's local "
-                    "cells.",
-                    tuple(
-                        sorted(
-                            (
-                                CellInverseRefusal(
-                                    request_row,
-                                    refusal.cell,
-                                    refusal.reason,
-                                    refusal.lower,
-                                    refusal.upper,
-                                    refusal.witness,
-                                )
-                                for refusal in request_refusals
-                            ),
-                            key=lambda refusal: (refusal.point, refusal.cell),
-                        )
-                    ),
-                )
-            request_candidates = candidate_cells[start:stop]
-            if len(local_rows_tuple) == 1:
-                found = np.flatnonzero(
-                    np.any(request_candidates == local_rows_tuple[0], axis=1)
-                )
-            else:
-                found = np.flatnonzero(
-                    np.any(np.isin(request_candidates, local_rows_tuple), axis=1)
-                )
-            if found.size == 0:
-                raise ValueError(
-                    "A requested donor cell does not contain its requester's point in "
-                    "any lattice image."
-                )
-            translation = images[int(found[0])] - point[0]
+        translation = _serve_request_lattice_translation(
+            point,
+            images,
+            cell_corners,
+            request_row,
+            cell_id,
+            block_name,
+            block_locations,
+            local_rows_tuple,
+            start,
+            stop,
+        )
         shift = (
             []
             if frame is None
@@ -811,34 +840,17 @@ def _serve_requests(
     return replies
 
 
-def prepare_owner_local_finite_volume_overset(
+def _admit_owner_local_fv_views(
     connectivity: OversetConnectivity,
     views: Mapping[str, OwnerLocalCellGeometry],
     donor_name: str,
     receptor_name: str,
     execution_group: ExecutionGroup,
+    rank: int,
+    axis_name: str,
     /,
-    *,
-    component_names: Sequence[str],
-    field_name: str = "state",
-    axis_name: str = "owner_local_fv_overset",
-) -> OwnerLocalFiniteVolumeOverset:
-    """Prepare one owner-local conservative FV overset coupling.
-
-    Donor and receptor parts are compiled as one composite local layout. Each
-    rank's owned fringe receptor cells must be covered by donor cells resident
-    in that layout; missing coverage is closed collectively by fetching the
-    native donor winners of the fringe receptor points from their owners, placed
-    in this rank's lattice image, and then their face-neighbor rings, until the
-    local common refinement covers every fringe cell. Expansion stops with a
-    collective refusal only when a round can add no donor cell.
-    """
-    if not isinstance(connectivity, OversetConnectivity):
-        raise TypeError("connectivity must be OversetConnectivity.")
-    if not isinstance(execution_group, ExecutionGroup):
-        raise TypeError("execution_group must be ExecutionGroup.")
-    members = execution_group.spec.process_indices
-    rank = members.index(jax.process_index())
+) -> tuple[OwnerLocalCellGeometry, OwnerLocalCellGeometry]:
+    """Collectively require the exact rank-local views that supplied blanking."""
     local_view_error: str | None = None
     local_view_type_error: TypeError | None = None
     donor_view: OwnerLocalCellGeometry | None = None
@@ -914,39 +926,21 @@ def prepare_owner_local_finite_volume_overset(
         raise
     if donor_view is None or receptor_view is None:
         raise ValueError("Owner-local FV overset views failed collective validation.")
-    spec_by_name = {spec.part_name: spec for spec in connectivity.specs}
-    donor_spec, receptor_spec = spec_by_name[donor_name], spec_by_name[receptor_name]
+    return donor_view, receptor_view
 
-    def statuses(name: str, /) -> dict[int, int]:
-        blanking = connectivity.blanking_of(name)
-        return {
-            int(identifier): int(status)
-            for identifier, status in zip(
-                np.asarray(blanking.cell_ids, dtype=np.int64).tolist(),
-                np.asarray(blanking.cell_status, dtype=np.int32).tolist(),
-                strict=True,
-            )
-        }
 
-    donor_status = statuses(donor_name)
-    receptor_status = statuses(receptor_name)
-    receptor_cells = np.asarray(receptor_view.cell_ids, dtype=np.int64)
-    receptor_owned = np.asarray(receptor_view.owned, dtype=np.bool_)
-    fringe_ids = np.asarray(
-        sorted(
-            int(identifier)
-            for identifier, owned in zip(
-                receptor_cells.tolist(), receptor_owned.tolist(), strict=True
-            )
-            if owned and receptor_status[int(identifier)] == int(OversetCellStatus.FRINGE)
-        ),
-        dtype=np.int64,
-    )
-    donor_corners = _cell_corners(donor_view)
-    donor_resident = set(np.asarray(donor_view.cell_ids, dtype=np.int64).tolist())
-    receptor_mesh = receptor_view.reconstruct_local_geometry()[0]
-
-    # Native winners of fringe receptor points seed the donor halo expansion.
+def _seed_donor_halo_from_winners(
+    connectivity: OversetConnectivity,
+    donor_name: str,
+    receptor_name: str,
+    donor_spec: OversetPartSpec,
+    receptor_spec: OversetPartSpec,
+    donor_resident: set[int],
+    fringe_ids: np.ndarray,
+    receptor_mesh: CellMesh | None,
+    /,
+) -> tuple[dict[int, tuple[int | None, np.ndarray | None]], int]:
+    """Seed remote cells from native donor winners of owned fringe vertices."""
     evidence = connectivity.receptors_of(receptor_name)
     donor_index = connectivity.part_index(donor_name)
     winners = {
@@ -989,7 +983,133 @@ def prepare_owner_local_finite_volume_overset(
                             )[0],
                         ),
                     )
+    return pending, len(winners)
 
+
+def _exchange_donor_halo_round(
+    donor_view: OwnerLocalCellGeometry,
+    donor_status: dict[int, int],
+    donor_corners: dict[int, tuple[str, np.ndarray]],
+    requests: dict[int, tuple[int | None, np.ndarray | None]],
+    donor_resident: set[int],
+    ghost_rows: dict[int, dict[str, Any]],
+    probed: dict[int, list[dict[str, Any]]],
+    members: tuple[int, ...],
+    rank: int,
+    execution_group: ExecutionGroup,
+    axis_name: str,
+    expansion_round: int,
+    /,
+) -> None:
+    """Resolve and exchange the round's remote requests, retaining typed refusals."""
+    request_ids = np.asarray(sorted(requests), dtype=np.int64)
+    unknown = np.asarray(
+        [
+            identifier
+            for identifier in request_ids.tolist()
+            if requests[identifier][0] is None
+        ],
+        dtype=np.int64,
+    )
+    resolved = donor_view.resolve_owner_ranks(
+        unknown,
+        execution_group,
+        directory_kind="mesh-cells",
+        axis_name=f"{axis_name}_owners_{expansion_round}",
+    )
+    owner_by_id = {
+        int(identifier): int(owner)
+        for identifier, owner in zip(
+            unknown.tolist(), np.asarray(resolved).tolist(), strict=True
+        )
+    }
+    outgoing: list[list[dict[str, Any]]] = [[] for _ in members]
+    for identifier in request_ids.tolist():
+        known_owner, point = requests[identifier]
+        owner = owner_by_id[identifier] if known_owner is None else known_owner
+        if owner == rank:
+            raise ValueError("A non-resident donor cell is owned by its requester.")
+        outgoing[owner].append(
+            {"cell": identifier, "point": None if point is None else _bits(point)}
+        )
+    incoming = _owner_exchange_message_banks(
+        tuple(_encode_rows(rows) for rows in outgoing),
+        rank,
+        execution_group,
+        f"{axis_name}_requests_{expansion_round}",
+    )
+    local_error = None
+    local_refusal: CellLocationRefusalError | None = None
+    replies_by_requester: list[list[dict[str, Any]]] = [[] for _ in members]
+    try:
+        for requester, bank in incoming.items():
+            try:
+                replies_by_requester[requester] = _serve_requests(
+                    donor_view,
+                    donor_status,
+                    donor_corners,
+                    _decode_rows(bank),
+                    rank,
+                )
+            except CellLocationRefusalError as refusal:
+                raise CellLocationRefusalError(
+                    f"Requests from owner {requester}: {refusal}",
+                    refusal.inverse_refusals,
+                ) from refusal
+    except CellLocationRefusalError as refusal:
+        local_refusal = refusal
+        local_error = f"{type(refusal).__name__}: {refusal}"
+    except Exception as error:
+        local_error = f"{type(error).__name__}: {error}"
+    try:
+        _owner_group_fail_with_reasons(
+            local_error, execution_group, f"{axis_name}_serve_{expansion_round}"
+        )
+    except ValueError as failure:
+        # Every owner refuses; the owner holding the undecided inverse
+        # maps keeps their typed evidence.
+        if local_refusal is None:
+            raise
+        raise CellLocationRefusalError(
+            str(failure), local_refusal.inverse_refusals
+        ) from local_refusal
+    returned = _owner_exchange_message_banks(
+        tuple(_encode_rows(rows) for rows in replies_by_requester),
+        rank,
+        execution_group,
+        f"{axis_name}_replies_{expansion_round}",
+    )
+    for bank in returned.values():
+        for reply in _decode_rows(bank):
+            identifier = int(reply["cell"])
+            if identifier in donor_resident:
+                probed[identifier] = list(reply["neighbors"])
+                continue
+            previous = ghost_rows.get(identifier)
+            if previous is not None and previous["translation"] != reply["translation"]:
+                raise ValueError("One donor cell is required under two lattice images.")
+            ghost_rows[identifier] = reply
+
+
+def _expand_fv_donor_overlap(
+    donor_view: OwnerLocalCellGeometry,
+    receptor_view: OwnerLocalCellGeometry,
+    donor_spec: OversetPartSpec,
+    receptor_spec: OversetPartSpec,
+    donor_status: dict[int, int],
+    donor_corners: dict[int, tuple[str, np.ndarray]],
+    donor_resident: set[int],
+    donor_name: str,
+    fringe_ids: np.ndarray,
+    pending: dict[int, tuple[int | None, np.ndarray | None]],
+    winner_count: int,
+    members: tuple[int, ...],
+    rank: int,
+    execution_group: ExecutionGroup,
+    axis_name: str,
+    /,
+) -> tuple[dict[int, list[tuple[int, float]]], dict[int, dict[str, Any]]]:
+    """Prove fringe coverage, expanding halo rings only after a collective miss."""
     donor_graph_row = {
         int(identifier): row
         for row, identifier in enumerate(
@@ -1131,114 +1251,44 @@ def prepare_owner_local_finite_volume_overset(
                 "holds a further donor cell "
                 f"(round {expansion_round}, {fringe_ids.size} fringe cells, "
                 f"{len(donor_resident)} resident and {len(ghost_rows)} remote donor "
-                f"cells, {len(winners)} native winners, coverage {coverage_status})."
+                f"cells, {winner_count} native winners, coverage {coverage_status})."
                 if not covered
                 else None,
                 execution_group,
                 f"{axis_name}_exhausted_{expansion_round}",
             )
             raise RuntimeError("Owner-local FV donor halo expansion stalled.")
-        request_ids = np.asarray(sorted(requests), dtype=np.int64)
-        unknown = np.asarray(
-            [
-                identifier
-                for identifier in request_ids.tolist()
-                if requests[identifier][0] is None
-            ],
-            dtype=np.int64,
-        )
-        resolved = donor_view.resolve_owner_ranks(
-            unknown,
-            execution_group,
-            directory_kind="mesh-cells",
-            axis_name=f"{axis_name}_owners_{expansion_round}",
-        )
-        owner_by_id = {
-            int(identifier): int(owner)
-            for identifier, owner in zip(
-                unknown.tolist(), np.asarray(resolved).tolist(), strict=True
-            )
-        }
-        outgoing: list[list[dict[str, Any]]] = [[] for _ in members]
-        for identifier in request_ids.tolist():
-            known_owner, point = requests[identifier]
-            owner = owner_by_id[identifier] if known_owner is None else known_owner
-            if owner == rank:
-                raise ValueError("A non-resident donor cell is owned by its requester.")
-            outgoing[owner].append(
-                {"cell": identifier, "point": None if point is None else _bits(point)}
-            )
-        incoming = _owner_exchange_message_banks(
-            tuple(_encode_rows(rows) for rows in outgoing),
+        _exchange_donor_halo_round(
+            donor_view,
+            donor_status,
+            donor_corners,
+            requests,
+            donor_resident,
+            ghost_rows,
+            probed,
+            members,
             rank,
             execution_group,
-            f"{axis_name}_requests_{expansion_round}",
+            axis_name,
+            expansion_round,
         )
-        local_error = None
-        local_refusal: CellLocationRefusalError | None = None
-        replies_by_requester: list[list[dict[str, Any]]] = [[] for _ in members]
-        try:
-            for requester, bank in incoming.items():
-                try:
-                    replies_by_requester[requester] = _serve_requests(
-                        donor_view,
-                        donor_status,
-                        donor_corners,
-                        _decode_rows(bank),
-                        rank,
-                    )
-                except CellLocationRefusalError as refusal:
-                    raise CellLocationRefusalError(
-                        f"Requests from owner {requester}: {refusal}",
-                        refusal.inverse_refusals,
-                    ) from refusal
-        except CellLocationRefusalError as refusal:
-            local_refusal = refusal
-            local_error = f"{type(refusal).__name__}: {refusal}"
-        except Exception as error:
-            local_error = f"{type(error).__name__}: {error}"
-        try:
-            _owner_group_fail_with_reasons(
-                local_error, execution_group, f"{axis_name}_serve_{expansion_round}"
-            )
-        except ValueError as failure:
-            # Every owner refuses; the owner holding the undecided inverse
-            # maps keeps their typed evidence.
-            if local_refusal is None:
-                raise
-            raise CellLocationRefusalError(
-                str(failure), local_refusal.inverse_refusals
-            ) from local_refusal
-        returned = _owner_exchange_message_banks(
-            tuple(_encode_rows(rows) for rows in replies_by_requester),
-            rank,
-            execution_group,
-            f"{axis_name}_replies_{expansion_round}",
-        )
-        for bank in returned.values():
-            for reply in _decode_rows(bank):
-                identifier = int(reply["cell"])
-                if identifier in donor_resident:
-                    probed[identifier] = list(reply["neighbors"])
-                    continue
-                previous = ghost_rows.get(identifier)
-                if (
-                    previous is not None
-                    and previous["translation"] != reply["translation"]
-                ):
-                    raise ValueError(
-                        "One donor cell is required under two lattice images."
-                    )
-                ghost_rows[identifier] = reply
         expansion_round += 1
+    return overlap_routes, ghost_rows
 
-    ghosts = _ghost_cells(donor_name, ghost_rows)
-    composite = OwnerLocalCompositeCellGeometry(
-        (donor_view, receptor_view), remote_ghosts=ghosts
-    )
-    geometry = UnstructuredFiniteVolumePlan.from_owner_local_geometry(
-        composite, field_name=field_name, component_names=component_names
-    ).prepare()
+
+def _build_owner_local_fv_overlap_plan(
+    geometry: UnstructuredFiniteVolumeDiscretization,
+    connectivity: OversetConnectivity,
+    ghost_rows: dict[int, dict[str, Any]],
+    donor_resident: set[int],
+    donor_status: dict[int, int],
+    receptor_cells: np.ndarray,
+    receptor_status: dict[int, int],
+    fringe_ids: np.ndarray,
+    overlap_routes: dict[int, list[tuple[int, float]]],
+    /,
+) -> UnstructuredOversetPlan:
+    """Bind overlap routes and signed receptor faces to the prepared composite layout."""
     row_by_id = {
         int(identifier): row
         for row, identifier in enumerate(
@@ -1301,7 +1351,7 @@ def prepare_owner_local_finite_volume_overset(
         route_faces = np.asarray(
             [face_of_cell[int(cell)] for cell in route_receptor_cells], dtype=np.int32
         )
-    overset = UnstructuredOversetPlan(
+    return UnstructuredOversetPlan(
         geometry,
         geometry,
         np.asarray(route_cells, dtype=np.int32),
@@ -1325,6 +1375,117 @@ def prepare_owner_local_finite_volume_overset(
         receptor_face_cells=face_cells,
         receptor_face_orientations=face_orientations,
         receptor_route_faces=route_faces,
+    )
+
+
+def prepare_owner_local_finite_volume_overset(
+    connectivity: OversetConnectivity,
+    views: Mapping[str, OwnerLocalCellGeometry],
+    donor_name: str,
+    receptor_name: str,
+    execution_group: ExecutionGroup,
+    /,
+    *,
+    component_names: Sequence[str],
+    field_name: str = "state",
+    axis_name: str = "owner_local_fv_overset",
+) -> OwnerLocalFiniteVolumeOverset:
+    """Prepare one owner-local conservative FV overset coupling.
+
+    Donor and receptor parts are compiled as one composite local layout. Each
+    rank's owned fringe receptor cells must be covered by donor cells resident
+    in that layout; missing coverage is closed collectively by fetching the
+    native donor winners of the fringe receptor points from their owners, placed
+    in this rank's lattice image, and then their face-neighbor rings, until the
+    local common refinement covers every fringe cell. Expansion stops with a
+    collective refusal only when a round can add no donor cell.
+    """
+    if not isinstance(connectivity, OversetConnectivity):
+        raise TypeError("connectivity must be OversetConnectivity.")
+    if not isinstance(execution_group, ExecutionGroup):
+        raise TypeError("execution_group must be ExecutionGroup.")
+    members = execution_group.spec.process_indices
+    rank = members.index(jax.process_index())
+    donor_view, receptor_view = _admit_owner_local_fv_views(
+        connectivity, views, donor_name, receptor_name, execution_group, rank, axis_name
+    )
+    spec_by_name = {spec.part_name: spec for spec in connectivity.specs}
+    donor_spec, receptor_spec = spec_by_name[donor_name], spec_by_name[receptor_name]
+
+    def statuses(name: str, /) -> dict[int, int]:
+        blanking = connectivity.blanking_of(name)
+        return {
+            int(identifier): int(status)
+            for identifier, status in zip(
+                np.asarray(blanking.cell_ids, dtype=np.int64).tolist(),
+                np.asarray(blanking.cell_status, dtype=np.int32).tolist(),
+                strict=True,
+            )
+        }
+
+    donor_status = statuses(donor_name)
+    receptor_status = statuses(receptor_name)
+    receptor_cells = np.asarray(receptor_view.cell_ids, dtype=np.int64)
+    receptor_owned = np.asarray(receptor_view.owned, dtype=np.bool_)
+    fringe_ids = np.asarray(
+        sorted(
+            int(identifier)
+            for identifier, owned in zip(
+                receptor_cells.tolist(), receptor_owned.tolist(), strict=True
+            )
+            if owned and receptor_status[int(identifier)] == int(OversetCellStatus.FRINGE)
+        ),
+        dtype=np.int64,
+    )
+    donor_corners = _cell_corners(donor_view)
+    donor_resident = set(np.asarray(donor_view.cell_ids, dtype=np.int64).tolist())
+    receptor_mesh = receptor_view.reconstruct_local_geometry()[0]
+
+    pending, winner_count = _seed_donor_halo_from_winners(
+        connectivity,
+        donor_name,
+        receptor_name,
+        donor_spec,
+        receptor_spec,
+        donor_resident,
+        fringe_ids,
+        receptor_mesh,
+    )
+    overlap_routes, ghost_rows = _expand_fv_donor_overlap(
+        donor_view,
+        receptor_view,
+        donor_spec,
+        receptor_spec,
+        donor_status,
+        donor_corners,
+        donor_resident,
+        donor_name,
+        fringe_ids,
+        pending,
+        winner_count,
+        members,
+        rank,
+        execution_group,
+        axis_name,
+    )
+
+    ghosts = _ghost_cells(donor_name, ghost_rows)
+    composite = OwnerLocalCompositeCellGeometry(
+        (donor_view, receptor_view), remote_ghosts=ghosts
+    )
+    geometry = UnstructuredFiniteVolumePlan.from_owner_local_geometry(
+        composite, field_name=field_name, component_names=component_names
+    ).prepare()
+    overset = _build_owner_local_fv_overlap_plan(
+        geometry,
+        connectivity,
+        ghost_rows,
+        donor_resident,
+        donor_status,
+        receptor_cells,
+        receptor_status,
+        fringe_ids,
+        overlap_routes,
     )
     return OwnerLocalFiniteVolumeOverset(composite, geometry, overset)
 

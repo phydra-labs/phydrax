@@ -61,7 +61,9 @@ def _tabulated_eos(*, pressure_scale: Any = 1.0) -> Any:
     )
 
 
-def test_relativistic_eos_scenario_1() -> None:
+def test_gamma_law_state_is_thermodynamically_consistent_and_vector_differentiable() -> (
+    None
+):
     scale = _geometric_scale()
     eos = GammaLawEOS(
         scale,
@@ -102,6 +104,9 @@ def test_relativistic_eos_scenario_1() -> None:
 
     pressure_state = eos.evaluate_pressure(density, state.pressure)
     np.testing.assert_allclose(pressure_state.specific_internal_energy, energy)
+
+
+def test_gamma_law_reports_exact_domain_failures_without_repairing_inputs() -> None:
     eos = GammaLawEOS(
         _geometric_scale(),
         4.0 / 3.0,
@@ -118,6 +123,9 @@ def test_relativistic_eos_scenario_1() -> None:
     assert int(state.status[2]) == RELATIVISTIC_EOS_SUCCESS
     assert state.rest_mass_density[0] == pytest.approx(0.09)
     assert state.specific_internal_energy[1] == pytest.approx(1.1)
+
+
+def test_piecewise_polytrope_is_continuous_and_obeys_cold_first_law() -> None:
     eos = _cold_eos()
     break_density = jnp.asarray(1.0)
     left = eos.evaluate(break_density - 1.0e-6)
@@ -148,6 +156,9 @@ def test_relativistic_eos_scenario_1() -> None:
     inconsistent = eos.evaluate(jnp.asarray(2.0), jnp.asarray(0.0))
     assert int(inconsistent.status) == RELATIVISTIC_EOS_COLD_CONSTRAINT_MISMATCH
     assert not bool(inconsistent.physically_valid)
+
+
+def test_hybrid_eos_uses_cold_energy_as_an_explicit_thermal_boundary() -> None:
     cold = _cold_eos()
     eos = HybridColdThermalEOS(cold, 1.5)
     density = jnp.asarray((0.6, 2.0, 3.0))

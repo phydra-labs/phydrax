@@ -66,7 +66,7 @@ def _su2_links(shape: tuple[int, ...]) -> np.ndarray:
     return links
 
 
-def test_distributed_qcd_production_closure_scenario_1() -> None:
+def test_global_ownership_is_exact_and_plaquettes_are_never_double_counted() -> None:
     plan = LatticeDecompositionPlan((4, 6), (2, 3), periodic=(False, False))
     owners = np.asarray(plan.ownership.site_owner)
     assert np.array_equal(np.bincount(owners), np.full((6,), 4))
@@ -84,6 +84,11 @@ def test_distributed_qcd_production_closure_scenario_1() -> None:
     assert int(np.asarray(plan.ownership.face_valid).sum()) == 3 * 5
     assert np.all(link_counts == 1)
     assert np.array_equal(face_counts, np.asarray(plan.ownership.face_valid))
+
+
+def test_parity_halo_exchange_reconstructs_reference_without_touching_other_parity() -> (
+    None
+):
     plan = LatticeDecompositionPlan((6, 4), (3, 2))
     global_values = jnp.arange(plan.site_count, dtype=jnp.float64) + 1.0
     owned = plan.pack_owned_sites(global_values)
@@ -104,6 +109,9 @@ def test_distributed_qcd_production_closure_scenario_1() -> None:
     reference = np.asarray(plan.pack_reference_sites(global_values))
     assert np.array_equal(np.asarray(even_complete)[halo & even], reference[halo & even])
     assert np.all(np.asarray(even_complete)[halo & ~even] == 0.0)
+
+
+def test_projected_spinor_halo_reconstructs_directional_block_rhs() -> None:
     plan = LatticeDecompositionPlan((6, 4), (3, 2))
     spinor = (
         np.arange(plan.site_count * 2 * 1 * 3, dtype=np.float64)
@@ -150,7 +158,7 @@ class _DiagonalDslash:
         return jnp.conj(self.diagonal) * value
 
 
-def test_distributed_qcd_production_closure_scenario_2() -> None:
+def test_native_block_dslash_preserves_the_true_rhs_axis() -> None:
     provider = NativeJaxLatticeProvider()
     diagonal = np.asarray([1.0 + 2.0j, 3.0 - 0.5j])[:, None, None]
     operator = _DiagonalDslash(diagonal)
@@ -164,6 +172,9 @@ def test_distributed_qcd_production_closure_scenario_2() -> None:
         provider.block_dslash(operator, right_hand_sides, adjoint=True),
         np.conj(diagonal)[..., None] * right_hand_sides,
     )
+
+
+def test_provider_capability_refusal_is_operation_specific() -> None:
     capabilities = LatticeKernelCapabilities(
         "gauge-action-only",
         ("gauge.wilson_action",),
@@ -181,6 +192,9 @@ def test_distributed_qcd_production_closure_scenario_2() -> None:
     with pytest.raises(LatticeKernelCapabilityError) as refusal:
         status.require("gauge.wilson_force", np.complex128)
     assert refusal.value.capability == "gauge.wilson_force"
+
+
+def test_serial_and_distributed_gauge_action_and_force_are_equal() -> None:
     links = _su2_links((4, 4))
     serial = DistributedGaugeTheoryPlan(
         LatticeDecompositionPlan((4, 4), (1, 1)),

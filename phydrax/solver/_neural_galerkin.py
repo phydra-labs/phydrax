@@ -994,21 +994,20 @@ def solve_neural_galerkin(
         throw=throw,
         precision=precision,
     )
-    audits = []
-    for time, parameters, valid in zip(
-        tuple(solution.times),
-        tuple(solution.states),
-        tuple(solution.valid),
-        strict=True,
-    ):
-        node_valid = bool(jax.device_get(valid)) and bool(
-            jax.device_get(jnp.isfinite(time) & jnp.all(jnp.isfinite(parameters)))
+    # Invalid save nodes must not reach the user field or the native tangent
+    # solver. Stage the complete time-grid mask once, then keep the exact
+    # independent (possibly mixed-precision) tangent audits for valid nodes.
+    node_valid = jax.device_get(
+        solution.valid
+        & jnp.isfinite(solution.times)
+        & jnp.all(jnp.isfinite(solution.states), axis=-1)
+    )
+    audits = [
+        vector_field.evaluate(time, parameters) if valid else _invalid_audit(parameters)
+        for time, parameters, valid in zip(
+            solution.times, solution.states, node_valid, strict=True
         )
-        audits.append(
-            vector_field.evaluate(time, parameters)
-            if node_valid
-            else _invalid_audit(parameters)
-        )
+    ]
     return NeuralFieldEvolutionResult(
         problem=problem,
         parameter_solution=solution,

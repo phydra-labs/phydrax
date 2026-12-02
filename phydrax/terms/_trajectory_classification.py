@@ -702,10 +702,7 @@ def _active_mass(
 
     prefix_shape = score_array.shape
     if target_mask is None:
-        if kind == "multilabel" and target_array.ndim == score_array.ndim + 1:
-            mass = jnp.ones(prefix_shape, dtype=jnp.float64)
-        else:
-            mass = jnp.ones(prefix_shape, dtype=jnp.float64)
+        mass = jnp.ones(prefix_shape, dtype=jnp.float64)
     else:
         mask = jnp.asarray(target_mask, dtype=jnp.bool_)
         if mask.shape == prefix_shape:
@@ -908,7 +905,10 @@ class TrajectoryCaseClassificationTerm(AbstractSamplingTerm):
         )
         times, time_indices = _case_at_time(domain, case_indices, self.case_time)
         layout = self.sampling.layout
-        assert layout is not None
+        if layout is None:
+            raise RuntimeError(
+                "Trajectory classification requires a normalized sample layout."
+            )
         points = domain.points_from_case_time(
             case_indices,
             times,
@@ -1087,7 +1087,10 @@ class RaggedTimeSeriesClassificationTerm(AbstractSamplingTerm):
     @property
     def _layout(self) -> SampleLayout:
         layout = self.sampling.layout
-        assert layout is not None
+        if layout is None:
+            raise RuntimeError(
+                "Ragged classification requires a normalized sample layout."
+            )
         return layout
 
     def sample(self, *, key: PRNGKey = DOC_KEY0) -> RaggedTimeSeriesClassificationBatch:

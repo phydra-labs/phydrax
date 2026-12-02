@@ -30,7 +30,7 @@ from ...dynamics import (
     TimeGrid,
 )
 from ...typing import checked
-from .._dynamics import DiscreteControlDynamics
+from .._dynamics import _control_input_layout, DiscreteControlDynamics
 from .._trajectory import (
     CONTROL_DYNAMICS_FAILED,
     CONTROL_SUCCESS,
@@ -529,8 +529,7 @@ def _validate_policy(
         raise TypeError("policy must implement AbstractInputPolicy.")
     from ._local_lq import LocalAffineGamePolicy
 
-    system_layout = problem.dynamics.system.input_layout
-    assert system_layout is not None
+    system_layout = _control_input_layout(problem.dynamics.system)
     if policy.input_layout.layout_id != system_layout.layout_id:
         raise ValueError(
             "policy input_layout must exactly match the dynamics input_layout."

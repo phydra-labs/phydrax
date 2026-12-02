@@ -1151,22 +1151,27 @@ class FiniteElementHaloPlan(StrictModule, NonTrainableState):
             (self.replica_groups.shape[0],) + value.shape[1:],
             dtype=value.dtype,
         )
-        for column in range(self.replica_groups.shape[1]):
+
+        def accumulate(column: int, total: Array) -> Array:
             mask = self.valid[:, column].reshape(
                 self.valid[:, column].shape + (1,) * (value.ndim - 1)
             )
-            total = total + jnp.where(mask, value[safe[:, column]], 0.0)
-        return total
+            return total + jnp.where(
+                mask, value[safe[:, column]], jnp.zeros((), dtype=total.dtype)
+            )
+
+        return jax.lax.fori_loop(0, self.valid.shape[1], accumulate, total)
 
     def _replace_group_values(self, value: Array, group_values: Array, /) -> Array:
         sentinel = value.shape[0]
-        result = value
-        for column in range(self.replica_groups.shape[1]):
+
+        def replace_column(column: int, result: Array) -> Array:
             indices = jnp.where(
                 self.valid[:, column], self.replica_groups[:, column], sentinel
             )
-            result = result.at[indices].set(group_values, mode="drop")
-        return result
+            return result.at[indices].set(group_values, mode="drop")
+
+        return jax.lax.fori_loop(0, self.valid.shape[1], replace_column, value)
 
     def sum_contributions(self, values: ArrayLike, /) -> Array:
         value = self._validate_values(values)
@@ -1217,16 +1222,10 @@ class FiniteElementHaloPlan(StrictModule, NonTrainableState):
                 "owner_column must be valid for every halo group.",
             )
         total = self._ordered_total(value)
-        sentinel = value.shape[0]
-        result = value
         zeros = jnp.zeros(
             (self.replica_groups.shape[0],) + value.shape[1:], dtype=value.dtype
         )
-        for column in range(self.replica_groups.shape[1]):
-            indices = jnp.where(
-                self.valid[:, column], self.replica_groups[:, column], sentinel
-            )
-            result = result.at[indices].set(zeros, mode="drop")
+        result = self._replace_group_values(value, zeros)
         owner_indices = safe[jnp.arange(safe.shape[0]), owners]
         return result.at[owner_indices].add(total)
 

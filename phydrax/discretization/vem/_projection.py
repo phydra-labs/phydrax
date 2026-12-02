@@ -78,6 +78,35 @@ def _edge_trace_points(
     return points, nodes, weights
 
 
+def _prepare_enhanced_scalar_l2_projector(
+    geometry: PolygonGeometry,
+    cell_weights: Array,
+    basis_values: Array,
+    h1_coefficients: Array,
+    moment_indices: tuple[tuple[int, ...], ...],
+    exponent_to_polynomial: dict[tuple[int, ...], int],
+    moment_start: int,
+    /,
+) -> tuple[Array, Array, Array]:
+    mass_gram = ein.contract("cq,cqa,cqb->cab", cell_weights, basis_values, basis_values)
+    l2_rhs = ein.contract("cab,cbj->caj", mass_gram, h1_coefficients)
+    if moment_indices:
+        for beta, exponent in enumerate(moment_indices):
+            alpha = exponent_to_polynomial[exponent]
+            l2_rhs = l2_rhs.at[:, alpha].set(0.0)
+            l2_rhs = l2_rhs.at[:, alpha, moment_start + beta].set(geometry.areas)
+    mass_factorization = prepare_local_block_factorization(
+        mass_gram, positive_definite=True
+    )
+    l2_coefficients, l2_failed = solve_local_blocks(mass_factorization, l2_rhs)
+    l2_coefficients = eqx.error_if(
+        l2_coefficients,
+        jnp.any(l2_failed | ~geometry.evidence.valid),
+        "Virtual-element L2 projector factorization failed.",
+    )
+    return mass_gram, l2_coefficients, l2_failed
+
+
 def _prepare_h1_virtual_element_projections(
     geometry: PolygonGeometry,
     cubature: PolygonCubature,
@@ -210,21 +239,14 @@ def _prepare_h1_virtual_element_projections(
     )
     h1_dof = ein.contract("cia,caj->cij", dof_matrix, h1_coefficients)
 
-    mass_gram = ein.contract("cq,cqa,cqb->cab", cell_weights, basis_values, basis_values)
-    l2_rhs = ein.contract("cab,cbj->caj", mass_gram, h1_coefficients)
-    if moment_indices:
-        for beta, exponent in enumerate(moment_indices):
-            alpha = exponent_to_polynomial[exponent]
-            l2_rhs = l2_rhs.at[:, alpha].set(0.0)
-            l2_rhs = l2_rhs.at[:, alpha, moment_start + beta].set(geometry.areas)
-    mass_factorization = prepare_local_block_factorization(
-        mass_gram, positive_definite=True
-    )
-    l2_coefficients, l2_failed = solve_local_blocks(mass_factorization, l2_rhs)
-    l2_coefficients = eqx.error_if(
-        l2_coefficients,
-        jnp.any(l2_failed | ~geometry.evidence.valid),
-        "Virtual-element L2 projector factorization failed.",
+    mass_gram, l2_coefficients, l2_failed = _prepare_enhanced_scalar_l2_projector(
+        geometry,
+        cell_weights,
+        basis_values,
+        h1_coefficients,
+        moment_indices,
+        exponent_to_polynomial,
+        moment_start,
     )
     l2_dof = ein.contract("cia,caj->cij", dof_matrix, l2_coefficients)
 
@@ -345,6 +367,63 @@ def _polynomial_differential(
     return result
 
 
+def _prepare_enhanced_vector_l2_projector(
+    geometry: PolygonGeometry,
+    element: VirtualElementSpec,
+    cell_weights: Array,
+    basis_values: Array,
+    cells: int,
+    vector_polynomial_count: int,
+    cell_points: Array,
+    polynomial_count: int,
+    preliminary_coefficients: Array,
+    differential_basis: ScaledMonomialBasis,
+    basis: ScaledMonomialBasis,
+    edge_dof_count: int,
+    differential_count: int,
+    /,
+) -> tuple[Array, Array, Array]:
+    scalar_mass = ein.contract(
+        "cq,cqa,cqb->cab", cell_weights, basis_values, basis_values
+    )
+    mass_gram = jnp.zeros(
+        (cells, vector_polynomial_count, vector_polynomial_count),
+        dtype=cell_points.dtype,
+    )
+    for component in range(2):
+        start_column = component * polynomial_count
+        mass_gram = mass_gram.at[
+            :,
+            start_column : start_column + polynomial_count,
+            start_column : start_column + polynomial_count,
+        ].set(scalar_mass)
+    l2_rhs = ein.contract("cab,cbj->caj", mass_gram, preliminary_coefficients)
+    exponent_to_differential = {
+        tuple(exponent): index
+        for index, exponent in enumerate(np.asarray(differential_basis.exponents))
+    }
+    for alpha, exponent_array in enumerate(np.asarray(basis.exponents)):
+        exponent = tuple(exponent_array)
+        if exponent not in exponent_to_differential:
+            continue
+        beta = exponent_to_differential[exponent]
+        for component in range(2):
+            row = component * polynomial_count + alpha
+            column = edge_dof_count + component * differential_count + beta
+            l2_rhs = l2_rhs.at[:, row].set(0.0)
+            l2_rhs = l2_rhs.at[:, row, column].set(geometry.areas)
+    mass_factorization = prepare_local_block_factorization(
+        mass_gram, positive_definite=True
+    )
+    l2_coefficients, l2_failed = solve_local_blocks(mass_factorization, l2_rhs)
+    l2_coefficients = eqx.error_if(
+        l2_coefficients,
+        jnp.any(l2_failed | ~geometry.evidence.valid),
+        f"Virtual-element {element.family} enhanced L2 projector failed.",
+    )
+    return mass_gram, l2_coefficients, l2_failed
+
+
 def _prepare_vector_virtual_element_projections(
     geometry: PolygonGeometry,
     cubature: PolygonCubature,
@@ -432,43 +511,20 @@ def _prepare_vector_virtual_element_projections(
         f"Virtual-element {element.family} functional projector failed.",
     )
 
-    scalar_mass = ein.contract(
-        "cq,cqa,cqb->cab", cell_weights, basis_values, basis_values
-    )
-    mass_gram = jnp.zeros(
-        (cells, vector_polynomial_count, vector_polynomial_count),
-        dtype=cell_points.dtype,
-    )
-    for component in range(2):
-        start_column = component * polynomial_count
-        mass_gram = mass_gram.at[
-            :,
-            start_column : start_column + polynomial_count,
-            start_column : start_column + polynomial_count,
-        ].set(scalar_mass)
-    l2_rhs = ein.contract("cab,cbj->caj", mass_gram, preliminary_coefficients)
-    exponent_to_differential = {
-        tuple(exponent): index
-        for index, exponent in enumerate(np.asarray(differential_basis.exponents))
-    }
-    for alpha, exponent_array in enumerate(np.asarray(basis.exponents)):
-        exponent = tuple(exponent_array)
-        if exponent not in exponent_to_differential:
-            continue
-        beta = exponent_to_differential[exponent]
-        for component in range(2):
-            row = component * polynomial_count + alpha
-            column = edge_dof_count + component * differential_count + beta
-            l2_rhs = l2_rhs.at[:, row].set(0.0)
-            l2_rhs = l2_rhs.at[:, row, column].set(geometry.areas)
-    mass_factorization = prepare_local_block_factorization(
-        mass_gram, positive_definite=True
-    )
-    l2_coefficients, l2_failed = solve_local_blocks(mass_factorization, l2_rhs)
-    l2_coefficients = eqx.error_if(
-        l2_coefficients,
-        jnp.any(l2_failed | ~geometry.evidence.valid),
-        f"Virtual-element {element.family} enhanced L2 projector failed.",
+    mass_gram, l2_coefficients, l2_failed = _prepare_enhanced_vector_l2_projector(
+        geometry,
+        element,
+        cell_weights,
+        basis_values,
+        cells,
+        vector_polynomial_count,
+        cell_points,
+        polynomial_count,
+        preliminary_coefficients,
+        differential_basis,
+        basis,
+        edge_dof_count,
+        differential_count,
     )
     l2_dof = ein.contract("cia,caj->cij", dof_matrix, l2_coefficients)
 

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from collections.abc import Callable
 from fractions import Fraction
 from functools import cache
 from heapq import heappop, heappush
@@ -51,6 +52,7 @@ from ..discretization._nested_reference import (
     coarsen_reference_cell_maps,
     compose_reference_cell_maps,
     nested_cell_reference_maps,
+    NestedCellReferenceMap,
 )
 from ..discretization._nested_reference_types import (
     evaluate_reference_chart_arguments,
@@ -1002,6 +1004,145 @@ def _face_signature(
     return facets[facet]
 
 
+def _transport_mixed_face_signature(
+    signature: _FaceSignature, vertex_map: dict[int, int] | None, /
+) -> _FaceSignature:
+    if vertex_map is None:
+        return signature
+    return tuple(
+        sorted(
+            tuple(
+                sorted(
+                    tuple(
+                        sorted((vertex_map[vertex], weight) for vertex, weight in point)
+                    )
+                    for point in face
+                )
+            )
+            for face in signature
+        )
+    )
+
+
+def _propagate_mixed_face_domains(
+    cells: list[_Cell],
+    interfaces: list[tuple[int, int, int, int, dict[int, int] | None]],
+    cache: dict[tuple[int, int], tuple[_FaceSignature, ...]],
+    incident: list[list[int]],
+    choices: list[list[_Template]],
+    trail: list[tuple[int, list[_Template]]],
+    dirty: tuple[int, ...],
+    install: Callable[[int, list[_Template]], None],
+    /,
+) -> bool:
+    """Propagate exact shared face compatibility, recording every narrowing for branch rollback."""
+    feasible = True
+    queue = deque(dirty)
+    queued = set(dirty)
+    while queue and feasible:
+        interface_index = queue.popleft()
+        queued.remove(interface_index)
+        changed_cells: list[int] = []
+        left, left_facet, right, right_facet, vertex_map = interfaces[interface_index]
+
+        def right_signature(value: _Template) -> _FaceSignature:
+            signature = _face_signature(cells[right], value, right_facet, cache, right)
+            return _transport_mixed_face_signature(signature, vertex_map)
+
+        if left == right:
+            retained = [
+                value
+                for value in choices[left]
+                if _face_signature(cells[left], value, left_facet, cache, left)
+                == right_signature(value)
+            ]
+            if not retained:
+                feasible = False
+                break
+            if len(retained) != len(choices[left]):
+                trail.append((left, choices[left]))
+                install(left, retained)
+                changed_cells.append(left)
+        else:
+            right_signatures = {right_signature(value) for value in choices[right]}
+            retained_left = [
+                value
+                for value in choices[left]
+                if _face_signature(cells[left], value, left_facet, cache, left)
+                in right_signatures
+            ]
+            if not retained_left:
+                feasible = False
+                break
+            if len(retained_left) != len(choices[left]):
+                trail.append((left, choices[left]))
+                install(left, retained_left)
+                changed_cells.append(left)
+            left_signatures = {
+                _face_signature(cells[left], value, left_facet, cache, left)
+                for value in choices[left]
+            }
+            retained_right = [
+                value
+                for value in choices[right]
+                if right_signature(value) in left_signatures
+            ]
+            if not retained_right:
+                feasible = False
+                break
+            if len(retained_right) != len(choices[right]):
+                trail.append((right, choices[right]))
+                install(right, retained_right)
+                changed_cells.append(right)
+        for changed_cell in changed_cells:
+            for item in incident[changed_cell]:
+                if item not in queued:
+                    queue.append(item)
+                    queued.add(item)
+    return feasible
+
+
+def _complete_mixed_identity_domains(
+    cells: list[_Cell],
+    interfaces: list[tuple[int, int, int, int, dict[int, int] | None]],
+    cache: dict[tuple[int, int], tuple[_FaceSignature, ...]],
+    choices: list[list[_Template]],
+    without_identity: set[int],
+    /,
+) -> list[_Template] | None:
+    """Prove simultaneous first-choice completion without branching over untouched cells."""
+    identity_choice = (
+        [
+            values[0]
+            if len(values) == 1
+            else next((value for value in values if value.index == 0), None)
+            for values in choices
+        ]
+        if not without_identity
+        else []
+    )
+    if identity_choice and all(value is not None for value in identity_choice):
+        identity_complete = True
+        for left, left_facet, right, right_facet, vertex_map in interfaces:
+            left_value = identity_choice[left]
+            right_value = identity_choice[right]
+            if left_value is None or right_value is None:
+                raise RuntimeError(
+                    "Shared mixed-adaptation face lacks resolved cell identity choices."
+                )
+            left_trace = _face_signature(cells[left], left_value, left_facet, cache, left)
+            right_trace = _face_signature(
+                cells[right], right_value, right_facet, cache, right
+            )
+            right_trace = _transport_mixed_face_signature(right_trace, vertex_map)
+            if left_trace != right_trace:
+                identity_complete = False
+                break
+        if identity_complete:
+            return [value for value in identity_choice if value is not None]
+    return None
+
+
 def _close_templates(
     cells: list[_Cell],
     domains: list[list[_Template]],
@@ -1068,88 +1209,9 @@ def _close_templates(
     steps = 0
     while True:
         steps += 1
-        feasible = True
-        queue = deque(dirty)
-        queued = set(dirty)
-        while queue and feasible:
-            interface_index = queue.popleft()
-            queued.remove(interface_index)
-            changed_cells: list[int] = []
-            left, left_facet, right, right_facet, vertex_map = interfaces[interface_index]
-
-            def right_signature(value: _Template) -> _FaceSignature:
-                signature = _face_signature(
-                    cells[right], value, right_facet, cache, right
-                )
-                if vertex_map is None:
-                    return signature
-                return tuple(
-                    sorted(
-                        tuple(
-                            sorted(
-                                tuple(
-                                    sorted(
-                                        (vertex_map[vertex], weight)
-                                        for vertex, weight in point
-                                    )
-                                )
-                                for point in face
-                            )
-                        )
-                        for face in signature
-                    )
-                )
-
-            if left == right:
-                retained = [
-                    value
-                    for value in choices[left]
-                    if _face_signature(cells[left], value, left_facet, cache, left)
-                    == right_signature(value)
-                ]
-                if not retained:
-                    feasible = False
-                    break
-                if len(retained) != len(choices[left]):
-                    trail.append((left, choices[left]))
-                    install(left, retained)
-                    changed_cells.append(left)
-            else:
-                right_signatures = {right_signature(value) for value in choices[right]}
-                retained_left = [
-                    value
-                    for value in choices[left]
-                    if _face_signature(cells[left], value, left_facet, cache, left)
-                    in right_signatures
-                ]
-                if not retained_left:
-                    feasible = False
-                    break
-                if len(retained_left) != len(choices[left]):
-                    trail.append((left, choices[left]))
-                    install(left, retained_left)
-                    changed_cells.append(left)
-                left_signatures = {
-                    _face_signature(cells[left], value, left_facet, cache, left)
-                    for value in choices[left]
-                }
-                retained_right = [
-                    value
-                    for value in choices[right]
-                    if right_signature(value) in left_signatures
-                ]
-                if not retained_right:
-                    feasible = False
-                    break
-                if len(retained_right) != len(choices[right]):
-                    trail.append((right, choices[right]))
-                    install(right, retained_right)
-                    changed_cells.append(right)
-            for changed_cell in changed_cells:
-                for item in incident[changed_cell]:
-                    if item not in queued:
-                        queue.append(item)
-                        queued.add(item)
+        feasible = _propagate_mixed_face_domains(
+            cells, interfaces, cache, incident, choices, trail, dirty, install
+        )
         if not feasible:
             next_dirty = next_branch()
             if next_dirty is None:
@@ -1163,53 +1225,11 @@ def _close_templates(
         # Prove all remaining first-choice identities simultaneously against
         # every ordinary and periodic interface. This yields the same first
         # solution without one whole-mesh branch per untouched cell.
-        identity_choice = (
-            [
-                values[0]
-                if len(values) == 1
-                else next((value for value in values if value.index == 0), None)
-                for values in choices
-            ]
-            if not without_identity
-            else []
+        identity_choice = _complete_mixed_identity_domains(
+            cells, interfaces, cache, choices, without_identity
         )
-        if identity_choice and all(value is not None for value in identity_choice):
-            identity_complete = True
-            for left, left_facet, right, right_facet, vertex_map in interfaces:
-                left_value = identity_choice[left]
-                right_value = identity_choice[right]
-                if left_value is None or right_value is None:
-                    raise RuntimeError(
-                        "Shared mixed-adaptation face lacks resolved cell identity choices."
-                    )
-                left_trace = _face_signature(
-                    cells[left], left_value, left_facet, cache, left
-                )
-                right_trace = _face_signature(
-                    cells[right], right_value, right_facet, cache, right
-                )
-                if vertex_map is not None:
-                    right_trace = tuple(
-                        sorted(
-                            tuple(
-                                sorted(
-                                    tuple(
-                                        sorted(
-                                            (vertex_map[vertex], weight)
-                                            for vertex, weight in point
-                                        )
-                                    )
-                                    for point in face
-                                )
-                            )
-                            for face in right_trace
-                        )
-                    )
-                if left_trace != right_trace:
-                    identity_complete = False
-                    break
-            if identity_complete:
-                return [value for value in identity_choice if value is not None], steps
+        if identity_choice is not None:
+            return identity_choice, steps
         # Marked cells (identity excluded) are decided first in their preferred
         # template order; closure cells then follow their constrained faces.
         selected = pending[0][3]
@@ -2629,6 +2649,121 @@ def _parent_to_child_chart(
     )
 
 
+def _restore_mixed_simplex_root_rows(
+    source_mesh: CellMesh,
+    target_mesh: CellMesh,
+    coarsening_maps: tuple[MixedCoarseningMap, ...],
+    root_maps: dict[str, ReferenceCellMapWitnesses | None],
+    /,
+) -> dict[int, NestedCellReferenceMap]:
+    """Restore simplex sibling maps by their complete exact child partition."""
+    simplex_records = tuple(
+        record
+        for record in coarsening_maps
+        if record.parent_cell_kind in ("tetrahedron", "simplex:3")
+    )
+    simplex_restored = {}
+    if simplex_records:
+        available_maps = {
+            name: witness for name, witness in root_maps.items() if witness is not None
+        }
+        if len(available_maps) != len(root_maps):
+            raise ValueError("Mixed root coarsening requires all source reference maps.")
+        child_ids = tuple(
+            int(child)
+            for record in simplex_records
+            for child in np.asarray(record.child_cell_ids, dtype=np.int64)
+        )
+        parent_ids = tuple(
+            record.parent_cell_id
+            for record in simplex_records
+            for _ in record.child_reference_vertices
+        )
+        corners = tuple(
+            vertices
+            for record in simplex_records
+            for vertices in record.child_reference_vertices
+        )
+        restored_maps = coarsen_reference_cell_maps(
+            NestedReferenceWitnesses(
+                np.asarray(child_ids, dtype=np.int64),
+                np.asarray(parent_ids, dtype=np.int64),
+                np.asarray(corners, dtype=np.float64),
+                fine_reference_exact_vertices=corners,
+            ),
+            available_maps,
+            source_mesh,
+            target_mesh,
+        )
+        target_blocks = {block.name: block for block in target_mesh.blocks}
+        for name, witness in restored_maps.items():
+            ids = np.asarray(target_blocks[name].global_ids, dtype=np.int64)
+            for row in nested_cell_reference_maps(witness):
+                simplex_restored[int(ids[row.target_cell_id])] = row
+    return simplex_restored
+
+
+def _restore_mixed_nonsimplex_root_chart(
+    kind: str,
+    record: MixedCoarseningMap,
+    source_rows: dict[int, int],
+    root_rows: tuple[NestedCellReferenceMap, ...],
+    parent_vertex_rows: np.ndarray,
+    /,
+) -> tuple[
+    int,
+    tuple[tuple[Fraction, ...], ...],
+    tuple[ExactReferenceChartExpression, ...],
+    np.ndarray,
+]:
+    """Prove every sibling independently inverts to the same exact root chart and support."""
+    candidates = []
+    supports = []
+    for child_id, vertices in zip(
+        np.asarray(record.child_cell_ids, dtype=np.int64),
+        record.child_reference_vertices,
+        strict=True,
+    ):
+        source_row = source_rows[int(child_id)]
+        root = root_rows[source_row]
+        if root.arguments is None:
+            raise ValueError("Mixed root child lacks an exact reference chart.")
+        inverse = _parent_to_child_chart(
+            *_exact_child_to_parent_affine_map(record.parent_cell_kind, vertices)
+        )
+        chart = tuple(compose_expression(value, inverse) for value in root.arguments)
+        candidates.append((root.source_cell_id, chart))
+        supports.append(parent_vertex_rows[source_row])
+    if not candidates:
+        raise ValueError("Mixed root restoration requires all sibling charts.")
+    root_id, chart = candidates[0]
+    if any(
+        other_id != root_id
+        or len(other_chart) != len(chart)
+        or any(
+            not expression_equal(first, second)
+            for first, second in zip(chart, other_chart, strict=True)
+        )
+        for other_id, other_chart in candidates[1:]
+    ) or any(not np.array_equal(supports[0], row) for row in supports[1:]):
+        raise ValueError("Mixed siblings do not restore one exact root chart.")
+    frozen_chart = freeze_reference_chart_arguments((chart,))[0]
+    corners = tuple(
+        tuple(Fraction(value) for value in point)
+        for point in reference_cell_topology(kind).vertices
+    )
+    evaluated = tuple(
+        evaluate_reference_chart_arguments(kind, frozen_chart, point) for point in corners
+    )
+    if any(not isinstance(value, Fraction) for point in evaluated for value in point):
+        raise ValueError("Mixed restored root corners must be exact rationals.")
+    exact = tuple(
+        tuple(value for value in point if isinstance(value, Fraction))
+        for point in evaluated
+    )
+    return root_id, exact, frozen_chart, supports[0]
+
+
 def _mixed_restriction_source(
     source_mesh: CellMesh,
     source_geometry: CellGeometrySpec,
@@ -2701,49 +2836,9 @@ def _mixed_restriction_source(
         raise ValueError("Mixed root restoration has an unexpected child partition.")
     target_by_id = {value.identifier: value for value in targets}
     coarsened = {value.parent_cell_id: value for value in coarsening_maps}
-    simplex_records = tuple(
-        record
-        for record in coarsening_maps
-        if record.parent_cell_kind in ("tetrahedron", "simplex:3")
+    simplex_restored = _restore_mixed_simplex_root_rows(
+        source_mesh, target_mesh, coarsening_maps, root_maps
     )
-    simplex_restored = {}
-    if simplex_records:
-        available_maps = {
-            name: witness for name, witness in root_maps.items() if witness is not None
-        }
-        if set(available_maps) != set(source_blocks):
-            raise ValueError("Mixed root coarsening requires all source reference maps.")
-        child_ids = tuple(
-            int(child)
-            for record in simplex_records
-            for child in np.asarray(record.child_cell_ids, dtype=np.int64)
-        )
-        parent_ids = tuple(
-            record.parent_cell_id
-            for record in simplex_records
-            for _ in record.child_reference_vertices
-        )
-        corners = tuple(
-            vertices
-            for record in simplex_records
-            for vertices in record.child_reference_vertices
-        )
-        restored_maps = coarsen_reference_cell_maps(
-            NestedReferenceWitnesses(
-                np.asarray(child_ids, dtype=np.int64),
-                np.asarray(parent_ids, dtype=np.int64),
-                np.asarray(corners, dtype=np.float64),
-                fine_reference_exact_vertices=corners,
-            ),
-            available_maps,
-            source_mesh,
-            target_mesh,
-        )
-        target_blocks = {block.name: block for block in target_mesh.blocks}
-        for name, witness in restored_maps.items():
-            ids = np.asarray(target_blocks[name].global_ids, dtype=np.int64)
-            for row in nested_cell_reference_maps(witness):
-                simplex_restored[int(ids[row.target_cell_id])] = row
     output_cells: dict[str, NDArray[np.int64]] = {}
     output_vertices: dict[str, NDArray[np.int64]] = {}
     output_maps: dict[str, ReferenceCellMapWitnesses] = {}
@@ -2808,57 +2903,11 @@ def _mixed_restriction_source(
                 )
                 source_supports.append(supports[0])
                 continue
-            candidates = []
-            supports = []
-            for child_id, vertices in zip(
-                np.asarray(record.child_cell_ids, dtype=np.int64),
-                record.child_reference_vertices,
-                strict=True,
-            ):
-                source_row = source_rows[int(child_id)]
-                root = root_rows[source_row]
-                if root.arguments is None:
-                    raise ValueError("Mixed root child lacks an exact reference chart.")
-                inverse = _parent_to_child_chart(
-                    *_exact_child_to_parent_affine_map(record.parent_cell_kind, vertices)
-                )
-                chart = tuple(
-                    compose_expression(value, inverse) for value in root.arguments
-                )
-                candidates.append((root.source_cell_id, chart))
-                supports.append(parent_vertex_rows[source_row])
-            if not candidates:
-                raise ValueError("Mixed root restoration requires all sibling charts.")
-            root_id, chart = candidates[0]
-            if any(
-                other_id != root_id
-                or len(other_chart) != len(chart)
-                or any(
-                    not expression_equal(first, second)
-                    for first, second in zip(chart, other_chart, strict=True)
-                )
-                for other_id, other_chart in candidates[1:]
-            ) or any(not np.array_equal(supports[0], row) for row in supports[1:]):
-                raise ValueError("Mixed siblings do not restore one exact root chart.")
-            frozen_chart = freeze_reference_chart_arguments((chart,))[0]
-            corners = tuple(
-                tuple(Fraction(value) for value in point)
-                for point in reference_cell_topology(block.cell_kind).vertices
+            root_id, exact, chart, support = _restore_mixed_nonsimplex_root_chart(
+                block.cell_kind, record, source_rows, root_rows, parent_vertex_rows
             )
-            evaluated = tuple(
-                evaluate_reference_chart_arguments(block.cell_kind, frozen_chart, point)
-                for point in corners
-            )
-            if any(
-                not isinstance(value, Fraction) for point in evaluated for value in point
-            ):
-                raise ValueError("Mixed restored root corners must be exact rationals.")
-            exact = tuple(
-                tuple(value for value in point if isinstance(value, Fraction))
-                for point in evaluated
-            )
-            by_target[target.identifier] = (root_id, exact, frozen_chart)
-            source_supports.append(supports[0])
+            by_target[target.identifier] = (root_id, exact, chart)
+            source_supports.append(support)
         if set(by_target) != set(int(value) for value in target_ids):
             raise ValueError("Mixed root charts do not cover every target cell.")
         ordered = tuple(by_target[int(identifier)] for identifier in target_ids)
@@ -3077,32 +3126,25 @@ def _exact_target_vertex_coordinates(
     return tuple(exact_coordinates[int(identifier)] for identifier in edit_vertex_ids)
 
 
-def adapt_mixed_mesh(
-    mesh: CellMesh,
-    /,
-    *,
-    refine_cell_ids: ArrayLike = (),
-    coarsen_cell_ids: ArrayLike = (),
-    hierarchy: MixedAdaptationHierarchy | None = None,
-    cell_classes: ArrayLike | None = None,
-    protected_vertex_ids: ArrayLike | None = None,
-    protected_cell_ids: ArrayLike | None = None,
-    protected_edge_keys: ArrayLike | None = None,
-    protected_face_keys: ArrayLike | None = None,
-    layer_columns: MixedLayerColumns | None = None,
-    periodic_edge_lock: PeriodicRefinementEdgeLock | None = None,
-    source_geometry: CellGeometrySpec | None = None,
-    root_mesh: CellMesh | None = None,
-) -> MixedAdaptationOutcome:
-    """Build a face-conforming family-preserving refinement/coarsening edit.
+class _MixedSourceForest(NamedTuple):
+    cells: list[_Cell]
+    source_ids: np.ndarray
+    active_ids: set[int]
+    source_charts: dict[int, _RootCellChart]
+    root_points: dict[int, _PointKey]
+    forest: tuple[MixedForestRoot, ...]
 
-    ``cell_classes`` is aligned with source block order and separates material,
-    region, layer, and other organization classes without freezing the interface.
-    Coarsening marks identify all active children of each restored sibling family.
-    Starting from an already restricted geometry requires ``root_mesh`` bound
-    to its retained source topology. Exact charts and root vertex identities
-    seed the bounded forest and vertex ancestry, including inactive root IDs.
-    """
+
+def _admit_mixed_source_forest(
+    mesh: CellMesh,
+    hierarchy: MixedAdaptationHierarchy | None,
+    cell_classes: ArrayLike | None,
+    layer_columns: MixedLayerColumns | None,
+    source_geometry: CellGeometrySpec | None,
+    root_mesh: CellMesh | None,
+    /,
+) -> _MixedSourceForest:
+    """Bind source classes and column permissions to the exact active/root forest."""
     if not isinstance(mesh, CellMesh):
         raise TypeError("mesh must be CellMesh.")
     if mesh.topological_dimension != 3 or mesh.ambient_dimension != 3:
@@ -3196,6 +3238,45 @@ def adapt_mixed_mesh(
                 raise ValueError(
                     "Layer-column permissions differ from the bound hierarchy."
                 )
+    return _MixedSourceForest(
+        cells, source_ids, active_ids, source_charts, root_points, forest
+    )
+
+
+class _MixedTemplatePlan(NamedTuple):
+    requested_refine: set[int]
+    candidates: list[MixedSibling]
+    rejected: set[int]
+    removed: set[int]
+    coordinate_rows: dict[int, np.ndarray]
+    working: list[_Cell]
+    coarsen_sources: dict[int, tuple[int, ...]]
+    interfaces: list[tuple[int, int, int, int, dict[int, int] | None]]
+    chosen: list[_Template]
+    closure_steps: int
+
+
+def _plan_mixed_templates(
+    mesh: CellMesh,
+    admitted: _MixedSourceForest,
+    hierarchy: MixedAdaptationHierarchy | None,
+    layer_columns: MixedLayerColumns | None,
+    /,
+    *,
+    refine_cell_ids: ArrayLike,
+    coarsen_cell_ids: ArrayLike,
+    periodic_edge_lock: PeriodicRefinementEdgeLock | None,
+    protected_vertex_ids: ArrayLike | None,
+    protected_cell_ids: ArrayLike | None,
+    protected_edge_keys: ArrayLike | None,
+    protected_face_keys: ArrayLike | None,
+) -> _MixedTemplatePlan:
+    """Close admissible templates over current geometric and periodic constraints."""
+    cells, active_ids, root_points = (
+        admitted.cells,
+        admitted.active_ids,
+        admitted.root_points,
+    )
     refine = set(_integer_vector(refine_cell_ids, "refine_cell_ids").tolist())
     coarsen_marks = set(_integer_vector(coarsen_cell_ids, "coarsen_cell_ids").tolist())
     if refine & coarsen_marks:
@@ -3361,6 +3442,44 @@ def adapt_mixed_mesh(
             )
         domains.append(domain)
     chosen, closure_steps = _close_templates(working, domains, interfaces)
+    return _MixedTemplatePlan(
+        requested_refine,
+        candidates,
+        rejected,
+        removed,
+        coordinate_rows,
+        working,
+        coarsen_sources,
+        interfaces,
+        chosen,
+        closure_steps,
+    )
+
+
+class _MaterializedMixedTemplates(NamedTuple):
+    output: list[_TargetCell]
+    new_siblings: list[MixedSibling]
+    schedule_changed: list[int]
+    next_cell_id: int
+    next_vertex_id: int
+
+
+def _materialize_mixed_templates(
+    mesh: CellMesh,
+    admitted: _MixedSourceForest,
+    plan: _MixedTemplatePlan,
+    hierarchy: MixedAdaptationHierarchy | None,
+    root_mesh: CellMesh | None,
+    /,
+) -> tuple[_MaterializedMixedTemplates, dict[int, _PointKey]]:
+    """Issue children and exact point stencils above the hierarchy high-water IDs."""
+    source_ids, source_charts, root_points = (
+        admitted.source_ids,
+        admitted.source_charts,
+        admitted.root_points,
+    )
+    working, chosen = plan.working, plan.chosen
+    coarsen_sources, coordinate_rows = plan.coarsen_sources, plan.coordinate_rows
     source_vertex_ids = np.asarray(mesh.vertex_global_ids, dtype=np.int64)
     next_cell_id = (
         max(int(np.max(source_ids, initial=-1)) + 1, 0)
@@ -3488,6 +3607,43 @@ def adapt_mixed_mesh(
                 cell.interval_index,
             )
         )
+    return _MaterializedMixedTemplates(
+        output,
+        new_siblings,
+        schedule_changed,
+        next_cell_id,
+        next_vertex_id,
+    ), target_stencils
+
+
+class _BoundMixedTopology(NamedTuple):
+    edit: CellTopologyEdit
+    target_mesh: CellMesh
+    target_used: set[int]
+    retired: tuple[tuple[int, tuple[int, ...], int], ...]
+    coarsening_maps: tuple[MixedCoarseningMap, ...]
+    coarsening_partition: ReferenceCellPartition | None
+    exact_target_points: dict[int, _PointKey]
+    reference_maps: tuple[ReferenceCellMapWitnesses, ...]
+
+
+def _bind_mixed_topology_edit(
+    mesh: CellMesh,
+    admitted: _MixedSourceForest,
+    plan: _MixedTemplatePlan,
+    output: list[_TargetCell],
+    target_stencils: dict[int, _PointKey],
+    hierarchy: MixedAdaptationHierarchy | None,
+    root_mesh: CellMesh | None,
+    /,
+) -> _BoundMixedTopology:
+    """Recover retired entity IDs, bind lineage, and check the topology is unchanged."""
+    source_charts, root_points = admitted.source_charts, admitted.root_points
+    candidates, coordinate_rows, coarsen_sources = (
+        plan.candidates,
+        plan.coordinate_rows,
+        plan.coarsen_sources,
+    )
     target_used = {vertex for cell in output for vertex in cell.vertices}
     for identifier in target_used:
         if identifier not in target_stencils:
@@ -3575,6 +3731,37 @@ def adapt_mixed_mesh(
     reference_maps = _mixed_reference_maps(
         output, {value.parent_cell_id for value in coarsening_maps}
     )
+    return _BoundMixedTopology(
+        edit,
+        target_mesh,
+        target_used,
+        retired,
+        coarsening_maps,
+        coarsening_partition,
+        exact_target_points,
+        reference_maps,
+    )
+
+
+def _bind_mixed_target_geometry(
+    mesh: CellMesh,
+    bound: _BoundMixedTopology,
+    materialized: _MaterializedMixedTemplates,
+    hierarchy: MixedAdaptationHierarchy | None,
+    root_mesh: CellMesh | None,
+    source_geometry: CellGeometrySpec | None,
+    /,
+) -> tuple[
+    CellTopologyEdit,
+    CellMesh,
+    CellGeometrySpec | None,
+    tuple[tuple[ExactScalar, ...], ...] | None,
+]:
+    """Restrict the exact coordinate carrier and rebind it after evaluating the vertices."""
+    edit, target_mesh = bound.edit, bound.target_mesh
+    reference_maps, coarsening_maps = bound.reference_maps, bound.coarsening_maps
+    coarsening_partition = bound.coarsening_partition
+    output = materialized.output
     target_geometry = None
     exact_vertex_coordinates = None
     if source_geometry is not None:
@@ -3655,7 +3842,47 @@ def adapt_mixed_mesh(
                 source_map=retained_map,
                 source_mesh=target_mesh,
             )
+    return edit, target_mesh, target_geometry, exact_vertex_coordinates
 
+
+def _publish_mixed_adaptation_outcome(
+    mesh: CellMesh,
+    admitted: _MixedSourceForest,
+    plan: _MixedTemplatePlan,
+    materialized: _MaterializedMixedTemplates,
+    bound: _BoundMixedTopology,
+    edit: CellTopologyEdit,
+    target_mesh: CellMesh,
+    target_geometry: CellGeometrySpec | None,
+    exact_vertex_coordinates: tuple[tuple[ExactScalar, ...], ...] | None,
+    hierarchy: MixedAdaptationHierarchy | None,
+    root_mesh: CellMesh | None,
+    layer_columns: MixedLayerColumns | None,
+    /,
+) -> MixedAdaptationOutcome:
+    """Issue successor history and attach its periodic edit and exact transfer receipt."""
+    root_points, forest, source_ids = (
+        admitted.root_points,
+        admitted.forest,
+        admitted.source_ids,
+    )
+    target_used, retired, exact_target_points = (
+        bound.target_used,
+        bound.retired,
+        bound.exact_target_points,
+    )
+    coarsening_maps, reference_maps = bound.coarsening_maps, bound.reference_maps
+    coarsening_partition = bound.coarsening_partition
+    candidates, requested_refine, rejected, removed = (
+        plan.candidates,
+        plan.requested_refine,
+        plan.rejected,
+        plan.removed,
+    )
+    chosen, interfaces, closure_steps = plan.chosen, plan.interfaces, plan.closure_steps
+    output, new_siblings = materialized.output, materialized.new_siblings
+    schedule_changed = materialized.schedule_changed
+    next_cell_id, next_vertex_id = materialized.next_cell_id, materialized.next_vertex_id
     all_vertex_points = dict(root_points)
     for identifier in sorted(target_used):
         point = exact_target_points[identifier]
@@ -3792,6 +4019,76 @@ def adapt_mixed_mesh(
         target_geometry,
         exact_vertex_coordinates,
         coarsening_partition,
+    )
+
+
+def adapt_mixed_mesh(
+    mesh: CellMesh,
+    /,
+    *,
+    refine_cell_ids: ArrayLike = (),
+    coarsen_cell_ids: ArrayLike = (),
+    hierarchy: MixedAdaptationHierarchy | None = None,
+    cell_classes: ArrayLike | None = None,
+    protected_vertex_ids: ArrayLike | None = None,
+    protected_cell_ids: ArrayLike | None = None,
+    protected_edge_keys: ArrayLike | None = None,
+    protected_face_keys: ArrayLike | None = None,
+    layer_columns: MixedLayerColumns | None = None,
+    periodic_edge_lock: PeriodicRefinementEdgeLock | None = None,
+    source_geometry: CellGeometrySpec | None = None,
+    root_mesh: CellMesh | None = None,
+) -> MixedAdaptationOutcome:
+    """Build a face-conforming family-preserving refinement/coarsening edit.
+
+    ``cell_classes`` is aligned with source block order and separates material,
+    region, layer, and other organization classes without freezing the interface.
+    Coarsening marks identify all active children of each restored sibling family.
+    Starting from an already restricted geometry requires ``root_mesh`` bound
+    to its retained source topology. Exact charts and root vertex identities
+    seed the bounded forest and vertex ancestry, including inactive root IDs.
+    """
+    admitted = _admit_mixed_source_forest(
+        mesh, hierarchy, cell_classes, layer_columns, source_geometry, root_mesh
+    )
+    plan = _plan_mixed_templates(
+        mesh,
+        admitted,
+        hierarchy,
+        layer_columns,
+        refine_cell_ids=refine_cell_ids,
+        coarsen_cell_ids=coarsen_cell_ids,
+        periodic_edge_lock=periodic_edge_lock,
+        protected_vertex_ids=protected_vertex_ids,
+        protected_cell_ids=protected_cell_ids,
+        protected_edge_keys=protected_edge_keys,
+        protected_face_keys=protected_face_keys,
+    )
+    materialized, target_stencils = _materialize_mixed_templates(
+        mesh, admitted, plan, hierarchy, root_mesh
+    )
+    bound = _bind_mixed_topology_edit(
+        mesh, admitted, plan, materialized.output, target_stencils, hierarchy, root_mesh
+    )
+    del target_stencils
+    edit, target_mesh, target_geometry, exact_vertex_coordinates = (
+        _bind_mixed_target_geometry(
+            mesh, bound, materialized, hierarchy, root_mesh, source_geometry
+        )
+    )
+    return _publish_mixed_adaptation_outcome(
+        mesh,
+        admitted,
+        plan,
+        materialized,
+        bound,
+        edit,
+        target_mesh,
+        target_geometry,
+        exact_vertex_coordinates,
+        hierarchy,
+        root_mesh,
+        layer_columns,
     )
 
 

@@ -16,7 +16,7 @@ from phydrax.discretization.finite_volume import (
 from phydrax.discretization.vem import prepare_polyhedral_h1_virtual_element_3d
 
 
-def test_fvb_shared_cutovers_scenario_1() -> None:
+def test_rank_two_periodic_cell_preserves_orthogonal_component() -> None:
     cell = PeriodicCell(np.asarray([[2.0, 0.0, 0.0], [0.5, 1.5, 0.0]], dtype=np.float64))
     point = jnp.asarray([2.25, -0.1, 3.0])
     wrapped, images = cell.wrap(point)
@@ -27,6 +27,9 @@ def test_fvb_shared_cutovers_scenario_1() -> None:
     assert jnp.allclose(
         cell.vectors @ cell.reciprocal_vectors.T, 2.0 * jnp.pi * jnp.eye(2)
     )
+
+
+def test_root_polyhedral_connectivity_drives_degree_one_vem() -> None:
     points = np.asarray(
         [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
     )
@@ -43,6 +46,9 @@ def test_fvb_shared_cutovers_scenario_1() -> None:
     constant = jnp.ones((4,))
     assert jnp.linalg.norm(prepared.mv(constant)) < 1e-10
     assert prepared.evidence.minimum_volume > 0.0
+
+
+def test_pathological_polyhedral_arity_keeps_actual_storage_linear() -> None:
     arity = 256
     tetrahedron_count = 128
     pyramid = (tuple(reversed(range(arity))),) + tuple(

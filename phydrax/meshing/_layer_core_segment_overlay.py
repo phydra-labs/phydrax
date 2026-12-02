@@ -390,6 +390,102 @@ def replay_source_edge_face_overlays(
     return output
 
 
+def _publish_segment_overlay_coverage(
+    authored: NativeLayerCoreSource,
+    mesh: CellMesh,
+    original_edge_rows: tuple[int, ...],
+    candidates: dict[int, list[_Candidate]],
+    identities: dict[int, tuple[str, tuple[str, ...]]],
+    covered: dict[int, list[_Interval]],
+) -> tuple[GeometryAssociation, ...]:
+    output = []
+    for edge in original_edge_rows:
+        selected: list[_Candidate] = []
+        occupied = list(covered[edge])
+        for candidate in sorted(candidates[edge], key=repr):
+            start, end, face, cell, local, witness_id, first, last, sides, chart_id = (
+                candidate
+            )
+            for lower, upper in _subtract((start, end), occupied):
+                alpha = (lower - start) / (end - start)
+                beta = (upper - start) / (end - start)
+                restricted = tuple(
+                    tuple(
+                        a + fraction * (b - a) for a, b in zip(first, last, strict=True)
+                    )
+                    for fraction in (alpha, beta)
+                )
+                selected.append(
+                    (
+                        lower,
+                        upper,
+                        face,
+                        cell,
+                        local,
+                        witness_id,
+                        restricted[0],
+                        restricted[1],
+                        sides,
+                        chart_id,
+                    )
+                )
+                occupied.append((lower, upper))
+        cursor = Fraction(0)
+        for lower, upper in sorted(occupied):
+            if lower != cursor or upper <= lower:
+                raise ValueError(
+                    f"Original source edge {edge} has a gap or overlap in its edge/face support."
+                )
+            cursor = upper
+        if cursor != Fraction(1):
+            raise ValueError(
+                f"Original source edge {edge} has incomplete edge/face support."
+            )
+        identity, path = identities[edge]
+        for (
+            lower,
+            upper,
+            face,
+            cell,
+            local,
+            witness_id,
+            first,
+            last,
+            sides,
+            chart_id,
+        ) in selected:
+            tokens_row = rational_chart_tokens(((first, last),))[0]
+            output.append(
+                GeometryAssociation(
+                    GeometryAssociationKind.PIECEWISE_LINEAR,
+                    authored.source_id,
+                    authored.source_revision,
+                    mesh.entity_set(2).entity_set_id,
+                    np.asarray([face], dtype=np.int64),
+                    (identity,),
+                    np.zeros((1,), dtype=np.float64),
+                    exact=True,
+                    source_roles=(GeometrySourceEntityRole.EDGE,),
+                    source_occurrence_paths=(path,),
+                    source_region_sides=(sides,),
+                    source_parameter_intervals=((lower, upper),),
+                    target_reference_pieces=(
+                        (
+                            (cell, local, (), tokens_row)
+                            if chart_id is None
+                            else SourceBoundaryImagePullback(
+                                cell, local, tokens_row, chart_id
+                            ),
+                        ),
+                    ),
+                    source_boundary_witness_id=witness_id,
+                    orientations=np.asarray([1], dtype=np.int8),
+                    provenance=GeometryAssociationProvenance.CLASSIFICATION,
+                )
+            )
+    return tuple(output)
+
+
 def _face_segment_overlays(
     source: NativeLayerCoreSource,
     mesh: CellMesh,
@@ -613,92 +709,9 @@ def _face_segment_overlays(
                             chart_id,
                         )
                     )
-    output = []
-    for edge in original_edge_rows:
-        selected: list[_Candidate] = []
-        occupied = list(covered[edge])
-        for candidate in sorted(candidates[edge], key=repr):
-            start, end, face, cell, local, witness_id, first, last, sides, chart_id = (
-                candidate
-            )
-            for lower, upper in _subtract((start, end), occupied):
-                alpha = (lower - start) / (end - start)
-                beta = (upper - start) / (end - start)
-                restricted = tuple(
-                    tuple(
-                        a + fraction * (b - a) for a, b in zip(first, last, strict=True)
-                    )
-                    for fraction in (alpha, beta)
-                )
-                selected.append(
-                    (
-                        lower,
-                        upper,
-                        face,
-                        cell,
-                        local,
-                        witness_id,
-                        restricted[0],
-                        restricted[1],
-                        sides,
-                        chart_id,
-                    )
-                )
-                occupied.append((lower, upper))
-        cursor = Fraction(0)
-        for lower, upper in sorted(occupied):
-            if lower != cursor or upper <= lower:
-                raise ValueError(
-                    f"Original source edge {edge} has a gap or overlap in its edge/face support."
-                )
-            cursor = upper
-        if cursor != Fraction(1):
-            raise ValueError(
-                f"Original source edge {edge} has incomplete edge/face support."
-            )
-        identity, path = identities[edge]
-        for (
-            lower,
-            upper,
-            face,
-            cell,
-            local,
-            witness_id,
-            first,
-            last,
-            sides,
-            chart_id,
-        ) in selected:
-            tokens_row = rational_chart_tokens(((first, last),))[0]
-            output.append(
-                GeometryAssociation(
-                    GeometryAssociationKind.PIECEWISE_LINEAR,
-                    authored.source_id,
-                    authored.source_revision,
-                    mesh.entity_set(2).entity_set_id,
-                    np.asarray([face], dtype=np.int64),
-                    (identity,),
-                    np.zeros((1,), dtype=np.float64),
-                    exact=True,
-                    source_roles=(GeometrySourceEntityRole.EDGE,),
-                    source_occurrence_paths=(path,),
-                    source_region_sides=(sides,),
-                    source_parameter_intervals=((lower, upper),),
-                    target_reference_pieces=(
-                        (
-                            (cell, local, (), tokens_row)
-                            if chart_id is None
-                            else SourceBoundaryImagePullback(
-                                cell, local, tokens_row, chart_id
-                            ),
-                        ),
-                    ),
-                    source_boundary_witness_id=witness_id,
-                    orientations=np.asarray([1], dtype=np.int8),
-                    provenance=GeometryAssociationProvenance.CLASSIFICATION,
-                )
-            )
-    return tuple(output)
+    return _publish_segment_overlay_coverage(
+        authored, mesh, original_edge_rows, candidates, identities, covered
+    )
 
 
 def _validate_image_source_edge_segments(

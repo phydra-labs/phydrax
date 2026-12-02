@@ -329,6 +329,65 @@ def _validate_boundaries(
             )
 
 
+def _admit_pic_population_processes(
+    solver: AbstractPreparedPICFieldSolver,
+    species: Sequence[PICSpeciesPlan],
+    processes: Sequence[AbstractPICProcess],
+    key: PRNGKey | None,
+    /,
+) -> tuple[tuple[PICSpeciesPlan, ...], tuple[AbstractPICProcess, ...]]:
+    """Bind process indices and charge redistribution to the admitted population."""
+    if not isinstance(solver, AbstractPreparedPICFieldSolver):
+        raise TypeError("solver must be an AbstractPreparedPICFieldSolver.")
+    species_ = tuple(species)
+    if not species_ or any(not isinstance(v, PICSpeciesPlan) for v in species_):
+        raise TypeError("species must be a nonempty sequence of PICSpeciesPlan.")
+    if len({value.species_id for value in species_}) != len(species_):
+        raise ValueError("PIC species identities must be distinct.")
+    solver.validate_species(species_)
+    processes_ = tuple(processes)
+    if any(not isinstance(value, AbstractPICProcess) for value in processes_):
+        raise TypeError("processes must be AbstractPICProcess instances.")
+    if any(
+        index < 0 or index >= len(species_)
+        for value in processes_
+        for index in value.species_indices
+    ):
+        raise ValueError("A PIC process references a species outside the run.")
+    if any(value.stochastic for value in processes_) and key is None:
+        raise ValueError("Stochastic PIC processes require a root key.")
+    redistributing = [value for value in processes_ if value.redistributes_charge]
+    if any(value.stage != "population" for value in redistributing):
+        raise ValueError("Charge-redistributing PIC processes must be population-stage.")
+    if redistributing and not isinstance(solver, PICGaussProjection):
+        raise TypeError(
+            "Charge-redistributing PIC processes require a field solver implementing "
+            "PICGaussProjection."
+        )
+    return species_, processes_
+
+
+def _certify_pic_filters(
+    solver: AbstractPreparedPICFieldSolver,
+    filters: Sequence[AbstractPICFieldFilter],
+    pairing_tolerance: float,
+    /,
+) -> tuple[tuple[AbstractPICFieldFilter, ...], tuple[PICFilterContinuityReport, ...]]:
+    filters_ = tuple(filters)
+    if any(not isinstance(value, AbstractPICFieldFilter) for value in filters_):
+        raise TypeError("filters must be AbstractPICFieldFilter instances.")
+    reports = tuple(value.continuity_report(solver) for value in filters_)
+    for report in reports:
+        if not report.interior_commutation_defect <= float(pairing_tolerance):
+            raise ValueError(
+                f"PIC filter interior commutation defect "
+                f"{report.interior_commutation_defect:.3e} exceeds "
+                f"{float(pairing_tolerance):.1e}: filtered current would not "
+                "conserve filtered charge."
+            )
+    return filters_, reports
+
+
 class ElectromagneticPICPlan(StrictModule, NonTrainableState):
     """Explicit electromagnetic PIC over one prepared PIC field solver.
 
@@ -384,53 +443,16 @@ class ElectromagneticPICPlan(StrictModule, NonTrainableState):
         constraint_tolerance: float = 1.0e-8,
         pairing_tolerance: float = 1.0e-9,
     ) -> None:
-        if not isinstance(solver, AbstractPreparedPICFieldSolver):
-            raise TypeError("solver must be an AbstractPreparedPICFieldSolver.")
-        species_ = tuple(species)
-        if not species_ or any(not isinstance(v, PICSpeciesPlan) for v in species_):
-            raise TypeError("species must be a nonempty sequence of PICSpeciesPlan.")
-        if len({value.species_id for value in species_}) != len(species_):
-            raise ValueError("PIC species identities must be distinct.")
-        solver.validate_species(species_)
-        processes_ = tuple(processes)
-        if any(not isinstance(value, AbstractPICProcess) for value in processes_):
-            raise TypeError("processes must be AbstractPICProcess instances.")
-        if any(
-            index < 0 or index >= len(species_)
-            for value in processes_
-            for index in value.species_indices
-        ):
-            raise ValueError("A PIC process references a species outside the run.")
-        if any(value.stochastic for value in processes_) and key is None:
-            raise ValueError("Stochastic PIC processes require a root key.")
-        redistributing = [value for value in processes_ if value.redistributes_charge]
-        if any(value.stage != "population" for value in redistributing):
-            raise ValueError(
-                "Charge-redistributing PIC processes must be population-stage."
-            )
-        if redistributing and not isinstance(solver, PICGaussProjection):
-            raise TypeError(
-                "Charge-redistributing PIC processes require a field solver implementing "
-                "PICGaussProjection."
-            )
+        species_, processes_ = _admit_pic_population_processes(
+            solver, species, processes, key
+        )
         declared = _validated_ownership(ownership, processes_)
         if boundaries is not None:
             _validate_boundaries(solver, len(species_), boundaries)
         recorders_ = tuple(recorders)
         if any(not isinstance(value, AbstractPICRecorder) for value in recorders_):
             raise TypeError("recorders must be AbstractPICRecorder instances.")
-        filters_ = tuple(filters)
-        if any(not isinstance(value, AbstractPICFieldFilter) for value in filters_):
-            raise TypeError("filters must be AbstractPICFieldFilter instances.")
-        reports = tuple(value.continuity_report(solver) for value in filters_)
-        for report in reports:
-            if not report.interior_commutation_defect <= float(pairing_tolerance):
-                raise ValueError(
-                    f"PIC filter interior commutation defect "
-                    f"{report.interior_commutation_defect:.3e} exceeds "
-                    f"{float(pairing_tolerance):.1e}: filtered current would not "
-                    "conserve filtered charge."
-                )
+        filters_, reports = _certify_pic_filters(solver, filters, pairing_tolerance)
         guards = tuple(cherenkov_guards)
         if any(not isinstance(value, PICCherenkovGuard) for value in guards):
             raise TypeError("cherenkov_guards must be PICCherenkovGuard instances.")

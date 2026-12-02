@@ -97,7 +97,7 @@ def _deep_applicability(training_path_id: Any) -> Any:
     )
 
 
-def test_frontier_candidates_scenario_1() -> None:
+def test_deep_bsde_validation_cannot_be_relabeled_from_training() -> None:
     result = _deep_result()
     separated = deep_bsde_independent_validation(
         _deep_applicability("training-path"),
@@ -120,6 +120,9 @@ def test_frontier_candidates_scenario_1() -> None:
     assert bool(separated.valid)
     assert not reused.independent
     assert not bool(reused.valid)
+
+
+def test_tensor_reconstruction_and_rank_evidence_fail_closed() -> None:
     dense = jnp.asarray([[1.0, 2.0], [2.0, 4.0]])
     law, applicability, approximation, validation, support, causality = _tensor_fixture(
         dense, 1e-6

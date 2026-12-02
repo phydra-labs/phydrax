@@ -16,7 +16,7 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, cast, Generic, TypeAlias, TypedDict, TypeVar
+from typing import Any, cast, Generic, NamedTuple, TypeAlias, TypedDict, TypeVar
 
 import equinox as eqx
 import jax
@@ -25,6 +25,7 @@ import numpy as np
 from jax import Array
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 from jax.typing import ArrayLike
+from numpy.typing import NDArray
 
 from ..._array_archive import ArrayArchiveCorruptionError, ArrayArchiveLimits
 from ..._execution_pool import (
@@ -2983,6 +2984,246 @@ def prepare_cardiovascular_scheduler(
     )
 
 
+class _ScheduleEventBank(NamedTuple):
+    source: NDArray[np.int32]
+    times: NDArray[np.float64]
+    active: NDArray[np.bool_]
+    before: NDArray[np.float64]
+    after: NDArray[np.float64]
+    slope: NDArray[np.float64]
+    saltation: NDArray[np.bool_]
+
+
+def _localized_schedule_crossings(
+    plan: CardiovascularMultiratePlan,
+    crossing: tuple[int, ...],
+    segment_state: State,
+    proposed_state: State,
+    subsystem: str,
+    segment_start: float,
+    step_end: float,
+    start_guards: NDArray[np.float64],
+    end_guards: NDArray[np.float64],
+    advance: ScheduleAdvance[State],
+    event_values: EventEvaluator[State],
+    initial_signature: tuple[Any, tuple[tuple[tuple[int, ...], str], ...]],
+) -> tuple[float, tuple[tuple[float, int, State, float], ...]] | None:
+    localized: list[tuple[float, int, State, float]] = []
+    for event_index in crossing:
+        result = _localize_event(
+            plan,
+            event_index,
+            segment_state,
+            proposed_state,
+            subsystem,
+            segment_start,
+            step_end,
+            start_guards[event_index],
+            end_guards[event_index],
+            advance,
+            event_values,
+            initial_signature,
+        )
+        if result is None:
+            return None
+        localized.append(result)
+    earliest = min(item[0] for item in localized)
+    simultaneous = tuple(
+        sorted(
+            (
+                item
+                for item in localized
+                if abs(item[0] - earliest) <= plan.localization_tolerance_ms
+            ),
+            key=lambda item: (
+                plan.events[item[1]].priority,
+                plan.events[item[1]].source_id,
+            ),
+        )
+    )
+    return earliest, simultaneous
+
+
+def _apply_schedule_resets(
+    plan: CardiovascularMultiratePlan,
+    simultaneous: tuple[tuple[float, int, State, float], ...],
+    localized_time: float,
+    segment_width: float,
+    start_guards: NDArray[np.float64],
+    end_guards: NDArray[np.float64],
+    reset_event: EventReset[State],
+    event_values: EventEvaluator[State],
+    initial_signature: tuple[Any, tuple[tuple[tuple[int, ...], str], ...]],
+    records: _ScheduleEventBank,
+    event_count: int,
+    terminal: bool,
+) -> tuple[State, int, bool, CardiovascularRuntimeStatus]:
+    reset_state = min(simultaneous, key=lambda item: item[0])[2]
+    for _, event_index, _, root_guard in simultaneous:
+        if event_count >= records.source.size:
+            return (
+                reset_state,
+                event_count,
+                terminal,
+                CardiovascularRuntimeStatus.EVENT_CAPACITY_EXCEEDED,
+            )
+        event = plan.events[event_index]
+        reset = reset_event(reset_state, event.source_id, localized_time)
+        if not isinstance(reset, CardiovascularStepCandidate):
+            raise TypeError("reset_event must return CardiovascularStepCandidate.")
+        _require_state_signature(reset.state, initial_signature, "reset_event")
+        if not reset.accepted:
+            return (
+                reset_state,
+                event_count,
+                terminal,
+                CardiovascularRuntimeStatus.EVENT_RESET_REJECTED,
+            )
+        post_guards, post_finite = _evaluate_event_values(
+            event_values, reset.state, localized_time, len(plan.events)
+        )
+        if not post_finite:
+            return (
+                reset_state,
+                event_count,
+                terminal,
+                CardiovascularRuntimeStatus.EVENT_RESET_REJECTED,
+            )
+        records.source[event_count] = event_index
+        records.times[event_count] = localized_time
+        records.active[event_count] = True
+        records.before[event_count] = root_guard
+        records.after[event_count] = post_guards[event_index]
+        guard_slope = (
+            abs(end_guards[event_index] - start_guards[event_index]) / segment_width
+        )
+        records.slope[event_count] = guard_slope
+        saltation_policy = event.saltation_policy
+        records.saltation[event_count] = bool(
+            saltation_policy is not None
+            and guard_slope >= saltation_policy.minimum_absolute_slope_per_ms
+            and math.isfinite(post_guards[event_index])
+        )
+        event_count += 1
+        reset_state = reset.state
+        terminal = terminal or event.terminal
+    return reset_state, event_count, terminal, CardiovascularRuntimeStatus.SUCCESS
+
+
+def _attempt_scheduled_interval(
+    plan: CardiovascularMultiratePlan,
+    segment_state: State,
+    subsystem: str,
+    segment_start: float,
+    step_end: float,
+    advance: ScheduleAdvance[State],
+    event_values: EventEvaluator[State],
+    reset_event: EventReset[State],
+    initial_signature: tuple[Any, tuple[tuple[tuple[int, ...], str], ...]],
+    events: _ScheduleEventBank,
+    event_count: int,
+) -> tuple[State, int, bool, CardiovascularRuntimeStatus]:
+    success = CardiovascularRuntimeStatus.SUCCESS
+    while segment_start < step_end:
+        proposed = advance(segment_state, subsystem, segment_start, step_end)
+        if not isinstance(proposed, CardiovascularStepCandidate):
+            raise TypeError("advance must return CardiovascularStepCandidate.")
+        _require_state_signature(proposed.state, initial_signature, "advance")
+        if not proposed.accepted:
+            return (
+                segment_state,
+                event_count,
+                False,
+                CardiovascularRuntimeStatus.STEP_REJECTED,
+            )
+        if not plan.events:
+            return proposed.state, event_count, False, success
+        start_guards, start_finite = _evaluate_event_values(
+            event_values, segment_state, segment_start, len(plan.events)
+        )
+        end_guards, end_finite = _evaluate_event_values(
+            event_values, proposed.state, step_end, len(plan.events)
+        )
+        if not start_finite or not end_finite:
+            return (
+                segment_state,
+                event_count,
+                False,
+                CardiovascularRuntimeStatus.EVENT_LOCALIZATION_FAILED,
+            )
+        crossing = tuple(
+            index
+            for index, event in enumerate(plan.events)
+            if _event_crossed(event, start_guards[index], end_guards[index])
+        )
+        if not crossing:
+            return proposed.state, event_count, False, success
+        if event_count >= events.source.size:
+            return (
+                segment_state,
+                event_count,
+                False,
+                CardiovascularRuntimeStatus.EVENT_CAPACITY_EXCEEDED,
+            )
+        localized = _localized_schedule_crossings(
+            plan,
+            crossing,
+            segment_state,
+            proposed.state,
+            subsystem,
+            segment_start,
+            step_end,
+            start_guards,
+            end_guards,
+            advance,
+            event_values,
+            initial_signature,
+        )
+        if localized is None:
+            return (
+                segment_state,
+                event_count,
+                False,
+                CardiovascularRuntimeStatus.EVENT_LOCALIZATION_FAILED,
+            )
+        localized_time, simultaneous = localized
+        reset_state, event_count, terminal, status = _apply_schedule_resets(
+            plan,
+            simultaneous,
+            localized_time,
+            step_end - segment_start,
+            start_guards,
+            end_guards,
+            reset_event,
+            event_values,
+            initial_signature,
+            events,
+            event_count,
+            False,
+        )
+        if status is not success:
+            return segment_state, event_count, terminal, status
+        segment_state = reset_state
+        if terminal:
+            return segment_state, event_count, True, success
+        next_time = min(step_end, localized_time + plan.localization_tolerance_ms)
+        if next_time > localized_time:
+            nudge = advance(segment_state, subsystem, localized_time, next_time)
+            if not isinstance(nudge, CardiovascularStepCandidate):
+                raise TypeError("advance must return CardiovascularStepCandidate.")
+            _require_state_signature(nudge.state, initial_signature, "advance nudge")
+            if not nudge.accepted:
+                return (
+                    segment_state,
+                    event_count,
+                    False,
+                    CardiovascularRuntimeStatus.STEP_REJECTED,
+                )
+            segment_state = nudge.state
+        segment_start = next_time
+    return segment_state, event_count, False, success
+
+
 def run_cardiovascular_schedule(
     prepared: PreparedCardiovascularScheduler,
     initial_state: State,
@@ -3023,13 +3264,15 @@ def run_cardiovascular_schedule(
     maximum_events = _prepared_event_capacity(prepared)
     active_steps = count * prepared.steps_per_macro
     scheduled_active = np.zeros((maximum_steps,), dtype=np.bool_)
-    event_source = np.full((maximum_events,), -1, dtype=np.int32)
-    event_times = np.zeros((maximum_events,), dtype=np.float64)
-    event_active = np.zeros((maximum_events,), dtype=np.bool_)
-    guard_before_record = np.zeros((maximum_events,), dtype=np.float64)
-    guard_after_record = np.zeros((maximum_events,), dtype=np.float64)
-    guard_slope_record = np.zeros((maximum_events,), dtype=np.float64)
-    saltation = np.zeros((maximum_events,), dtype=np.bool_)
+    events = _ScheduleEventBank(
+        source=np.full((maximum_events,), -1, dtype=np.int32),
+        times=np.zeros((maximum_events,), dtype=np.float64),
+        active=np.zeros((maximum_events,), dtype=np.bool_),
+        before=np.zeros((maximum_events,), dtype=np.float64),
+        after=np.zeros((maximum_events,), dtype=np.float64),
+        slope=np.zeros((maximum_events,), dtype=np.float64),
+        saltation=np.zeros((maximum_events,), dtype=np.bool_),
+    )
     state = initial_state
     initial_signature = _state_leaf_signature(initial_state)
     event_count = 0
@@ -3044,161 +3287,32 @@ def run_cardiovascular_schedule(
         subsystem = plan.subsystem_ids[owner]
         step_start = float(np.asarray(prepared.start_times_ms[scheduled_index]))
         step_end = float(np.asarray(prepared.end_times_ms[scheduled_index]))
-        segment_state = state
-        segment_start = step_start
-        while segment_start < step_end and not terminal:
-            proposed = advance(segment_state, subsystem, segment_start, step_end)
-            if not isinstance(proposed, CardiovascularStepCandidate):
-                raise TypeError("advance must return CardiovascularStepCandidate.")
-            _require_state_signature(proposed.state, initial_signature, "advance")
-            if not proposed.accepted:
-                status = CardiovascularRuntimeStatus.STEP_REJECTED
-                break
-            if not plan.events:
-                segment_state = proposed.state
-                segment_start = step_end
-                break
-            start_guards, start_finite = _evaluate_event_values(
-                event_values, segment_state, segment_start, len(plan.events)
-            )
-            end_guards, end_finite = _evaluate_event_values(
-                event_values, proposed.state, step_end, len(plan.events)
-            )
-            if not start_finite or not end_finite:
-                status = CardiovascularRuntimeStatus.EVENT_LOCALIZATION_FAILED
-                break
-            crossing = tuple(
-                index
-                for index, event in enumerate(plan.events)
-                if _event_crossed(event, start_guards[index], end_guards[index])
-            )
-            if not crossing:
-                segment_state = proposed.state
-                segment_start = step_end
-                break
-            if event_count >= maximum_events:
-                status = CardiovascularRuntimeStatus.EVENT_CAPACITY_EXCEEDED
-                break
-            localized: list[tuple[float, int, State, float]] = []
-            localization_failed = False
-            for event_index in crossing:
-                result = _localize_event(
-                    plan,
-                    event_index,
-                    segment_state,
-                    proposed.state,
-                    subsystem,
-                    segment_start,
-                    step_end,
-                    start_guards[event_index],
-                    end_guards[event_index],
-                    advance,
-                    event_values,
-                    initial_signature,
-                )
-                if result is None:
-                    localization_failed = True
-                    break
-                localized.append(result)
-            if localization_failed:
-                status = CardiovascularRuntimeStatus.EVENT_LOCALIZATION_FAILED
-                break
-            earliest = min(item[0] for item in localized)
-            simultaneous = tuple(
-                sorted(
-                    (
-                        item
-                        for item in localized
-                        if abs(item[0] - earliest) <= plan.localization_tolerance_ms
-                    ),
-                    key=lambda item: (
-                        plan.events[item[1]].priority,
-                        plan.events[item[1]].source_id,
-                    ),
-                )
-            )
-            localized_time = earliest
-            reset_state = min(simultaneous, key=lambda item: item[0])[2]
-            for _, event_index, _, root_guard in simultaneous:
-                if event_count >= maximum_events:
-                    status = CardiovascularRuntimeStatus.EVENT_CAPACITY_EXCEEDED
-                    break
-                event = plan.events[event_index]
-                reset = reset_event(reset_state, event.source_id, localized_time)
-                if not isinstance(reset, CardiovascularStepCandidate):
-                    raise TypeError(
-                        "reset_event must return CardiovascularStepCandidate."
-                    )
-                _require_state_signature(reset.state, initial_signature, "reset_event")
-                if not reset.accepted:
-                    status = CardiovascularRuntimeStatus.EVENT_RESET_REJECTED
-                    break
-                post_guards, post_finite = _evaluate_event_values(
-                    event_values, reset.state, localized_time, len(plan.events)
-                )
-                if not post_finite:
-                    status = CardiovascularRuntimeStatus.EVENT_RESET_REJECTED
-                    break
-                event_source[event_count] = event_index
-                event_times[event_count] = localized_time
-                event_active[event_count] = True
-                guard_before_record[event_count] = root_guard
-                guard_after_record[event_count] = post_guards[event_index]
-                guard_slope = abs(end_guards[event_index] - start_guards[event_index]) / (
-                    step_end - segment_start
-                )
-                guard_slope_record[event_count] = guard_slope
-                saltation_policy = event.saltation_policy
-                saltation[event_count] = bool(
-                    saltation_policy is not None
-                    and guard_slope >= saltation_policy.minimum_absolute_slope_per_ms
-                    and math.isfinite(post_guards[event_index])
-                )
-                event_count += 1
-                reset_state = reset.state
-                terminal = terminal or event.terminal
-            if status is not CardiovascularRuntimeStatus.SUCCESS:
-                break
-            segment_state = reset_state
-            if terminal:
-                segment_start = step_end
-            else:
-                next_time = min(
-                    step_end,
-                    localized_time + plan.localization_tolerance_ms,
-                )
-                if next_time > localized_time:
-                    nudge = advance(
-                        segment_state,
-                        subsystem,
-                        localized_time,
-                        next_time,
-                    )
-                    if not isinstance(nudge, CardiovascularStepCandidate):
-                        raise TypeError(
-                            "advance must return CardiovascularStepCandidate."
-                        )
-                    _require_state_signature(
-                        nudge.state, initial_signature, "advance nudge"
-                    )
-                    if not nudge.accepted:
-                        status = CardiovascularRuntimeStatus.STEP_REJECTED
-                        break
-                    segment_state = nudge.state
-                segment_start = next_time
+        segment_state, event_count, terminal, status = _attempt_scheduled_interval(
+            plan,
+            state,
+            subsystem,
+            step_start,
+            step_end,
+            advance,
+            event_values,
+            reset_event,
+            initial_signature,
+            events,
+            event_count,
+        )
         if status is CardiovascularRuntimeStatus.SUCCESS:
             state = segment_state
             completed_steps += 1
     evidence = _make_schedule_evidence(
         prepared,
         scheduled_active,
-        event_source,
-        event_times,
-        event_active,
-        guard_before_record,
-        guard_after_record,
-        guard_slope_record,
-        saltation,
+        events.source,
+        events.times,
+        events.active,
+        events.before,
+        events.after,
+        events.slope,
+        events.saltation,
         completed_steps,
         event_count,
         terminal,

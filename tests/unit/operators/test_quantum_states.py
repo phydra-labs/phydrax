@@ -18,7 +18,7 @@ SIGMA_Y = jnp.asarray([[0.0, -1.0j], [1.0j, 0.0]], dtype="complex128")
 SIGMA_Z = jnp.asarray([[1.0, 0.0], [0.0, -1.0]], dtype="complex128")
 
 
-def test_quantum_states_scenario_1() -> None:
+def test_pauli_expectations_norm_and_variance() -> None:
     time = phx.domain.TimeInterval(0.0, 1.0)
     state = time.Function()(jnp.asarray([1.0, 1.0], dtype="complex128") / jnp.sqrt(2.0))
     sigma_x = time.Function()(SIGMA_X)
@@ -30,6 +30,9 @@ def test_quantum_states_scenario_1() -> None:
     assert jnp.allclose(phx.operators.state_expectation(state, sigma_y).func(), 0.0)
     assert jnp.allclose(phx.operators.state_expectation(state, sigma_z).func(), 0.0)
     assert jnp.allclose(phx.operators.observable_variance(state, sigma_z).func(), 1.0)
+
+
+def test_rectangular_density_factor_is_physical() -> None:
     time = phx.domain.TimeInterval(0.0, 1.0)
     factor_value = jnp.asarray(
         [[1.0 + 1.0j, 0.2], [0.3j, 1.4], [0.5, -0.7j]],
@@ -43,6 +46,9 @@ def test_quantum_states_scenario_1() -> None:
     assert jnp.all(jnp.linalg.eigvalsh(value) >= -1e-12)
     assert jnp.allclose(phx.operators.hermiticity_residual(density).func(), 0.0)
     assert jnp.allclose(phx.operators.unit_trace_residual(density).func(), 0.0)
+
+
+def test_density_from_factor_rejects_zero_and_invalid_shapes() -> None:
     time = phx.domain.TimeInterval(0.0, 1.0)
     zero = phx.operators.density_from_factor(time.Function()(jnp.zeros((2, 1))))
     invalid = phx.operators.density_from_factor(time.Function()(jnp.ones((2,))))

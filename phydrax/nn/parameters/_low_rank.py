@@ -160,7 +160,8 @@ class LowRankUpdate(StrictModule, ParameterOwner):
             self.right = (
                 jr.normal(key, (spec.rank, input_size), dtype=value.dtype) * spec.stddev
             )
-        assert spec.alpha is not None
+        if spec.alpha is None:
+            raise RuntimeError("A normalized low-rank specification must have an alpha.")
         self.alpha = spec.alpha
         self.scaling = spec.scaling
 

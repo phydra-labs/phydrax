@@ -40,7 +40,9 @@ def _core(
     return grid, discretization, operators, tracer_space, transport
 
 
-def test_mac_passive_tracer_scenario_1() -> None:
+def test_passive_tracer_plan_rejects_nonperiodic_wrong_representation_and_location() -> (
+    None
+):
     grid = phx.discretization.TensorGridPlan(
         (phx.discretization.UniformCellAxisSpec(8),), axis_names=("x",)
     ).prepare(jnp.asarray([[0.0], [1.0]]))
@@ -73,6 +75,9 @@ def test_mac_passive_tracer_scenario_1() -> None:
     )
     with pytest.raises(ValueError, match="centered cell location"):
         MACPassiveTracerMacCormackPlan(operators, face_value)
+
+
+def test_passive_tracer_has_fixed_jit_shapes_and_finite_branchwise_gradient() -> None:
     _, discretization, _, tracer_space, transport = _core(cells=12)
     dtype = tracer_space.vector_space.dtype
     centers = discretization.cell_centers[..., 0]
@@ -87,6 +92,9 @@ def test_mac_passive_tracer_scenario_1() -> None:
     assert values.shape == tracer.shape
     assert gradient.shape == tracer.shape
     assert jnp.all(jnp.isfinite(gradient))
+
+
+def test_zero_velocity_and_constant_tracers_are_preserved_exactly() -> None:
     _, discretization, _, tracer_space, transport = _core()
     dtype = tracer_space.vector_space.dtype
     zero_velocity = tuple(
@@ -114,6 +122,11 @@ def test_mac_passive_tracer_scenario_1() -> None:
     assert translated.support_id == tracer_space.support_id
     assert translated.values.shape == discretization.cell_shape
     assert translated.limiter_active.shape == discretization.cell_shape
+
+
+def test_zero_correction_is_one_pass_predictor_and_nonfinite_velocity_fails_closed() -> (
+    None
+):
     _, discretization, _, tracer_space, transport = _core(
         cells=10, correction_strength=0.0
     )
@@ -129,6 +142,9 @@ def test_mac_passive_tracer_scenario_1() -> None:
     assert not failed.success
     assert not failed.finite
     assert int(failed.status) == MACPassiveTracerStatus.NONFINITE
+
+
+def test_maccormack_result_is_donor_bounded_and_integral_defect_is_diagnostic() -> None:
     _, discretization, _, tracer_space, transport = _core(cells=24)
     dtype = tracer_space.vector_space.dtype
     centers = discretization.cell_centers[..., 0]

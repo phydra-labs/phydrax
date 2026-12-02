@@ -243,7 +243,7 @@ def _context(state: Any, dt: Any = 0.1) -> Any:
     return PlantStepContext(state.time, state.time + dt, state.step_index)
 
 
-def test_robot_soft_fem_scenario_1() -> None:
+def test_reset_reports_complete_candidate_commit_and_current_sensor_evidence() -> None:
     plant = _plant()
     reset = plant.reset(jax.random.key(3), plant.parameters, initial_time=1.25)
 
@@ -255,6 +255,9 @@ def test_robot_soft_fem_scenario_1() -> None:
     assert reset.accepted_state.step_index == 0
     assert bool(reset.evidence.observation.successful)
     assert reset.evidence.capability_ids == plant.capabilities.capability_ids
+
+
+def test_manufactured_translation_preserves_zero_strain_energy_and_observation() -> None:
     plant = _plant(initial_velocity=(0.4, -0.2, 0.1))
     source = _reset(plant)
     command = plant.load_layout.zero_command(source.payload.displacement.dtype)
@@ -276,6 +279,9 @@ def test_robot_soft_fem_scenario_1() -> None:
     assert observation.displacement.shape == (1, 3)
     assert observation.force.shape == (1, 3)
     assert bool(observation.successful)
+
+
+def test_pressure_fiber_and_body_force_are_routed_by_name_into_native_fem_args() -> None:
     plant = _plant(commanded=True)
     source = _reset(plant)
     dtype = source.payload.displacement.dtype
@@ -300,7 +306,7 @@ def test_robot_soft_fem_scenario_1() -> None:
     )
 
 
-def test_robot_soft_fem_scenario_2() -> None:
+def test_soft_fem_viscoelastic_steps_commit_material_history() -> None:
     plant = _plant(material=True, constitutive=FEM_VISCOELASTICITY_CAPABILITY_ID)
     source = _reset(plant)
     command = plant.load_layout.zero_command(source.payload.displacement.dtype)
@@ -322,6 +328,9 @@ def test_robot_soft_fem_scenario_2() -> None:
         == plant.material_templates[0].state_version + 1
     )
     assert plant.capabilities.supports(FEM_VISCOELASTICITY_CAPABILITY_ID)
+
+
+def test_soft_fem_invalid_jacobian_preserves_accepted_digest_and_state() -> None:
     plant = _plant(inverted=True, initial_velocity=(0.4, 0.0, 0.0))
     source = _reset(plant)
     source_digest = plant.state_digest(source)
@@ -333,6 +342,9 @@ def test_robot_soft_fem_scenario_2() -> None:
     assert jnp.linalg.norm(result.candidate_state.payload.displacement) > 0.0
     assert plant.state_digest(result.accepted_state) == source_digest
     assert_tree_equal(result.accepted_state, source)
+
+
+def test_soft_fem_checkpoint_replay_matches_state_digests() -> None:
     plant = _plant(initial_velocity=(0.2, -0.1, 0.05))
     source = _reset(plant)
     checkpoint = plant.checkpoint(source)
@@ -360,7 +372,7 @@ def test_robot_soft_fem_scenario_2() -> None:
     assert plant.state_digest(replay.final_state) == expected[-1]
 
 
-def test_robot_soft_fem_scenario_3() -> None:
+def test_complete_state_and_control_codecs_round_trip_exactly() -> None:
     plant = _plant(material=True, constitutive=FEM_VISCOELASTICITY_CAPABILITY_ID)
     state = _reset(plant).payload
     dtype = state.displacement.dtype
@@ -379,6 +391,9 @@ def test_robot_soft_fem_scenario_3() -> None:
     assert_tree_equal(decoded_command, command)
     assert plant.capabilities.supports(FEM_EXACT_STATE_CODEC_CAPABILITY_ID)
     assert plant.capabilities.supports(FEM_EXACT_CONTROL_CODEC_CAPABILITY_ID)
+
+
+def test_capability_manifest_is_explicit_and_rejects_unimplemented_physics() -> None:
     linear = _plant()
     expected = (
         FEM_LINEAR_ELASTICITY_CAPABILITY_ID,

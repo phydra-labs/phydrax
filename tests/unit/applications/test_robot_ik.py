@@ -91,7 +91,7 @@ def _tip_transform() -> Any:
     return jnp.eye(4).at[0, 3].set(1.0)
 
 
-def test_robot_ik_scenario_1() -> None:
+def test_robot_inverse_kinematics_solves_named_frame_tasks() -> None:
     for task_kind in ("position", "orientation", "pose"):
         articulation = _one_joint_articulation("hinge")
         angle = jnp.asarray(0.6)
@@ -138,6 +138,11 @@ def test_robot_ik_scenario_1() -> None:
         )
         assert bool(result.kinematics.finite)
         assert bool(result.task_residuals[0].feasible)
+
+
+def test_robot_inverse_kinematics_distinguishes_reachable_and_joint_limited_target() -> (
+    None
+):
     articulation = _one_joint_articulation("prismatic")
     reachable = FramePositionTask(
         101,
@@ -176,6 +181,11 @@ def test_robot_ik_scenario_1() -> None:
     assert not bool(bounded_result.successful)
     assert int(bounded_result.status) == int(InverseKinematicsStatus.INFEASIBLE)
     assert float(bounded_result.task_residuals[0].bound_violation) > 0.4
+
+
+def test_robot_inverse_kinematics_distinguishes_optimizer_success_from_infeasible_tasks() -> (
+    None
+):
     articulation = _one_joint_articulation("prismatic")
     left = FramePositionTask(
         101,
@@ -203,7 +213,7 @@ def test_robot_ik_scenario_1() -> None:
     np.testing.assert_allclose(jnp.abs(residuals), jnp.asarray((0.25, 0.25)), atol=2.0e-6)
 
 
-def test_robot_ik_scenario_2() -> None:
+def test_pose_residual_is_invariant_to_target_quaternion_sign() -> None:
     articulation = _one_joint_articulation("hinge")
     target_angle = jnp.asarray(0.7)
     target_position = jnp.asarray((jnp.cos(target_angle), jnp.sin(target_angle), 0.0))
@@ -233,6 +243,9 @@ def test_robot_ik_scenario_2() -> None:
         negative_plan.residual(configuration),
         atol=2.0e-7,
     )
+
+
+def test_pi_rotation_chart_failure_is_typed_and_fails_closed() -> None:
     articulation = _one_joint_articulation("hinge")
     task = FrameOrientationTask(
         101,
@@ -250,6 +263,9 @@ def test_robot_ik_scenario_2() -> None:
     assert not bool(result.chart.valid)
     assert not bool(result.successful)
     assert int(result.status) == int(InverseKinematicsStatus.CHART_INVALID)
+
+
+def test_posture_residual_uses_articulation_configuration_difference() -> None:
     articulation = _one_joint_articulation("hinge")
     task = FrameOrientationTask(
         101,

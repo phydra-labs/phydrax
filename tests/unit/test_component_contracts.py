@@ -161,7 +161,7 @@ def _execution_contract(**overrides: Any) -> Any:
     return ModelExecutionContract(**fields)
 
 
-def test_component_contracts_scenario_1() -> None:
+def test_component_execution_and_derivative_declarations_admit_supported_routes() -> None:
     host = ExecutionCapabilities("host-inference", host_only=True)
     native = ExecutionCapabilities("native-jax")
     assert (host.jit, host.vmap) == (False, False)
@@ -213,6 +213,9 @@ def test_component_contracts_scenario_1() -> None:
     with pytest.raises(ValueError, match="Unknown derivative mode"):
         # ty: ignore[invalid-argument-type]
         supports_derivative(parameter_only, eager, mode="jvp")
+
+
+def test_component_randomness_admission_requires_declared_replay_contract() -> None:
     cases = (
         (None, {}, (True, "randomness-undeclared")),
         (None, {"authoritative": True}, (False, "randomness-undeclared")),
@@ -267,6 +270,9 @@ def test_component_contracts_scenario_1() -> None:
 
     with pytest.raises(ValueError, match="fixed-realization"):
         RandomnessContract("resampled", realization_id="mask-0")
+
+
+def test_component_precision_contract_sets_residual_floor() -> None:
     native = ComponentPrecisionContract.native(jnp.float32)
     assert native.compute_dtype == "float32"
     assert native.residual_floor(10.0) is None
@@ -339,7 +345,7 @@ def test_model_execution_contract_fingerprint_is_deterministic() -> None:
         _execution_contract(declared_capabilities="monotone")
 
 
-def test_component_contracts_scenario_2() -> None:
+def test_declared_capabilities_satisfy_declaration_requirements_only() -> None:
     model = _DeclaredMonotoneModel()
     contract = model.model_execution_contract()
     assert contract.certificates == ()
@@ -368,6 +374,9 @@ def test_component_contracts_scenario_2() -> None:
             model_contract=_execution_contract(declared_capabilities=("monotone",)),
             requirements=critical,
         )
+
+
+def test_default_model_execution_contract_is_conservative() -> None:
     contract = _undeclared_mlp().model_execution_contract()
     assert contract.regularity is None
     assert contract.precision is None
@@ -382,11 +391,17 @@ def test_component_contracts_scenario_2() -> None:
     }
     execution = contract.execution
     assert (execution.tier, execution.jit, execution.vmap) == ("native-jax", True, True)
+
+
+def test_default_contract_reads_ports_and_certificates() -> None:
     assert _PortedModel().model_execution_contract().ports == ModelPorts(
         inputs=(_position(),), outputs=(_temperature(),)
     )
     convex = InputConvexNetwork(in_size=2, width_size=4, depth=2, key=jax.random.key(1))
     assert convex.model_execution_contract().evidence == (("input-convex", CONSTRUCTED),)
+
+
+def test_component_binding_keeps_model_parameters_and_static_authority() -> None:
     model = _undeclared_mlp()
     binding = bind_component(model, ComponentAuthority.SURROGATE)
     parameters, model_state, fixed = partition_parameters(binding)
@@ -402,6 +417,9 @@ def test_component_contracts_scenario_2() -> None:
     assert contract.authority is ComponentAuthority.SURROGATE
     assert contract.slot_semantic_id is None
     assert contract.port_binding is None
+
+
+def test_component_binding_resolves_port_mapping() -> None:
     model = _PortedModel()
     owner = ModelPorts(
         inputs=(_position(space_id="plate"),), outputs=(_temperature(space_id="plate"),)
@@ -444,7 +462,7 @@ def test_component_contracts_scenario_2() -> None:
         )
 
 
-def test_component_contracts_scenario_3() -> None:
+def test_port_declaring_model_never_binds_without_owner_ports() -> None:
     model = _PortedModel()
     with pytest.raises(ValueError, match="'test.ported-closure'.*owner_ports"):
         bind_component(model, _PortedSlot)
@@ -476,11 +494,16 @@ def test_component_contracts_scenario_3() -> None:
             model_contract=_undeclared_mlp().model_execution_contract(),
             port_binding=evidence,
         )
+
+
+def test_concrete_slot_must_declare_authority_and_identity() -> None:
     with pytest.raises(TypeError, match="Abstract"):
 
         class _Undeclared(AbstractComponentSlot):
             component_authority: ClassVar[ComponentAuthority] = ComponentAuthority.MODEL
 
+
+def test_slot_requirements_need_constructed_evidence() -> None:
     with pytest.raises(ValueError, match="input-convex"):
         bind_component(_undeclared_mlp(), _ConvexClosureSlot)
     convex = InputConvexNetwork(in_size=2, width_size=4, depth=2, key=jax.random.key(1))
@@ -490,7 +513,7 @@ def test_component_contracts_scenario_3() -> None:
     assert contract.evidence == (("input-convex", CONSTRUCTED),)
 
 
-def test_component_contracts_scenario_4() -> None:
+def test_component_derivative_admission_rejects_undeclared_regularity() -> None:
     binding = bind_component(_undeclared_mlp(), ComponentAuthority.MODEL)
     admission = binding.contract(
         request=DifferentiationRequest((INPUT,), authority=ComponentAuthority.MODEL)
@@ -505,6 +528,9 @@ def test_component_contracts_scenario_4() -> None:
                 (INPUT,), authority=ComponentAuthority.SURROGATE
             )
         )
+
+
+def test_activation_regularity_contract_reports_known_and_unknown_functions() -> None:
     cases = (
         (jax.nn.identity, DerivativeRegularity.smooth(degree_bound=1)),
         (jax.nn.tanh, DerivativeRegularity.smooth()),

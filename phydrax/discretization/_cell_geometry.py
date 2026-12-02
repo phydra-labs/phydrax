@@ -340,6 +340,60 @@ def _quotient_chart_lift(
     return lift
 
 
+type _ExactReferenceBank = tuple[tuple[tuple[Fraction, ...], ...], ...]
+
+
+def _snapshot_restriction_reference_map(
+    reference_map: ReferenceCellMapWitnesses, cell_ids: np.ndarray, /
+) -> tuple[ReferenceCellMapWitnesses, _ExactReferenceBank]:
+    """Validate exact ancestry against this block, then freeze the execution shadow."""
+    chart_arguments = (
+        None
+        if reference_map.source_reference_chart_arguments is None
+        else freeze_reference_chart_arguments(
+            reference_map.source_reference_chart_arguments
+        )
+    )
+    retained_map = ReferenceCellMapWitnesses(
+        reference_map.target_cell_ids,
+        reference_map.source_cell_ids,
+        reference_map.target_cell_kind,
+        reference_map.source_cell_kind,
+        reference_map.source_reference_vertices,
+        reference_map.source_reference_exact_vertices,
+        chart_arguments,
+    )
+    exact = exact_reference_cell_vertices(retained_map)
+    target_ids = np.asarray(retained_map.target_cell_ids, dtype=np.int64)
+    source_ids = np.asarray(retained_map.source_cell_ids, dtype=np.int64)
+    if not np.array_equal(target_ids, np.arange(cell_ids.size)) or not np.array_equal(
+        source_ids, cell_ids
+    ):
+        raise ValueError(
+            "Reference-map ancestry must align local targets and parent-cell IDs."
+        )
+    target_copy = target_ids.copy()
+    source_copy = source_ids.copy()
+    point_copy = np.asarray(
+        retained_map.source_reference_vertices, dtype=np.float64
+    ).copy()
+    target_copy.setflags(write=False)
+    source_copy.setflags(write=False)
+    point_copy.setflags(write=False)
+    return (
+        ReferenceCellMapWitnesses(
+            target_copy,
+            source_copy,
+            retained_map.target_cell_kind,
+            retained_map.source_cell_kind,
+            point_copy,
+            exact,
+            chart_arguments,
+        ),
+        exact,
+    )
+
+
 class CellGeometryRestrictionSource(StrictModule, NonTrainableState):
     """Source-ID-bound parent cells and oriented vertices of a restriction."""
 
@@ -412,7 +466,7 @@ class CellGeometryRestrictionSource(StrictModule, NonTrainableState):
         reference_maps = []
         # Exact corner banks of the validated reference maps, aligned with
         # ``reference_maps``; each witness is validated exactly once.
-        exact_banks: list[tuple[tuple[tuple[Fraction, ...], ...], ...] | None] = []
+        exact_banks: list[_ExactReferenceBank | None] = []
         for name in names:
             cell_ids = np.asarray(block_parent_cell_ids[name], dtype=np.int64)
             vertex_ids = np.asarray(block_parent_vertex_ids[name], dtype=np.int64)
@@ -447,49 +501,10 @@ class CellGeometryRestrictionSource(StrictModule, NonTrainableState):
                 raise ValueError(
                     "Parent vertex IDs must be unique with trailing -1 padding; empty support requires exact reference-map ancestry."
                 )
-            exact: tuple[tuple[tuple[Fraction, ...], ...], ...] | None = None
+            exact = None
             if reference_map is not None:
-                chart_arguments = (
-                    None
-                    if reference_map.source_reference_chart_arguments is None
-                    else freeze_reference_chart_arguments(
-                        reference_map.source_reference_chart_arguments
-                    )
-                )
-                retained_map = ReferenceCellMapWitnesses(
-                    reference_map.target_cell_ids,
-                    reference_map.source_cell_ids,
-                    reference_map.target_cell_kind,
-                    reference_map.source_cell_kind,
-                    reference_map.source_reference_vertices,
-                    reference_map.source_reference_exact_vertices,
-                    chart_arguments,
-                )
-                exact = exact_reference_cell_vertices(retained_map)
-                target_ids = np.asarray(retained_map.target_cell_ids, dtype=np.int64)
-                source_ids = np.asarray(retained_map.source_cell_ids, dtype=np.int64)
-                if not np.array_equal(
-                    target_ids, np.arange(cell_ids.size)
-                ) or not np.array_equal(source_ids, cell_ids):
-                    raise ValueError(
-                        "Reference-map ancestry must align local targets and parent-cell IDs."
-                    )
-                target_copy = target_ids.copy()
-                source_copy = source_ids.copy()
-                point_copy = np.asarray(
-                    retained_map.source_reference_vertices, dtype=np.float64
-                ).copy()
-                target_copy.setflags(write=False)
-                source_copy.setflags(write=False)
-                point_copy.setflags(write=False)
-                reference_map = ReferenceCellMapWitnesses(
-                    target_copy,
-                    source_copy,
-                    retained_map.target_cell_kind,
-                    retained_map.source_cell_kind,
-                    point_copy,
-                    exact,
-                    chart_arguments,
+                reference_map, exact = _snapshot_restriction_reference_map(
+                    reference_map, cell_ids
                 )
             cells.append(jnp.asarray(cell_ids))
             vertices.append(jnp.asarray(vertex_ids))
@@ -3399,6 +3414,227 @@ class CellVertexGeometryElement(StrictModule, NonTrainableState):
         )
 
 
+def _evaluate_exact_expression(
+    expression: Expression,
+    point: tuple[ExactScalar, ...],
+    /,
+    *,
+    pyramid_target: bool = False,
+) -> ExactScalar:
+    def polynomial_value(
+        polynomial: Mapping[tuple[int, ...], ExactScalar],
+    ) -> ExactScalar:
+        total: ExactScalar = Fraction(0)
+        for exponent, coefficient in polynomial.items():
+            term: ExactScalar = coefficient
+            for coordinate, power in zip(point, exponent, strict=True):
+                if power == 1:
+                    term *= coordinate
+                elif power or type(coordinate) is not Fraction:
+                    term *= coordinate**power
+            total = total + term
+        return total
+
+    if not isinstance(expression, RationalPolynomial):
+        return polynomial_value(expression)
+    denominator = polynomial_value(expression.denominator)
+    if denominator:
+        return polynomial_value(expression.numerator) / denominator
+    apex = (Fraction(1, 2), Fraction(1, 2), Fraction(1))
+    if not pyramid_target or point != apex:
+        raise ValueError("Exact coordinate map denominator vanishes.")
+    normalized = normalize_pyramid_reference_expression(expression)
+    if normalized.apex_value is None:
+        raise ValueError("Exact coordinate map has no unique pyramid apex value.")
+    if not reference_chart_arguments_have_nonvanishing_denominators(
+        "hexahedron", (normalized.expression,)
+    ):
+        raise ValueError(
+            "Exact coordinate map has an unproved residual pyramid denominator."
+        )
+    return normalized.apex_value
+
+
+type _ExactPointRows = tuple[tuple[ExactScalar, ...], ...]
+type _PlainPointPlans = dict[
+    tuple[int, tuple[ExactScalar, ...]],
+    tuple[int, tuple[int, ...], tuple[int, ...], int],
+]
+type _PlainNodeImages = dict[tuple[int, int, tuple[int, ...]], tuple[Fraction, ...]]
+
+
+def _evaluate_plain_rational_cell(
+    basis: tuple[Any, ...],
+    points: _ExactPointRows,
+    coefficients: tuple[tuple[Fraction, ...], ...],
+    route_rows: list[int],
+    block_index: int,
+    scope: int,
+    point_plans: _PlainPointPlans,
+    images: _PlainNodeImages,
+    /,
+) -> tuple[tuple[Fraction, ...], ...]:
+    """Share sparse, integer-scaled basis evaluations across cells in a block."""
+    if len(basis) != len(coefficients):
+        raise ValueError("Exact coordinate basis and local coefficient bank disagree.")
+    cell_results = []
+    integer_coefficients: tuple[tuple[int, ...], ...] | None = None
+    coefficient_denominator = 1
+    for point in points:
+        exact_point = tuple(point)
+        point_key = (block_index, exact_point)
+        plan = point_plans.get(point_key)
+        if plan is None:
+            weights = cast(
+                tuple[Fraction, ...],
+                tuple(_evaluate_exact_expression(value, exact_point) for value in basis),
+            )
+            active = tuple(dof for dof, weight in enumerate(weights) if weight != 0)
+            denominator = lcm(*(weights[dof].denominator for dof in active))
+            plan = (
+                len(point_plans),
+                active,
+                tuple(
+                    weights[dof].numerator * (denominator // weights[dof].denominator)
+                    for dof in active
+                ),
+                denominator,
+            )
+            point_plans[point_key] = plan
+        ordinal, active, integer_weights, weight_denominator = plan
+        node_key = (ordinal, scope, tuple(route_rows[dof] for dof in active))
+        value = images.get(node_key)
+        if value is None:
+            if len(active) == 1 and integer_weights[0] == weight_denominator:
+                value = tuple(Fraction(item) for item in coefficients[active[0]])
+            elif not active:
+                value = tuple(Fraction(0) for _ in coefficients[0])
+            else:
+                if integer_coefficients is None:
+                    coefficient_denominator = lcm(
+                        *(item.denominator for row in coefficients for item in row)
+                    )
+                    integer_coefficients = tuple(
+                        tuple(
+                            item.numerator * (coefficient_denominator // item.denominator)
+                            for item in row
+                        )
+                        for row in coefficients
+                    )
+                value = tuple(
+                    Fraction(
+                        sum(
+                            integer_coefficients[dof][axis] * weight
+                            for dof, weight in zip(active, integer_weights, strict=True)
+                        ),
+                        coefficient_denominator * weight_denominator,
+                    )
+                    for axis in range(len(coefficients[0]))
+                )
+            images[node_key] = value
+        cell_results.append(value)
+    return tuple(cell_results)
+
+
+type _ExactBasis = tuple[Expression, ...]
+type _ClassifiedBasis = tuple[_ExactBasis, bool]
+type _ComposedImages = dict[
+    tuple[int, bytes, tuple[ExactScalar, ...]], tuple[ExactScalar, ...]
+]
+
+
+def _is_rational_polynomial(value: Expression, /) -> bool:
+    return not isinstance(value, RationalPolynomial) and all(
+        isinstance(term, Fraction) for term in value.values()
+    )
+
+
+def _classify_exact_basis(basis: _ExactBasis, /) -> _ClassifiedBasis:
+    return basis, all(_is_rational_polynomial(value) for value in basis)
+
+
+def _exact_rational_chart_parts(
+    element: ScalarCoordinateElement,
+    block_index: int,
+    local_row: int,
+    root_bases: dict[int, _ClassifiedBasis],
+    /,
+) -> tuple[_ExactBasis, _ExactBasis] | None:
+    """Admit exact evaluation through the chart without symbolic composition."""
+    if isinstance(element, PerCellRestrictedCellGeometryElement):
+        arguments = element.chart_arguments(local_row)
+    elif isinstance(
+        element,
+        RestrictedCellGeometryElement
+        | PolynomialComposedCellGeometryElement
+        | RationalComposedCellGeometryElement,
+    ):
+        arguments = coordinate_reference_arguments(element, cell_row=local_row)
+        if arguments is None:
+            raise ValueError("Composed coordinate element must retain its exact chart.")
+    else:
+        return None
+    cached = root_bases.get(block_index)
+    if cached is None:
+        cached = _classify_exact_basis(coordinate_effective_basis(element.source_element))
+        root_bases[block_index] = cached
+    root_basis, rational_basis = cached
+    if not rational_basis or not all(
+        _is_rational_polynomial(value) for value in arguments
+    ):
+        return None
+    return tuple(arguments), root_basis
+
+
+def _evaluate_composed_rational_cell(
+    chart: tuple[_ExactBasis, _ExactBasis],
+    points: _ExactPointRows,
+    coefficients: tuple[tuple[ExactScalar, ...], ...],
+    route: np.ndarray,
+    block_index: int,
+    images: _ComposedImages,
+    /,
+) -> _ExactPointRows:
+    """Reuse each rational image for matching root point and coefficient route."""
+    arguments, root_basis = chart
+    if len(root_basis) != len(coefficients):
+        raise ValueError("Exact coordinate basis and local coefficient bank disagree.")
+    route_key = route.tobytes()
+    cell_results = []
+    for point in points:
+        image = tuple(
+            _evaluate_exact_expression(value, tuple(point)) for value in arguments
+        )
+        key = (block_index, route_key, image)
+        value = images.get(key)
+        if value is None:
+            weights = tuple(
+                _evaluate_exact_expression(basis, image) for basis in root_basis
+            )
+            value = tuple(
+                sum(
+                    (
+                        coefficients[dof][axis] * weights[dof]
+                        for dof in range(len(weights))
+                    ),
+                    Fraction(0),
+                )
+                for axis in range(len(coefficients[0]))
+            )
+            images[key] = value
+        cell_results.append(value)
+    return tuple(cell_results)
+
+
+def _exact_points_are_rational(points: _ExactPointRows, /) -> bool:
+    for point in points:
+        if any(not isinstance(value, (Fraction, RadicalElement)) for value in point):
+            raise TypeError(
+                "Exact reference points must use Fraction or RadicalElement scalars."
+            )
+    return all(isinstance(value, Fraction) for point in points for value in point)
+
+
 class CellGeometrySpec(StrictModule, NonTrainableState):
     """Per-block coordinate elements, routes, values, and source-map identity."""
 
@@ -3763,12 +3999,6 @@ class CellGeometrySpec(StrictModule, NonTrainableState):
         /,
     ) -> tuple[tuple[tuple[ExactScalar, ...], ...], ...]:
         """Evaluate exact polynomial/rational source maps at exact reference points."""
-        from ._coordinate_enclosure import (
-            linear_combinations,
-            RationalPolynomial,
-        )
-        from ._exact_algebraic_geometry import RadicalElement
-
         elements, routes, _ = self.resolve(mesh)
         identifiers = np.asarray(cell_global_ids)
         if identifiers.ndim != 1 or identifiers.dtype.kind not in "iu":
@@ -3786,118 +4016,13 @@ class CellGeometrySpec(StrictModule, NonTrainableState):
             ):
                 row_by_cell[int(identifier)] = (block_index, local_row)
 
-        def evaluate(
-            expression: Expression,
-            point: tuple[ExactScalar, ...],
-            /,
-            *,
-            pyramid_target: bool = False,
-        ) -> ExactScalar:
-            def polynomial_value(
-                polynomial: Mapping[tuple[int, ...], ExactScalar],
-            ) -> ExactScalar:
-                total: ExactScalar = Fraction(0)
-                for exponent, coefficient in polynomial.items():
-                    term: ExactScalar = coefficient
-                    for coordinate, power in zip(point, exponent, strict=True):
-                        if power == 1:
-                            term *= coordinate
-                        elif power or type(coordinate) is not Fraction:
-                            term *= coordinate**power
-                    total = total + term
-                return total
-
-            if isinstance(expression, RationalPolynomial):
-                denominator = polynomial_value(expression.denominator)
-                if not denominator:
-                    apex = (Fraction(1, 2), Fraction(1, 2), Fraction(1))
-                    if not pyramid_target or point != apex:
-                        raise ValueError("Exact coordinate map denominator vanishes.")
-                    normalized = normalize_pyramid_reference_expression(expression)
-                    if normalized.apex_value is None:
-                        raise ValueError(
-                            "Exact coordinate map has no unique pyramid apex value."
-                        )
-                    if not reference_chart_arguments_have_nonvanishing_denominators(
-                        "hexahedron", (normalized.expression,)
-                    ):
-                        raise ValueError(
-                            "Exact coordinate map has an unproved residual pyramid denominator."
-                        )
-                    return normalized.apex_value
-                return polynomial_value(expression.numerator) / denominator
-            return polynomial_value(expression)
-
-        # A composed cell evaluates its chart at each point and its root basis
-        # (shared by the block) at the image. For polynomial charts and bases
-        # with rational data this is the exact value of the composed map,
-        # without composing the basis symbolically per cell.
-        root_bases: dict[int, tuple[tuple[Any, ...], bool]] = {}
-
-        def rational_polynomial(value: Any, /) -> bool:
-            return not isinstance(value, RationalPolynomial) and all(
-                isinstance(term, Fraction) for term in value.values()
-            )
-
-        def _plain_basis(basis: tuple[Any, ...], /) -> tuple[tuple[Any, ...], bool]:
-            return basis, all(rational_polynomial(value) for value in basis)
-
-        plain_bases: dict[int, tuple[tuple[Any, ...], bool]] = {}
-
-        def combine(
-            coefficients: Sequence[tuple[Any, ...]], weights: tuple[Any, ...], /
-        ) -> tuple[Any, ...]:
-            return tuple(
-                sum(
-                    (
-                        coefficients[dof][axis] * weights[dof]
-                        for dof in range(len(weights))
-                    ),
-                    Fraction(0),
-                )
-                for axis in range(len(coefficients[0]))
-            )
-
-        def composed_parts(
-            element: ScalarCoordinateElement, block_index: int, local_row: int, /
-        ) -> tuple[tuple[Any, ...], tuple[Any, ...]] | None:
-            if isinstance(element, PerCellRestrictedCellGeometryElement):
-                arguments = element.chart_arguments(local_row)
-            elif isinstance(
-                element,
-                RestrictedCellGeometryElement
-                | PolynomialComposedCellGeometryElement
-                | RationalComposedCellGeometryElement,
-            ):
-                arguments = coordinate_reference_arguments(element, cell_row=local_row)
-                if arguments is None:
-                    raise ValueError(
-                        "Composed coordinate element must retain its exact chart."
-                    )
-            else:
-                return None
-            cached = root_bases.get(block_index)
-            if cached is None:
-                basis = coordinate_effective_basis(element.source_element)
-                cached = (basis, all(rational_polynomial(value) for value in basis))
-                root_bases[block_index] = cached
-            root_basis, rational_basis = cached
-            if not rational_basis or not all(
-                rational_polynomial(value) for value in arguments
-            ):
-                return None
-            return tuple(arguments), root_basis
-
-        # Exact images by (block, coefficient route, root reference point):
-        # cells sharing coefficients and a root point share one evaluation.
-        images: dict[tuple[int, bytes, tuple[Any, ...]], tuple[Any, ...]] = {}
+        root_bases: dict[int, _ClassifiedBasis] = {}
+        plain_bases: dict[int, _ClassifiedBasis] = {}
+        images: _ComposedImages = {}
         # Plain rational bases: the nonzero basis values of each (block, point),
         # numbered, and the exact image of each (numbered point, bank rows).
-        point_plans: dict[
-            tuple[int, tuple[Any, ...]],
-            tuple[int, tuple[int, ...], tuple[int, ...], int],
-        ] = {}
-        plain_images: dict[tuple[int, int, tuple[int, ...]], tuple[Any, ...]] = {}
+        point_plans: _PlainPointPlans = {}
+        plain_images: _PlainNodeImages = {}
         # The caller's point rows stay alive for this call, so a row object
         # (often one tuple shared by a whole block) is classified once.
         point_kinds: dict[int, bool] = {}
@@ -3925,19 +4050,11 @@ class CellGeometrySpec(StrictModule, NonTrainableState):
             )
             rational_points = point_kinds.get(id(point_rows))
             if rational_points is None:
-                for point in point_rows:
-                    if any(
-                        not isinstance(value, (Fraction, RadicalElement))
-                        for value in point
-                    ):
-                        raise TypeError(
-                            "Exact reference points must use Fraction or RadicalElement scalars."
-                        )
-                rational_points = all(
-                    isinstance(value, Fraction) for point in point_rows for value in point
-                )
+                rational_points = _exact_points_are_rational(point_rows)
                 point_kinds[id(point_rows)] = rational_points
-            composed = composed_parts(element, block_index, local_row)
+            composed = _exact_rational_chart_parts(
+                element, block_index, local_row, root_bases
+            )
             rational_data = rational_points and all(
                 isinstance(value, Fraction) for row in coefficients for value in row
             )
@@ -3956,128 +4073,34 @@ class CellGeometrySpec(StrictModule, NonTrainableState):
                             | PolynomialComposedCellGeometryElement
                             | RationalComposedCellGeometryElement,
                         )
-                        else _plain_basis(
+                        else _classify_exact_basis(
                             coordinate_effective_basis(element, cell_row=local_row)
                         )
                     )
                     plain_bases[block_index] = plain
                 plain_basis, plain_rational = plain
                 if plain_rational:
-                    if len(plain_basis) != len(coefficients):
-                        raise ValueError(
-                            "Exact coordinate basis and local coefficient bank disagree."
+                    # The rational-data predicate proves the coefficient type.
+                    # Lifted images are cell-local, unlifted images share bank rows.
+                    results.append(
+                        _evaluate_plain_rational_cell(
+                            plain_basis,
+                            point_rows,
+                            cast(tuple[tuple[Fraction, ...], ...], coefficients),
+                            route.tolist(),
+                            block_index,
+                            -1 if lift is None else local_row,
+                            point_plans,
+                            plain_images,
                         )
-                    # The rational-data and rational-basis checks above prove these
-                    # types, although the checker cannot follow those predicates.
-                    rational_coefficients = cast(
-                        tuple[tuple[Fraction, ...], ...], coefficients
                     )
-                    route_rows = route.tolist()
-                    # A lifted bank is per cell; an unlifted node shares its
-                    # image with every cell routing the same bank rows.
-                    scope = -1 if lift is None else local_row
-                    cell_results = []
-                    integer_coefficients: tuple[tuple[int, ...], ...] | None = None
-                    coefficient_denominator = 1
-                    for point in point_rows:
-                        exact_point = tuple(point)
-                        plan = point_plans.get((block_index, exact_point))
-                        if plan is None:
-                            weights = cast(
-                                tuple[Fraction, ...],
-                                tuple(
-                                    evaluate(basis, exact_point) for basis in plain_basis
-                                ),
-                            )
-                            active = tuple(
-                                dof for dof, weight in enumerate(weights) if weight != 0
-                            )
-                            denominator = lcm(
-                                *(weights[dof].denominator for dof in active)
-                            )
-                            plan = (
-                                len(point_plans),
-                                active,
-                                tuple(
-                                    weights[dof].numerator
-                                    * (denominator // weights[dof].denominator)
-                                    for dof in active
-                                ),
-                                denominator,
-                            )
-                            point_plans[(block_index, exact_point)] = plan
-                        ordinal, active, integer_weights, weight_denominator = plan
-                        node_key = (
-                            ordinal,
-                            scope,
-                            tuple(route_rows[dof] for dof in active),
-                        )
-                        value = plain_images.get(node_key)
-                        if value is None:
-                            if (
-                                len(active) == 1
-                                and integer_weights[0] == weight_denominator
-                            ):
-                                value = tuple(
-                                    Fraction(item)
-                                    for item in rational_coefficients[active[0]]
-                                )
-                            elif not active:
-                                value = tuple(Fraction(0) for _ in coefficients[0])
-                            else:
-                                if integer_coefficients is None:
-                                    coefficient_denominator = lcm(
-                                        *(
-                                            item.denominator
-                                            for row in rational_coefficients
-                                            for item in row
-                                        )
-                                    )
-                                    integer_coefficients = tuple(
-                                        tuple(
-                                            item.numerator
-                                            * (
-                                                coefficient_denominator
-                                                // item.denominator
-                                            )
-                                            for item in row
-                                        )
-                                        for row in rational_coefficients
-                                    )
-                                value = tuple(
-                                    Fraction(
-                                        sum(
-                                            integer_coefficients[dof][axis] * weight
-                                            for dof, weight in zip(
-                                                active, integer_weights, strict=True
-                                            )
-                                        ),
-                                        coefficient_denominator * weight_denominator,
-                                    )
-                                    for axis in range(len(coefficients[0]))
-                                )
-                            plain_images[node_key] = value
-                        cell_results.append(value)
-                    results.append(tuple(cell_results))
                     continue
             if composed is not None and rational_data:
-                arguments, root_basis = composed
-                if len(root_basis) != len(coefficients):
-                    raise ValueError(
-                        "Exact coordinate basis and local coefficient bank disagree."
+                results.append(
+                    _evaluate_composed_rational_cell(
+                        composed, point_rows, coefficients, route, block_index, images
                     )
-                route_key = route.tobytes()
-                cell_results = []
-                for point in point_rows:
-                    image = tuple(evaluate(value, tuple(point)) for value in arguments)
-                    key = (block_index, route_key, image)
-                    value = images.get(key)
-                    if value is None:
-                        weights = tuple(evaluate(basis, image) for basis in root_basis)
-                        value = combine(coefficients, weights)
-                        images[key] = value
-                    cell_results.append(value)
-                results.append(tuple(cell_results))
+                )
                 continue
             basis = coordinate_effective_basis(element, cell_row=local_row)
             if len(basis) != len(coefficients):
@@ -4096,7 +4119,9 @@ class CellGeometrySpec(StrictModule, NonTrainableState):
                 exact_point = tuple(point)
                 cell_results.append(
                     tuple(
-                        evaluate(expression, exact_point, pyramid_target=pyramid_target)
+                        _evaluate_exact_expression(
+                            expression, exact_point, pyramid_target=pyramid_target
+                        )
                         for expression in coordinate_expressions
                     )
                 )

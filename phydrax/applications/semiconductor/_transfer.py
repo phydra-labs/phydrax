@@ -236,33 +236,7 @@ def semiconductor_reprepare(
         prepared, target_prepared, transition, source_result
     )
     old, new = prepared.plan, target_prepared.plan
-    if old.layout.names != new.layout.names:
-        raise ValueError("Conservative reprepare requires the same named physics layout.")
-    if any(
-        isinstance(model, SemiconductorMaterial)
-        and model.incomplete_ionization is not None
-        for model in (*old.material_models, *new.material_models)
-    ):
-        raise ValueError(
-            "Equilibrium incomplete ionization has no transient bound-population "
-            "inventory; use explicit DynamicTrap populations before transfer."
-        )
-    if len(old.traps) != len(new.traps):
-        raise ValueError("Source and target must bind the same trap populations.")
-    for source_binding, target_binding in zip(old.traps, new.traps, strict=True):
-        source_trap, target_trap = source_binding.trap, target_binding.trap
-        if (
-            source_trap.population_kind != target_trap.population_kind
-            or source_trap.energy_reference != target_trap.energy_reference
-            or source_trap.empty_charge_number != target_trap.empty_charge_number
-            or not np.array_equal(
-                np.asarray(source_trap.trap_energy),
-                np.asarray(target_trap.trap_energy),
-            )
-        ):
-            raise ValueError(
-                "Trap transfer requires the same physical population identity."
-            )
+    _require_transfer_layout(old, new)
     fields = _physical_fields(prepared, point.coordinates)
     if bool(jnp.any(~jnp.isfinite(fields)) | jnp.any(fields < 0)):
         raise ValueError("Source particle densities must be finite and nonnegative.")
@@ -308,57 +282,9 @@ def semiconductor_reprepare(
     guess = plan.equilibrium_coordinates()
     guess = candidate.layout.set(guess, "potential", potential)
     guess = candidate.coordinates_from_densities(guess, safe_n, safe_p)
-    source_storage = prepared.storage(point.coordinates) * prepared.storage_scale
-    chart = candidate.storage_coordinates(guess)
-    material_weights = jnp.where(jnp.asarray(same_material), interpolation, 0.0)
-    for name in candidate.layout.bulk_names:
-        if not name.endswith("_energy"):
-            continue
-        source_active = prepared.field(prepared.differential_mask, name)
-        target_active = candidate.field(candidate.differential_mask, name)
-        weights_for_field = material_weights * (
-            target_active[:, None] & source_active[routes]
-        )
-        coverage_for_field = (
-            jnp.zeros_like(old.support.volumes)
-            .at[routes]
-            .add(new.support.volumes[:, None] * weights_for_field)
-        )
-        if bool(jnp.any(source_active & (coverage_for_field <= 0))):
-            raise ValueError(
-                "Native transition leaves differential material energy without a same-material differential target."
-            )
-        safe_coverage = jnp.where(source_active, coverage_for_field, 1.0)
-        source_extensive = prepared.field(source_storage, name)
-        target_density = jnp.sum(
-            weights_for_field * (source_extensive / safe_coverage)[routes],
-            axis=1,
-        )
-        target_extensive = new.support.volumes * target_density
-        target_scale = candidate.field(candidate.storage_scale, name)
-        target_chart = target_extensive / target_scale
-        chart = candidate.layout.set(
-            chart,
-            name,
-            jnp.where(
-                target_active,
-                target_chart,
-                candidate.field(chart, name),
-            ),
-        )
-    for index, (source_binding, target_binding) in enumerate(
-        zip(old.traps, new.traps, strict=True)
-    ):
-        source_count = jnp.sum(prepared.field(source_storage, f"trap_{index}"))
-        _, target_measure = candidate._trap_geometry(target_binding)
-        target_capacity = target_measure * target_binding.trap.density
-        occupancy = source_count / target_capacity
-        if not bool(jnp.isfinite(occupancy) & (occupancy > 0) & (occupancy < 1)):
-            raise ValueError(
-                "Target trap measure cannot represent the conserved occupied population."
-            )
-        chart = candidate.layout.set(chart, f"trap_{index}", occupancy)
-    guess = candidate.coordinates_from_storage(chart)
+    guess = _restore_transfer_chart(
+        prepared, point, candidate, new, guess, routes, interpolation, same_material
+    )
     problem = _dae_problem(candidate, guess, lambda time: point.voltages)
     selected = _dae_policy(policy, guess.size)
     initialization = initialize_dae(problem, jnp.asarray(0.0), policy=selected)
@@ -450,6 +376,102 @@ def semiconductor_reprepare(
         candidate,
         coordinates,
     )
+
+
+def _restore_transfer_chart(
+    prepared: PreparedSemiconductorDevice,
+    point: SemiconductorOperatingPoint,
+    candidate: PreparedSemiconductorDevice,
+    new: DevicePlan,
+    guess: Array,
+    routes: Array,
+    interpolation: Array,
+    same_material: np.ndarray,
+) -> Array:
+    """Transfer material energy and trap inventories before DAE initialization."""
+    old = prepared.plan
+    source_storage = prepared.storage(point.coordinates) * prepared.storage_scale
+    chart = candidate.storage_coordinates(guess)
+    material_weights = jnp.where(jnp.asarray(same_material), interpolation, 0.0)
+    for name in candidate.layout.bulk_names:
+        if not name.endswith("_energy"):
+            continue
+        source_active = prepared.field(prepared.differential_mask, name)
+        target_active = candidate.field(candidate.differential_mask, name)
+        weights_for_field = material_weights * (
+            target_active[:, None] & source_active[routes]
+        )
+        coverage_for_field = (
+            jnp.zeros_like(old.support.volumes)
+            .at[routes]
+            .add(new.support.volumes[:, None] * weights_for_field)
+        )
+        if bool(jnp.any(source_active & (coverage_for_field <= 0))):
+            raise ValueError(
+                "Native transition leaves differential material energy without a same-material differential target."
+            )
+        safe_coverage = jnp.where(source_active, coverage_for_field, 1.0)
+        source_extensive = prepared.field(source_storage, name)
+        target_density = jnp.sum(
+            weights_for_field * (source_extensive / safe_coverage)[routes],
+            axis=1,
+        )
+        target_extensive = new.support.volumes * target_density
+        target_scale = candidate.field(candidate.storage_scale, name)
+        target_chart = target_extensive / target_scale
+        chart = candidate.layout.set(
+            chart,
+            name,
+            jnp.where(
+                target_active,
+                target_chart,
+                candidate.field(chart, name),
+            ),
+        )
+    for index, (source_binding, target_binding) in enumerate(
+        zip(old.traps, new.traps, strict=True)
+    ):
+        source_count = jnp.sum(prepared.field(source_storage, f"trap_{index}"))
+        _, target_measure = candidate._trap_geometry(target_binding)
+        target_capacity = target_measure * target_binding.trap.density
+        occupancy = source_count / target_capacity
+        if not bool(jnp.isfinite(occupancy) & (occupancy > 0) & (occupancy < 1)):
+            raise ValueError(
+                "Target trap measure cannot represent the conserved occupied population."
+            )
+        chart = candidate.layout.set(chart, f"trap_{index}", occupancy)
+    guess = candidate.coordinates_from_storage(chart)
+    return guess
+
+
+def _require_transfer_layout(old: DevicePlan, new: DevicePlan) -> None:
+    if old.layout.names != new.layout.names:
+        raise ValueError("Conservative reprepare requires the same named physics layout.")
+    if any(
+        isinstance(model, SemiconductorMaterial)
+        and model.incomplete_ionization is not None
+        for model in (*old.material_models, *new.material_models)
+    ):
+        raise ValueError(
+            "Equilibrium incomplete ionization has no transient bound-population "
+            "inventory; use explicit DynamicTrap populations before transfer."
+        )
+    if len(old.traps) != len(new.traps):
+        raise ValueError("Source and target must bind the same trap populations.")
+    for source_binding, target_binding in zip(old.traps, new.traps, strict=True):
+        source_trap, target_trap = source_binding.trap, target_binding.trap
+        if (
+            source_trap.population_kind != target_trap.population_kind
+            or source_trap.energy_reference != target_trap.energy_reference
+            or source_trap.empty_charge_number != target_trap.empty_charge_number
+            or not np.array_equal(
+                np.asarray(source_trap.trap_energy),
+                np.asarray(target_trap.trap_energy),
+            )
+        ):
+            raise ValueError(
+                "Trap transfer requires the same physical population identity."
+            )
 
 
 def semiconductor_adaptation_indicators(

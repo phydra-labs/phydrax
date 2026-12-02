@@ -100,7 +100,7 @@ def _solve(facade: Any, paths: Any) -> Any:
     )
 
 
-def test_games_mean_field_facade_scenario_1() -> None:
+def test_frozen_law_facade_preserves_problem_law_and_evidence_identity() -> None:
     facade, paths, base, adapter, law = _facade(
         [[[0.0], [0.0], [0.0]], [[2.0], [2.0], [2.0]]]
     )
@@ -122,6 +122,9 @@ def test_games_mean_field_facade_scenario_1() -> None:
     assert result.base_problem_id == base.problem_id
     assert jnp.array_equal(result.law_weights, law.weights)
     assert jnp.array_equal(result.law_particle_validity, law.valid)
+
+
+def test_frozen_law_facade_fails_closed_for_invalid_and_degenerate_law_evidence() -> None:
     particles = [[[0.0], [0.0], [0.0]], [[2.0], [2.0], [2.0]]]
     invalid, paths, _, _, _ = _facade(
         particles,
@@ -147,6 +150,9 @@ def test_games_mean_field_facade_scenario_1() -> None:
         degenerate_result.status == FrozenLawBestResponseStatus.LOW_EFFECTIVE_SAMPLE_SIZE
     )
     assert not degenerate_result.valid
+
+
+def test_frozen_law_facade_delegates_bsde_and_hamiltonian_evaluation() -> None:
     facade, paths, base, _, _ = _facade([[[0.0], [0.0], [0.0]], [[2.0], [2.0], [2.0]]])
     value = lambda time, state: jnp.zeros((1,))
     control = lambda time, state: jnp.ones((1, 1))
@@ -180,6 +186,9 @@ def test_games_mean_field_facade_scenario_1() -> None:
     assert result.hamiltonian_evidence.finite
     assert result.status == FrozenLawBestResponseStatus.SUCCESS
     assert result.valid
+
+
+def test_frozen_law_label_is_only_a_candidate_evaluation_certificate() -> None:
     facade, paths, _, _, _ = _facade([[[0.0], [0.0], [0.0]], [[2.0], [2.0], [2.0]]])
     result = _solve(facade, paths)
 
@@ -191,6 +200,11 @@ def test_games_mean_field_facade_scenario_1() -> None:
     assert not result.mean_field_game_equilibrium_claimed
     assert not result.mean_field_control_optimum_claimed
     assert not result.finite_population_game_claimed
+
+
+def test_changing_only_supplied_frozen_law_changes_candidate_without_consistency_claim() -> (
+    None
+):
     low, paths, _, _, _ = _facade(
         [[[0.0], [0.0], [0.0]], [[0.0], [0.0], [0.0]]],
         supplied_law_id="law:low",

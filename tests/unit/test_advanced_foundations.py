@@ -6,7 +6,7 @@ import pytest
 import phydrax as phx
 
 
-def test_advanced_foundations_scenario_1() -> None:
+def test_compiled_frequency_system_closes_complex_residual() -> None:
     system = phx.frequency.CompiledFrequencySystem.create(
         jnp.asarray(((1.0,),)),
         jnp.asarray(((0.2,),)),
@@ -19,6 +19,9 @@ def test_advanced_foundations_scenario_1() -> None:
         jnp.asarray((0.25, 1.0 / (3.0 + 0.2j))),
     )
     assert jnp.all(result.residual_norm < 1e-6)
+
+
+def test_acausal_compiler_enforces_across_and_through_connections() -> None:
     connector_type = phx.system_modeling.ConnectorType.create(
         "electrical",
         (
@@ -44,6 +47,9 @@ def test_advanced_foundations_scenario_1() -> None:
     assert jnp.isclose(values["load"]["voltage"], 10.0)
     assert jnp.isclose(values["source"]["current"], -5.0)
     assert jnp.isclose(values["load"]["current"], 5.0)
+
+
+def test_population_aggregation_conserves_first_moment_with_overflow() -> None:
     solver = phx.population_balance.ConservativeSectionalSolver.create(
         jnp.asarray((1.0, 2.0, 4.0)),
         jnp.ones((3, 3)),
@@ -60,7 +66,7 @@ def test_advanced_foundations_scenario_1() -> None:
     assert jnp.isclose(step.first_moment_residual, 0, atol=1e-10)
 
 
-def test_advanced_foundations_scenario_2() -> None:
+def test_population_balance_spatial_transport_preserves_declared_grid_support() -> None:
     transport = phx.population_balance.SpatialPopulationTransport.create(
         jnp.asarray((1.0, 1.0))
     )
@@ -71,6 +77,9 @@ def test_advanced_foundations_scenario_2() -> None:
     )
     assert jnp.allclose(step.cell_number, jnp.asarray(((0.5,), (0.5,))))
     assert jnp.allclose(step.boundary_balance_residual, 0)
+
+
+def test_viscoelastic_stress_preserves_relaxation_contract() -> None:
     law = phx.rheology.ViscoelasticLaw("oldroyd-b", 2.0, 1.0)
     solver = phx.rheology.SpatialConformationSolver.create(
         jnp.asarray((1.0, 1.0)),
@@ -90,6 +99,9 @@ def test_advanced_foundations_scenario_2() -> None:
     assert jnp.allclose(
         result.polymer_stress_pa, result.polymer_stress_pa.swapaxes(-1, -2)
     )
+
+
+def test_interfacial_adsorption_advances_and_balances_species_budget() -> None:
     kinetics = phx.interfacial_transport.AdsorptionKinetics(0.1, 0.0, 1.0)
     solver = phx.interfacial_transport.CoupledBulkSurfaceTransport(
         np.asarray(((0, 1),)),
@@ -116,6 +128,9 @@ def test_advanced_foundations_scenario_2() -> None:
     assert jnp.isclose(result.bulk_amount_mol[0], bulk, rtol=1e-9)
     assert jnp.allclose(result.surface_amount_mol, 0.5 * (1.0 - bulk), rtol=1e-9)
     assert jnp.isclose(result.total_amount_residual_mol, 0, atol=1e-15)
+
+
+def test_structural_dynamic_system_preserves_state_transition() -> None:
     system = phx.structural_dynamics.LinearStructuralSystem.create(
         jnp.eye(2),
         jnp.zeros((2, 2)),

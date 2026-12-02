@@ -163,8 +163,7 @@ def _dense_isotropic_solve(
     method: str,
     model_type: type[AbstractLinearRegressorModel],
 ) -> FitResult:
-    design = prepared.design.dense
-    assert design is not None
+    design = prepared.design.dense_matrix()
     dtype = jnp.result_type(parameter_dtype(prepared), ridge)
     design = design.astype(dtype)
     cases, samples, features = design.shape

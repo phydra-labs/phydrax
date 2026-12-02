@@ -708,93 +708,27 @@ def _edge_incidence(mesh: CellMesh, /) -> np.ndarray:
     return np.bincount(edge_rows, minlength=mesh.entity_set(1).count)
 
 
-def prepare_surface_metric_source(
+def _build_surface_metric_uv_carrier(
     mesh: CellMesh,
-    source_charts: SurfaceSourceCharts | _ImplicitSurfaceChartBank,
-    metric: ArrayLike,
+    source_cells: np.ndarray,
+    source_cell_ids: np.ndarray,
+    exact_charts: tuple[_ExactTriangle, ...],
+    cell_patches: np.ndarray,
+    periods: tuple[Fraction, ...],
+    periodic_axes: tuple[int, ...],
     /,
-    *,
-    cell_classes: ArrayLike | None = None,
-    edge_classes: ArrayLike | None = None,
-    protected_edges: ArrayLike | None = None,
-    fixed_vertices: ArrayLike | None = None,
-) -> SurfaceMetricSource:
-    """Build a periodic UV carrier and pull back a physical SPD metric field."""
-    if not isinstance(mesh, CellMesh) or not isinstance(
-        source_charts, (SurfaceSourceCharts, _ImplicitSurfaceChartBank)
-    ):
-        raise TypeError(
-            "Surface metric preparation requires a CellMesh and source chart bank."
-        )
-    source_charts.require_root(mesh, source_charts.geometry)
-    domain = source_charts.domain
-    domain.require_current(source_charts.source_id, source_charts.source_revision)
-    physical_metric = _source_metric_rows(mesh, metric)
-    source_cells, source_cell_ids, source_block_rows = _source_cells(mesh)
-    chart_rows = {
-        int(identifier): row
-        for row, identifier in enumerate(source_charts.cell_global_ids)
-    }
-    if set(chart_rows) != set(source_cell_ids.tolist()):
-        raise ValueError(
-            "Surface source charts must cover every current source cell exactly once."
-        )
-    cell_source_rows = np.asarray(
-        [chart_rows[int(identifier)] for identifier in source_cell_ids], dtype=np.int64
-    )
-    cell_patches = np.asarray(source_charts.root_patches, dtype=np.int64)[
-        cell_source_rows
-    ]
-    cell_root_ids = np.asarray(source_charts.source_root_cell_ids, dtype=np.int64)[
-        cell_source_rows
-    ]
-    cell_pieces = tuple(
-        source_charts.source_piece_ids[int(row)] for row in cell_source_rows
-    )
-    root_parameter_chart = source_charts.root_parameter_chart
-    exact_charts = tuple(
-        _exact_triangle(root_parameter_chart(int(row))) for row in cell_source_rows
-    )
-    if domain.source_id != source_charts.source_id:
-        raise ValueError("Source charts no longer bind their declared source domain.")
-    periods, periodic_axes = _periods(domain, cell_patches)
-    supplied_cell_classes = (
-        np.zeros((source_cells.shape[0],), dtype=np.int64)
-        if cell_classes is None
-        else np.asarray(cell_classes, dtype=np.int64)
-    )
-    edge_count = mesh.entity_set(1).count
-    supplied_edge_classes = (
-        np.zeros((edge_count,), dtype=np.int64)
-        if edge_classes is None
-        else np.asarray(edge_classes, dtype=np.int64)
-    )
-    supplied_protected = (
-        np.zeros((edge_count,), dtype=np.bool_)
-        if protected_edges is None
-        else np.asarray(protected_edges, dtype=np.bool_)
-    )
-    supplied_fixed = (
-        np.zeros((mesh.coordinates.shape[0],), dtype=np.bool_)
-        if fixed_vertices is None
-        else np.asarray(fixed_vertices, dtype=np.bool_)
-    )
-    if supplied_cell_classes.shape != (source_cells.shape[0],):
-        raise ValueError("cell_classes must align with source triangle rows.")
-    if supplied_edge_classes.shape != (edge_count,) or supplied_protected.shape != (
-        edge_count,
-    ):
-        raise ValueError("Edge classes and protection must align with source edges.")
-    if supplied_fixed.shape != (mesh.coordinates.shape[0],):
-        raise ValueError("fixed_vertices must align with source vertices.")
-    if (
-        supplied_cell_classes.dtype.kind not in "iu"
-        or supplied_edge_classes.dtype.kind not in "iu"
-    ):
-        raise TypeError("Source metric classification arrays must be integer-valued.")
-    if supplied_protected.dtype != np.bool_ or supplied_fixed.dtype != np.bool_:
-        raise TypeError("Source metric protection arrays must be boolean.")
-
+) -> tuple[
+    CellMesh,
+    np.ndarray,
+    np.ndarray,
+    tuple[_ExactPoint, ...],
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
+    """Build the lifted UV carrier with exact chart corners and stable periodic vertex IDs."""
     vertex_records: list[tuple[int, int, _ExactPoint]] = []
     vertex_lookup: dict[tuple[int, int, _ExactPoint], int] = {}
     work_cells: list[tuple[int, int, int]] = []
@@ -878,47 +812,35 @@ def prepare_surface_metric_source(
         )
     else:
         work_mesh = base_work_mesh
-
-    implicit_source = isinstance(source_charts, _ImplicitSurfaceChartBank)
-    if implicit_source or work_mesh.periodic_topology is None:
-        cell_class_ids = source_cell_ids
-    else:
-        cell_orbit_map = periodic_entity_orbit_map(work_mesh, 2)
-        cell_class_ids_by_id = {
-            int(identifier): int(orbit)
-            for identifier, orbit in zip(
-                np.asarray(cell_orbit_map.lifted_entity_ids, dtype=np.int64),
-                np.asarray(cell_orbit_map.lifted_to_quotient, dtype=np.int64),
-                strict=True,
-            )
-        }
-        cell_class_ids = np.asarray(
-            [cell_class_ids_by_id[int(identifier)] for identifier in source_cell_ids],
-            dtype=np.int64,
-        )
-    # BRep root charts are piecewise, so each source cell is its own chart class. The
-    # implicit analytic chart is one global chart: extraction cells are not features,
-    # and only declared classes separate its cells.
-    cell_class_keys = tuple(
-        (
-            (
-                int(supplied_cell_classes[row]),
-                int(cell_patches[row]),
-                int(orientation_signs[row]),
-            )
-            if implicit_source
-            else (
-                int(supplied_cell_classes[row]),
-                int(cell_patches[row]),
-                int(cell_class_ids[row]),
-                int(cell_root_ids[row]),
-                cell_pieces[row],
-                int(orientation_signs[row]),
-            )
-        )
-        for row in range(source_cells.shape[0])
+    return (
+        work_mesh,
+        source_vertex_rows,
+        work_vertex_patches,
+        work_vertex_charts,
+        shifts,
+        orbit_codes,
+        orientation_signs,
+        source_vertex_ids,
+        source_to_work_ids,
     )
-    work_cell_classes = _integer_class_rows(cell_class_keys)
+
+
+def _surface_metric_edge_and_vertex_constraints(
+    mesh: CellMesh,
+    work_mesh: CellMesh,
+    source_charts: SurfaceSourceCharts | _ImplicitSurfaceChartBank,
+    source_vertex_ids: np.ndarray,
+    source_to_work_ids: np.ndarray,
+    source_vertex_rows: np.ndarray,
+    source_cell_ids: np.ndarray,
+    work_cell_classes: np.ndarray,
+    supplied_edge_classes: np.ndarray,
+    supplied_protected: np.ndarray,
+    supplied_fixed: np.ndarray,
+    /,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Bind UV edge orbits, trim/interface classes and physical anchor locks."""
+    implicit_source = isinstance(source_charts, _ImplicitSurfaceChartBank)
     source_edge_keys = entity_keys(mesh, 1)
     work_edge_keys = entity_keys(work_mesh, 1)
     work_id_to_source_id = {
@@ -1051,6 +973,171 @@ def prepare_surface_metric_source(
     if np.any(unclassified_boundary):
         boundary_class = int(np.max(work_edge_classes, initial=0)) + 1
         work_edge_classes[unclassified_boundary] = boundary_class
+    return work_edge_classes, work_protected, work_fixed
+
+
+def prepare_surface_metric_source(
+    mesh: CellMesh,
+    source_charts: SurfaceSourceCharts | _ImplicitSurfaceChartBank,
+    metric: ArrayLike,
+    /,
+    *,
+    cell_classes: ArrayLike | None = None,
+    edge_classes: ArrayLike | None = None,
+    protected_edges: ArrayLike | None = None,
+    fixed_vertices: ArrayLike | None = None,
+) -> SurfaceMetricSource:
+    """Build a periodic UV carrier and pull back a physical SPD metric field."""
+    if not isinstance(mesh, CellMesh) or not isinstance(
+        source_charts, (SurfaceSourceCharts, _ImplicitSurfaceChartBank)
+    ):
+        raise TypeError(
+            "Surface metric preparation requires a CellMesh and source chart bank."
+        )
+    source_charts.require_root(mesh, source_charts.geometry)
+    domain = source_charts.domain
+    domain.require_current(source_charts.source_id, source_charts.source_revision)
+    physical_metric = _source_metric_rows(mesh, metric)
+    source_cells, source_cell_ids, source_block_rows = _source_cells(mesh)
+    chart_rows = {
+        int(identifier): row
+        for row, identifier in enumerate(source_charts.cell_global_ids)
+    }
+    if set(chart_rows) != set(source_cell_ids.tolist()):
+        raise ValueError(
+            "Surface source charts must cover every current source cell exactly once."
+        )
+    cell_source_rows = np.asarray(
+        [chart_rows[int(identifier)] for identifier in source_cell_ids], dtype=np.int64
+    )
+    cell_patches = np.asarray(source_charts.root_patches, dtype=np.int64)[
+        cell_source_rows
+    ]
+    cell_root_ids = np.asarray(source_charts.source_root_cell_ids, dtype=np.int64)[
+        cell_source_rows
+    ]
+    cell_pieces = tuple(
+        source_charts.source_piece_ids[int(row)] for row in cell_source_rows
+    )
+    root_parameter_chart = source_charts.root_parameter_chart
+    exact_charts = tuple(
+        _exact_triangle(root_parameter_chart(int(row))) for row in cell_source_rows
+    )
+    if domain.source_id != source_charts.source_id:
+        raise ValueError("Source charts no longer bind their declared source domain.")
+    periods, periodic_axes = _periods(domain, cell_patches)
+    supplied_cell_classes = (
+        np.zeros((source_cells.shape[0],), dtype=np.int64)
+        if cell_classes is None
+        else np.asarray(cell_classes, dtype=np.int64)
+    )
+    edge_count = mesh.entity_set(1).count
+    supplied_edge_classes = (
+        np.zeros((edge_count,), dtype=np.int64)
+        if edge_classes is None
+        else np.asarray(edge_classes, dtype=np.int64)
+    )
+    supplied_protected = (
+        np.zeros((edge_count,), dtype=np.bool_)
+        if protected_edges is None
+        else np.asarray(protected_edges, dtype=np.bool_)
+    )
+    supplied_fixed = (
+        np.zeros((mesh.coordinates.shape[0],), dtype=np.bool_)
+        if fixed_vertices is None
+        else np.asarray(fixed_vertices, dtype=np.bool_)
+    )
+    if supplied_cell_classes.shape != (source_cells.shape[0],):
+        raise ValueError("cell_classes must align with source triangle rows.")
+    if supplied_edge_classes.shape != (edge_count,) or supplied_protected.shape != (
+        edge_count,
+    ):
+        raise ValueError("Edge classes and protection must align with source edges.")
+    if supplied_fixed.shape != (mesh.coordinates.shape[0],):
+        raise ValueError("fixed_vertices must align with source vertices.")
+    if (
+        supplied_cell_classes.dtype.kind not in "iu"
+        or supplied_edge_classes.dtype.kind not in "iu"
+    ):
+        raise TypeError("Source metric classification arrays must be integer-valued.")
+    if supplied_protected.dtype != np.bool_ or supplied_fixed.dtype != np.bool_:
+        raise TypeError("Source metric protection arrays must be boolean.")
+
+    (
+        work_mesh,
+        source_vertex_rows,
+        work_vertex_patches,
+        work_vertex_charts,
+        shifts,
+        orbit_codes,
+        orientation_signs,
+        source_vertex_ids,
+        source_to_work_ids,
+    ) = _build_surface_metric_uv_carrier(
+        mesh,
+        source_cells,
+        source_cell_ids,
+        exact_charts,
+        cell_patches,
+        periods,
+        periodic_axes,
+    )
+
+    implicit_source = isinstance(source_charts, _ImplicitSurfaceChartBank)
+    if implicit_source or work_mesh.periodic_topology is None:
+        cell_class_ids = source_cell_ids
+    else:
+        cell_orbit_map = periodic_entity_orbit_map(work_mesh, 2)
+        cell_class_ids_by_id = {
+            int(identifier): int(orbit)
+            for identifier, orbit in zip(
+                np.asarray(cell_orbit_map.lifted_entity_ids, dtype=np.int64),
+                np.asarray(cell_orbit_map.lifted_to_quotient, dtype=np.int64),
+                strict=True,
+            )
+        }
+        cell_class_ids = np.asarray(
+            [cell_class_ids_by_id[int(identifier)] for identifier in source_cell_ids],
+            dtype=np.int64,
+        )
+    # BRep root charts are piecewise, so each source cell is its own chart class. The
+    # implicit analytic chart is one global chart: extraction cells are not features,
+    # and only declared classes separate its cells.
+    cell_class_keys = tuple(
+        (
+            (
+                int(supplied_cell_classes[row]),
+                int(cell_patches[row]),
+                int(orientation_signs[row]),
+            )
+            if implicit_source
+            else (
+                int(supplied_cell_classes[row]),
+                int(cell_patches[row]),
+                int(cell_class_ids[row]),
+                int(cell_root_ids[row]),
+                cell_pieces[row],
+                int(orientation_signs[row]),
+            )
+        )
+        for row in range(source_cells.shape[0])
+    )
+    work_cell_classes = _integer_class_rows(cell_class_keys)
+    work_edge_classes, work_protected, work_fixed = (
+        _surface_metric_edge_and_vertex_constraints(
+            mesh,
+            work_mesh,
+            source_charts,
+            source_vertex_ids,
+            source_to_work_ids,
+            source_vertex_rows,
+            source_cell_ids,
+            work_cell_classes,
+            supplied_edge_classes,
+            supplied_protected,
+            supplied_fixed,
+        )
+    )
     pulled = _chart_differentials(
         domain,
         work_vertex_patches,
@@ -2016,48 +2103,38 @@ def _remeasure_publication(
     return evidence, published_state
 
 
-def _physical_edit(
-    prepared: SurfaceMetricSource,
-    local_outcome: LocalMetricOutcome,
-    /,
-) -> tuple[
-    CellTopologyEdit,
-    np.ndarray,
-    SurfaceMetricGeometryWitness,
-    LocalMetricEvidence,
-    _State,
-]:
-    """Assemble ordered physical identities, lineage and source witnesses together.
+type _PhysicalCellChart = tuple[
+    int, int, tuple[int, ...], str, int, _ExactTriangle, tuple[int, ...]
+]
+type _PublishedCellChart = tuple[
+    int, int, tuple[int, ...], _ExactTriangle, tuple[int, ...]
+]
 
-    Reindexing affects every published field, so this assembly retains one ordered
-    owner; geometric primitives and final metric acceptance are delegated.
-    """
-    local_edit = local_outcome.edit
-    local_blocks = tuple(
-        block for block in local_edit.blocks if isinstance(block, TopologyEditBlock)
-    )
-    if len(local_blocks) != len(local_edit.blocks):
-        raise ValueError(
-            "Surface metric UV edits must retain fixed-family triangle blocks."
-        )
-    staged = stage_periodic_topology_edit(prepared.work_mesh, local_edit)
-    work_target = staged
-    if work_target is None:
-        work_target = CellMesh(
-            local_edit.coordinates,
-            tuple(
-                CellBlock(
-                    block.name, block.cell_kind, block.cells, global_ids=block.cell_ids
-                )
-                for block in local_blocks
-            ),
-            vertex_global_ids=local_edit.vertex_global_ids,
-        )
-    target_ids = np.asarray(work_target.vertex_global_ids, dtype=np.int64)
-    if not np.array_equal(
-        target_ids, np.asarray(local_edit.vertex_global_ids, dtype=np.int64)
-    ):
-        raise ValueError("Periodic chart staging changed canonical UV vertex identities.")
+
+class _PhysicalVertexGroups(NamedTuple):
+    source_vertex_ids: np.ndarray
+    initial_work_ids: np.ndarray
+    old_id_to_source_row: dict[int, int]
+    physical_id_by_work_row: np.ndarray
+    rows: list[tuple[int, ...]]
+    collapsed: list[bool]
+
+
+class _PhysicalChartSources(NamedTuple):
+    cell_ids: np.ndarray
+    rows_by_cell: dict[int, int]
+    patch_by_cell: dict[int, int]
+    root_by_cell: dict[int, int]
+    piece_by_cell: dict[int, tuple[int, ...]]
+    block_by_cell: dict[int, str]
+    orientation_by_cell: dict[int, int]
+
+
+def _physical_surface_chart_sources(
+    prepared: SurfaceMetricSource,
+    /,
+) -> _PhysicalChartSources:
+    """Index the retained physical source charts by actual persistent cell ID."""
     _, source_cell_ids, source_block_rows = _source_cells(prepared.source_mesh)
     source_rows_by_cell = {
         int(identifier): row for row, identifier in enumerate(source_cell_ids.tolist())
@@ -2082,15 +2159,24 @@ def _physical_edit(
     for row, identifier in enumerate(source_cell_ids.tolist()):
         chart = prepared.cell_charts[row]
         source_orientation_by_cell[int(identifier)] = 1 if _chart_area(chart) > 0 else -1
+    return _PhysicalChartSources(
+        source_cell_ids,
+        source_rows_by_cell,
+        source_patch_by_cell,
+        source_root_by_cell,
+        source_piece_by_cell,
+        source_block_by_cell,
+        source_orientation_by_cell,
+    )
 
-    cell_relation = local_edit.relations[2]
-    local_cells = np.concatenate(
-        tuple(np.asarray(block.cells, dtype=np.int64) for block in local_blocks),
-        axis=0,
-    )
-    local_cell_ids = np.concatenate(
-        tuple(np.asarray(block.cell_ids, dtype=np.int64) for block in local_blocks)
-    )
+
+def _group_physical_surface_vertices(
+    prepared: SurfaceMetricSource,
+    work_target: CellMesh,
+    target_ids: np.ndarray,
+    /,
+) -> _PhysicalVertexGroups:
+    """Group retained vertices and periodic copies before issuing fresh physical IDs."""
     orbit_codes = np.arange(target_ids.size, dtype=np.int64)
     if work_target.periodic_topology is not None:
         orbit_codes = np.asarray(
@@ -2137,34 +2223,30 @@ def _physical_edit(
                 ]
             )
         )
-    cell_parents = tuple(
-        _source_rows_for_cell(cell_relation, int(target_id), source_rows_by_cell)
-        for target_id in local_cell_ids.tolist()
+    return _PhysicalVertexGroups(
+        source_vertex_ids,
+        initial_work_ids,
+        old_id_to_source_row,
+        target_physical_id_by_work_row,
+        group_rows,
+        collapsed_groups,
     )
-    local_stencils = _work_stencils(local_edit, prepared)
-    local_uv = _exact_target_chart(prepared, local_stencils)
-    local_carriers = np.asarray(local_edit.coordinates, dtype=np.float64)
-    if local_carriers.shape != (len(local_uv), 2) or not np.array_equal(
-        local_carriers,
-        np.asarray([[float(value) for value in point] for point in local_uv]),
-    ):
-        raise ValueError(
-            "A surface metric target carrier does not canonically round its exact source stencil."
-        )
-    work_stencils = _parent_face_stencils(
-        prepared,
-        local_stencils,
-        np.asarray(local_edit.coordinates, dtype=np.float64),
-        local_cells,
-        cell_parents,
-    )
-    if work_target.periodic_topology is not None:
-        work_stencils = _synchronized_copy_stencils(prepared, work_stencils, group_rows)
-    target_uv = _exact_target_chart(prepared, work_stencils)
+
+
+def _admit_physical_surface_cell_charts(
+    prepared: SurfaceMetricSource,
+    source: _PhysicalChartSources,
+    groups: _PhysicalVertexGroups,
+    target_ids: np.ndarray,
+    local_cells: np.ndarray,
+    local_cell_ids: np.ndarray,
+    cell_parents: tuple[tuple[int, ...], ...],
+    target_uv: tuple[_ExactPoint, ...],
+    /,
+) -> tuple[dict[int, _PhysicalCellChart], np.ndarray, np.ndarray, np.ndarray]:
+    """Prove chart lift, positive target triangles and unique source patch/root/orientation."""
     global_chart = isinstance(prepared.source_charts, _ImplicitSurfaceChartBank)
-    cell_meta: dict[
-        int, tuple[int, int, tuple[int, ...], str, int, _ExactTriangle, tuple[int, ...]]
-    ] = {}
+    cell_meta: dict[int, _PhysicalCellChart] = {}
     for cell, target_id_raw, ancestry in zip(
         local_cells.tolist(), local_cell_ids.tolist(), cell_parents, strict=True
     ):
@@ -2177,7 +2259,11 @@ def _physical_edit(
             chart,
             tuple(
                 bool(prepared.collapsed_source_vertices[source_row])
-                if (source_row := old_id_to_source_row.get(int(target_ids[int(vertex)])))
+                if (
+                    source_row := groups.old_id_to_source_row.get(
+                        int(target_ids[int(vertex)])
+                    )
+                )
                 is not None
                 else False
                 for vertex in cell
@@ -2190,18 +2276,18 @@ def _physical_edit(
         area = _chart_area(chart)
         if area == 0 or (1 if area > 0 else -1) != 1:
             raise ValueError("A UV operation produced a nonpositive chart triangle.")
-        ancestry_ids = tuple(int(source_cell_ids[row]) for row in ancestry)
-        patches = {source_patch_by_cell[value] for value in ancestry_ids}
-        blocks = {source_block_by_cell[value] for value in ancestry_ids}
-        orientations = {source_orientation_by_cell[value] for value in ancestry_ids}
+        ancestry_ids = tuple(int(source.cell_ids[row]) for row in ancestry)
+        patches = {source.patch_by_cell[value] for value in ancestry_ids}
+        blocks = {source.block_by_cell[value] for value in ancestry_ids}
+        orientations = {source.orientation_by_cell[value] for value in ancestry_ids}
         # A collapsed or relocated cell of the global implicit chart may overlap
         # several extraction cells; one of them seeds its root chart.
         parents = (
             (_root_chart_parent(prepared, chart, ancestry),) if global_chart else ancestry
         )
-        parent_ids = tuple(int(source_cell_ids[row]) for row in parents)
-        roots = {source_root_by_cell[value] for value in parent_ids}
-        pieces = {source_piece_by_cell[value] for value in parent_ids}
+        parent_ids = tuple(int(source.cell_ids[row]) for row in parents)
+        roots = {source.root_by_cell[value] for value in parent_ids}
+        pieces = {source.piece_by_cell[value] for value in parent_ids}
         if any(
             len(values) != 1 for values in (patches, roots, pieces, blocks, orientations)
         ):
@@ -2226,7 +2312,7 @@ def _physical_edit(
         )
 
     physical_ids = np.asarray(
-        sorted(set(target_physical_id_by_work_row.tolist())), dtype=np.int64
+        sorted(set(groups.physical_id_by_work_row.tolist())), dtype=np.int64
     )
     physical_row_by_id = {
         int(identifier): row for row, identifier in enumerate(physical_ids.tolist())
@@ -2234,7 +2320,7 @@ def _physical_edit(
     work_to_physical_row = np.asarray(
         [
             physical_row_by_id[int(identifier)]
-            for identifier in target_physical_id_by_work_row
+            for identifier in groups.physical_id_by_work_row
         ],
         dtype=np.int64,
     )
@@ -2252,12 +2338,26 @@ def _physical_edit(
             vertex_patches[vertex] = patch
     if np.any(vertex_patches < 0):
         raise ValueError("A target source-chart vertex has no source patch occurrence.")
+    return cell_meta, physical_ids, work_to_physical_row, vertex_patches
+
+
+def _evaluate_physical_surface_metric(
+    prepared: SurfaceMetricSource,
+    work_target: CellMesh,
+    groups: _PhysicalVertexGroups,
+    physical_ids: np.ndarray,
+    vertex_patches: np.ndarray,
+    target_uv: tuple[_ExactPoint, ...],
+    work_stencils: list[_WorkStencil],
+    /,
+) -> tuple[np.ndarray, list[_WorkStencil], float, np.ndarray]:
+    """Evaluate chart copies, prove physical stencil identity, and interpolate the physical SPD metric."""
     work_points = _source_chart_points(prepared.domain, vertex_patches, target_uv)
     physical_coordinates = np.empty((physical_ids.size, 3), dtype=np.float64)
     physical_stencils: list[tuple[tuple[int, Fraction], ...]] = []
     maximum_residual = 0.0
     for physical_row, (copies, collapsed) in enumerate(
-        zip(group_rows, collapsed_groups, strict=True)
+        zip(groups.rows, groups.collapsed, strict=True)
     ):
         representative = copies[0]
         point = work_points[representative]
@@ -2307,20 +2407,25 @@ def _physical_edit(
         ),
         dtype=np.float64,
     )
-    evidence, published_state = _remeasure_publication(
-        prepared,
-        local_outcome,
-        work_target,
-        target_uv,
-        vertex_patches,
-        target_metric,
-        work_to_physical_row,
-        local_cells,
-        target_ids,
-        work_stencils,
-        local_stencils,
-    )
+    return physical_coordinates, physical_stencils, maximum_residual, target_metric
 
+
+def _publish_physical_surface_edit(
+    prepared: SurfaceMetricSource,
+    local_edit: CellTopologyEdit,
+    groups: _PhysicalVertexGroups,
+    target_ids: np.ndarray,
+    local_cells: np.ndarray,
+    local_cell_ids: np.ndarray,
+    cell_meta: dict[int, _PhysicalCellChart],
+    physical_ids: np.ndarray,
+    physical_coordinates: np.ndarray,
+    physical_stencils: list[_WorkStencil],
+    target_metric: np.ndarray,
+    work_to_physical_row: np.ndarray,
+    /,
+) -> tuple[CellTopologyEdit, CellMesh, np.ndarray, dict[int, _PublishedCellChart]]:
+    """Publish canonical physical cells, exact vertex interpolation, and remapped edge/cell lineage."""
     vertex_order = np.argsort(physical_ids, kind="stable")
     physical_ids = physical_ids[vertex_order]
     physical_coordinates = physical_coordinates[vertex_order]
@@ -2346,9 +2451,7 @@ def _physical_edit(
     block_cells: dict[str, list[tuple[int, np.ndarray]]] = {
         block.name: [] for block in prepared.source_mesh.blocks
     }
-    chart_by_cell_id: dict[
-        int, tuple[int, int, tuple[int, ...], _ExactTriangle, tuple[int, ...]]
-    ] = {}
+    chart_by_cell_id: dict[int, _PublishedCellChart] = {}
     for cell, target_id_raw in zip(local_cells, local_cell_ids, strict=True):
         target_id = int(target_id_raw)
         patch, root, piece, block_name, orientation, chart, parent_rows = cell_meta[
@@ -2376,9 +2479,9 @@ def _physical_edit(
             )
 
     source_work_to_physical_id = {
-        int(work_id): int(source_vertex_ids[int(source_row)])
+        int(work_id): int(groups.source_vertex_ids[int(source_row)])
         for work_id, source_row in zip(
-            initial_work_ids, prepared.work_to_source_rows, strict=True
+            groups.initial_work_ids, prepared.work_to_source_rows, strict=True
         )
     }
     target_work_id_to_row = {
@@ -2398,7 +2501,7 @@ def _physical_edit(
             vertex_relation_rows.append(
                 (
                     source_id,
-                    int(target_physical_id_by_work_row[target_row]),
+                    int(groups.physical_id_by_work_row[target_row]),
                     int(kind),
                 )
             )
@@ -2432,7 +2535,7 @@ def _physical_edit(
         )
         target_key_mapped = tuple(
             sorted(
-                int(target_physical_id_by_work_row[target_work_id_to_row[int(value)]])
+                int(groups.physical_id_by_work_row[target_work_id_to_row[int(value)]])
                 for value in target_key
                 if value >= 0 and int(value) in target_work_id_to_row
             )
@@ -2473,6 +2576,22 @@ def _physical_edit(
     target_mesh, _, _ = assemble_topology_edit(
         prepared.source_mesh, edit, numeric_version="surface-metric"
     )
+    return edit, target_mesh, target_metric, chart_by_cell_id
+
+
+def _issue_physical_surface_chart_witness(
+    prepared: SurfaceMetricSource,
+    target_mesh: CellMesh,
+    chart_by_cell_id: dict[int, _PublishedCellChart],
+    /,
+) -> tuple[
+    SurfaceChartWitness | SourceBoundaryChartWitness,
+    SurfaceMetricGeometryRelation,
+    np.ndarray | None,
+    np.ndarray | None,
+    tuple[ReferenceCellMapWitnesses, ...],
+]:
+    """Issue the exact implicit projection or source-cell reference witness against the published mesh."""
     target_geometry = CellGeometrySpec.affine(target_mesh)
     target_cell_ids = np.concatenate(
         tuple(
@@ -2545,6 +2664,136 @@ def _physical_edit(
             ),
             chart_rational_tokens=tuple(_triangle_tokens(chart) for chart in charts),
         )
+    return witness, relation, implicit_cell_keys, implicit_root_edge_keys, reference_maps
+
+
+def _physical_edit(
+    prepared: SurfaceMetricSource,
+    local_outcome: LocalMetricOutcome,
+    /,
+) -> tuple[
+    CellTopologyEdit,
+    np.ndarray,
+    SurfaceMetricGeometryWitness,
+    LocalMetricEvidence,
+    _State,
+]:
+    """Admit UV ancestry, remeasure physical acceptance, then publish canonical lineage."""
+    local_edit = local_outcome.edit
+    local_blocks = tuple(
+        block for block in local_edit.blocks if isinstance(block, TopologyEditBlock)
+    )
+    if len(local_blocks) != len(local_edit.blocks):
+        raise ValueError(
+            "Surface metric UV edits must retain fixed-family triangle blocks."
+        )
+    staged = stage_periodic_topology_edit(prepared.work_mesh, local_edit)
+    work_target = staged
+    if work_target is None:
+        work_target = CellMesh(
+            local_edit.coordinates,
+            tuple(
+                CellBlock(
+                    block.name, block.cell_kind, block.cells, global_ids=block.cell_ids
+                )
+                for block in local_blocks
+            ),
+            vertex_global_ids=local_edit.vertex_global_ids,
+        )
+    target_ids = np.asarray(work_target.vertex_global_ids, dtype=np.int64)
+    if not np.array_equal(
+        target_ids, np.asarray(local_edit.vertex_global_ids, dtype=np.int64)
+    ):
+        raise ValueError("Periodic chart staging changed canonical UV vertex identities.")
+    chart_sources = _physical_surface_chart_sources(prepared)
+
+    cell_relation = local_edit.relations[2]
+    local_cells = np.concatenate(
+        tuple(np.asarray(block.cells, dtype=np.int64) for block in local_blocks),
+        axis=0,
+    )
+    local_cell_ids = np.concatenate(
+        tuple(np.asarray(block.cell_ids, dtype=np.int64) for block in local_blocks)
+    )
+    groups = _group_physical_surface_vertices(prepared, work_target, target_ids)
+    cell_parents = tuple(
+        _source_rows_for_cell(cell_relation, int(target_id), chart_sources.rows_by_cell)
+        for target_id in local_cell_ids.tolist()
+    )
+    local_stencils = _work_stencils(local_edit, prepared)
+    local_uv = _exact_target_chart(prepared, local_stencils)
+    local_carriers = np.asarray(local_edit.coordinates, dtype=np.float64)
+    if local_carriers.shape != (len(local_uv), 2) or not np.array_equal(
+        local_carriers,
+        np.asarray([[float(value) for value in point] for point in local_uv]),
+    ):
+        raise ValueError(
+            "A surface metric target carrier does not canonically round its exact source stencil."
+        )
+    work_stencils = _parent_face_stencils(
+        prepared,
+        local_stencils,
+        np.asarray(local_edit.coordinates, dtype=np.float64),
+        local_cells,
+        cell_parents,
+    )
+    if work_target.periodic_topology is not None:
+        work_stencils = _synchronized_copy_stencils(prepared, work_stencils, groups.rows)
+    target_uv = _exact_target_chart(prepared, work_stencils)
+    cell_meta, physical_ids, work_to_physical_row, vertex_patches = (
+        _admit_physical_surface_cell_charts(
+            prepared,
+            chart_sources,
+            groups,
+            target_ids,
+            local_cells,
+            local_cell_ids,
+            cell_parents,
+            target_uv,
+        )
+    )
+    physical_coordinates, physical_stencils, maximum_residual, target_metric = (
+        _evaluate_physical_surface_metric(
+            prepared,
+            work_target,
+            groups,
+            physical_ids,
+            vertex_patches,
+            target_uv,
+            work_stencils,
+        )
+    )
+    evidence, published_state = _remeasure_publication(
+        prepared,
+        local_outcome,
+        work_target,
+        target_uv,
+        vertex_patches,
+        target_metric,
+        work_to_physical_row,
+        local_cells,
+        target_ids,
+        work_stencils,
+        local_stencils,
+    )
+
+    edit, target_mesh, target_metric, chart_by_cell_id = _publish_physical_surface_edit(
+        prepared,
+        local_edit,
+        groups,
+        target_ids,
+        local_cells,
+        local_cell_ids,
+        cell_meta,
+        physical_ids,
+        physical_coordinates,
+        physical_stencils,
+        target_metric,
+        work_to_physical_row,
+    )
+    witness, relation, implicit_cell_keys, implicit_root_edge_keys, reference_maps = (
+        _issue_physical_surface_chart_witness(prepared, target_mesh, chart_by_cell_id)
+    )
     periodic_topology_id = None
     periodic_vertex_orbits = 0
     periodic_edge_orbits = 0

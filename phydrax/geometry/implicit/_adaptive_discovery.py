@@ -4207,31 +4207,11 @@ def discover_adaptive_implicit_surface(
         del surface
 
 
-def restore_adaptive_implicit_surface(
+def _validate_adaptive_archive_layout(
     recipe: AdaptiveImplicitSurfaceArchiveRecipe,
-    geometry: CompiledGeometry,
-    policy: AdaptiveImplicitSurfacePolicy,
     /,
-) -> AdaptiveImplicitSurface:
-    """Reconstruct and independently reprove the retained discovery state."""
-    from .._implicit_source_coverage import (
-        _check_discovery_metadata,
-        _check_leaf_replay,
-        _check_scaffold_lattice,
-    )
-    from ._adaptive_polygon_replay import replay_polygon
-
-    if type(recipe) is not AdaptiveImplicitSurfaceArchiveRecipe:
-        raise TypeError("Expected an adaptive implicit surface archive recipe.")
-    _validate_discovery_inputs(geometry, policy, recipe.source_id)
-    if (
-        array_tree_fingerprint(recipe.geometry) != array_tree_fingerprint(geometry)
-        or recipe.policy != policy
-        or type(recipe.source_id) is not str
-        or not recipe.source_id
-        or recipe.mesh_source_id != recipe.source_id
-    ):
-        raise ValueError("Adaptive discovery archive source binding is invalid.")
+) -> tuple[tuple[str, ...], tuple[tuple[Array | np.ndarray, ...], ...]]:
+    """Validate stored array families and scalar metadata before reconstruction."""
     scaffold_names = tuple(
         name
         for name in AdaptiveImplicitScaffold.__annotations__
@@ -4294,6 +4274,35 @@ def restore_adaptive_implicit_surface(
         or type(recipe.scaffold_target_level) is not int
     ):
         raise ValueError("Adaptive discovery archive has invalid metadata.")
+    return scaffold_names, tuple(arrays for arrays, _ in groups)
+
+
+def restore_adaptive_implicit_surface(
+    recipe: AdaptiveImplicitSurfaceArchiveRecipe,
+    geometry: CompiledGeometry,
+    policy: AdaptiveImplicitSurfacePolicy,
+    /,
+) -> AdaptiveImplicitSurface:
+    """Reconstruct and independently reprove the retained discovery state."""
+    from .._implicit_source_coverage import (
+        _check_discovery_metadata,
+        _check_leaf_replay,
+        _check_scaffold_lattice,
+    )
+    from ._adaptive_polygon_replay import replay_polygon
+
+    if type(recipe) is not AdaptiveImplicitSurfaceArchiveRecipe:
+        raise TypeError("Expected an adaptive implicit surface archive recipe.")
+    _validate_discovery_inputs(geometry, policy, recipe.source_id)
+    if (
+        array_tree_fingerprint(recipe.geometry) != array_tree_fingerprint(geometry)
+        or recipe.policy != policy
+        or type(recipe.source_id) is not str
+        or not recipe.source_id
+        or recipe.mesh_source_id != recipe.source_id
+    ):
+        raise ValueError("Adaptive discovery archive source binding is invalid.")
+    scaffold_names, stored_arrays = _validate_adaptive_archive_layout(recipe)
 
     def ownership(arrays: tuple[np.ndarray, ...]) -> object:
         # A read-only flag on an owning ndarray is reversible by its caller.
@@ -4388,7 +4397,7 @@ def restore_adaptive_implicit_surface(
             surface.boundary_errors,
         ),
     )
-    for (stored, _), restored in zip(groups, reconstructed, strict=True):
+    for stored, restored in zip(stored_arrays, reconstructed, strict=True):
         if any(np.shape(a) != np.shape(b) for a, b in zip(stored, restored, strict=True)):
             raise ValueError("Adaptive discovery archive has an invalid array shape.")
     if (

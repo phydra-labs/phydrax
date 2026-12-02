@@ -27,7 +27,7 @@ def _pauli_fields() -> Any:
     )
 
 
-def test_quantum_algebra_scenario_1() -> None:
+def test_pauli_commutation_and_anticommutation_relations() -> None:
     _time, sigma_x, sigma_y, sigma_z = _pauli_fields()
 
     commutator = phx.operators.commutator(sigma_x, sigma_y)
@@ -37,6 +37,9 @@ def test_quantum_algebra_scenario_1() -> None:
     assert jnp.allclose(anticommutator.func(), jnp.zeros((2, 2)))
     assert jnp.allclose(bracket.func(), 2.0 * SIGMA_Z)
     assert jnp.allclose(phx.operators.hermiticity_residual(bracket).func(), 0.0)
+
+
+def test_commutator_lie_and_leibniz_identities() -> None:
     _time, a, b, c = _pauli_fields()
     jacobi = (
         phx.operators.commutator(a, phx.operators.commutator(b, c))
@@ -54,6 +57,9 @@ def test_quantum_algebra_scenario_1() -> None:
     assert jnp.allclose(jacobi.func(), jnp.zeros((2, 2)), atol=1e-12)
     assert jnp.allclose(leibniz_left.func(), leibniz_right.func(), atol=1e-12)
     assert jnp.allclose(phx.operators.commutator(a, a).func(), jnp.zeros((2, 2)))
+
+
+def test_density_structure_residuals() -> None:
     time = phx.domain.TimeInterval(0.0, 1.0)
     density = time.Function()(0.5 * (jnp.eye(2) + SIGMA_X))
 

@@ -838,35 +838,19 @@ def _base_cells_are_unclipped(
     )
 
 
-def _polyhedral_quotient_from_power(
-    source: PeriodicPointOrbits,
-    source_id: str,
-    source_revision: str,
-    point_ids: np.ndarray,
-    point_owner_ranks: np.ndarray,
-    site_weights: np.ndarray,
-    image_owners: np.ndarray,
-    image_windings: np.ndarray,
-    image_coordinate_offsets: np.ndarray,
-    image_coordinate_components: np.ndarray,
-    carrier_points: np.ndarray,
+def _native_power_face_loops(
     restricted: meshcore.RestrictedPowerCells,
     cell_rows: dict[int, int],
     /,
 ) -> tuple[
-    CellMesh,
-    tuple[tuple[Fraction, Fraction, Fraction], ...],
-    tuple[tuple[Fraction, Fraction, Fraction, Fraction], ...],
-    np.ndarray,
-    tuple[tuple[Fraction, Fraction, Fraction], ...],
     np.ndarray,
     np.ndarray,
     np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    dict[int, int],
-    dict[int, np.ndarray],
+    list[list[int]],
+    dict[int, tuple[np.ndarray, ...]],
+    set[int],
 ]:
+    """Validate native CSR faces and orient each loop for its owning site."""
     points = np.asarray(restricted.vertices, dtype=np.float64)
     offsets = np.asarray(restricted.face_offsets, dtype=np.int64)
     face_vertices = np.asarray(restricted.face_vertices, dtype=np.int64)
@@ -910,6 +894,41 @@ def _polyhedral_quotient_from_power(
         if not loops:
             raise ValueError("An authored periodic power cell has no faces.")
         loops_by_site[point_row] = tuple(loops)
+    return points, offsets, face_vertices, incident, loops_by_site, used_vertices
+
+
+def _polyhedral_quotient_from_power(
+    source: PeriodicPointOrbits,
+    source_id: str,
+    source_revision: str,
+    point_ids: np.ndarray,
+    point_owner_ranks: np.ndarray,
+    site_weights: np.ndarray,
+    image_owners: np.ndarray,
+    image_windings: np.ndarray,
+    image_coordinate_offsets: np.ndarray,
+    image_coordinate_components: np.ndarray,
+    carrier_points: np.ndarray,
+    restricted: meshcore.RestrictedPowerCells,
+    cell_rows: dict[int, int],
+    /,
+) -> tuple[
+    CellMesh,
+    tuple[tuple[Fraction, Fraction, Fraction], ...],
+    tuple[tuple[Fraction, Fraction, Fraction, Fraction], ...],
+    np.ndarray,
+    tuple[tuple[Fraction, Fraction, Fraction], ...],
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    dict[int, int],
+    dict[int, np.ndarray],
+]:
+    points, offsets, face_vertices, incident, loops_by_site, used_vertices = (
+        _native_power_face_loops(restricted, cell_rows)
+    )
 
     orders = identification_orders(source.cell)
     coordinate_offsets = np.asarray(image_coordinate_offsets, dtype=np.int64)
@@ -1852,65 +1871,19 @@ def _owner_local_power_support_exchange(
     )
 
 
-def _owner_local_periodic_site_weights_for_support(
+def _admit_periodic_site_weight_support(
     source: NativePeriodicSource,
+    domain: PeriodicPointOrbits,
     support_point_ids: ArrayLike,
     support_owner_ranks: ArrayLike,
     rank: int,
+    member_count: int,
     execution_group: ExecutionGroup,
-    /,
-    *,
     axis_name: str,
-) -> np.ndarray | None:
-    import jax
-
-    from phydrax._execution_runtime import ExecutionGroup
-    from phydrax.meshing._distribution import (
-        _owner_exchange_message_banks,
-        _owner_group_allgather,
-        _owner_group_fail_if_any,
-    )
-    from phydrax.meshing._periodic import PeriodicPointOrbits
-    from phydrax.meshing.providers._native_periodic import NativePeriodicSource
-
-    if not isinstance(source, NativePeriodicSource) or not isinstance(
-        source.domain, PeriodicPointOrbits
-    ):
-        raise TypeError("Site-weight exchange requires a typed periodic source.")
-    if not isinstance(execution_group, ExecutionGroup):
-        raise TypeError("execution_group must be ExecutionGroup.")
-    members = execution_group.spec.process_indices
-    if (
-        not execution_group.is_member
-        or isinstance(rank, bool)
-        or not isinstance(rank, (int, np.integer))
-        or not 0 <= rank < len(members)
-        or members[rank] != int(jax.process_index())
-        or not isinstance(axis_name, str)
-        or not axis_name.strip()
-    ):
-        raise ValueError("Site-weight exchange rank or group is invalid.")
-    weights_present = source.site_weights is not None
-    header = canonical_fingerprint(
-        (
-            source.source_id,
-            source.source_revision,
-            source.domain.cell.cell_id,
-            source.domain.ambient_dimension,
-            weights_present,
-        )
-    )
-    header_rows = _owner_group_allgather(
-        np.frombuffer(bytes.fromhex(header), dtype=np.uint8),
-        execution_group,
-        f"{axis_name}_schema",
-    )
-    if any(
-        np.asarray(row, dtype=np.uint8).tobytes().hex() != header for row in header_rows
-    ):
-        raise ValueError("Periodic source weight schemas differ across ranks.")
-    if not weights_present:
-        return None
+    /,
+) -> tuple[np.ndarray, np.ndarray, dict[int, int], dict[int, int]]:
+    """Bind each exact binary64 weight to its authored site and local owner rank."""
+    from phydrax.meshing._distribution import _owner_group_fail_if_any
 
     local_error = None
     support_ids = np.empty((0,), dtype=np.int64)
@@ -1918,7 +1891,7 @@ def _owner_local_periodic_site_weights_for_support(
     owned_weight_bits: dict[int, int] = {}
     local_weight_bits: dict[int, int] = {}
     try:
-        raw_ids = np.asarray(source.domain.point_ids)
+        raw_ids = np.asarray(domain.point_ids)
         raw_owners = np.asarray(source.point_owner_ranks)
         raw_weights = np.asarray(source.site_weights, dtype=np.float64)
         raw_support_ids = np.asarray(support_point_ids)
@@ -1935,9 +1908,9 @@ def _owner_local_periodic_site_weights_for_support(
             or raw_support_owners.dtype.kind not in "iu"
             or raw_support_owners.shape != raw_support_ids.shape
             or np.any(raw_owners < 0)
-            or np.any(raw_owners >= len(members))
+            or np.any(raw_owners >= member_count)
             or np.any(raw_support_owners < 0)
-            or np.any(raw_support_owners >= len(members))
+            or np.any(raw_support_owners >= member_count)
             or (
                 raw_ids.dtype.kind == "u"
                 and raw_ids.size
@@ -1982,6 +1955,81 @@ def _owner_local_periodic_site_weights_for_support(
         execution_group,
         f"{axis_name}_input",
         "periodic source weight support",
+    )
+    return support_ids, support_owners, owned_weight_bits, local_weight_bits
+
+
+def _owner_local_periodic_site_weights_for_support(
+    source: NativePeriodicSource,
+    support_point_ids: ArrayLike,
+    support_owner_ranks: ArrayLike,
+    rank: int,
+    execution_group: ExecutionGroup,
+    /,
+    *,
+    axis_name: str,
+) -> np.ndarray | None:
+    import jax
+
+    from phydrax._execution_runtime import ExecutionGroup
+    from phydrax.meshing._distribution import (
+        _owner_exchange_message_banks,
+        _owner_group_allgather,
+        _owner_group_fail_if_any,
+    )
+    from phydrax.meshing._periodic import PeriodicPointOrbits
+    from phydrax.meshing.providers._native_periodic import NativePeriodicSource
+
+    if not isinstance(source, NativePeriodicSource) or not isinstance(
+        domain := source.domain, PeriodicPointOrbits
+    ):
+        raise TypeError("Site-weight exchange requires a typed periodic source.")
+    if not isinstance(execution_group, ExecutionGroup):
+        raise TypeError("execution_group must be ExecutionGroup.")
+    members = execution_group.spec.process_indices
+    if (
+        not execution_group.is_member
+        or isinstance(rank, bool)
+        or not isinstance(rank, (int, np.integer))
+        or not 0 <= rank < len(members)
+        or members[rank] != int(jax.process_index())
+        or not isinstance(axis_name, str)
+        or not axis_name.strip()
+    ):
+        raise ValueError("Site-weight exchange rank or group is invalid.")
+    weights_present = source.site_weights is not None
+    header = canonical_fingerprint(
+        (
+            source.source_id,
+            source.source_revision,
+            domain.cell.cell_id,
+            domain.ambient_dimension,
+            weights_present,
+        )
+    )
+    header_rows = _owner_group_allgather(
+        np.frombuffer(bytes.fromhex(header), dtype=np.uint8),
+        execution_group,
+        f"{axis_name}_schema",
+    )
+    if any(
+        np.asarray(row, dtype=np.uint8).tobytes().hex() != header for row in header_rows
+    ):
+        raise ValueError("Periodic source weight schemas differ across ranks.")
+    if not weights_present:
+        return None
+
+    support_ids, support_owners, owned_weight_bits, local_weight_bits = (
+        _admit_periodic_site_weight_support(
+            source,
+            domain,
+            support_point_ids,
+            support_owner_ranks,
+            rank,
+            len(members),
+            execution_group,
+            axis_name,
+        )
     )
 
     request_ids_by_owner: list[list[int]] = [[] for _ in members]
@@ -2934,6 +2982,53 @@ def _owner_local_periodic_power_candidate(
     }
 
 
+def _measure_periodic_power_cells(
+    connectivity: PolyhedralConnectivity,
+    cell_ids: np.ndarray,
+    exact_vertex_bank: tuple[tuple[Fraction, ...], ...],
+    /,
+) -> tuple[np.ndarray, tuple[Fraction, ...]]:
+    """Measure the oriented native polyhedra in exact carrier coordinates."""
+    face_vertex_offsets = np.asarray(connectivity.face_vertex_offsets, dtype=np.int64)
+    face_vertex_values = np.asarray(connectivity.face_vertex_values, dtype=np.int32)
+    cell_face_offsets = np.asarray(connectivity.cell_face_offsets, dtype=np.int64)
+    cell_face_values = np.asarray(connectivity.cell_face_values, dtype=np.int64)
+    cell_face_signs = np.asarray(connectivity.cell_face_sign_values, dtype=np.int8)
+    cell_measures = np.empty((cell_ids.size,), dtype=np.float64)
+    exact_cell_measures: list[Fraction] = []
+    for cell in range(cell_ids.size):
+        volume_six = Fraction(0)
+        for incidence in range(
+            int(cell_face_offsets[cell]), int(cell_face_offsets[cell + 1])
+        ):
+            face = int(cell_face_values[incidence])
+            start, stop = map(int, face_vertex_offsets[face : face + 2])
+            loop = face_vertex_values[start:stop]
+            if cell_face_signs[incidence] < 0:
+                loop = loop[::-1]
+            if loop.size < 3:
+                raise ValueError("Exact periodic power cell has a degenerate face.")
+            origin = exact_vertex_bank[int(loop[0])]
+            for index in range(1, loop.size - 1):
+                left = exact_vertex_bank[int(loop[index])]
+                right = exact_vertex_bank[int(loop[index + 1])]
+                cross = (
+                    left[1] * right[2] - left[2] * right[1],
+                    left[2] * right[0] - left[0] * right[2],
+                    left[0] * right[1] - left[1] * right[0],
+                )
+                volume_six += sum(
+                    (origin[axis] * cross[axis] for axis in range(3)),
+                    Fraction(0),
+                )
+        measure = volume_six / 6
+        if measure <= 0:
+            raise ValueError("Exact periodic power cell has nonpositive volume.")
+        exact_cell_measures.append(measure)
+        cell_measures[cell] = float(measure)
+    return cell_measures, tuple(exact_cell_measures)
+
+
 def _owner_local_periodic_power_mesh_data(
     power: dict[str, Any],
     rank: int,
@@ -3109,43 +3204,9 @@ def _owner_local_periodic_power_mesh_data(
         else np.zeros((0, dimension), dtype=np.int64)
     )
 
-    face_vertex_offsets = np.asarray(connectivity.face_vertex_offsets, dtype=np.int64)
-    face_vertex_values = np.asarray(connectivity.face_vertex_values, dtype=np.int32)
-    cell_face_offsets = np.asarray(connectivity.cell_face_offsets, dtype=np.int64)
-    cell_face_values = np.asarray(connectivity.cell_face_values, dtype=np.int64)
-    cell_face_signs = np.asarray(connectivity.cell_face_sign_values, dtype=np.int8)
-    cell_measures = np.empty((cell_ids.size,), dtype=np.float64)
-    exact_cell_measures: list[Fraction] = []
-    for cell in range(cell_ids.size):
-        volume_six = Fraction(0)
-        for incidence in range(
-            int(cell_face_offsets[cell]), int(cell_face_offsets[cell + 1])
-        ):
-            face = int(cell_face_values[incidence])
-            start, stop = map(int, face_vertex_offsets[face : face + 2])
-            loop = face_vertex_values[start:stop]
-            if cell_face_signs[incidence] < 0:
-                loop = loop[::-1]
-            if loop.size < 3:
-                raise ValueError("Exact periodic power cell has a degenerate face.")
-            origin = exact_vertex_bank[int(loop[0])]
-            for index in range(1, loop.size - 1):
-                left = exact_vertex_bank[int(loop[index])]
-                right = exact_vertex_bank[int(loop[index + 1])]
-                cross = (
-                    left[1] * right[2] - left[2] * right[1],
-                    left[2] * right[0] - left[0] * right[2],
-                    left[0] * right[1] - left[1] * right[0],
-                )
-                volume_six += sum(
-                    (origin[axis] * cross[axis] for axis in range(3)),
-                    Fraction(0),
-                )
-        measure = volume_six / 6
-        if measure <= 0:
-            raise ValueError("Exact periodic power cell has nonpositive volume.")
-        exact_cell_measures.append(measure)
-        cell_measures[cell] = float(measure)
+    cell_measures, exact_cell_measures = _measure_periodic_power_cells(
+        connectivity, cell_ids, exact_vertex_bank
+    )
 
     entity_vertices = _entity_vertex_rows(mesh)
     local_entity_ids: dict[int, np.ndarray] = {}
@@ -3302,7 +3363,7 @@ def _owner_local_periodic_power_mesh_data(
         "cell_ids": cell_ids,
         "owned": cell_owner_ranks == rank,
         "cell_measures": cell_measures,
-        "exact_cell_measures": tuple(exact_cell_measures),
+        "exact_cell_measures": exact_cell_measures,
         "cell_owner_ranks": cell_owner_ranks,
         "support_cell_mask": np.ones(cell_ids.shape, dtype=np.bool_),
         "vertex_valid": combined_vertex_valid,

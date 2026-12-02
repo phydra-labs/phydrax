@@ -298,7 +298,7 @@ PARITY_CASES: dict[str, Callable] = {
 }
 
 
-def test_native_route_message_passing_scenario_1() -> None:
+def test_native_message_passing_matches_dense_parity_and_gradients() -> None:
     for case in sorted(PARITY_CASES):
         inputs, apply, reference = PARITY_CASES[case]()
 
@@ -311,6 +311,9 @@ def test_native_route_message_passing_scenario_1() -> None:
         np.testing.assert_allclose(
             apply(_padded(graph)), apply(graph), rtol=1e-14, atol=1e-14
         )
+
+
+def test_native_message_passing_route_preserves_padding_and_view_support() -> None:
     relation = phx.sparse.EdgeRelation(
         [0, -5, 2, 1],
         [1, 9, 0, 0],
@@ -332,6 +335,9 @@ def test_native_route_message_passing_scenario_1() -> None:
         phx.sparse.gather_routes(view, graph.nodes),
         phx.sparse.gather_routes(relation, graph.nodes),
     )
+
+
+def test_native_message_passing_rejects_incompatible_graph_spaces_and_relation() -> None:
     rectangular = phx.sparse.EdgeRelation([0], [1], source_size=1, target_size=2)
 
     with pytest.raises(ValueError, match="one node space"):

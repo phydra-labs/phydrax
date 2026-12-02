@@ -975,6 +975,62 @@ def test_linear_solve_preconditioner_rejects_invalid_or_mismatched_prepared() ->
         la.LinearSolvePreconditioner(op_a, lu_policy, prepared=prepared_chol)
 
 
+def test_stale_same_id_inverse_refuses_reuse_and_refreshes_qr() -> None:
+    first = la.DenseLinearOperator(jnp.eye(2), operator_id="changing-coefficients")
+    second = la.DenseLinearOperator(
+        jnp.diag(jnp.asarray([2.0, 4.0])), operator_id=first.operator_id
+    )
+    policy = la.LinearSolvePolicy(
+        la.DenseQR(), rank=la.RankPolicy(require_full_rank=True, relative_cutoff=1e-12)
+    )
+    builder = la.LinearSolvePreconditionerBuilder(policy)
+    budget = la.MaterializationPolicy()
+    inverse = builder.prepare_planned(
+        builder.plan_setup(first, materialization=budget), first, materialization=budget
+    )
+    with pytest.raises(ValueError, match="bound to the supplied operator"):
+        la.LinearSolvePreconditioner(second, policy, prepared=inverse.prepared)
+    updated = builder.refresh(inverse, second, materialization=budget)
+    np.testing.assert_allclose(updated.apply(jnp.ones(2)), [0.5, 0.25])
+    altered = la.prepare(la.LeastSquaresProblem(first, regularizer=first), policy)
+    with pytest.raises(ValueError, match="unmodified square problem"):
+        la.LinearSolvePreconditioner(first, policy, prepared=altered)
+
+
+def test_square_qr_inverse_dual_reuses_complex_factors_and_refuses_rank_loss() -> None:
+    a = jnp.asarray([[2.0 + 1j, 0.5j], [1.0, 3.0 - 1j]], dtype=jnp.complex128)
+    rhs = jnp.asarray([1.0 - 1j, 2.0 + 1j], dtype=jnp.complex128)
+    policy = la.LinearSolvePolicy(
+        la.DenseQR(), rank=la.RankPolicy(require_full_rank=True, relative_cutoff=1e-10)
+    )
+    action = la.LinearSolvePreconditioner(la.DenseLinearOperator(a), policy)
+    np.testing.assert_allclose(
+        action.apply_adjoint(rhs),
+        np.linalg.solve(np.asarray(a).conj().T, np.asarray(rhs)),
+        atol=1e-12,
+    )
+    singular = la.LinearSolvePreconditioner(
+        la.DenseLinearOperator(jnp.diag(jnp.asarray([1.0, 1e-15]))), policy
+    )
+    assert bool(singular.preparation_failed)
+    assert bool(jnp.all(jnp.isnan(singular.apply(jnp.ones(2)))))
+    assert bool(jnp.all(jnp.isnan(singular.apply_adjoint(jnp.ones(2)))))
+
+
+def test_refresh_rebuilds_for_changed_inner_policy_with_same_budget() -> None:
+    op = la.DenseLinearOperator(jnp.eye(2), properties=_SPD_PROPERTIES)
+    budget = la.MaterializationPolicy()
+    lu = la.LinearSolvePreconditionerBuilder(la.LinearSolvePolicy(la.DenseLU())).prepare(
+        op, materialization=budget
+    )
+    chol = la.LinearSolvePreconditionerBuilder(
+        la.LinearSolvePolicy(la.DenseCholesky())
+    ).refresh(lu, op, materialization=budget)
+    assert chol.prepared.plan.method == la.DenseCholesky().name
+    assert chol.prepared.plan.plan_id != lu.prepared.plan.plan_id
+    np.testing.assert_allclose(chol.apply(jnp.asarray([2.0, 3.0])), [2.0, 3.0])
+
+
 @pytest.mark.parametrize(
     ("factory", "match"),
     [

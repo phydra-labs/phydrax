@@ -51,7 +51,9 @@ def _prop_select_n(
     which_val = _atom_const_val(which_atom, state_consts)
 
     if which_val is not None:
-        flat_which = np.broadcast_to(which_val, _atom_shape(out_var)).ravel().astype(int)
+        flat_which = (
+            np.broadcast_to(which_val, _atom_shape(out_var)).ravel().astype(np.intp)
+        )
         out_indices = [case_indices[flat_which[i]][i] for i in range(out_size)]
     else:
         # Dynamic selector: union across all value cases.

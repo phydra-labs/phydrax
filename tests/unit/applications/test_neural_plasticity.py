@@ -82,7 +82,7 @@ def _assert_same_tree(actual: Any, expected: Any) -> None:
         np.testing.assert_array_equal(actual_leaf, expected_leaf)
 
 
-def test_neural_plasticity_scenario_1() -> None:
+def test_physical_delays_reject_clock_quantization_but_allow_event_execution() -> None:
     with pytest.raises(ValueError, match="multiple"):
         _runtime(delay=0.15)
     event_runtime = _runtime(delay=0.15, execution="event")
@@ -112,6 +112,9 @@ def test_neural_plasticity_scenario_1() -> None:
         clock_runtime, clock_state.relations, invalid_endpoint
     )
     assert int(rejected.status) == int(ep.SynapseStatus.INVALID_ENDPOINT)
+
+
+def test_clock_arrival_uses_emission_weight_despite_intervening_learning() -> None:
     runtime = _runtime()
     state = ep.initialize_synapse_network(runtime)
     pre = jnp.asarray([1.0, 0.0, 0.0])
@@ -145,6 +148,9 @@ def test_neural_plasticity_scenario_1() -> None:
     np.testing.assert_allclose(arrived.evidence.arrival_counts, [1.0, 0.0])
     np.testing.assert_allclose(arrived.evidence.conductance_uS, [0.0, 0.0, 0.08])
     np.testing.assert_allclose(arrived.evidence.current_offset_nA, [0.0, 0.0, 0.8])
+
+
+def test_zero_weight_arrival_counts_still_form_learning_pairs() -> None:
     runtime = _runtime(weight=0.0)
     state = ep.initialize_synapse_network(runtime)
     pre = jnp.asarray([1.0, 0.0, 0.0])
@@ -179,7 +185,7 @@ def test_neural_plasticity_scenario_1() -> None:
     np.testing.assert_allclose(rewarded.relations.weight[0], 0.1 * np.exp(-2.0 / 20.0))
 
 
-def test_neural_plasticity_scenario_2() -> None:
+def test_neural_plasticity_runtime_stages_and_commits_state() -> None:
     runtime = _runtime(execution="event")
     original = ep.initialize_synapse_network(runtime).relations
     pre = jnp.asarray([1.0, 0.0, 0.0])
@@ -209,6 +215,9 @@ def test_neural_plasticity_scenario_2() -> None:
         weights[pairing] = relations.weight[0]
     np.testing.assert_allclose(weights["emission"], 0.4 + 0.1 * np.exp(-5.0 / 20.0))
     np.testing.assert_allclose(weights["arrival"], 0.4 - 0.05 * np.exp(-5.0 / 25.0))
+
+
+def test_synaptic_plasticity_preserves_valid_mask_and_checkpoint_state() -> None:
     runtime = _runtime(weight=0.8, execution="event")
     relations = ep.initialize_synapse_network(runtime).relations
     traces = ep.initialize_pair_stdp(runtime)
@@ -287,7 +296,7 @@ def test_neural_plasticity_scenario_2() -> None:
         np.testing.assert_array_equal(committed.generation, relations.generation)
 
 
-def test_neural_plasticity_scenario_3() -> None:
+def test_rejected_reward_atomically_retains_weights_pair_traces_and_eligibility() -> None:
     runtime = _runtime(execution="event")
     relations = ep.initialize_synapse_network(runtime).relations
     traces = ep.initialize_eligibility_stdp(runtime)
@@ -329,6 +338,9 @@ def test_neural_plasticity_scenario_3() -> None:
         ep.commit_pair_stdp(invalid_time, relations, traces.pair_state),
         (relations, traces.pair_state),
     )
+
+
+def test_delete_and_reuse_cancel_pending_deliveries_and_all_learning_credit() -> None:
     runtime = _runtime(two_relations=True)
     state = ep.initialize_synapse_network(runtime)
     traces = ep.initialize_eligibility_stdp(runtime)

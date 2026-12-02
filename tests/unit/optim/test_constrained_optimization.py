@@ -22,7 +22,7 @@ def _termination(*, steps: Any = 50, tolerance: Any = 1e-7) -> Any:
     )
 
 
-def test_constrained_optimization_scenario_1() -> None:
+def test_bounds_broadcast_over_pytrees_and_report_activity() -> None:
     parameters = {"a": jnp.array([-2.0, 0.5]), "b": jnp.array(3.0)}
     bounds = phx.optim.Bounds(
         {"a": jnp.array([-1.0, 0.0]), "b": jnp.array(-2.0)},
@@ -39,6 +39,9 @@ def test_constrained_optimization_scenario_1() -> None:
     active = bounds.active_mask(projected, gradient)
     np.testing.assert_array_equal(active["a"], jnp.array([True, False]))
     assert active["b"]
+
+
+def test_bound_methods_converge_to_active_corner_with_feasible_iterates() -> None:
     for method in [
         phx.optim.ProjectedGradient(),
         phx.optim.ActiveSetNewton(),
@@ -63,6 +66,9 @@ def test_constrained_optimization_scenario_1() -> None:
         assert result.diagnostics.complementarity < 1e-10
         assert result.diagnostics.active_constraints == 2
         assert result.provenance.globalization == "projected-armijo"
+
+
+def test_bound_method_can_reject_infeasible_initial_point_by_policy() -> None:
     problem = phx.optim.MinimizationProblem(
         lambda value, _: jnp.sum(value**2),
         bounds=phx.optim.Bounds(0.0, 1.0),
@@ -75,6 +81,9 @@ def test_constrained_optimization_scenario_1() -> None:
 
     assert result.status == phx.optim.OptimizationStatus.INFEASIBLE
     assert result.diagnostics.primal_feasibility == 2.0
+
+
+def test_nonlinear_constrained_methods_satisfy_kkt_system() -> None:
     for method, tolerance in [
         (phx.optim.AugmentedLagrangian(inner_maximum_steps=40), 1e-4),
         (phx.optim.SQP(), 1e-6),
@@ -171,7 +180,7 @@ def _mixed_constraint_problem() -> Any:
     )
 
 
-def test_constrained_optimization_scenario_2() -> None:
+def test_sqp_reports_failed_restoration_for_infeasible_nonlinear_equation() -> None:
     problem = phx.optim.MinimizationProblem(
         lambda value, _: jnp.sum(value**2),
         constraints=(
@@ -195,6 +204,9 @@ def test_constrained_optimization_scenario_2() -> None:
     )
     assert result.diagnostics.primal_feasibility >= 1.0
     assert result.diagnostics.direction_fallbacks >= 1
+
+
+def test_augmented_lagrangian_refuses_outer_subsolve_without_remaining_budget() -> None:
     problem = phx.optim.MinimizationProblem(
         lambda value, _: jnp.sum((value - 2.0) ** 2),
         constraints=(

@@ -162,74 +162,8 @@ def run_stochastic_heat_convergence_benchmark(
         reference_id=f"diffrax-euler:{reference_dt}",
     )
 
-    spatial_levels: list[phx.solver.SPDEConvergenceLevel] = []
-    for size in (8, 16, 32):
-        spatial_axis = phx.discretization.UniformAxisSpec(
-            size,
-            endpoint=False,
-            periodic=True,
-            # ty: ignore[invalid-argument-type]
-        ).materialize(0.0, 1.0)
-        discretization = phx.discretization.periodic_finite_difference(
-            phx.discretization.PreparedTensorGrid((spatial_axis,), axis_names=("x",))
-        )
-        points = spatial_axis.nodes
-        initial = jnp.sin(2.0 * jnp.pi * points)
-        deterministic = phx.solver.semidiscretize_reaction_diffusion(
-            initial,
-            discretization,
-            t0=0.0,
-            t1=0.2,
-            kappa=0.03,
-        )
-        numerical = phx.solver.solve_semilinear_spde(
-            deterministic,
-            save_times=jnp.asarray([0.2]),
-            dt=0.2,
-            # The semilinear step applies one augmented exponential/phi action,
-            # which is not self-adjoint; its dimension is the grid plus one
-            # phi coordinate, so this Arnoldi projection is exact.
-            matrix_function_policy=phx.linalg.MatrixFunctionPolicy(
-                "arnoldi", max_dimension=size + 1
-            ),
-        ).states[-1]
-        exact = jnp.exp(-0.03 * (2.0 * jnp.pi) ** 2 * 0.2) * initial
-        error = float(
-            jnp.sqrt(jnp.sum(spatial_axis.quad_weights * (numerical - exact) ** 2))
-        )
-        spatial_levels.append(
-            phx.solver.SPDEConvergenceLevel(
-                1.0 / float(size),
-                work=float(size),
-                strong_error=error,
-                error_budget=phx.solver.SPDEErrorBudget(spatial=error),
-                mean_square=float(jnp.sum(spatial_axis.quad_weights * numerical**2)),
-                realization_id="deterministic-periodic-mode",
-                coupling_id="deterministic-periodic-mode",
-                provenance={"discretization": discretization.discretization_id},
-            )
-        )
-    spatial_study = phx.solver.SPDEConvergenceStudy(
-        "space",
-        spatial_levels,
-        reference_id="continuous-periodic-heat-mode",
-    )
-
-    frequencies = jnp.arange(64, dtype="float64")
-    laplacian_spectrum = (2.0 * jnp.pi * frequencies) ** 2
-    covariance_spectrum = 0.02 / (1.0 + laplacian_spectrum) ** 1.25
-    linear_spectrum = -0.03 * laplacian_spectrum
-    noise_study = phx.solver.NoiseTruncationStudy.from_compatible_spectrum(
-        covariance_spectrum,
-        linear_spectrum,
-        (2, 4, 8, 16, 32, 64),
-        horizon=0.2,
-        operator_id="continuous-periodic-heat",
-        basis_id="analytic-periodic-Q",
-        observable_mode_weights={
-            "spatial_mean": jnp.concatenate((jnp.ones((1,)), jnp.zeros((63,))))
-        },
-    )
+    spatial_study = _periodic_heat_spatial_study()
+    noise_study = _periodic_heat_noise_truncation()
 
     modal_eigenvalues, modal_modes = spatial.eigenpairs(rank=basis.rank)
     linear_modes = -diffusivity * modal_eigenvalues
@@ -326,6 +260,79 @@ def run_stochastic_heat_convergence_benchmark(
         ensemble,
         finite_covariance_error.sampling,
         stationary_error,
+    )
+
+
+def _periodic_heat_spatial_study() -> phx.solver.SPDEConvergenceStudy:
+    spatial_levels: list[phx.solver.SPDEConvergenceLevel] = []
+    for size in (8, 16, 32):
+        spatial_axis = phx.discretization.UniformAxisSpec(
+            size,
+            endpoint=False,
+            periodic=True,
+            # ty: ignore[invalid-argument-type]
+        ).materialize(0.0, 1.0)
+        discretization = phx.discretization.periodic_finite_difference(
+            phx.discretization.PreparedTensorGrid((spatial_axis,), axis_names=("x",))
+        )
+        points = spatial_axis.nodes
+        initial = jnp.sin(2.0 * jnp.pi * points)
+        deterministic = phx.solver.semidiscretize_reaction_diffusion(
+            initial,
+            discretization,
+            t0=0.0,
+            t1=0.2,
+            kappa=0.03,
+        )
+        numerical = phx.solver.solve_semilinear_spde(
+            deterministic,
+            save_times=jnp.asarray([0.2]),
+            dt=0.2,
+            # The semilinear step applies one augmented exponential/phi action,
+            # which is not self-adjoint; its dimension is the grid plus one
+            # phi coordinate, so this Arnoldi projection is exact.
+            matrix_function_policy=phx.linalg.MatrixFunctionPolicy(
+                "arnoldi", max_dimension=size + 1
+            ),
+        ).states[-1]
+        exact = jnp.exp(-0.03 * (2.0 * jnp.pi) ** 2 * 0.2) * initial
+        error = float(
+            jnp.sqrt(jnp.sum(spatial_axis.quad_weights * (numerical - exact) ** 2))
+        )
+        spatial_levels.append(
+            phx.solver.SPDEConvergenceLevel(
+                1.0 / float(size),
+                work=float(size),
+                strong_error=error,
+                error_budget=phx.solver.SPDEErrorBudget(spatial=error),
+                mean_square=float(jnp.sum(spatial_axis.quad_weights * numerical**2)),
+                realization_id="deterministic-periodic-mode",
+                coupling_id="deterministic-periodic-mode",
+                provenance={"discretization": discretization.discretization_id},
+            )
+        )
+    return phx.solver.SPDEConvergenceStudy(
+        "space",
+        spatial_levels,
+        reference_id="continuous-periodic-heat-mode",
+    )
+
+
+def _periodic_heat_noise_truncation() -> phx.solver.NoiseTruncationStudy:
+    frequencies = jnp.arange(64, dtype="float64")
+    laplacian_spectrum = (2.0 * jnp.pi * frequencies) ** 2
+    covariance_spectrum = 0.02 / (1.0 + laplacian_spectrum) ** 1.25
+    linear_spectrum = -0.03 * laplacian_spectrum
+    return phx.solver.NoiseTruncationStudy.from_compatible_spectrum(
+        covariance_spectrum,
+        linear_spectrum,
+        (2, 4, 8, 16, 32, 64),
+        horizon=0.2,
+        operator_id="continuous-periodic-heat",
+        basis_id="analytic-periodic-Q",
+        observable_mode_weights={
+            "spatial_mean": jnp.concatenate((jnp.ones((1,)), jnp.zeros((63,))))
+        },
     )
 
 

@@ -10,15 +10,20 @@ from phydrax.discretization import (
 )
 
 
-def test_reciprocal_scenario_1() -> None:
-    for rank, shape in [(1, (5,)), (2, (3, 4)), (3, (2, 3, 4))]:
-        cell = PeriodicCell(np.eye(rank))
-        mesh = ReciprocalMeshPlan.monkhorst_pack(cell, shape)
+@pytest.mark.parametrize("rank,shape", [(1, (5,)), (2, (3, 4)), (3, (2, 3, 4))])
+def test_rank_aware_mesh_has_unique_points_and_normalized_weights(
+    rank: int, shape: tuple[int, ...]
+) -> None:
+    cell = PeriodicCell(np.eye(rank))
+    mesh = ReciprocalMeshPlan.monkhorst_pack(cell, shape)
 
-        assert mesh.fractional_points.shape == (int(np.prod(shape)), rank)
-        np.testing.assert_allclose(np.sum(mesh.weights), 1.0, atol=1.0e-14)
-        wrapped = np.asarray(mesh.fractional_points) % 1.0
-        assert np.unique(np.round(wrapped, 14), axis=0).shape[0] == wrapped.shape[0]
+    assert mesh.fractional_points.shape == (int(np.prod(shape)), rank)
+    np.testing.assert_allclose(np.sum(mesh.weights), 1.0, atol=1.0e-14)
+    wrapped = np.asarray(mesh.fractional_points) % 1.0
+    assert np.unique(np.round(wrapped, 14), axis=0).shape[0] == wrapped.shape[0]
+
+
+def test_regular_connectivity_closes_oriented_wrapped_plaquettes() -> None:
     # ty: ignore[invalid-argument-type]
     cell = PeriodicCell([[2.0, 0.0], [0.5, 1.5]])
     mesh = ReciprocalMeshPlan.monkhorst_pack(cell, (3, 4))
@@ -37,6 +42,9 @@ def test_reciprocal_scenario_1() -> None:
     reverse = np.asarray(plan.reverse_indices)
     np.testing.assert_array_equal(reverse[reverse], np.arange(reverse.size))
     np.testing.assert_allclose(displacements[reverse], -displacements)
+
+
+def test_path_and_mesh_refuse_cell_identity_mismatch() -> None:
     # ty: ignore[invalid-argument-type]
     cell = PeriodicCell([[1.0]])
     # ty: ignore[invalid-argument-type]

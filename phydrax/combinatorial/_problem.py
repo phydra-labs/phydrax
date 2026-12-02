@@ -114,8 +114,8 @@ def _validated_costs(
             )
         arrays.append(array)
 
-    assert batch_shape is not None
-    assert dtype is not None
+    if batch_shape is None or dtype is None:
+        raise RuntimeError("Validated costs did not bind their batch shape and dtype.")
     return cost_tree.unflatten(arrays), batch_shape, str(dtype), cost_tree
 
 
@@ -203,7 +203,8 @@ class LinearCombinatorialProblem(StrictModule):
                 else product_
             )
             value = contribution if value is None else value + contribution
-        assert value is not None
+        if value is None:
+            raise RuntimeError("A linear combinatorial objective has no cost leaves.")
         return value
 
 

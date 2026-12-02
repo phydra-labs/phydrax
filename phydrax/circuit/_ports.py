@@ -193,9 +193,10 @@ def references_compatible(
         return jnp.asarray(first.convention == second.convention) & jnp.allclose(
             first.z0, second.z0, rtol=rtol, atol=atol
         )
-    assert isinstance(first, ModalWaveReference) and isinstance(
+    if not isinstance(first, ModalWaveReference) or not isinstance(
         second, ModalWaveReference
-    )
+    ):
+        raise TypeError("Wave references must be electrical or modal.")
     static_equal = (
         first.basis_id == second.basis_id
         and first.mode_id == second.mode_id
@@ -225,9 +226,10 @@ def transformed_references_compatible(
         return jnp.asarray(first.convention == second.convention) & jnp.allclose(
             first.z0, second.z0, rtol=rtol, atol=atol
         )
-    assert isinstance(first, ModalWaveReference) and isinstance(
+    if not isinstance(first, ModalWaveReference) or not isinstance(
         second, ModalWaveReference
-    )
+    ):
+        raise TypeError("Wave references must be electrical or modal.")
     static_equal = (
         first.normalization == second.normalization
         and first.orientation == second.orientation

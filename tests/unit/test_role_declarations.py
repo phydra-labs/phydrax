@@ -306,7 +306,7 @@ def _components() -> tuple[tuple[type, ...], frozenset[type]]:
     return (*slots, ParameterOwner), supertypes
 
 
-def test_role_declarations_scenario_1() -> None:
+def test_non_trainable_state_never_types_a_field_that_may_hold_a_component() -> None:
     classes, _ = _repository()
     components, supertypes = _components()
     violations = sorted(
@@ -322,6 +322,9 @@ def test_role_declarations_scenario_1() -> None:
         "its own arrays with fixed_field, or hold the component in an ExplicitFreeze "
         "holder on purpose:\n" + "\n".join(violations)
     )
+
+
+def test_plan_embedded_training_path_is_neutral() -> None:
     _repository()
     terminal = sorted(
         f"{module}.{name}"
@@ -333,6 +336,9 @@ def test_role_declarations_scenario_1() -> None:
         "path; they must stay neutral and declare their own arrays with "
         "fixed_field:\n" + "\n".join(terminal)
     )
+
+
+def test_slot_bases_are_neutral() -> None:
     _, slots = _repository()
     terminal = sorted(
         _name(slot) for slot in slots if issubclass(slot, NonTrainableState)

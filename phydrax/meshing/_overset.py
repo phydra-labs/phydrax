@@ -1390,32 +1390,25 @@ def _owner_local_scope_vertices(
     return np.asarray(carrier.vertex_ids, dtype=np.int64)[rows]
 
 
-def _owner_local_scope_metadata(
+def _encode_owner_local_scope_rows(
     assembly: MeshAssembly,
-    specs: tuple[OversetPartSpec, ...],
+    spec_by_name: dict[str, OversetPartSpec],
+    part_order: dict[str, int],
+    local_rank: int,
     execution_group: ExecutionGroup,
     axis_name: str,
     /,
 ) -> tuple[
-    set[tuple[str, int]],
-    set[tuple[str, int]],
-    set[tuple[str, int]],
-    set[tuple[str, int]],
-    set[tuple[str, int]],
-    dict[str, tuple[int, ...]],
-    dict[str, tuple[int, ...]],
+    list[tuple[int, int, int, int]],
+    list[tuple[int, int, int]],
+    list[tuple[int, int]],
+    list[tuple[int, int]],
+    list[tuple[int, int]],
+    list[tuple[int, int]],
 ]:
-    from ._overset_exchange import (
-        _owner_local_all_gather_rows,
-        _synchronize_owner_search_failure,
-    )
+    """Validate source roles and pack wall, ridge, boundary and exclusion rows."""
+    from ._overset_exchange import _synchronize_owner_search_failure
 
-    names = assembly.global_part_names
-    part_order = {name: index for index, name in enumerate(names)}
-    spec_by_name = {spec.part_name: spec for spec in specs}
-    local_rank = assembly.local_rank
-    if local_rank is None:
-        raise ValueError("Owner-local scope metadata requires a rank-local assembly.")
     local_wall: list[tuple[int, int, int, int]] = []
     local_wall_ridges: list[tuple[int, int, int]] = []
     local_boundary_vertices: list[tuple[int, int]] = []
@@ -1509,6 +1502,49 @@ def _owner_local_scope_metadata(
         raise ValueError("Owner-local scope preparation failed collectively: " + detail)
     if local_error is not None:
         raise ValueError("Owner-local scope preparation failed collectively.")
+    return (
+        local_wall,
+        local_wall_ridges,
+        local_boundary_vertices,
+        local_protected_vertices,
+        local_excluded,
+        local_boundary_facets,
+    )
+
+
+def _owner_local_scope_metadata(
+    assembly: MeshAssembly,
+    specs: tuple[OversetPartSpec, ...],
+    execution_group: ExecutionGroup,
+    axis_name: str,
+    /,
+) -> tuple[
+    set[tuple[str, int]],
+    set[tuple[str, int]],
+    set[tuple[str, int]],
+    set[tuple[str, int]],
+    set[tuple[str, int]],
+    dict[str, tuple[int, ...]],
+    dict[str, tuple[int, ...]],
+]:
+    from ._overset_exchange import _owner_local_all_gather_rows
+
+    names = assembly.global_part_names
+    part_order = {name: index for index, name in enumerate(names)}
+    spec_by_name = {spec.part_name: spec for spec in specs}
+    local_rank = assembly.local_rank
+    if local_rank is None:
+        raise ValueError("Owner-local scope metadata requires a rank-local assembly.")
+    (
+        local_wall,
+        local_wall_ridges,
+        local_boundary_vertices,
+        local_protected_vertices,
+        local_excluded,
+        local_boundary_facets,
+    ) = _encode_owner_local_scope_rows(
+        assembly, spec_by_name, part_order, local_rank, execution_group, axis_name
+    )
     wall_rows = _owner_local_all_gather_rows(
         np.asarray(local_wall, dtype=np.int64).reshape((-1, 4)),
         execution_group.devices,
@@ -1636,6 +1672,319 @@ def _owner_local_scope_metadata(
     )
 
 
+def _classify_owner_local_wall_queries(
+    local_queries: tuple[tuple[str, int], ...],
+    local_query_points: np.ndarray,
+    query_records: list[tuple[int, int, int, np.ndarray]],
+    specs: tuple[OversetPartSpec, ...],
+    names: tuple[str, ...],
+    spec_by_name: dict[str, OversetPartSpec],
+    part_order: dict[str, int],
+    wall_sources: tuple[OversetPartSpec, ...],
+    wall_owner_ranks: Mapping[str, tuple[int, ...]],
+    geometries: Mapping[str, _PartGeometry],
+    local_rank: int,
+    part_count: int,
+    execution_group: ExecutionGroup,
+    axis_name: str,
+    dimension: int,
+    /,
+) -> tuple[
+    dict[tuple[str, int, str], tuple[bool, bool]],
+    list[tuple[int, int, int, int, int]],
+    list[list[tuple[int, int, int, int, int]]],
+]:
+    """Classify source solids and this owner’s wall facets before replying."""
+    from ._overset_exchange import _synchronize_owner_search_failure
+
+    solid_flags: dict[tuple[str, int, str], tuple[bool, bool]] = {}
+    local_wall_replies: list[tuple[int, int, int, int, int]] = []
+    reply_rows: list[list[tuple[int, int, int, int, int]]] = [
+        [] for _ in range(part_count)
+    ]
+    local_error = None
+    try:
+        for (target_name, target_id), point in zip(
+            local_queries, local_query_points, strict=True
+        ):
+            target_spec = spec_by_name[target_name]
+            for source_spec in specs:
+                if (
+                    source_spec.part_name == target_name
+                    or source_spec.solid_query is None
+                ):
+                    continue
+                source_point = _to_source(
+                    np.asarray(point, dtype=np.float64)[None, :],
+                    source_spec,
+                    target_spec,
+                )
+                inside, touching = _source_solid_membership(
+                    source_spec.solid_query,
+                    source_point,
+                    source_spec.solid_index,
+                    np.asarray((target_id,), dtype=np.int64),
+                )
+                solid_flags[target_name, int(target_id), source_spec.part_name] = (
+                    bool(inside[0]),
+                    bool(touching[0]),
+                )
+        for requester, target_index, target_id, point in query_records:
+            target_name = names[target_index]
+            target_spec = spec_by_name[target_name]
+            for source_spec in wall_sources:
+                if (
+                    source_spec.part_name == target_name
+                    or local_rank not in wall_owner_ranks.get(source_spec.part_name, ())
+                ):
+                    continue
+                geometry = geometries.get(source_spec.part_name)
+                if geometry is None or geometry.wall_facets is None:
+                    raise ValueError(
+                        "A declared wall owner lacks its compact local facets."
+                    )
+                facets = np.asarray(geometry.wall_facets, dtype=np.float64)
+                if not facets.size:
+                    raise ValueError(
+                        "A declared wall owner has no authored local facets."
+                    )
+                source_points = _to_source(
+                    np.asarray(point, dtype=np.float64)[None, :],
+                    source_spec,
+                    target_spec,
+                )
+                inside, touching = _classify_facets(source_points, facets, dimension)
+                row = (
+                    target_index,
+                    int(target_id),
+                    part_order[source_spec.part_name],
+                    int(inside[0]),
+                    int(touching[0]),
+                )
+                if requester == local_rank:
+                    local_wall_replies.append(row)
+                else:
+                    reply_rows[requester].append(row)
+    except MemoryError:
+        local_error = MemoryError(
+            "Owner-local source-solid/wall classification failed allocation."
+        )
+    except Exception as error:
+        local_error = error
+    if _synchronize_owner_search_failure(
+        local_error is not None, execution_group.devices, axis_name
+    ):
+        detail = (
+            str(local_error)
+            if local_error is not None
+            else "another owner rejected its wall classification"
+        )
+        raise ValueError(
+            "Owner-local source-solid/wall classification failed collectively: " + detail
+        )
+    return solid_flags, local_wall_replies, reply_rows
+
+
+def _reduce_owner_local_wall_replies(
+    local_wall_replies: list[tuple[int, int, int, int, int]],
+    incoming_replies: dict[int, np.ndarray],
+    local_queries: tuple[tuple[str, int], ...],
+    specs: tuple[OversetPartSpec, ...],
+    part_order: dict[str, int],
+    wall_dimensions: Mapping[str, tuple[int, ...]],
+    wall_owner_ranks: Mapping[str, tuple[int, ...]],
+    solid_flags: dict[tuple[str, int, str], tuple[bool, bool]],
+    local_rank: int,
+    execution_group: ExecutionGroup,
+    axis_name: str,
+    /,
+) -> tuple[dict[tuple[str, int], bool], dict[tuple[str, int], bool]]:
+    """Require exact facet-owner coverage before deciding parity and contact."""
+    from ._overset_exchange import _synchronize_owner_search_failure
+
+    wall_contributions: dict[tuple[int, int, int], dict[int, tuple[bool, bool]]] = {}
+    contribution_error: Exception | None = None
+    try:
+        for target_index, target_id, source_index, inside, touching in local_wall_replies:
+            key = (target_index, target_id, source_index)
+            wall_contributions.setdefault(key, {})[local_rank] = (
+                bool(inside),
+                bool(touching),
+            )
+        for source_rank, rows in incoming_replies.items():
+            for target_index, target_id, source_index, inside, touching in rows:
+                key = (int(target_index), int(target_id), int(source_index))
+                contributions = wall_contributions.setdefault(key, {})
+                if source_rank in contributions:
+                    raise ValueError(
+                        "A wall owner published duplicate membership evidence."
+                    )
+                contributions[source_rank] = (bool(inside), bool(touching))
+        holes_by_key: dict[tuple[str, int], bool] = {}
+        contacts_by_key: dict[tuple[str, int], bool] = {}
+        for target_name, target_id in local_queries:
+            hole = False
+            contact = False
+            for source_index, source_spec in enumerate(specs):
+                if source_spec.part_name == target_name:
+                    continue
+                key = (target_name, int(target_id))
+                if source_spec.solid_query is not None:
+                    inside, touching = solid_flags.get(
+                        (target_name, int(target_id), source_spec.part_name),
+                        (False, False),
+                    )
+                elif wall_dimensions.get(source_spec.part_name, ()):
+                    owners = wall_owner_ranks.get(source_spec.part_name, ())
+                    contributions = wall_contributions.get(
+                        (part_order[target_name], int(target_id), source_index), {}
+                    )
+                    if set(contributions) != set(owners):
+                        raise ValueError(
+                            f"Wall membership for receptor {key!r} omitted a facet owner."
+                        )
+                    inside = bool(
+                        np.count_nonzero([contributions[owner][0] for owner in owners])
+                        % 2
+                    )
+                    touching = any(contributions[owner][1] for owner in owners)
+                else:
+                    inside, touching = False, False
+                hole |= inside or touching
+                contact |= touching
+            holes_by_key[target_name, int(target_id)] = hole
+            contacts_by_key[target_name, int(target_id)] = contact
+    except MemoryError:
+        contribution_error = MemoryError(
+            "Owner-local wall evidence reduction failed allocation."
+        )
+        holes_by_key, contacts_by_key = {}, {}
+    except Exception as error:
+        contribution_error = error
+        holes_by_key, contacts_by_key = {}, {}
+    if _synchronize_owner_search_failure(
+        contribution_error is not None, execution_group.devices, axis_name
+    ):
+        detail = (
+            str(contribution_error)
+            if contribution_error is not None
+            else "another point owner received incomplete wall evidence"
+        )
+        raise ValueError("Owner-local wall evidence failed collectively: " + detail)
+    return holes_by_key, contacts_by_key
+
+
+def _exchange_owner_local_vertex_flags(
+    assembly: MeshAssembly,
+    names: tuple[str, ...],
+    part_order: dict[str, int],
+    holes_by_key: dict[tuple[str, int], bool],
+    contacts_by_key: dict[tuple[str, int], bool],
+    local_rank: int,
+    part_count: int,
+    execution_group: ExecutionGroup,
+    axis_name: str,
+    /,
+) -> None:
+    """Serve finished blanking flags to every resident vertex halo."""
+    from ._distribution import _owner_exchange_message_banks
+    from ._overset_exchange import _synchronize_owner_search_failure
+
+    outgoing_requests: list[list[tuple[int, int]]] = [[] for _ in range(part_count)]
+    for part in assembly.parts:
+        view = _owner_local_carrier(part)
+        vertex_ids = np.asarray(view.vertex_ids, dtype=np.int64)
+        owners = np.asarray(view.vertex_owner_ranks, dtype=np.int32)
+        for identifier, owner in zip(vertex_ids, owners, strict=True):
+            if int(owner) != local_rank:
+                outgoing_requests[int(owner)].append(
+                    (part_order[part.name], int(identifier))
+                )
+    request_banks = tuple(
+        np.asarray(rows, dtype=np.int64).reshape((-1, 2)) for rows in outgoing_requests
+    )
+    incoming_requests = _owner_exchange_message_banks(
+        request_banks,
+        local_rank,
+        execution_group,
+        f"{axis_name}_vertex_flag_requests",
+    )
+    outgoing_replies: list[list[tuple[int, int, int, int]]] = [
+        [] for _ in range(part_count)
+    ]
+    ghost_error: Exception | None = None
+    try:
+        for requester, rows in incoming_requests.items():
+            for part_index, identifier in rows:
+                key = (names[int(part_index)], int(identifier))
+                if key not in holes_by_key or key not in contacts_by_key:
+                    raise ValueError("A vertex owner lacks its local blanking result.")
+                outgoing_replies[requester].append(
+                    (
+                        int(part_index),
+                        int(identifier),
+                        int(holes_by_key[key]),
+                        int(contacts_by_key[key]),
+                    )
+                )
+    except MemoryError:
+        ghost_error = MemoryError("Owner-local ghost flag preparation failed allocation.")
+    except Exception as error:
+        ghost_error = error
+    if _synchronize_owner_search_failure(
+        ghost_error is not None, execution_group.devices, axis_name
+    ):
+        detail = (
+            str(ghost_error)
+            if ghost_error is not None
+            else "another vertex owner lacks blanking evidence"
+        )
+        raise ValueError(
+            "Owner-local ghost blanking preparation failed collectively: " + detail
+        )
+    incoming_flags = _owner_exchange_message_banks(
+        tuple(
+            np.asarray(rows, dtype=np.int64).reshape((-1, 4)) for rows in outgoing_replies
+        ),
+        local_rank,
+        execution_group,
+        f"{axis_name}_vertex_flag_replies",
+    )
+    local_error = None
+    try:
+        for rows in incoming_flags.values():
+            for part_index, identifier, hole, contact in rows:
+                key = (names[int(part_index)], int(identifier))
+                if key in holes_by_key:
+                    raise ValueError(
+                        "A local vertex has duplicate owner blanking evidence."
+                    )
+                holes_by_key[key] = bool(hole)
+                contacts_by_key[key] = bool(contact)
+        for part in assembly.parts:
+            for identifier in np.asarray(
+                _owner_local_carrier(part).vertex_ids, dtype=np.int64
+            ):
+                key = (part.name, int(identifier))
+                if key not in holes_by_key or key not in contacts_by_key:
+                    raise ValueError(
+                        "Local vertex halo lacks completed blanking evidence."
+                    )
+    except Exception as error:
+        local_error = error
+    if _synchronize_owner_search_failure(
+        local_error is not None, execution_group.devices, axis_name
+    ):
+        detail = (
+            str(local_error)
+            if local_error is not None
+            else "another rank lacks completed vertex halos"
+        )
+        raise ValueError(
+            "Owner-local vertex blanking halos failed collectively: " + detail
+        )
+
+
 def _owner_local_wall_membership(
     assembly: MeshAssembly,
     specs: tuple[OversetPartSpec, ...],
@@ -1755,91 +2104,23 @@ def _owner_local_wall_membership(
         )
         raise ValueError("Owner-local wall-query receive failed collectively: " + detail)
 
-    solid_flags: dict[tuple[str, int, str], tuple[bool, bool]] = {}
-    local_wall_replies: list[tuple[int, int, int, int, int]] = []
-    reply_rows: list[list[tuple[int, int, int, int, int]]] = [
-        [] for _ in range(part_count)
-    ]
-    local_error = None
-    try:
-        for (target_name, target_id), point in zip(
-            local_queries, local_query_points, strict=True
-        ):
-            target_spec = spec_by_name[target_name]
-            for source_spec in specs:
-                if (
-                    source_spec.part_name == target_name
-                    or source_spec.solid_query is None
-                ):
-                    continue
-                source_point = _to_source(
-                    np.asarray(point, dtype=np.float64)[None, :],
-                    source_spec,
-                    target_spec,
-                )
-                inside, touching = _source_solid_membership(
-                    source_spec.solid_query,
-                    source_point,
-                    source_spec.solid_index,
-                    np.asarray((target_id,), dtype=np.int64),
-                )
-                solid_flags[target_name, int(target_id), source_spec.part_name] = (
-                    bool(inside[0]),
-                    bool(touching[0]),
-                )
-        for requester, target_index, target_id, point in query_records:
-            target_name = names[target_index]
-            target_spec = spec_by_name[target_name]
-            for source_spec in wall_sources:
-                if (
-                    source_spec.part_name == target_name
-                    or local_rank not in wall_owner_ranks.get(source_spec.part_name, ())
-                ):
-                    continue
-                geometry = geometries.get(source_spec.part_name)
-                if geometry is None or geometry.wall_facets is None:
-                    raise ValueError(
-                        "A declared wall owner lacks its compact local facets."
-                    )
-                facets = np.asarray(geometry.wall_facets, dtype=np.float64)
-                if not facets.size:
-                    raise ValueError(
-                        "A declared wall owner has no authored local facets."
-                    )
-                source_points = _to_source(
-                    np.asarray(point, dtype=np.float64)[None, :],
-                    source_spec,
-                    target_spec,
-                )
-                inside, touching = _classify_facets(source_points, facets, dimension)
-                row = (
-                    target_index,
-                    int(target_id),
-                    part_order[source_spec.part_name],
-                    int(inside[0]),
-                    int(touching[0]),
-                )
-                if requester == local_rank:
-                    local_wall_replies.append(row)
-                else:
-                    reply_rows[requester].append(row)
-    except MemoryError:
-        local_error = MemoryError(
-            "Owner-local source-solid/wall classification failed allocation."
-        )
-    except Exception as error:
-        local_error = error
-    if _synchronize_owner_search_failure(
-        local_error is not None, execution_group.devices, axis_name
-    ):
-        detail = (
-            str(local_error)
-            if local_error is not None
-            else "another owner rejected its wall classification"
-        )
-        raise ValueError(
-            "Owner-local source-solid/wall classification failed collectively: " + detail
-        )
+    solid_flags, local_wall_replies, reply_rows = _classify_owner_local_wall_queries(
+        local_queries,
+        local_query_points,
+        query_records,
+        specs,
+        names,
+        spec_by_name,
+        part_order,
+        wall_sources,
+        wall_owner_ranks,
+        geometries,
+        local_rank,
+        part_count,
+        execution_group,
+        axis_name,
+        dimension,
+    )
     reply_banks = tuple(
         np.asarray(rows, dtype=np.int64).reshape((-1, 5)) for rows in reply_rows
     )
@@ -1849,208 +2130,47 @@ def _owner_local_wall_membership(
         execution_group,
         f"{axis_name}_wall_query_replies",
     )
-    wall_contributions: dict[tuple[int, int, int], dict[int, tuple[bool, bool]]] = {}
-    contribution_error: Exception | None = None
-    try:
-        for target_index, target_id, source_index, inside, touching in local_wall_replies:
-            key = (target_index, target_id, source_index)
-            wall_contributions.setdefault(key, {})[local_rank] = (
-                bool(inside),
-                bool(touching),
-            )
-        for source_rank, rows in incoming_replies.items():
-            for target_index, target_id, source_index, inside, touching in rows:
-                key = (int(target_index), int(target_id), int(source_index))
-                contributions = wall_contributions.setdefault(key, {})
-                if source_rank in contributions:
-                    raise ValueError(
-                        "A wall owner published duplicate membership evidence."
-                    )
-                contributions[source_rank] = (bool(inside), bool(touching))
-        holes_by_key: dict[tuple[str, int], bool] = {}
-        contacts_by_key: dict[tuple[str, int], bool] = {}
-        for target_name, target_id in local_queries:
-            hole = False
-            contact = False
-            for source_index, source_spec in enumerate(specs):
-                if source_spec.part_name == target_name:
-                    continue
-                key = (target_name, int(target_id))
-                if source_spec.solid_query is not None:
-                    inside, touching = solid_flags.get(
-                        (target_name, int(target_id), source_spec.part_name),
-                        (False, False),
-                    )
-                elif wall_dimensions.get(source_spec.part_name, ()):
-                    owners = wall_owner_ranks.get(source_spec.part_name, ())
-                    contributions = wall_contributions.get(
-                        (part_order[target_name], int(target_id), source_index), {}
-                    )
-                    if set(contributions) != set(owners):
-                        raise ValueError(
-                            f"Wall membership for receptor {key!r} omitted a facet owner."
-                        )
-                    inside = bool(
-                        np.count_nonzero([contributions[owner][0] for owner in owners])
-                        % 2
-                    )
-                    touching = any(contributions[owner][1] for owner in owners)
-                else:
-                    inside, touching = False, False
-                hole |= inside or touching
-                contact |= touching
-            holes_by_key[target_name, int(target_id)] = hole
-            contacts_by_key[target_name, int(target_id)] = contact
-    except MemoryError:
-        contribution_error = MemoryError(
-            "Owner-local wall evidence reduction failed allocation."
-        )
-        holes_by_key, contacts_by_key = {}, {}
-    except Exception as error:
-        contribution_error = error
-        holes_by_key, contacts_by_key = {}, {}
-    if _synchronize_owner_search_failure(
-        contribution_error is not None, execution_group.devices, axis_name
-    ):
-        detail = (
-            str(contribution_error)
-            if contribution_error is not None
-            else "another point owner received incomplete wall evidence"
-        )
-        raise ValueError("Owner-local wall evidence failed collectively: " + detail)
-
-    outgoing_requests: list[list[tuple[int, int]]] = [[] for _ in range(part_count)]
-    for part in assembly.parts:
-        view = _owner_local_carrier(part)
-        vertex_ids = np.asarray(view.vertex_ids, dtype=np.int64)
-        owners = np.asarray(view.vertex_owner_ranks, dtype=np.int32)
-        for identifier, owner in zip(vertex_ids, owners, strict=True):
-            if int(owner) != local_rank:
-                outgoing_requests[int(owner)].append(
-                    (part_order[part.name], int(identifier))
-                )
-    request_banks = tuple(
-        np.asarray(rows, dtype=np.int64).reshape((-1, 2)) for rows in outgoing_requests
-    )
-    incoming_requests = _owner_exchange_message_banks(
-        request_banks,
+    holes_by_key, contacts_by_key = _reduce_owner_local_wall_replies(
+        local_wall_replies,
+        incoming_replies,
+        local_queries,
+        specs,
+        part_order,
+        wall_dimensions,
+        wall_owner_ranks,
+        solid_flags,
         local_rank,
         execution_group,
-        f"{axis_name}_vertex_flag_requests",
+        axis_name,
     )
-    outgoing_replies: list[list[tuple[int, int, int, int]]] = [
-        [] for _ in range(part_count)
-    ]
-    ghost_error: Exception | None = None
-    try:
-        for requester, rows in incoming_requests.items():
-            for part_index, identifier in rows:
-                key = (names[int(part_index)], int(identifier))
-                if key not in holes_by_key or key not in contacts_by_key:
-                    raise ValueError("A vertex owner lacks its local blanking result.")
-                outgoing_replies[requester].append(
-                    (
-                        int(part_index),
-                        int(identifier),
-                        int(holes_by_key[key]),
-                        int(contacts_by_key[key]),
-                    )
-                )
-    except MemoryError:
-        ghost_error = MemoryError("Owner-local ghost flag preparation failed allocation.")
-    except Exception as error:
-        ghost_error = error
-    if _synchronize_owner_search_failure(
-        ghost_error is not None, execution_group.devices, axis_name
-    ):
-        detail = (
-            str(ghost_error)
-            if ghost_error is not None
-            else "another vertex owner lacks blanking evidence"
-        )
-        raise ValueError(
-            "Owner-local ghost blanking preparation failed collectively: " + detail
-        )
-    incoming_flags = _owner_exchange_message_banks(
-        tuple(
-            np.asarray(rows, dtype=np.int64).reshape((-1, 4)) for rows in outgoing_replies
-        ),
+    _exchange_owner_local_vertex_flags(
+        assembly,
+        names,
+        part_order,
+        holes_by_key,
+        contacts_by_key,
         local_rank,
+        part_count,
         execution_group,
-        f"{axis_name}_vertex_flag_replies",
+        axis_name,
     )
-    local_error = None
-    try:
-        for rows in incoming_flags.values():
-            for part_index, identifier, hole, contact in rows:
-                key = (names[int(part_index)], int(identifier))
-                if key in holes_by_key:
-                    raise ValueError(
-                        "A local vertex has duplicate owner blanking evidence."
-                    )
-                holes_by_key[key] = bool(hole)
-                contacts_by_key[key] = bool(contact)
-        for part in assembly.parts:
-            for identifier in np.asarray(
-                _owner_local_carrier(part).vertex_ids, dtype=np.int64
-            ):
-                key = (part.name, int(identifier))
-                if key not in holes_by_key or key not in contacts_by_key:
-                    raise ValueError(
-                        "Local vertex halo lacks completed blanking evidence."
-                    )
-    except Exception as error:
-        local_error = error
-    if _synchronize_owner_search_failure(
-        local_error is not None, execution_group.devices, axis_name
-    ):
-        detail = (
-            str(local_error)
-            if local_error is not None
-            else "another rank lacks completed vertex halos"
-        )
-        raise ValueError(
-            "Owner-local vertex blanking halos failed collectively: " + detail
-        )
     return holes_by_key, contacts_by_key
 
 
-def _owner_local_cut_cells(
+def _prepare_owned_cut_support(
     assembly: MeshAssembly,
     specs: tuple[OversetPartSpec, ...],
-    wall_dimensions: Mapping[str, tuple[int, ...]],
-    wall_owner_ranks: Mapping[str, tuple[int, ...]],
+    spec_by_name: dict[str, OversetPartSpec],
     geometries: Mapping[str, _PartGeometry],
+    local_rank: int,
+    dimension: int,
     execution_group: ExecutionGroup,
     axis_name: str,
     /,
-) -> set[tuple[str, int]]:
-    from ._distribution import _owner_exchange_message_banks
+) -> tuple[list[tuple[str, int, np.ndarray]], dict[tuple[str, int], bool]]:
+    """Prepare local cell support and source-solid broad-phase classifications."""
     from ._overset_exchange import _synchronize_owner_search_failure
 
-    names = assembly.global_part_names
-    part_order = {name: index for index, name in enumerate(names)}
-    spec_by_name = {spec.part_name: spec for spec in specs}
-    group_ranks = execution_group.spec.process_indices
-    local_rank = assembly.local_rank
-    if local_rank is None or local_rank not in range(len(group_ranks)):
-        raise ValueError("Owner-local cut-cell preparation requires a valid shard rank.")
-    part_count = len(group_ranks)
-    dimension = assembly.part_manifest[0].ambient_dimension
-    wall_sources = tuple(
-        spec
-        for spec in specs
-        if spec.solid_query is None and wall_dimensions.get(spec.part_name, ())
-    )
-    wall_destinations = tuple(
-        sorted(
-            {
-                int(rank)
-                for source in wall_sources
-                for rank in wall_owner_ranks.get(source.part_name, ())
-            }
-        )
-    )
     local_cells: list[tuple[str, int, np.ndarray]] = []
     local_solid_cut: dict[tuple[str, int], bool] = {}
     local_error: Exception | None = None
@@ -2129,72 +2249,26 @@ def _owner_local_cut_cells(
         )
     if local_error is not None:
         raise ValueError("Owner-local cut-cell preparation failed collectively.")
+    return local_cells, local_solid_cut
 
-    outgoing_ids: list[list[tuple[int, int]]] = [[] for _ in range(part_count)]
-    outgoing_boxes: list[list[np.ndarray]] = [[] for _ in range(part_count)]
-    for destination in wall_destinations:
-        if destination == local_rank:
-            continue
-        for part_name, identifier, box in local_cells:
-            outgoing_ids[destination].append((part_order[part_name], identifier))
-            outgoing_boxes[destination].append(box.reshape((-1,)))
-    id_banks = tuple(
-        np.asarray(rows, dtype=np.int64).reshape((-1, 2)) for rows in outgoing_ids
-    )
-    box_banks = tuple(
-        np.asarray(rows, dtype=np.float64).reshape((-1, 2 * dimension))
-        for rows in outgoing_boxes
-    )
-    incoming_ids = _owner_exchange_message_banks(
-        id_banks,
-        local_rank,
-        execution_group,
-        f"{axis_name}_cut_query_ids",
-    )
-    incoming_boxes = _owner_exchange_message_banks(
-        box_banks,
-        local_rank,
-        execution_group,
-        f"{axis_name}_cut_query_boxes",
-    )
-    local_error = None
-    cell_queries: list[tuple[int, str, int, np.ndarray]] = [
-        (local_rank, name, identifier, box) for name, identifier, box in local_cells
-    ]
-    try:
-        if set(incoming_ids) != set(incoming_boxes):
-            raise ValueError(
-                "Cut-cell IDs and support AABBs have different owner routes."
-            )
-        for sender, rows in incoming_ids.items():
-            boxes = incoming_boxes[sender]
-            if boxes.shape != (rows.shape[0], 2 * dimension):
-                raise ValueError("A wall owner received malformed cut-cell bounds.")
-            for row, box in zip(rows, boxes, strict=True):
-                target_name = names[int(row[0])]
-                cell_queries.append(
-                    (
-                        int(sender),
-                        target_name,
-                        int(row[1]),
-                        np.asarray(box, dtype=np.float64).reshape((2, dimension)),
-                    )
-                )
-    except MemoryError:
-        local_error = MemoryError("Owner-local cut-cell query receive failed allocation.")
-    except Exception as error:
-        local_error = error
-    if _synchronize_owner_search_failure(
-        local_error is not None, execution_group.devices, axis_name
-    ):
-        detail = (
-            str(local_error)
-            if local_error is not None
-            else "another wall owner rejected cell bounds"
-        )
-        raise ValueError(
-            "Owner-local cut-cell query receive failed collectively: " + detail
-        )
+
+def _classify_wall_cut_queries(
+    cell_queries: list[tuple[int, str, int, np.ndarray]],
+    specs: tuple[OversetPartSpec, ...],
+    wall_sources: tuple[OversetPartSpec, ...],
+    wall_owner_ranks: Mapping[str, tuple[int, ...]],
+    wall_destinations: tuple[int, ...],
+    geometries: Mapping[str, _PartGeometry],
+    part_order: dict[str, int],
+    local_rank: int,
+    part_count: int,
+    dimension: int,
+    execution_group: ExecutionGroup,
+    axis_name: str,
+    /,
+) -> tuple[dict[tuple[str, int], bool], list[list[tuple[int, int, int]]]]:
+    """Intersect owned wall bounds against transformed cell support in ordered batches."""
+    from ._overset_exchange import _synchronize_owner_search_failure
 
     local_wall_cut: dict[tuple[str, int], bool] = {}
     reply_rows: list[list[tuple[int, int, int]]] = [[] for _ in range(part_count)]
@@ -2299,56 +2373,23 @@ def _owner_local_cut_cells(
         raise ValueError(
             "Owner-local wall/cut intersection failed collectively: " + detail
         )
-    incoming_replies = _owner_exchange_message_banks(
-        tuple(np.asarray(rows, dtype=np.int64).reshape((-1, 3)) for rows in reply_rows),
-        local_rank,
-        execution_group,
-        f"{axis_name}_cut_query_replies",
-    )
-    wall_results: dict[tuple[str, int], dict[int, bool]] = {}
-    local_error = None
-    try:
-        for key, is_cut in local_wall_cut.items():
-            wall_results[key] = {local_rank: is_cut}
-        owned_keys = {(name, identifier) for name, identifier, _ in local_cells}
-        for source_rank, rows in incoming_replies.items():
-            for part_index, identifier, is_cut in rows:
-                key = (names[int(part_index)], int(identifier))
-                if key not in owned_keys:
-                    raise ValueError(
-                        "A wall reply names a cell not owned by its recipient."
-                    )
-                results = wall_results.setdefault(key, {})
-                if source_rank in results:
-                    raise ValueError(
-                        "A wall owner published duplicate cut-cell evidence."
-                    )
-                results[source_rank] = bool(is_cut)
-        owned_cut: dict[tuple[str, int], bool] = {}
-        for key, solid_cut in local_solid_cut.items():
-            wall_values = wall_results.get(key, {})
-            if set(wall_values) != set(wall_destinations):
-                raise ValueError(
-                    f"Cut-cell wall evidence omitted an owner for local cell {key!r}."
-                )
-            owned_cut[key] = bool(solid_cut or any(wall_values.values()))
-    except MemoryError:
-        local_error = MemoryError(
-            "Owner-local cut-cell ownership reduction failed allocation."
-        )
-        owned_cut = {}
-    except Exception as error:
-        local_error = error
-        owned_cut = {}
-    if _synchronize_owner_search_failure(
-        local_error is not None, execution_group.devices, axis_name
-    ):
-        detail = (
-            str(local_error)
-            if local_error is not None
-            else "another cell owner lacks wall-cut evidence"
-        )
-        raise ValueError("Owner-local cut-cell ownership failed collectively: " + detail)
+    return local_wall_cut, reply_rows
+
+
+def _exchange_owner_local_cut_ghost_flags(
+    assembly: MeshAssembly,
+    names: tuple[str, ...],
+    part_order: dict[str, int],
+    owned_cut: dict[tuple[str, int], bool],
+    local_rank: int,
+    part_count: int,
+    execution_group: ExecutionGroup,
+    axis_name: str,
+    /,
+) -> set[tuple[str, int]]:
+    """Publish accepted owned cut flags to ghost cells and check coverage."""
+    from ._distribution import _owner_exchange_message_banks
+    from ._overset_exchange import _synchronize_owner_search_failure
 
     ghost_requests: list[list[tuple[int, int]]] = [[] for _ in range(part_count)]
     for part in assembly.parts:
@@ -2415,10 +2456,199 @@ def _owner_local_cut_cells(
     return {key for key, is_cut in local_cut.items() if is_cut}
 
 
-def _owner_local_prepare_blanking(
+def _owner_local_cut_cells(
     assembly: MeshAssembly,
     specs: tuple[OversetPartSpec, ...],
-    policy: OversetPolicy,
+    wall_dimensions: Mapping[str, tuple[int, ...]],
+    wall_owner_ranks: Mapping[str, tuple[int, ...]],
+    geometries: Mapping[str, _PartGeometry],
+    execution_group: ExecutionGroup,
+    axis_name: str,
+    /,
+) -> set[tuple[str, int]]:
+    from ._distribution import _owner_exchange_message_banks
+    from ._overset_exchange import _synchronize_owner_search_failure
+
+    names = assembly.global_part_names
+    part_order = {name: index for index, name in enumerate(names)}
+    spec_by_name = {spec.part_name: spec for spec in specs}
+    group_ranks = execution_group.spec.process_indices
+    local_rank = assembly.local_rank
+    if local_rank is None or local_rank not in range(len(group_ranks)):
+        raise ValueError("Owner-local cut-cell preparation requires a valid shard rank.")
+    part_count = len(group_ranks)
+    dimension = assembly.part_manifest[0].ambient_dimension
+    wall_sources = tuple(
+        spec
+        for spec in specs
+        if spec.solid_query is None and wall_dimensions.get(spec.part_name, ())
+    )
+    wall_destinations = tuple(
+        sorted(
+            {
+                int(rank)
+                for source in wall_sources
+                for rank in wall_owner_ranks.get(source.part_name, ())
+            }
+        )
+    )
+    local_cells, local_solid_cut = _prepare_owned_cut_support(
+        assembly,
+        specs,
+        spec_by_name,
+        geometries,
+        local_rank,
+        dimension,
+        execution_group,
+        axis_name,
+    )
+
+    outgoing_ids: list[list[tuple[int, int]]] = [[] for _ in range(part_count)]
+    outgoing_boxes: list[list[np.ndarray]] = [[] for _ in range(part_count)]
+    for destination in wall_destinations:
+        if destination == local_rank:
+            continue
+        for part_name, identifier, box in local_cells:
+            outgoing_ids[destination].append((part_order[part_name], identifier))
+            outgoing_boxes[destination].append(box.reshape((-1,)))
+    id_banks = tuple(
+        np.asarray(rows, dtype=np.int64).reshape((-1, 2)) for rows in outgoing_ids
+    )
+    box_banks = tuple(
+        np.asarray(rows, dtype=np.float64).reshape((-1, 2 * dimension))
+        for rows in outgoing_boxes
+    )
+    incoming_ids = _owner_exchange_message_banks(
+        id_banks,
+        local_rank,
+        execution_group,
+        f"{axis_name}_cut_query_ids",
+    )
+    incoming_boxes = _owner_exchange_message_banks(
+        box_banks,
+        local_rank,
+        execution_group,
+        f"{axis_name}_cut_query_boxes",
+    )
+    local_error = None
+    cell_queries: list[tuple[int, str, int, np.ndarray]] = [
+        (local_rank, name, identifier, box) for name, identifier, box in local_cells
+    ]
+    try:
+        if set(incoming_ids) != set(incoming_boxes):
+            raise ValueError(
+                "Cut-cell IDs and support AABBs have different owner routes."
+            )
+        for sender, rows in incoming_ids.items():
+            boxes = incoming_boxes[sender]
+            if boxes.shape != (rows.shape[0], 2 * dimension):
+                raise ValueError("A wall owner received malformed cut-cell bounds.")
+            for row, box in zip(rows, boxes, strict=True):
+                target_name = names[int(row[0])]
+                cell_queries.append(
+                    (
+                        int(sender),
+                        target_name,
+                        int(row[1]),
+                        np.asarray(box, dtype=np.float64).reshape((2, dimension)),
+                    )
+                )
+    except MemoryError:
+        local_error = MemoryError("Owner-local cut-cell query receive failed allocation.")
+    except Exception as error:
+        local_error = error
+    if _synchronize_owner_search_failure(
+        local_error is not None, execution_group.devices, axis_name
+    ):
+        detail = (
+            str(local_error)
+            if local_error is not None
+            else "another wall owner rejected cell bounds"
+        )
+        raise ValueError(
+            "Owner-local cut-cell query receive failed collectively: " + detail
+        )
+
+    local_wall_cut, reply_rows = _classify_wall_cut_queries(
+        cell_queries,
+        specs,
+        wall_sources,
+        wall_owner_ranks,
+        wall_destinations,
+        geometries,
+        part_order,
+        local_rank,
+        part_count,
+        dimension,
+        execution_group,
+        axis_name,
+    )
+    incoming_replies = _owner_exchange_message_banks(
+        tuple(np.asarray(rows, dtype=np.int64).reshape((-1, 3)) for rows in reply_rows),
+        local_rank,
+        execution_group,
+        f"{axis_name}_cut_query_replies",
+    )
+    wall_results: dict[tuple[str, int], dict[int, bool]] = {}
+    local_error = None
+    try:
+        for key, is_cut in local_wall_cut.items():
+            wall_results[key] = {local_rank: is_cut}
+        owned_keys = {(name, identifier) for name, identifier, _ in local_cells}
+        for source_rank, rows in incoming_replies.items():
+            for part_index, identifier, is_cut in rows:
+                key = (names[int(part_index)], int(identifier))
+                if key not in owned_keys:
+                    raise ValueError(
+                        "A wall reply names a cell not owned by its recipient."
+                    )
+                results = wall_results.setdefault(key, {})
+                if source_rank in results:
+                    raise ValueError(
+                        "A wall owner published duplicate cut-cell evidence."
+                    )
+                results[source_rank] = bool(is_cut)
+        owned_cut: dict[tuple[str, int], bool] = {}
+        for key, solid_cut in local_solid_cut.items():
+            wall_values = wall_results.get(key, {})
+            if set(wall_values) != set(wall_destinations):
+                raise ValueError(
+                    f"Cut-cell wall evidence omitted an owner for local cell {key!r}."
+                )
+            owned_cut[key] = bool(solid_cut or any(wall_values.values()))
+    except MemoryError:
+        local_error = MemoryError(
+            "Owner-local cut-cell ownership reduction failed allocation."
+        )
+        owned_cut = {}
+    except Exception as error:
+        local_error = error
+        owned_cut = {}
+    if _synchronize_owner_search_failure(
+        local_error is not None, execution_group.devices, axis_name
+    ):
+        detail = (
+            str(local_error)
+            if local_error is not None
+            else "another cell owner lacks wall-cut evidence"
+        )
+        raise ValueError("Owner-local cut-cell ownership failed collectively: " + detail)
+
+    return _exchange_owner_local_cut_ghost_flags(
+        assembly,
+        names,
+        part_order,
+        owned_cut,
+        local_rank,
+        part_count,
+        execution_group,
+        axis_name,
+    )
+
+
+def _seed_owner_local_blanking_frontier(
+    assembly: MeshAssembly,
+    part_order: dict[str, int],
     geometry_by_name: Mapping[str, _PartGeometry],
     holes_by_vertex: Mapping[tuple[str, int], bool],
     contacts_by_vertex: Mapping[tuple[str, int], bool],
@@ -2429,21 +2659,10 @@ def _owner_local_prepare_blanking(
     execution_group: ExecutionGroup,
     axis_name: str,
     /,
-) -> tuple[
-    tuple[OversetPartBlanking, ...],
-    tuple[OversetReceptorEvidence, ...],
-    int,
-    int,
-]:
-    from ._overset_exchange import (
-        _owner_local_all_gather_rows,
-        _synchronize_owner_search_failure,
-    )
+) -> tuple[dict[str, dict[str, Any]], list[tuple[int, int]]]:
+    """Build cut/hole incidence and the initial interface frontier from accepted ghost flags."""
+    from ._overset_exchange import _synchronize_owner_search_failure
 
-    rank = assembly.local_rank
-    if rank is None:
-        raise ValueError("Owner-local blanking requires a rank-local assembly.")
-    part_order = {name: index for index, name in enumerate(assembly.global_part_names)}
     local_data: dict[str, dict[str, Any]] = {}
     initial_frontier: list[tuple[int, int]] = []
     local_error: Exception | None = None
@@ -2557,6 +2776,26 @@ def _owner_local_prepare_blanking(
         )
     if local_error is not None:
         raise ValueError("Owner-local blanking preparation failed collectively.")
+    return local_data, initial_frontier
+
+
+def _expand_owner_local_blanking_frontier(
+    assembly: MeshAssembly,
+    policy: OversetPolicy,
+    local_data: dict[str, dict[str, Any]],
+    initial_frontier: list[tuple[int, int]],
+    part_order: dict[str, int],
+    rank: int,
+    execution_group: ExecutionGroup,
+    axis_name: str,
+    /,
+) -> dict[tuple[str, int], int]:
+    """Grow fringe depth through owned nonhole incidence with the existing per-depth gather."""
+    from ._overset_exchange import (
+        _owner_local_all_gather_rows,
+        _synchronize_owner_search_failure,
+    )
+
     local_frontier_rows = np.asarray(initial_frontier, dtype=np.int64).reshape((-1, 2))
     frontier_chunks = _owner_local_all_gather_rows(
         local_frontier_rows, execution_group.devices, axis_name
@@ -2628,6 +2867,58 @@ def _owner_local_prepare_blanking(
         for key in grown:
             layers_by_vertex[key] = depth
         frontier = grown
+    return layers_by_vertex
+
+
+def _owner_local_prepare_blanking(
+    assembly: MeshAssembly,
+    specs: tuple[OversetPartSpec, ...],
+    policy: OversetPolicy,
+    geometry_by_name: Mapping[str, _PartGeometry],
+    holes_by_vertex: Mapping[tuple[str, int], bool],
+    contacts_by_vertex: Mapping[tuple[str, int], bool],
+    boundary_vertices: set[tuple[str, int]],
+    protected_vertices: set[tuple[str, int]],
+    excluded_cells: set[tuple[str, int]],
+    cut_cells: set[tuple[str, int]],
+    execution_group: ExecutionGroup,
+    axis_name: str,
+    /,
+) -> tuple[
+    tuple[OversetPartBlanking, ...],
+    tuple[OversetReceptorEvidence, ...],
+    int,
+    int,
+]:
+    from ._overset_exchange import _owner_local_all_gather_rows
+
+    rank = assembly.local_rank
+    if rank is None:
+        raise ValueError("Owner-local blanking requires a rank-local assembly.")
+    part_order = {name: index for index, name in enumerate(assembly.global_part_names)}
+    local_data, initial_frontier = _seed_owner_local_blanking_frontier(
+        assembly,
+        part_order,
+        geometry_by_name,
+        holes_by_vertex,
+        contacts_by_vertex,
+        boundary_vertices,
+        protected_vertices,
+        excluded_cells,
+        cut_cells,
+        execution_group,
+        axis_name,
+    )
+    layers_by_vertex = _expand_owner_local_blanking_frontier(
+        assembly,
+        policy,
+        local_data,
+        initial_frontier,
+        part_order,
+        rank,
+        execution_group,
+        axis_name,
+    )
     local_blanking: list[OversetPartBlanking] = []
     local_receptor_rows: list[tuple[int, int, int, int]] = []
     local_conflict_count = 0
@@ -3242,6 +3533,176 @@ class _DonorChoice(StrictModule, NonTrainableState):
     refusals: tuple[OversetDonorRefusal, ...]
 
 
+def _serial_donor_rank_key(
+    policy: OversetPolicy,
+    spec: OversetPartSpec,
+    tier: int,
+    measure: float,
+    identifier: int,
+    /,
+) -> tuple[int, float | int, float | int, str, int]:
+    """Rank both mapped and explicit donors with identical tie-breaking."""
+    match policy.donor_priority:
+        case "finest-donor":
+            return tier, measure, -spec.priority, spec.part_name, identifier
+        case "part-priority":
+            return tier, -float(spec.priority), measure, spec.part_name, identifier
+        case other:
+            assert_never(other)
+
+
+def _explicit_serial_donor_stencil(
+    dimension: int,
+    has_stencil: bool,
+    cell: int,
+    reference: np.ndarray,
+    geometry_cell_vertices: np.ndarray,
+    geometry_cell_vertex_valid: np.ndarray,
+    donor: int,
+    source_vertex_ids: list[np.ndarray],
+    source_vertices: list[np.ndarray],
+    donor_points: np.ndarray,
+    receptor: int,
+    /,
+) -> tuple[np.ndarray, np.ndarray, float] | None:
+    """Normalize explicit barycentric support and measure its physical residual."""
+    ids = np.full((dimension + 1,), -1, dtype=np.int64)
+    weights = np.zeros((dimension + 1,), dtype=np.float64)
+    if not has_stencil:
+        return ids, weights, 0.0
+    rows = geometry_cell_vertices[cell][geometry_cell_vertex_valid[cell]]
+    weights[1:] = reference
+    weights[0] = 1.0 - float(np.sum(reference))
+    weights = np.maximum(weights, 0.0)
+    total = float(np.sum(weights))
+    if total <= 0.0 or not np.isfinite(total):
+        return None
+    weights /= total
+    ids[:] = source_vertex_ids[donor][rows]
+    residual = float(
+        np.linalg.norm(weights @ source_vertices[donor][rows] - donor_points[receptor])
+    )
+    return ids, weights, residual
+
+
+def _append_mapped_serial_donor_choices(
+    source_result: CellMeshingResult,
+    mapped_candidates: list[tuple[int, int, int, float, np.ndarray]],
+    donor_points: np.ndarray,
+    dimension: int,
+    policy: OversetPolicy,
+    spec: OversetPartSpec,
+    tiers: np.ndarray,
+    donor: int,
+    block: int,
+    choices: list[list[tuple[Any, ...]]],
+    /,
+) -> None:
+    """Evaluate actual mapped positions before ranking their certified inverse candidates."""
+    eval_identifiers = np.asarray([item[2] for item in mapped_candidates], dtype=np.int64)
+    eval_references = np.stack([item[4] for item in mapped_candidates], axis=0)
+    eval_receptors = np.asarray([item[0] for item in mapped_candidates], dtype=np.intp)
+    physical_all = source_result.geometry.evaluate(
+        source_result.mesh,
+        eval_identifiers,
+        eval_references,
+    )[:, 0, :]
+    residuals = np.linalg.norm(physical_all - donor_points[eval_receptors], axis=1)
+    empty_ids = np.full((dimension + 1,), -1, dtype=np.int64)
+    empty_weights = np.zeros((dimension + 1,), dtype=np.float64)
+    for (
+        receptor,
+        cell,
+        identifier,
+        measure,
+        reference,
+    ), residual_value in zip(mapped_candidates, residuals.tolist(), strict=True):
+        key = _serial_donor_rank_key(policy, spec, int(tiers[cell]), measure, identifier)
+        choices[receptor].append(
+            (
+                key,
+                donor,
+                cell,
+                block,
+                empty_ids.copy(),
+                empty_weights.copy(),
+                reference,
+                measure,
+                float(residual_value),
+                False,
+            )
+        )
+
+
+def _select_serial_donor_winners(
+    choices: list[list[tuple[Any, ...]]],
+    candidate_parts: list[set[int]],
+    blocked: np.ndarray,
+    unresolved: np.ndarray,
+    refusals: list[tuple[int, int, int, OversetDonorRefusal]],
+    count: int,
+    dimension: int,
+    /,
+) -> _DonorChoice:
+    """Choose the ordered winner only if search is complete; otherwise retain typed inverse refusals."""
+    chosen_part = np.full((count,), -1, dtype=np.int32)
+    chosen_cell = np.full((count,), -1, dtype=np.int64)
+    chosen_block = np.full((count,), -1, dtype=np.int32)
+    chosen_ids = np.full((count, dimension + 1), -1, dtype=np.int64)
+    chosen_weights = np.zeros((count, dimension + 1), dtype=np.float64)
+    explicit = np.zeros((count,), dtype=np.bool_)
+    references = np.zeros((count, dimension), dtype=np.float64)
+    measures = np.full((count,), np.inf, dtype=np.float64)
+    residuals = np.full((count,), np.inf, dtype=np.float64)
+    candidate_counts = np.asarray(
+        [len(values) for values in candidate_parts], dtype=np.int32
+    )
+    status = np.full((count,), int(CouplingSearchStatus.OUTSIDE), dtype=np.int32)
+    for receptor in range(count):
+        rows = choices[receptor]
+        if unresolved[receptor]:
+            status[receptor] = int(CouplingSearchStatus.UNRESOLVED)
+        elif rows:
+            (
+                _,
+                donor,
+                cell,
+                block,
+                ids,
+                weights,
+                reference,
+                measure,
+                residual,
+                has_stencil,
+            ) = min(rows, key=lambda item: item[0])
+            chosen_part[receptor], chosen_cell[receptor], chosen_block[receptor] = (
+                donor,
+                cell,
+                block,
+            )
+            chosen_ids[receptor], chosen_weights[receptor] = ids, weights
+            explicit[receptor] = has_stencil
+            references[receptor] = reference
+            measures[receptor], residuals[receptor] = measure, residual
+            status[receptor] = int(CouplingSearchStatus.FOUND)
+        elif blocked[receptor]:
+            status[receptor] = int(CouplingSearchStatus.EXCLUDED_DONOR)
+    return _DonorChoice(
+        chosen_part,
+        chosen_cell,
+        chosen_block,
+        chosen_ids,
+        chosen_weights,
+        explicit,
+        references,
+        measures,
+        status,
+        candidate_counts,
+        residuals,
+        tuple(record for *_, record in sorted(refusals, key=lambda item: item[:3])),
+    )
+
+
 def _resolve_donors(
     points: np.ndarray,
     receptor_index: int,
@@ -3255,7 +3716,7 @@ def _resolve_donors(
     sites = np.asarray(points, dtype=np.float64)
     count, dimension = sites.shape
     choices: list[list[tuple[Any, ...]]] = [[] for _ in range(count)]
-    candidate_parts = [set() for _ in range(count)]
+    candidate_parts: list[set[int]] = [set() for _ in range(count)]
     blocked = np.zeros((count,), dtype=np.bool_)
     unresolved = np.zeros((count,), dtype=np.bool_)
     refusals: list[tuple[int, int, int, OversetDonorRefusal]] = []
@@ -3357,46 +3818,25 @@ def _resolve_donors(
                             (receptor, cell, identifier, measure, reference)
                         )
                         continue
-                    ids = np.full((dimension + 1,), -1, dtype=np.int64)
-                    weights = np.zeros((dimension + 1,), dtype=np.float64)
-                    if has_stencil:
-                        vertices = geometry_cell_vertices[cell][
-                            geometry_cell_vertex_valid[cell]
-                        ]
-                        weights[1:] = reference
-                        weights[0] = 1.0 - float(np.sum(reference))
-                        weights = np.maximum(weights, 0.0)
-                        total = float(np.sum(weights))
-                        if total <= 0.0 or not np.isfinite(total):
-                            unresolved[receptor] = True
-                            continue
-                        weights /= total
-                        ids[:] = source_vertex_ids[donor][vertices]
-                        residual = float(
-                            np.linalg.norm(
-                                weights @ source_vertices[donor][vertices]
-                                - donor_points[receptor]
-                            )
-                        )
-                    else:
-                        residual = 0.0
-                    match policy.donor_priority:
-                        case "finest-donor":
-                            part_priority: float | int = measure
-                            size_priority: float | int = -spec.priority
-                        case "part-priority":
-                            # Higher declared priority donates first, as in the
-                            # owner-local search and the finest-donor tiebreak.
-                            part_priority = -float(spec.priority)
-                            size_priority = measure
-                        case other:
-                            assert_never(other)
-                    key = (
-                        int(tiers[cell]),
-                        part_priority,
-                        size_priority,
-                        spec.part_name,
-                        identifier,
+                    stencil = _explicit_serial_donor_stencil(
+                        dimension,
+                        has_stencil,
+                        cell,
+                        reference,
+                        geometry_cell_vertices,
+                        geometry_cell_vertex_valid,
+                        donor,
+                        source_vertex_ids,
+                        source_vertices,
+                        donor_points,
+                        receptor,
+                    )
+                    if stencil is None:
+                        unresolved[receptor] = True
+                        continue
+                    ids, weights, residual = stencil
+                    key = _serial_donor_rank_key(
+                        policy, spec, int(tiers[cell]), measure, identifier
                     )
                     choices[receptor].append(
                         (
@@ -3413,120 +3853,20 @@ def _resolve_donors(
                         )
                     )
             if mapped_candidates:
-                source_result = _cell_result(parts[donor])
-                eval_identifiers = np.asarray(
-                    [item[2] for item in mapped_candidates], dtype=np.int64
+                _append_mapped_serial_donor_choices(
+                    _cell_result(parts[donor]),
+                    mapped_candidates,
+                    donor_points,
+                    dimension,
+                    policy,
+                    spec,
+                    tiers,
+                    donor,
+                    block,
+                    choices,
                 )
-                eval_references = np.stack(
-                    [item[4] for item in mapped_candidates], axis=0
-                )
-                eval_receptors = np.asarray(
-                    [item[0] for item in mapped_candidates], dtype=np.intp
-                )
-                physical_all = source_result.geometry.evaluate(
-                    source_result.mesh,
-                    eval_identifiers,
-                    eval_references,
-                )[:, 0, :]
-                residuals = np.linalg.norm(
-                    physical_all - donor_points[eval_receptors], axis=1
-                )
-                empty_ids = np.full((dimension + 1,), -1, dtype=np.int64)
-                empty_weights = np.zeros((dimension + 1,), dtype=np.float64)
-                for (
-                    receptor,
-                    cell,
-                    identifier,
-                    measure,
-                    reference,
-                ), residual_value in zip(
-                    mapped_candidates, residuals.tolist(), strict=True
-                ):
-                    match policy.donor_priority:
-                        case "finest-donor":
-                            part_priority = measure
-                            size_priority = -spec.priority
-                        case "part-priority":
-                            part_priority = -float(spec.priority)
-                            size_priority = measure
-                        case other:
-                            assert_never(other)
-                    key = (
-                        int(tiers[cell]),
-                        part_priority,
-                        size_priority,
-                        spec.part_name,
-                        identifier,
-                    )
-                    choices[receptor].append(
-                        (
-                            key,
-                            donor,
-                            cell,
-                            block,
-                            empty_ids.copy(),
-                            empty_weights.copy(),
-                            reference,
-                            measure,
-                            float(residual_value),
-                            False,
-                        )
-                    )
-    chosen_part = np.full((count,), -1, dtype=np.int32)
-    chosen_cell = np.full((count,), -1, dtype=np.int64)
-    chosen_block = np.full((count,), -1, dtype=np.int32)
-    chosen_ids = np.full((count, dimension + 1), -1, dtype=np.int64)
-    chosen_weights = np.zeros((count, dimension + 1), dtype=np.float64)
-    explicit = np.zeros((count,), dtype=np.bool_)
-    references = np.zeros((count, dimension), dtype=np.float64)
-    measures = np.full((count,), np.inf, dtype=np.float64)
-    residuals = np.full((count,), np.inf, dtype=np.float64)
-    candidate_counts = np.asarray(
-        [len(values) for values in candidate_parts], dtype=np.int32
-    )
-    status = np.full((count,), int(CouplingSearchStatus.OUTSIDE), dtype=np.int32)
-    for receptor in range(count):
-        rows = choices[receptor]
-        if unresolved[receptor]:
-            status[receptor] = int(CouplingSearchStatus.UNRESOLVED)
-        elif rows:
-            (
-                _,
-                donor,
-                cell,
-                block,
-                ids,
-                weights,
-                reference,
-                measure,
-                residual,
-                has_stencil,
-            ) = min(rows, key=lambda item: item[0])
-            chosen_part[receptor], chosen_cell[receptor], chosen_block[receptor] = (
-                donor,
-                cell,
-                block,
-            )
-            chosen_ids[receptor], chosen_weights[receptor] = ids, weights
-            explicit[receptor] = has_stencil
-            references[receptor] = reference
-            measures[receptor], residuals[receptor] = measure, residual
-            status[receptor] = int(CouplingSearchStatus.FOUND)
-        elif blocked[receptor]:
-            status[receptor] = int(CouplingSearchStatus.EXCLUDED_DONOR)
-    return _DonorChoice(
-        chosen_part,
-        chosen_cell,
-        chosen_block,
-        chosen_ids,
-        chosen_weights,
-        explicit,
-        references,
-        measures,
-        status,
-        candidate_counts,
-        residuals,
-        tuple(record for *_, record in sorted(refusals, key=lambda item: item[:3])),
+    return _select_serial_donor_winners(
+        choices, candidate_parts, blocked, unresolved, refusals, count, dimension
     )
 
 
@@ -4248,55 +4588,88 @@ class OversetConnectivity(StrictModule, NonTrainableState):
             _partition_advances=advances if self.partition_priority is not None else None,
         )
 
-    def _moved_from_owner_local_advances(
+    def _require_owner_local_motion_transition(
         self,
+        advance: Any,
+        source: OwnerLocalCellGeometry,
+        target: OwnerLocalCellGeometry,
+        /,
+    ) -> None:
+        """Verify the accepted advance and its exact local source-to-target map."""
+        from ._motion import MeshMotionAdvance
+
+        if not isinstance(advance, MeshMotionAdvance):
+            raise TypeError("Every moved local part requires MeshMotionAdvance.")
+        if (
+            not advance.accepted
+            or advance.result is not None
+            or advance.local_result is None
+            or advance.local_source_view_id != source.local_view_id
+            or advance.local_target_view_id != target.local_view_id
+            or advance.local_result.local_view_id != target.local_view_id
+            or advance.motion_driver_id is None
+            or not advance.motion_driver_id
+            or advance.local_result.candidate_revision_id is None
+            or advance.local_result.part_id != target.part_id
+            or advance.local_result.distribution_id != target.distribution_id
+            or advance.local_result.source_id != target.source_id
+            or advance.local_result.source_revision != target.source_revision
+            or advance.local_result.source_geometry_id != target.source_geometry_id
+        ):
+            raise ValueError(
+                "Owner-local MeshMotionAdvance does not bind its accepted source and target views."
+            )
+        transition = advance.geometry_transition
+        if np.asarray(source.cell_ids).size == 0:
+            if (
+                transition is not None
+                or advance.local_target_mesh_id is not None
+                or source.local_mesh_id is not None
+                or target.local_mesh_id is not None
+            ):
+                raise ValueError(
+                    "Empty owner-local motion shards cannot claim local mesh geometry."
+                )
+        elif (
+            transition is None
+            or advance.source_mesh_id != source.local_mesh_id
+            or advance.local_target_mesh_id != target.local_mesh_id
+            or transition.source_mesh.mesh_id != source.local_mesh_id
+            or transition.source_topology_id != source.local_topology_id
+            or transition.source_geometry_id != source.local_geometry_id
+            or transition.target_mesh.mesh_id != target.local_mesh_id
+            or transition.target_topology_id != target.local_topology_id
+            or transition.target_geometry_id != target.local_geometry_id
+        ):
+            raise ValueError(
+                "Owner-local motion lacks its exact canonical source-to-target geometry transition."
+            )
+        if transition is not None:
+            transition.require_bound(
+                transition.source_mesh,
+                transition.source_geometry,
+                transition.target_mesh,
+                transition.target_geometry,
+            )
+
+    def _admit_owner_local_motion_bindings(
+        self,
+        local_parts: Mapping[str, MeshPart],
+        target_parts: Mapping[str, MeshPart],
         advances: Mapping[str, Any],
         solid_queries: Mapping[str, Any],
         successor_specs: Mapping[str, OversetPartSpec],
         owner_local_source_views: Mapping[str, OwnerLocalCellGeometry] | None,
-        successor_assembly: MeshAssembly | None,
-        execution_group: ExecutionGroup | None,
+        execution_group: ExecutionGroup,
         field_reconstructions: Mapping[str, PreparedFieldReconstruction] | None,
         coefficient_ids: Mapping[str, ConvertibleToArray] | None,
-        axis_name: str,
-        field_name: str,
+        axis: str,
+        field: str,
         /,
-    ) -> OversetConnectivity:
-        """Collectively rebuild one owner-local motion successor without gathering meshes."""
-        from ._motion import MeshMotionAdvance
-        from ._overset_exchange import (
-            _owner_local_all_gather_rows,
-            _synchronize_owner_search_failure,
-        )
+    ) -> tuple[dict[str, PreparedFieldReconstruction], dict[str, ConvertibleToArray]]:
+        """Fence rank-local ownership and source evidence before preparing donors."""
+        from ._overset_exchange import _synchronize_owner_search_failure
 
-        if execution_group is None or not isinstance(execution_group, ExecutionGroup):
-            raise TypeError("Owner-local motion requires an ExecutionGroup.")
-        if successor_assembly is None or not isinstance(successor_assembly, MeshAssembly):
-            raise TypeError(
-                "Owner-local motion requires its accepted successor assembly."
-            )
-        if not successor_assembly.owner_local:
-            raise ValueError(
-                "Owner-local motion cannot publish a global successor assembly."
-            )
-        axis = str(axis_name).strip()
-        field = str(field_name).strip()
-        if not axis or not field:
-            raise ValueError(
-                "Owner-local motion needs non-empty collective and field names."
-            )
-        if (
-            successor_assembly.global_part_names != self.global_part_names
-            or successor_assembly.local_rank != self.assembly.local_rank
-            or self.assembly.local_rank is None
-            or not execution_group.is_member
-            or len(execution_group.devices) != len(execution_group.spec.process_indices)
-        ):
-            raise ValueError(
-                "Owner-local successor assembly or execution group is stale."
-            )
-        local_parts = {part.name: part for part in self.assembly.parts}
-        target_parts = {part.name: part for part in successor_assembly.parts}
         source_views: dict[str, OwnerLocalCellGeometry] = {}
         reconstruction_map: dict[str, PreparedFieldReconstruction] = {}
         coefficient_map: dict[str, ConvertibleToArray] = {}
@@ -4403,63 +4776,9 @@ class OversetConnectivity(StrictModule, NonTrainableState):
                     axis_name=f"{axis}_{name}_target_directory",
                 )
                 if name in advances:
-                    advance = advances[name]
-                    if not isinstance(advance, MeshMotionAdvance):
-                        raise TypeError(
-                            "Every moved local part requires MeshMotionAdvance."
-                        )
-                    if (
-                        not advance.accepted
-                        or advance.result is not None
-                        or advance.local_result is None
-                        or advance.local_source_view_id != source.local_view_id
-                        or advance.local_target_view_id != target.local_view_id
-                        or advance.local_result.local_view_id != target.local_view_id
-                        or advance.motion_driver_id is None
-                        or not advance.motion_driver_id
-                        or advance.local_result.candidate_revision_id is None
-                        or advance.local_result.part_id != target.part_id
-                        or advance.local_result.distribution_id != target.distribution_id
-                        or advance.local_result.source_id != target.source_id
-                        or advance.local_result.source_revision != target.source_revision
-                        or advance.local_result.source_geometry_id
-                        != target.source_geometry_id
-                    ):
-                        raise ValueError(
-                            "Owner-local MeshMotionAdvance does not bind its accepted source and target views."
-                        )
-                    transition = advance.geometry_transition
-                    if np.asarray(source.cell_ids).size == 0:
-                        if (
-                            transition is not None
-                            or advance.local_target_mesh_id is not None
-                            or source.local_mesh_id is not None
-                            or target.local_mesh_id is not None
-                        ):
-                            raise ValueError(
-                                "Empty owner-local motion shards cannot claim local mesh geometry."
-                            )
-                    elif (
-                        transition is None
-                        or advance.source_mesh_id != source.local_mesh_id
-                        or advance.local_target_mesh_id != target.local_mesh_id
-                        or transition.source_mesh.mesh_id != source.local_mesh_id
-                        or transition.source_topology_id != source.local_topology_id
-                        or transition.source_geometry_id != source.local_geometry_id
-                        or transition.target_mesh.mesh_id != target.local_mesh_id
-                        or transition.target_topology_id != target.local_topology_id
-                        or transition.target_geometry_id != target.local_geometry_id
-                    ):
-                        raise ValueError(
-                            "Owner-local motion lacks its exact canonical source-to-target geometry transition."
-                        )
-                    if transition is not None:
-                        transition.require_bound(
-                            transition.source_mesh,
-                            transition.source_geometry,
-                            transition.target_mesh,
-                            transition.target_geometry,
-                        )
+                    self._require_owner_local_motion_transition(
+                        advances[name], source, target
+                    )
                 elif target.local_view_id != source.local_view_id:
                     raise ValueError(
                         "An unchanged owner-local part cannot substitute a new geometry view."
@@ -4481,43 +4800,22 @@ class OversetConnectivity(StrictModule, NonTrainableState):
             )
         if local_error is not None:
             raise ValueError("Owner-local motion admission failed collectively.")
+        return reconstruction_map, coefficient_map
 
-        roles = {spec.part_name: spec for spec in self.specs}
-        roles.update(successor_specs)
-        ordered_specs = tuple(roles[name] for name in self.global_part_names)
-        candidate = prepare_overset_connectivity(
-            successor_assembly,
-            ordered_specs,
-            policy=self.policy,
-            execution_group=execution_group,
-            axis_name=f"{axis}_candidate",
-        )
-        transfer = prepare_overset_field_transfer(
-            candidate,
-            reconstruction_map,
-            field,
-        )
-        exchange = transfer.prepare_owner_local_exchange(
-            coefficient_map,
-            execution_group,
-            {name: _owner_local_carrier(part) for name, part in target_parts.items()},
-            axis_name=f"{axis}_resolve",
-        )
-        resolved = exchange.connectivity
-        if _synchronize_owner_search_failure(
-            not resolved.complete,
-            execution_group.devices,
-            f"{axis}_resolved_admission",
-        ):
-            raise OversetConnectivityError(
-                "Owner-local motion produced incomplete collective donor coverage.",
-                resolved,
-            )
-        if not resolved.complete:
-            raise OversetConnectivityError(
-                "Owner-local motion produced incomplete donor coverage.",
-                resolved,
-            )
+    def _bind_owner_local_motion_identity(
+        self,
+        advances: Mapping[str, Any],
+        successor_specs: Mapping[str, OversetPartSpec],
+        candidate: OversetConnectivity,
+        resolved: OversetConnectivity,
+        execution_group: ExecutionGroup,
+        local_rank: int,
+        axis: str,
+        /,
+    ) -> str:
+        """Bind the motion epoch to every successor revision and resolved donor shard."""
+        from ._overset_exchange import _owner_local_all_gather_rows
+
         local_motion_rows = []
         for name, advance in advances.items():
             revision = advance.local_result.candidate_revision_id
@@ -4564,7 +4862,7 @@ class OversetConnectivity(StrictModule, NonTrainableState):
         )
         gathered_resolved_digests = _owner_local_all_gather_rows(
             np.asarray(
-                ((int(self.assembly.local_rank), *local_resolved_digest),),
+                ((int(local_rank), *local_resolved_digest),),
                 dtype=np.int64,
             ),
             execution_group.devices,
@@ -4587,7 +4885,7 @@ class OversetConnectivity(StrictModule, NonTrainableState):
         ):
             raise ValueError("Collective donor identity omitted an execution-group rank.")
         global_resolved_digests = tuple(sorted(resolved_digests_by_rank.items()))
-        resolved_id = canonical_fingerprint(
+        return canonical_fingerprint(
             {
                 "kind": "owner-local-motion-overset-connectivity",
                 "predecessor": self.connectivity_id,
@@ -4596,6 +4894,111 @@ class OversetConnectivity(StrictModule, NonTrainableState):
                 "motion_revisions": motion_revisions,
                 "resolved_partition_ids": global_resolved_digests,
             }
+        )
+
+    def _moved_from_owner_local_advances(
+        self,
+        advances: Mapping[str, Any],
+        solid_queries: Mapping[str, Any],
+        successor_specs: Mapping[str, OversetPartSpec],
+        owner_local_source_views: Mapping[str, OwnerLocalCellGeometry] | None,
+        successor_assembly: MeshAssembly | None,
+        execution_group: ExecutionGroup | None,
+        field_reconstructions: Mapping[str, PreparedFieldReconstruction] | None,
+        coefficient_ids: Mapping[str, ConvertibleToArray] | None,
+        axis_name: str,
+        field_name: str,
+        /,
+    ) -> OversetConnectivity:
+        """Collectively rebuild one owner-local motion successor without gathering meshes."""
+        from ._overset_exchange import _synchronize_owner_search_failure
+
+        if execution_group is None or not isinstance(execution_group, ExecutionGroup):
+            raise TypeError("Owner-local motion requires an ExecutionGroup.")
+        if successor_assembly is None or not isinstance(successor_assembly, MeshAssembly):
+            raise TypeError(
+                "Owner-local motion requires its accepted successor assembly."
+            )
+        if not successor_assembly.owner_local:
+            raise ValueError(
+                "Owner-local motion cannot publish a global successor assembly."
+            )
+        axis = str(axis_name).strip()
+        field = str(field_name).strip()
+        if not axis or not field:
+            raise ValueError(
+                "Owner-local motion needs non-empty collective and field names."
+            )
+        if (
+            successor_assembly.global_part_names != self.global_part_names
+            or successor_assembly.local_rank != self.assembly.local_rank
+            or self.assembly.local_rank is None
+            or not execution_group.is_member
+            or len(execution_group.devices) != len(execution_group.spec.process_indices)
+        ):
+            raise ValueError(
+                "Owner-local successor assembly or execution group is stale."
+            )
+        local_parts = {part.name: part for part in self.assembly.parts}
+        target_parts = {part.name: part for part in successor_assembly.parts}
+        reconstruction_map, coefficient_map = self._admit_owner_local_motion_bindings(
+            local_parts,
+            target_parts,
+            advances,
+            solid_queries,
+            successor_specs,
+            owner_local_source_views,
+            execution_group,
+            field_reconstructions,
+            coefficient_ids,
+            axis,
+            field,
+        )
+
+        roles = {spec.part_name: spec for spec in self.specs}
+        roles.update(successor_specs)
+        ordered_specs = tuple(roles[name] for name in self.global_part_names)
+        candidate = prepare_overset_connectivity(
+            successor_assembly,
+            ordered_specs,
+            policy=self.policy,
+            execution_group=execution_group,
+            axis_name=f"{axis}_candidate",
+        )
+        transfer = prepare_overset_field_transfer(
+            candidate,
+            reconstruction_map,
+            field,
+        )
+        exchange = transfer.prepare_owner_local_exchange(
+            coefficient_map,
+            execution_group,
+            {name: _owner_local_carrier(part) for name, part in target_parts.items()},
+            axis_name=f"{axis}_resolve",
+        )
+        resolved = exchange.connectivity
+        if _synchronize_owner_search_failure(
+            not resolved.complete,
+            execution_group.devices,
+            f"{axis}_resolved_admission",
+        ):
+            raise OversetConnectivityError(
+                "Owner-local motion produced incomplete collective donor coverage.",
+                resolved,
+            )
+        if not resolved.complete:
+            raise OversetConnectivityError(
+                "Owner-local motion produced incomplete donor coverage.",
+                resolved,
+            )
+        resolved_id = self._bind_owner_local_motion_identity(
+            advances,
+            successor_specs,
+            candidate,
+            resolved,
+            execution_group,
+            self.assembly.local_rank,
+            axis,
         )
         return OversetConnectivity(
             resolved.assembly,
@@ -5162,37 +5565,25 @@ def _prepare_connectivity(
     )
 
 
-def _prepare_owner_local_connectivity(
+def _admit_owner_local_overset_manifest(
     assembly: MeshAssembly,
     specs: tuple[OversetPartSpec, ...],
     policy: OversetPolicy,
     execution_group: ExecutionGroup,
-    axis_name: str,
+    axis: str,
+    partition_index: int,
+    group_ranks: tuple[int, ...],
+    devices: tuple[jax.Device, ...],
     /,
-) -> OversetConnectivity:
-    import jax
-
+) -> tuple[
+    tuple[OversetPartSpec, ...], dict[str, tuple[MeshPartManifest, str, str]], str
+]:
+    """Validate ordered role/part identities and then require their exact owner directories."""
     from ._overset_exchange import (
         _owner_metadata_mismatch,
         _synchronize_owner_search_failure,
     )
 
-    group_ranks = execution_group.spec.process_indices
-    devices = execution_group.devices
-    axis = str(axis_name).strip()
-    if (
-        not axis
-        or len(devices) != len(group_ranks)
-        or tuple(device.process_index for device in devices) != group_ranks
-        or not execution_group.is_member
-    ):
-        raise ValueError(
-            "Owner-local overset requires one execution-group device per member process."
-        )
-    process_rank = jax.process_index()
-    if process_rank not in group_ranks:
-        raise ValueError("Owner-local overset process is outside its execution group.")
-    partition_index = group_ranks.index(process_rank)
     names = assembly.global_part_names
     by_name = {spec.part_name: spec for spec in specs}
     local_error: Exception | None = None
@@ -5292,6 +5683,22 @@ def _prepare_owner_local_connectivity(
             execution_group,
             axis_name=f"{axis}_{identity.name}_directory",
         )
+    return ordered_specs, manifest_bindings, manifest_id
+
+
+def _prepare_admitted_overset_geometry(
+    assembly: MeshAssembly,
+    ordered_specs: tuple[OversetPartSpec, ...],
+    manifest_bindings: dict[str, tuple[MeshPartManifest, str, str]],
+    partition_index: int,
+    devices: tuple[jax.Device, ...],
+    axis: str,
+    /,
+) -> dict[str, _PartGeometry]:
+    """Bind actual source solid support and prepare geometry on its current shard."""
+    from ._overset_exchange import _synchronize_owner_search_failure
+
+    by_name = {spec.part_name: spec for spec in ordered_specs}
     geometry_by_name: dict[str, _PartGeometry] = {}
     local_error = None
     try:
@@ -5339,6 +5746,48 @@ def _prepare_owner_local_connectivity(
         raise ValueError("Owner-local overset geometry failed collectively: " + detail)
     if local_error is not None:
         raise ValueError("Owner-local overset geometry failed collectively.")
+    return geometry_by_name
+
+
+def _prepare_owner_local_connectivity(
+    assembly: MeshAssembly,
+    specs: tuple[OversetPartSpec, ...],
+    policy: OversetPolicy,
+    execution_group: ExecutionGroup,
+    axis_name: str,
+    /,
+) -> OversetConnectivity:
+    import jax
+
+    group_ranks = execution_group.spec.process_indices
+    devices = execution_group.devices
+    axis = str(axis_name).strip()
+    if (
+        not axis
+        or len(devices) != len(group_ranks)
+        or tuple(device.process_index for device in devices) != group_ranks
+        or not execution_group.is_member
+    ):
+        raise ValueError(
+            "Owner-local overset requires one execution-group device per member process."
+        )
+    process_rank = jax.process_index()
+    if process_rank not in group_ranks:
+        raise ValueError("Owner-local overset process is outside its execution group.")
+    partition_index = group_ranks.index(process_rank)
+    ordered_specs, manifest_bindings, manifest_id = _admit_owner_local_overset_manifest(
+        assembly,
+        specs,
+        policy,
+        execution_group,
+        axis,
+        partition_index,
+        group_ranks,
+        devices,
+    )
+    geometry_by_name = _prepare_admitted_overset_geometry(
+        assembly, ordered_specs, manifest_bindings, partition_index, devices, axis
+    )
     local_queries, local_query_owners, local_query_points = _owner_local_point_bank(
         assembly, execution_group, axis
     )
@@ -5626,6 +6075,219 @@ class _PacketRoute(StrictModule, NonTrainableState):
     coupling: OversetCoupling
 
 
+def _prepare_serial_overset_donor_layouts(
+    connectivity: OversetConnectivity,
+    discretizations: Mapping[
+        str, FiniteElementDiscretization | PreparedFieldReconstruction
+    ],
+    donor_names: tuple[str, ...],
+    field_name: str,
+    /,
+) -> tuple[
+    dict[str, PreparedFieldReconstruction],
+    dict[tuple[str, str], PreparedFieldReconstruction],
+]:
+    """Bind every selected donor block to the current FE/FV reconstruction."""
+    layouts: dict[str, PreparedFieldReconstruction] = {}
+    block_reconstructions: dict[tuple[str, str], PreparedFieldReconstruction] = {}
+    for name in donor_names:
+        part = connectivity.assembly.part(name)
+        result = _cell_result(part)
+        binding = discretizations[name]
+        if isinstance(binding, FiniteElementDiscretization):
+            if binding.mesh.mesh_id != result.mesh.mesh_id or not np.array_equal(
+                np.asarray(binding.default_runtime.coordinates),
+                np.asarray(result.geometry.coordinates),
+            ):
+                raise ValueError(
+                    "FE overset donor fields must bind the current mesh and coordinate geometry."
+                )
+            field = binding._field_index(field_name)
+            block_names = binding.dof_maps[field].block_names
+            for packet in connectivity.packets:
+                if packet.donor_part == name:
+                    if packet.donor_block not in block_names:
+                        raise ValueError(
+                            "The selected FE donor block has no field DOF map."
+                        )
+                    reconstruction = prepare_finite_element_field_reconstruction(
+                        binding, field_name, block_name=packet.donor_block
+                    )
+                    block_reconstructions[name, packet.donor_block] = reconstruction
+            layouts[name] = next(
+                iter(
+                    block_reconstructions[(name, packet.donor_block)]
+                    for packet in connectivity.packets
+                    if packet.donor_part == name
+                )
+            )
+        elif isinstance(binding, PreparedFieldReconstruction):
+            from ..discretization.fem._cell_map import PreparedFiniteElementCellMap
+            from ..discretization.fem._point_interpolation import (
+                FiniteElementFieldReconstructionKernel,
+            )
+            from ..discretization.finite_volume._field_view import (
+                UnstructuredFiniteVolumeFieldReconstructionKernel,
+            )
+
+            kernel = binding.kernel
+            if not isinstance(
+                kernel,
+                (
+                    FiniteElementFieldReconstructionKernel,
+                    UnstructuredFiniteVolumeFieldReconstructionKernel,
+                ),
+            ):
+                raise TypeError(
+                    "Overset prepared reconstructions require a cell-mesh FE or FV kernel."
+                )
+            locator = kernel.locator
+            cell_map = locator.cell_map
+            if isinstance(cell_map, PreparedPolyhedralCellMap):
+                matches_current_mesh = cell_map.mesh.mesh_id == result.mesh.mesh_id
+            elif isinstance(
+                cell_map, (PreparedFiniteElementCellMap, PreparedMappedCellMap)
+            ):
+                matches_current_mesh = (
+                    cell_map.topology_id == result.mesh.topology_id
+                    and cell_map.geometry_layout_id == result.geometry.geometry_layout_id
+                    and np.array_equal(
+                        np.asarray(locator.coordinates),
+                        np.asarray(result.geometry.coordinates),
+                    )
+                )
+            else:
+                raise TypeError(
+                    "Overset prepared reconstruction has no canonical CellMesh locator."
+                )
+            if not matches_current_mesh:
+                raise ValueError(
+                    "Prepared overset reconstruction must bind the current donor mesh and geometry."
+                )
+            if binding.value_port.semantic_id != field_name:
+                raise ValueError(
+                    "Prepared overset field reconstruction has a different field identity "
+                    f"({binding.value_port.semantic_id!r} != {field_name!r})."
+                )
+            layouts[name] = binding
+            for packet in connectivity.packets:
+                if packet.donor_part == name:
+                    block_reconstructions[name, packet.donor_block] = binding
+        else:
+            raise TypeError(
+                "Overset donor fields require FE discretizations or prepared field reconstructions."
+            )
+    return layouts, block_reconstructions
+
+
+def _prepare_serial_overset_packet_routes(
+    connectivity: OversetConnectivity,
+    block_reconstructions: dict[tuple[str, str], PreparedFieldReconstruction],
+    action: OversetValueAction,
+    /,
+) -> tuple[list[_PacketRoute], list[OversetCoupling]]:
+    """Bind cells, conflict-free sided queries and coupling scopes in packet order."""
+    specs_by_name = {spec.part_name: spec for spec in connectivity.specs}
+    routes = []
+    couplings = []
+    for packet in connectivity.packets:
+        reconstruction = block_reconstructions[packet.donor_part, packet.donor_block]
+        donor = connectivity.assembly.part(packet.donor_part)
+        receptor = connectivity.assembly.part(packet.receptor_part)
+        hole_ids = connectivity.blanking_of(receptor.name).vertex_ids_with(
+            OversetVertexStatus.HOLE
+        )
+        hole_scope = receptor.scope(0, hole_ids) if hole_ids.size else None
+        if reconstruction.trace_policy.kind == "cell-sided":
+            donor_mesh = _cell_result(donor).mesh
+            locator = getattr(reconstruction.kernel, "locator", None)
+            if locator is None:
+                raise TypeError(
+                    "Cell-sided overset reconstruction requires a canonical cell locator."
+                )
+            locator_ids = _serial_locator_cell_ids(locator, donor_mesh)
+            row_by_id = {
+                int(identifier): row
+                for row, identifier in enumerate(locator_ids.tolist())
+            }
+            packet_cells = np.asarray(packet.donor_cells, dtype=np.int64)
+            try:
+                selected_rows = np.asarray(
+                    [row_by_id[int(cid)] for cid in packet_cells.tolist()],
+                    dtype=np.int32,
+                )
+            except KeyError as error:
+                raise ValueError(
+                    "Selected donor cell is absent from the prepared reconstruction locator."
+                ) from error
+            located = locator.locate(packet.query_points)
+            groups = _conflict_free_cell_groups(
+                selected_rows, np.asarray(located.candidate_cells, dtype=np.int64)
+            )
+            sub_items = (
+                ((packet, selected_rows),)
+                if len(groups) == 1
+                else tuple(
+                    (
+                        _slice_donor_packet(
+                            packet,
+                            donor,
+                            receptor,
+                            specs_by_name[packet.donor_part],
+                            specs_by_name[packet.receptor_part],
+                            group,
+                        ),
+                        selected_rows[np.asarray(group, dtype=np.int64)],
+                    )
+                    for group in groups
+                )
+            )
+            for sub_packet, sub_rows in sub_items:
+                query = reconstruction.prepare_query(
+                    sub_packet.query_points,
+                    side="owner",
+                    cell_ids=sub_rows,
+                )
+                support = donor.scope(
+                    donor.intrinsic_dimension,
+                    np.unique(np.asarray(sub_packet.donor_cells)),
+                )
+                target_scope = receptor.scope(0, sub_packet.receptor_ids)
+                coupling = OversetCoupling.from_field_query(
+                    donor,
+                    receptor,
+                    support,
+                    target_scope,
+                    query,
+                    hole_scope=hole_scope,
+                    rotation=sub_packet.rotation,
+                    translation=sub_packet.translation,
+                    value_action=action,
+                )
+                routes.append(_PacketRoute(sub_packet, query, coupling))
+                couplings.append(coupling)
+        else:
+            query = reconstruction.prepare_query(packet.query_points)
+            support = donor.scope(
+                donor.intrinsic_dimension, np.unique(np.asarray(packet.donor_cells))
+            )
+            target_scope = receptor.scope(0, packet.receptor_ids)
+            coupling = OversetCoupling.from_field_query(
+                donor,
+                receptor,
+                support,
+                target_scope,
+                query,
+                hole_scope=hole_scope,
+                rotation=packet.rotation,
+                translation=packet.translation,
+                value_action=action,
+            )
+            routes.append(_PacketRoute(packet, query, coupling))
+            couplings.append(coupling)
+    return routes, couplings
+
+
 @final
 class PreparedOversetFieldTransfer(StrictModule, NonTrainableState):
     connectivity: OversetConnectivity
@@ -5643,6 +6305,102 @@ class PreparedOversetFieldTransfer(StrictModule, NonTrainableState):
     local_reconstructions: tuple[tuple[str, PreparedFieldReconstruction], ...]
     value_action: OversetValueAction = eqx.field(static=True)
 
+    def _init_owner_local_overset_transfer(
+        self,
+        connectivity: OversetConnectivity,
+        discretizations: Mapping[
+            str, FiniteElementDiscretization | PreparedFieldReconstruction
+        ],
+        field_name: str,
+        value_action: OversetValueAction | None,
+        /,
+    ) -> None:
+        """Initialize the shard route only after current coefficient-linear support is proven."""
+        if (
+            not isinstance(field_name, str)
+            or not field_name
+            or field_name.strip() != field_name
+        ):
+            raise ValueError(
+                "Owner-local overset field_name must be a non-empty exact identifier."
+            )
+        field_name_ = field_name
+        local_parts = {part.name: part for part in connectivity.assembly.parts}
+        if not set(discretizations).issubset(local_parts):
+            raise ValueError("Owner-local field bindings must name local assembly parts.")
+        local_bindings: dict[str, PreparedFieldReconstruction] = {}
+        for name, binding in discretizations.items():
+            if not isinstance(binding, PreparedFieldReconstruction):
+                raise TypeError(
+                    "Owner-local field bindings require PreparedFieldReconstruction values."
+                )
+            if binding.value_port.semantic_id != field_name_:
+                raise ValueError(
+                    "Owner-local field reconstruction has a different field identity."
+                )
+            part = local_parts[name]
+            view = _owner_local_carrier(part)
+            support = binding.support_geometry
+            if not isinstance(support, OwnerLocalFieldSupport):
+                raise TypeError(
+                    "Owner-local field reconstruction requires its canonical source support."
+                )
+            support.require_kernel(binding.kernel)
+            if (
+                support.local_view_id != view.local_view_id
+                or support.source_mesh_id != view.source_mesh_id
+                or support.source_topology_id != view.source_topology_id
+                or support.source_map_id != view.source_map_id
+                or support.source_context_id != view.source_context_id
+                or support.owner_directory_id != view.distribution_id
+            ):
+                raise ValueError(
+                    "Owner-local field reconstruction has stale source/map/context identity."
+                )
+            if not binding.coefficient_linear:
+                raise ValueError(
+                    "Owner-local overset field routes require coefficient-linear reconstruction."
+                )
+            local_bindings[name] = binding
+        shapes = {binding.value_shape for binding in local_bindings.values()}
+        if len(shapes) > 1:
+            raise ValueError(
+                "Owner-local donor reconstructions must share one value shape."
+            )
+        requested_action = value_action
+        if requested_action is None and any(
+            spec.image_rotation is not None for spec in connectivity.specs
+        ):
+            raise ValueError(
+                "Image-bound overset fields require an explicit value_action."
+            )
+        action = (
+            "invariant"
+            if requested_action is None
+            else parse(requested_action, OversetValueAction, "value_action")
+        )
+        self.connectivity = connectivity
+        self.assembly = connectivity.assembly
+        self.packets = ()
+        self.receptors = connectivity.receptors
+        self.routes = ()
+        self.donor_names = ()
+        self.coefficient_shapes = ()
+        self.value_shape = next(iter(shapes), ())
+        self.field_name = field_name_
+        self.conservative = False
+        self.owner_local = True
+        self.local_reconstructions = tuple(sorted(local_bindings.items()))
+        self.value_action = action
+        self.transfer_id = canonical_fingerprint(
+            {
+                "kind": "owner-local-overset-field-transfer",
+                "connectivity": connectivity.connectivity_id,
+                "field": self.field_name,
+                "value_action": action,
+            }
+        )
+
     def __init__(
         self,
         connectivity: OversetConnectivity,
@@ -5659,91 +6417,8 @@ class PreparedOversetFieldTransfer(StrictModule, NonTrainableState):
         if not isinstance(discretizations, Mapping):
             raise TypeError("discretizations must map local donor parts to field owners.")
         if connectivity.owner_local:
-            if (
-                not isinstance(field_name, str)
-                or not field_name
-                or field_name.strip() != field_name
-            ):
-                raise ValueError(
-                    "Owner-local overset field_name must be a non-empty exact identifier."
-                )
-            field_name_ = field_name
-            local_parts = {part.name: part for part in connectivity.assembly.parts}
-            if not set(discretizations).issubset(local_parts):
-                raise ValueError(
-                    "Owner-local field bindings must name local assembly parts."
-                )
-            local_bindings: dict[str, PreparedFieldReconstruction] = {}
-            for name, binding in discretizations.items():
-                if not isinstance(binding, PreparedFieldReconstruction):
-                    raise TypeError(
-                        "Owner-local field bindings require PreparedFieldReconstruction values."
-                    )
-                if binding.value_port.semantic_id != field_name_:
-                    raise ValueError(
-                        "Owner-local field reconstruction has a different field identity."
-                    )
-                part = local_parts[name]
-                view = _owner_local_carrier(part)
-                support = binding.support_geometry
-                if not isinstance(support, OwnerLocalFieldSupport):
-                    raise TypeError(
-                        "Owner-local field reconstruction requires its canonical source support."
-                    )
-                support.require_kernel(binding.kernel)
-                if (
-                    support.local_view_id != view.local_view_id
-                    or support.source_mesh_id != view.source_mesh_id
-                    or support.source_topology_id != view.source_topology_id
-                    or support.source_map_id != view.source_map_id
-                    or support.source_context_id != view.source_context_id
-                    or support.owner_directory_id != view.distribution_id
-                ):
-                    raise ValueError(
-                        "Owner-local field reconstruction has stale source/map/context identity."
-                    )
-                if not binding.coefficient_linear:
-                    raise ValueError(
-                        "Owner-local overset field routes require coefficient-linear reconstruction."
-                    )
-                local_bindings[name] = binding
-            shapes = {binding.value_shape for binding in local_bindings.values()}
-            if len(shapes) > 1:
-                raise ValueError(
-                    "Owner-local donor reconstructions must share one value shape."
-                )
-            requested_action = value_action
-            if requested_action is None and any(
-                spec.image_rotation is not None for spec in connectivity.specs
-            ):
-                raise ValueError(
-                    "Image-bound overset fields require an explicit value_action."
-                )
-            action = (
-                "invariant"
-                if requested_action is None
-                else parse(requested_action, OversetValueAction, "value_action")
-            )
-            self.connectivity = connectivity
-            self.assembly = connectivity.assembly
-            self.packets = ()
-            self.receptors = connectivity.receptors
-            self.routes = ()
-            self.donor_names = ()
-            self.coefficient_shapes = ()
-            self.value_shape = next(iter(shapes), ())
-            self.field_name = field_name_
-            self.conservative = False
-            self.owner_local = True
-            self.local_reconstructions = tuple(sorted(local_bindings.items()))
-            self.value_action = action
-            self.transfer_id = canonical_fingerprint(
-                {
-                    "kind": "owner-local-overset-field-transfer",
-                    "connectivity": connectivity.connectivity_id,
-                    "field": self.field_name,
-                    "value_action": action,
-                }
+            self._init_owner_local_overset_transfer(
+                connectivity, discretizations, field_name, value_action
             )
             return
         if (
@@ -5761,96 +6436,9 @@ class PreparedOversetFieldTransfer(StrictModule, NonTrainableState):
             raise ValueError(
                 "Field bindings must match the donor parts selected by connectivity."
             )
-        layouts: dict[str, PreparedFieldReconstruction] = {}
-        block_reconstructions: dict[tuple[str, str], PreparedFieldReconstruction] = {}
-        for name in donor_names:
-            part = connectivity.assembly.part(name)
-            result = _cell_result(part)
-            binding = discretizations[name]
-            if isinstance(binding, FiniteElementDiscretization):
-                if binding.mesh.mesh_id != result.mesh.mesh_id or not np.array_equal(
-                    np.asarray(binding.default_runtime.coordinates),
-                    np.asarray(result.geometry.coordinates),
-                ):
-                    raise ValueError(
-                        "FE overset donor fields must bind the current mesh and coordinate geometry."
-                    )
-                field = binding._field_index(field_name)
-                block_names = binding.dof_maps[field].block_names
-                for packet in connectivity.packets:
-                    if packet.donor_part == name:
-                        if packet.donor_block not in block_names:
-                            raise ValueError(
-                                "The selected FE donor block has no field DOF map."
-                            )
-                        reconstruction = prepare_finite_element_field_reconstruction(
-                            binding, field_name, block_name=packet.donor_block
-                        )
-                        block_reconstructions[name, packet.donor_block] = reconstruction
-                layouts[name] = next(
-                    iter(
-                        block_reconstructions[(name, packet.donor_block)]
-                        for packet in connectivity.packets
-                        if packet.donor_part == name
-                    )
-                )
-            elif isinstance(binding, PreparedFieldReconstruction):
-                from ..discretization.fem._cell_map import PreparedFiniteElementCellMap
-                from ..discretization.fem._point_interpolation import (
-                    FiniteElementFieldReconstructionKernel,
-                )
-                from ..discretization.finite_volume._field_view import (
-                    UnstructuredFiniteVolumeFieldReconstructionKernel,
-                )
-
-                kernel = binding.kernel
-                if not isinstance(
-                    kernel,
-                    (
-                        FiniteElementFieldReconstructionKernel,
-                        UnstructuredFiniteVolumeFieldReconstructionKernel,
-                    ),
-                ):
-                    raise TypeError(
-                        "Overset prepared reconstructions require a cell-mesh FE or FV kernel."
-                    )
-                locator = kernel.locator
-                cell_map = locator.cell_map
-                if isinstance(cell_map, PreparedPolyhedralCellMap):
-                    matches_current_mesh = cell_map.mesh.mesh_id == result.mesh.mesh_id
-                elif isinstance(
-                    cell_map, (PreparedFiniteElementCellMap, PreparedMappedCellMap)
-                ):
-                    matches_current_mesh = (
-                        cell_map.topology_id == result.mesh.topology_id
-                        and cell_map.geometry_layout_id
-                        == result.geometry.geometry_layout_id
-                        and np.array_equal(
-                            np.asarray(locator.coordinates),
-                            np.asarray(result.geometry.coordinates),
-                        )
-                    )
-                else:
-                    raise TypeError(
-                        "Overset prepared reconstruction has no canonical CellMesh locator."
-                    )
-                if not matches_current_mesh:
-                    raise ValueError(
-                        "Prepared overset reconstruction must bind the current donor mesh and geometry."
-                    )
-                if binding.value_port.semantic_id != field_name:
-                    raise ValueError(
-                        "Prepared overset field reconstruction has a different field identity "
-                        f"({binding.value_port.semantic_id!r} != {field_name!r})."
-                    )
-                layouts[name] = binding
-                for packet in connectivity.packets:
-                    if packet.donor_part == name:
-                        block_reconstructions[name, packet.donor_block] = binding
-            else:
-                raise TypeError(
-                    "Overset donor fields require FE discretizations or prepared field reconstructions."
-                )
+        layouts, block_reconstructions = _prepare_serial_overset_donor_layouts(
+            connectivity, discretizations, donor_names, field_name
+        )
         value_shapes = {value.value_shape for value in block_reconstructions.values()}
         if len(value_shapes) != 1:
             raise ValueError("All overset donor fields must share one value shape.")
@@ -5862,104 +6450,9 @@ class PreparedOversetFieldTransfer(StrictModule, NonTrainableState):
                 "Image-bound overset fields require an explicit value_action."
             )
         action = "invariant" if requested_action is None else requested_action
-        specs_by_name = {spec.part_name: spec for spec in connectivity.specs}
-        routes = []
-        couplings = []
-        for packet in connectivity.packets:
-            reconstruction = block_reconstructions[packet.donor_part, packet.donor_block]
-            donor = connectivity.assembly.part(packet.donor_part)
-            receptor = connectivity.assembly.part(packet.receptor_part)
-            hole_ids = connectivity.blanking_of(receptor.name).vertex_ids_with(
-                OversetVertexStatus.HOLE
-            )
-            hole_scope = receptor.scope(0, hole_ids) if hole_ids.size else None
-            if reconstruction.trace_policy.kind == "cell-sided":
-                donor_mesh = _cell_result(donor).mesh
-                locator = getattr(reconstruction.kernel, "locator", None)
-                if locator is None:
-                    raise TypeError(
-                        "Cell-sided overset reconstruction requires a canonical cell locator."
-                    )
-                locator_ids = _serial_locator_cell_ids(locator, donor_mesh)
-                row_by_id = {
-                    int(identifier): row
-                    for row, identifier in enumerate(locator_ids.tolist())
-                }
-                packet_cells = np.asarray(packet.donor_cells, dtype=np.int64)
-                try:
-                    selected_rows = np.asarray(
-                        [row_by_id[int(cid)] for cid in packet_cells.tolist()],
-                        dtype=np.int32,
-                    )
-                except KeyError as error:
-                    raise ValueError(
-                        "Selected donor cell is absent from the prepared reconstruction locator."
-                    ) from error
-                located = locator.locate(packet.query_points)
-                groups = _conflict_free_cell_groups(
-                    selected_rows, np.asarray(located.candidate_cells, dtype=np.int64)
-                )
-                sub_items = (
-                    ((packet, selected_rows),)
-                    if len(groups) == 1
-                    else tuple(
-                        (
-                            _slice_donor_packet(
-                                packet,
-                                donor,
-                                receptor,
-                                specs_by_name[packet.donor_part],
-                                specs_by_name[packet.receptor_part],
-                                group,
-                            ),
-                            selected_rows[np.asarray(group, dtype=np.int64)],
-                        )
-                        for group in groups
-                    )
-                )
-                for sub_packet, sub_rows in sub_items:
-                    query = reconstruction.prepare_query(
-                        sub_packet.query_points,
-                        side="owner",
-                        cell_ids=sub_rows,
-                    )
-                    support = donor.scope(
-                        donor.intrinsic_dimension,
-                        np.unique(np.asarray(sub_packet.donor_cells)),
-                    )
-                    target_scope = receptor.scope(0, sub_packet.receptor_ids)
-                    coupling = OversetCoupling.from_field_query(
-                        donor,
-                        receptor,
-                        support,
-                        target_scope,
-                        query,
-                        hole_scope=hole_scope,
-                        rotation=sub_packet.rotation,
-                        translation=sub_packet.translation,
-                        value_action=action,
-                    )
-                    routes.append(_PacketRoute(sub_packet, query, coupling))
-                    couplings.append(coupling)
-            else:
-                query = reconstruction.prepare_query(packet.query_points)
-                support = donor.scope(
-                    donor.intrinsic_dimension, np.unique(np.asarray(packet.donor_cells))
-                )
-                target_scope = receptor.scope(0, packet.receptor_ids)
-                coupling = OversetCoupling.from_field_query(
-                    donor,
-                    receptor,
-                    support,
-                    target_scope,
-                    query,
-                    hole_scope=hole_scope,
-                    rotation=packet.rotation,
-                    translation=packet.translation,
-                    value_action=action,
-                )
-                routes.append(_PacketRoute(packet, query, coupling))
-                couplings.append(coupling)
+        routes, couplings = _prepare_serial_overset_packet_routes(
+            connectivity, block_reconstructions, action
+        )
         retained = tuple(
             link
             for link in connectivity.assembly.couplings

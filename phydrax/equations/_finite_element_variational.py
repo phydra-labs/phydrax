@@ -2323,6 +2323,118 @@ def _facet_subdomain(
     )
 
 
+def _prepare_field_constraints(
+    form: FiniteElementForm,
+    discretization: AbstractPreparedLocalDiscretization,
+    constraint: ConstraintMap
+    | AbstractDiscreteDirichletConstraint
+    | FiniteElementLinearConstraint
+    | None,
+    dirichlet_values: ArrayLike | Callable[[Array], ArrayLike] | None,
+    constraints: Mapping[
+        str,
+        ConstraintMap
+        | AbstractDiscreteDirichletConstraint
+        | FiniteElementLinearConstraint,
+    ]
+    | None,
+    dirichlet_values_by_field: Mapping[str, ArrayLike | Callable[[Array], ArrayLike]]
+    | None,
+    /,
+) -> tuple[tuple[ConstraintMap | None, ...], object, tuple[Array | None, ...]]:
+    """Bind declared fields to their admissible affine constraint and lift."""
+    if len(form.field_names) > 1 and (
+        constraint is not None or dirichlet_values is not None
+    ):
+        raise ValueError(
+            "Mixed forms require field-keyed constraints and Dirichlet values."
+        )
+    resolved_constraints = {} if constraints is None else dict(constraints)
+    resolved_values = (
+        {} if dirichlet_values_by_field is None else dict(dirichlet_values_by_field)
+    )
+    if len(form.field_names) == 1:
+        field_name = form.field_names[0]
+        if constraint is not None:
+            resolved_constraints[field_name] = constraint
+        if dirichlet_values is not None:
+            resolved_values[field_name] = dirichlet_values
+    unknown_constraints = set(resolved_constraints) - set(form.field_names)
+    unknown_values = set(resolved_values) - set(form.field_names)
+    if unknown_constraints or unknown_values:
+        raise ValueError("Constraint/value mappings contain unknown fields.")
+    if resolved_constraints and any(
+        isinstance(term, SIPGFacetAction) for term in form.actions
+    ):
+        raise ValueError(
+            "DG SIPG Dirichlet data must use Nitsche boundary terms, not strong finite-element constraints."
+        )
+    constraint_values = []
+    dirichlet_rows: list[Array | None] = []
+    lifts = []
+    for field_name in form.field_names:
+        field_index = discretization._field_index(field_name)
+        full_space = discretization.field_spaces[field_index].vector_space
+        constraint_value = resolved_constraints.get(field_name)
+        boundary_values = resolved_values.get(field_name)
+        if constraint_value is None:
+            if boundary_values is not None:
+                raise ValueError(
+                    f"Dirichlet values for {field_name!r} require a constraint."
+                )
+            lift_value = full_space.zeros()
+        else:
+            if isinstance(constraint_value, ConstraintMap):
+                if boundary_values is not None:
+                    raise ValueError(
+                        "Plain ConstraintMap values are homogeneous and do not accept Dirichlet values."
+                    )
+                constraint_map = constraint_value
+                lift_value = full_space.zeros()
+            elif isinstance(
+                constraint_value,
+                (
+                    AbstractDiscreteDirichletConstraint,
+                    FiniteElementLinearConstraint,
+                ),
+            ):
+                if constraint_value.field_name != field_name:
+                    raise ValueError("Constraint field does not match its map key.")
+                constraint_map = constraint_value.constraint_map
+                if isinstance(constraint_value, FiniteElementLinearConstraint):
+                    if boundary_values is not None:
+                        raise ValueError(
+                            "Homogeneous hp constraints do not accept Dirichlet values."
+                        )
+                    lift_value = constraint_value.lift()
+                else:
+                    if boundary_values is None:
+                        raise ValueError(
+                            f"Constraint for {field_name!r} requires Dirichlet values."
+                        )
+                    lift_value = constraint_value.lift(boundary_values)
+            else:
+                raise TypeError(
+                    "constraints must contain ConstraintMap or finite-element constraint values."
+                )
+            if not constraint_map.full_space.compatible(full_space):
+                raise ValueError(
+                    "Constraint full space does not match its declared field."
+                )
+        constraint_values.append(None if constraint_value is None else constraint_map)
+        lifts.append(lift_value)
+        dirichlet_rows.append(
+            _dirichlet_rows(
+                constraint_value, discretization.field_spaces[field_index].layout
+            )
+            if isinstance(constraint_value, AbstractDiscreteDirichletConstraint)
+            else None
+        )
+    constraints_ = tuple(constraint_values)
+    lift = lifts[0] if len(lifts) == 1 else tuple(lifts)
+    return constraints_, lift, tuple(dirichlet_rows)
+
+
 class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
     form: FiniteElementForm
     discretization: AbstractPreparedLocalDiscretization
@@ -2396,95 +2508,14 @@ class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
                 for action in form.actions
             ):
                 raise ValueError("Non-load facet actions remain finite-element-gated.")
-        if len(form.field_names) > 1 and (
-            constraint is not None or dirichlet_values is not None
-        ):
-            raise ValueError(
-                "Mixed forms require field-keyed constraints and Dirichlet values."
-            )
-        resolved_constraints = {} if constraints is None else dict(constraints)
-        resolved_values = (
-            {} if dirichlet_values_by_field is None else dict(dirichlet_values_by_field)
+        constraints_, lift, dirichlet_rows = _prepare_field_constraints(
+            form,
+            discretization,
+            constraint,
+            dirichlet_values,
+            constraints,
+            dirichlet_values_by_field,
         )
-        if len(form.field_names) == 1:
-            field_name = form.field_names[0]
-            if constraint is not None:
-                resolved_constraints[field_name] = constraint
-            if dirichlet_values is not None:
-                resolved_values[field_name] = dirichlet_values
-        unknown_constraints = set(resolved_constraints) - set(form.field_names)
-        unknown_values = set(resolved_values) - set(form.field_names)
-        if unknown_constraints or unknown_values:
-            raise ValueError("Constraint/value mappings contain unknown fields.")
-        if resolved_constraints and any(
-            isinstance(term, SIPGFacetAction) for term in form.actions
-        ):
-            raise ValueError(
-                "DG SIPG Dirichlet data must use Nitsche boundary terms, not strong finite-element constraints."
-            )
-        constraint_values = []
-        dirichlet_rows: list[Array | None] = []
-        lifts = []
-        for field_name in form.field_names:
-            field_index = discretization._field_index(field_name)
-            full_space = discretization.field_spaces[field_index].vector_space
-            constraint_value = resolved_constraints.get(field_name)
-            boundary_values = resolved_values.get(field_name)
-            if constraint_value is None:
-                if boundary_values is not None:
-                    raise ValueError(
-                        f"Dirichlet values for {field_name!r} require a constraint."
-                    )
-                lift_value = full_space.zeros()
-            else:
-                if isinstance(constraint_value, ConstraintMap):
-                    if boundary_values is not None:
-                        raise ValueError(
-                            "Plain ConstraintMap values are homogeneous and do not accept Dirichlet values."
-                        )
-                    constraint_map = constraint_value
-                    lift_value = full_space.zeros()
-                elif isinstance(
-                    constraint_value,
-                    (
-                        AbstractDiscreteDirichletConstraint,
-                        FiniteElementLinearConstraint,
-                    ),
-                ):
-                    if constraint_value.field_name != field_name:
-                        raise ValueError("Constraint field does not match its map key.")
-                    constraint_map = constraint_value.constraint_map
-                    if isinstance(constraint_value, FiniteElementLinearConstraint):
-                        if boundary_values is not None:
-                            raise ValueError(
-                                "Homogeneous hp constraints do not accept Dirichlet values."
-                            )
-                        lift_value = constraint_value.lift()
-                    else:
-                        if boundary_values is None:
-                            raise ValueError(
-                                f"Constraint for {field_name!r} requires Dirichlet values."
-                            )
-                        lift_value = constraint_value.lift(boundary_values)
-                else:
-                    raise TypeError(
-                        "constraints must contain ConstraintMap or finite-element constraint values."
-                    )
-                if not constraint_map.full_space.compatible(full_space):
-                    raise ValueError(
-                        "Constraint full space does not match its declared field."
-                    )
-            constraint_values.append(None if constraint_value is None else constraint_map)
-            lifts.append(lift_value)
-            dirichlet_rows.append(
-                _dirichlet_rows(
-                    constraint_value, discretization.field_spaces[field_index].layout
-                )
-                if isinstance(constraint_value, AbstractDiscreteDirichletConstraint)
-                else None
-            )
-        constraints_ = tuple(constraint_values)
-        lift = lifts[0] if len(lifts) == 1 else tuple(lifts)
         from .fem import (
             compile_workset_program,
             kernel_table_from_form,
@@ -2539,7 +2570,7 @@ class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
         self._workset_program = workset_program
         self._kernel_table = kernel_table
         self.lift = lift
-        self.dirichlet_rows = tuple(dirichlet_rows)
+        self.dirichlet_rows = dirichlet_rows
         self.discretization_bundle = DiscretizationBundle(
             (
                 DiscretizationRecord(

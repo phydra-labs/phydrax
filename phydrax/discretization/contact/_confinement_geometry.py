@@ -117,11 +117,7 @@ def _normalize_vec3(value: ArrayLike, name: str, /) -> Array:
 
 
 def _normalize_quat4(value: ArrayLike, dtype: jnp.dtype, /) -> Array:
-    array = jnp.asarray(value)
-    if not jnp.issubdtype(array.dtype, jnp.floating):
-        array = array.astype(dtype)
-    else:
-        array = array.astype(dtype)
+    array = jnp.asarray(value, dtype=dtype)
     if array.shape == (1, 4):
         return array[0]
     if array.shape == (4,):

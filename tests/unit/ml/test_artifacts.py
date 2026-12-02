@@ -141,7 +141,7 @@ def test_port_backed_schemas_declare_owner_ports_through_artifacts(tmp_path: Any
     assert artifact.model.as_trainable().model_ports() == ports
 
 
-def test_artifacts_scenario_1() -> None:
+def test_port_backed_schemas_reject_contradicting_declarations() -> None:
     position, time, speed = _owner_ports()
 
     with pytest.raises(ValueError, match="component IDs in port order"):
@@ -172,6 +172,9 @@ def test_artifacts_scenario_1() -> None:
     )
     with pytest.raises(ValueError, match="event shape"):
         scalar_target.model_ports()
+
+
+def test_ml_artifact_identity_distinguishes_numeric_revisions() -> None:
     result, _, _ = _schema_bound_fit()
     executable = result.as_trainable()
     shifted = eqx.tree_at(
@@ -184,6 +187,9 @@ def test_artifacts_scenario_1() -> None:
     assert shifted_semantic.semantic_id == semantic.semantic_id
     assert shifted_signature.signature_id == signature.signature_id
     assert shifted_numeric.revision_id != numeric.revision_id
+
+
+def test_model_recipe_orders_set_and_mapping_keys_by_canonical_encoding() -> None:
     register_artifact_value("test.recipe:z-key", _first_recipe_key)
     register_artifact_value("test.recipe:a-key", _second_recipe_key)
 

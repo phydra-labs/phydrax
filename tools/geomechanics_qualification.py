@@ -15,7 +15,7 @@ from collections.abc import Callable, Mapping, Sequence
 from math import atan, cos, exp, expm1, isfinite, log1p, pi, sqrt, tan
 from pathlib import Path
 from time import perf_counter
-from typing import Any, assert_never, get_args, Literal, TypeAlias
+from typing import Any, assert_never, get_args, Literal, NamedTuple, TypeAlias
 
 import equinox as eqx
 import jax
@@ -850,6 +850,62 @@ def _mpm_footing_convergence(
     reference_nq = (
         1.0 if phi == 0.0 else exp(pi * tan(phi)) * tan(pi / 4.0 + phi / 2.0) ** 2
     )
+    levels, all_successful = _collect_footing_levels(
+        campaign_parts, phi, reference_nc, reference_nq
+    )
+    pairs = [
+        _compare_footing_levels(coarse, fine, reference_nc)
+        for coarse, fine in zip(levels[:-1], levels[1:], strict=True)
+    ]
+    finest = levels[-1] if levels else None
+    last_pair = pairs[-1] if pairs else None
+    gap = (
+        last_pair["successive_resolution_relative_gap"] if last_pair is not None else None
+    )
+    finest_resolved = finest is not None and finest["rate_plateau_resolved"]
+    mesh_gap_resolved = gap is not None and gap <= 0.02
+    comparable = bool(all_successful and finest_resolved and mesh_gap_resolved)
+    reduced = bool(
+        pairs and all(pair["Nc_reference_error_decreased"] is True for pair in pairs)
+    )
+    trend_resolved = bool(
+        all_successful
+        and pairs
+        and all(pair["pair_rate_plateau_resolved"] for pair in pairs)
+    )
+    return {
+        "analysis_kind": "host-only comparative diagnostic; not a new solver observation or replacement qualification evidence",
+        "reference_Nc": reference_nc,
+        "reference_Nq": reference_nq,
+        "levels": levels,
+        "pairs": pairs,
+        "all_parts_solver_successful": all_successful,
+        "finest_two_rate_plateau_resolved": bool(finest_resolved),
+        "finest_measured_mesh_gap_within_candidate_limit": mesh_gap_resolved,
+        "candidate_mesh_rate_plateau_gates_resolved": comparable,
+        "measured_reference_error_reduction_over_all_pairs": reduced if pairs else None,
+        "resolved_capacity_reference_error_reduction_observed": bool(
+            trend_resolved and reduced
+        ),
+        "convergence_claim": "measured reference-error reduction trend only; no asymptotic convergence order or zero-bias limit is asserted",
+        "Nc_candidate_error_within_0_02": bool(
+            finest is not None
+            and finest["Nc_absolute_relative_error"] is not None
+            and finest["Nc_absolute_relative_error"] <= 0.02
+        ),
+        "Nq_independently_measured": False,
+        "Nq_independently_qualified": False,
+        "Nq_derivation": "Nq_inferred=Nc_reaction*tan(phi)+1; phi0 gives identically1, not an independently observed agreement",
+        "limitations": "pairwise slopes use measured reference errors, not Richardson extrapolation or an assumed order; no plateau/rate failure is promoted to mesh convergence; finite-domain bias remains unseparated; keep every causal campaign part unchanged",
+    }
+
+
+def _collect_footing_levels(
+    campaign_parts: Sequence[Mapping[str, Any]],
+    phi: float,
+    reference_nc: float,
+    reference_nq: float,
+) -> tuple[list[dict[str, Any]], bool]:
     levels: list[dict[str, Any]] = []
     seen: set[int] = set()
     all_successful = True
@@ -925,160 +981,132 @@ def _mpm_footing_convergence(
                 and slow["solver_successful"]
             )
             all_successful = all_successful and successful
-            capacity = slow["measured_capacity"]
-            fast_capacity = fast["measured_capacity"]
-            measured_nc = (
-                float(capacity)
-                if successful and capacity is not None and isfinite(capacity)
-                else None
-            )
-            rate_gap = (
-                abs(measured_nc - fast_capacity) / reference_nc
-                if measured_nc is not None
-                and fast_capacity is not None
-                and isfinite(fast_capacity)
-                else None
-            )
-            steady = bool(
-                successful
-                and fast["plateau_resolved"]
-                and slow["plateau_resolved"]
-                and rate_gap is not None
-                and rate_gap <= 0.02
-            )
-            inferred_nq = (
-                measured_nc * tan(phi) + 1.0 if measured_nc is not None else None
-            )
             levels.append(
-                {
-                    "resolution_full_width": n,
-                    "resolution_half_width": n / 2.0,
-                    "campaign_part_index": part_index,
-                    "measured_Nc": measured_nc,
-                    "Nc_signed_relative_error": measured_nc / reference_nc - 1.0
-                    if measured_nc is not None
-                    else None,
-                    "Nc_absolute_relative_error": abs(measured_nc / reference_nc - 1.0)
-                    if measured_nc is not None
-                    else None,
-                    "Nq_algebraically_inferred_NOT_independent": inferred_nq,
-                    "Nq_inferred_absolute_relative_error_NOT_qualification": abs(
-                        inferred_nq / reference_nq - 1.0
-                    )
-                    if inferred_nq is not None
-                    else None,
-                    "solver_successful": successful,
-                    "rate_plateau_resolved": steady,
-                    "loading_rate_relative_gap": rate_gap,
-                }
+                _footing_level_evidence(
+                    n, part_index, successful, fast, slow, phi, reference_nc, reference_nq
+                )
             )
     levels.sort(key=lambda level: level["resolution_full_width"])
-    pairs: list[dict[str, Any]] = []
-    for coarse, fine in zip(levels[:-1], levels[1:], strict=True):
-        coarse_nc, fine_nc = coarse["measured_Nc"], fine["measured_Nc"]
-        coarse_error, fine_error = (
-            coarse["Nc_absolute_relative_error"],
-            fine["Nc_absolute_relative_error"],
-        )
-        resolution_ratio = fine["resolution_full_width"] / coarse["resolution_full_width"]
-        valid_values = coarse_nc is not None and fine_nc is not None
-        gap = abs(fine_nc - coarse_nc) / reference_nc if valid_values else None
-        error_ratio = (
-            fine_error / coarse_error
-            if coarse_error is not None and fine_error is not None and coarse_error > 0.0
-            else None
-        )
-        slope = (
-            math.log(coarse_error / fine_error) / math.log(resolution_ratio)
-            if coarse_error is not None
-            and fine_error is not None
-            and coarse_error > 0.0
-            and fine_error > 0.0
-            else None
-        )
-        coarse_nq_error = coarse["Nq_inferred_absolute_relative_error_NOT_qualification"]
-        fine_nq_error = fine["Nq_inferred_absolute_relative_error_NOT_qualification"]
-        inferred_nq_error_ratio = (
-            fine_nq_error / coarse_nq_error
-            if coarse_nq_error is not None
-            and fine_nq_error is not None
-            and coarse_nq_error > 0.0
-            else None
-        )
-        inferred_nq_slope = (
-            math.log(coarse_nq_error / fine_nq_error) / math.log(resolution_ratio)
-            if coarse_nq_error is not None
-            and fine_nq_error is not None
-            and coarse_nq_error > 0.0
-            and fine_nq_error > 0.0
-            else None
-        )
-        qualifies = bool(
-            coarse["rate_plateau_resolved"] and fine["rate_plateau_resolved"]
-        )
-        pairs.append(
-            {
-                "coarse_resolution_full_width": coarse["resolution_full_width"],
-                "fine_resolution_full_width": fine["resolution_full_width"],
-                "resolution_ratio": resolution_ratio,
-                "measured_Nc_fine_over_coarse": fine_nc / coarse_nc
-                if valid_values and coarse_nc != 0.0
-                else None,
-                "successive_resolution_relative_gap": gap,
-                "Nc_error_fine_over_coarse": error_ratio,
-                "Nc_observed_reference_error_slope": slope,
-                "Nc_reference_error_decreased": fine_error < coarse_error
-                if coarse_error is not None and fine_error is not None
-                else None,
-                "pair_rate_plateau_resolved": qualifies,
-                "interpretation": "resolved two-rate plateau observations"
-                if qualifies
-                else "diagnostic only: unresolved plateau/rate or numerical failure; not observed capacity mesh convergence",
-                "Nq_slope_status": "no independent Nq measurement; inferred Nq errors inherit Nc algebraically (phi0 has identically zero error)",
-                "Nq_inferred_error_fine_over_coarse_NOT_independent": inferred_nq_error_ratio,
-                "Nq_inferred_reference_error_slope_NOT_independent": inferred_nq_slope,
-            }
-        )
-    finest = levels[-1] if levels else None
-    last_pair = pairs[-1] if pairs else None
-    gap = (
-        last_pair["successive_resolution_relative_gap"] if last_pair is not None else None
+    return levels, all_successful
+
+
+def _footing_level_evidence(
+    n: int,
+    part_index: int,
+    successful: bool,
+    fast: Mapping[str, Any],
+    slow: Mapping[str, Any],
+    phi: float,
+    reference_nc: float,
+    reference_nq: float,
+) -> dict[str, Any]:
+    capacity = slow["measured_capacity"]
+    fast_capacity = fast["measured_capacity"]
+    measured_nc = (
+        float(capacity)
+        if successful and capacity is not None and isfinite(capacity)
+        else None
     )
-    finest_resolved = finest is not None and finest["rate_plateau_resolved"]
-    mesh_gap_resolved = gap is not None and gap <= 0.02
-    comparable = bool(all_successful and finest_resolved and mesh_gap_resolved)
-    reduced = bool(
-        pairs and all(pair["Nc_reference_error_decreased"] is True for pair in pairs)
+    rate_gap = (
+        abs(measured_nc - fast_capacity) / reference_nc
+        if measured_nc is not None
+        and fast_capacity is not None
+        and isfinite(fast_capacity)
+        else None
     )
-    trend_resolved = bool(
-        all_successful
-        and pairs
-        and all(pair["pair_rate_plateau_resolved"] for pair in pairs)
+    steady = bool(
+        successful
+        and fast["plateau_resolved"]
+        and slow["plateau_resolved"]
+        and rate_gap is not None
+        and rate_gap <= 0.02
     )
+    inferred_nq = measured_nc * tan(phi) + 1.0 if measured_nc is not None else None
     return {
-        "analysis_kind": "host-only comparative diagnostic; not a new solver observation or replacement qualification evidence",
-        "reference_Nc": reference_nc,
-        "reference_Nq": reference_nq,
-        "levels": levels,
-        "pairs": pairs,
-        "all_parts_solver_successful": all_successful,
-        "finest_two_rate_plateau_resolved": bool(finest_resolved),
-        "finest_measured_mesh_gap_within_candidate_limit": mesh_gap_resolved,
-        "candidate_mesh_rate_plateau_gates_resolved": comparable,
-        "measured_reference_error_reduction_over_all_pairs": reduced if pairs else None,
-        "resolved_capacity_reference_error_reduction_observed": bool(
-            trend_resolved and reduced
-        ),
-        "convergence_claim": "measured reference-error reduction trend only; no asymptotic convergence order or zero-bias limit is asserted",
-        "Nc_candidate_error_within_0_02": bool(
-            finest is not None
-            and finest["Nc_absolute_relative_error"] is not None
-            and finest["Nc_absolute_relative_error"] <= 0.02
-        ),
-        "Nq_independently_measured": False,
-        "Nq_independently_qualified": False,
-        "Nq_derivation": "Nq_inferred=Nc_reaction*tan(phi)+1; phi0 gives identically1, not an independently observed agreement",
-        "limitations": "pairwise slopes use measured reference errors, not Richardson extrapolation or an assumed order; no plateau/rate failure is promoted to mesh convergence; finite-domain bias remains unseparated; keep every causal campaign part unchanged",
+        "resolution_full_width": n,
+        "resolution_half_width": n / 2.0,
+        "campaign_part_index": part_index,
+        "measured_Nc": measured_nc,
+        "Nc_signed_relative_error": measured_nc / reference_nc - 1.0
+        if measured_nc is not None
+        else None,
+        "Nc_absolute_relative_error": abs(measured_nc / reference_nc - 1.0)
+        if measured_nc is not None
+        else None,
+        "Nq_algebraically_inferred_NOT_independent": inferred_nq,
+        "Nq_inferred_absolute_relative_error_NOT_qualification": abs(
+            inferred_nq / reference_nq - 1.0
+        )
+        if inferred_nq is not None
+        else None,
+        "solver_successful": successful,
+        "rate_plateau_resolved": steady,
+        "loading_rate_relative_gap": rate_gap,
+    }
+
+
+def _compare_footing_levels(
+    coarse: Mapping[str, Any], fine: Mapping[str, Any], reference_nc: float
+) -> dict[str, Any]:
+    coarse_nc, fine_nc = coarse["measured_Nc"], fine["measured_Nc"]
+    coarse_error, fine_error = (
+        coarse["Nc_absolute_relative_error"],
+        fine["Nc_absolute_relative_error"],
+    )
+    resolution_ratio = fine["resolution_full_width"] / coarse["resolution_full_width"]
+    valid_values = coarse_nc is not None and fine_nc is not None
+    gap = abs(fine_nc - coarse_nc) / reference_nc if valid_values else None
+    error_ratio = (
+        fine_error / coarse_error
+        if coarse_error is not None and fine_error is not None and coarse_error > 0.0
+        else None
+    )
+    slope = (
+        math.log(coarse_error / fine_error) / math.log(resolution_ratio)
+        if coarse_error is not None
+        and fine_error is not None
+        and coarse_error > 0.0
+        and fine_error > 0.0
+        else None
+    )
+    coarse_nq_error = coarse["Nq_inferred_absolute_relative_error_NOT_qualification"]
+    fine_nq_error = fine["Nq_inferred_absolute_relative_error_NOT_qualification"]
+    inferred_nq_error_ratio = (
+        fine_nq_error / coarse_nq_error
+        if coarse_nq_error is not None
+        and fine_nq_error is not None
+        and coarse_nq_error > 0.0
+        else None
+    )
+    inferred_nq_slope = (
+        math.log(coarse_nq_error / fine_nq_error) / math.log(resolution_ratio)
+        if coarse_nq_error is not None
+        and fine_nq_error is not None
+        and coarse_nq_error > 0.0
+        and fine_nq_error > 0.0
+        else None
+    )
+    qualifies = bool(coarse["rate_plateau_resolved"] and fine["rate_plateau_resolved"])
+    return {
+        "coarse_resolution_full_width": coarse["resolution_full_width"],
+        "fine_resolution_full_width": fine["resolution_full_width"],
+        "resolution_ratio": resolution_ratio,
+        "measured_Nc_fine_over_coarse": fine_nc / coarse_nc
+        if valid_values and coarse_nc != 0.0
+        else None,
+        "successive_resolution_relative_gap": gap,
+        "Nc_error_fine_over_coarse": error_ratio,
+        "Nc_observed_reference_error_slope": slope,
+        "Nc_reference_error_decreased": fine_error < coarse_error
+        if coarse_error is not None and fine_error is not None
+        else None,
+        "pair_rate_plateau_resolved": qualifies,
+        "interpretation": "resolved two-rate plateau observations"
+        if qualifies
+        else "diagnostic only: unresolved plateau/rate or numerical failure; not observed capacity mesh convergence",
+        "Nq_slope_status": "no independent Nq measurement; inferred Nq errors inherit Nc algebraically (phi0 has identically zero error)",
+        "Nq_inferred_error_fine_over_coarse_NOT_independent": inferred_nq_error_ratio,
+        "Nq_inferred_reference_error_slope_NOT_independent": inferred_nq_slope,
     }
 
 
@@ -1613,8 +1641,66 @@ def _bg_mpm_trial_failure(
     return records
 
 
-def _bg_mpm_level(cells: int, parameters: MuIParameters) -> dict[str, Any]:
-    started = perf_counter()
+class _BGMPMSetup(NamedTuple):
+    dy: float
+    periodic_spacing: float
+    gravity_time: float
+    rho: float
+    cosine: float
+    position: Array
+    material: phx.applications.solid_mechanics.MuIMPMConstitutivePlan
+    compiled: phx.equations.CompiledMaterialPointProblem
+    arguments: phx.equations.MaterialPointArguments
+    state: phx.discretization.MPMRuntimeState
+    initial_energy: float
+    implicit: phx.solver.PreparedImplicitMPMDynamics
+    grid_velocity: Array
+
+
+class _BGMPMHorizon(NamedTuple):
+    state: phx.discretization.MPMRuntimeState
+    grid_velocity: Array
+    attempts: int
+    physical_time: float
+    profile_gap: float | None
+    acceleration_gap: float | None
+    kinetic_gap: float | None
+    transverse_fraction: float | None
+    steady_windows: int
+    windows: int
+    rejected: bool
+    support_valid: bool
+    steady: bool
+    wall_limit: bool
+    codes: NDArray[np.int32]
+    maxima: NDArray[np.float64]
+    samples: list[dict[str, Any]]
+    last_history: Array
+    last_candidate_f: Array
+    last_dt: Array
+
+
+class _BGMPMTerminal(NamedTuple):
+    host_position: NDArray[np.float64]
+    host_velocity: NDArray[np.float64]
+    profile: NDArray[np.float64]
+    y_nodes: NDArray[np.float64]
+    reference: NDArray[np.float64]
+    profile_error: float | None
+    flux: float
+    reference_flux: float
+    metric_eigenvalues: NDArray[np.float64]
+    metric_condition: float | None
+    deformation_condition: float | None
+    cauchy: NDArray[np.float64]
+    pressure: NDArray[np.float64]
+    shear_magnitude: NDArray[np.float64]
+    pressure_error: float | None
+    current_height_from_volume: float
+    final_energy: float
+
+
+def _prepare_bg_mpm_level(cells: int, parameters: MuIParameters) -> _BGMPMSetup:
     dy = _BG_HEIGHT / cells
     periodic_spacing = _BG_MPM_PERIODIC_LENGTH / _BG_MPM_PERIODIC_NODES
     gravity_time = sqrt(_BG_HEIGHT / _BG_GRAVITY)
@@ -1762,6 +1848,35 @@ def _bg_mpm_level(cells: int, parameters: MuIParameters) -> dict[str, Any]:
     grid_velocity = implicit.prepare_residual(
         state, _BG_MPM_MAX_DT, arguments
     ).initial_velocity
+    return _BGMPMSetup(
+        dy,
+        periodic_spacing,
+        gravity_time,
+        rho,
+        cosine,
+        position,
+        material,
+        compiled,
+        arguments,
+        state,
+        initial_energy,
+        implicit,
+        grid_velocity,
+    )
+
+
+def _advance_bg_mpm_horizon(
+    cells: int, setup: _BGMPMSetup, started: float
+) -> _BGMPMHorizon:
+    dy = setup.dy
+    periodic_spacing = setup.periodic_spacing
+    gravity_time = setup.gravity_time
+    rho = setup.rho
+    arguments = setup.arguments
+    state = setup.state
+    initial_energy = setup.initial_energy
+    implicit = setup.implicit
+    grid_velocity = setup.grid_velocity
     attempts = 0
     physical_time = 0.0
     horizon = _BG_MPM_MAX_GRAVITY_TIMES * gravity_time
@@ -1892,6 +2007,42 @@ def _bg_mpm_level(cells: int, parameters: MuIParameters) -> dict[str, Any]:
             break
         if wall_limit or attempts >= _BG_MPM_MAX_STEPS:
             break
+    return _BGMPMHorizon(
+        state,
+        grid_velocity,
+        attempts,
+        physical_time,
+        profile_gap,
+        acceleration_gap,
+        kinetic_gap,
+        transverse_fraction,
+        steady_windows,
+        windows,
+        rejected,
+        support_valid,
+        steady,
+        wall_limit,
+        codes,
+        maxima,
+        samples,
+        last_history,
+        last_candidate_f,
+        last_dt,
+    )
+
+
+def _measure_bg_mpm_terminal(
+    cells: int,
+    setup: _BGMPMSetup,
+    state: phx.discretization.MPMRuntimeState,
+    grid_velocity: Array,
+    /,
+) -> _BGMPMTerminal:
+    position = setup.position
+    dy = setup.dy
+    periodic_spacing = setup.periodic_spacing
+    rho = setup.rho
+    cosine = setup.cosine
     host_grid, host_position, host_velocity, host_f, host_p, host_history = (
         jax.device_get(
             (
@@ -1967,6 +2118,43 @@ def _bg_mpm_level(cells: int, parameters: MuIParameters) -> dict[str, Any]:
         / 2.0
         * float(np.sum(np.asarray(host_velocity, dtype=np.float64) ** 2))
     )
+    return _BGMPMTerminal(
+        host_position,
+        host_velocity,
+        profile,
+        y_nodes,
+        reference,
+        profile_error,
+        flux,
+        reference_flux,
+        metric_eigenvalues,
+        metric_condition,
+        deformation_condition,
+        cauchy,
+        pressure,
+        shear_magnitude,
+        pressure_error,
+        current_height_from_volume,
+        final_energy,
+    )
+
+
+def _measure_bg_mpm_last_trial(
+    cells: int,
+    parameters: MuIParameters,
+    setup: _BGMPMSetup,
+    horizon: _BGMPMHorizon,
+    host_position: NDArray[np.float64],
+    /,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    material = setup.material
+    position = setup.position
+    rho = setup.rho
+    attempts = horizon.attempts
+    state = horizon.state
+    last_history = horizon.last_history
+    last_candidate_f = horizon.last_candidate_f
+    last_dt = horizon.last_dt
     rate_evidence: dict[str, Any] = {"observed": False}
     trial_failures: list[dict[str, Any]] = []
     if attempts > 0:
@@ -2009,6 +2197,62 @@ def _bg_mpm_level(cells: int, parameters: MuIParameters) -> dict[str, Any]:
             np.asarray(successful_material, dtype=np.bool_),
             cells,
         )
+    return rate_evidence, trial_failures
+
+
+def _bg_mpm_level(cells: int, parameters: MuIParameters) -> dict[str, Any]:
+    started = perf_counter()
+    setup = _prepare_bg_mpm_level(cells, parameters)
+    horizon = _advance_bg_mpm_horizon(cells, setup, started)
+    (
+        state,
+        grid_velocity,
+        attempts,
+        physical_time,
+        profile_gap,
+        acceleration_gap,
+        kinetic_gap,
+        transverse_fraction,
+        steady_windows,
+        windows,
+        rejected,
+        support_valid,
+        steady,
+        wall_limit,
+        codes,
+        maxima,
+        samples,
+        _,
+        _,
+        _,
+    ) = horizon
+    (
+        host_position,
+        host_velocity,
+        profile,
+        y_nodes,
+        reference,
+        profile_error,
+        flux,
+        reference_flux,
+        metric_eigenvalues,
+        metric_condition,
+        deformation_condition,
+        cauchy,
+        pressure,
+        shear_magnitude,
+        pressure_error,
+        current_height_from_volume,
+        final_energy,
+    ) = _measure_bg_mpm_terminal(cells, setup, state, grid_velocity)
+    rate_evidence, trial_failures = _measure_bg_mpm_last_trial(
+        cells, parameters, setup, horizon, host_position
+    )
+    gravity_time = setup.gravity_time
+    initial_energy = setup.initial_energy
+    compiled = setup.compiled
+    implicit = setup.implicit
+    position = setup.position
     finite = bool(
         np.all(np.isfinite(profile))
         and np.all(np.isfinite(host_position))

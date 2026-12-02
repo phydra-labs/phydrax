@@ -119,7 +119,7 @@ def _plan(space: Any, time_space: Any, omega: Any, steps: Any, **overrides: Any)
     )
 
 
-def test_unidirectional_propagation_scenario_1() -> None:
+def test_zero_susceptibility_has_linear_parity_and_dispersive_phase() -> None:
     space, time_space = _grids()
     mode = 9
     field = _mode_field(space, time_space, mode)
@@ -144,6 +144,9 @@ def test_unidirectional_propagation_scenario_1() -> None:
     assert jnp.all(result.response_evaluation.analytic_nonlinear_polarization == 0.0)
     assert jnp.all(result.response_evaluation.analytic_free_current == 0.0)
     assert jnp.all(result.response_evaluation.ledger.optical_work_density == 0.0)
+
+
+def test_scalar_kerr_matches_b_integral_and_has_fourth_order_refinement() -> None:
     space, time_space = _grids()
     mode = 12
     amplitude = 0.8
@@ -179,6 +182,9 @@ def test_unidirectional_propagation_scenario_1() -> None:
     assert errors[-1] < 1.0e-5
     assert errors[0] / errors[1] >= 8.0
     assert errors[1] / errors[2] >= 8.0
+
+
+def test_phase_matched_chi2_preserves_manley_rowe_energy() -> None:
     space, time_space = _grids()
     time = time_space.coordinates
     fundamental_mode = 5
@@ -214,7 +220,7 @@ def test_unidirectional_propagation_scenario_1() -> None:
     assert jnp.abs(final_energy / initial_energy - 1.0) < 1.0e-4
 
 
-def test_unidirectional_propagation_scenario_2() -> None:
+def test_spectral_edge_violation_has_explicit_status() -> None:
     space, time_space = _grids()
     field = _mode_field(space, time_space, 31)
     plan = _plan(
@@ -235,6 +241,9 @@ def test_unidirectional_propagation_scenario_2() -> None:
     assert result.status == int(UnidirectionalPropagationStatus.SPECTRAL_EDGE_LIMIT)
     assert not result.successful
     assert result.evidence.spectral_edge_fraction > 0.99
+
+
+def test_workspace_is_rejected_before_cartesian_propagation_preparation() -> None:
     space, time_space = _grids()
     plan = _plan(
         space,

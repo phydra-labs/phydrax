@@ -1144,39 +1144,89 @@ def _expression_chart3(
     return (values[0], values[1], values[2])
 
 
-def _compose_mixed_geometry(
-    source: CellMesh,
-    source_geometry: CellGeometrySpec,
-    source_validity: CellValidityCertificate,
-    vertex_global_ids: np.ndarray,
-    vertex_supports: np.ndarray,
-    coordinates: np.ndarray,
+def _require_conforming_mixed_faces(
+    target_mesh: CellMesh, records_by_id: dict[int, _ComposedCell], /
+) -> None:
+    target_connectivity = target_mesh.connectivity
+    if not isinstance(target_connectivity, PolyhedralConnectivity):
+        raise ValueError(
+            "Mixed-family output requires explicit polyhedral face connectivity."
+        )
+    target_face_offsets = np.asarray(
+        target_connectivity.face_vertex_offsets, dtype=np.int64
+    )
+    target_face_vertices = np.asarray(
+        target_connectivity.face_vertex_values, dtype=np.int64
+    )
+    target_vertex_ids = np.asarray(target_mesh.vertex_global_ids, dtype=np.int64)
+    target_face_ids = np.asarray(target_mesh.entity_set(2).entity_ids, dtype=np.int64)
+    target_face_lookup: dict[tuple[int, ...], int] = {}
+    for row, (start, stop) in enumerate(
+        zip(target_face_offsets[:-1], target_face_offsets[1:], strict=True)
+    ):
+        vertices = tuple(
+            int(value) for value in target_face_vertices[int(start) : int(stop)].tolist()
+        )
+        target_face_lookup[tuple(sorted(vertices))] = int(target_face_ids[row])
+    face_records: dict[
+        tuple[int, ...],
+        list[tuple[_ComposedCell, tuple[Point3, ...]]],
+    ] = {}
+    for block in target_mesh.blocks:
+        topology = reference_cell_topology(block.cell_kind)
+        for cell_row, global_id in enumerate(
+            np.asarray(block.global_ids, dtype=np.int64).tolist()
+        ):
+            record = records_by_id[int(global_id)]
+            for local_face in topology.entities[2]:
+                cycle = tuple(record.vertices[int(index)] for index in local_face)
+                canonical = _canonical_face_cycle(cycle, target_vertex_ids)
+                reference_by_vertex: dict[int, Point3] = {
+                    record.vertices[local]: _fraction_point3(topology.vertices[local])
+                    for local in range(len(record.vertices))
+                }
+                face_records.setdefault(tuple(sorted(canonical)), []).append(
+                    (
+                        record,
+                        tuple(reference_by_vertex[vertex] for vertex in canonical),
+                    )
+                )
+    for face_key, adjacent in face_records.items():
+        if len(adjacent) > 2:
+            raise ValueError(
+                f"Composed hex-dominant topology is nonmanifold at face ID "
+                f"{target_face_lookup[face_key]}."
+            )
+        if len(adjacent) != 2:
+            continue
+        left_record, left_points = adjacent[0]
+        right_record, right_points = adjacent[1]
+        left_map = tuple(
+            compose_expression(expression, _face_chart(left_points))
+            for expression in left_record.physical_chart
+        )
+        right_map = tuple(
+            compose_expression(expression, _face_chart(right_points))
+            for expression in right_record.physical_chart
+        )
+        if any(
+            not expression_equal(left, right)
+            for left, right in zip(left_map, right_map, strict=True)
+        ):
+            raise ValueError(
+                f"Exact mixed-family coordinate restrictions disagree on output "
+                f"face ID {target_face_lookup[face_key]}."
+            )
+
+
+def _compose_target_cell_charts(
+    source_cells: np.ndarray,
+    support_rows: np.ndarray,
+    source_chart_records: tuple[_SourceCellChart, ...],
     source_expression_tuple: tuple[tuple[Expression, Expression, Expression], ...],
     exact_vertex_images: dict[int, ExactPoint3],
     cell_specs: tuple[tuple[str, tuple[int, ...], int, int], ...],
-    /,
-) -> tuple[
-    CellMesh,
-    CellGeometrySpec,
-    CellValidityCertificate,
-    np.ndarray,
-    tuple[tuple[Fraction, Fraction], ...],
-    tuple[Fraction, ...],
-]:
-    if len(source.blocks) != 1 or not _is_tetrahedron_block(source.blocks[0]):
-        raise ValueError(
-            "Mixed-family composition requires source tetrahedra in one topological block."
-        )
-    _tetrahedral_mesh_incidence(source)
-    source_cells = np.asarray(source.blocks[0].vertices, dtype=np.int64)
-    source_cell_ids = np.asarray(source.blocks[0].global_ids, dtype=np.int64)
-    source_vertex_ids = np.asarray(source.vertex_global_ids, dtype=np.int64)
-    support_rows = np.asarray(vertex_supports, dtype=np.int64)
-    source_chart_records = tuple(
-        _source_cell_chart(source, source_geometry, row)
-        for row in range(source_cells.shape[0])
-    )
-    coordinates = np.asarray(coordinates, dtype=np.float64).copy()
+) -> list[_ComposedCell]:
     target_families = {"hexahedron", "pyramid", "tetrahedron"}
     records: list[_ComposedCell] = []
     for kind, raw_vertices, parent, global_id in cell_specs:
@@ -1302,6 +1352,50 @@ def _compose_mixed_geometry(
                 parent_vertices,
             )
         )
+    return records
+
+
+def _compose_mixed_geometry(
+    source: CellMesh,
+    source_geometry: CellGeometrySpec,
+    source_validity: CellValidityCertificate,
+    vertex_global_ids: np.ndarray,
+    vertex_supports: np.ndarray,
+    coordinates: np.ndarray,
+    source_expression_tuple: tuple[tuple[Expression, Expression, Expression], ...],
+    exact_vertex_images: dict[int, ExactPoint3],
+    cell_specs: tuple[tuple[str, tuple[int, ...], int, int], ...],
+    /,
+) -> tuple[
+    CellMesh,
+    CellGeometrySpec,
+    CellValidityCertificate,
+    np.ndarray,
+    tuple[tuple[Fraction, Fraction], ...],
+    tuple[Fraction, ...],
+]:
+    if len(source.blocks) != 1 or not _is_tetrahedron_block(source.blocks[0]):
+        raise ValueError(
+            "Mixed-family composition requires source tetrahedra in one topological block."
+        )
+    _tetrahedral_mesh_incidence(source)
+    source_cells = np.asarray(source.blocks[0].vertices, dtype=np.int64)
+    source_cell_ids = np.asarray(source.blocks[0].global_ids, dtype=np.int64)
+    source_vertex_ids = np.asarray(source.vertex_global_ids, dtype=np.int64)
+    support_rows = np.asarray(vertex_supports, dtype=np.int64)
+    source_chart_records = tuple(
+        _source_cell_chart(source, source_geometry, row)
+        for row in range(source_cells.shape[0])
+    )
+    coordinates = np.asarray(coordinates, dtype=np.float64).copy()
+    records = _compose_target_cell_charts(
+        source_cells,
+        support_rows,
+        source_chart_records,
+        source_expression_tuple,
+        exact_vertex_images,
+        cell_specs,
+    )
 
     source_reference_coverage: list[Fraction] = [
         Fraction(0) for _ in range(source_cells.shape[0])
@@ -1485,77 +1579,8 @@ def _compose_mixed_geometry(
         restriction_source=restriction,
     )
 
-    target_connectivity = target_mesh.connectivity
-    if not isinstance(target_connectivity, PolyhedralConnectivity):
-        raise ValueError(
-            "Mixed-family output requires explicit polyhedral face connectivity."
-        )
-    target_face_offsets = np.asarray(
-        target_connectivity.face_vertex_offsets, dtype=np.int64
-    )
-    target_face_vertices = np.asarray(
-        target_connectivity.face_vertex_values, dtype=np.int64
-    )
-    target_vertex_ids = np.asarray(target_mesh.vertex_global_ids, dtype=np.int64)
-    target_face_ids = np.asarray(target_mesh.entity_set(2).entity_ids, dtype=np.int64)
-    target_face_lookup: dict[tuple[int, ...], int] = {}
-    for row, (start, stop) in enumerate(
-        zip(target_face_offsets[:-1], target_face_offsets[1:], strict=True)
-    ):
-        vertices = tuple(
-            int(value) for value in target_face_vertices[int(start) : int(stop)].tolist()
-        )
-        target_face_lookup[tuple(sorted(vertices))] = int(target_face_ids[row])
     records_by_id = {record.global_id: record for record in flattened_records}
-    face_records: dict[
-        tuple[int, ...],
-        list[tuple[_ComposedCell, tuple[Point3, ...]]],
-    ] = {}
-    for block in target_mesh.blocks:
-        topology = reference_cell_topology(block.cell_kind)
-        for cell_row, global_id in enumerate(
-            np.asarray(block.global_ids, dtype=np.int64).tolist()
-        ):
-            record = records_by_id[int(global_id)]
-            for local_face in topology.entities[2]:
-                cycle = tuple(record.vertices[int(index)] for index in local_face)
-                canonical = _canonical_face_cycle(cycle, target_vertex_ids)
-                reference_by_vertex: dict[int, Point3] = {
-                    record.vertices[local]: _fraction_point3(topology.vertices[local])
-                    for local in range(len(record.vertices))
-                }
-                face_records.setdefault(tuple(sorted(canonical)), []).append(
-                    (
-                        record,
-                        tuple(reference_by_vertex[vertex] for vertex in canonical),
-                    )
-                )
-    for face_key, adjacent in face_records.items():
-        if len(adjacent) > 2:
-            raise ValueError(
-                f"Composed hex-dominant topology is nonmanifold at face ID "
-                f"{target_face_lookup[face_key]}."
-            )
-        if len(adjacent) != 2:
-            continue
-        left_record, left_points = adjacent[0]
-        right_record, right_points = adjacent[1]
-        left_map = tuple(
-            compose_expression(expression, _face_chart(left_points))
-            for expression in left_record.physical_chart
-        )
-        right_map = tuple(
-            compose_expression(expression, _face_chart(right_points))
-            for expression in right_record.physical_chart
-        )
-        if any(
-            not expression_equal(left, right)
-            for left, right in zip(left_map, right_map, strict=True)
-        ):
-            raise ValueError(
-                f"Exact mixed-family coordinate restrictions disagree on output "
-                f"face ID {target_face_lookup[face_key]}."
-            )
+    _require_conforming_mixed_faces(target_mesh, records_by_id)
 
     flattened_records = [
         records_by_id[int(identifier)]
@@ -1603,6 +1628,55 @@ def _compose_mixed_geometry(
         chart_bounds,
         tuple(source_reference_coverage),
     )
+
+
+def _hex_transition_face_pieces(
+    source_cells: np.ndarray,
+    core_rows: np.ndarray,
+    face_rows: np.ndarray,
+    edge_lookup: dict[tuple[int, int], int],
+    original: int,
+    edge_count: int,
+) -> list[tuple[tuple[int, ...], ...]]:
+    marked_edges: set[int] = set()
+    for row in core_rows.tolist():
+        cell = source_cells[row]
+        for left, right in ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)):
+            marked_edges.add(edge_lookup[_edge_key2(int(cell[left]), int(cell[right]))])
+
+    face_pieces: list[tuple[tuple[int, ...], ...]] = []
+    for face_row, face_values in enumerate(face_rows.tolist()):
+        face = tuple(int(value) for value in face_values)
+        face_edges = (
+            edge_lookup[_edge_key2(face[0], face[1])],
+            edge_lookup[_edge_key2(face[1], face[2])],
+            edge_lookup[_edge_key2(face[2], face[0])],
+        )
+        split = tuple(edge in marked_edges for edge in face_edges)
+        center = original + edge_count + face_row
+        if all(split):
+            midpoints = tuple(original + edge for edge in face_edges)
+            face_pieces.append(
+                tuple(
+                    (face[vertex], midpoints[vertex], center, midpoints[(vertex + 2) % 3])
+                    for vertex in range(3)
+                )
+            )
+        elif any(split):
+            ring: list[int] = []
+            for vertex in range(3):
+                ring.append(face[vertex])
+                if split[vertex]:
+                    ring.append(original + face_edges[vertex])
+            face_pieces.append(
+                tuple(
+                    (ring[index], ring[(index + 1) % len(ring)], center)
+                    for index in range(len(ring))
+                )
+            )
+        else:
+            face_pieces.append((face,))
+    return face_pieces
 
 
 @checked
@@ -1698,44 +1772,9 @@ def extract_hex_dominant(
     original = source.coordinates.shape[0]
     edge_count = edge_rows.shape[0]
     face_count = face_rows.shape[0]
-    marked_edges: set[int] = set()
-    for row in core_rows.tolist():
-        cell = source_cells[row]
-        for left, right in ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)):
-            marked_edges.add(edge_lookup[_edge_key2(int(cell[left]), int(cell[right]))])
-
-    face_pieces: list[tuple[tuple[int, ...], ...]] = []
-    for face_row, face_values in enumerate(face_rows.tolist()):
-        face = tuple(int(value) for value in face_values)
-        face_edges = (
-            edge_lookup[_edge_key2(face[0], face[1])],
-            edge_lookup[_edge_key2(face[1], face[2])],
-            edge_lookup[_edge_key2(face[2], face[0])],
-        )
-        split = tuple(edge in marked_edges for edge in face_edges)
-        center = original + edge_count + face_row
-        if all(split):
-            midpoints = tuple(original + edge for edge in face_edges)
-            face_pieces.append(
-                tuple(
-                    (face[vertex], midpoints[vertex], center, midpoints[(vertex + 2) % 3])
-                    for vertex in range(3)
-                )
-            )
-        elif any(split):
-            ring: list[int] = []
-            for vertex in range(3):
-                ring.append(face[vertex])
-                if split[vertex]:
-                    ring.append(original + face_edges[vertex])
-            face_pieces.append(
-                tuple(
-                    (ring[index], ring[(index + 1) % len(ring)], center)
-                    for index in range(len(ring))
-                )
-            )
-        else:
-            face_pieces.append((face,))
+    face_pieces = _hex_transition_face_pieces(
+        source_cells, core_rows, face_rows, edge_lookup, original, edge_count
+    )
 
     pyramid_rows: list[tuple[int, int, int, int, int]] = []
     pyramid_parents: list[int] = []

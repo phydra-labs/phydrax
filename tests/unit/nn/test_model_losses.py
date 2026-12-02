@@ -25,7 +25,7 @@ def _domain_model_solver(model: Any) -> FunctionalSolver:
     return FunctionalSolver(functions={"u": u}, terms=[])
 
 
-def test_model_losses_scenario_1() -> None:
+def test_add_model_loss_contributes_to_solver_loss_without_constraints() -> None:
     model = MLP(
         in_size=1,
         out_size="scalar",
@@ -36,6 +36,9 @@ def test_model_losses_scenario_1() -> None:
     solver = _domain_model_solver(model)
 
     assert jnp.allclose(solver.loss(key=jr.key(0)), 6.0)
+
+
+def test_standalone_add_model_loss_helper_matches_method_api() -> None:
     base = MLP(
         in_size=1,
         out_size="scalar",
@@ -47,6 +50,9 @@ def test_model_losses_scenario_1() -> None:
     solver = _domain_model_solver(model)
 
     assert jnp.allclose(solver.loss(key=jr.key(0)), 2.0)
+
+
+def test_model_with_loss_preserves_wrapped_forward_call() -> None:
     base = MLP(
         in_size=1,
         out_size="scalar",
@@ -57,6 +63,9 @@ def test_model_losses_scenario_1() -> None:
     x = jnp.asarray([0.25])
 
     assert jnp.allclose(model(x, key=jr.key(0)), base(x, key=jr.key(0)))
+
+
+def test_model_loss_is_optimized_by_solve() -> None:
     model = MLP(
         in_size=1,
         out_size="scalar",
@@ -78,6 +87,9 @@ def test_model_losses_scenario_1() -> None:
     final_loss = trained.loss(key=jr.key(0))
 
     assert final_loss < init_loss
+
+
+def test_model_loss_is_deduped_for_shared_model_aliases() -> None:
     domain = Interval1d(0.0, 1.0)
     model = MLP(
         in_size=1,
@@ -91,6 +103,9 @@ def test_model_losses_scenario_1() -> None:
     solver = FunctionalSolver(functions={"u": u, "v": v}, terms=[])
 
     assert jnp.allclose(solver.loss(key=jr.key(0)), 2.0)
+
+
+def test_model_loss_regularizes_domain_model_forward_weights() -> None:
     domain = Interval1d(0.0, 1.0)
     model = ScaleModel(init=1.0).add_model_loss(
         lambda m: m.weight**2,
@@ -154,10 +169,13 @@ class ScaleModel(_AbstractBaseModel):
         return self.weight * jnp.asarray(x)
 
 
-def test_model_losses_scenario_2() -> None:
+def test_custom_model_dunder_loss_contributes_to_solver_loss() -> None:
     solver = _domain_model_solver(CustomLossModel(init=0.5))
 
     assert jnp.allclose(solver.loss(key=jr.key(0)), 2.25)
+
+
+def test_loss_wrapper_preserves_domain_model_metadata() -> None:
     domain = Interval1d(0.0, 1.0)
     model = SeparableMLP(
         in_size=2,

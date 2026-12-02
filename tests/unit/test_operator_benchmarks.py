@@ -39,7 +39,7 @@ def _array_target(
     return jnp.asarray(target)
 
 
-def test_operator_benchmarks_scenario_1() -> None:
+def test_standard_operator_benchmarks_cover_required_regimes() -> None:
     scenarios = standard_operator_benchmarks(quick=True)
     names = {scenario.name for scenario in scenarios}
     assert names == {
@@ -56,6 +56,9 @@ def test_operator_benchmarks_scenario_1() -> None:
         jnp.all(jnp.isfinite(_array_target(scenario.train_target)))
         for scenario in scenarios
     )
+
+
+def test_standard_benchmarks_include_controlled_distribution_shifts() -> None:
     scenarios = standard_operator_benchmarks(quick=True)
     shifts = {
         evaluation.shift for scenario in scenarios for evaluation in scenario.evaluations
@@ -67,6 +70,9 @@ def test_operator_benchmarks_scenario_1() -> None:
         "sensor_dropout",
         "rollout",
     } <= shifts
+
+
+def test_benchmark_runner_trains_and_reports_cross_resolution_metrics() -> None:
     scenario = periodic_burgers_scenario(
         train_resolution=8,
         test_resolution=12,
@@ -117,6 +123,9 @@ def test_operator_benchmarks_scenario_1() -> None:
     }
     assert result.final_loss_scale is None
     assert result.nonfinite_microsteps == 0
+
+
+def test_benchmark_runner_records_explicit_bfloat16_precision() -> None:
     scenario = periodic_burgers_scenario(
         train_resolution=8,
         test_resolution=12,
@@ -149,6 +158,9 @@ def test_operator_benchmarks_scenario_1() -> None:
         for leaf in jax.tree_util.tree_leaves(trained)
         if isinstance(leaf, jax.Array) and jnp.issubdtype(leaf.dtype, jnp.inexact)
     )
+
+
+def test_benchmark_runner_records_validation_plateau_early_stopping() -> None:
     scenario = split_operator_scenario(
         periodic_burgers_scenario(
             train_resolution=8,
@@ -178,6 +190,9 @@ def test_operator_benchmarks_scenario_1() -> None:
     assert result.stopped_early
     assert result.converged
     assert result.resumed_from_step == 0
+
+
+def test_architecture_matrix_contains_baselines_and_operator_families() -> None:
     scenario = periodic_burgers_scenario(
         train_resolution=8,
         test_resolution=12,
@@ -205,6 +220,9 @@ def test_operator_benchmarks_scenario_1() -> None:
     assert all(
         architecture.build(scenario, 0) is not None for architecture in architectures
     )
+
+
+def test_architecture_registry_models_run_every_declared_evaluation() -> None:
     for scenario in standard_operator_benchmarks(quick=True):
         for architecture in compatible_architectures(scenario, quick=True):
             model = architecture.build(scenario, 0)
@@ -302,7 +320,7 @@ def test_benchmark_runner_resumes_model_optimizer_and_curve_exactly(
         )
 
 
-def test_operator_benchmarks_scenario_2() -> None:
+def test_function_frame_benchmark_respects_projection_capability_boundary() -> None:
     scenarios = {
         scenario.name: scenario for scenario in standard_operator_benchmarks(quick=True)
     }
@@ -356,6 +374,9 @@ def test_operator_benchmarks_scenario_2() -> None:
             )
         }
         assert "function_frame_deeponet" not in names
+
+
+def test_case_splits_are_disjoint_sized_and_seed_deterministic() -> None:
     scenario = periodic_burgers_scenario(
         train_resolution=8,
         test_resolution=12,
@@ -373,6 +394,9 @@ def test_operator_benchmarks_scenario_2() -> None:
     )
     assert scenario_checksum(first) == scenario_checksum(repeated)
     assert scenario_checksum(first) != scenario_checksum(changed)
+
+
+def test_external_candidate_rejects_missing_weight_provenance() -> None:
     candidate = ExternalOperatorCandidate(
         name="unlicensed",
         source_uri="https://example.test/source",

@@ -119,7 +119,7 @@ def _finite_element_contact_case(*, friction: Any = False) -> Any:
     return coordinates, cells, compiled, scene, search, contact, accepted, dynamics
 
 
-def test_contact_physics_scenario_1() -> None:
+def test_finite_element_contact_residual_matches_potential_gradient() -> None:
     _, _, compiled, _, _, _, accepted, _ = _finite_element_contact_case()
     displacement = accepted.coordinates[0].at[2, 0].set(0.1)
     gradient = compiled.residual(displacement)
@@ -131,6 +131,9 @@ def test_contact_physics_scenario_1() -> None:
         rtol=1.0e-11,
         atol=1.0e-12,
     )
+
+
+def test_contact_potential_balances_action_reaction_and_moment() -> None:
     _, _, _, scene, search, contact, accepted, _ = _finite_element_contact_case()
     positions = scene.positions((accepted.coordinates[0], accepted.coordinates[0]))
     epoch = search.build(scene, positions)
@@ -146,6 +149,9 @@ def test_contact_physics_scenario_1() -> None:
     assert evaluation.minimum_gap > 0.0
     np.testing.assert_allclose(evaluation.action_reaction_residual, 0.0, atol=2.0e-10)
     np.testing.assert_allclose(evaluation.moment_residual, 0.0, atol=2.0e-10)
+
+
+def test_contact_newmark_advance_commits_safe_state() -> None:
     _, _, _, _, _, _, accepted, dynamics = _finite_element_contact_case()
     result = phx.applications.contact.solve_monolithic_contact_step(
         phx.applications.contact.prepare_monolithic_contact_step(dynamics, accepted, 0.02)
@@ -157,6 +163,9 @@ def test_contact_physics_scenario_1() -> None:
     assert bool(result.contact.successful)
     assert result.contact.minimum_gap > 0.0
     assert result.accepted_state.state_version == accepted.state_version + 1
+
+
+def test_contact_search_overflow_rolls_back_all_displacements() -> None:
     _, _, _, scene, _, contact, accepted, original = _finite_element_contact_case()
     search = phx.discretization.SweepAndPruneContactSearchPlan(
         edge_vertex_capacity=1,
@@ -190,6 +199,9 @@ def test_contact_physics_scenario_1() -> None:
     assert int(result.rejection_reasons) & int(
         phx.applications.contact.ContactRejectionReason.SEARCH
     )
+
+
+def test_lagged_friction_is_finite_and_dissipative() -> None:
     _, _, _, scene, search, contact, accepted, dynamics = _finite_element_contact_case(
         friction=True
     )
@@ -215,6 +227,9 @@ def test_contact_physics_scenario_1() -> None:
     assert bool(evaluation.successful)
     assert evaluation.active_contacts > 0
     assert evaluation.dissipation_rate >= 0.0
+
+
+def test_lagged_friction_advance_converges_without_fallback() -> None:
     _, _, _, _, _, _, accepted, dynamics = _finite_element_contact_case(friction=True)
     result = phx.applications.contact.solve_monolithic_contact_step(
         phx.applications.contact.prepare_monolithic_contact_step(dynamics, accepted, 0.02)

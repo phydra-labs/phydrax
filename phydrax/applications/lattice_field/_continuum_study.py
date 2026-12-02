@@ -637,91 +637,22 @@ def run_continuum_study(
         )
     else:
         for variation in plan.variations:
-            indices = _variation_indices(variation, spacing_host, extent_host)
-            parameter_count = 2 + int(variation.finite_volume_power is not None)
-            degrees = len(indices) - parameter_count
-            spacing_count = np.unique(
-                spacing_host[np.asarray(indices, dtype=np.int64)]
-            ).size
-            volume_count = np.unique(
-                np.asarray(data.spatial_site_counts)[np.asarray(indices, dtype=np.int64)]
-            ).size
-            if len(indices) < parameter_count + plan.minimum_degrees_of_freedom:
-                rejected.append((variation.variation_id, "fit-window-has-too-few-data"))
-                continue
-            if spacing_count < plan.minimum_distinct_spacings:
-                rejected.append(
-                    (variation.variation_id, "fit-window-resolution-insufficient")
-                )
-                continue
-            if (
-                variation.finite_volume_power is not None
-                and volume_count < plan.minimum_distinct_volumes
-            ):
-                rejected.append(
-                    (variation.variation_id, "fit-window-volume-evidence-insufficient")
-                )
-                continue
-            selection = jnp.asarray(indices, dtype=jnp.int32)
-            selected_spacing = lattice_spacing[selection]
-            selected_extent = physical_extent[selection]
-            selected_observable = observable[selection]
-            design = _design_matrix(variation, selected_spacing, selected_extent)
-            selected_covariance = propagated_covariance[
-                selection[:, None], selection[None, :]
-            ]
-            coefficients, coefficient_covariance, chi_square, successful = _fit_once(
-                design, selected_observable, selected_covariance, plan
-            )
-            if not successful:
-                rejected.append((variation.variation_id, "initial-correlated-fit-failed"))
-                continue
-            effective_full = _effective_covariance(
+            fit = _fit_variation(
+                plan,
                 data,
-                observable_jacobian,
+                variation,
                 lattice_spacing,
                 physical_extent,
-                coefficients,
-                variation,
-                plan.scale_setting,
+                observable,
+                observable_jacobian,
+                propagated_covariance,
+                spacing_host,
+                extent_host,
             )
-            effective_selected = effective_full[selection[:, None], selection[None, :]]
-            coefficients, coefficient_covariance, chi_square, successful = _fit_once(
-                design, selected_observable, effective_selected, plan
-            )
-            if not successful or float(np.asarray(coefficient_covariance[0, 0])) <= 0.0:
-                rejected.append(
-                    (variation.variation_id, "effective-correlated-fit-failed")
-                )
-                continue
-            standard_error = jnp.sqrt(coefficient_covariance[0, 0])
-            fit_id = canonical_fingerprint(
-                {
-                    "kind": "correlated-continuum-fit",
-                    "plan": plan.plan_id,
-                    "data": data.data_id,
-                    "variation": variation.variation_id,
-                    "datum_indices": indices,
-                    "covariance": data.covariance_id,
-                    "scale_setting": plan.scale_setting.condition_id,
-                    "renormalization": plan.renormalization.condition_id,
-                }
-            )
-            accepted.append(
-                ContinuumFitResult(
-                    coefficients=coefficients,
-                    coefficient_covariance=coefficient_covariance,
-                    continuum_value=coefficients[0],
-                    continuum_standard_error=standard_error,
-                    chi_square=chi_square,
-                    degrees_of_freedom=degrees,
-                    datum_indices=indices,
-                    spacing_count=int(spacing_count),
-                    volume_count=int(volume_count),
-                    variation_id=variation.variation_id,
-                    fit_id=fit_id,
-                )
-            )
+            if isinstance(fit, str):
+                rejected.append((variation.variation_id, fit))
+            else:
+                accepted.append(fit)
     accepted_ids = tuple(value.variation_id for value in accepted)
     evidence_id = canonical_fingerprint(
         {
@@ -803,6 +734,87 @@ def run_continuum_study(
         plan_id=plan.plan_id,
         data_id=data.data_id,
         study_id=study_id,
+    )
+
+
+def _fit_variation(
+    plan: ContinuumStudyPlan,
+    data: CorrelatedContinuumData,
+    variation: ContinuumSystematicVariation,
+    lattice_spacing: Array,
+    physical_extent: Array,
+    observable: Array,
+    observable_jacobian: Array,
+    propagated_covariance: Array,
+    spacing_host: np.ndarray,
+    extent_host: np.ndarray,
+) -> ContinuumFitResult | str:
+    indices = _variation_indices(variation, spacing_host, extent_host)
+    parameter_count = 2 + int(variation.finite_volume_power is not None)
+    degrees = len(indices) - parameter_count
+    host_selection = np.asarray(indices, dtype=np.int64)
+    spacing_count = np.unique(spacing_host[host_selection]).size
+    volume_count = np.unique(np.asarray(data.spatial_site_counts)[host_selection]).size
+    if len(indices) < parameter_count + plan.minimum_degrees_of_freedom:
+        return "fit-window-has-too-few-data"
+    if spacing_count < plan.minimum_distinct_spacings:
+        return "fit-window-resolution-insufficient"
+    if (
+        variation.finite_volume_power is not None
+        and volume_count < plan.minimum_distinct_volumes
+    ):
+        return "fit-window-volume-evidence-insufficient"
+    selection = jnp.asarray(indices, dtype=jnp.int32)
+    selected_spacing = lattice_spacing[selection]
+    selected_extent = physical_extent[selection]
+    selected_observable = observable[selection]
+    design = _design_matrix(variation, selected_spacing, selected_extent)
+    selected_covariance = propagated_covariance[selection[:, None], selection[None, :]]
+    coefficients, _, _, successful = _fit_once(
+        design, selected_observable, selected_covariance, plan
+    )
+    if not successful:
+        return "initial-correlated-fit-failed"
+    effective_full = _effective_covariance(
+        data,
+        observable_jacobian,
+        lattice_spacing,
+        physical_extent,
+        coefficients,
+        variation,
+        plan.scale_setting,
+    )
+    effective_selected = effective_full[selection[:, None], selection[None, :]]
+    coefficients, coefficient_covariance, chi_square, successful = _fit_once(
+        design, selected_observable, effective_selected, plan
+    )
+    if not successful or float(np.asarray(coefficient_covariance[0, 0])) <= 0.0:
+        return "effective-correlated-fit-failed"
+    standard_error = jnp.sqrt(coefficient_covariance[0, 0])
+    fit_id = canonical_fingerprint(
+        {
+            "kind": "correlated-continuum-fit",
+            "plan": plan.plan_id,
+            "data": data.data_id,
+            "variation": variation.variation_id,
+            "datum_indices": indices,
+            "covariance": data.covariance_id,
+            "scale_setting": plan.scale_setting.condition_id,
+            "renormalization": plan.renormalization.condition_id,
+        }
+    )
+    return ContinuumFitResult(
+        coefficients=coefficients,
+        coefficient_covariance=coefficient_covariance,
+        continuum_value=coefficients[0],
+        continuum_standard_error=standard_error,
+        chi_square=chi_square,
+        degrees_of_freedom=degrees,
+        datum_indices=indices,
+        spacing_count=int(spacing_count),
+        volume_count=int(volume_count),
+        variation_id=variation.variation_id,
+        fit_id=fit_id,
     )
 
 

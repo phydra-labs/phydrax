@@ -14,7 +14,7 @@ import pytest
 import phydrax as phx
 
 
-def test_holomorphic_constraints_scenario_1() -> None:
+def test_constraint_operator_reuses_factorization_across_affine_targets() -> None:
     frame = phx.equations.HolomorphicPolynomialFrame.one_variable(3)
     functionals = (
         phx.equations.HolomorphicPointFunctional.value(-1.0),
@@ -56,6 +56,9 @@ def test_holomorphic_constraints_scenario_1() -> None:
     certificate = potential.holomorphic_certificate()
     assert certificate.parameter_coverage == "finite-subspace"
     assert certificate.linear_in_parameters
+
+
+def test_constraint_rank_compatibility_and_validation_fail_closed() -> None:
     frame = phx.equations.HolomorphicPolynomialFrame.one_variable(1)
     duplicate = phx.equations.HolomorphicPointFunctional.value(0.0)
     operator = phx.equations.HolomorphicConstraintOperatorPlan(
@@ -81,6 +84,9 @@ def test_holomorphic_constraints_scenario_1() -> None:
             constant_frame,
             (inactive,),
         ).prepare()
+
+
+def test_vector_frame_supports_coupled_outputs_and_several_variables() -> None:
     indices = phx.equations.HolomorphicMultiIndexSet.total_degree(2, 2)
     normalization = phx.equations.ComplexAffineNormalization(
         jnp.asarray([0.1 + 0.2j, -0.3 + 0.1j]),
@@ -125,6 +131,9 @@ def test_holomorphic_constraints_scenario_1() -> None:
         2,
         frame.real_coefficient_count,
     )
+
+
+def test_nonlinear_cardinal_projection_enforces_targets_after_parameter_change() -> None:
     frame = phx.equations.HolomorphicPolynomialFrame.one_variable(1)
     functionals = (
         phx.equations.HolomorphicPointFunctional.value(-1.0),

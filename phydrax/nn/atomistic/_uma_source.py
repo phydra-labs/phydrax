@@ -1105,6 +1105,19 @@ def _linear(
         )
         bias_ = inventory.take(f"{name}.bias", (out_features,), init) if bias else None
         return UMAMixtureLinear(weights, bias_)
+    return _plain_linear(inventory, name, out_features, in_features, bias=bias)
+
+
+def _plain_linear(
+    inventory: _InventoryLike,
+    name: str,
+    out_features: int,
+    in_features: int,
+    /,
+    *,
+    bias: bool,
+) -> UMALinear:
+    init = f"uniform:{in_features}"
     weight = inventory.take(f"{name}.weight", (out_features, in_features), init)
     bias_ = inventory.take(f"{name}.bias", (out_features,), init) if bias else None
     return UMALinear(weight, bias_)
@@ -1321,7 +1334,8 @@ def _block(
     )
     atomwise_experts = experts_for("atomwise")
     if architecture.feed_forward == "grid":
-        assert node_grid is not None
+        if node_grid is None:
+            raise RuntimeError("UMA grid feed-forward requires the prepared node grid.")
         atomwise = UMAGridAtomwise(
             (
                 _linear(
@@ -1527,10 +1541,7 @@ def _build(
         table = UMADatasetEmbedding(np.stack(rows), architecture.dataset_rows)
         dataset = table if architecture.dataset_trainable else UMAFrozen(table)
     mix_width = (3 if dataset is not None else 2) * channels
-    mix = _linear(
-        inventory, "backbone.mix_csd", channels, mix_width, bias=True, mixture=0
-    )
-    assert isinstance(mix, UMALinear)
+    mix = _plain_linear(inventory, "backbone.mix_csd", channels, mix_width, bias=True)
     system = UMASystemEmbedding(charge, spin, dataset, mix)
     router = None
     if architecture.experts:
@@ -1540,15 +1551,13 @@ def _build(
         for index, (fan_in, fan_out) in enumerate(
             ((width, 2 * experts), (2 * experts, 2 * experts), (2 * experts, experts))
         ):
-            linear = _linear(
+            linear = _plain_linear(
                 inventory,
                 f"backbone.routing_mlp.{2 * index}",
                 fan_out,
                 fan_in,
                 bias=True,
-                mixture=0,
             )
-            assert isinstance(linear, UMALinear)
             linears.append(linear)
         composition = (
             inventory.take(

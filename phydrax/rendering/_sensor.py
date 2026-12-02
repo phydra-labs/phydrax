@@ -173,10 +173,9 @@ def apply_photometry(
     )
     low_clipped = valid & jnp.isfinite(values) & (values < 0.0)
     expected_photoelectrons = response.gain * safe_irradiance
-    if response.stochastic and key is None:
-        raise ValueError("A PRNG key is required for stochastic photometry.")
     if response.stochastic:
-        assert key is not None
+        if key is None:
+            raise ValueError("A PRNG key is required for stochastic photometry.")
         shot_key, read_key = jr.split(key)
         photoelectrons = (
             jr.poisson(shot_key, expected_photoelectrons).astype(values.dtype)

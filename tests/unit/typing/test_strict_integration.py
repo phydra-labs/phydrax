@@ -145,7 +145,7 @@ def test_construction_fails_in_declaration_order_and_keeps_literal_runtime_types
         _catalog(basis="spectral")
 
 
-def test_strict_integration_scenario_1() -> None:
+def test_strict_contract_opt_in_rejects_undeclared_or_inherited_misuse() -> None:
     class Plain(StrictModule):
         masses: pt.Float64[ComponentDim]
 
@@ -205,6 +205,9 @@ def test_strict_integration_scenario_1() -> None:
         Pair(jnp.zeros((2,)), jnp.zeros((3,)))
     with pytest.raises(TypeError, match="left"):
         Pair(jnp.zeros((2,), dtype=jnp.int32), jnp.zeros((5, 5, 5)))
+
+
+def test_strict_contract_validates_nested_field_shapes() -> None:
     pair = Pair(jnp.zeros((2,)), jnp.zeros((2, 4)))
     assert pair.right.shape == (2, 4)
 
@@ -217,6 +220,11 @@ def test_strict_integration_scenario_1() -> None:
     with pytest.raises(TypeError):
         # ty: ignore[missing-argument]
         AbstractOptedIn()
+
+
+def test_strict_storage_round_trip_preserves_material_catalog_and_refuses_tampering() -> (
+    None
+):
     catalog = ChemicalComponentCatalog(
         ("H2", "O2"),
         np.asarray((2.016, 31.998)),

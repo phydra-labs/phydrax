@@ -191,7 +191,8 @@ def _dual_objective(
     if isinstance(problem.target, ExactMoments):
         inactive = ~geometry.retained_directions
         return value + 0.5 * jnp.sum(jnp.where(inactive, coordinates**2, 0.0))
-    assert isinstance(problem.target, QuadraticMoments)
+    if not isinstance(problem.target, QuadraticMoments):
+        raise TypeError("Moment targets must be exact or quadratic.")
     covariance_dual = problem.target.covariance.mv(dual)
     return value + 0.5 * ein.contract("i,i->", dual, covariance_dual)
 
@@ -360,7 +361,8 @@ def _dual_gradient(
             0.0,
             coordinates,
         )
-    assert isinstance(problem.target, QuadraticMoments)
+    if not isinstance(problem.target, QuadraticMoments):
+        raise TypeError("Moment targets must be exact or quadratic.")
     dual = physical_dual(geometry, coordinates)
     covariance_dual = problem.target.covariance.mv(dual)
     return gradient + ein.contract("ji,j->i", geometry.transform, covariance_dual)

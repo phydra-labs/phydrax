@@ -42,7 +42,7 @@ def _prepared() -> Any:
     return qcd.prepare_taylor_eos(estimate), convention, domain
 
 
-def test_finite_density_qcd_production_scenario_1() -> None:
+def test_finite_density_qcd_taylor_eos_reports_thermodynamic_status() -> None:
     qcd = phx.applications.lattice_field
     prepared, _, _ = _prepared()
     temperature = 0.2
@@ -56,6 +56,11 @@ def test_finite_density_qcd_production_scenario_1() -> None:
     assert jnp.isclose(result.susceptibility_matrix[0, 0], 0.2)
     assert jnp.isclose(result.energy_over_temperature4, 3.0 * expected_pressure)
     assert jnp.abs(result.thermodynamic_identity_residual) < 1.0e-12
+
+
+def test_qcd_eos_table_preserves_interpolation_metadata_and_refuses_stale_content() -> (
+    None
+):
     qcd = phx.applications.lattice_field
     prepared, convention, domain = _prepared()
     table = qcd.build_taylor_eos_table(
@@ -106,6 +111,9 @@ def test_finite_density_qcd_production_scenario_1() -> None:
                 ((-1.0, 1.0), (-0.5, 0.5), (-0.5, 0.5)),
                 maximum_total_order=2,
             )
+
+
+def test_heavy_ion_path_constrains_charge_and_strangeness() -> None:
     qcd = phx.applications.lattice_field
     prepared, _, _ = _prepared()
     result = qcd.solve_heavy_ion_path(

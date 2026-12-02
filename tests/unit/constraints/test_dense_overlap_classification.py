@@ -24,7 +24,7 @@ from phydrax.terms._dense_classification import (
 )
 
 
-def test_dense_overlap_classification_scenario_1() -> None:
+def test_overlap_kernels_match_weighted_sufficient_statistics() -> None:
     intersection = jnp.asarray([3.0, 2.0])
     prediction = jnp.asarray([5.0, 4.0])
     target = jnp.asarray([6.0, 3.0])
@@ -46,6 +46,9 @@ def test_dense_overlap_classification_scenario_1() -> None:
             + 0.75 * (target - intersection)
         ),
     )
+
+
+def test_overlap_empty_policies_cover_both_empty_and_one_sided_empty() -> None:
     zero = jnp.asarray([0.0])
     one = jnp.asarray([1.0])
 
@@ -69,6 +72,9 @@ def test_dense_overlap_classification_scenario_1() -> None:
         OverlapScoreConfig("dice", class_reduction="macro", empty="ignore"),
     )
     assert jnp.isnan(all_ignored)[0]
+
+
+def test_overlap_config_is_final_json_safe_and_composes_as_separate_scalar_term() -> None:
     config = OverlapScoreConfig(
         "tversky", class_reduction="support_weighted", alpha=0.3, beta=0.7
     )
@@ -85,6 +91,9 @@ def test_dense_overlap_classification_scenario_1() -> None:
         "beta": 0.7,
     }
     assert (nll + overlap).shape == ()
+
+
+def test_micro_macro_and_support_weighted_reductions_diverge() -> None:
     intersection = jnp.asarray([[9.0, 1.0]])
     prediction = jnp.asarray([[10.0, 10.0]])
     target = jnp.asarray([[10.0, 2.0]])
@@ -111,6 +120,9 @@ def test_dense_overlap_classification_scenario_1() -> None:
     assert jnp.allclose(macro, (0.9 + 1.0 / 6.0) / 2.0)
     assert jnp.allclose(weighted, (10.0 * 0.9 + 2.0 / 6.0) / 12.0)
     assert not jnp.allclose(micro, macro)
+
+
+def test_dense_overlap_hard_gather_and_soft_targets_share_support_contract() -> None:
     hard_term, logits, _ = _multiclass_overlap_problem()
     soft_term, _, _ = _multiclass_overlap_problem(soft=True)
     hard_score = hard_term.per_case_score({"u": logits}, hard_term.observed_batch())
@@ -132,6 +144,9 @@ def test_dense_overlap_classification_scenario_1() -> None:
         )
     )
     assert "one_hot" not in hard_jaxpr
+
+
+def test_dense_overlap_case_weights_follow_ratio_not_support_pooling() -> None:
     case_weight = jnp.asarray([1.0, 4.0])
     term, logits, _ = _multiclass_overlap_problem(sample_weight=case_weight)
     batch = term.observed_batch()

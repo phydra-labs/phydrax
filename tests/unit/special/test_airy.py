@@ -9,7 +9,7 @@ import scipy.special
 import phydrax as phx
 
 
-def test_airy_scenario_1() -> None:
+def test_airy_real_values_match_scipy_and_high_precision_reference() -> None:
     for dtype, rtol, atol in [
         (jnp.float32, 2e-4, 3e-6),
         (jnp.float64, 2e-11, 3e-13),
@@ -59,6 +59,9 @@ def test_airy_scenario_1() -> None:
         argument * values[2],
     )
     np.testing.assert_allclose(derivatives, expected_derivatives, rtol=3e-13)
+
+
+def test_airy_scaled_values_and_wronskian_preserve_analytic_relations() -> None:
     positive = jnp.geomspace(1e-8, 100.0, 100)
     ai, aip, bi, bip = phx.special.airy(positive)
     aie, aipe, bie, bipe = phx.special.airye(positive)
@@ -82,6 +85,9 @@ def test_airy_scenario_1() -> None:
     np.testing.assert_allclose(
         np.asarray(wronskian), 1.0 / math.pi, rtol=2e-11, atol=2e-13
     )
+
+
+def test_airy_forward_and_reverse_derivatives_agree() -> None:
     values = jnp.asarray([-20.0, -5.0, -0.2, 0.0, 2.0, 8.0, 40.0])
     for component in range(4):
         function = lambda value: phx.special.airy(value)[component]
@@ -98,6 +104,9 @@ def test_airy_scenario_1() -> None:
         np.testing.assert_allclose(
             np.asarray(second), np.asarray(values * value), rtol=3e-11, atol=5e-13
         )
+
+
+def test_airy_nonfinite_and_signed_limit_contract() -> None:
     ordinary = phx.special.airy(jnp.asarray([jnp.inf, -jnp.inf, jnp.nan]))
     assert ordinary[0].dtype == jnp.float64
     assert np.asarray(ordinary[0])[0] == 0.0

@@ -1412,6 +1412,144 @@ def _surface_shared_edge_continuity_bound(
     return maximum
 
 
+def _prove_nested_transition_maps(
+    source_mesh: CellMesh,
+    target_mesh: CellMesh,
+    source_maps: _ExactCellMaps,
+    target_maps: _ExactCellMaps,
+    reference_map: ReferenceCellMapWitnesses
+    | tuple[ReferenceCellMapWitnesses, ...]
+    | None,
+    refinement: NestedReferenceWitnesses | None,
+    coarsening: NestedReferenceWitnesses | None,
+    /,
+) -> None:
+    """Check nested ancestry direction and replay exact charts when not supplied."""
+    if refinement is not None:
+        validate_nested_reference_witnesses(refinement)
+    if coarsening is not None:
+        validate_nested_reference_witnesses(coarsening)
+    if refinement is not None:
+        fine_ids = np.asarray(refinement.fine_cell_ids, dtype=np.int64)
+        coarse_ids = np.asarray(refinement.coarse_cell_ids, dtype=np.int64)
+        if not set(fine_ids.tolist()) <= set(_cell_kinds(target_mesh)) or not set(
+            coarse_ids.tolist()
+        ) <= set(_cell_kinds(source_mesh)):
+            raise ValueError(
+                "Refinement witnesses must bind target fine/source coarse cells."
+            )
+    if coarsening is not None:
+        fine_ids = np.asarray(coarsening.fine_cell_ids, dtype=np.int64)
+        coarse_ids = np.asarray(coarsening.coarse_cell_ids, dtype=np.int64)
+        if not set(fine_ids.tolist()) <= set(_cell_kinds(source_mesh)) or not set(
+            coarse_ids.tolist()
+        ) <= set(_cell_kinds(target_mesh)):
+            raise ValueError(
+                "Coarsening witnesses must bind source fine/target coarse cells."
+            )
+    if reference_map is not None:
+        if refinement is not None:
+            parent_by_target = {
+                int(target_id): int(source_id)
+                for group in _reference_map_groups(reference_map)
+                for target_id, source_id in zip(
+                    np.asarray(group.target_cell_ids, dtype=np.int64),
+                    np.asarray(group.source_cell_ids, dtype=np.int64),
+                    strict=True,
+                )
+            }
+            if any(
+                parent_by_target.get(int(fine_id)) != int(coarse_id)
+                for fine_id, coarse_id in zip(
+                    refinement.fine_cell_ids, refinement.coarse_cell_ids, strict=True
+                )
+            ):
+                raise ValueError(
+                    "Refinement and reference maps disagree on stable cell parents."
+                )
+        return
+    if refinement is not None:
+        for group in _nested_reference_groups(refinement, source_mesh, target_mesh):
+            _require_exact_reference_group(
+                source_maps, target_maps, group, exact_reference_cell_vertices(group)
+            )
+    if coarsening is not None:
+        for group in _nested_reference_groups(
+            coarsening, source_mesh, target_mesh, reverse=True
+        ):
+            _require_exact_reference_group(
+                source_maps,
+                target_maps,
+                group,
+                exact_reference_cell_vertices(group),
+                reverse=True,
+            )
+
+
+def _prove_coarsening_partition_maps(
+    partition: ReferenceCellPartition | None,
+    coarsening: NestedReferenceWitnesses | None,
+    reference_map: ReferenceCellMapWitnesses
+    | tuple[ReferenceCellMapWitnesses, ...]
+    | None,
+    source_maps: _ExactCellMaps,
+    target_maps: _ExactCellMaps,
+    source_kinds: dict[int, str],
+    target_kinds: dict[int, str],
+    direct_targets: set[int],
+    /,
+) -> int:
+    """Prove the direct and partition maps are disjoint and cover both meshes."""
+    if partition is None:
+        return 0
+    validate_reference_cell_partition(partition)
+    seen_fine: set[int] = set()
+    partition_coarse: set[int] = set()
+    partition_count = 0
+    for group in partition.maps:
+        exact = exact_reference_cell_vertices(group)
+        fine_ids = np.asarray(group.target_cell_ids, dtype=np.int64)
+        coarse_ids = np.asarray(group.source_cell_ids, dtype=np.int64)
+        if (
+            any(
+                source_kinds.get(int(value)) != group.target_cell_kind
+                for value in fine_ids
+            )
+            or any(
+                target_kinds.get(int(value)) != group.source_cell_kind
+                for value in coarse_ids
+            )
+            or seen_fine.intersection(int(value) for value in fine_ids)
+        ):
+            raise ValueError(
+                "Coarsening partition maps must bind unique source fine and target coarse cells."
+            )
+        seen_fine.update(int(value) for value in fine_ids)
+        partition_coarse.update(int(value) for value in coarse_ids)
+        _require_exact_reference_group(
+            source_maps, target_maps, group, exact, reverse=True
+        )
+        partition_count += fine_ids.size
+    if direct_targets & partition_coarse:
+        raise ValueError("A target cell cannot be both directly mapped and coarsened.")
+    if coarsening is not None:
+        raise ValueError("Use one complete coarsening partition witness.")
+    direct_sources = {
+        int(identifier)
+        for group in _reference_map_groups(reference_map)
+        for identifier in group.source_cell_ids
+    }
+    if (
+        direct_sources & seen_fine
+        or direct_sources | seen_fine != set(source_kinds)
+        or direct_targets | partition_coarse != set(target_kinds)
+    ):
+        raise ValueError(
+            "Direct maps and coarsening partitions must cover both endpoint meshes."
+        )
+    return partition_count
+
+
 class CellGeometryTransition(StrictModule, NonTrainableState):
     """Endpoint-bound exact coordinate ancestry and bounded surface reconstruction.
 
@@ -1524,116 +1662,25 @@ class CellGeometryTransition(StrictModule, NonTrainableState):
             if not bounded_reconstruction:
                 _require_exact_reference_group(source_maps, target_maps, group, exact)
             map_count += target_ids.size
-        if refinement is not None:
-            validate_nested_reference_witnesses(refinement)
-        if coarsening is not None:
-            validate_nested_reference_witnesses(coarsening)
-        if refinement is not None:
-            fine_ids = np.asarray(refinement.fine_cell_ids, dtype=np.int64)
-            coarse_ids = np.asarray(refinement.coarse_cell_ids, dtype=np.int64)
-            if not set(fine_ids.tolist()) <= set(_cell_kinds(target_mesh)) or not set(
-                coarse_ids.tolist()
-            ) <= set(_cell_kinds(source_mesh)):
-                raise ValueError(
-                    "Refinement witnesses must bind target fine/source coarse cells."
-                )
-        if coarsening is not None:
-            fine_ids = np.asarray(coarsening.fine_cell_ids, dtype=np.int64)
-            coarse_ids = np.asarray(coarsening.coarse_cell_ids, dtype=np.int64)
-            if not set(fine_ids.tolist()) <= set(_cell_kinds(source_mesh)) or not set(
-                coarse_ids.tolist()
-            ) <= set(_cell_kinds(target_mesh)):
-                raise ValueError(
-                    "Coarsening witnesses must bind source fine/target coarse cells."
-                )
-        if reference_map is not None and refinement is not None:
-            parent_by_target = {
-                int(target_id): int(source_id)
-                for group in _reference_map_groups(reference_map)
-                for target_id, source_id in zip(
-                    np.asarray(group.target_cell_ids, dtype=np.int64),
-                    np.asarray(group.source_cell_ids, dtype=np.int64),
-                    strict=True,
-                )
-            }
-            if any(
-                parent_by_target.get(int(fine_id)) != int(coarse_id)
-                for fine_id, coarse_id in zip(
-                    refinement.fine_cell_ids,
-                    refinement.coarse_cell_ids,
-                    strict=True,
-                )
-            ):
-                raise ValueError(
-                    "Refinement and reference maps disagree on stable cell parents."
-                )
-        if reference_map is None and refinement is not None:
-            for group in _nested_reference_groups(refinement, source_mesh, target_mesh):
-                _require_exact_reference_group(
-                    source_maps,
-                    target_maps,
-                    group,
-                    exact_reference_cell_vertices(group),
-                )
-        if reference_map is None and coarsening is not None:
-            for group in _nested_reference_groups(
-                coarsening, source_mesh, target_mesh, reverse=True
-            ):
-                _require_exact_reference_group(
-                    source_maps,
-                    target_maps,
-                    group,
-                    exact_reference_cell_vertices(group),
-                    reverse=True,
-                )
-        partition_count = 0
-        if coarsening_partition is not None:
-            validate_reference_cell_partition(coarsening_partition)
-            seen_fine: set[int] = set()
-            partition_coarse: set[int] = set()
-            for group in coarsening_partition.maps:
-                exact = exact_reference_cell_vertices(group)
-                fine_ids = np.asarray(group.target_cell_ids, dtype=np.int64)
-                coarse_ids = np.asarray(group.source_cell_ids, dtype=np.int64)
-                if (
-                    any(
-                        source_kinds.get(int(value)) != group.target_cell_kind
-                        for value in fine_ids
-                    )
-                    or any(
-                        target_kinds.get(int(value)) != group.source_cell_kind
-                        for value in coarse_ids
-                    )
-                    or seen_fine.intersection(int(value) for value in fine_ids)
-                ):
-                    raise ValueError(
-                        "Coarsening partition maps must bind unique source fine and target coarse cells."
-                    )
-                seen_fine.update(int(value) for value in fine_ids)
-                partition_coarse.update(int(value) for value in coarse_ids)
-                _require_exact_reference_group(
-                    source_maps, target_maps, group, exact, reverse=True
-                )
-                partition_count += fine_ids.size
-            if seen_target_ids & partition_coarse:
-                raise ValueError(
-                    "A target cell cannot be both directly mapped and coarsened."
-                )
-            if coarsening is not None:
-                raise ValueError("Use one complete coarsening partition witness.")
-            direct_sources = {
-                int(identifier)
-                for group in _reference_map_groups(reference_map)
-                for identifier in group.source_cell_ids
-            }
-            if (
-                direct_sources & seen_fine
-                or direct_sources | seen_fine != set(source_kinds)
-                or seen_target_ids | partition_coarse != set(target_kinds)
-            ):
-                raise ValueError(
-                    "Direct maps and coarsening partitions must cover both endpoint meshes."
-                )
+        _prove_nested_transition_maps(
+            source_mesh,
+            target_mesh,
+            source_maps,
+            target_maps,
+            reference_map,
+            refinement,
+            coarsening,
+        )
+        partition_count = _prove_coarsening_partition_maps(
+            coarsening_partition,
+            coarsening,
+            reference_map,
+            source_maps,
+            target_maps,
+            source_kinds,
+            target_kinds,
+            seen_target_ids,
+        )
         if bounded_reconstruction:
             if reference_map is None:
                 raise ValueError(

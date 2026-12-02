@@ -158,7 +158,7 @@ def _problem_and_plan(
     return controlled_problem, policy, fitted_problem, plan
 
 
-def test_fitted_bellman_scenario_1() -> None:
+def test_exact_linear_feature_value_recovery_and_deterministic_reduction() -> None:
     _, _, problem, plan = _problem_and_plan()
 
     result = fit_frozen_policy_bellman(problem, plan)
@@ -180,6 +180,9 @@ def test_fitted_bellman_scenario_1() -> None:
     assert result.frozen_policy_evaluation
     assert not result.policy_improvement_performed
     assert not result.optimality_claimed
+
+
+def test_backward_regression_uses_explicit_training_weights() -> None:
     controlled, policy = _controlled_problem(num_steps=1)
     _, _, problem, plan = _problem_and_plan(
         controlled_problem=controlled,
@@ -205,6 +208,9 @@ def test_fitted_bellman_scenario_1() -> None:
         0.0,
         atol=1e-6,
     )
+
+
+def test_rank_deficiency_without_ridge_is_reported_without_pseudoinverse() -> None:
     feature_map = lambda time, state, args: jnp.asarray([1.0, state[0]])
     _, _, problem, plan = _problem_and_plan(
         feature_map=feature_map,
@@ -223,7 +229,7 @@ def test_fitted_bellman_scenario_1() -> None:
     assert int(result.stage_status[0]) == FittedBellmanStatus.DEPENDENCY_FAILED
 
 
-def test_fitted_bellman_scenario_2() -> None:
+def test_ridge_regularizes_solve_but_does_not_hide_original_normal_residual() -> None:
     _, _, problem, plan = _problem_and_plan(ridge=0.5)
 
     result = fit_frozen_policy_bellman(problem, plan)
@@ -238,6 +244,9 @@ def test_fitted_bellman_scenario_2() -> None:
         atol=2e-5,
     )
     assert np.all(np.asarray(result.training_weighted_rmse) > 0.0)
+
+
+def test_training_fit_and_holdout_bellman_identity_are_separate() -> None:
     train_noise = jnp.zeros((4, 2, 1))
     holdout_noise = jnp.asarray(
         [
@@ -264,6 +273,9 @@ def test_fitted_bellman_scenario_2() -> None:
         result.holdout_targets - result.holdout_value_predictions,
         atol=1e-6,
     )
+
+
+def test_invalid_paths_are_excluded_case_locally_from_both_roles() -> None:
     train_noise = jnp.asarray(
         [
             [[0.0], [0.0]],
@@ -289,7 +301,7 @@ def test_fitted_bellman_scenario_2() -> None:
     assert bool(result.valid)
 
 
-def test_fitted_bellman_scenario_3() -> None:
+def test_problem_rejects_reused_or_overlapping_holdout_identity() -> None:
     controlled, policy = _controlled_problem()
     training = _paths(controlled, policy, jnp.zeros((2, 2, 1)), role="training")
 
@@ -317,6 +329,9 @@ def test_fitted_bellman_scenario_3() -> None:
             num_features=1,
             feature_id="feature",
         )
+
+
+def test_prepared_evaluation_is_filter_jittable_and_prediction_vmaps_over_cases() -> None:
     _, _, problem, plan = _problem_and_plan()
     prepared = prepare_fitted_bellman(problem, plan)
 

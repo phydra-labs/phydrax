@@ -186,10 +186,15 @@ class SparseBlockTopologyPlan(StrictModule, NonTrainableState):
     def key_upper_bound(self) -> int:
         return self.logical_block_count - 1
 
+    def _require_morton_depth(self) -> int:
+        depth = self.morton_depth
+        if depth is None:
+            raise RuntimeError("A Morton block topology is missing its key depth.")
+        return depth
+
     def _encode_block_coordinates(self, coordinates: Array, /) -> Array:
         if self.key_ordering == "morton":
-            assert self.morton_depth is not None
-            return morton_encode_integer(coordinates, self.morton_depth)
+            return morton_encode_integer(coordinates, self._require_morton_depth())
         lead = (1,) * (coordinates.ndim - 1)
         strides = jnp.asarray(self.block_strides, dtype=jnp.int64).reshape(
             lead + (self.dimension,)
@@ -201,10 +206,9 @@ class SparseBlockTopologyPlan(StrictModule, NonTrainableState):
 
     def _decode_block_keys(self, keys: Array, /) -> Array:
         if self.key_ordering == "morton":
-            assert self.morton_depth is not None
-            return morton_decode_integer(keys, self.dimension, self.morton_depth).astype(
-                jnp.int32
-            )
+            return morton_decode_integer(
+                keys, self.dimension, self._require_morton_depth()
+            ).astype(jnp.int32)
         values = jnp.asarray(keys, dtype=jnp.int64)
         return jnp.stack(
             tuple(

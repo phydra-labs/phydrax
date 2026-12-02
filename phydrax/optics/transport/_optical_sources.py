@@ -134,6 +134,7 @@ class OpticalEmissionStatus(IntFlag):
     INVALID_STEPS = 4
     IDENTITY_EXHAUSTED = 8
     NONFINITE_RESULT = 16
+    COUNT_RANGE_EXCEEDED = 32
 
 
 class ChargedOpticalSteps(StrictModule):
@@ -688,7 +689,8 @@ class OpticalPhotonEmission(StrictModule, NonTrainableState):
     deposited and Birks-visible energy of scintillating steps, the energy of
     the allocated photons in the relativity scale's energy unit, and active
     steps outside every optical medium. ``requested_count`` is the sampled
-    total; when ``status`` is nonzero nothing is allocated.
+    total (`-1` when no representable draw exists); a per-parent count of `-1`
+    marks an unavailable or unrepresentable ledger entry. Nonzero status allocates nothing.
     ``(next_id_hi, next_id_lo)`` is the first identity after the bank.
     """
 
@@ -877,17 +879,41 @@ def _expected_counts(
 
 def _poisson_counts(
     root: PRNGKey, steps: _CanonicalSteps, expected: Array, address: SampleAddress
-) -> Array:
+) -> tuple[Array, Array]:
     slots = jnp.arange(expected.shape[1], dtype=jnp.uint32)
 
     def parent(id_hi: Array, id_lo: Array, means: Array) -> Array:
         def step(slot: Array, mean: Array) -> Array:
             key = derive_key(root, address, slot, id_hi, id_lo)
-            return jr.poisson(key, mean, dtype=jnp.int32)
+            return jr.poisson(key, mean, dtype=jnp.int64)
 
         return jax.vmap(step)(slots, means)
 
-    return jax.vmap(parent)(steps.id_hi, steps.id_lo, jnp.nan_to_num(expected))
+    finite = jnp.isfinite(expected) & (expected >= 0.0)
+    representable = expected <= jnp.iinfo(jnp.int32).max
+    usable = finite & representable
+    counts = jax.vmap(parent)(steps.id_hi, steps.id_lo, jnp.where(usable, expected, 0.0))
+    status = jnp.where(
+        jnp.all(finite) & jnp.all(~usable | (counts >= 0)),
+        0,
+        int(OpticalEmissionStatus.NONFINITE_RESULT),
+    ) | jnp.where(
+        jnp.any(finite & ~representable),
+        int(OpticalEmissionStatus.COUNT_RANGE_EXCEEDED),
+        0,
+    )
+    return jnp.where(usable, counts, -1), status.astype(jnp.int32)
+
+
+def _count_ledger(draws: Array, /) -> tuple[Array, Array]:
+    totals = jnp.sum(jnp.maximum(draws, 0), axis=1, dtype=jnp.int64)
+    in_range = totals <= jnp.iinfo(jnp.int32).max
+    ledger = jnp.where(jnp.all(draws >= 0, axis=1) & in_range, totals, -1).astype(
+        jnp.int32
+    )
+    return ledger, jnp.where(
+        jnp.all(in_range), 0, int(OpticalEmissionStatus.COUNT_RANGE_EXCEEDED)
+    ).astype(jnp.int32)
 
 
 class _Photon(StrictModule):
@@ -1159,27 +1185,35 @@ def _emit(
     cherenkov_expected, scintillation_expected, visible = _expected_counts(
         plan, canonical
     )
-    zero_counts = jnp.zeros((parents, slots_per_parent), dtype=jnp.int32)
-    cherenkov_counts = (
-        zero_counts
+    empty = (
+        jnp.zeros((parents, slots_per_parent), dtype=jnp.int64),
+        jnp.zeros((), dtype=jnp.int32),
+    )
+    cherenkov_counts, c_status = (
+        empty
         if plan.cherenkov is None
         else _poisson_counts(
             root, canonical, cherenkov_expected, _CHERENKOV_COUNT_ADDRESS
         )
     )
-    scintillation_counts = (
-        zero_counts
+    scintillation_counts, s_status = (
+        empty
         if plan.scintillation is None
         else _poisson_counts(
             root, canonical, scintillation_expected, _SCINTILLATION_COUNT_ADDRESS
         )
     )
     # Canonical order: parent identity, step slot, process, photon ordinal.
-    flat = jnp.stack((cherenkov_counts, scintillation_counts), axis=-1).reshape(-1)
-    cumulative = jnp.cumsum(flat.astype(jnp.int64))
-    requested = cumulative[-1]
+    c_ledger, c_range = _count_ledger(cherenkov_counts)
+    s_ledger, s_range = _count_ledger(scintillation_counts)
+    sampled = jnp.stack((cherenkov_counts, scintillation_counts), axis=-1).reshape(-1)
+    flat = jnp.maximum(sampled, 0)
+    cumulative = jnp.cumsum(flat)
+    requested = jnp.where(jnp.all(sampled >= 0), cumulative[-1], -1)
     capacity = plan.photon_capacity
-    exhausted = requested.astype(jnp.uint64) > jnp.uint64(_RESERVED_IDENTITY) - first
+    exhausted = (requested >= 0) & (
+        requested.astype(jnp.uint64) > jnp.uint64(_RESERVED_IDENTITY) - first
+    )
     status = (
         jnp.where(requested > capacity, int(OpticalEmissionStatus.CAPACITY_EXHAUSTED), 0)
         | jnp.where(
@@ -1187,6 +1221,10 @@ def _emit(
         )
         | jnp.where(invalid, int(OpticalEmissionStatus.INVALID_STEPS), 0)
         | jnp.where(exhausted, int(OpticalEmissionStatus.IDENTITY_EXHAUSTED), 0)
+        | c_status
+        | s_status
+        | c_range
+        | s_range
     ).astype(jnp.int32)
     slots = jnp.arange(capacity, dtype=jnp.int64)
     entry = jnp.clip(
@@ -1253,9 +1291,9 @@ def _emit(
         jnp.where(accepted, canonical.id_lo[parent], _RESERVED_WORD),
         jnp.where(accepted, step, -1).astype(jnp.int32),
         _unpermute(jnp.sum(cherenkov_expected, axis=1), order),
-        _unpermute(jnp.sum(cherenkov_counts, axis=1, dtype=jnp.int32), order),
+        _unpermute(c_ledger, order),
         _unpermute(jnp.sum(scintillation_expected, axis=1), order),
-        _unpermute(jnp.sum(scintillation_counts, axis=1, dtype=jnp.int32), order),
+        _unpermute(s_ledger, order),
         _unpermute(
             jnp.sum(jnp.where(scintillating, canonical.deposits, 0.0), axis=1), order
         ),

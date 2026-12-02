@@ -24,7 +24,7 @@ def _matrix_structure() -> Any:
     )
 
 
-def test_contraction_scenario_1() -> None:
+def test_tensor_contraction_refresh_preserves_plan_numeric_revision() -> None:
     structure = _matrix_structure()
     plan = tn.plan_contraction(structure, dtype="float64", optimizer="optimal")
     left = jnp.arange(6.0).reshape((2, 3))
@@ -44,6 +44,9 @@ def test_contraction_scenario_1() -> None:
     assert refreshed.numeric_version == prepared.numeric_version + 1
     assert refreshed_result.evidence.replay_id != result.evidence.replay_id
     assert jnp.allclose(refreshed_result.value, ((left + 1.0) @ right).T)
+
+
+def test_tensor_contraction_respects_multi_operand_incidence_and_limits() -> None:
     hyperedge = tn.ContractionStructure(
         tuple(
             tn.ContractionOperand(f"operand-{index}", (tn.ContractionLeg("shared", 2),))
@@ -69,6 +72,9 @@ def test_contraction_scenario_1() -> None:
             dtype="float64",
             resources=tn.ContractionResourcePolicy(maximum_intermediate_elements=1),
         )
+
+
+def test_tensor_contraction_adjoint_matches_dense_action() -> None:
     structure = _matrix_structure()
     narrow = tn.plan_contraction(
         structure,
@@ -105,6 +111,9 @@ def test_contraction_scenario_1() -> None:
             dtype="float32",
             planner=tn.ContractionPlannerPolicy(maximum_planning_seconds=1e-9),
         )
+
+
+def test_tensor_contraction_applies_product_mpo_to_product_state() -> None:
     identity = jnp.eye(2, dtype=jnp.complex128)
     pauli_x = jnp.asarray([[0.0, 1.0], [1.0, 0.0]], dtype=jnp.complex128)
     state = tn.product_mps(jnp.asarray([[1.0, 0.0], [0.0, 1.0]], dtype=jnp.complex128))

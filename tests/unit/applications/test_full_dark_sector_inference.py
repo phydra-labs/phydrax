@@ -45,7 +45,7 @@ def _evaluation(
     )
 
 
-def test_full_dark_sector_inference_scenario_1() -> None:
+def test_fixed_profile_sensitivity_is_audited_against_one_branch() -> None:
     policy = _policy()
     plan = FixedProfileSmoothSensitivityPlan(
         policy,
@@ -64,11 +64,17 @@ def test_full_dark_sector_inference_scenario_1() -> None:
     assert bool(result.successful)
     assert jnp.allclose(result.jvp, derivative)
     assert jnp.allclose(result.finite_difference, derivative, rtol=2.0e-4)
+
+
+def test_discrete_derivative_targets_are_refused() -> None:
     policy = _policy()
 
     for target in ("topology", "provider", "external-artifact"):
         with pytest.raises(ValueError, match="refuses"):
             policy.require_target(target)
+
+
+def test_full_path_score_and_common_random_difference_share_complete_law() -> None:
     policy = _policy()
     plan = FullPathScoreCRNPlan(
         policy,
@@ -101,6 +107,9 @@ def test_full_dark_sector_inference_scenario_1() -> None:
     assert bool(result.successful)
     assert jnp.allclose(result.score_estimate, 1.0)
     assert jnp.allclose(result.common_random_finite_difference, 1.0, rtol=2.0e-4)
+
+
+def test_full_path_product_refuses_incomplete_probability_law() -> None:
     policy = _policy()
     plan = FullPathScoreCRNPlan(
         policy,

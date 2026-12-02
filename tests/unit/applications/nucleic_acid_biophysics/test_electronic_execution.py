@@ -120,7 +120,7 @@ def _density(state: Any) -> Any:
     return state[:, None] * jnp.conj(state[None, :])
 
 
-def test_electronic_execution_scenario_1() -> None:
+def test_coherent_electronic_two_state_population_matches_rabi_oracle() -> None:
     for method in ["lindblad", "cptp"]:
         model = _model(coupling=UNITS.reduced_planck_constant)
         initial = model.basis_state(model.basis_keys[0])
@@ -178,6 +178,9 @@ def test_electronic_execution_scenario_1() -> None:
             electronic_populations(model, result.densities.values), 0.5, atol=2e-10
         )
         assert bool(result.native_result.valid)
+
+
+def test_electronic_jump_execution_matches_monitored_decay() -> None:
     graph = _graph()
     keys = tuple((site,) for site in graph.site_ids)
     bath = ElectronicChannel(
@@ -231,7 +234,7 @@ def test_electronic_execution_scenario_1() -> None:
         )
 
 
-def test_electronic_execution_scenario_2() -> None:
+def test_site_and_parameter_permutations_preserve_mapped_observables() -> None:
     graph = _graph(3)
     keys = tuple((site,) for site in graph.site_ids)
     parameters = _parameters(
@@ -286,6 +289,9 @@ def test_electronic_execution_scenario_2() -> None:
     )
     for result in results:
         assert bool(result.native_result.valid)
+
+
+def test_energy_time_and_rate_units_give_equivalent_physical_execution() -> None:
     graph = _graph()
     keys = tuple((site,) for site in graph.site_ids)
     channels = (ElectronicChannel("bath", "bath", keys[1], keys[0], 0.3, PER_FS),)
@@ -334,6 +340,9 @@ def test_electronic_execution_scenario_2() -> None:
     )
     with pytest.raises(ValueError, match="single-system"):
         replace(source, energy_unit=KILOJOULE_PER_MOLE)
+
+
+def test_electron_hole_tensor_factorization_and_recombination_to_vacuum() -> None:
     graph = _graph()
     keys = tuple((site,) for site in graph.site_ids)
     electron = _model(graph, coupling=UNITS.reduced_planck_constant)
@@ -403,7 +412,7 @@ def test_electronic_execution_scenario_2() -> None:
     assert bool(decayed.native_result.valid)
 
 
-def test_electronic_execution_scenario_3() -> None:
+def test_tensor_baths_preserve_each_carriers_independent_rates() -> None:
     graph = _graph()
     keys = tuple((site,) for site in graph.site_ids)
     electron = _model(
@@ -443,6 +452,9 @@ def test_electronic_execution_scenario_3() -> None:
         atol=1e-10,
     )
     assert bool(result.native_result.valid)
+
+
+def test_host_admission_refuses_missing_support_rights_and_unbounded_models() -> None:
     graph = _graph()
     keys = tuple((site,) for site in graph.site_ids)
     parameters = _parameters(keys)

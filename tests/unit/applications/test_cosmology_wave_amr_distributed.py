@@ -98,7 +98,7 @@ def _prepared(*, cells: int = 8, adaptive: bool = False) -> Any:
     return hierarchy, prepared, prepared.initialize(tuple(values), 1.0)
 
 
-def test_cosmology_wave_amr_distributed_scenario_1() -> None:
+def test_single_part_distributed_entry_is_exact_local_authority() -> None:
     hierarchy, prepared, state = _prepared()
     distributed = prepared.prepare_distributed(
         phx.discretization.BlockAMRPartitionPlan(hierarchy, 1),
@@ -118,6 +118,9 @@ def test_cosmology_wave_amr_distributed_scenario_1() -> None:
         result.state.psi.levels, authority.state.psi.levels, strict=True
     ):
         np.testing.assert_array_equal(actual.values, expected.values)
+
+
+def test_single_part_topology_transition_matches_local_authority_at_wave_node() -> None:
     hierarchy, prepared, state = _prepared(cells=16, adaptive=True)
     values = list(prepared.layout.bind_state(state.psi))
     for level, mask in enumerate(prepared.layout.leaf_mask):
@@ -193,6 +196,11 @@ def test_cosmology_wave_amr_distributed_scenario_1() -> None:
     assert (
         rejected.candidate_distributed_preparation.preparation_id == source.preparation_id
     )
+
+
+def test_two_part_metadata_prepares_exact_composite_and_fillpatch_routes_without_devices() -> (
+    None
+):
     hierarchy, prepared, _ = _prepared()
     distributed = prepared.prepare_distributed(
         phx.discretization.BlockAMRPartitionPlan(hierarchy, 2),
@@ -211,6 +219,9 @@ def test_cosmology_wave_amr_distributed_scenario_1() -> None:
     assert distributed.required_bytes <= distributed.maximum_bytes
     assert distributed.mesh_id is None
     assert "ExecutionGroup mesh" in distributed.reason
+
+
+def test_accepted_boundary_repartition_uses_stable_block_identity_routes() -> None:
     hierarchy, prepared, state = _prepared(cells=16)
     partition = phx.discretization.BlockAMRPartitionPlan(hierarchy, 2)
     source = prepared.prepare_distributed(partition, maximum_bytes=20_000_000)
@@ -272,7 +283,9 @@ def test_resource_preflight_rejects_before_any_route_or_operator_allocation(
     assert rejected.required_bytes > rejected.maximum_bytes
 
 
-def test_cosmology_wave_amr_distributed_scenario_2() -> None:
+def test_checkpoint_contract_binds_every_continuation_array_and_partition_identity() -> (
+    None
+):
     hierarchy, prepared, _ = _prepared()
     distributed = prepared.prepare_distributed(
         phx.discretization.BlockAMRPartitionPlan(hierarchy, 2),
@@ -292,6 +305,9 @@ def test_cosmology_wave_amr_distributed_scenario_2() -> None:
         "['scale_factor']",
         "['accepted_boundary']",
     )
+
+
+def test_topology_successor_route_algebra_is_available_without_two_devices() -> None:
     hierarchy, prepared, state = _prepared(cells=16, adaptive=True)
     proposal = prepared.propose_topology(state)
     assert proposal.successful and proposal.compilation.status.changed
@@ -339,6 +355,9 @@ def test_cosmology_wave_amr_distributed_scenario_2() -> None:
     assert any(owner.common_stable_block_ids)
     assert owner.overlap_capacity >= 1
     assert owner.halo.permutations
+
+
+def test_packed_state_validation_rejects_invalid_physics_and_storage() -> None:
     hierarchy, prepared, state = _prepared()
     distributed = prepared.prepare_distributed(
         phx.discretization.BlockAMRPartitionPlan(hierarchy, 2),

@@ -299,6 +299,59 @@ class MutationProfileBatch(StrictModule, NonTrainableState):
                 "Source rows and boolean mapping inclusion must provide one valid value per profile."
             )
         included = included.astype("bool")
+        self._require_profile_lineage(cases, profiles, vocabularies, indices, source_rows)
+        (
+            self.construct_ids,
+            self.condition_ids,
+            self.replicate_ids,
+            self.preparation_ids,
+            self.batch_ids,
+            self.reagent_ids,
+            self.protocol_ids,
+            self.source_ids,
+            self.case_ids,
+            self.mapping_category_ids,
+        ) = vocabularies
+        self.nucleotide_ids = nucleotide_ids_
+        self.cases = cases
+        self.sources = sources
+        self.mutation = jnp.asarray(mutation_, dtype=jnp.int8)
+        self.observed_mask = jnp.asarray(observed_)
+        self.coverage = jnp.asarray(coverage_, dtype=jnp.int8)
+        (
+            self.construct_index,
+            self.condition_index,
+            self.replicate_index,
+            self.preparation_index,
+            self.batch_index,
+            self.reagent_index,
+            self.protocol_index,
+            self.source_index,
+            self.case_index,
+            self.mapping_category_index,
+        ) = tuple(jnp.asarray(value, dtype=jnp.int32) for value in indices)
+        self.source_row_index = jnp.asarray(source_rows, dtype=jnp.int32)
+        self.mapping_included = jnp.asarray(included)
+        self.batch_fingerprint = canonical_fingerprint(
+            {
+                "kind": "mutation-profile-batch",
+                "nucleotides": nucleotide_ids_,
+                "vocabularies": vocabularies,
+                "cases": [case.case_id for case in cases],
+                "arrays": array_tree_fingerprint(
+                    (mutation_, observed_, coverage_, *indices, source_rows, included)
+                ),
+            }
+        )
+
+    @staticmethod
+    def _require_profile_lineage(
+        cases: tuple[MutationProfileCase, ...],
+        profiles: int,
+        vocabularies: tuple[tuple[str, ...], ...],
+        indices: list[np.ndarray],
+        source_rows: np.ndarray,
+    ) -> None:
         source_coordinates = tuple(
             zip(indices[7].tolist(), source_rows.astype(np.int64).tolist(), strict=True)
         )
@@ -344,49 +397,6 @@ class MutationProfileBatch(StrictModule, NonTrainableState):
                 raise ValueError(
                     "A replicate ID must identify one construct, condition, preparation, batch, reagent, and protocol."
                 )
-        (
-            self.construct_ids,
-            self.condition_ids,
-            self.replicate_ids,
-            self.preparation_ids,
-            self.batch_ids,
-            self.reagent_ids,
-            self.protocol_ids,
-            self.source_ids,
-            self.case_ids,
-            self.mapping_category_ids,
-        ) = vocabularies
-        self.nucleotide_ids = nucleotide_ids_
-        self.cases = cases
-        self.sources = sources
-        self.mutation = jnp.asarray(mutation_, dtype=jnp.int8)
-        self.observed_mask = jnp.asarray(observed_)
-        self.coverage = jnp.asarray(coverage_, dtype=jnp.int8)
-        (
-            self.construct_index,
-            self.condition_index,
-            self.replicate_index,
-            self.preparation_index,
-            self.batch_index,
-            self.reagent_index,
-            self.protocol_index,
-            self.source_index,
-            self.case_index,
-            self.mapping_category_index,
-        ) = tuple(jnp.asarray(value, dtype=jnp.int32) for value in indices)
-        self.source_row_index = jnp.asarray(source_rows, dtype=jnp.int32)
-        self.mapping_included = jnp.asarray(included)
-        self.batch_fingerprint = canonical_fingerprint(
-            {
-                "kind": "mutation-profile-batch",
-                "nucleotides": nucleotide_ids_,
-                "vocabularies": vocabularies,
-                "cases": [case.case_id for case in cases],
-                "arrays": array_tree_fingerprint(
-                    (mutation_, observed_, coverage_, *indices, source_rows, included)
-                ),
-            }
-        )
 
     @property
     def profile_count(self) -> int:

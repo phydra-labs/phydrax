@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import assert_never, Literal, TYPE_CHECKING, TypeAlias
 
 import equinox as eqx
@@ -74,8 +75,6 @@ class PreparedDiscontinuousMassInverse(StrictModule):
         strategy: DiscontinuousMassStrategy = "auto",
         structure_tolerance: float = 1.0e-11,
     ) -> None:
-        from ...integration._rules import reference_rule_data
-
         if not isinstance(discretization, FiniteElementDiscretization):
             raise TypeError("discretization must be FiniteElementDiscretization.")
         selected_strategy = parse(strategy, DiscontinuousMassStrategy, "strategy")
@@ -110,152 +109,27 @@ class PreparedDiscontinuousMassInverse(StrictModule):
             },
         )
         for block_index, block in enumerate(discretization.mesh.blocks):
-            element = discretization.elements[field_index][block_index]
-            dof_map = discretization.dof_maps[field_index]
-            if element.continuity != "discontinuous" or dof_map.association != "cell":
-                raise ValueError(
-                    "Discontinuous mass inversion requires a cell-local L2 field."
-                )
-            rule_data = reference_rule_data(rules[block.name])
-            if rule_data.cell != element.cell_kind:
-                raise ValueError("Mass quadrature must match each FE cell kind.")
-            geometry = discretization.evaluate_block_geometry(
+            prepared = _prepare_mass_block(
+                discretization,
                 field,
+                field_index,
                 block_index,
-                discretization.default_runtime.coordinates,
-                rule_data.points,
-                rule_data.weights,
+                block.name,
+                rules[block.name],
+                selected_strategy,
+                tolerance,
+                properties,
             )
-            basis = geometry.basis_values
-            physical_weights = geometry.physical_weights
-            if basis.ndim == 2:
-                matrices = ein.contract(
-                    "cq,qi,qj->cij",
-                    physical_weights,
-                    basis,
-                    basis,
-                    backend="jax",
-                )
-                basis_host = np.asarray(basis)
-            else:
-                matrices = ein.contract(
-                    "cq,cqi,cqj->cij",
-                    physical_weights,
-                    basis,
-                    basis,
-                    backend="jax",
-                )
-                basis_host = np.asarray(basis[0])
-            matrices_np = np.asarray(matrices)
-            eigenvalues = np.linalg.eigvalsh(matrices_np)
-            minimum = min(minimum, float(np.min(eigenvalues)))
-            condition = max(
-                condition,
-                float(max(np.linalg.cond(matrix) for matrix in matrices_np)),
-            )
-            diagonal = np.stack(tuple(np.diag(matrix) for matrix in matrices_np), axis=0)
-            diagonal_matrices = np.zeros_like(matrices_np)
-            indices = np.arange(diagonal.shape[1])
-            diagonal_matrices[:, indices, indices] = diagonal
-            diagonal_defect = np.max(np.abs(matrices_np - diagonal_matrices)) / max(
-                1.0, float(np.max(np.abs(matrices_np)))
-            )
-            reference_physical = matrices_np[0]
-            trace = np.trace(matrices_np, axis1=-2, axis2=-1)
-            scale_values = trace / trace[0]
-            affine_defect = max(
-                float(
-                    np.max(
-                        np.abs(
-                            matrices_np - scale_values[:, None, None] * reference_physical
-                        )
-                    )
-                )
-                / max(1.0, float(np.max(np.abs(matrices_np)))),
-                0.0,
-            )
-            block_strategy: _BlockMassStrategy
-            if selected_strategy == "auto":
-                block_strategy = (
-                    "diagonal"
-                    if diagonal_defect <= tolerance
-                    else "affine_scaled"
-                    if affine_defect <= tolerance
-                    else "weight_adjusted"
-                )
-            else:
-                block_strategy = selected_strategy
-            if block_strategy == "diagonal" and diagonal_defect > tolerance:
-                raise ValueError("Requested diagonal mass is not diagonal.")
-            if block_strategy == "affine_scaled" and affine_defect > tolerance:
-                raise ValueError(
-                    "Requested affine-scaled mass matrices are not proportional."
-                )
-
-            block_factorizations: tuple[PreparedFactorization, ...]
-            inverse_diagonal = jnp.zeros((0, 0), dtype=matrices.dtype)
-            scales = jnp.asarray(scale_values)
-            weight_adjusted = jnp.zeros((0, 0, 0), dtype=matrices.dtype)
-            match block_strategy:
-                case "diagonal":
-                    inverse_diagonal = 1.0 / jnp.asarray(diagonal)
-                    block_factorizations = ()
-                case "affine_scaled":
-                    factor = _factor_mass_matrix(
-                        jnp.asarray(reference_physical),
-                        properties,
-                        field,
-                        block.name,
-                        "affine-reference",
-                    )
-                    block_factorizations = (factor,)
-                    factor_bytes += reference_physical.nbytes
-                case "weight_adjusted":
-                    reference_weights = np.asarray(rule_data.weights)
-                    reference_mass = ein.contract(
-                        "q,qi,qj->ij",
-                        reference_weights,
-                        basis_host,
-                        basis_host,
-                    )
-                    jacobian = np.asarray(physical_weights) / reference_weights[None, :]
-                    reciprocal_mass = ein.contract(
-                        "cq,qi,qj->cij",
-                        reference_weights[None, :] / jacobian,
-                        basis_host,
-                        basis_host,
-                    )
-                    factor = _factor_mass_matrix(
-                        jnp.asarray(reference_mass),
-                        properties,
-                        field,
-                        block.name,
-                        "weight-adjusted-reference",
-                    )
-                    block_factorizations = (factor,)
-                    weight_adjusted = jnp.asarray(reciprocal_mass)
-                    factor_bytes += reference_mass.nbytes + reciprocal_mass.nbytes
-                case "exact_batched":
-                    block_factorizations = tuple(
-                        _factor_mass_matrix(
-                            matrix,
-                            properties,
-                            field,
-                            block.name,
-                            f"exact-{cell}",
-                        )
-                        for cell, matrix in enumerate(matrices)
-                    )
-                    factor_bytes += matrices_np.nbytes
-                case _:
-                    assert_never(block_strategy)
-            strategies.append(block_strategy)
-            all_routes.append(dof_map.cell_dofs[block_index])
-            all_matrices.append(matrices)
-            all_inverse_diagonals.append(inverse_diagonal)
-            all_scales.append(scales)
-            all_weight_adjusted.append(weight_adjusted)
-            all_factorizations.append(block_factorizations)
+            minimum = min(minimum, prepared.minimum)
+            condition = max(condition, prepared.condition)
+            factor_bytes += prepared.factor_bytes
+            strategies.append(prepared.strategy)
+            all_routes.append(prepared.routes)
+            all_matrices.append(prepared.matrices)
+            all_inverse_diagonals.append(prepared.inverse_diagonal)
+            all_scales.append(prepared.scales)
+            all_weight_adjusted.append(prepared.weight_adjusted)
+            all_factorizations.append(prepared.factorizations)
         if not np.isfinite(minimum) or minimum <= 0.0 or not np.isfinite(condition):
             raise ValueError(
                 "Local discontinuous mass matrices must be positive definite."
@@ -348,6 +222,178 @@ class PreparedDiscontinuousMassInverse(StrictModule):
                 solved_flat.reshape(local.shape), unique_indices=True
             )
         return result
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedMassBlock:
+    strategy: _BlockMassStrategy
+    routes: Array
+    matrices: Array
+    inverse_diagonal: Array
+    scales: Array
+    weight_adjusted: Array
+    factorizations: tuple[PreparedFactorization, ...]
+    minimum: float
+    condition: float
+    factor_bytes: int
+
+
+def _prepare_mass_block(
+    discretization: FiniteElementDiscretization,
+    field: str,
+    field_index: int,
+    block_index: int,
+    block_name: str,
+    rule: ReferenceRule,
+    selected_strategy: DiscontinuousMassStrategy,
+    tolerance: float,
+    properties: OperatorProperties,
+    /,
+) -> _PreparedMassBlock:
+    """Certify local mass structure and prepare its selected inverse action."""
+    from ...integration._rules import reference_rule_data
+
+    element = discretization.elements[field_index][block_index]
+    dof_map = discretization.dof_maps[field_index]
+    if element.continuity != "discontinuous" or dof_map.association != "cell":
+        raise ValueError("Discontinuous mass inversion requires a cell-local L2 field.")
+    rule_data = reference_rule_data(rule)
+    if rule_data.cell != element.cell_kind:
+        raise ValueError("Mass quadrature must match each FE cell kind.")
+    geometry = discretization.evaluate_block_geometry(
+        field,
+        block_index,
+        discretization.default_runtime.coordinates,
+        rule_data.points,
+        rule_data.weights,
+    )
+    basis = geometry.basis_values
+    physical_weights = geometry.physical_weights
+    if basis.ndim == 2:
+        matrices = ein.contract(
+            "cq,qi,qj->cij",
+            physical_weights,
+            basis,
+            basis,
+            backend="jax",
+        )
+        basis_host = np.asarray(basis)
+    else:
+        matrices = ein.contract(
+            "cq,cqi,cqj->cij",
+            physical_weights,
+            basis,
+            basis,
+            backend="jax",
+        )
+        basis_host = np.asarray(basis[0])
+    matrices_np = np.asarray(matrices)
+    eigenvalues = np.linalg.eigvalsh(matrices_np)
+    minimum = float(np.min(eigenvalues))
+    condition = float(max(np.linalg.cond(matrix) for matrix in matrices_np))
+    diagonal = np.stack(tuple(np.diag(matrix) for matrix in matrices_np), axis=0)
+    diagonal_matrices = np.zeros_like(matrices_np)
+    indices = np.arange(diagonal.shape[1])
+    diagonal_matrices[:, indices, indices] = diagonal
+    diagonal_defect = np.max(np.abs(matrices_np - diagonal_matrices)) / max(
+        1.0, float(np.max(np.abs(matrices_np)))
+    )
+    reference_physical = matrices_np[0]
+    trace = np.trace(matrices_np, axis1=-2, axis2=-1)
+    scale_values = trace / trace[0]
+    affine_defect = max(
+        float(
+            np.max(np.abs(matrices_np - scale_values[:, None, None] * reference_physical))
+        )
+        / max(1.0, float(np.max(np.abs(matrices_np)))),
+        0.0,
+    )
+    block_strategy: _BlockMassStrategy
+    if selected_strategy == "auto":
+        block_strategy = (
+            "diagonal"
+            if diagonal_defect <= tolerance
+            else "affine_scaled"
+            if affine_defect <= tolerance
+            else "weight_adjusted"
+        )
+    else:
+        block_strategy = selected_strategy
+    if block_strategy == "diagonal" and diagonal_defect > tolerance:
+        raise ValueError("Requested diagonal mass is not diagonal.")
+    if block_strategy == "affine_scaled" and affine_defect > tolerance:
+        raise ValueError("Requested affine-scaled mass matrices are not proportional.")
+
+    block_factorizations: tuple[PreparedFactorization, ...]
+    inverse_diagonal = jnp.zeros((0, 0), dtype=matrices.dtype)
+    scales = jnp.asarray(scale_values)
+    weight_adjusted = jnp.zeros((0, 0, 0), dtype=matrices.dtype)
+    factor_bytes = 0
+    match block_strategy:
+        case "diagonal":
+            inverse_diagonal = 1.0 / jnp.asarray(diagonal)
+            block_factorizations = ()
+        case "affine_scaled":
+            factor = _factor_mass_matrix(
+                jnp.asarray(reference_physical),
+                properties,
+                field,
+                block_name,
+                "affine-reference",
+            )
+            block_factorizations = (factor,)
+            factor_bytes = reference_physical.nbytes
+        case "weight_adjusted":
+            reference_weights = np.asarray(rule_data.weights)
+            reference_mass = ein.contract(
+                "q,qi,qj->ij",
+                reference_weights,
+                basis_host,
+                basis_host,
+            )
+            jacobian = np.asarray(physical_weights) / reference_weights[None, :]
+            reciprocal_mass = ein.contract(
+                "cq,qi,qj->cij",
+                reference_weights[None, :] / jacobian,
+                basis_host,
+                basis_host,
+            )
+            factor = _factor_mass_matrix(
+                jnp.asarray(reference_mass),
+                properties,
+                field,
+                block_name,
+                "weight-adjusted-reference",
+            )
+            block_factorizations = (factor,)
+            weight_adjusted = jnp.asarray(reciprocal_mass)
+            factor_bytes = reference_mass.nbytes + reciprocal_mass.nbytes
+        case "exact_batched":
+            block_factorizations = tuple(
+                _factor_mass_matrix(
+                    matrix,
+                    properties,
+                    field,
+                    block_name,
+                    f"exact-{cell}",
+                )
+                for cell, matrix in enumerate(matrices)
+            )
+            factor_bytes = matrices_np.nbytes
+        case _:
+            assert_never(block_strategy)
+    return _PreparedMassBlock(
+        block_strategy,
+        dof_map.cell_dofs[block_index],
+        matrices,
+        inverse_diagonal,
+        scales,
+        weight_adjusted,
+        block_factorizations,
+        minimum,
+        condition,
+        factor_bytes,
+    )
 
 
 def _factor_mass_matrix(

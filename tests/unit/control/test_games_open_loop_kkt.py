@@ -184,7 +184,7 @@ def _problem_with_state_layout(
     )
 
 
-def test_games_open_loop_kkt_scenario_1() -> None:
+def test_prepare_rejects_nontrivial_quaternion_geometry_before_game_solve() -> None:
     local_space = phx.linalg.ArraySpace((6,), dtype=jnp.float32)
     state_layout = phx.dynamics.StateLayout(
         (7,),
@@ -209,6 +209,9 @@ def test_games_open_loop_kkt_scenario_1() -> None:
     message = str(error.value)
     assert "trivial=False" in message
     assert "point_size=7, local_size=6, tangent_size=6" in message
+
+
+def test_prepare_rejects_unequal_euclidean_state_spaces_before_game_solve() -> None:
     state_layout = phx.dynamics.StateLayout(
         (2,),
         local_space=phx.linalg.ArraySpace((1,), dtype=jnp.float32),
@@ -231,6 +234,9 @@ def test_games_open_loop_kkt_scenario_1() -> None:
     message = str(error.value)
     assert "trivial=True" in message
     assert "point_size=2, local_size=1, tangent_size=2" in message
+
+
+def test_shared_blocks_are_structurally_rejected_without_common_multiplier() -> None:
     partition = PlayerControlPartition(("left", "right"), (1, 1))
     shared = _trajectory_block(
         lambda trajectory, args: trajectory.final_state[0],
@@ -250,6 +256,9 @@ def test_games_open_loop_kkt_scenario_1() -> None:
             (_zero_terminal, _zero_terminal),
             problem_id="reject-shared",
         )
+
+
+def test_infeasible_private_constraints_return_stable_primal_evidence() -> None:
     partition = PlayerControlPartition(("one",), (1,))
     constraints = OpenLoopGameConstraints(
         partition,
@@ -501,7 +510,7 @@ def test_degenerate_active_constraint_reports_failed_constraint_qualification() 
     np.testing.assert_allclose(result.inequality_multipliers, [0.0], atol=1.0e-8)
 
 
-def test_games_open_loop_kkt_scenario_2() -> None:
+def test_nonfinite_constraint_returns_stable_nonfinite_evidence() -> None:
     partition = PlayerControlPartition(("one",), (1,))
     nonfinite = _path_block(
         lambda time, state, control, args: jnp.asarray(jnp.nan),
@@ -521,6 +530,9 @@ def test_games_open_loop_kkt_scenario_2() -> None:
     assert not result.valid
     assert result.feasibility.status == int(GameFeasibilityStatus.NONFINITE_RESIDUAL)
     assert np.isinf(np.asarray(result.feasibility.maximum_violation))
+
+
+def test_result_makes_no_feedback_or_global_equilibrium_claim() -> None:
     partition = PlayerControlPartition(("one",), (1,))
     problem = _problem(
         partition,

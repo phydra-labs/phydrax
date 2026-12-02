@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import heapq
+from collections.abc import Callable
 from enum import IntEnum, IntFlag
 from math import isfinite
 
@@ -338,6 +339,74 @@ def _validate_stimuli(plan: PurkinjeNetworkPlan, batch: PurkinjeStimulusBatch, /
         raise ValueError("Stimulus batch changed the fixed input capacity.")
 
 
+class _PurkinjeEventTape:
+    """Fixed-capacity host event ledger for one provisional propagation."""
+
+    def __init__(self, capacity: int, prior_last_time: float) -> None:
+        self.event_id = np.full((capacity,), -1, dtype=np.int64)
+        self.kind = np.zeros((capacity,), dtype=np.int32)
+        self.time = np.zeros((capacity,), dtype=np.float64)
+        self.node = np.full((capacity,), -1, dtype=np.int32)
+        self.edge = np.full((capacity,), -1, dtype=np.int32)
+        self.source = np.full((capacity,), -1, dtype=np.int32)
+        self.parent = np.full((capacity,), -1, dtype=np.int64)
+        self.active = np.zeros((capacity,), dtype=np.bool_)
+        self.count = 0
+        self.last_processed = prior_last_time
+
+    def record(
+        self,
+        event_id: int,
+        kind: PurkinjeEventKind,
+        time: float,
+        node: int,
+        edge: int,
+        source: int,
+        parent: int,
+    ) -> None:
+        # The heap loop admits at most one record per pop and checks capacity
+        # before popping, including when a superseded wave is skipped.
+        index = self.count
+        self.event_id[index] = event_id
+        self.kind[index] = int(kind)
+        self.time[index] = time
+        self.node[index] = node
+        self.edge[index] = edge
+        self.source[index] = source
+        self.parent[index] = parent
+        self.active[index] = True
+        self.count += 1
+        self.last_processed = max(self.last_processed, time)
+
+
+def _seed_purkinje_stimuli(
+    push: Callable[[float, int, int, str, tuple[int, ...]], None],
+    active_stimuli: np.ndarray,
+    input_ids: np.ndarray,
+    input_nodes: np.ndarray,
+    input_times: np.ndarray,
+) -> None:
+    for event_id, node, time in zip(
+        input_ids[active_stimuli],
+        input_nodes[active_stimuli],
+        input_times[active_stimuli],
+    ):
+        push(float(time), int(node), int(event_id), "stimulus", ())
+
+
+def _purkinje_adjacency(
+    node_count: int, edge_ids: np.ndarray, incidence: np.ndarray
+) -> list[list[int]]:
+    adjacency: list[list[int]] = [[] for _ in range(node_count)]
+    for edge_index in np.flatnonzero(edge_ids >= 0):
+        left, right = incidence[edge_index]
+        adjacency[int(left)].append(int(edge_index))
+        adjacency[int(right)].append(int(edge_index))
+    for node_edges in adjacency:
+        node_edges.sort(key=lambda edge_index: int(edge_ids[edge_index]))
+    return adjacency
+
+
 def propagate_purkinje(
     plan: PurkinjeNetworkPlan,
     state: PurkinjeNetworkState,
@@ -389,55 +458,10 @@ def propagate_purkinje(
         )
         insertion += 1
 
-    for event_id, node, time in zip(
-        input_ids[active_stimuli],
-        input_nodes[active_stimuli],
-        input_times[active_stimuli],
-    ):
-        push(float(time), int(node), int(event_id), "stimulus", ())
+    _seed_purkinje_stimuli(push, active_stimuli, input_ids, input_nodes, input_times)
+    adjacency = _purkinje_adjacency(node_ids.size, edge_ids, incidence)
 
-    adjacency: list[list[int]] = [[] for _ in range(node_ids.size)]
-    for edge_index in np.flatnonzero(edge_ids >= 0):
-        left, right = incidence[edge_index]
-        adjacency[int(left)].append(int(edge_index))
-        adjacency[int(right)].append(int(edge_index))
-    for node_edges in adjacency:
-        node_edges.sort(key=lambda edge_index: int(edge_ids[edge_index]))
-
-    output_id = np.full((plan.event_capacity,), -1, dtype=np.int64)
-    output_kind = np.zeros((plan.event_capacity,), dtype=np.int32)
-    output_time = np.zeros((plan.event_capacity,), dtype=np.float64)
-    output_node = np.full((plan.event_capacity,), -1, dtype=np.int32)
-    output_edge = np.full((plan.event_capacity,), -1, dtype=np.int32)
-    output_source = np.full((plan.event_capacity,), -1, dtype=np.int32)
-    output_parent = np.full((plan.event_capacity,), -1, dtype=np.int64)
-    output_active = np.zeros((plan.event_capacity,), dtype=np.bool_)
-    output_count = 0
-    last_processed = prior_last_time
-
-    def record(
-        event_id: int,
-        kind: PurkinjeEventKind,
-        time: float,
-        node: int,
-        edge: int,
-        source: int,
-        parent: int,
-    ) -> bool:
-        nonlocal output_count, last_processed
-        if output_count >= plan.event_capacity:
-            return False
-        output_id[output_count] = event_id
-        output_kind[output_count] = int(kind)
-        output_time[output_count] = time
-        output_node[output_count] = node
-        output_edge[output_count] = edge
-        output_source[output_count] = source
-        output_parent[output_count] = parent
-        output_active[output_count] = True
-        output_count += 1
-        last_processed = max(last_processed, time)
-        return True
+    tape = _PurkinjeEventTape(plan.event_capacity, prior_last_time)
 
     def schedule_wave(
         depart_time: float, source: int, edge_index: int, parent: int
@@ -494,73 +518,60 @@ def propagate_purkinje(
             (target, edge_index, source, parent, token),
         )
 
-    overflowed = False
+    def activate(
+        event_id: int,
+        time: float,
+        node: int,
+        edge: int,
+        source: int,
+        parent: int,
+        kind: PurkinjeEventKind,
+    ) -> None:
+        accepted = time + plan.collision_tolerance_ms >= refractory_until[node]
+        if not accepted:
+            tape.record(
+                event_id,
+                PurkinjeEventKind.REFRACTORY_REJECTION,
+                time,
+                node,
+                edge,
+                source,
+                parent,
+            )
+            return
+        latest[node] = time
+        refractory_until[node] = time + refractory_period[node]
+        activation_count[node] += 1
+        tape.record(event_id, kind, time, node, edge, source, parent)
+        for next_edge in adjacency[node]:
+            if next_edge != edge:
+                schedule_wave(time, node, next_edge, event_id)
+
     nonmonotone = bool(np.any(input_times[active_stimuli] < prior_last_time))
-    while queue and output_count < plan.event_capacity:
+    while queue and tape.count < plan.event_capacity:
         time, _, event_id, _, category, payload = heapq.heappop(queue)
         if category == "wave":
             target, edge_index, source, parent, token = payload
             if not active_tokens.get(token, False):
                 continue
             active_tokens[token] = False
-            accepted = time + plan.collision_tolerance_ms >= refractory_until[target]
-            if not accepted:
-                record(
-                    event_id,
-                    PurkinjeEventKind.REFRACTORY_REJECTION,
-                    time,
-                    target,
-                    edge_index,
-                    source,
-                    parent,
-                )
-                continue
-            latest[target] = time
-            refractory_until[target] = time + refractory_period[target]
-            activation_count[target] += 1
-            record(
+            activate(
                 event_id,
-                PurkinjeEventKind.NETWORK_ACTIVATION,
                 time,
                 target,
                 edge_index,
                 source,
                 parent,
+                PurkinjeEventKind.NETWORK_ACTIVATION,
             )
-            for next_edge in adjacency[target]:
-                if next_edge != edge_index:
-                    schedule_wave(time, target, next_edge, event_id)
         elif category == "stimulus":
             node = int(input_nodes[np.flatnonzero(input_ids == event_id)[0]])
-            accepted = time + plan.collision_tolerance_ms >= refractory_until[node]
-            if not accepted:
-                record(
-                    event_id,
-                    PurkinjeEventKind.REFRACTORY_REJECTION,
-                    time,
-                    node,
-                    -1,
-                    node,
-                    -1,
-                )
-                continue
-            latest[node] = time
-            refractory_until[node] = time + refractory_period[node]
-            activation_count[node] += 1
-            record(
-                event_id,
-                PurkinjeEventKind.STIMULUS_ACTIVATION,
-                time,
-                node,
-                -1,
-                node,
-                -1,
+            activate(
+                event_id, time, node, -1, node, -1, PurkinjeEventKind.STIMULUS_ACTIVATION
             )
-            for edge_index in adjacency[node]:
-                schedule_wave(time, node, edge_index, event_id)
         elif category == "blocked":
             target, edge_index, source, parent = payload
-            record(
+            tape.record(
                 event_id,
                 PurkinjeEventKind.EDGE_BLOCK,
                 time,
@@ -571,7 +582,7 @@ def propagate_purkinje(
             )
         else:
             edge_index, source, parent = payload
-            record(
+            tape.record(
                 event_id,
                 PurkinjeEventKind.WAVE_COLLISION,
                 time,
@@ -580,7 +591,30 @@ def propagate_purkinje(
                 source,
                 parent,
             )
-    overflowed = bool(queue)
+    return _finish_purkinje_propagation(
+        plan,
+        state,
+        latest,
+        refractory_until,
+        activation_count,
+        edge_blocked,
+        tape,
+        bool(queue),
+        nonmonotone,
+    )
+
+
+def _finish_purkinje_propagation(
+    plan: PurkinjeNetworkPlan,
+    state: PurkinjeNetworkState,
+    latest: np.ndarray,
+    refractory_until: np.ndarray,
+    activation_count: np.ndarray,
+    edge_blocked: np.ndarray,
+    tape: _PurkinjeEventTape,
+    overflowed: bool,
+    nonmonotone: bool,
+) -> PurkinjePropagationResult:
     finite = bool(
         np.all(
             np.isfinite(latest[np.asarray(plan.node_ids) >= 0])
@@ -596,7 +630,7 @@ def propagate_purkinje(
         jnp.asarray(refractory_until),
         jnp.asarray(activation_count),
         jnp.asarray(edge_blocked),
-        jnp.asarray(last_processed),
+        jnp.asarray(tape.last_processed),
         plan.plan_id,
     )
     status = int(PurkinjePropagationStatus.SUCCESS)
@@ -608,10 +642,10 @@ def propagate_purkinje(
         status |= int(PurkinjePropagationStatus.NONMONOTONE_INPUT)
     successful = status == int(PurkinjePropagationStatus.SUCCESS)
     accepted_state = candidate_state if successful else state
-    active_slice = slice(0, output_count)
-    kinds = output_kind[active_slice]
-    ordered_times = output_time[active_slice]
-    if output_count < 2:
+    active_slice = slice(0, tape.count)
+    kinds = tape.kind[active_slice]
+    ordered_times = tape.time[active_slice]
+    if tape.count < 2:
         event_order_margin = np.inf
     else:
         event_order_margin = float(np.min(np.diff(ordered_times)))
@@ -630,18 +664,18 @@ def propagate_purkinje(
         and branch_count == 0
     )
     events = PurkinjeEventBatch(
-        jnp.asarray(output_id),
-        jnp.asarray(output_kind),
-        jnp.asarray(output_time),
-        jnp.asarray(output_node),
-        jnp.asarray(output_edge),
-        jnp.asarray(output_source),
-        jnp.asarray(output_parent),
-        jnp.asarray(output_active),
+        jnp.asarray(tape.event_id),
+        jnp.asarray(tape.kind),
+        jnp.asarray(tape.time),
+        jnp.asarray(tape.node),
+        jnp.asarray(tape.edge),
+        jnp.asarray(tape.source),
+        jnp.asarray(tape.parent),
+        jnp.asarray(tape.active),
         plan.plan_id,
     )
     evidence = PurkinjePropagationEvidence(
-        jnp.asarray(output_count, dtype=jnp.int32),
+        jnp.asarray(tape.count, dtype=jnp.int32),
         jnp.asarray(
             np.sum(
                 (kinds == int(PurkinjeEventKind.STIMULUS_ACTIVATION))

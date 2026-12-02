@@ -532,7 +532,7 @@ def test_adaptive_balance_law_records_rolls_back_replays_and_checkpoints(
         np.testing.assert_array_equal(loaded, saved)
 
 
-def test_differentiable_hydrodynamics_scenario_1() -> None:
+def test_ou_realization_is_subdivision_consistent_and_antithetic() -> None:
     realization = phx.stochastic.OrnsteinUhlenbeckRealization(
         jr.key(19),
         (3,),
@@ -569,6 +569,9 @@ def test_differentiable_hydrodynamics_scenario_1() -> None:
     assert composite.component("forcing") is antithetic
     assert phx.stochastic.is_stochastic_realization(composite)
     assert composite.independence_labels[0] == composite.independence_labels[1]
+
+
+def test_particle_mesh_deposition_and_kick_drift_kick_are_finite() -> None:
     grid, _, _, runtime = _periodic_euler_runtime((8,))
     gravity = phx.solver.NewtonianSelfGravityPlan(0.1).prepare(
         phx.solver.prepare_balance_law_transport(runtime)
@@ -589,6 +592,9 @@ def test_differentiable_hydrodynamics_scenario_1() -> None:
     assert jnp.all(jnp.isfinite(result.state.position))
     assert jnp.all(jnp.isfinite(result.state.momentum))
     assert result.diagnostics.mass_balance_defect < 1e-10
+
+
+def test_spectral_ou_replays_real_zero_mean_forcing() -> None:
     _, system, _, runtime = _periodic_euler_runtime((4, 4))
     primitive = jnp.zeros((4, 4, 4)).at[..., 0].set(1.0).at[..., -1].set(1.0)
     transport_state = runtime.initialize_state(
@@ -710,7 +716,7 @@ def test_gravity_balance_runtime_preserves_kick_internal_energy_and_checkpoints(
     )
 
 
-def test_differentiable_hydrodynamics_scenario_2() -> None:
+def test_implicit_radiative_cooling_decreases_energy_without_clipping() -> None:
     _, system, _, runtime = _periodic_euler_runtime((4,))
     primitive = jnp.broadcast_to(jnp.asarray([1.0, 0.0, 1.0]), (4, 3))
     transport_state = runtime.initialize_state(
@@ -743,6 +749,9 @@ def test_differentiable_hydrodynamics_scenario_2() -> None:
     assert jnp.all(result.diagnostics.energy_change < 0.0)
     assert result.diagnostics.maximum_residual < 1e-8
     assert jnp.all(system.admissible(result.cell_average.reshape((4, 3))))
+
+
+def test_shared_face_closure_is_conservative_and_equal_state_consistent() -> None:
     grid, system, discretization, _ = _periodic_euler_runtime((8,))
     closure = phx.discretization.ArbitraryNormalFaceClosurePlan(
         lambda system, left, right, baseline, context, args: (
@@ -784,6 +793,9 @@ def test_differentiable_hydrodynamics_scenario_2() -> None:
         0.0,
         atol=1e-12,
     )
+
+
+def test_hlld_and_constrained_transport_preserve_constant_mhd_state() -> None:
     _, system, integrator, full, magnetic_flux = _periodic_mhd_transport()
     hlld = phx.discretization.HLLDFluxPlan().face_flux(system, full, full, 0)
     state = integrator.initialize(full, magnetic_flux, step_size=1e-4)

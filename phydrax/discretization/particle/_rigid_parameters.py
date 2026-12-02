@@ -120,13 +120,12 @@ def _symmetric_eigenvalues(value: np.ndarray, /) -> np.ndarray:
 
 
 def _matrix_condition_numbers(eigenvalues: np.ndarray, /) -> np.ndarray:
-    information = np.finfo(eigenvalues.dtype)
-    lower = np.maximum(np.abs(eigenvalues[:, 0]), information.tiny)
-    upper = np.maximum(np.abs(eigenvalues[:, -1]), lower)
+    magnitudes = np.abs(eigenvalues)
+    lower, upper = np.min(magnitudes, axis=-1), np.max(magnitudes, axis=-1)
     with np.errstate(over="ignore", invalid="ignore"):
-        condition = upper / lower
-    maximum = float(information.max)
-    return np.nan_to_num(condition, nan=maximum, posinf=maximum, neginf=maximum)
+        return np.divide(
+            upper, lower, out=np.full_like(upper, np.inf), where=lower != 0.0
+        )
 
 
 def _finite_norm(value: np.ndarray, axes: tuple[int, ...], /) -> np.ndarray:

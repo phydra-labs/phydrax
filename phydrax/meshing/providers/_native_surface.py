@@ -779,6 +779,240 @@ def _interpolate_chart(
     )
 
 
+def _chart_curve_use_rows(
+    domain: domain_owner.MeshingDomain,
+    patch: int,
+    use: domain_owner.PatchCurveUse,
+    curves: dict[int, tuple[Fraction, ...]],
+    first_endpoint: _ChartUV,
+    last_endpoint: _ChartUV,
+    point_row: Callable[[_ChartUV], int],
+    point_curve_parameters: dict[tuple[int, int], Fraction],
+    point_corners: dict[int, int],
+    /,
+) -> tuple[list[int], list[_ChartUV], tuple[Fraction, ...]]:
+    """Bind each ordinary coedge sample to its exact chart vertex and source parameter."""
+    parameter_values = curves.get(use.curve)
+    if parameter_values is None:
+        raise _failure(
+            "selected source chart references a curve outside its selected surface scope",
+            category=MeshingFailureCategory.INVALID_SOURCE,
+            entity_ids=(int(use.curve),),
+        )
+    traversal_parameters = (
+        parameter_values if use.sense > 0 else tuple(reversed(parameter_values))
+    )
+    rows: list[int] = []
+    uv_values: list[tuple[Fraction, Fraction]] = []
+    interior = iter(
+        _use_chart_points(
+            use,
+            tuple(value for value in traversal_parameters if value not in (0, 1)),
+        )
+    )
+    for parameter in traversal_parameters:
+        if parameter == 0:
+            uv = first_endpoint if use.sense > 0 else last_endpoint
+        elif parameter == 1:
+            uv = last_endpoint if use.sense > 0 else first_endpoint
+        else:
+            uv = next(interior)
+        row = point_row(uv)
+        rows.append(row)
+        uv_values.append(uv)
+        # The end of a closed chart loop is its start point; the
+        # shared row records the start parameter.
+        recorded = (
+            Fraction(0) if parameter == 1 and use.closes_chart_loop() else parameter
+        )
+        previous_parameter = point_curve_parameters.get((row, use.curve))
+        if previous_parameter is not None and previous_parameter != recorded:
+            raise _failure(
+                f"source curve {use.curve} on patch {patch} has conflicting parameters {previous_parameter!r} and {recorded!r} at chart point {uv!r}",
+                category=MeshingFailureCategory.INVALID_SOURCE,
+                entity_ids=(int(use.curve),),
+            )
+        point_curve_parameters[(row, use.curve)] = recorded
+        corner = (
+            domain.curves[use.curve].start
+            if parameter == 0
+            else domain.curves[use.curve].end
+            if parameter == 1
+            else None
+        )
+        if corner is not None:
+            previous = point_corners.get(row)
+            if previous is not None and previous != corner:
+                raise _failure(
+                    "distinct source corners occupy one source-chart trim point",
+                    category=MeshingFailureCategory.INVALID_SOURCE,
+                    entity_ids=(int(corner), int(previous)),
+                )
+            point_corners[row] = corner
+    if len(rows) < 2 or any(first == last for first, last in zip(rows, rows[1:])):
+        raise _failure(
+            "source p-curve discretization contains a collapsed trim interval",
+            category=MeshingFailureCategory.INVALID_SOURCE,
+            entity_ids=(int(use.curve),),
+        )
+    return rows, uv_values, traversal_parameters
+
+
+def _uncrowded_pole_bands(
+    domain: domain_owner.MeshingDomain,
+    patch: int,
+    points: list[_ChartUV],
+    point_corners: dict[int, int],
+    pole_bands: list[tuple[int, int, int, int]],
+    /,
+) -> list[tuple[int, int, int, int]]:
+    """Retain explicit pole fans but leave steep side-spacing transitions to the CDT."""
+    # A graded ring cell whose radial sides carry source-curve samples much
+    # denser than its ring edges is left to the quality triangulation, which
+    # grades away from those samples; explicit ears would fan them to a far
+    # corner. Pole fan cells always stay explicit.
+    fixed_by_free: tuple[dict[Fraction, list[int]], ...] = ({}, {})
+    for row, point in enumerate(points):
+        for axis in range(2):
+            fixed_by_free[axis].setdefault(point[axis], []).append(row)
+
+    def side_rows(first: int, last: int, /) -> list[int]:
+        start, stop = points[first], points[last]
+        axis = 0 if start[0] == stop[0] else 1
+        low, high = sorted((start[1 - axis], stop[1 - axis]))
+        return sorted(
+            (
+                row
+                for row in fixed_by_free[axis][start[axis]]
+                if low <= points[row][1 - axis] <= high
+            ),
+            key=lambda row: points[row][1 - axis],
+        )
+
+    sides = {
+        band: (side_rows(band[0], band[2]), side_rows(band[1], band[3]))
+        for band in pole_bands
+        if band[0] not in point_corners
+    }
+    crowded = {
+        band: rows for band, rows in sides.items() if len(rows[0]) + len(rows[1]) > 4
+    }
+    if crowded:
+        used = sorted(
+            {row for band, rows in crowded.items() for row in (*band, *rows[0], *rows[1])}
+        )
+        physical = dict(
+            zip(
+                used,
+                np.asarray(
+                    domain.evaluate(
+                        np.full((len(used),), patch, dtype=np.int64),
+                        np.asarray(
+                            [[float(value) for value in points[row]] for row in used],
+                            dtype=np.float64,
+                        ),
+                    ),
+                    dtype=np.float64,
+                ),
+                strict=True,
+            )
+        )
+
+        def length(first: int, last: int, /) -> float:
+            return float(binary64_norm(physical[first] - physical[last]))
+
+        def explicit(band: tuple[int, int, int, int], /) -> bool:
+            spacing = min(
+                length(first, last)
+                for side in crowded[band]
+                for first, last in zip(side[:-1], side[1:], strict=True)
+            )
+            ring = max(length(band[0], band[1]), length(band[2], band[3]))
+            return _POLE_SIDE_DENSITY * spacing >= ring
+
+        pole_bands = [
+            band for band in pole_bands if band not in crowded or explicit(band)
+        ]
+    return pole_bands
+
+
+def _chart_pole_use_rows(
+    use: domain_owner.PatchPoleUse,
+    samples: tuple[_PoleChartSample, ...],
+    first_endpoint: _ChartUV,
+    last_endpoint: _ChartUV,
+    point_row: Callable[[_ChartUV], int],
+    point_corners: dict[int, int],
+    pole_deviation_bound: float,
+    /,
+) -> tuple[list[int], list[int], float]:
+    """Commit pole endpoints to the original corner and retain the actual ring rows."""
+    rows = []
+    ring_rows = []
+    for sample in samples:
+        if sample.parameter == 0:
+            uv = first_endpoint
+        elif sample.parameter == 1:
+            uv = last_endpoint
+        else:
+            uv = sample.chart_point
+        row = point_row(uv)
+        ring_row = point_row(sample.ring_point)
+        rows.append(row)
+        ring_rows.append(ring_row)
+        previous = point_corners.get(row)
+        if previous is not None and previous != use.corner:
+            raise _failure(
+                "collapsed pole point conflicts with another source corner",
+                category=MeshingFailureCategory.INVALID_SOURCE,
+                entity_ids=(int(use.corner), int(previous)),
+            )
+        point_corners[row] = use.corner
+        pole_deviation_bound = max(pole_deviation_bound, sample.cap_bound)
+    return rows, ring_rows, pole_deviation_bound
+
+
+def _admit_internal_chart_edges(
+    patch: int,
+    points: list[_ChartUV],
+    point_curve_parameters: dict[tuple[int, int], Fraction],
+    internal_segments: list[tuple[int, int, tuple[int, int, int]]],
+    segments: list[tuple[int, int]],
+    segment_curves: list[int],
+    segment_parameters: list[tuple[Fraction, Fraction]],
+    segment_occurrences: list[tuple[int, int, int]],
+    segment_chart_endpoints: list[tuple[_ChartUV, _ChartUV]],
+    segment_pole_corners: list[int | None],
+    /,
+) -> None:
+    """Admit nonconflicting synthetic chart edges then reject any collapsed constraint."""
+    constrained_pairs = {_edge_key(first, last) for first, last in segments}
+    curves_by_point: dict[int, set[int]] = {}
+    for row, curve in point_curve_parameters:
+        curves_by_point.setdefault(row, set()).add(curve)
+    for first, last, occurrence in internal_segments:
+        edge = _edge_key(first, last)
+        if edge in constrained_pairs or curves_by_point.get(
+            first, set()
+        ) & curves_by_point.get(last, set()):
+            continue
+        constrained_pairs.add(edge)
+        segments.append((first, last))
+        segment_curves.append(-2)
+        segment_parameters.append((Fraction(0), Fraction(1)))
+        segment_occurrences.append(occurrence)
+        segment_chart_endpoints.append((points[first], points[last]))
+        segment_pole_corners.append(None)
+
+    for segment, curve in zip(segments, segment_curves, strict=True):
+        if segment[0] == segment[1]:
+            raise _failure(
+                "source trim constraints contain a zero-length chart edge",
+                category=MeshingFailureCategory.INVALID_SOURCE,
+                entity_ids=(int(curve),) if curve >= 0 else (int(patch),),
+            )
+
+
 def _chart_inputs(
     domain: domain_owner.MeshingDomain,
     patch: int,
@@ -846,77 +1080,17 @@ def _chart_inputs(
         for use_index, use in enumerate(loop):
             first_endpoint, last_endpoint = rooted_endpoints[loop_index][use_index]
             if isinstance(use, domain_owner.PatchCurveUse):
-                parameter_values = curves.get(use.curve)
-                if parameter_values is None:
-                    raise _failure(
-                        "selected source chart references a curve outside its selected surface scope",
-                        category=MeshingFailureCategory.INVALID_SOURCE,
-                        entity_ids=(int(use.curve),),
-                    )
-                traversal_parameters = (
-                    parameter_values
-                    if use.sense > 0
-                    else tuple(reversed(parameter_values))
+                rows, uv_values, traversal_parameters = _chart_curve_use_rows(
+                    domain,
+                    patch,
+                    use,
+                    curves,
+                    first_endpoint,
+                    last_endpoint,
+                    point_row,
+                    point_curve_parameters,
+                    point_corners,
                 )
-                rows: list[int] = []
-                uv_values: list[tuple[Fraction, Fraction]] = []
-                interior = iter(
-                    _use_chart_points(
-                        use,
-                        tuple(
-                            value for value in traversal_parameters if value not in (0, 1)
-                        ),
-                    )
-                )
-                for parameter in traversal_parameters:
-                    if parameter == 0:
-                        uv = first_endpoint if use.sense > 0 else last_endpoint
-                    elif parameter == 1:
-                        uv = last_endpoint if use.sense > 0 else first_endpoint
-                    else:
-                        uv = next(interior)
-                    row = point_row(uv)
-                    rows.append(row)
-                    uv_values.append(uv)
-                    # The end of a closed chart loop is its start point; the
-                    # shared row records the start parameter.
-                    recorded = (
-                        Fraction(0)
-                        if parameter == 1 and use.closes_chart_loop()
-                        else parameter
-                    )
-                    previous_parameter = point_curve_parameters.get((row, use.curve))
-                    if previous_parameter is not None and previous_parameter != recorded:
-                        raise _failure(
-                            f"source curve {use.curve} on patch {patch} has conflicting parameters {previous_parameter!r} and {recorded!r} at chart point {uv!r}",
-                            category=MeshingFailureCategory.INVALID_SOURCE,
-                            entity_ids=(int(use.curve),),
-                        )
-                    point_curve_parameters[(row, use.curve)] = recorded
-                    corner = (
-                        domain.curves[use.curve].start
-                        if parameter == 0
-                        else domain.curves[use.curve].end
-                        if parameter == 1
-                        else None
-                    )
-                    if corner is not None:
-                        previous = point_corners.get(row)
-                        if previous is not None and previous != corner:
-                            raise _failure(
-                                "distinct source corners occupy one source-chart trim point",
-                                category=MeshingFailureCategory.INVALID_SOURCE,
-                                entity_ids=(int(corner), int(previous)),
-                            )
-                        point_corners[row] = corner
-                if len(rows) < 2 or any(
-                    first == last for first, last in zip(rows, rows[1:])
-                ):
-                    raise _failure(
-                        "source p-curve discretization contains a collapsed trim interval",
-                        category=MeshingFailureCategory.INVALID_SOURCE,
-                        entity_ids=(int(use.curve),),
-                    )
                 traversed.extend(rows[:-1])
                 for (
                     first_row,
@@ -952,28 +1126,15 @@ def _chart_inputs(
                     entity_ids=(int(patch),),
                 )
             samples = pole_chart.samples
-            rows = []
-            ring_rows = []
-            for sample in samples:
-                if sample.parameter == 0:
-                    uv = first_endpoint
-                elif sample.parameter == 1:
-                    uv = last_endpoint
-                else:
-                    uv = sample.chart_point
-                row = point_row(uv)
-                ring_row = point_row(sample.ring_point)
-                rows.append(row)
-                ring_rows.append(ring_row)
-                previous = point_corners.get(row)
-                if previous is not None and previous != use.corner:
-                    raise _failure(
-                        "collapsed pole point conflicts with another source corner",
-                        category=MeshingFailureCategory.INVALID_SOURCE,
-                        entity_ids=(int(use.corner), int(previous)),
-                    )
-                point_corners[row] = use.corner
-                pole_deviation_bound = max(pole_deviation_bound, sample.cap_bound)
+            rows, ring_rows, pole_deviation_bound = _chart_pole_use_rows(
+                use,
+                samples,
+                first_endpoint,
+                last_endpoint,
+                point_row,
+                point_corners,
+                pole_deviation_bound,
+            )
             traversed.extend(rows[:-1])
             occurrence = (patch, loop_index, use_index)
             for index, (first_sample, last_sample) in enumerate(
@@ -1024,97 +1185,19 @@ def _chart_inputs(
                 entity_ids=(int(patch),),
             )
         loop_rows.append(tuple(traversed))
-    # A graded ring cell whose radial sides carry source-curve samples much
-    # denser than its ring edges is left to the quality triangulation, which
-    # grades away from those samples; explicit ears would fan them to a far
-    # corner. Pole fan cells always stay explicit.
-    fixed_by_free: tuple[dict[Fraction, list[int]], ...] = ({}, {})
-    for row, point in enumerate(points):
-        for axis in range(2):
-            fixed_by_free[axis].setdefault(point[axis], []).append(row)
-
-    def side_rows(first: int, last: int, /) -> list[int]:
-        start, stop = points[first], points[last]
-        axis = 0 if start[0] == stop[0] else 1
-        low, high = sorted((start[1 - axis], stop[1 - axis]))
-        return sorted(
-            (
-                row
-                for row in fixed_by_free[axis][start[axis]]
-                if low <= points[row][1 - axis] <= high
-            ),
-            key=lambda row: points[row][1 - axis],
-        )
-
-    sides = {
-        band: (side_rows(band[0], band[2]), side_rows(band[1], band[3]))
-        for band in pole_bands
-        if band[0] not in point_corners
-    }
-    crowded = {
-        band: rows for band, rows in sides.items() if len(rows[0]) + len(rows[1]) > 4
-    }
-    if crowded:
-        used = sorted(
-            {row for band, rows in crowded.items() for row in (*band, *rows[0], *rows[1])}
-        )
-        physical = dict(
-            zip(
-                used,
-                np.asarray(
-                    domain.evaluate(
-                        np.full((len(used),), patch, dtype=np.int64),
-                        np.asarray(
-                            [[float(value) for value in points[row]] for row in used],
-                            dtype=np.float64,
-                        ),
-                    ),
-                    dtype=np.float64,
-                ),
-                strict=True,
-            )
-        )
-
-        def length(first: int, last: int, /) -> float:
-            return float(binary64_norm(physical[first] - physical[last]))
-
-        def explicit(band: tuple[int, int, int, int], /) -> bool:
-            spacing = min(
-                length(first, last)
-                for side in crowded[band]
-                for first, last in zip(side[:-1], side[1:], strict=True)
-            )
-            ring = max(length(band[0], band[1]), length(band[2], band[3]))
-            return _POLE_SIDE_DENSITY * spacing >= ring
-
-        pole_bands = [
-            band for band in pole_bands if band not in crowded or explicit(band)
-        ]
-    constrained_pairs = {_edge_key(first, last) for first, last in segments}
-    curves_by_point: dict[int, set[int]] = {}
-    for row, curve in point_curve_parameters:
-        curves_by_point.setdefault(row, set()).add(curve)
-    for first, last, occurrence in internal_segments:
-        edge = _edge_key(first, last)
-        if edge in constrained_pairs or curves_by_point.get(
-            first, set()
-        ) & curves_by_point.get(last, set()):
-            continue
-        constrained_pairs.add(edge)
-        segments.append((first, last))
-        segment_curves.append(-2)
-        segment_parameters.append((Fraction(0), Fraction(1)))
-        segment_occurrences.append(occurrence)
-        segment_chart_endpoints.append((points[first], points[last]))
-        segment_pole_corners.append(None)
-
-    for segment, curve in zip(segments, segment_curves, strict=True):
-        if segment[0] == segment[1]:
-            raise _failure(
-                "source trim constraints contain a zero-length chart edge",
-                category=MeshingFailureCategory.INVALID_SOURCE,
-                entity_ids=(int(curve),) if curve >= 0 else (int(patch),),
-            )
+    pole_bands = _uncrowded_pole_bands(domain, patch, points, point_corners, pole_bands)
+    _admit_internal_chart_edges(
+        patch,
+        points,
+        point_curve_parameters,
+        internal_segments,
+        segments,
+        segment_curves,
+        segment_parameters,
+        segment_occurrences,
+        segment_chart_endpoints,
+        segment_pole_corners,
+    )
     loop_coordinates = tuple(tuple(points[index] for index in loop) for loop in loop_rows)
     return (
         points,
@@ -1529,58 +1612,16 @@ def _chart_cdt_scale(
     return math.ldexp(1.0, exponent)
 
 
-def _make_chart_mesh(
+def _run_native_chart_cdt(
     domain: domain_owner.MeshingDomain,
     patch: int,
-    parameters_by_curve: dict[int, set[Fraction]],
-    pole_charts: _PoleCharts,
+    point_array: np.ndarray,
+    segments: np.ndarray,
+    holes: np.ndarray | None,
     minimum_angle: float,
     /,
-) -> _ChartMesh:
-    values = {
-        curve: tuple(sorted(parameters))
-        for curve, parameters in parameters_by_curve.items()
-    }
-    (
-        input_points,
-        segments,
-        loops,
-        segment_curves,
-        segment_parameters,
-        input_curve_parameters,
-        input_corners,
-        segment_occurrences,
-        segment_chart_endpoints,
-        segment_pole_corners,
-        pole_deviation_bound,
-        pole_bands,
-    ) = _chart_inputs(domain, patch, values, pole_charts)
-    point_array = np.asarray(
-        [[float(component) for component in point] for point in input_points],
-        dtype=np.float64,
-    )
-    # Pole bands are thin chart strips whose physical image is a cap of the
-    # pole; chart-space quality refinement would split them into slivers of
-    # vanishing physical size. They are holes of the quality triangulation and
-    # receive explicit pole fans below.
-    hole_points = (
-        *(domain_boundary_owner._hole_seed(loop) for loop in loops[1:]),
-        *(
-            (
-                sum((input_points[row][0] for row in band), Fraction(0)) / 4,
-                sum((input_points[row][1] for row in band), Fraction(0)) / 4,
-            )
-            for band in pole_bands
-        ),
-    )
-    holes = (
-        None
-        if not hole_points
-        else np.asarray(
-            [[float(component) for component in point] for point in hole_points],
-            dtype=np.float64,
-        )
-    )
+) -> tuple[ConstrainedDelaunayTriangulation, np.ndarray]:
+    """Apply conditioning only when its input and output round trips remain exact."""
     scale = _chart_cdt_scale(domain, patch, point_array)
     scale_vector = np.asarray((scale, 1.0), dtype=np.float64)
     scaled_points = point_array * scale_vector
@@ -1631,33 +1672,28 @@ def _make_chart_mesh(
         scale_vector = np.ones(2, dtype=np.float64)
         scaled_points = point_array
         scaled_holes = holes
-    if triangle_points.shape[0] < len(input_points) or not np.array_equal(
-        triangle_points[: len(input_points)], point_array
-    ):
-        raise _failure(
-            "native CDT changed an authored trim chart point before construction",
-            category=MeshingFailureCategory.INVALID_SOURCE,
-            entity_ids=(int(patch),),
-        )
-    canonical_proposals = _shared_affine_seam_proposals(
-        domain,
-        patch,
-        triangulation,
-        triangle_points,
-        point_array,
-        segments,
-        segment_curves,
-        segment_parameters,
-        segment_occurrences,
-    )
-    source_parameters = _source_curve_parameters(
-        triangulation,
-        input_curve_parameters,
-        segments,
-        segment_curves,
-        segment_parameters,
-        canonical_proposals=canonical_proposals,
-    )
+    return triangulation, triangle_points
+
+
+def _replay_native_chart_vertices(
+    patch: int,
+    triangulation: ConstrainedDelaunayTriangulation,
+    triangle_points: np.ndarray,
+    input_points: list[_ChartUV],
+    input_corners: dict[int, int],
+    input_curve_parameters: dict[tuple[int, int], Fraction],
+    segments: np.ndarray,
+    segment_curves: tuple[int, ...],
+    segment_parameters: tuple[tuple[Fraction, Fraction], ...],
+    segment_occurrences: tuple[tuple[int, int, int], ...],
+    segment_chart_endpoints: tuple[tuple[_ChartUV, _ChartUV], ...],
+    segment_pole_corners: tuple[int | None, ...],
+    source_parameters: dict[tuple[int, int], Fraction],
+    /,
+) -> tuple[
+    list[_ChartUV], dict[int, int], list[_SourceSplitProposal], set[tuple[int, int]]
+]:
+    """Reconstruct generated vertices and publish only immediate rooted split proposals."""
     chart_points = list(input_points)
     corner_rows = dict(input_corners)
     constraint_sources = np.asarray(triangulation.constraint_sources, dtype=np.int64)
@@ -1742,6 +1778,27 @@ def _make_chart_mesh(
         chart_points.append(_interpolate_chart(start_uv, stop_uv, fraction))
     if len(chart_points) != triangle_points.shape[0]:
         raise RuntimeError("Native surface chart point ancestry lost an output vertex.")
+    return chart_points, corner_rows, split_proposals, native_proposal_rows
+
+
+def _prove_native_chart_partition(
+    domain: domain_owner.MeshingDomain,
+    patch: int,
+    triangulation: ConstrainedDelaunayTriangulation,
+    chart_points: list[_ChartUV],
+    segments: np.ndarray,
+    loops: tuple[tuple[_ChartUV, ...], ...],
+    pole_bands: tuple[tuple[int, int, int, int], ...],
+    segment_curves: tuple[int, ...],
+    segment_parameters: tuple[tuple[Fraction, Fraction], ...],
+    segment_occurrences: tuple[tuple[int, int, int], ...],
+    source_parameters: dict[tuple[int, int], Fraction],
+    /,
+) -> tuple[
+    np.ndarray,
+    dict[tuple[int, int], tuple[int, tuple[int, int, int], Fraction, Fraction]],
+]:
+    """Require positive exact trim partition and complete rooted boundary incidence."""
     triangles = np.asarray(triangulation.triangles, dtype=np.int64)
     if triangles.ndim != 2 or triangles.shape[1] != 3 or triangles.size == 0:
         raise _failure(
@@ -1842,6 +1899,121 @@ def _make_chart_mesh(
             category=MeshingFailureCategory.INVALID_SOURCE,
             entity_ids=tuple(sorted(set(range(len(segment_curves))) - source_segments)),
         )
+    return triangles, boundary_edges
+
+
+def _make_chart_mesh(
+    domain: domain_owner.MeshingDomain,
+    patch: int,
+    parameters_by_curve: dict[int, set[Fraction]],
+    pole_charts: _PoleCharts,
+    minimum_angle: float,
+    /,
+) -> _ChartMesh:
+    values = {
+        curve: tuple(sorted(parameters))
+        for curve, parameters in parameters_by_curve.items()
+    }
+    (
+        input_points,
+        segments,
+        loops,
+        segment_curves,
+        segment_parameters,
+        input_curve_parameters,
+        input_corners,
+        segment_occurrences,
+        segment_chart_endpoints,
+        segment_pole_corners,
+        pole_deviation_bound,
+        pole_bands,
+    ) = _chart_inputs(domain, patch, values, pole_charts)
+    point_array = np.asarray(
+        [[float(component) for component in point] for point in input_points],
+        dtype=np.float64,
+    )
+    # Pole bands are thin chart strips whose physical image is a cap of the
+    # pole; chart-space quality refinement would split them into slivers of
+    # vanishing physical size. They are holes of the quality triangulation and
+    # receive explicit pole fans below.
+    hole_points = (
+        *(domain_boundary_owner._hole_seed(loop) for loop in loops[1:]),
+        *(
+            (
+                sum((input_points[row][0] for row in band), Fraction(0)) / 4,
+                sum((input_points[row][1] for row in band), Fraction(0)) / 4,
+            )
+            for band in pole_bands
+        ),
+    )
+    holes = (
+        None
+        if not hole_points
+        else np.asarray(
+            [[float(component) for component in point] for point in hole_points],
+            dtype=np.float64,
+        )
+    )
+    triangulation, triangle_points = _run_native_chart_cdt(
+        domain, patch, point_array, segments, holes, minimum_angle
+    )
+    if triangle_points.shape[0] < len(input_points) or not np.array_equal(
+        triangle_points[: len(input_points)], point_array
+    ):
+        raise _failure(
+            "native CDT changed an authored trim chart point before construction",
+            category=MeshingFailureCategory.INVALID_SOURCE,
+            entity_ids=(int(patch),),
+        )
+    canonical_proposals = _shared_affine_seam_proposals(
+        domain,
+        patch,
+        triangulation,
+        triangle_points,
+        point_array,
+        segments,
+        segment_curves,
+        segment_parameters,
+        segment_occurrences,
+    )
+    source_parameters = _source_curve_parameters(
+        triangulation,
+        input_curve_parameters,
+        segments,
+        segment_curves,
+        segment_parameters,
+        canonical_proposals=canonical_proposals,
+    )
+    chart_points, corner_rows, split_proposals, native_proposal_rows = (
+        _replay_native_chart_vertices(
+            patch,
+            triangulation,
+            triangle_points,
+            input_points,
+            input_corners,
+            input_curve_parameters,
+            segments,
+            segment_curves,
+            segment_parameters,
+            segment_occurrences,
+            segment_chart_endpoints,
+            segment_pole_corners,
+            source_parameters,
+        )
+    )
+    triangles, boundary_edges = _prove_native_chart_partition(
+        domain,
+        patch,
+        triangulation,
+        chart_points,
+        segments,
+        loops,
+        pole_bands,
+        segment_curves,
+        segment_parameters,
+        segment_occurrences,
+        source_parameters,
+    )
     triangles_list: list[tuple[int, int, int]] = []
     for row in triangles.tolist():
         corners = tuple(corner_rows.get(int(vertex)) for vertex in row)
@@ -3950,6 +4122,460 @@ def _pole_ring_stops(
     return tuple(sorted(stops.items()))
 
 
+def _pole_direction(
+    domain: domain_owner.MeshingDomain,
+    patch: int,
+    loop_index: int,
+    use_index: int,
+    use: domain_owner.PatchPoleUse,
+    endpoints: tuple[_ChartUV, _ChartUV],
+    parameter_domain: tuple[tuple[float, float], tuple[float, float]] | None,
+    preparation: domain_owner.SourcePreparation,
+    /,
+) -> tuple[int, float, np.ndarray, Fraction, _ChartUV, float]:
+    """Admit the collapsed source direction and locate its authored regular interior."""
+    pcurve_bounds = preparation.curve_box(
+        use.pcurve, min(use.first, use.last), max(use.first, use.last)
+    )
+    if (
+        pcurve_bounds.shape != (2, 2)
+        or np.any(~np.isfinite(pcurve_bounds))
+        or np.any(pcurve_bounds[0] > pcurve_bounds[1])
+    ):
+        raise _failure(
+            "collapsed pole p-curve has no finite ordered chart enclosure",
+            category=MeshingFailureCategory.INVALID_SOURCE,
+            entity_ids=(int(patch),),
+        )
+    rooted_pole = (
+        domain.brep_authority is not None
+        and domain_boundary_owner._is_rooted_pole_line(use)
+    )
+    extents = pcurve_bounds[1] - pcurve_bounds[0]
+    fixed_axis = 1 if rooted_pole else int(np.argmin(extents))
+    chart_scale = max(float(np.max(extents)), 1.0)
+    if extents[1 - fixed_axis] <= 128.0 * np.finfo(np.float64).eps * chart_scale:
+        raise _failure(
+            "collapsed pole p-curve must traverse a positive chart interval",
+            category=MeshingFailureCategory.INVALID_SOURCE,
+            entity_ids=(int(patch),),
+        )
+    if (
+        extents[fixed_axis] > 128.0 * np.finfo(np.float64).eps * chart_scale
+        and not rooted_pole
+    ):
+        raise _failure(
+            "collapsed pole p-curve must follow one singular chart coordinate",
+            category=MeshingFailureCategory.UNSUPPORTED_COMBINATION,
+            entity_ids=(int(patch),),
+        )
+    # This is only the reference ring coordinate; the true pole's
+    # root enclosure remains in every physical cap bound.
+    pole_fixed = float(endpoints[0][fixed_axis])
+    pole_point = np.asarray(domain.corner_points[use.corner], dtype=np.float64)
+    pole_lower, pole_upper = domain.source_corner_point_bounds(use.corner)
+    pole_gap = fraction_sqrt_interval(
+        sum(
+            (
+                max(
+                    abs(pole_lower[axis] - Fraction.from_float(float(pole_point[axis]))),
+                    abs(pole_upper[axis] - Fraction.from_float(float(pole_point[axis]))),
+                )
+                ** 2
+                for axis in range(3)
+            ),
+            Fraction(0),
+        )
+    )[1]
+    midpoint = _use_chart_point(use, Fraction(1, 2))
+    candidate_values = []
+    if parameter_domain is not None:
+        candidate_values.extend(
+            (
+                float(parameter_domain[0][fixed_axis]),
+                float(parameter_domain[1][fixed_axis]),
+            )
+        )
+    for other_loop_index, other_loop in enumerate(domain.patches[patch].loops):
+        for other_use_index, other_use in enumerate(other_loop):
+            if other_loop_index == loop_index and other_use_index == use_index:
+                continue
+            candidate_values.extend(
+                float(point[fixed_axis]) for point in _canonical_use_endpoints(other_use)
+            )
+    candidate_fixed = tuple(
+        value for value in dict.fromkeys(candidate_values) if value != pole_fixed
+    )
+    if not candidate_fixed:
+        raise _failure(
+            "collapsed pole chart has no authored regular interior coordinate",
+            category=MeshingFailureCategory.UNSUPPORTED_COMBINATION,
+            entity_ids=(int(patch),),
+        )
+    candidate_distances = []
+    for value in candidate_fixed:
+        chart = [float(midpoint[0]), float(midpoint[1])]
+        chart[fixed_axis] = value
+        physical = domain.evaluate(
+            np.asarray((patch,), dtype=np.int64),
+            np.asarray((chart,), dtype=np.float64),
+        )[0]
+        candidate_distances.append(
+            float(binary64_norm(np.asarray(physical) - pole_point))
+        )
+    inside_fixed = candidate_fixed[int(np.argmax(candidate_distances))]
+    if inside_fixed == pole_fixed or not math.isfinite(inside_fixed):
+        raise _failure(
+            "collapsed pole chart has no regular interior direction",
+            category=MeshingFailureCategory.INVALID_SOURCE,
+            entity_ids=(int(patch),),
+        )
+    return fixed_axis, pole_fixed, pole_point, pole_gap, midpoint, inside_fixed
+
+
+def _select_pole_ring(
+    patch: int,
+    cap_limit: float,
+    ring_distance_limit: float,
+    pointwise_ring_distance: Callable[[Fraction], tuple[float, float]],
+    /,
+) -> tuple[Fraction, float]:
+    """Choose a representable regular ring inside the cap fidelity radius."""
+    lower_alpha = Fraction(0)
+    upper_alpha = Fraction(1)
+    ring_fixed, lower_distance = pointwise_ring_distance(lower_alpha)
+    if lower_distance > cap_limit:
+        raise _failure(
+            "source pole does not coincide with its authored corner",
+            category=MeshingFailureCategory.INVALID_SOURCE,
+            entity_ids=(int(patch),),
+        )
+    upper_ring, upper_distance = pointwise_ring_distance(upper_alpha)
+    if upper_distance <= ring_distance_limit:
+        lower_alpha, ring_fixed = upper_alpha, upper_ring
+    else:
+        while True:
+            midpoint_alpha = (lower_alpha + upper_alpha) / 2
+            if midpoint_alpha in (lower_alpha, upper_alpha) or float(midpoint_alpha) in (
+                float(lower_alpha),
+                float(upper_alpha),
+            ):
+                break
+            candidate_ring, candidate_distance = pointwise_ring_distance(midpoint_alpha)
+            if candidate_distance <= ring_distance_limit:
+                lower_alpha = midpoint_alpha
+                ring_fixed = candidate_ring
+            else:
+                upper_alpha = midpoint_alpha
+    if lower_alpha == 0:
+        raise _failure(
+            "collapsed pole chart has no representable regular ring within the requested fidelity",
+            category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
+            entity_ids=(int(patch),),
+        )
+    return lower_alpha, ring_fixed
+
+
+def _pole_ring_intervals(
+    domain: domain_owner.MeshingDomain,
+    patch: int,
+    initial: set[Fraction],
+    chart_point: Callable[[Fraction], _ChartUV],
+    ring_chart_point: Callable[[Fraction], _ChartUV],
+    preparation: domain_owner.SourcePreparation,
+    edge_limit: float,
+    fidelity_tolerance: float | None,
+    maximum_normal_deviation: float | None,
+    cap_limit: float,
+    cap_bound_for: Callable[[Fraction, Fraction], float],
+    /,
+) -> tuple[list[Fraction], dict[tuple[Fraction, Fraction], float]]:
+    """Certify and subdivide cap intervals without increasing the pole fan degree."""
+    accepted_bounds: dict[tuple[Fraction, Fraction], float] = {}
+    expanded = set(initial)
+    ordered = sorted(initial)
+    for first, last in zip(ordered[:-1], ordered[1:], strict=True):
+        intervals = [(first, last)]
+        while intervals:
+            interval_first, interval_last = intervals.pop()
+            ring_first = ring_chart_point(interval_first)
+            ring_last = ring_chart_point(interval_last)
+            physical_first = domain.evaluate(
+                np.asarray((patch,), dtype=np.int64),
+                np.asarray(
+                    [[float(ring_first[0]), float(ring_first[1])]],
+                    dtype=np.float64,
+                ),
+            )[0]
+            physical_last = domain.evaluate(
+                np.asarray((patch,), dtype=np.int64),
+                np.asarray(
+                    [[float(ring_last[0]), float(ring_last[1])]],
+                    dtype=np.float64,
+                ),
+            )[0]
+            # An interval is accepted when its ring chord meets the
+            # edge target, its cap stays within the cap limit of the
+            # pole, and its pole fan cells meet the refinement bounds
+            # as laid out: refining a fan would raise the pole degree.
+            fans = np.asarray(
+                [
+                    [
+                        [float(value) for value in chart_point(pole)],
+                        [float(value) for value in ring_last],
+                        [float(value) for value in ring_first],
+                    ]
+                    for pole in (interval_first, interval_last)
+                ],
+                dtype=np.float64,
+            )
+            accepted = (
+                float(binary64_norm(physical_last - physical_first)) <= edge_limit
+                and (
+                    fidelity_tolerance is None
+                    or float(
+                        np.max(
+                            domain.interpolation_bounds(
+                                patch, fans, preparation=preparation
+                            )
+                        )
+                    )
+                    <= fidelity_tolerance
+                )
+                and (
+                    maximum_normal_deviation is None
+                    or float(
+                        np.max(
+                            domain.normal_turn_bounds(
+                                patch, fans, preparation=preparation
+                            )
+                        )
+                    )
+                    <= maximum_normal_deviation
+                )
+            )
+            if accepted:
+                cap_bound = cap_bound_for(interval_first, interval_last)
+                if cap_bound <= cap_limit:
+                    accepted_bounds[(interval_first, interval_last)] = cap_bound
+                    continue
+            midpoint_parameter = (interval_first + interval_last) / 2
+            if midpoint_parameter in (interval_first, interval_last) or float(
+                midpoint_parameter
+            ) in (float(interval_first), float(interval_last)):
+                raise _failure(
+                    "collapsed pole ring reached parameter representability before meeting continuous size bounds",
+                    category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
+                    entity_ids=(int(patch),),
+                )
+            expanded.add(midpoint_parameter)
+            intervals.append((midpoint_parameter, interval_last))
+            intervals.append((interval_first, midpoint_parameter))
+    ordered = sorted(expanded)
+    return ordered, accepted_bounds
+
+
+def _pole_use_chart(
+    domain: domain_owner.MeshingDomain,
+    surface: AbstractSurfacePatch,
+    patch: int,
+    loop: tuple[domain_owner.PatchCurveUse | domain_owner.PatchPoleUse, ...],
+    loop_index: int,
+    use_index: int,
+    use: domain_owner.PatchPoleUse,
+    endpoints: tuple[_ChartUV, _ChartUV],
+    parameter_domain: tuple[tuple[float, float], tuple[float, float]] | None,
+    parameters_by_curve: dict[int, set[Fraction]],
+    specification: SurfaceMeshingSpec,
+    schedule: NativeSurfaceSchedule,
+    preparation: domain_owner.SourcePreparation,
+    size: float,
+    fidelity_tolerance: float | None,
+    surface_tolerance: float | None,
+    /,
+) -> _PoleChart:
+    """Assemble the qualified first regular ring and graded strips for one pole use."""
+    fixed_axis, pole_fixed, pole_point, pole_gap, midpoint, inside_fixed = (
+        _pole_direction(
+            domain,
+            patch,
+            loop_index,
+            use_index,
+            use,
+            endpoints,
+            parameter_domain,
+            preparation,
+        )
+    )
+    edge_limit = schedule.spacing_fraction * size
+    cap_limits = [edge_limit * 0.25]
+    if specification.maximum_deviation is not None:
+        cap_limits.append(specification.maximum_deviation * 0.25)
+    elif domain.tolerance > 0.0:
+        cap_limits.append(domain.tolerance * 0.25)
+    if surface_tolerance is not None:
+        cap_limits.append(surface_tolerance * 0.25)
+    cap_limit = min(cap_limits)
+    if cap_limit <= 128.0 * np.finfo(np.float64).eps * max(domain.scale, 1.0):
+        raise _failure(
+            "collapsed pole cap is below physical representability for the requested fidelity",
+            category=MeshingFailureCategory.COMPLIANCE_FAILED,
+            entity_ids=(int(patch),),
+        )
+
+    ring_distance_limit = cap_limit * 0.5
+
+    def pointwise_ring_distance(alpha: Fraction, /) -> tuple[float, float]:
+        ring_value = float(
+            Fraction.from_float(pole_fixed)
+            + alpha
+            * (Fraction.from_float(inside_fixed) - Fraction.from_float(pole_fixed))
+        )
+        chart = [float(midpoint[0]), float(midpoint[1])]
+        chart[fixed_axis] = ring_value
+        physical = domain.evaluate(
+            np.asarray((patch,), dtype=np.int64),
+            np.asarray((chart,), dtype=np.float64),
+        )[0]
+        distance = float(
+            binary64_norm_upper(binary64_difference_magnitude(physical, pole_point)[1])
+        )
+        return ring_value, distance
+
+    lower_alpha, ring_fixed = _select_pole_ring(
+        patch, cap_limit, ring_distance_limit, pointwise_ring_distance
+    )
+
+    def chart_point(parameter: Fraction, /) -> tuple[Fraction, Fraction]:
+        start, stop = endpoints
+        if parameter == 0:
+            return start
+        if parameter == 1:
+            return stop
+        point = list(_use_chart_point(use, parameter))
+        free_axis = 1 - fixed_axis
+        span = stop[free_axis] - start[free_axis]
+        if span == 0:
+            raise ValueError("Pole reference side has no chart extent.")
+        point[fixed_axis] = start[fixed_axis] + (
+            (point[free_axis] - start[free_axis])
+            * (stop[fixed_axis] - start[fixed_axis])
+            / span
+        )
+        return point[0], point[1]
+
+    def ring_chart_point(parameter: Fraction, /) -> tuple[Fraction, Fraction]:
+        point = list(chart_point(parameter))
+        point[fixed_axis] = Fraction.from_float(ring_fixed)
+        return point[0], point[1]
+
+    # The cap ring count follows the size field: no ring interval
+    # longer than the edge target and no pole fan apex angle above
+    # _POLE_FAN_ANGLE. Enclosure bounds below may only add samples.
+    ring_radius = pointwise_ring_distance(lower_alpha)[1]
+    probes = tuple(
+        ring_chart_point(Fraction(index, _POLE_RING_PROBES))
+        for index in range(_POLE_RING_PROBES + 1)
+    )
+    probe_points = np.asarray(
+        domain.evaluate(
+            np.full((len(probes),), patch, dtype=np.int64),
+            np.asarray(
+                [[float(value) for value in point] for point in probes],
+                dtype=np.float64,
+            ),
+        ),
+        dtype=np.float64,
+    )
+    ring_length = float(np.sum(np.linalg.norm(np.diff(probe_points, axis=0), axis=1)))
+    interval_count = max(
+        1,
+        schedule.minimum_edge_samples - 1,
+        math.ceil(ring_length / (ring_radius * _POLE_FAN_ANGLE)),
+        math.ceil(ring_length / edge_limit),
+    )
+    initial = {Fraction(index, interval_count) for index in range(interval_count + 1)}
+
+    def cap_bound_for(first: Fraction, last: Fraction, /) -> float:
+        return _pole_cap_bound(
+            surface,
+            use,
+            first,
+            last,
+            fixed_axis,
+            pole_fixed,
+            ring_fixed,
+            pole_point,
+            pole_gap,
+            domain.brep_authority is not None,
+            preparation,
+        )
+
+    ordered, accepted_bounds = _pole_ring_intervals(
+        domain,
+        patch,
+        initial,
+        chart_point,
+        ring_chart_point,
+        preparation,
+        edge_limit,
+        fidelity_tolerance,
+        specification.maximum_normal_deviation,
+        cap_limit,
+        cap_bound_for,
+    )
+    samples = tuple(
+        _PoleChartSample(
+            parameter,
+            chart_point(parameter),
+            ring_chart_point(parameter),
+            accepted_bounds.get((parameter, ordered[index + 1]), 0.0)
+            if index + 1 < len(ordered)
+            else 0.0,
+        )
+        for index, parameter in enumerate(ordered)
+    )
+    if samples[0].chart_point == samples[-1].chart_point:
+        raise _failure(
+            "collapsed pole trim must retain distinct chart endpoints",
+            category=MeshingFailureCategory.INVALID_SOURCE,
+            entity_ids=(int(patch),),
+        )
+    alpha_limit = _pole_ring_extent(
+        domain,
+        patch,
+        loop_index,
+        use_index,
+        fixed_axis,
+        pole_fixed,
+        inside_fixed,
+        preparation,
+    )
+    return _PoleChart(
+        samples,
+        _pole_graded_rings(
+            domain,
+            patch,
+            chart_point,
+            fixed_axis,
+            pointwise_ring_distance,
+            lower_alpha,
+            alpha_limit,
+            _pole_ring_stops(
+                loop,
+                use_index,
+                fixed_axis,
+                pole_fixed,
+                inside_fixed,
+                alpha_limit,
+                parameters_by_curve,
+            ),
+            ordered,
+            edge_limit,
+        ),
+    )
+
+
 def _pole_sampling(
     domain: domain_owner.MeshingDomain,
     selected_patches: tuple[int, ...],
@@ -3985,393 +4611,23 @@ def _pole_sampling(
             for use_index, use in enumerate(loop):
                 if not isinstance(use, domain_owner.PatchPoleUse):
                     continue
-                pcurve_bounds = preparation.curve_box(
-                    use.pcurve, min(use.first, use.last), max(use.first, use.last)
-                )
-                if (
-                    pcurve_bounds.shape != (2, 2)
-                    or np.any(~np.isfinite(pcurve_bounds))
-                    or np.any(pcurve_bounds[0] > pcurve_bounds[1])
-                ):
-                    raise _failure(
-                        "collapsed pole p-curve has no finite ordered chart enclosure",
-                        category=MeshingFailureCategory.INVALID_SOURCE,
-                        entity_ids=(int(patch),),
-                    )
-                rooted_pole = (
-                    domain.brep_authority is not None
-                    and domain_boundary_owner._is_rooted_pole_line(use)
-                )
-                extents = pcurve_bounds[1] - pcurve_bounds[0]
-                fixed_axis = 1 if rooted_pole else int(np.argmin(extents))
-                chart_scale = max(float(np.max(extents)), 1.0)
-                if (
-                    extents[1 - fixed_axis]
-                    <= 128.0 * np.finfo(np.float64).eps * chart_scale
-                ):
-                    raise _failure(
-                        "collapsed pole p-curve must traverse a positive chart interval",
-                        category=MeshingFailureCategory.INVALID_SOURCE,
-                        entity_ids=(int(patch),),
-                    )
-                if (
-                    extents[fixed_axis] > 128.0 * np.finfo(np.float64).eps * chart_scale
-                    and not rooted_pole
-                ):
-                    raise _failure(
-                        "collapsed pole p-curve must follow one singular chart coordinate",
-                        category=MeshingFailureCategory.UNSUPPORTED_COMBINATION,
-                        entity_ids=(int(patch),),
-                    )
-                # This is only the reference ring coordinate; the true pole's
-                # root enclosure remains in every physical cap bound.
-                pole_fixed = float(rooted_endpoints[loop_index][use_index][0][fixed_axis])
-                pole_point = np.asarray(
-                    domain.corner_points[use.corner], dtype=np.float64
-                )
-                pole_lower, pole_upper = domain.source_corner_point_bounds(use.corner)
-                pole_gap = fraction_sqrt_interval(
-                    sum(
-                        (
-                            max(
-                                abs(
-                                    pole_lower[axis]
-                                    - Fraction.from_float(float(pole_point[axis]))
-                                ),
-                                abs(
-                                    pole_upper[axis]
-                                    - Fraction.from_float(float(pole_point[axis]))
-                                ),
-                            )
-                            ** 2
-                            for axis in range(3)
-                        ),
-                        Fraction(0),
-                    )
-                )[1]
-                midpoint = _use_chart_point(use, Fraction(1, 2))
-                candidate_values = []
-                if parameter_domain is not None:
-                    candidate_values.extend(
-                        (
-                            float(parameter_domain[0][fixed_axis]),
-                            float(parameter_domain[1][fixed_axis]),
-                        )
-                    )
-                for other_loop_index, other_loop in enumerate(
-                    domain.patches[patch].loops
-                ):
-                    for other_use_index, other_use in enumerate(other_loop):
-                        if (
-                            other_loop_index == loop_index
-                            and other_use_index == use_index
-                        ):
-                            continue
-                        candidate_values.extend(
-                            float(point[fixed_axis])
-                            for point in _canonical_use_endpoints(other_use)
-                        )
-                candidate_fixed = tuple(
-                    value
-                    for value in dict.fromkeys(candidate_values)
-                    if value != pole_fixed
-                )
-                if not candidate_fixed:
-                    raise _failure(
-                        "collapsed pole chart has no authored regular interior coordinate",
-                        category=MeshingFailureCategory.UNSUPPORTED_COMBINATION,
-                        entity_ids=(int(patch),),
-                    )
-                candidate_distances = []
-                for value in candidate_fixed:
-                    chart = [float(midpoint[0]), float(midpoint[1])]
-                    chart[fixed_axis] = value
-                    physical = domain.evaluate(
-                        np.asarray((patch,), dtype=np.int64),
-                        np.asarray((chart,), dtype=np.float64),
-                    )[0]
-                    candidate_distances.append(
-                        float(binary64_norm(np.asarray(physical) - pole_point))
-                    )
-                inside_fixed = candidate_fixed[int(np.argmax(candidate_distances))]
-                if inside_fixed == pole_fixed or not math.isfinite(inside_fixed):
-                    raise _failure(
-                        "collapsed pole chart has no regular interior direction",
-                        category=MeshingFailureCategory.INVALID_SOURCE,
-                        entity_ids=(int(patch),),
-                    )
-                edge_limit = schedule.spacing_fraction * sizes[patch]
-                cap_limits = [edge_limit * 0.25]
-                if specification.maximum_deviation is not None:
-                    cap_limits.append(specification.maximum_deviation * 0.25)
-                elif domain.tolerance > 0.0:
-                    cap_limits.append(domain.tolerance * 0.25)
-                if patch in surface_tolerances:
-                    cap_limits.append(surface_tolerances[patch] * 0.25)
-                cap_limit = min(cap_limits)
-                if cap_limit <= 128.0 * np.finfo(np.float64).eps * max(domain.scale, 1.0):
-                    raise _failure(
-                        "collapsed pole cap is below physical representability for the requested fidelity",
-                        category=MeshingFailureCategory.COMPLIANCE_FAILED,
-                        entity_ids=(int(patch),),
-                    )
-
-                ring_distance_limit = cap_limit * 0.5
-
-                def pointwise_ring_distance(alpha: Fraction, /) -> tuple[float, float]:
-                    ring_value = float(
-                        Fraction.from_float(pole_fixed)
-                        + alpha
-                        * (
-                            Fraction.from_float(inside_fixed)
-                            - Fraction.from_float(pole_fixed)
-                        )
-                    )
-                    chart = [float(midpoint[0]), float(midpoint[1])]
-                    chart[fixed_axis] = ring_value
-                    physical = domain.evaluate(
-                        np.asarray((patch,), dtype=np.int64),
-                        np.asarray((chart,), dtype=np.float64),
-                    )[0]
-                    distance = float(
-                        binary64_norm_upper(
-                            binary64_difference_magnitude(physical, pole_point)[1]
-                        )
-                    )
-                    return ring_value, distance
-
-                lower_alpha = Fraction(0)
-                upper_alpha = Fraction(1)
-                ring_fixed, lower_distance = pointwise_ring_distance(lower_alpha)
-                if lower_distance > cap_limit:
-                    raise _failure(
-                        "source pole does not coincide with its authored corner",
-                        category=MeshingFailureCategory.INVALID_SOURCE,
-                        entity_ids=(int(patch),),
-                    )
-                upper_ring, upper_distance = pointwise_ring_distance(upper_alpha)
-                if upper_distance <= ring_distance_limit:
-                    lower_alpha, ring_fixed = upper_alpha, upper_ring
-                else:
-                    while True:
-                        midpoint_alpha = (lower_alpha + upper_alpha) / 2
-                        if midpoint_alpha in (lower_alpha, upper_alpha) or float(
-                            midpoint_alpha
-                        ) in (float(lower_alpha), float(upper_alpha)):
-                            break
-                        candidate_ring, candidate_distance = pointwise_ring_distance(
-                            midpoint_alpha
-                        )
-                        if candidate_distance <= ring_distance_limit:
-                            lower_alpha = midpoint_alpha
-                            ring_fixed = candidate_ring
-                        else:
-                            upper_alpha = midpoint_alpha
-                if lower_alpha == 0:
-                    raise _failure(
-                        "collapsed pole chart has no representable regular ring within the requested fidelity",
-                        category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
-                        entity_ids=(int(patch),),
-                    )
-
-                def chart_point(parameter: Fraction, /) -> tuple[Fraction, Fraction]:
-                    start, stop = rooted_endpoints[loop_index][use_index]
-                    if parameter == 0:
-                        return start
-                    if parameter == 1:
-                        return stop
-                    point = list(_use_chart_point(use, parameter))
-                    free_axis = 1 - fixed_axis
-                    span = stop[free_axis] - start[free_axis]
-                    if span == 0:
-                        raise ValueError("Pole reference side has no chart extent.")
-                    point[fixed_axis] = start[fixed_axis] + (
-                        (point[free_axis] - start[free_axis])
-                        * (stop[fixed_axis] - start[fixed_axis])
-                        / span
-                    )
-                    return point[0], point[1]
-
-                def ring_chart_point(parameter: Fraction, /) -> tuple[Fraction, Fraction]:
-                    point = list(chart_point(parameter))
-                    point[fixed_axis] = Fraction.from_float(ring_fixed)
-                    return point[0], point[1]
-
-                # The cap ring count follows the size field: no ring interval
-                # longer than the edge target and no pole fan apex angle above
-                # _POLE_FAN_ANGLE. Enclosure bounds below may only add samples.
-                ring_radius = pointwise_ring_distance(lower_alpha)[1]
-                probes = tuple(
-                    ring_chart_point(Fraction(index, _POLE_RING_PROBES))
-                    for index in range(_POLE_RING_PROBES + 1)
-                )
-                probe_points = np.asarray(
-                    domain.evaluate(
-                        np.full((len(probes),), patch, dtype=np.int64),
-                        np.asarray(
-                            [[float(value) for value in point] for point in probes],
-                            dtype=np.float64,
-                        ),
-                    ),
-                    dtype=np.float64,
-                )
-                ring_length = float(
-                    np.sum(np.linalg.norm(np.diff(probe_points, axis=0), axis=1))
-                )
-                interval_count = max(
-                    1,
-                    schedule.minimum_edge_samples - 1,
-                    math.ceil(ring_length / (ring_radius * _POLE_FAN_ANGLE)),
-                    math.ceil(ring_length / edge_limit),
-                )
-                initial = {
-                    Fraction(index, interval_count) for index in range(interval_count + 1)
-                }
-                accepted_bounds: dict[tuple[Fraction, Fraction], float] = {}
-                expanded = set(initial)
-                ordered = sorted(initial)
-                for first, last in zip(ordered[:-1], ordered[1:], strict=True):
-                    intervals = [(first, last)]
-                    while intervals:
-                        interval_first, interval_last = intervals.pop()
-                        ring_first = ring_chart_point(interval_first)
-                        ring_last = ring_chart_point(interval_last)
-                        physical_first = domain.evaluate(
-                            np.asarray((patch,), dtype=np.int64),
-                            np.asarray(
-                                [[float(ring_first[0]), float(ring_first[1])]],
-                                dtype=np.float64,
-                            ),
-                        )[0]
-                        physical_last = domain.evaluate(
-                            np.asarray((patch,), dtype=np.int64),
-                            np.asarray(
-                                [[float(ring_last[0]), float(ring_last[1])]],
-                                dtype=np.float64,
-                            ),
-                        )[0]
-                        # An interval is accepted when its ring chord meets the
-                        # edge target, its cap stays within the cap limit of the
-                        # pole, and its pole fan cells meet the refinement bounds
-                        # as laid out: refining a fan would raise the pole degree.
-                        fans = np.asarray(
-                            [
-                                [
-                                    [float(value) for value in chart_point(pole)],
-                                    [float(value) for value in ring_last],
-                                    [float(value) for value in ring_first],
-                                ]
-                                for pole in (interval_first, interval_last)
-                            ],
-                            dtype=np.float64,
-                        )
-                        accepted = (
-                            float(binary64_norm(physical_last - physical_first))
-                            <= edge_limit
-                            and (
-                                fidelity_tolerance is None
-                                or float(
-                                    np.max(
-                                        domain.interpolation_bounds(
-                                            patch, fans, preparation=preparation
-                                        )
-                                    )
-                                )
-                                <= fidelity_tolerance
-                            )
-                            and (
-                                specification.maximum_normal_deviation is None
-                                or float(
-                                    np.max(
-                                        domain.normal_turn_bounds(
-                                            patch, fans, preparation=preparation
-                                        )
-                                    )
-                                )
-                                <= specification.maximum_normal_deviation
-                            )
-                        )
-                        if accepted:
-                            cap_bound = _pole_cap_bound(
-                                surface,
-                                use,
-                                interval_first,
-                                interval_last,
-                                fixed_axis,
-                                pole_fixed,
-                                ring_fixed,
-                                pole_point,
-                                pole_gap,
-                                domain.brep_authority is not None,
-                                preparation,
-                            )
-                            if cap_bound <= cap_limit:
-                                accepted_bounds[(interval_first, interval_last)] = (
-                                    cap_bound
-                                )
-                                continue
-                        midpoint_parameter = (interval_first + interval_last) / 2
-                        if midpoint_parameter in (interval_first, interval_last) or float(
-                            midpoint_parameter
-                        ) in (float(interval_first), float(interval_last)):
-                            raise _failure(
-                                "collapsed pole ring reached parameter representability before meeting continuous size bounds",
-                                category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
-                                entity_ids=(int(patch),),
-                            )
-                        expanded.add(midpoint_parameter)
-                        intervals.append((midpoint_parameter, interval_last))
-                        intervals.append((interval_first, midpoint_parameter))
-                ordered = sorted(expanded)
-                samples = tuple(
-                    _PoleChartSample(
-                        parameter,
-                        chart_point(parameter),
-                        ring_chart_point(parameter),
-                        accepted_bounds.get((parameter, ordered[index + 1]), 0.0)
-                        if index + 1 < len(ordered)
-                        else 0.0,
-                    )
-                    for index, parameter in enumerate(ordered)
-                )
-                if samples[0].chart_point == samples[-1].chart_point:
-                    raise _failure(
-                        "collapsed pole trim must retain distinct chart endpoints",
-                        category=MeshingFailureCategory.INVALID_SOURCE,
-                        entity_ids=(int(patch),),
-                    )
-                alpha_limit = _pole_ring_extent(
+                result[(patch, loop_index, use_index)] = _pole_use_chart(
                     domain,
+                    surface,
                     patch,
+                    loop,
                     loop_index,
                     use_index,
-                    fixed_axis,
-                    pole_fixed,
-                    inside_fixed,
+                    use,
+                    rooted_endpoints[loop_index][use_index],
+                    parameter_domain,
+                    parameters_by_curve,
+                    specification,
+                    schedule,
                     preparation,
-                )
-                result[(patch, loop_index, use_index)] = _PoleChart(
-                    samples,
-                    _pole_graded_rings(
-                        domain,
-                        patch,
-                        chart_point,
-                        fixed_axis,
-                        pointwise_ring_distance,
-                        lower_alpha,
-                        alpha_limit,
-                        _pole_ring_stops(
-                            loop,
-                            use_index,
-                            fixed_axis,
-                            pole_fixed,
-                            inside_fixed,
-                            alpha_limit,
-                            parameters_by_curve,
-                        ),
-                        ordered,
-                        edge_limit,
-                    ),
+                    sizes[patch],
+                    fidelity_tolerance,
+                    surface_tolerances.get(patch),
                 )
     return result
 
@@ -4838,6 +5094,530 @@ def _cached_cell_bounds(
     return values[:, 0], values[:, 1]
 
 
+def _surface_refinement_violations(
+    domain: domain_owner.MeshingDomain,
+    specification: SurfaceMeshingSpec,
+    schedule: NativeSurfaceSchedule,
+    preparation: domain_owner.SourcePreparation,
+    charts: list[_ChartMesh],
+    local_rows: list[dict[int, int]],
+    coordinates: list[np.ndarray],
+    quality_angle: float,
+    patch_sizes: dict[int, float],
+    curve_bounds_by_chart: tuple[dict[tuple[int, int], float], ...],
+    cell_bounds: dict[_CellBoundKey, tuple[float, float]],
+    fidelity_tolerance: float | None,
+    protected_surface_tolerance: dict[int, float],
+    protected_curve_tolerance: dict[int, float],
+    sine_upper: Fraction | None,
+    angle_bad_cache: dict[tuple[int, int, int], bool],
+    /,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Certify the current physical triangulation and retain only unadmitted cell flags."""
+    # Each round's cells are reshaped physically before they are bounded.
+    physical = np.asarray(coordinates, dtype=np.float64)
+    for chart, mapping in zip(charts, local_rows, strict=True):
+        _flip_to_physical_angles(chart, mapping, physical, quality_angle)
+    triangles_by_chart = tuple(
+        _chart_triangles(chart, mapping)
+        for chart, mapping in zip(charts, local_rows, strict=True)
+    )
+    triangles = np.concatenate(triangles_by_chart, axis=0)
+    patches = np.concatenate(
+        tuple(
+            np.full(rows.shape[0], chart.patch, dtype=np.int64)
+            for chart, rows in zip(charts, triangles_by_chart, strict=True)
+        )
+    )
+    chart_parameters = np.concatenate(
+        tuple(
+            np.asarray(
+                [[chart.points[row] for row in triangle] for triangle in chart.triangles],
+                dtype=np.float64,
+            )
+            for chart in charts
+        ),
+        axis=0,
+    )
+    physical = np.asarray(coordinates, dtype=np.float64)
+    edge_pairs = triangles[:, ((0, 1), (1, 2), (2, 0))]
+    edge_lengths = np.linalg.norm(
+        physical[edge_pairs[:, :, 0]] - physical[edge_pairs[:, :, 1]], axis=-1
+    )
+    maximum_edge = np.max(edge_lengths, axis=1)
+    deviations = np.empty((triangles.shape[0],), dtype=np.float64)
+    normal_bounds = np.zeros_like(deviations)
+    deviation_targets = np.full(
+        (triangles.shape[0],),
+        math.inf if fidelity_tolerance is None else fidelity_tolerance,
+    )
+    offset = 0
+    for chart, curve_bounds in zip(charts, curve_bounds_by_chart, strict=True):
+        count = len(chart.triangles)
+        local_parameters = chart_parameters[offset : offset + count]
+        if chart.patch in protected_surface_tolerance:
+            deviation_targets[offset : offset + count] = np.minimum(
+                deviation_targets[offset : offset + count],
+                protected_surface_tolerance[chart.patch],
+            )
+        deviations[offset : offset + count], normal_values = _cached_cell_bounds(
+            preparation,
+            chart,
+            local_parameters,
+            cell_bounds,
+            specification.maximum_normal_deviation is not None,
+        )
+        if specification.maximum_normal_deviation is not None:
+            normal_bounds[offset : offset + count] = normal_values
+        for row, triangle in enumerate(chart.triangles):
+            boundary_bound = max(
+                (
+                    curve_bounds.get(_edge_key(first, last), 0.0)
+                    for first, last in (
+                        (triangle[0], triangle[1]),
+                        (triangle[1], triangle[2]),
+                        (triangle[2], triangle[0]),
+                    )
+                ),
+                default=0.0,
+            )
+            deviations[offset + row] = max(
+                float(deviations[offset + row]),
+                boundary_bound,
+                chart.pole_deviation_bound,
+            )
+            limits = tuple(
+                protected_curve_tolerance[curve]
+                for curve in _triangle_boundary_curves(chart, triangle)
+                if curve in protected_curve_tolerance
+            )
+            if limits:
+                feature_tolerance = min(limits)
+                deviation_targets[offset + row] = min(
+                    float(deviation_targets[offset + row]), feature_tolerance
+                )
+        offset += count
+    if np.any(~np.isfinite(deviations)):
+        failed = np.flatnonzero(~np.isfinite(deviations))
+        raise _failure(
+            "source interpolation enclosure is unresolved over a represented chart cell",
+            category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
+            entity_ids=tuple(int(value) for value in np.unique(patches[failed]).tolist()),
+        )
+    if specification.maximum_normal_deviation is not None and np.any(
+        ~np.isfinite(normal_bounds)
+    ):
+        failed = np.flatnonzero(~np.isfinite(normal_bounds))
+        raise _failure(
+            "source normal-turn enclosure is unresolved over a represented chart cell",
+            category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
+            entity_ids=tuple(int(value) for value in np.unique(patches[failed]).tolist()),
+        )
+    edge_targets = np.asarray(
+        [schedule.spacing_fraction * patch_sizes[int(patch)] for patch in patches],
+        dtype=np.float64,
+    )
+    bad = (maximum_edge > edge_targets) | (deviations > deviation_targets)
+    if sine_upper is not None:
+        bad |= _hard_angle_violations(physical, triangles, sine_upper, angle_bad_cache)
+    if specification.maximum_normal_deviation is not None:
+        bad |= normal_bounds > specification.maximum_normal_deviation
+    # Physical longest-edge propagation alone can miss a full-turn chart
+    # edge whose endpoints happen to be physically close.  Keep the normal
+    # violations separate so a folded chart is split in parameter space.
+    normal_bad = _facet_normal_violations(
+        domain,
+        patches,
+        chart_parameters,
+        physical[triangles],
+        schedule.normal_deviation_aim,
+    )
+    bad |= normal_bad
+    return patches, edge_lengths, bad, normal_bad
+
+
+def _surface_refinement_split_edges(
+    charts: list[_ChartMesh],
+    edge_lengths: np.ndarray,
+    bad: np.ndarray,
+    normal_bad: np.ndarray,
+    local_bad: bool,
+    /,
+) -> set[_LocalEdgeIdentity]:
+    """Propagate local split requests through longest-edge incidence before seam agreement."""
+    # Bisect along the longest-edge propagation path of every bad cell
+    # inside its chart: the split edge is the longest edge of each cell of
+    # the chart sharing it, so no cell is bisected across a shorter interior
+    # edge. A trim edge bounds the chart, so a path reaching it as the
+    # longest edge splits it; its canonical curve identity gives every chart
+    # using that curve interval the same exact midpoint parameter.
+    split_edges: set[_LocalEdgeIdentity] = set()
+    if local_bad:
+        identities: list[tuple[_LocalEdgeIdentity, ...]] = []
+        cell_charts: list[int] = []
+        local_cells: list[int] = []
+        for chart_row, chart in enumerate(charts):
+            identities.extend(
+                tuple(
+                    _local_edge_identity(chart, first, last)
+                    for first, last in (
+                        (triangle[0], triangle[1]),
+                        (triangle[1], triangle[2]),
+                        (triangle[2], triangle[0]),
+                    )
+                )
+                for triangle in chart.triangles
+            )
+            cell_charts.extend((chart_row,) * len(chart.triangles))
+            local_cells.extend(range(len(chart.triangles)))
+        cells_by_edge: dict[_LocalEdgeIdentity, list[int]] = {}
+        for cell, cell_identities in enumerate(identities):
+            for identity in cell_identities:
+                cells_by_edge.setdefault(identity, []).append(cell)
+
+        def longest_identity(cell: int, /) -> _LocalEdgeIdentity:
+            index = max(
+                range(3),
+                key=lambda index: (
+                    edge_lengths[cell, index],
+                    identities[cell][index],
+                ),
+            )
+            return identities[cell][index]
+
+        for cell in np.flatnonzero(bad).tolist():
+            if normal_bad[cell]:
+                chart = charts[cell_charts[cell]]
+                triangle = chart.triangles[local_cells[cell]]
+                split_edges.add(_folded_chart_edge(chart, triangle, identities[cell]))
+                continue
+            while True:
+                identity = longest_identity(cell)
+                onward = next(
+                    (
+                        other
+                        for other in cells_by_edge[identity]
+                        if other != cell
+                        and cell_charts[other] == cell_charts[cell]
+                        and longest_identity(other) != identity
+                    ),
+                    None,
+                )
+                if onward is None:
+                    split_edges.add(identity)
+                    break
+                cell = onward
+    return split_edges
+
+
+def _split_surface_chart_triangles(
+    old_triangles: tuple[tuple[int, int, int], ...],
+    requested: dict[tuple[int, int], int],
+    /,
+) -> list[tuple[int, int, int]]:
+    """Retriangulate each requested edge pattern in the original cell order."""
+    children: list[tuple[int, int, int]] = []
+    for triangle in old_triangles:
+        a, b, c = triangle
+        ab_key, bc_key, ca_key = (
+            _edge_key(a, b),
+            _edge_key(b, c),
+            _edge_key(c, a),
+        )
+        ab, bc, ca = (
+            requested.get(ab_key),
+            requested.get(bc_key),
+            requested.get(ca_key),
+        )
+        split_count = sum(value is not None for value in (ab, bc, ca))
+        if split_count == 0:
+            children.append(triangle)
+        elif split_count == 1:
+            if ab is not None:
+                children.extend(((a, ab, c), (ab, b, c)))
+            elif bc is not None:
+                children.extend(((b, bc, a), (bc, c, a)))
+            else:
+                if ca is None:
+                    raise RuntimeError(
+                        "Single-split surface triangle is missing its split vertex."
+                    )
+                children.extend(((c, ca, b), (ca, a, b)))
+        elif split_count == 2:
+            if ca is None:
+                center, left, right, left_mid, right_mid = b, a, c, ab, bc
+            elif ab is None:
+                center, left, right, left_mid, right_mid = c, b, a, bc, ca
+            else:
+                center, left, right, left_mid, right_mid = a, c, b, ca, ab
+            if left_mid is None or right_mid is None:
+                raise RuntimeError(
+                    "Double-split surface triangle is missing its split vertices."
+                )
+            children.extend(
+                (
+                    (center, right_mid, left_mid),
+                    (left, left_mid, right),
+                    (left_mid, right_mid, right),
+                )
+            )
+        else:
+            if ab is None or bc is None or ca is None:
+                raise RuntimeError(
+                    "Triple-split surface triangle is missing its split vertices."
+                )
+            children.extend(
+                (
+                    (a, ab, ca),
+                    (ab, b, bc),
+                    (ca, bc, c),
+                    (ab, bc, ca),
+                )
+            )
+    return children
+
+
+def _apply_surface_refinement_splits(
+    domain: domain_owner.MeshingDomain,
+    charts: list[_ChartMesh],
+    local_rows: list[dict[int, int]],
+    coordinates: list[np.ndarray],
+    source_dimensions: list[int],
+    source_indices: list[int],
+    source_parameters: list[tuple[float, float]],
+    global_rows: dict[_GlobalVertexKey, int],
+    split_edges: set[_LocalEdgeIdentity],
+    /,
+) -> bool:
+    """Commit agreed chart and trim splits to the shared realized vertex banks."""
+    changed = False
+    for chart, mapping in zip(charts, local_rows, strict=True):
+        old_triangles = tuple(chart.triangles)
+        requested: dict[tuple[int, int], int] = {}
+        curved_rows: set[int] = set()
+        all_edges = {
+            _edge_key(edge[0], edge[1])
+            for triangle in old_triangles
+            for edge in (
+                (triangle[0], triangle[1]),
+                (triangle[1], triangle[2]),
+                (triangle[2], triangle[0]),
+            )
+        }
+        for edge in all_edges:
+            if _local_edge_identity(chart, *edge) not in split_edges:
+                continue
+            first, last = edge
+            first_uv, last_uv = chart.points[first], chart.points[last]
+            midpoint_uv = (
+                (first_uv[0] + last_uv[0]) / 2,
+                (first_uv[1] + last_uv[1]) / 2,
+            )
+            boundary = chart.boundary_edges.get(edge)
+            if boundary is not None:
+                # A curved trim is split at its p-curve point of the midpoint
+                # parameter; the chord midpoint lies off the source curve.
+                patch_row, loop_row, use_row = boundary[1]
+                use = domain.patches[patch_row].loops[loop_row][use_row]
+                if isinstance(use, domain_owner.PatchCurveUse) and not isinstance(
+                    use.pcurve, (ExactLineCurve, LineCurve)
+                ):
+                    midpoint_uv = _use_chart_point(use, (boundary[2] + boundary[3]) / 2)
+                    curved_rows.add(len(chart.points))
+            represented_midpoint = (
+                float(midpoint_uv[0]),
+                float(midpoint_uv[1]),
+            )
+            if midpoint_uv in (first_uv, last_uv) or represented_midpoint in (
+                (float(first_uv[0]), float(first_uv[1])),
+                (float(last_uv[0]), float(last_uv[1])),
+            ):
+                raise _failure(
+                    "surface refinement reached binary64 chart resolution before meeting the physical schedule",
+                    category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
+                    entity_ids=(int(chart.patch),),
+                )
+            local_row = len(chart.points)
+            chart.points.append(midpoint_uv)
+            if boundary is not None:
+                curve, occurrence, source_first, source_last = boundary
+                first_parameter, last_parameter = chart.edge_parameters(
+                    (first, last), curve, (source_first, source_last)
+                )
+                if first_parameter is None or last_parameter is None:
+                    raise _failure(
+                        "source curve refinement lost exact endpoint parameters",
+                        category=MeshingFailureCategory.INVALID_SOURCE,
+                        entity_ids=(int(curve),),
+                    )
+                if (first_parameter, last_parameter) == (source_first, source_last):
+                    source_first_row, source_last_row = first, last
+                elif (first_parameter, last_parameter) == (source_last, source_first):
+                    source_first_row, source_last_row = last, first
+                else:
+                    raise _failure(
+                        "source curve refinement parameters disagree with exact edge ancestry",
+                        category=MeshingFailureCategory.INVALID_SOURCE,
+                        entity_ids=(int(curve),),
+                    )
+                midpoint_parameter = (source_first + source_last) / 2
+                if midpoint_parameter in (source_first, source_last) or float(
+                    midpoint_parameter
+                ) in (float(source_first), float(source_last)):
+                    raise _failure(
+                        "source curve refinement reached parameter resolution before meeting its physical schedule",
+                        category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
+                        entity_ids=(int(curve),),
+                    )
+                chart.curve_parameters[(local_row, curve)] = midpoint_parameter
+                chart.boundary_edges.pop(edge)
+                chart.boundary_edges[_edge_key(source_first_row, local_row)] = (
+                    curve,
+                    occurrence,
+                    source_first,
+                    midpoint_parameter,
+                )
+                chart.boundary_edges[_edge_key(local_row, source_last_row)] = (
+                    curve,
+                    occurrence,
+                    midpoint_parameter,
+                    source_last,
+                )
+            changed = True
+            requested[edge] = local_row
+        if not requested:
+            continue
+        chart_points, source_points = _chart_vertex_points(
+            domain, chart, list(requested.values())
+        )
+        for local_row in requested.values():
+            mapping[local_row] = _add_global_vertex(
+                domain,
+                chart,
+                local_row,
+                global_rows,
+                coordinates,
+                source_dimensions,
+                source_indices,
+                source_parameters,
+                chart_points.get(local_row),
+                source_points.get(local_row),
+            )
+        children = _split_surface_chart_triangles(old_triangles, requested)
+        orientation = domain.patches[chart.patch].orientation
+        for child in children:
+            if curved_rows.isdisjoint(child):
+                continue
+            area = _root_edge_cross(*(chart.points[row] for row in child))
+            if area == 0 or (area > 0) != (orientation > 0):
+                raise _failure(
+                    "curved trim refinement folded a source chart cell",
+                    category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
+                    entity_ids=(int(chart.patch),),
+                )
+        chart.triangles = children
+    return changed
+
+
+def _finalize_refined_surface(
+    specification: SurfaceMeshingSpec,
+    preparation: domain_owner.SourcePreparation,
+    charts: list[_ChartMesh],
+    local_rows: list[dict[int, int]],
+    coordinates: list[np.ndarray],
+    source_dimensions: list[int],
+    source_indices: list[int],
+    source_parameters: list[tuple[float, float]],
+    curve_bounds_by_chart: tuple[dict[tuple[int, int], float], ...],
+    trim_edges: tuple[frozenset[tuple[int, int]], ...],
+    cell_bounds: dict[_CellBoundKey, tuple[float, float]],
+    fidelity_tolerance: float | None,
+    /,
+) -> _RefinedSurface:
+    """Publish the converged charts and recheck fixed trim incidence against its bounds."""
+    triangles_by_chart = tuple(
+        _chart_triangles(chart, mapping)
+        for chart, mapping in zip(charts, local_rows, strict=True)
+    )
+    triangles = np.concatenate(triangles_by_chart, axis=0)
+    triangle_patches = np.concatenate(
+        tuple(
+            np.full(rows.shape[0], chart.patch, dtype=np.int64)
+            for chart, rows in zip(charts, triangles_by_chart, strict=True)
+        )
+    )
+    triangle_parameters = np.concatenate(
+        tuple(
+            np.asarray(
+                [[chart.points[row] for row in cell] for cell in chart.triangles],
+                dtype=np.float64,
+            )
+            for chart in charts
+        ),
+        axis=0,
+    )
+    deviations = np.empty((triangles.shape[0],), dtype=np.float64)
+    normal_bounds = np.zeros_like(deviations)
+    offset = 0
+    for chart in charts:
+        count = len(chart.triangles)
+        parameters = triangle_parameters[offset : offset + count]
+        deviations[offset : offset + count], normal_values = _cached_cell_bounds(
+            preparation,
+            chart,
+            parameters,
+            cell_bounds,
+            specification.maximum_normal_deviation is not None,
+        )
+        if specification.maximum_normal_deviation is not None:
+            normal_bounds[offset : offset + count] = normal_values
+        deviations[offset : offset + count] = np.maximum(
+            deviations[offset : offset + count], chart.pole_deviation_bound
+        )
+        offset += count
+    coordinates_array = np.asarray(coordinates, dtype=np.float64)
+    quality = _quality_angle_degrees(coordinates_array, triangles)
+    curve_edge_bounds: dict[tuple[int, int, int], float] = {}
+    cell_offset = 0
+    for chart, local_to_global, bounds, edges in zip(
+        charts, local_rows, curve_bounds_by_chart, trim_edges, strict=True
+    ):
+        if frozenset(chart.boundary_edges) != edges:
+            raise _failure(
+                "physical surface refinement changed a fixed source trim edge",
+                category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
+                entity_ids=(int(chart.patch),),
+            )
+        for edge, (curve, _occurrence, _first, _last) in chart.boundary_edges.items():
+            bound = bounds[edge]
+            first_global, last_global = local_to_global[edge[0]], local_to_global[edge[1]]
+            vertex_pair = tuple(sorted((first_global, last_global)))
+            key = (curve, vertex_pair[0], vertex_pair[1])
+            curve_edge_bounds[key] = max(curve_edge_bounds.get(key, 0.0), bound)
+        _apply_curve_edge_bounds(
+            chart.triangles,
+            bounds,
+            deviations[cell_offset : cell_offset + len(chart.triangles)],
+        )
+        cell_offset += len(chart.triangles)
+    return _RefinedSurface(
+        tuple(charts),
+        tuple(local_rows),
+        coordinates_array,
+        np.asarray(source_dimensions, dtype=np.int8),
+        np.asarray(source_indices, dtype=np.int64),
+        np.asarray(source_parameters, dtype=np.float64),
+        triangles,
+        triangle_patches,
+        triangle_parameters,
+        deviations,
+        normal_bounds,
+        curve_edge_bounds,
+        float(np.min(quality, initial=math.inf)),
+        fidelity_tolerance,
+    )
+
+
 def _refine_charts(
     domain: domain_owner.MeshingDomain,
     charts: list[_ChartMesh],
@@ -4919,198 +5699,29 @@ def _refine_charts(
             quality_angle, math.degrees(specification.quality_target.minimum_angle)
         )
     while True:
-        # Each round's cells are reshaped physically before they are bounded.
-        physical = np.asarray(coordinates, dtype=np.float64)
-        for chart, mapping in zip(charts, local_rows, strict=True):
-            _flip_to_physical_angles(chart, mapping, physical, quality_angle)
-        triangles_by_chart = tuple(
-            _chart_triangles(chart, mapping)
-            for chart, mapping in zip(charts, local_rows, strict=True)
-        )
-        triangles = np.concatenate(triangles_by_chart, axis=0)
-        patches = np.concatenate(
-            tuple(
-                np.full(rows.shape[0], chart.patch, dtype=np.int64)
-                for chart, rows in zip(charts, triangles_by_chart, strict=True)
-            )
-        )
-        chart_parameters = np.concatenate(
-            tuple(
-                np.asarray(
-                    [
-                        [chart.points[row] for row in triangle]
-                        for triangle in chart.triangles
-                    ],
-                    dtype=np.float64,
-                )
-                for chart in charts
-            ),
-            axis=0,
-        )
-        physical = np.asarray(coordinates, dtype=np.float64)
-        edge_pairs = triangles[:, ((0, 1), (1, 2), (2, 0))]
-        edge_lengths = np.linalg.norm(
-            physical[edge_pairs[:, :, 0]] - physical[edge_pairs[:, :, 1]], axis=-1
-        )
-        maximum_edge = np.max(edge_lengths, axis=1)
-        deviations = np.empty((triangles.shape[0],), dtype=np.float64)
-        normal_bounds = np.zeros_like(deviations)
-        deviation_targets = np.full(
-            (triangles.shape[0],),
-            math.inf if fidelity_tolerance is None else fidelity_tolerance,
-        )
-        offset = 0
-        for chart, curve_bounds in zip(charts, curve_bounds_by_chart, strict=True):
-            count = len(chart.triangles)
-            local_parameters = chart_parameters[offset : offset + count]
-            if chart.patch in protected_surface_tolerance:
-                deviation_targets[offset : offset + count] = np.minimum(
-                    deviation_targets[offset : offset + count],
-                    protected_surface_tolerance[chart.patch],
-                )
-            deviations[offset : offset + count], normal_values = _cached_cell_bounds(
-                preparation,
-                chart,
-                local_parameters,
-                cell_bounds,
-                specification.maximum_normal_deviation is not None,
-            )
-            if specification.maximum_normal_deviation is not None:
-                normal_bounds[offset : offset + count] = normal_values
-            for row, triangle in enumerate(chart.triangles):
-                boundary_bound = max(
-                    (
-                        curve_bounds.get(_edge_key(first, last), 0.0)
-                        for first, last in (
-                            (triangle[0], triangle[1]),
-                            (triangle[1], triangle[2]),
-                            (triangle[2], triangle[0]),
-                        )
-                    ),
-                    default=0.0,
-                )
-                deviations[offset + row] = max(
-                    float(deviations[offset + row]),
-                    boundary_bound,
-                    chart.pole_deviation_bound,
-                )
-                limits = tuple(
-                    protected_curve_tolerance[curve]
-                    for curve in _triangle_boundary_curves(chart, triangle)
-                    if curve in protected_curve_tolerance
-                )
-                if limits:
-                    feature_tolerance = min(limits)
-                    deviation_targets[offset + row] = min(
-                        float(deviation_targets[offset + row]), feature_tolerance
-                    )
-            offset += count
-        if np.any(~np.isfinite(deviations)):
-            failed = np.flatnonzero(~np.isfinite(deviations))
-            raise _failure(
-                "source interpolation enclosure is unresolved over a represented chart cell",
-                category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
-                entity_ids=tuple(
-                    int(value) for value in np.unique(patches[failed]).tolist()
-                ),
-            )
-        if specification.maximum_normal_deviation is not None and np.any(
-            ~np.isfinite(normal_bounds)
-        ):
-            failed = np.flatnonzero(~np.isfinite(normal_bounds))
-            raise _failure(
-                "source normal-turn enclosure is unresolved over a represented chart cell",
-                category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
-                entity_ids=tuple(
-                    int(value) for value in np.unique(patches[failed]).tolist()
-                ),
-            )
-        edge_targets = np.asarray(
-            [schedule.spacing_fraction * patch_sizes[int(patch)] for patch in patches],
-            dtype=np.float64,
-        )
-        bad = (maximum_edge > edge_targets) | (deviations > deviation_targets)
-        if sine_upper is not None:
-            bad |= _hard_angle_violations(
-                physical, triangles, sine_upper, angle_bad_cache
-            )
-        if specification.maximum_normal_deviation is not None:
-            bad |= normal_bounds > specification.maximum_normal_deviation
-        # Physical longest-edge propagation alone can miss a full-turn chart
-        # edge whose endpoints happen to be physically close.  Keep the normal
-        # violations separate so a folded chart is split in parameter space.
-        normal_bad = _facet_normal_violations(
+        patches, edge_lengths, bad, normal_bad = _surface_refinement_violations(
             domain,
-            patches,
-            chart_parameters,
-            physical[triangles],
-            schedule.normal_deviation_aim,
+            specification,
+            schedule,
+            preparation,
+            charts,
+            local_rows,
+            coordinates,
+            quality_angle,
+            patch_sizes,
+            curve_bounds_by_chart,
+            cell_bounds,
+            fidelity_tolerance,
+            protected_surface_tolerance,
+            protected_curve_tolerance,
+            sine_upper,
+            angle_bad_cache,
         )
-        bad |= normal_bad
         local_bad = bool(np.any(bad))
 
-        # Bisect along the longest-edge propagation path of every bad cell
-        # inside its chart: the split edge is the longest edge of each cell of
-        # the chart sharing it, so no cell is bisected across a shorter interior
-        # edge. A trim edge bounds the chart, so a path reaching it as the
-        # longest edge splits it; its canonical curve identity gives every chart
-        # using that curve interval the same exact midpoint parameter.
-        split_edges: set[_LocalEdgeIdentity] = set()
-        if local_bad:
-            identities: list[tuple[_LocalEdgeIdentity, ...]] = []
-            cell_charts: list[int] = []
-            local_cells: list[int] = []
-            for chart_row, chart in enumerate(charts):
-                identities.extend(
-                    tuple(
-                        _local_edge_identity(chart, first, last)
-                        for first, last in (
-                            (triangle[0], triangle[1]),
-                            (triangle[1], triangle[2]),
-                            (triangle[2], triangle[0]),
-                        )
-                    )
-                    for triangle in chart.triangles
-                )
-                cell_charts.extend((chart_row,) * len(chart.triangles))
-                local_cells.extend(range(len(chart.triangles)))
-            cells_by_edge: dict[_LocalEdgeIdentity, list[int]] = {}
-            for cell, cell_identities in enumerate(identities):
-                for identity in cell_identities:
-                    cells_by_edge.setdefault(identity, []).append(cell)
-
-            def longest_identity(cell: int, /) -> _LocalEdgeIdentity:
-                index = max(
-                    range(3),
-                    key=lambda index: (
-                        edge_lengths[cell, index],
-                        identities[cell][index],
-                    ),
-                )
-                return identities[cell][index]
-
-            for cell in np.flatnonzero(bad).tolist():
-                if normal_bad[cell]:
-                    chart = charts[cell_charts[cell]]
-                    triangle = chart.triangles[local_cells[cell]]
-                    split_edges.add(_folded_chart_edge(chart, triangle, identities[cell]))
-                    continue
-                while True:
-                    identity = longest_identity(cell)
-                    onward = next(
-                        (
-                            other
-                            for other in cells_by_edge[identity]
-                            if other != cell
-                            and cell_charts[other] == cell_charts[cell]
-                            and longest_identity(other) != identity
-                        ),
-                        None,
-                    )
-                    if onward is None:
-                        split_edges.add(identity)
-                        break
-                    cell = onward
+        split_edges = _surface_refinement_split_edges(
+            charts, edge_lengths, bad, normal_bad, local_bad
+        )
         if seam_rounds is None:
             pending = local_bad
         else:
@@ -5126,191 +5737,17 @@ def _refine_charts(
         if not pending:
             break
 
-        changed = False
-        for chart, mapping in zip(charts, local_rows, strict=True):
-            old_triangles = tuple(chart.triangles)
-            requested: dict[tuple[int, int], int] = {}
-            curved_rows: set[int] = set()
-            all_edges = {
-                _edge_key(edge[0], edge[1])
-                for triangle in old_triangles
-                for edge in (
-                    (triangle[0], triangle[1]),
-                    (triangle[1], triangle[2]),
-                    (triangle[2], triangle[0]),
-                )
-            }
-            for edge in all_edges:
-                if _local_edge_identity(chart, *edge) not in split_edges:
-                    continue
-                first, last = edge
-                first_uv, last_uv = chart.points[first], chart.points[last]
-                midpoint_uv = (
-                    (first_uv[0] + last_uv[0]) / 2,
-                    (first_uv[1] + last_uv[1]) / 2,
-                )
-                boundary = chart.boundary_edges.get(edge)
-                if boundary is not None:
-                    # A curved trim is split at its p-curve point of the midpoint
-                    # parameter; the chord midpoint lies off the source curve.
-                    patch_row, loop_row, use_row = boundary[1]
-                    use = domain.patches[patch_row].loops[loop_row][use_row]
-                    if isinstance(use, domain_owner.PatchCurveUse) and not isinstance(
-                        use.pcurve, (ExactLineCurve, LineCurve)
-                    ):
-                        midpoint_uv = _use_chart_point(
-                            use, (boundary[2] + boundary[3]) / 2
-                        )
-                        curved_rows.add(len(chart.points))
-                represented_midpoint = (
-                    float(midpoint_uv[0]),
-                    float(midpoint_uv[1]),
-                )
-                if midpoint_uv in (first_uv, last_uv) or represented_midpoint in (
-                    (float(first_uv[0]), float(first_uv[1])),
-                    (float(last_uv[0]), float(last_uv[1])),
-                ):
-                    raise _failure(
-                        "surface refinement reached binary64 chart resolution before meeting the physical schedule",
-                        category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
-                        entity_ids=(int(chart.patch),),
-                    )
-                local_row = len(chart.points)
-                chart.points.append(midpoint_uv)
-                if boundary is not None:
-                    curve, occurrence, source_first, source_last = boundary
-                    first_parameter, last_parameter = chart.edge_parameters(
-                        (first, last), curve, (source_first, source_last)
-                    )
-                    if first_parameter is None or last_parameter is None:
-                        raise _failure(
-                            "source curve refinement lost exact endpoint parameters",
-                            category=MeshingFailureCategory.INVALID_SOURCE,
-                            entity_ids=(int(curve),),
-                        )
-                    if (first_parameter, last_parameter) == (source_first, source_last):
-                        source_first_row, source_last_row = first, last
-                    elif (first_parameter, last_parameter) == (source_last, source_first):
-                        source_first_row, source_last_row = last, first
-                    else:
-                        raise _failure(
-                            "source curve refinement parameters disagree with exact edge ancestry",
-                            category=MeshingFailureCategory.INVALID_SOURCE,
-                            entity_ids=(int(curve),),
-                        )
-                    midpoint_parameter = (source_first + source_last) / 2
-                    if midpoint_parameter in (source_first, source_last) or float(
-                        midpoint_parameter
-                    ) in (float(source_first), float(source_last)):
-                        raise _failure(
-                            "source curve refinement reached parameter resolution before meeting its physical schedule",
-                            category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
-                            entity_ids=(int(curve),),
-                        )
-                    chart.curve_parameters[(local_row, curve)] = midpoint_parameter
-                    chart.boundary_edges.pop(edge)
-                    chart.boundary_edges[_edge_key(source_first_row, local_row)] = (
-                        curve,
-                        occurrence,
-                        source_first,
-                        midpoint_parameter,
-                    )
-                    chart.boundary_edges[_edge_key(local_row, source_last_row)] = (
-                        curve,
-                        occurrence,
-                        midpoint_parameter,
-                        source_last,
-                    )
-                changed = True
-                requested[edge] = local_row
-            if not requested:
-                continue
-            chart_points, source_points = _chart_vertex_points(
-                domain, chart, list(requested.values())
-            )
-            for local_row in requested.values():
-                mapping[local_row] = _add_global_vertex(
-                    domain,
-                    chart,
-                    local_row,
-                    global_rows,
-                    coordinates,
-                    source_dimensions,
-                    source_indices,
-                    source_parameters,
-                    chart_points.get(local_row),
-                    source_points.get(local_row),
-                )
-            children: list[tuple[int, int, int]] = []
-            for triangle in old_triangles:
-                a, b, c = triangle
-                ab_key, bc_key, ca_key = (
-                    _edge_key(a, b),
-                    _edge_key(b, c),
-                    _edge_key(c, a),
-                )
-                ab, bc, ca = (
-                    requested.get(ab_key),
-                    requested.get(bc_key),
-                    requested.get(ca_key),
-                )
-                split_count = sum(value is not None for value in (ab, bc, ca))
-                if split_count == 0:
-                    children.append(triangle)
-                elif split_count == 1:
-                    if ab is not None:
-                        children.extend(((a, ab, c), (ab, b, c)))
-                    elif bc is not None:
-                        children.extend(((b, bc, a), (bc, c, a)))
-                    else:
-                        if ca is None:
-                            raise RuntimeError(
-                                "Single-split surface triangle is missing its split vertex."
-                            )
-                        children.extend(((c, ca, b), (ca, a, b)))
-                elif split_count == 2:
-                    if ca is None:
-                        center, left, right, left_mid, right_mid = b, a, c, ab, bc
-                    elif ab is None:
-                        center, left, right, left_mid, right_mid = c, b, a, bc, ca
-                    else:
-                        center, left, right, left_mid, right_mid = a, c, b, ca, ab
-                    if left_mid is None or right_mid is None:
-                        raise RuntimeError(
-                            "Double-split surface triangle is missing its split vertices."
-                        )
-                    children.extend(
-                        (
-                            (center, right_mid, left_mid),
-                            (left, left_mid, right),
-                            (left_mid, right_mid, right),
-                        )
-                    )
-                else:
-                    if ab is None or bc is None or ca is None:
-                        raise RuntimeError(
-                            "Triple-split surface triangle is missing its split vertices."
-                        )
-                    children.extend(
-                        (
-                            (a, ab, ca),
-                            (ab, b, bc),
-                            (ca, bc, c),
-                            (ab, bc, ca),
-                        )
-                    )
-            orientation = domain.patches[chart.patch].orientation
-            for child in children:
-                if curved_rows.isdisjoint(child):
-                    continue
-                area = _root_edge_cross(*(chart.points[row] for row in child))
-                if area == 0 or (area > 0) != (orientation > 0):
-                    raise _failure(
-                        "curved trim refinement folded a source chart cell",
-                        category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
-                        entity_ids=(int(chart.patch),),
-                    )
-            chart.triangles = children
+        changed = _apply_surface_refinement_splits(
+            domain,
+            charts,
+            local_rows,
+            coordinates,
+            source_dimensions,
+            source_indices,
+            source_parameters,
+            global_rows,
+            split_edges,
+        )
         if local_bad and not changed:
             raise _failure(
                 "surface refinement is stalled while physical schedule violations remain",
@@ -5325,85 +5762,18 @@ def _refine_charts(
             )
             trim_edges = tuple(frozenset(chart.boundary_edges) for chart in charts)
 
-    triangles_by_chart = tuple(
-        _chart_triangles(chart, mapping)
-        for chart, mapping in zip(charts, local_rows, strict=True)
-    )
-    triangles = np.concatenate(triangles_by_chart, axis=0)
-    triangle_patches = np.concatenate(
-        tuple(
-            np.full(rows.shape[0], chart.patch, dtype=np.int64)
-            for chart, rows in zip(charts, triangles_by_chart, strict=True)
-        )
-    )
-    triangle_parameters = np.concatenate(
-        tuple(
-            np.asarray(
-                [[chart.points[row] for row in cell] for cell in chart.triangles],
-                dtype=np.float64,
-            )
-            for chart in charts
-        ),
-        axis=0,
-    )
-    deviations = np.empty((triangles.shape[0],), dtype=np.float64)
-    normal_bounds = np.zeros_like(deviations)
-    offset = 0
-    for chart in charts:
-        count = len(chart.triangles)
-        parameters = triangle_parameters[offset : offset + count]
-        deviations[offset : offset + count], normal_values = _cached_cell_bounds(
-            preparation,
-            chart,
-            parameters,
-            cell_bounds,
-            specification.maximum_normal_deviation is not None,
-        )
-        if specification.maximum_normal_deviation is not None:
-            normal_bounds[offset : offset + count] = normal_values
-        deviations[offset : offset + count] = np.maximum(
-            deviations[offset : offset + count], chart.pole_deviation_bound
-        )
-        offset += count
-    coordinates_array = np.asarray(coordinates, dtype=np.float64)
-    quality = _quality_angle_degrees(coordinates_array, triangles)
-    curve_edge_bounds: dict[tuple[int, int, int], float] = {}
-    cell_offset = 0
-    for chart, local_to_global, bounds, edges in zip(
-        charts, local_rows, curve_bounds_by_chart, trim_edges, strict=True
-    ):
-        if frozenset(chart.boundary_edges) != edges:
-            raise _failure(
-                "physical surface refinement changed a fixed source trim edge",
-                category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
-                entity_ids=(int(chart.patch),),
-            )
-        for edge, (curve, _occurrence, _first, _last) in chart.boundary_edges.items():
-            bound = bounds[edge]
-            first_global, last_global = local_to_global[edge[0]], local_to_global[edge[1]]
-            vertex_pair = tuple(sorted((first_global, last_global)))
-            key = (curve, vertex_pair[0], vertex_pair[1])
-            curve_edge_bounds[key] = max(curve_edge_bounds.get(key, 0.0), bound)
-        _apply_curve_edge_bounds(
-            chart.triangles,
-            bounds,
-            deviations[cell_offset : cell_offset + len(chart.triangles)],
-        )
-        cell_offset += len(chart.triangles)
-    return _RefinedSurface(
-        tuple(charts),
-        tuple(local_rows),
-        coordinates_array,
-        np.asarray(source_dimensions, dtype=np.int8),
-        np.asarray(source_indices, dtype=np.int64),
-        np.asarray(source_parameters, dtype=np.float64),
-        triangles,
-        triangle_patches,
-        triangle_parameters,
-        deviations,
-        normal_bounds,
-        curve_edge_bounds,
-        float(np.min(quality, initial=math.inf)),
+    return _finalize_refined_surface(
+        specification,
+        preparation,
+        charts,
+        local_rows,
+        coordinates,
+        source_dimensions,
+        source_indices,
+        source_parameters,
+        curve_bounds_by_chart,
+        trim_edges,
+        cell_bounds,
         fidelity_tolerance,
     )
 
@@ -6460,219 +6830,242 @@ class _PreparedNativeSurface(StrictModule, NonTrainableState):
                 "physical surface triangles miss the hard minimum-angle target",
                 category=MeshingFailureCategory.COMPLIANCE_FAILED,
             )
-        construction = _surface_construction(
-            domain,
-            refined,
-            self.roots,
-            curve_ids,
-            self.schedule,
-        )
-        # Patches separating two regions make a non-manifold multiregion surface:
-        # each is triangulated once, and the region-labeled topology admits its
-        # junction edges and certifies every region boundary closed.
-        multiregion_surface = domain.multiregion_surface(
-            refined.coordinates,
-            refined.triangles,
-            refined.triangle_patches,
-            vertex_global_ids=np.arange(refined.coordinates.shape[0], dtype=np.int64),
-            cell_global_ids=np.arange(refined.triangles.shape[0], dtype=np.int64),
-        )
-        mesh = cell_mesh_owner.CellMesh.from_triangles(
-            refined.coordinates,
-            refined.triangles,
-            numeric_version=domain.source_revision,
-            multiregion_surface=multiregion_surface,
-        )
-        geometry = CellGeometrySpec.affine(mesh)
-        association_values = surface_associations(domain, mesh, construction)
-        boundary_cover = self.boundary_source.boundary_chart_cover(
-            preparation=preparation
-        )
-        if not boundary_cover.complete:
-            raise _failure(
-                "source boundary query could not certify complete trimmed-chart coverage",
-                category=MeshingFailureCategory.INVALID_SOURCE,
-                entity_ids=tuple(int(patch) for patch in self.selected_patches),
-            )
-        root_parameter_exact = tuple(
-            tuple(chart.points[point] for point in triangle)
-            for chart in refined.charts
-            for triangle in chart.triangles
-        )
-        surface_source = surface_support_owner.SurfaceSourceCharts(
-            domain,
-            mesh,
-            geometry,
-            self.coordinate_contract,
-            construction.triangle_parameters,
-            construction.triangle_patches,
-            association_values,
-            self.boundary_source,
-            source_root_cell_ids=construction.triangle_source_cells,
-            source_piece_ids=construction.triangle_source_pieces,
-            root_parameter_exact=root_parameter_exact,
-            boundary_occurrences=construction.boundary_occurrences,
-            trim_roots=tuple(
-                root for chart in refined.charts for root in chart.trim_roots
-            ),
-        )
-        organization = _organization(
-            domain,
-            self.specification,
-            self.scope_ids,
-            mesh,
-            construction.triangle_patches,
-            association_values,
-        )
-        cell_ids = np.asarray(mesh.blocks[0].global_ids, dtype=np.int64)
-        cell_tags = tuple(
-            domain.entity_id(2, int(patch))
-            for patch in construction.triangle_patches.tolist()
-        )
-        metadata = SurfaceMetadata(
-            source_id=domain.source_id,
-            source_revision=domain.source_revision,
-            coordinate_contract=self.coordinate_contract,
-            provenance=("native_parametric_surface", domain.domain_id),
-            cell_tags=cell_tags,
-        )
-        # A manifold `SurfaceModel` boundary exists only for manifold surfaces; a
-        # multiregion surface publishes its region-labeled topology instead, from
-        # which each region's closed boundary is selected by side.
-        boundary = (
-            SurfaceModel.from_triangles(
-                refined.coordinates,
-                refined.triangles,
-                metadata,
-                vertex_global_ids=np.asarray(mesh.vertex_global_ids, dtype=np.int64),
-                cell_global_ids=cell_ids,
-                numeric_version=domain.source_revision,
-            )
-            if multiregion_surface is None
-            else None
-        )
-        organization = NativeMeshOrganization(
-            boundary=boundary,
-            patches=organization.patches,
-            zones=organization.zones,
-            labels=organization.labels,
-            attributes=organization.attributes,
-            associations=association_values,
-            region_boundary_evidence=organization.region_boundary_evidence,
-            surface_source=surface_source,
-            multiregion_surface=multiregion_surface,
-        )
-        compliance = _compliance(
-            self.specification,
-            domain,
-            self.schedule,
-            refined,
-            self.size_values,
-            self.selected_patches,
-        )
-        junctions: dict[int, set[int]] = {}
-        for curve in curve_ids:
-            source_curve = domain.curves[curve]
-            junctions.setdefault(source_curve.start, set()).add(curve)
-            junctions.setdefault(source_curve.end, set()).add(curve)
-        junction_rows = {
-            row
-            for row, (dimension, index) in enumerate(
-                zip(
-                    refined.vertex_source_dimensions.tolist(),
-                    refined.vertex_source_indices.tolist(),
-                    strict=True,
-                )
-            )
-            if dimension == 0 and len(junctions.get(index, ())) > 1
-        }
-        junction_ids = np.asarray(mesh.vertex_global_ids, dtype=np.int64)[
-            np.asarray(sorted(junction_rows), dtype=np.int64)
-        ]
-        surface_witness = surface_source.chart_witness
-        scoped_fidelity = []
-        for feature in self.specification.protected_features:
-            if not feature.hard:
-                continue
-            feature_ids = np.asarray(feature.scope.entity_ids, dtype=np.int64)
-            match feature.feature_kind:
-                case FeatureKind.CURVE:
-                    feature_query = _domain_curve_source_query(domain, feature_ids)
-                    feature_witness = _surface_curve_chart_witness(
-                        mesh, geometry, domain, feature_query, construction
-                    )
-                case FeatureKind.CORNER:
-                    feature_query = self.boundary_source
-                    feature_witness = _surface_point_witness(
-                        mesh,
-                        geometry,
-                        domain,
-                        feature_query,
-                        feature_ids,
-                        refined,
-                    )
-                case FeatureKind.SURFACE:
-                    patch_lookup = _scope_rows(self.scope_ids, 2)
-                    feature_patches = tuple(
-                        sorted(
-                            patch_lookup[int(identifier)] for identifier in feature_ids
-                        )
-                    )
-                    # Resolve scope IDs through source rows, and require the
-                    # witness to cover exactly the primary query's patch rows.
-                    if (
-                        self.boundary_source.domain is domain
-                        and surface_source.boundary_source is self.boundary_source
-                        and feature_patches == self.boundary_source.patches
-                        and set(np.asarray(surface_witness.patches).tolist())
-                        == set(feature_patches)
-                    ):
-                        feature_query = self.boundary_source
-                        feature_witness = surface_witness
-                    else:
-                        feature_query = domain_boundary_owner.MeshingDomainBoundarySource(
-                            domain, feature_patches
-                        )
-                        feature_witness = surface_source.chart_witness
-                case FeatureKind.MATERIAL_INTERFACE:
-                    raise _failure(
-                        "material-interface feature constraints are not admitted",
-                        category=MeshingFailureCategory.UNSUPPORTED_COMBINATION,
-                    )
-                case _:
-                    assert_never(feature.feature_kind)
-            scoped_fidelity.append(
-                (feature_query, feature_witness, feature.maximum_deviation)
-            )
-        proof_tolerance = refined.fidelity_tolerance
-        if proof_tolerance is None:
-            from ...geometry._source_interpolation import exact_affine_boundary_source
+        return _publish_native_surface(self, refined, preparation, curve_ids)
 
-            if exact_affine_boundary_source(self.boundary_source):
-                # This is an internal zero-distance proof obligation, not an
-                # authored meshing control; acceptance still proves the chart.
-                proof_tolerance = 0.0
-        certification = NativeCertificationRequest(
-            MeshCertificationSchedule("surface"),
-            domain.source_id,
-            domain.source_revision,
-            fidelity_source=self.boundary_source,
-            fidelity_tolerance=proof_tolerance,
-            junction_vertices=junction_ids if junction_ids.size else None,
-            protected_features=self.specification.protected_features,
-            maximum_normal_deviation=self.specification.maximum_normal_deviation,
-            fidelity_witness=surface_witness,
-            scoped_fidelity=tuple(scoped_fidelity),
-            feature_source=domain,
+
+def _surface_triangle_certification(
+    self: _PreparedNativeSurface,
+    refined: _RefinedSurface,
+    curve_ids: tuple[int, ...],
+    mesh: cell_mesh_owner.CellMesh,
+    geometry: CellGeometrySpec,
+    surface_source: surface_support_owner.SurfaceSourceCharts,
+    construction: SurfaceConstruction,
+    /,
+) -> NativeCertificationRequest:
+    """Bind exact junction IDs and scoped feature witnesses before native acceptance."""
+    domain = self.domain
+    junctions: dict[int, set[int]] = {}
+    for curve in curve_ids:
+        source_curve = domain.curves[curve]
+        junctions.setdefault(source_curve.start, set()).add(curve)
+        junctions.setdefault(source_curve.end, set()).add(curve)
+    junction_rows = {
+        row
+        for row, (dimension, index) in enumerate(
+            zip(
+                refined.vertex_source_dimensions.tolist(),
+                refined.vertex_source_indices.tolist(),
+                strict=True,
+            )
         )
-        return NativeMeshConstruction(
-            mesh,
-            self.coordinate_contract,
-            compliance,
-            certification,
-            geometry=geometry,
-            organization=organization,
+        if dimension == 0 and len(junctions.get(index, ())) > 1
+    }
+    junction_ids = np.asarray(mesh.vertex_global_ids, dtype=np.int64)[
+        np.asarray(sorted(junction_rows), dtype=np.int64)
+    ]
+    surface_witness = surface_source.chart_witness
+    scoped_fidelity = []
+    for feature in self.specification.protected_features:
+        if not feature.hard:
+            continue
+        feature_ids = np.asarray(feature.scope.entity_ids, dtype=np.int64)
+        match feature.feature_kind:
+            case FeatureKind.CURVE:
+                feature_query = _domain_curve_source_query(domain, feature_ids)
+                feature_witness = _surface_curve_chart_witness(
+                    mesh, geometry, domain, feature_query, construction
+                )
+            case FeatureKind.CORNER:
+                feature_query = self.boundary_source
+                feature_witness = _surface_point_witness(
+                    mesh,
+                    geometry,
+                    domain,
+                    feature_query,
+                    feature_ids,
+                    refined,
+                )
+            case FeatureKind.SURFACE:
+                patch_lookup = _scope_rows(self.scope_ids, 2)
+                feature_patches = tuple(
+                    sorted(patch_lookup[int(identifier)] for identifier in feature_ids)
+                )
+                # Resolve scope IDs through source rows, and require the
+                # witness to cover exactly the primary query's patch rows.
+                if (
+                    self.boundary_source.domain is domain
+                    and surface_source.boundary_source is self.boundary_source
+                    and feature_patches == self.boundary_source.patches
+                    and set(np.asarray(surface_witness.patches).tolist())
+                    == set(feature_patches)
+                ):
+                    feature_query = self.boundary_source
+                    feature_witness = surface_witness
+                else:
+                    feature_query = domain_boundary_owner.MeshingDomainBoundarySource(
+                        domain, feature_patches
+                    )
+                    feature_witness = surface_source.chart_witness
+            case FeatureKind.MATERIAL_INTERFACE:
+                raise _failure(
+                    "material-interface feature constraints are not admitted",
+                    category=MeshingFailureCategory.UNSUPPORTED_COMBINATION,
+                )
+            case _:
+                assert_never(feature.feature_kind)
+        scoped_fidelity.append(
+            (feature_query, feature_witness, feature.maximum_deviation)
         )
+    proof_tolerance = refined.fidelity_tolerance
+    if proof_tolerance is None:
+        from ...geometry._source_interpolation import exact_affine_boundary_source
+
+        if exact_affine_boundary_source(self.boundary_source):
+            # This is an internal zero-distance proof obligation, not an
+            # authored meshing control; acceptance still proves the chart.
+            proof_tolerance = 0.0
+    return NativeCertificationRequest(
+        MeshCertificationSchedule("surface"),
+        domain.source_id,
+        domain.source_revision,
+        fidelity_source=self.boundary_source,
+        fidelity_tolerance=proof_tolerance,
+        junction_vertices=junction_ids if junction_ids.size else None,
+        protected_features=self.specification.protected_features,
+        maximum_normal_deviation=self.specification.maximum_normal_deviation,
+        fidelity_witness=surface_witness,
+        scoped_fidelity=tuple(scoped_fidelity),
+        feature_source=domain,
+    )
+
+
+def _publish_native_surface(
+    self: _PreparedNativeSurface,
+    refined: _RefinedSurface,
+    preparation: domain_owner.SourcePreparation,
+    curve_ids: tuple[int, ...],
+    /,
+) -> NativeMeshConstruction:
+    """Realize the converged triangle charts and package native acceptance evidence."""
+    domain = self.domain
+    construction = _surface_construction(
+        domain,
+        refined,
+        self.roots,
+        curve_ids,
+        self.schedule,
+    )
+    # Patches separating two regions make a non-manifold multiregion surface:
+    # each is triangulated once, and the region-labeled topology admits its
+    # junction edges and certifies every region boundary closed.
+    multiregion_surface = domain.multiregion_surface(
+        refined.coordinates,
+        refined.triangles,
+        refined.triangle_patches,
+        vertex_global_ids=np.arange(refined.coordinates.shape[0], dtype=np.int64),
+        cell_global_ids=np.arange(refined.triangles.shape[0], dtype=np.int64),
+    )
+    mesh = cell_mesh_owner.CellMesh.from_triangles(
+        refined.coordinates,
+        refined.triangles,
+        numeric_version=domain.source_revision,
+        multiregion_surface=multiregion_surface,
+    )
+    geometry = CellGeometrySpec.affine(mesh)
+    association_values = surface_associations(domain, mesh, construction)
+    boundary_cover = self.boundary_source.boundary_chart_cover(preparation=preparation)
+    if not boundary_cover.complete:
+        raise _failure(
+            "source boundary query could not certify complete trimmed-chart coverage",
+            category=MeshingFailureCategory.INVALID_SOURCE,
+            entity_ids=tuple(int(patch) for patch in self.selected_patches),
+        )
+    root_parameter_exact = tuple(
+        tuple(chart.points[point] for point in triangle)
+        for chart in refined.charts
+        for triangle in chart.triangles
+    )
+    surface_source = surface_support_owner.SurfaceSourceCharts(
+        domain,
+        mesh,
+        geometry,
+        self.coordinate_contract,
+        construction.triangle_parameters,
+        construction.triangle_patches,
+        association_values,
+        self.boundary_source,
+        source_root_cell_ids=construction.triangle_source_cells,
+        source_piece_ids=construction.triangle_source_pieces,
+        root_parameter_exact=root_parameter_exact,
+        boundary_occurrences=construction.boundary_occurrences,
+        trim_roots=tuple(root for chart in refined.charts for root in chart.trim_roots),
+    )
+    organization = _organization(
+        domain,
+        self.specification,
+        self.scope_ids,
+        mesh,
+        construction.triangle_patches,
+        association_values,
+    )
+    cell_ids = np.asarray(mesh.blocks[0].global_ids, dtype=np.int64)
+    cell_tags = tuple(
+        domain.entity_id(2, int(patch))
+        for patch in construction.triangle_patches.tolist()
+    )
+    metadata = SurfaceMetadata(
+        source_id=domain.source_id,
+        source_revision=domain.source_revision,
+        coordinate_contract=self.coordinate_contract,
+        provenance=("native_parametric_surface", domain.domain_id),
+        cell_tags=cell_tags,
+    )
+    # A manifold `SurfaceModel` boundary exists only for manifold surfaces; a
+    # multiregion surface publishes its region-labeled topology instead, from
+    # which each region's closed boundary is selected by side.
+    boundary = (
+        SurfaceModel.from_triangles(
+            refined.coordinates,
+            refined.triangles,
+            metadata,
+            vertex_global_ids=np.asarray(mesh.vertex_global_ids, dtype=np.int64),
+            cell_global_ids=cell_ids,
+            numeric_version=domain.source_revision,
+        )
+        if multiregion_surface is None
+        else None
+    )
+    organization = NativeMeshOrganization(
+        boundary=boundary,
+        patches=organization.patches,
+        zones=organization.zones,
+        labels=organization.labels,
+        attributes=organization.attributes,
+        associations=association_values,
+        region_boundary_evidence=organization.region_boundary_evidence,
+        surface_source=surface_source,
+        multiregion_surface=multiregion_surface,
+    )
+    compliance = _compliance(
+        self.specification,
+        domain,
+        self.schedule,
+        refined,
+        self.size_values,
+        self.selected_patches,
+    )
+    certification = _surface_triangle_certification(
+        self, refined, curve_ids, mesh, geometry, surface_source, construction
+    )
+    return NativeMeshConstruction(
+        mesh,
+        self.coordinate_contract,
+        compliance,
+        certification,
+        geometry=geometry,
+        organization=organization,
+    )
 
 
 @dataclass(frozen=True, slots=True, eq=False)

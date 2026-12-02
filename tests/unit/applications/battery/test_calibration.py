@@ -305,7 +305,9 @@ def _two_experiment_plan(*, domain_limit: Any = 1.0e6) -> Any:
     )
 
 
-def test_calibration_scenario_1() -> None:
+def test_multi_experiment_native_problems_share_physics_and_apply_masks_whitening() -> (
+    None
+):
     plan = _two_experiment_plan()
     prepared = plan.prepare()
     position = plan.parameter_space.initial
@@ -339,6 +341,9 @@ def test_calibration_scenario_1() -> None:
     assert physical.shared_physical["rate_v_s"] == pytest.approx(2.0)
     assert np.isfinite(np.asarray(posterior.log_likelihood(physical)))
     assert np.isfinite(np.asarray(composite.objective(position)))
+
+
+def test_precision_whitening_jvp_jacobian_and_jit_agree() -> None:
     record = _record("one", 1.0, 2.0, 0.0)
     layout = battery_calibration_coordinate_layout(record, ("voltage_v",))
     precision = 4.0 * jnp.eye(3)
@@ -393,6 +398,9 @@ def test_calibration_scenario_1() -> None:
     raw = prediction - record.voltage_v
     expected = np.asarray(2.0 * raw)
     np.testing.assert_allclose(prepared.residual(position), expected, rtol=2.0e-5)
+
+
+def test_declared_domain_failure_is_invalid_but_programming_error_propagates() -> None:
     invalid_plan = _two_experiment_plan(domain_limit=2.0)
     invalid_residual = invalid_plan.prepare().residual(
         invalid_plan.parameter_space.initial

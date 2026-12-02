@@ -222,7 +222,7 @@ def _dynamic_velocity(prepared: Any) -> Any:
     )
 
 
-def test_ocean_mac_les_scenario_1() -> None:
+def test_ocean_les_requires_explicit_complete_named_scalar_declarations() -> None:
     discretization = _discretization()
     reference = phx.applications.ocean.LinearSeawaterReference()
     with pytest.raises(ValueError, match="explicit named scalar SGS"):
@@ -246,6 +246,9 @@ def test_ocean_mac_les_scenario_1() -> None:
             algebraic_les=_algebraic_les(discretization),
             scalar_sgs=incomplete,
         )
+
+
+def test_ocean_les_prescribed_surface_flux_is_total_and_not_duplicated() -> None:
     imposed = phx.discretization.MACScalarBoundaryCondition("flux", 3.0e-5)
     _, ocean = _ocean_with_algebraic_les(temperature_flux=imposed)
     state = ocean.initial_state(
@@ -272,6 +275,9 @@ def test_ocean_mac_les_scenario_1() -> None:
         jnp.take(result.sgs_diffusive_fluxes[2], -1, axis=2),
         0.0,
     )
+
+
+def test_ocean_ksgs_step_rejects_a_negative_candidate_without_flooring() -> None:
     _, ocean = _ocean_with_ksgs(StaticKSGSPlan)
     velocity = tuple(
         jnp.zeros(layout.shape) for layout in ocean.operators.discretization.face_layouts
@@ -302,6 +308,9 @@ def test_ocean_mac_les_scenario_1() -> None:
         result.accepted_state.coordinates,
         continuation.coordinates,
     )
+
+
+def test_named_runtime_scalar_sgs_flux_and_ledgers_are_separated() -> None:
     discretization = _discretization(periodic_vertical=True)
     operators = phx.discretization.MACOperatorPlan(discretization).prepare()
     layout = MACScalarLayout(operators, ("salinity", "temperature"))
@@ -357,6 +366,9 @@ def test_ocean_mac_les_scenario_1() -> None:
     assert diagnostics.fields["temperature"].sgs_diffusive_variance_rate < 0.0
     np.testing.assert_allclose(result["salinity"].sgs_diffusive_divergence, 0.0)
     assert bool(diagnostics.success)
+
+
+def test_stable_and_unstable_ocean_mixing_have_opposite_potential_energy_signs() -> None:
     _, ocean = _ocean_with_algebraic_les()
     stable = ocean.initial_state(
         _velocity(ocean),
@@ -425,7 +437,7 @@ def test_ocean_les_uses_one_momentum_stage_for_scalar_ratios_and_energy_ledgers(
     assert not bool(restriction.success)
 
 
-def test_ocean_mac_les_scenario_2() -> None:
+def test_zero_coefficient_les_has_no_les_parity() -> None:
     discretization, les_ocean = _ocean_with_algebraic_les(coefficient=0.0)
     reference = les_ocean.plan.reference
     baseline = phx.applications.ocean.CartesianBoussinesqOceanPlan(
@@ -452,6 +464,9 @@ def test_ocean_mac_les_scenario_2() -> None:
         np.testing.assert_allclose(
             les_stage.scalar_rates[name], baseline_stage.scalar_rates[name]
         )
+
+
+def test_dynamic_ksgs_uses_exact_periodic_uniform_filter_and_updates_history() -> None:
     discretization, prepared = _dynamic_mac()
     assert prepared.test_filter is not None
     assert prepared.test_filter.plan.test_filter.filter_id == (
@@ -499,6 +514,9 @@ def test_ocean_mac_les_scenario_2() -> None:
         != initial.eddy_viscosity_coefficient
     )
     assert bool(updated.success)
+
+
+def test_dynamic_ksgs_rejected_update_retains_committed_history_exactly() -> None:
     discretization, prepared = _dynamic_mac()
     kinetic = jnp.full(discretization.cell_shape, 2.0e-4)
     viscosity = jnp.full(discretization.cell_shape, 1.0e-4)
@@ -538,6 +556,9 @@ def test_ocean_mac_les_scenario_2() -> None:
         strict=True,
     ):
         np.testing.assert_array_equal(left, right)
+
+
+def test_low_re_ksgs_resolves_wall_distance_damping_and_sqrt_k_gradient() -> None:
     discretization = _discretization()
     reference = phx.applications.ocean.LinearSeawaterReference()
     plan = LowReKSGSPlan(
@@ -590,6 +611,9 @@ def test_ocean_mac_les_scenario_2() -> None:
         stage.ksgs.result.contributions.low_re_dissipation,
     )
     assert bool(stage.success)
+
+
+def test_low_re_ksgs_refuses_free_slip_only_wall_distance() -> None:
     discretization = _discretization()
     operators = phx.discretization.MACOperatorPlan(discretization).prepare()
     momentum = phx.discretization.MACMomentumPlan(

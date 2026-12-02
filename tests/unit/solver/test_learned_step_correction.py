@@ -68,7 +68,7 @@ def _trajectory(problem: Any) -> Any:
     return phx.solver.FixedStepRolloutPlan(retention="trajectory").rollout(problem)
 
 
-def test_learned_step_correction_scenario_1() -> None:
+def test_admitted_correction_changes_the_rollout() -> None:
     bias = jnp.asarray([0.01, -0.01])
     corrected = _trajectory(
         _problem(_correction(bias, conserved=[[1.0, 1.0]], lower_bounds=0.0))
@@ -97,6 +97,9 @@ def test_learned_step_correction_scenario_1() -> None:
         rtol=1e-12,
     )
     assert not jnp.allclose(corrected.final_state, native.final_state)
+
+
+def test_rejected_correction_keeps_the_native_rollout_with_reason_bits() -> None:
     for bias, checks, reasons in (
         (
             (jnp.nan, 0.0),
@@ -116,6 +119,9 @@ def test_learned_step_correction_scenario_1() -> None:
         assert jnp.all(corrected.transform_correction_norm == 0.0)
         assert not jnp.any(corrected.transform_admissibility.eligible)
         assert jnp.all(corrected.transform_admissibility.reason_bits == int(reasons))
+
+
+def test_rejected_transaction_commits_the_unchanged_native_candidate() -> None:
     correction = _correction(jnp.asarray([0.5, -0.5]))
     native = 0.9 * INITIAL
 
@@ -127,6 +133,9 @@ def test_learned_step_correction_scenario_1() -> None:
     assert jnp.array_equal(transaction.proposed, native + jnp.asarray([0.5, -0.5]))
     assert jnp.array_equal(committed.state, native)
     assert int(committed.evidence.reason_bits) == int(Reason.STABILITY_BOUND)
+
+
+def test_composite_transforms_keep_every_correction_reason() -> None:
     admitted = _correction(jnp.asarray([0.01, -0.01]))
     rejected = _correction(jnp.asarray([0.01, 0.01]), conserved=[[1.0, 1.0]])
     composite = phx.solver.CompositeAcceptedStepTransform((admitted, rejected))
@@ -198,7 +207,7 @@ def test_checkpointed_rollout_gradients_match_finite_differences() -> None:
         np.testing.assert_allclose(directional, finite_difference, rtol=1e-6)
 
 
-def test_learned_step_correction_scenario_2() -> None:
+def test_correction_slot_confers_discretization_authority() -> None:
     contract = _correction(jnp.zeros(2)).component_contract()
 
     assert contract.authority is phx.ComponentAuthority.DISCRETIZATION
@@ -207,6 +216,9 @@ def test_learned_step_correction_scenario_2() -> None:
         phx.dynamics.AbstractDiscreteModelRolloutTransition.slot_contract().authority
         is phx.ComponentAuthority.MODEL
     )
+
+
+def test_correction_refuses_inconsistent_declarations() -> None:
     for keywords, message in (
         ({"state_shape": (3,)}, "2 \\* state size features"),
         ({"conservation_tolerance": 1e-8}, "requires conserved invariants"),
@@ -221,6 +233,9 @@ def test_learned_step_correction_scenario_2() -> None:
                 # ty: ignore[invalid-argument-type]
                 **arguments,
             )
+
+
+def test_port_declaring_correction_binds_in_owner_order() -> None:
     accepted, candidate = full_port("y:accepted", (2,)), full_port("y:candidate", (2,))
     owner = phx.ModelPorts(
         inputs=(accepted, candidate), outputs=(full_port("y:increment", (2,)),)
@@ -257,6 +272,9 @@ def test_learned_step_correction_scenario_2() -> None:
         jnp.asarray(0), jnp.asarray([1.0, 2.0]), jnp.asarray([0.9, 1.8])
     )
     np.testing.assert_allclose(transaction.proposed, [0.99, 1.98])
+
+
+def test_failed_direct_transform_cannot_change_the_source_state() -> None:
     method = phx.solver.SSPRK33FixedStepMethod(
         _decay, transform=_ProposingTransform(5.0, False)
     )

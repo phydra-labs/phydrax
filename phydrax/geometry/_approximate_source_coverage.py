@@ -45,7 +45,7 @@ from .implicit._adaptive_discovery import (
 
 
 if TYPE_CHECKING:
-    from ._domain_boundary import _RootedJunction
+    from ._domain_boundary import _RootedJunction, MeshingDomainBoundarySource
     from ._domain_certification import CoverageDomain
     from ._meshing_domain import PatchCurveUse, SourcePreparation
     from ._planar_coverage import OrientedFacet
@@ -2358,61 +2358,15 @@ def _cad_chart_topology_degree(
     return tuple(topology)
 
 
-def _cad_chart_partition(
+def _decode_cad_chart_rows(
     domain: MeshingDomain,
-    source: SourceBoundaryQuery,
+    source: MeshingDomainBoundarySource,
     witness: SourceBoundaryChartWitness,
-    mesh: CellMesh,
-    cell_regions: np.ndarray,
     /,
-) -> tuple[int, tuple[str, ...]]:
-    from ._domain_boundary import exact_plane_chart, MeshingDomainBoundarySource
-    from ._meshing_domain import SourcePreparation
+) -> tuple[list[int], dict[int, list[_Triangle2]], dict[int, bool]]:
+    """Decode exact chart rows and bind each to one authored source face."""
+    from ._domain_boundary import exact_plane_chart
 
-    if not isinstance(source, MeshingDomainBoundarySource) or not _same_domain(
-        source.domain, domain
-    ):
-        raise SourceCoverageUnavailable(
-            "CAD approximate coverage requires the actual revision-bound MeshingDomain boundary query.",
-            status="unresolved",
-        )
-    source.require_current()
-    if domain.accuracy != "exact_represented" or domain.tolerance != 0.0:
-        raise SourceCoverageUnavailable(
-            "Approximate coverage of a toleranced CAD boundary requires authenticated incidence ribbons to a closed representative.",
-            status="unresolved",
-        )
-    if set(source.patches) != set(range(len(domain.patches))):
-        raise SourceCoverageUnavailable(
-            "CAD coverage query omits source patches.", status="violated"
-        )
-    if witness.chart_dimension != 2 or witness.reference_dimension != 3:
-        raise SourceCoverageUnavailable(
-            "CAD volume chart witness has the wrong dimensions.", status="unresolved"
-        )
-    if (
-        witness.source_id != domain.source_id
-        or witness.source_revision != domain.source_revision
-    ):
-        raise SourceCoverageUnavailable(
-            "CAD chart witness binds another source revision.", status="violated"
-        )
-    if witness.source_query_id != source.source_scope_id:
-        raise SourceCoverageUnavailable(
-            "CAD chart witness binds another source-boundary query scope.",
-            status="violated",
-        )
-    pairs, signs_by_patch = cad_material_sides(domain)
-    rooted = False
-    try:
-        declared_by_patch = dict(source.boundary_parameter_triangles())
-    except (ArithmeticError, NotImplementedError, ValueError):
-        if witness.cad_plc is None:
-            raise
-        # An uncertain source root is not an exact trim vertex. The retained
-        # source charts must instead supply the independent rooted proof below.
-        declared_by_patch = {}
-        rooted = True
     targets_by_patch: dict[int, list[_Triangle2]] = {}
     plane_by_patch: dict[int, bool] = {}
     plane_chart_ids: dict[int, str | None] = {}
@@ -2466,36 +2420,78 @@ def _cad_chart_partition(
             "CAD boundary chart witness omits or adds an authored source patch.",
             status="violated",
         )
-    ancestry = None
-    if rooted:
-        from .brep._source_shell_admissibility import certify_single_source_shell
+    return patch_rows, targets_by_patch, plane_by_patch
 
-        plc = witness.cad_plc
-        if (
-            plc is None
-            or plc.cad_source_charts is None
-            or plc.cad_fidelity_tolerance is None
-        ):
-            raise SourceCoverageUnavailable(
-                "Rooted CAD coverage requires retained source charts and fidelity premises.",
-                status="unresolved",
-            )
-        ancestry = _cad_target_root_partition(
-            domain, mesh, witness, patch_rows, plc.cad_fidelity_tolerance
+
+def _require_cad_patch_partition(
+    patch: int, declared: tuple[_Triangle2, ...], target: tuple[_Triangle2, ...], /
+) -> None:
+    """Prove exact area, containment and disjointness on one authored patch."""
+    if not declared or not target:
+        raise SourceCoverageUnavailable(
+            f"CAD patch {patch} lacks a complete chart partition.", status="violated"
         )
-        if (
-            certify_single_source_shell(plc.cad_source_charts, plc.cad_fidelity_tolerance)
-            is None
+    source_area = sum((abs(_area2(triangle)) for triangle in declared), Fraction(0))
+    target_area = sum((abs(_area2(triangle)) for triangle in target), Fraction(0))
+    if target_area != source_area:
+        raise SourceCoverageUnavailable(
+            f"CAD source chart area differs on patch {patch}.", status="violated"
+        )
+    declared_boxes = tuple(_triangle_box(triangle) for triangle in declared)
+    target_boxes = tuple(_triangle_box(triangle) for triangle in target)
+    # The box and edge-line screens only discard pairs of zero intersection area.
+    declared_rows: list[list[int]] = [[] for _ in target]
+    for first, value in _possibly_overlapping_pairs(target, declared, False):
+        declared_rows[first].append(value)
+    covered = Fraction(0)
+    for first, box, rows in zip(target, target_boxes, declared_rows, strict=True):
+        area = abs(_area2(first))
+        if area == 0:
+            raise SourceCoverageUnavailable(
+                f"CAD source chart is degenerate on patch {patch}.", status="violated"
+            )
+        inside = sum(
+            (
+                _intersection_area(first, declared[row])
+                for row in rows
+                if _boxes_overlap(box, declared_boxes[row])
+            ),
+            Fraction(0),
+        )
+        if inside != area:
+            raise SourceCoverageUnavailable(
+                f"CAD target chart leaves the authored trim on patch {patch}.",
+                status="violated",
+            )
+        covered += inside
+    for index, other in _possibly_overlapping_pairs(target, target, True):
+        if _boxes_overlap(target_boxes[index], target_boxes[other]) and (
+            _intersection_area(target[index], target[other]) > 0
         ):
             raise SourceCoverageUnavailable(
-                "Rooted CAD source shell embedding or material orientation remains unresolved.",
-                status="unresolved",
+                f"CAD target charts overlap on patch {patch}.", status="violated"
             )
+    if covered != source_area:
+        raise SourceCoverageUnavailable(
+            f"CAD chart partition does not cover patch {patch}.", status="violated"
+        )
+
+
+def _prove_cad_chart_trim(
+    source: MeshingDomainBoundarySource,
+    rooted: bool,
+    declared_by_patch: dict[int, tuple[_Triangle2, ...]],
+    targets_by_patch: dict[int, list[_Triangle2]],
+    plane_by_patch: dict[int, bool],
+    /,
+) -> frozenset[int]:
+    """Bind direct charts to their authored trim; rooted charts prove it separately."""
+    from ._meshing_domain import SourcePreparation
+
     preparation = SourcePreparation(source.domain)
     for patch, plane in () if rooted else plane_by_patch.items():
         if plane:
-            # A curved plane-chart trim is referenced by the target's boundary
-            # chords, each separated from its source arc by a certified lens.
+            # Curved plane-chart trims use target chords with certified source lenses.
             declared_by_patch[patch] = source._trim_partition_reference_unchecked(
                 patch, tuple(targets_by_patch[patch]), preparation, plane=True
             )[0]
@@ -2504,61 +2500,27 @@ def _cad_chart_partition(
         declared = tuple(declared_by_patch[patch])
         target = tuple(targets_by_patch.get(patch, ()))
         if patch not in plane_patches:
-            # Collapsed pole slivers are part of their owner cells' chart preimages.
+            # Collapsed pole slivers belong to the owner cells' chart preimages.
             target = (
                 *target,
                 *(sliver for _, sliver in source.collapsed_pole_slivers(patch, target)),
             )
-        if not declared or not target:
-            raise SourceCoverageUnavailable(
-                f"CAD patch {patch} lacks a complete chart partition.", status="violated"
-            )
-        source_area = sum((abs(_area2(triangle)) for triangle in declared), Fraction(0))
-        target_area = sum((abs(_area2(triangle)) for triangle in target), Fraction(0))
-        if target_area != source_area:
-            raise SourceCoverageUnavailable(
-                f"CAD source chart area differs on patch {patch}.", status="violated"
-            )
-        declared_boxes = tuple(_triangle_box(triangle) for triangle in declared)
-        target_boxes = tuple(_triangle_box(triangle) for triangle in target)
-        # Exact areas only for pairs the binary64 box and edge-line screens leave
-        # possibly overlapping; every other pair has zero intersection area.
-        declared_rows: list[list[int]] = [[] for _ in target]
-        for first, value in _possibly_overlapping_pairs(target, declared, False):
-            declared_rows[first].append(value)
-        covered = Fraction(0)
-        for first, box, rows in zip(target, target_boxes, declared_rows, strict=True):
-            area = abs(_area2(first))
-            if area == 0:
-                raise SourceCoverageUnavailable(
-                    f"CAD source chart is degenerate on patch {patch}.", status="violated"
-                )
-            inside = sum(
-                (
-                    _intersection_area(first, declared[row])
-                    for row in rows
-                    if _boxes_overlap(box, declared_boxes[row])
-                ),
-                Fraction(0),
-            )
-            if inside != area:
-                raise SourceCoverageUnavailable(
-                    f"CAD target chart leaves the authored trim on patch {patch}.",
-                    status="violated",
-                )
-            covered += inside
-        for index, other in _possibly_overlapping_pairs(target, target, True):
-            if _boxes_overlap(target_boxes[index], target_boxes[other]) and (
-                _intersection_area(target[index], target[other]) > 0
-            ):
-                raise SourceCoverageUnavailable(
-                    f"CAD target charts overlap on patch {patch}.", status="violated"
-                )
-        if covered != source_area:
-            raise SourceCoverageUnavailable(
-                f"CAD chart partition does not cover patch {patch}.", status="violated"
-            )
+        _require_cad_patch_partition(patch, declared, target)
+    return plane_patches
 
+
+def _prove_cad_chart_material_faces(
+    mesh: CellMesh,
+    cell_regions: np.ndarray,
+    witness: SourceBoundaryChartWitness,
+    patch_rows: list[int],
+    pairs: tuple[tuple[int, int], ...],
+    signs_by_patch: tuple[tuple[tuple[int, int], ...], ...],
+    /,
+) -> tuple[
+    dict[tuple[int, int], tuple[int, ...]], dict[int, int], dict[tuple[int, int], int]
+]:
+    """Bind the target boundary and interface incidence, sides and orientation."""
     owners, by_cell_face, face_outward_sign = _volume_face_owners(mesh, cell_regions)
     required_keys = {
         key
@@ -2606,6 +2568,98 @@ def _cad_chart_partition(
             "CAD chart witness does not cover every target boundary/interface face.",
             status="violated",
         )
+    return by_cell_face, cell_region, face_outward_sign
+
+
+def _cad_chart_partition(
+    domain: MeshingDomain,
+    source: SourceBoundaryQuery,
+    witness: SourceBoundaryChartWitness,
+    mesh: CellMesh,
+    cell_regions: np.ndarray,
+    /,
+) -> tuple[int, tuple[str, ...]]:
+    from ._domain_boundary import MeshingDomainBoundarySource
+
+    if not isinstance(source, MeshingDomainBoundarySource) or not _same_domain(
+        source.domain, domain
+    ):
+        raise SourceCoverageUnavailable(
+            "CAD approximate coverage requires the actual revision-bound MeshingDomain boundary query.",
+            status="unresolved",
+        )
+    source.require_current()
+    if domain.accuracy != "exact_represented" or domain.tolerance != 0.0:
+        raise SourceCoverageUnavailable(
+            "Approximate coverage of a toleranced CAD boundary requires authenticated incidence ribbons to a closed representative.",
+            status="unresolved",
+        )
+    if set(source.patches) != set(range(len(domain.patches))):
+        raise SourceCoverageUnavailable(
+            "CAD coverage query omits source patches.", status="violated"
+        )
+    if witness.chart_dimension != 2 or witness.reference_dimension != 3:
+        raise SourceCoverageUnavailable(
+            "CAD volume chart witness has the wrong dimensions.", status="unresolved"
+        )
+    if (
+        witness.source_id != domain.source_id
+        or witness.source_revision != domain.source_revision
+    ):
+        raise SourceCoverageUnavailable(
+            "CAD chart witness binds another source revision.", status="violated"
+        )
+    if witness.source_query_id != source.source_scope_id:
+        raise SourceCoverageUnavailable(
+            "CAD chart witness binds another source-boundary query scope.",
+            status="violated",
+        )
+    pairs, signs_by_patch = cad_material_sides(domain)
+    rooted = False
+    try:
+        declared_by_patch = dict(source.boundary_parameter_triangles())
+    except (ArithmeticError, NotImplementedError, ValueError):
+        if witness.cad_plc is None:
+            raise
+        # An uncertain source root is not an exact trim vertex. The retained
+        # source charts must instead supply the independent rooted proof below.
+        declared_by_patch = {}
+        rooted = True
+    patch_rows, targets_by_patch, plane_by_patch = _decode_cad_chart_rows(
+        domain, source, witness
+    )
+    ancestry = None
+    if rooted:
+        from .brep._source_shell_admissibility import certify_single_source_shell
+
+        plc = witness.cad_plc
+        if (
+            plc is None
+            or plc.cad_source_charts is None
+            or plc.cad_fidelity_tolerance is None
+        ):
+            raise SourceCoverageUnavailable(
+                "Rooted CAD coverage requires retained source charts and fidelity premises.",
+                status="unresolved",
+            )
+        ancestry = _cad_target_root_partition(
+            domain, mesh, witness, patch_rows, plc.cad_fidelity_tolerance
+        )
+        if (
+            certify_single_source_shell(plc.cad_source_charts, plc.cad_fidelity_tolerance)
+            is None
+        ):
+            raise SourceCoverageUnavailable(
+                "Rooted CAD source shell embedding or material orientation remains unresolved.",
+                status="unresolved",
+            )
+    plane_patches = _prove_cad_chart_trim(
+        source, rooted, declared_by_patch, targets_by_patch, plane_by_patch
+    )
+
+    by_cell_face, cell_region, face_outward_sign = _prove_cad_chart_material_faces(
+        mesh, cell_regions, witness, patch_rows, pairs, signs_by_patch
+    )
     topology = _cad_chart_topology_degree(
         domain,
         mesh,

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from enum import IntEnum
-from typing import Any
+from typing import Any, NamedTuple
 
 import equinox as eqx
 import jax
@@ -428,86 +428,74 @@ def _set_first_status(
     ).astype(jnp.int32)
 
 
-def evaluate_open_loop_stochastic_game_smp(
+class _GameStageJets(NamedTuple):
+    drift: Array
+    diffusion: Array
+    drift_state: Array
+    drift_action: Array
+    diffusion_state: Array
+    diffusion_action: Array
+    running_state: Array
+    running_action: Array
+    terminal_gradient: Array
+
+
+class _GameFinitePaths(NamedTuple):
+    forward: Array
+    dynamics: Array
+    adjoint: Array
+    integrand: Array
+    derivative: Array
+    terminal: Array
+    numerical: Array
+
+
+class _GameDifferentials(NamedTuple):
+    drift: Array
+    diffusion: Array
+    hamiltonian_state: Array
+    full_hamiltonian_action: Array
+    owned_hamiltonian_action: Array
+    forward_residual: Array
+    terminal_residual: Array
+    backward_residual: Array
+    finite: _GameFinitePaths
+
+
+def _evaluate_game_stage_jets(
     problem: OpenLoopStochasticGameSMPProblem,
-    paths: ControlledPathBatch,
-    adjoint_predictions: Sequence[AdjointPrediction],
-    martingale_integrand_predictions: Sequence[MartingaleIntegrandPrediction],
-    information_labels: ArrayLike,
+    safe_states: Array,
+    safe_actions: Array,
     /,
-    *,
-    information_ids: Sequence[str],
-    predictor_ids: Sequence[str],
-    sample_id: str,
-    sample_role: SampleRole = "holdout",
-    causal_information_checked: bool | Sequence[bool] = False,
-    tolerance: float = 1e-6,
-    measurability_tolerance: float | None = None,
-    convexity_checked: bool | Sequence[bool] = False,
-    convexity_evidence: Sequence[str | None] | None = None,
-) -> OpenLoopStochasticGameSMPResult:
-    """Evaluate player adjoints and only their owned stochastic-Hamiltonian rows.
-
-    Information labels are player-specific pre-increment conditioning cells.
-    Conditional stationarity uses equal weighting of the declared independent
-    clusters in each cell. The evaluator never interprets physical actions as
-    martingale integrands and never promotes supplied open-loop paths to a
-    feedback or Markov-perfect equilibrium.
-    """
-
-    _validate_alignment(problem, paths)
-    residual_tolerance = _positive_tolerance(tolerance, "tolerance")
-    measurable_tolerance = _positive_tolerance(
-        tolerance if measurability_tolerance is None else measurability_tolerance,
-        "measurability_tolerance",
-    )
-    player_information_ids = tuple(
-        _identifier(item, f"information_ids[{player}]")
-        for player, item in enumerate(information_ids)
-    )
-    player_predictor_ids = tuple(
-        _identifier(item, f"predictor_ids[{player}]")
-        for player, item in enumerate(predictor_ids)
-    )
-    if len(player_information_ids) != problem.num_players:
-        raise ValueError("information_ids must contain one ID per player.")
-    if len(player_predictor_ids) != problem.num_players:
-        raise ValueError("predictor_ids must contain one ID per player.")
-    sample_name = _identifier(sample_id, "sample_id")
-    role = _sample_role(sample_role)
-    causal_checked = _bools(
-        causal_information_checked,
-        problem.num_players,
-        "causal_information_checked",
-    )
-    convex_checked = _bools(convexity_checked, problem.num_players, "convexity_checked")
-    convex_evidence = _optional_evidence(convex_checked, convexity_evidence)
-
-    count = paths.path_count
+) -> _GameStageJets:
+    """Evaluate the external stage contracts in time and player order."""
+    count = safe_states.shape[0]
     steps = problem.time_grid.num_steps
-    labels = _game_labels(information_labels, problem.num_players, count, steps)
-    adjoint, integrand = _player_predictions(
-        problem,
-        paths,
-        adjoint_predictions,
-        martingale_integrand_predictions,
+    stage_callbacks = (
+        (problem.drift, problem.state_shape, "drift"),
+        (problem.diffusion, (problem.state_size, problem.noise_size), "diffusion"),
+        (
+            problem.drift_state_jacobian,
+            (problem.state_size, problem.state_size),
+            "drift_state_jacobian",
+        ),
+        (
+            problem.drift_action_jacobian,
+            (problem.state_size, problem.action_size),
+            "drift_action_jacobian",
+        ),
+        (
+            problem.diffusion_state_jacobian,
+            (problem.state_size, problem.noise_size, problem.state_size),
+            "diffusion_state_jacobian",
+        ),
+        (
+            problem.diffusion_action_jacobian,
+            (problem.state_size, problem.noise_size, problem.action_size),
+            "diffusion_action_jacobian",
+        ),
     )
-
-    forward_data_finite = (
-        jnp.all(jnp.isfinite(paths.states), axis=(1, 2))
-        & jnp.all(jnp.isfinite(paths.actions), axis=(1, 2))
-        & jnp.all(jnp.isfinite(paths.noise_paths), axis=(1, 2))
-    )
-    base_forward_valid = paths.valid & paths.noise_valid & forward_data_finite
-    safe_states = jnp.where(jnp.isfinite(paths.states), paths.states, 0.0)
-    safe_actions = jnp.where(jnp.isfinite(paths.actions), paths.actions, 0.0)
-
-    drifts = []
-    diffusions = []
-    drift_states = []
-    drift_actions = []
-    diffusion_states = []
-    diffusion_actions = []
+    stage_values: tuple[list[Array], ...] = tuple([] for _ in stage_callbacks)
     running_states: list[list[Array]] = [[] for _ in range(problem.num_players)]
     running_actions: list[list[Array]] = [[] for _ in range(problem.num_players)]
     for step in range(steps):
@@ -518,72 +506,14 @@ def evaluate_open_loop_stochastic_game_smp(
         )
         state = safe_states[:, step]
         action = safe_actions[:, step]
-        drifts.append(
-            _batched_stage_callback(
-                problem.drift,
-                context,
-                state,
-                action,
-                problem.args,
-                problem.state_shape,
-                "drift",
+        for (callback, shape, owner), values in zip(
+            stage_callbacks, stage_values, strict=True
+        ):
+            values.append(
+                _batched_stage_callback(
+                    callback, context, state, action, problem.args, shape, owner
+                )
             )
-        )
-        diffusions.append(
-            _batched_stage_callback(
-                problem.diffusion,
-                context,
-                state,
-                action,
-                problem.args,
-                (problem.state_size, problem.noise_size),
-                "diffusion",
-            )
-        )
-        drift_states.append(
-            _batched_stage_callback(
-                problem.drift_state_jacobian,
-                context,
-                state,
-                action,
-                problem.args,
-                (problem.state_size, problem.state_size),
-                "drift_state_jacobian",
-            )
-        )
-        drift_actions.append(
-            _batched_stage_callback(
-                problem.drift_action_jacobian,
-                context,
-                state,
-                action,
-                problem.args,
-                (problem.state_size, problem.action_size),
-                "drift_action_jacobian",
-            )
-        )
-        diffusion_states.append(
-            _batched_stage_callback(
-                problem.diffusion_state_jacobian,
-                context,
-                state,
-                action,
-                problem.args,
-                (problem.state_size, problem.noise_size, problem.state_size),
-                "diffusion_state_jacobian",
-            )
-        )
-        diffusion_actions.append(
-            _batched_stage_callback(
-                problem.diffusion_action_jacobian,
-                context,
-                state,
-                action,
-                problem.args,
-                (problem.state_size, problem.noise_size, problem.action_size),
-                "diffusion_action_jacobian",
-            )
-        )
         for player in range(problem.num_players):
             running_states[player].append(
                 _batched_stage_callback(
@@ -608,12 +538,9 @@ def evaluate_open_loop_stochastic_game_smp(
                 )
             )
 
-    drift = jnp.stack(drifts, axis=1)
-    diffusion = jnp.stack(diffusions, axis=1)
-    drift_state = jnp.stack(drift_states, axis=1)
-    drift_action = jnp.stack(drift_actions, axis=1)
-    diffusion_state = jnp.stack(diffusion_states, axis=1)
-    diffusion_action = jnp.stack(diffusion_actions, axis=1)
+    drift, diffusion, drift_state, drift_action, diffusion_state, diffusion_action = (
+        jnp.stack(values, axis=1) for values in stage_values
+    )
     running_state = jnp.stack(
         tuple(jnp.stack(values, axis=1) for values in running_states), axis=0
     )
@@ -635,7 +562,47 @@ def evaluate_open_loop_stochastic_game_smp(
                 f"terminal_cost_gradients[{player}] must return {problem.state_shape}."
             )
         terminal_gradients.append(value)
-    terminal_gradient = jnp.stack(terminal_gradients, axis=0)
+    return _GameStageJets(
+        drift,
+        diffusion,
+        drift_state,
+        drift_action,
+        diffusion_state,
+        diffusion_action,
+        running_state,
+        running_action,
+        jnp.stack(terminal_gradients, axis=0),
+    )
+
+
+def _evaluate_game_differentials(
+    problem: OpenLoopStochasticGameSMPProblem,
+    paths: ControlledPathBatch,
+    adjoint: Array,
+    integrand: Array,
+    /,
+) -> _GameDifferentials:
+    """Form the forward, adjoint and owned action residuals and their finite masks."""
+    count, steps = paths.path_count, problem.time_grid.num_steps
+    forward_data_finite = (
+        jnp.all(jnp.isfinite(paths.states), axis=(1, 2))
+        & jnp.all(jnp.isfinite(paths.actions), axis=(1, 2))
+        & jnp.all(jnp.isfinite(paths.noise_paths), axis=(1, 2))
+    )
+    base_forward_valid = paths.valid & paths.noise_valid & forward_data_finite
+    safe_states = jnp.where(jnp.isfinite(paths.states), paths.states, 0.0)
+    safe_actions = jnp.where(jnp.isfinite(paths.actions), paths.actions, 0.0)
+    (
+        drift,
+        diffusion,
+        drift_state,
+        drift_action,
+        diffusion_state,
+        diffusion_action,
+        running_state,
+        running_action,
+        terminal_gradient,
+    ) = _evaluate_game_stage_jets(problem, safe_states, safe_actions)
 
     hamiltonian_state = (
         running_state
@@ -701,7 +668,43 @@ def evaluate_open_loop_stochastic_game_smp(
         & derivative_finite
         & terminal_finite
     )
+    return _GameDifferentials(
+        drift,
+        diffusion,
+        hamiltonian_state,
+        full_hamiltonian_action,
+        owned_hamiltonian_action,
+        forward_residual,
+        terminal_residual,
+        backward_residual,
+        _GameFinitePaths(
+            base_forward_valid,
+            shared_dynamics_finite,
+            adjoint_finite,
+            integrand_finite,
+            derivative_finite,
+            terminal_finite,
+            numerical_valid,
+        ),
+    )
 
+
+def _audit_game_causality(
+    problem: OpenLoopStochasticGameSMPProblem,
+    paths: ControlledPathBatch,
+    adjoint: Array,
+    integrand: Array,
+    differential: _GameDifferentials,
+    labels: Array,
+    player_information_ids: tuple[str, ...],
+    causal_checked: tuple[bool, ...],
+    measurable_tolerance: float,
+    /,
+) -> tuple[GameSMPCausalInformationEvidence, Array, Array]:
+    """Check the declared pre-increment cells and reduce their independent clusters."""
+    numerical_valid = differential.finite.numerical
+    full_hamiltonian_action = differential.full_hamiltonian_action
+    owned_hamiltonian_action = differential.owned_hamiltonian_action
     action_measurability = []
     adjoint_measurability = []
     integrand_measurability = []
@@ -756,36 +759,40 @@ def evaluate_open_loop_stochastic_game_smp(
         externally_checked=causal_checked,
         tolerance=measurable_tolerance,
     )
+    return causal_evidence, path_causal, conditional_owned
 
+
+def _game_path_status(finite: _GameFinitePaths, path_causal: Array, /) -> Array:
+    """Keep the first local failure, with the existing no-valid-path override."""
     status = jnp.where(
-        base_forward_valid[None, :],
+        finite.forward[None, :],
         int(OpenLoopStochasticGameSMPStatus.SUCCESS),
         int(OpenLoopStochasticGameSMPStatus.INVALID_FORWARD_PATH),
     ).astype(jnp.int32)
-    status = jnp.broadcast_to(status, (problem.num_players, count))
+    status = jnp.broadcast_to(status, path_causal.shape)
     status = _set_first_status(
         status,
-        ~adjoint_finite,
+        ~finite.adjoint,
         OpenLoopStochasticGameSMPStatus.NONFINITE_ADJOINT,
     )
     status = _set_first_status(
         status,
-        ~integrand_finite,
+        ~finite.integrand,
         OpenLoopStochasticGameSMPStatus.NONFINITE_MARTINGALE_INTEGRAND,
     )
     status = _set_first_status(
         status,
-        jnp.broadcast_to(~shared_dynamics_finite, (problem.num_players, count)),
+        jnp.broadcast_to(~finite.dynamics, path_causal.shape),
         OpenLoopStochasticGameSMPStatus.NONFINITE_DYNAMICS,
     )
     status = _set_first_status(
         status,
-        ~derivative_finite,
+        ~finite.derivative,
         OpenLoopStochasticGameSMPStatus.NONFINITE_DERIVATIVE,
     )
     status = _set_first_status(
         status,
-        ~terminal_finite,
+        ~finite.terminal,
         OpenLoopStochasticGameSMPStatus.NONFINITE_TERMINAL_GRADIENT,
     )
     status = _set_first_status(
@@ -803,17 +810,136 @@ def evaluate_open_loop_stochastic_game_smp(
         status,
         int(OpenLoopStochasticGameSMPStatus.NO_VALID_PATHS),
     ).astype(jnp.int32)
+    return status
+
+
+def _game_path_evidence(
+    paths: ControlledPathBatch,
+    valid: Array,
+    role: SampleRole,
+    sample_name: str,
+    /,
+) -> GameSMPPathClusterEvidence:
+    # All players share the path labels. Sort the labels once and reduce
+    # support by cluster; an invalid path cannot hide a valid sibling.
+    order = jnp.argsort(paths.independence_labels, stable=True)
+    labels = paths.independence_labels[order]
+    starts = jnp.concatenate((jnp.ones((1,), dtype=jnp.bool_), labels[1:] != labels[:-1]))
+    clusters = jnp.cumsum(starts, dtype=jnp.int32) - 1
+
+    def count_clusters(mask: Array) -> Array:
+        supported = jax.ops.segment_sum(
+            mask[order].astype(jnp.int32),
+            clusters,
+            num_segments=labels.size,
+            indices_are_sorted=True,
+        )
+        return jnp.count_nonzero(supported).astype(jnp.int32)
+
+    independent_counts = jax.lax.map(count_clusters, valid)
+    return GameSMPPathClusterEvidence(
+        path_valid=valid,
+        valid_path_counts=jnp.sum(valid, axis=1, dtype=jnp.int32),
+        independent_cluster_counts=independent_counts,
+        independence_labels=paths.independence_labels,
+        path_ids=paths.realization_ids,
+        coupling_id=paths.coupling_id,
+        sample_role=role,
+        sample_id=sample_name,
+    )
+
+
+def evaluate_open_loop_stochastic_game_smp(
+    problem: OpenLoopStochasticGameSMPProblem,
+    paths: ControlledPathBatch,
+    adjoint_predictions: Sequence[AdjointPrediction],
+    martingale_integrand_predictions: Sequence[MartingaleIntegrandPrediction],
+    information_labels: ArrayLike,
+    /,
+    *,
+    information_ids: Sequence[str],
+    predictor_ids: Sequence[str],
+    sample_id: str,
+    sample_role: SampleRole = "holdout",
+    causal_information_checked: bool | Sequence[bool] = False,
+    tolerance: float = 1e-6,
+    measurability_tolerance: float | None = None,
+    convexity_checked: bool | Sequence[bool] = False,
+    convexity_evidence: Sequence[str | None] | None = None,
+) -> OpenLoopStochasticGameSMPResult:
+    """Evaluate player adjoints and only their owned stochastic-Hamiltonian rows.
+
+    Information labels are player-specific pre-increment conditioning cells.
+    Conditional stationarity uses equal weighting of the declared independent
+    clusters in each cell. The evaluator never interprets physical actions as
+    martingale integrands and never promotes supplied open-loop paths to a
+    feedback or Markov-perfect equilibrium.
+    """
+
+    _validate_alignment(problem, paths)
+    residual_tolerance = _positive_tolerance(tolerance, "tolerance")
+    measurable_tolerance = _positive_tolerance(
+        tolerance if measurability_tolerance is None else measurability_tolerance,
+        "measurability_tolerance",
+    )
+    player_information_ids = tuple(
+        _identifier(item, f"information_ids[{player}]")
+        for player, item in enumerate(information_ids)
+    )
+    player_predictor_ids = tuple(
+        _identifier(item, f"predictor_ids[{player}]")
+        for player, item in enumerate(predictor_ids)
+    )
+    if len(player_information_ids) != problem.num_players:
+        raise ValueError("information_ids must contain one ID per player.")
+    if len(player_predictor_ids) != problem.num_players:
+        raise ValueError("predictor_ids must contain one ID per player.")
+    sample_name = _identifier(sample_id, "sample_id")
+    role = _sample_role(sample_role)
+    causal_checked = _bools(
+        causal_information_checked,
+        problem.num_players,
+        "causal_information_checked",
+    )
+    convex_checked = _bools(convexity_checked, problem.num_players, "convexity_checked")
+    convex_evidence = _optional_evidence(convex_checked, convexity_evidence)
+
+    count = paths.path_count
+    steps = problem.time_grid.num_steps
+    labels = _game_labels(information_labels, problem.num_players, count, steps)
+    adjoint, integrand = _player_predictions(
+        problem,
+        paths,
+        adjoint_predictions,
+        martingale_integrand_predictions,
+    )
+
+    differential = _evaluate_game_differentials(problem, paths, adjoint, integrand)
+    causal_evidence, path_causal, conditional_owned = _audit_game_causality(
+        problem,
+        paths,
+        adjoint,
+        integrand,
+        differential,
+        labels,
+        player_information_ids,
+        causal_checked,
+        measurable_tolerance,
+    )
+    status = _game_path_status(differential.finite, path_causal)
     valid = status == int(OpenLoopStochasticGameSMPStatus.SUCCESS)
 
-    forward_norm = _path_rms(forward_residual)
+    forward_norm = _path_rms(differential.forward_residual)
     terminal_norm = jnp.stack(
         tuple(
-            _path_rms(terminal_residual[player]) for player in range(problem.num_players)
+            _path_rms(differential.terminal_residual[player])
+            for player in range(problem.num_players)
         )
     )
     backward_norm = jnp.stack(
         tuple(
-            _path_rms(backward_residual[player]) for player in range(problem.num_players)
+            _path_rms(differential.backward_residual[player])
+            for player in range(problem.num_players)
         )
     )
     stationarity_norms = []
@@ -829,22 +955,7 @@ def evaluate_open_loop_stochastic_game_smp(
     )
     stationary = valid & (maximum_norm <= residual_tolerance)
 
-    independent_counts = []
-    for player in range(problem.num_players):
-        player_labels = np.asarray(
-            jax.device_get(paths.independence_labels[valid[player]])
-        )
-        independent_counts.append(len(np.unique(player_labels)))
-    path_evidence = GameSMPPathClusterEvidence(
-        path_valid=valid,
-        valid_path_counts=jnp.sum(valid, axis=1, dtype=jnp.int32),
-        independent_cluster_counts=jnp.asarray(independent_counts, dtype=jnp.int32),
-        independence_labels=paths.independence_labels,
-        path_ids=paths.realization_ids,
-        coupling_id=paths.coupling_id,
-        sample_role=role,
-        sample_id=sample_name,
-    )
+    path_evidence = _game_path_evidence(paths, valid, role, sample_name)
 
     return OpenLoopStochasticGameSMPResult(
         paths=paths,
@@ -853,13 +964,13 @@ def evaluate_open_loop_stochastic_game_smp(
         path_evidence=path_evidence,
         player_adjoint_values=adjoint,
         player_martingale_integrands=integrand,
-        drift_values=drift,
-        diffusion_values=diffusion,
-        player_hamiltonian_state_gradients=hamiltonian_state,
-        owned_hamiltonian_action_gradients=owned_hamiltonian_action,
-        forward_residuals=forward_residual,
-        terminal_adjoint_residuals=terminal_residual,
-        backward_martingale_residuals=backward_residual,
+        drift_values=differential.drift,
+        diffusion_values=differential.diffusion,
+        player_hamiltonian_state_gradients=differential.hamiltonian_state,
+        owned_hamiltonian_action_gradients=differential.owned_hamiltonian_action,
+        forward_residuals=differential.forward_residual,
+        terminal_adjoint_residuals=differential.terminal_residual,
+        backward_martingale_residuals=differential.backward_residual,
         conditional_owned_stationarity_residuals=conditional_owned,
         forward_rms_norms=forward_norm,
         terminal_adjoint_rms_norms=terminal_norm,

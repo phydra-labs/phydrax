@@ -84,8 +84,11 @@ def save_onnx(
     constraint graph. Passing `key=None` keeps deterministic exports free of
     evaluation-time PRNG operations.
     """
-    if validate and validation_inputs is None:
-        raise ValueError("validation_inputs must be provided when validate=True.")
+    verification_inputs = None
+    if validate:
+        if validation_inputs is None:
+            raise ValueError("validation_inputs must be provided when validate=True.")
+        verification_inputs = validation_inputs
 
     try:
         jax2onnx = import_module("jax2onnx")
@@ -126,12 +129,11 @@ def save_onnx(
         exported_path = staged_path if exported is None else Path(exported)
         validation_ok: bool | None = None
         validation_message: str | None = None
-        if validate:
-            assert validation_inputs is not None
+        if verification_inputs is not None:
             ok, message = jax2onnx.allclose(
                 export_fn,
                 str(exported_path),
-                inputs=list(validation_inputs),
+                inputs=list(verification_inputs),
                 rtol=float(rtol),
                 atol=float(atol),
                 enable_double_precision=bool(enable_double_precision),

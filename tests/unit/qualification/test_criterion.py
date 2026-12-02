@@ -162,7 +162,7 @@ def _linked_records() -> Any:
     return criterion, start, observation, evidence
 
 
-def test_criterion_scenario_1() -> None:
+def test_content_addresses_are_deterministic_and_versionless() -> None:
     criterion_a = _criterion()
     criterion_b = _criterion()
     start_a = _start(criterion_a)
@@ -199,11 +199,17 @@ def test_criterion_scenario_1() -> None:
             observation_a.to_record(),
         )
     )
+
+
+def test_criterion_may_have_no_validity_deadline() -> None:
     criterion = _criterion(valid_until=None)
 
     assert criterion.valid_until is None
     assert criterion.is_valid(1_000_000)
     assert QualificationCriterion.from_record(criterion.to_record()).valid_until is None
+
+
+def test_valid_causality_accepts_boundaries_and_multi_criterion_evidence() -> None:
     criterion = _criterion(issued_at=1, valid_until=2)
     start = _start(criterion, started_at=2)
     observation = _observation(criterion, start, observed_at=2)
@@ -215,7 +221,7 @@ def test_criterion_scenario_1() -> None:
     )
 
 
-def test_criterion_scenario_2() -> None:
+def test_postdated_and_expired_criteria_are_refused() -> None:
     postdated = _criterion(issued_at=2, valid_until=4)
     postdated_start = _start(postdated, started_at=2)
     postdated_observation = _observation(postdated, postdated_start, observed_at=3)
@@ -241,6 +247,9 @@ def test_criterion_scenario_2() -> None:
             expired_observation,
             expired_evidence,
         )
+
+
+def test_forged_serialized_records_are_refused() -> None:
     criterion, start, observation, evidence = _linked_records()
     cases = (
         (criterion, QualificationCriterion, "metric", "forged-metric"),
@@ -258,6 +267,9 @@ def test_criterion_scenario_2() -> None:
         record[field] = forged_value
         with pytest.raises(ValueError, match="invalid content address"):
             record_type.from_record(record)
+
+
+def test_superseded_passing_evidence_cannot_satisfy_campaign_predicates() -> None:
     criterion, start, observation, old_evidence = _linked_records()
     replacement = _evidence(
         criterion,
@@ -285,7 +297,7 @@ def test_criterion_scenario_2() -> None:
     assert report.matched_evidence_ids == (replacement.evidence_id,)
 
 
-def test_criterion_scenario_3() -> None:
+def test_borrowed_observation_is_refused() -> None:
     criterion = _criterion()
     start = _start(criterion)
     other_start = _start(criterion, started_at=3)
@@ -298,6 +310,9 @@ def test_criterion_scenario_3() -> None:
 
     with pytest.raises(ValueError, match="borrowed from another start"):
         validate_qualification_causality(criterion, start, observation, evidence)
+
+
+def test_mutated_live_records_are_refused_before_linkage() -> None:
     mutation_cases = (
         ("criterion", "metric", "mutated-metric"),
         ("start", "started_at", 9),
@@ -315,6 +330,9 @@ def test_criterion_scenario_3() -> None:
         object.__setattr__(records[record_name], field, value)
         with pytest.raises(ValueError, match="invalid content address"):
             validate_qualification_causality(criterion, start, observation, evidence)
+
+
+def test_mismatched_start_and_observation_records_are_refused() -> None:
     criterion = _criterion()
     mismatched_start = _start(criterion, criterion_id="other-criterion")
     observation = _observation(criterion, mismatched_start)
@@ -363,6 +381,9 @@ def test_criterion_scenario_3() -> None:
             validate_qualification_causality(
                 criterion, start, mismatched_observation, mismatched_evidence
             )
+
+
+def test_mismatched_evidence_linkage_and_artifacts_are_refused() -> None:
     criterion, start, observation, _ = _linked_records()
     evidence_cases = (
         (

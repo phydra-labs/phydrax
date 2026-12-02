@@ -18,7 +18,7 @@ from phydrax.signal import (
 )
 
 
-def test_resampling_scenario_1() -> None:
+def test_upfirdn_matches_scipy_signal_reference() -> None:
     for up, down in ((1, 1), (2, 1), (1, 3), (3, 2), (4, 2)):
         values = np.asarray((1.0, -0.5, 2.0, 0.25))
         taps = np.asarray((0.2, 0.5, -0.1, 0.3, 0.7))
@@ -28,6 +28,9 @@ def test_resampling_scenario_1() -> None:
 
         assert actual.shape == expected.shape
         assert np.allclose(actual, expected, rtol=1e-12, atol=1e-12)
+
+
+def test_polyphase_resampling_matches_reference_and_stride() -> None:
     values = (
         jnp.arange(2 * 5 * 3, dtype="float64").reshape((2, 5, 3)).astype("complex128")
     )

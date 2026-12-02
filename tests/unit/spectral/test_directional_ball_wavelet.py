@@ -189,7 +189,7 @@ def test_wavelet_contracts() -> None:
         _plan(max_precompute_bytes=1)
 
 
-def test_directional_ball_wavelet_scenario_1() -> None:
+def test_multiresolution_detail_modes_match_full_coefficient_filtering() -> None:
     plan = _plan()
     values = _complex_field(plan)
     full_modes = plan.fourier_laguerre.analysis(values)
@@ -225,6 +225,9 @@ def test_directional_ball_wavelet_scenario_1() -> None:
 
         assert actual.shape == expected.shape
         assert jnp.allclose(actual, expected, rtol=1e-10, atol=1e-10)
+
+
+def test_directional_ball_wavelet_roundtrips_complex_real_and_non_dyadic_fields() -> None:
     complex_plan = _plan()
     complex_values = _complex_field(complex_plan)
     complex_coefficients = complex_plan.analysis(complex_values)

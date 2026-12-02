@@ -33,7 +33,7 @@ def _small_plan(kind: PTVScenarioKind, **overrides: Any) -> PTVScenarioPlan:
     return PTVScenarioPlan(kind, **options)
 
 
-def test_synthetic_ptv_scenario_1() -> None:
+def test_baseline_generation_is_deterministic_and_uses_world_xyz_truth() -> None:
     plan = _small_plan(PTVScenarioKind.BASELINE, read_noise_std=0.02)
 
     first = generate_ptv_case(plan)
@@ -51,6 +51,9 @@ def test_synthetic_ptv_scenario_1() -> None:
     assert bool(jnp.all(jnp.isfinite(first.images)))
     assert bool(jnp.all(first.trajectory_ids[: plan.particle_count] >= 0))
     assert bool(jnp.all(first.trajectory_ids[plan.particle_count :] == -1))
+
+
+def test_calibration_and_refraction_keep_true_and_nominal_rigs_explicit() -> None:
     calibration = generate_ptv_case(
         _small_plan(PTVScenarioKind.CALIBRATION, calibration_perturbation=0.02)
     )
@@ -65,6 +68,9 @@ def test_synthetic_ptv_scenario_1() -> None:
     assert refraction.true_rig.cameras[0].refractive_stack is not None
     assert refraction.nominal_rig.cameras[0].refractive_stack is None
     assert bool(jnp.any(refraction.projection_valid))
+
+
+def test_degenerate_rays_use_coincident_camera_centers() -> None:
     case = generate_ptv_case(_small_plan(PTVScenarioKind.DEGENERATE_RAYS))
 
     np.testing.assert_allclose(

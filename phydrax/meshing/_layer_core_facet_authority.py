@@ -31,6 +31,195 @@ if TYPE_CHECKING:
     from ._layer_core_root_geometry import ComputedLayerCoreRoot, LayerCoreRootGeometry
 
 
+def _prove_mapped_internal_facet_relation_rows(
+    domain: MappedReferenceDomain,
+    complex_: PiecewiseLinearComplex,
+    polygons: np.ndarray,
+    plc_roots: np.ndarray,
+    root_vertex_ids: np.ndarray,
+    mesh: CellMesh,
+    facet_rows: tuple[int, ...],
+    /,
+) -> tuple[
+    list[int],
+    list[int],
+    list[tuple[int, int]],
+    list[tuple[int, int]],
+    list[tuple[tuple[tuple[Fraction, ...], ...], ...]],
+    list[tuple[int, int]],
+]:
+    """Prove coplanar source chart coverage by same-material root faces and their orientation."""
+    face_ids = np.asarray(mesh.entity_set(2).entity_ids, dtype=np.int64)
+    face_by_key = {
+        tuple(int(value) for value in key if value >= 0): int(identifier)
+        for key, identifier in zip(entity_keys(mesh, 2), face_ids, strict=True)
+    }
+    regions = dict(
+        zip(
+            domain.root_cell_ids,
+            np.asarray(domain.cell_regions, dtype=np.int64),
+            strict=True,
+        )
+    )
+    owners: dict[int, list[tuple[int, int, str, tuple[int, ...]]]] = {}
+    for block in mesh.blocks:
+        topology = reference_cell_topology(block.cell_kind)
+        for identifier, rows in zip(block.global_ids, block.vertices, strict=True):
+            cell = int(identifier)
+            vertices = tuple(int(root_vertex_ids[int(row)]) for row in rows)
+            for local, face in enumerate(topology.entities[2]):
+                key = tuple(sorted(vertices[int(index)] for index in face))
+                face_id = face_by_key.get(key)
+                if face_id is None:
+                    raise ValueError(
+                        "Root cell face is absent from canonical root incidence."
+                    )
+                owners.setdefault(face_id, []).append(
+                    (cell, local, block.cell_kind, vertices)
+                )
+    polygon_facets = np.asarray(complex_.polygon_facets, dtype=np.int64)
+    rows_out: list[int] = []
+    faces_out: list[int] = []
+    cells_out: list[tuple[int, int]] = []
+    locals_out: list[tuple[int, int]] = []
+    refs_out: list[tuple[tuple[tuple[Fraction, ...], ...], ...]] = []
+    signs_out: list[tuple[int, int]] = []
+    from ..geometry._coplanar_overlap import exact_coplanar_triangle_partitions
+    from ..geometry._planar_primitives import signed_area2
+
+    root_points = {
+        int(identifier): tuple(
+            Fraction.from_float(float(value)) for value in mesh.coordinates[row]
+        )
+        for row, identifier in enumerate(root_vertex_ids)
+    }
+    for facet in facet_rows:
+        sides = tuple(int(value) for value in complex_.facet_regions[facet])
+        if sides[0] < 0 or sides[0] != sides[1]:
+            raise ValueError(
+                "A scoped internal core facet must have identical declared material sides."
+            )
+        polygon_rows = np.flatnonzero(polygon_facets == facet)
+        if polygon_rows.size == 0:
+            raise ValueError("An internal core facet has no original triangle charts.")
+        source_triangles = tuple(
+            tuple(
+                root_points[int(plc_roots[int(value)])]
+                for value in polygons[int(polygon)]
+            )
+            for polygon in polygon_rows
+        )
+        material = (
+            complex_.region_ids[sides[0]],
+            complex_.region_occurrence_paths[sides[0]],
+        )
+        targets = []
+        for face, incident in sorted(owners.items()):
+            if len(incident) != 2 or any(
+                (
+                    domain.region_ids[int(regions[cell])],
+                    domain.reference_domain.region_occurrence_paths[int(regions[cell])],
+                )
+                != material
+                for cell, _, _, _ in incident
+            ):
+                continue
+            cell, local, kind, vertices = min(incident, key=lambda item: item[0])
+            topology = reference_cell_topology(kind)
+            face_vertices = tuple(
+                vertices[int(index)] for index in topology.entities[2][local]
+            )
+            for index in range(1, len(face_vertices) - 1):
+                targets.append(
+                    (
+                        face,
+                        cell,
+                        local,
+                        kind,
+                        vertices,
+                        (
+                            face_vertices[0],
+                            face_vertices[index],
+                            face_vertices[index + 1],
+                        ),
+                    )
+                )
+        target_triangles = tuple(
+            tuple(root_points[identifier] for identifier in triangle)
+            for _, _, _, _, _, triangle in targets
+        )
+        pieces = exact_coplanar_triangle_partitions(
+            source_triangles,
+            target_triangles,
+            require_source=True,
+            require_target=False,
+        )
+        for piece in pieces:
+            face, cell, local, kind, vertices, triangle = targets[piece.target_row]
+            topology = reference_cell_topology(kind)
+            reference_vertices = tuple(
+                tuple(Fraction(value) for value in point) for point in topology.vertices
+            )
+            triangle_reference = tuple(
+                reference_vertices[vertices.index(value)] for value in triangle
+            )
+            order = (0, 1, 2) if signed_area2(piece.source_chart) > 0 else (0, 2, 1)
+            reference = tuple(
+                tuple(
+                    triangle_reference[0][axis]
+                    + piece.target_chart[index][0]
+                    * (triangle_reference[1][axis] - triangle_reference[0][axis])
+                    + piece.target_chart[index][1]
+                    * (triangle_reference[2][axis] - triangle_reference[0][axis])
+                    for axis in range(3)
+                )
+                for index in order
+            )
+            face_reference = tuple(
+                reference_vertices[int(index)] for index in topology.entities[2][local]
+            )
+
+            def cross(
+                first: tuple[Fraction, ...], second: tuple[Fraction, ...]
+            ) -> tuple[Fraction, ...]:
+                return (
+                    first[1] * second[2] - first[2] * second[1],
+                    first[2] * second[0] - first[0] * second[2],
+                    first[0] * second[1] - first[1] * second[0],
+                )
+
+            def difference(
+                first: tuple[Fraction, ...], second: tuple[Fraction, ...]
+            ) -> tuple[Fraction, ...]:
+                return tuple(a - b for a, b in zip(first, second, strict=True))
+
+            normal = cross(
+                difference(face_reference[1], face_reference[0]),
+                difference(face_reference[-1], face_reference[0]),
+            )
+            triangle_normal = cross(
+                difference(reference[1], reference[0]),
+                difference(reference[2], reference[0]),
+            )
+            orientation = sum(
+                (a * b for a, b in zip(normal, triangle_normal, strict=True)),
+                Fraction(0),
+            )
+            if orientation == 0:
+                raise ValueError(
+                    "An original core triangle is degenerate in its root face."
+                )
+            zero = (Fraction(0),) * 3
+            reference_sides = (reference, (zero, zero, zero))
+            rows_out.append(facet)
+            faces_out.append(face)
+            cells_out.append((cell, -1))
+            locals_out.append((local, -1))
+            refs_out.append(reference_sides)
+            signs_out.append((1 if orientation > 0 else -1, 0))
+    return rows_out, faces_out, cells_out, locals_out, refs_out, signs_out
+
+
 @final
 class MappedCoreFacetAuthority(AbstractCoreFacetAuthority):
     """Reconstruct selected original PLC facet charts against the retained roots.
@@ -108,180 +297,17 @@ class MappedCoreFacetAuthority(AbstractCoreFacetAuthority):
                 domain.root_vertex_occurrence_paths[root_rows[int(identifier)]]
             ):
                 raise ValueError("Internal core PLC vertex changed its root occurrence.")
-        face_ids = np.asarray(mesh.entity_set(2).entity_ids, dtype=np.int64)
-        face_by_key = {
-            tuple(int(value) for value in key if value >= 0): int(identifier)
-            for key, identifier in zip(entity_keys(mesh, 2), face_ids, strict=True)
-        }
-        regions = dict(
-            zip(
-                domain.root_cell_ids,
-                np.asarray(domain.cell_regions, dtype=np.int64),
-                strict=True,
+        rows_out, faces_out, cells_out, locals_out, refs_out, signs_out = (
+            _prove_mapped_internal_facet_relation_rows(
+                domain,
+                complex_,
+                polygons,
+                plc_roots,
+                root_vertex_ids,
+                mesh,
+                facet_rows,
             )
         )
-        owners: dict[int, list[tuple[int, int, str, tuple[int, ...]]]] = {}
-        for block in mesh.blocks:
-            topology = reference_cell_topology(block.cell_kind)
-            for identifier, rows in zip(block.global_ids, block.vertices, strict=True):
-                cell = int(identifier)
-                vertices = tuple(int(root_vertex_ids[int(row)]) for row in rows)
-                for local, face in enumerate(topology.entities[2]):
-                    key = tuple(sorted(vertices[int(index)] for index in face))
-                    face_id = face_by_key.get(key)
-                    if face_id is None:
-                        raise ValueError(
-                            "Root cell face is absent from canonical root incidence."
-                        )
-                    owners.setdefault(face_id, []).append(
-                        (cell, local, block.cell_kind, vertices)
-                    )
-        polygon_facets = np.asarray(complex_.polygon_facets, dtype=np.int64)
-        rows_out: list[int] = []
-        faces_out: list[int] = []
-        cells_out: list[tuple[int, int]] = []
-        locals_out: list[tuple[int, int]] = []
-        refs_out: list[tuple[tuple[tuple[Fraction, ...], ...], ...]] = []
-        signs_out: list[tuple[int, int]] = []
-        from ..geometry._coplanar_overlap import exact_coplanar_triangle_partitions
-        from ..geometry._planar_primitives import signed_area2
-
-        root_points = {
-            int(identifier): tuple(
-                Fraction.from_float(float(value)) for value in mesh.coordinates[row]
-            )
-            for row, identifier in enumerate(root_vertex_ids)
-        }
-        for facet in facet_rows:
-            sides = tuple(int(value) for value in complex_.facet_regions[facet])
-            if sides[0] < 0 or sides[0] != sides[1]:
-                raise ValueError(
-                    "A scoped internal core facet must have identical declared material sides."
-                )
-            polygon_rows = np.flatnonzero(polygon_facets == facet)
-            if polygon_rows.size == 0:
-                raise ValueError(
-                    "An internal core facet has no original triangle charts."
-                )
-            source_triangles = tuple(
-                tuple(
-                    root_points[int(plc_roots[int(value)])]
-                    for value in polygons[int(polygon)]
-                )
-                for polygon in polygon_rows
-            )
-            material = (
-                complex_.region_ids[sides[0]],
-                complex_.region_occurrence_paths[sides[0]],
-            )
-            targets = []
-            for face, incident in sorted(owners.items()):
-                if len(incident) != 2 or any(
-                    (
-                        domain.region_ids[int(regions[cell])],
-                        domain.reference_domain.region_occurrence_paths[
-                            int(regions[cell])
-                        ],
-                    )
-                    != material
-                    for cell, _, _, _ in incident
-                ):
-                    continue
-                cell, local, kind, vertices = min(incident, key=lambda item: item[0])
-                topology = reference_cell_topology(kind)
-                face_vertices = tuple(
-                    vertices[int(index)] for index in topology.entities[2][local]
-                )
-                for index in range(1, len(face_vertices) - 1):
-                    targets.append(
-                        (
-                            face,
-                            cell,
-                            local,
-                            kind,
-                            vertices,
-                            (
-                                face_vertices[0],
-                                face_vertices[index],
-                                face_vertices[index + 1],
-                            ),
-                        )
-                    )
-            target_triangles = tuple(
-                tuple(root_points[identifier] for identifier in triangle)
-                for _, _, _, _, _, triangle in targets
-            )
-            pieces = exact_coplanar_triangle_partitions(
-                source_triangles,
-                target_triangles,
-                require_source=True,
-                require_target=False,
-            )
-            for piece in pieces:
-                face, cell, local, kind, vertices, triangle = targets[piece.target_row]
-                topology = reference_cell_topology(kind)
-                reference_vertices = tuple(
-                    tuple(Fraction(value) for value in point)
-                    for point in topology.vertices
-                )
-                triangle_reference = tuple(
-                    reference_vertices[vertices.index(value)] for value in triangle
-                )
-                order = (0, 1, 2) if signed_area2(piece.source_chart) > 0 else (0, 2, 1)
-                reference = tuple(
-                    tuple(
-                        triangle_reference[0][axis]
-                        + piece.target_chart[index][0]
-                        * (triangle_reference[1][axis] - triangle_reference[0][axis])
-                        + piece.target_chart[index][1]
-                        * (triangle_reference[2][axis] - triangle_reference[0][axis])
-                        for axis in range(3)
-                    )
-                    for index in order
-                )
-                face_reference = tuple(
-                    reference_vertices[int(index)]
-                    for index in topology.entities[2][local]
-                )
-
-                def cross(
-                    first: tuple[Fraction, ...], second: tuple[Fraction, ...]
-                ) -> tuple[Fraction, ...]:
-                    return (
-                        first[1] * second[2] - first[2] * second[1],
-                        first[2] * second[0] - first[0] * second[2],
-                        first[0] * second[1] - first[1] * second[0],
-                    )
-
-                def difference(
-                    first: tuple[Fraction, ...], second: tuple[Fraction, ...]
-                ) -> tuple[Fraction, ...]:
-                    return tuple(a - b for a, b in zip(first, second, strict=True))
-
-                normal = cross(
-                    difference(face_reference[1], face_reference[0]),
-                    difference(face_reference[-1], face_reference[0]),
-                )
-                triangle_normal = cross(
-                    difference(reference[1], reference[0]),
-                    difference(reference[2], reference[0]),
-                )
-                orientation = sum(
-                    (a * b for a, b in zip(normal, triangle_normal, strict=True)),
-                    Fraction(0),
-                )
-                if orientation == 0:
-                    raise ValueError(
-                        "An original core triangle is degenerate in its root face."
-                    )
-                zero = (Fraction(0),) * 3
-                reference_sides = (reference, (zero, zero, zero))
-                rows_out.append(facet)
-                faces_out.append(face)
-                cells_out.append((cell, -1))
-                locals_out.append((local, -1))
-                refs_out.append(reference_sides)
-                signs_out.append((1 if orientation > 0 else -1, 0))
         entity_ids = np.asarray(
             [int(complex_.facet_entity_ids[row]) for row in rows_out], dtype=np.int64
         )
@@ -412,43 +438,12 @@ class MappedCoreFacetAuthority(AbstractCoreFacetAuthority):
         return MappedReferenceBoundarySource(self)
 
 
-def issue_mapped_core_facet_witness(
+def _bind_internal_core_facet_query(
     source: NativeLayerCoreSource,
-    mesh: CellMesh,
-    geometry: CellGeometrySpec,
-    root: LayerCoreRootGeometry | None = None,
+    query: MappedReferenceBoundarySource | None,
     /,
-    *,
-    query: MappedReferenceBoundarySource | None = None,
-    computed_root: ComputedLayerCoreRoot | None = None,
-) -> (
-    tuple[
-        MappedReferenceBoundarySource,
-        SourceBoundaryChartWitness,
-        ValidatedSourceFidelityWitness,
-    ]
-    | None
-):
-    """Issue scoped charts by exact overlap in the independently retained root."""
-    from fractions import Fraction
-
-    from ..discretization._cell_geometry_validity import cell_geometry_id
-    from ..geometry._coplanar_overlap import exact_coplanar_triangle_partitions
-    from ..geometry._planar_primitives import signed_area2
-    from ..geometry._source_boundary_records import (
-        rational_chart_tokens,
-        SourceBoundaryChartWitness,
-    )
-    from ..geometry._source_fidelity import (
-        _face_reference_chart,
-        validate_source_fidelity_witness,
-    )
-    from ._layer_core_mapped_segment_overlay import (
-        affine_mapped_reference_triangle,
-        mapped_local_reference_maps,
-    )
-    from .providers._native_layer import _layer_output_boundary_faces
-
+) -> MappedReferenceBoundarySource | None:
+    """Require an actual same-material internal facet source and its exact retained scope."""
     if source.mapped_domain is None or source.reference_source is None:
         if query is not None:
             raise ValueError(
@@ -506,6 +501,49 @@ def issue_mapped_core_facet_witness(
             raise ValueError(
                 "Internal facet renewal changed its original source or facet scope."
             )
+    return query
+
+
+def issue_mapped_core_facet_witness(
+    source: NativeLayerCoreSource,
+    mesh: CellMesh,
+    geometry: CellGeometrySpec,
+    root: LayerCoreRootGeometry | None = None,
+    /,
+    *,
+    query: MappedReferenceBoundarySource | None = None,
+    computed_root: ComputedLayerCoreRoot | None = None,
+) -> (
+    tuple[
+        MappedReferenceBoundarySource,
+        SourceBoundaryChartWitness,
+        ValidatedSourceFidelityWitness,
+    ]
+    | None
+):
+    """Issue scoped charts by exact overlap in the independently retained root."""
+    from fractions import Fraction
+
+    from ..discretization._cell_geometry_validity import cell_geometry_id
+    from ..geometry._coplanar_overlap import exact_coplanar_triangle_partitions
+    from ..geometry._planar_primitives import signed_area2
+    from ..geometry._source_boundary_records import (
+        rational_chart_tokens,
+        SourceBoundaryChartWitness,
+    )
+    from ..geometry._source_fidelity import (
+        _face_reference_chart,
+        validate_source_fidelity_witness,
+    )
+    from ._layer_core_mapped_segment_overlay import (
+        affine_mapped_reference_triangle,
+        mapped_local_reference_maps,
+    )
+    from .providers._native_layer import _layer_output_boundary_faces
+
+    query = _bind_internal_core_facet_query(source, query)
+    if query is None:
+        return None
     local_maps = mapped_local_reference_maps(
         source, mesh, geometry, root, computed_root=computed_root
     )

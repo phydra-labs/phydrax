@@ -63,7 +63,7 @@ def _fno() -> Any:
     )
 
 
-def test_model_array_roles_scenario_1() -> None:
+def test_stock_models_train_their_weights_without_declarations() -> None:
     for build in [_mlp, _fno, _deeponet]:
         model = build()
         resolution = require_parameter_roles(model, context="stock model")
@@ -79,6 +79,9 @@ def test_model_array_roles_scenario_1() -> None:
         assert jax.tree_util.tree_structure(restored) == jax.tree_util.tree_structure(
             model
         )
+
+
+def test_frozen_model_inside_fixed_plan_is_frozen_on_purpose() -> None:
     frozen = _FixedPlan(FrozenModel(_mlp()), jnp.asarray(2.0))
     resolution = require_parameter_roles(frozen, context="plan")
     assert set(resolution.roles) == {ArrayRole.FIXED}
@@ -86,6 +89,9 @@ def test_model_array_roles_scenario_1() -> None:
     silent = _FixedPlan(_mlp(), jnp.asarray(2.0))
     with pytest.raises(ValueError, match="parameter-under-fixed-ancestor"):
         require_parameter_roles(silent, context="plan")
+
+
+def test_low_rank_adapted_model_trains_only_its_factors() -> None:
     model = _mlp()
     specs = {
         path: phx.nn.parameters.LowRankSpec(rank=1)
@@ -149,7 +155,7 @@ class _FixedPlan(StrictModule, NonTrainableState):
     scale: Array
 
 
-def test_model_array_roles_scenario_2() -> None:
+def test_recurrent_sequence_model_is_a_trainable_root_and_batches_are_fixed() -> None:
     model = RecurrentSequenceModel(GRUCell(2, 3, dtype=jnp.float64, key=jr.key(5)))
     batch = RecurrentBatch(jnp.ones((1, 4, 2)), jnp.ones((1, 4), dtype=bool))
 
@@ -157,11 +163,17 @@ def test_model_array_roles_scenario_2() -> None:
     assert set(model_roles.roles) == {ArrayRole.PARAMETER}
     batch_roles = require_parameter_roles(batch, context="recurrent batch")
     assert set(batch_roles.roles) == {ArrayRole.FIXED}
+
+
+def test_variational_ansatz_is_a_trainable_root() -> None:
     amplitude = phx.nn.quantum.RestrictedBoltzmannAmplitude(
         jnp.zeros(3), jnp.zeros(2), jnp.full((2, 3), 0.1)
     )
     resolution = require_parameter_roles(amplitude, context="ansatz")
     assert set(resolution.roles) == {ArrayRole.PARAMETER}
+
+
+def test_domain_bindings_reject_model_state() -> None:
     domain = phx.domain.Interval1d(0.0, 1.0)
     model = _StatefulModel()
 

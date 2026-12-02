@@ -56,7 +56,9 @@ def _deeponet(
     )
 
 
-def test_operator_pod_scenario_1() -> None:
+def test_operator_pod_uses_physical_kernel_preserves_layout_and_reconstructs_centered_data() -> (
+    None
+):
     dataset, _source_axis, query_axis, targets = _operator_pod_dataset()
     fitted = phx.nn.operator.training.fit_operator_pod(
         dataset,
@@ -89,6 +91,9 @@ def test_operator_pod_scenario_1() -> None:
     assert fitted.diagnostics.centering_provenance == "fixed-spatial-snapshot-mean"
     assert fitted.diagnostics.weighted_orthogonality_error < 3e-5
     assert fitted.derivative_contract.route is phx.DerivativeRoute.SPECTRAL
+
+
+def test_centered_pod_deeponet_adds_fixed_spatial_mean_not_channel_bias() -> None:
     dataset, _source_axis, _query_axis, _targets = _operator_pod_dataset()
     fitted = phx.nn.operator.training.fit_pod_basis(dataset, "state", 2, centered=True)
     branch = phx.nn.models.MLP(
@@ -114,6 +119,11 @@ def test_operator_pod_scenario_1() -> None:
 
     assert jnp.allclose(centered_output - legacy_output, expected_mean, atol=1e-6)
     assert eqx.filter_jit(centered)(dataset.batch).shape == centered_output.shape
+
+
+def test_legacy_uncentered_pod_basis_remains_shape_compatible_and_has_no_affine_offset() -> (
+    None
+):
     dataset, _source_axis, _query_axis, _targets = _operator_pod_dataset()
     fitted = phx.nn.operator.training.fit_operator_pod(
         dataset, "state", 2, centered=False

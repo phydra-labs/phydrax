@@ -90,7 +90,7 @@ def test_geometry_optimization_preserves_explicit_mass_accumulation_precision() 
     )
 
 
-def test_workflows_scenario_1() -> None:
+def test_molecular_geometry_optimization_and_vibrational_oracles() -> None:
     units, target, structure, system, surface = _case()
     convergence = phx.chemistry.MolecularGeometryConvergencePlan(
         maximum_force=1.0e-7,
@@ -147,6 +147,9 @@ def test_workflows_scenario_1() -> None:
     assert np.isfinite(float(thermochemistry.gibbs_energy))
     assert np.isfinite(float(molar.gibbs_energy))
     assert molar.energy_unit == phx.units.KILOJOULE_PER_MOLE
+
+
+def test_molecular_workflow_surface_carries_native_execution_and_bounds() -> None:
     units = phx.atomistic.AtomisticUnitSystem.reduced()
     system = phx.atomistic.AtomisticSystemPlan(
         # ty: ignore[invalid-argument-type]

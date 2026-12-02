@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from enum import IntFlag
 from typing import Literal, TypeAlias
 
@@ -277,56 +278,25 @@ class MACImmersedBoundaryProjectionPlan(StrictModule, NonTrainableState):
             else self.boundaries.validate_stage(stage)
         )
 
-    def project(
+    def _bind_marker_constraint(
         self,
-        velocity: FaceVelocity,
-        inverse_momentum: MACStageInverseMomentum | ArrayLike,
-        kinematics: LagrangianMarkerKinematics,
+        relation: MACMarkerRelation,
+        target_velocity: Array,
+        marker_constraint_normals: ArrayLike | None,
         /,
-        *,
-        pressure: ArrayLike | None = None,
-        marker_force_density: ArrayLike | None = None,
-        boundary_stage: MACBoundaryStageData | None = None,
-        expected_routes: MACMarkerRouteState | None = None,
-        allow_route_refresh: bool = False,
-        marker_constraint_normals: ArrayLike | None = None,
-    ) -> MACImmersedBoundaryProjectionResult:
-        stage = self._stage(boundary_stage)
-        boundary = self.boundaries.correction_descriptor(stage)
-        values = self.operators.validate_velocity(velocity)
+    ) -> tuple[
+        Array,
+        ArraySpace,
+        Callable[[FaceVelocity], Array],
+        Callable[[Array], FaceVelocity],
+        Callable[[Array], Array],
+        Callable[[Array], Array],
+        Array,
+        str,
+    ]:
+        """Bind matching gather, spread and multiplier coordinates on one marker space."""
         dtype = self.operators.pressure_space.dtype
-        stage_inverse = (
-            inverse_momentum
-            if isinstance(
-                inverse_momentum,
-                (
-                    MACDiagonalStageInverseMomentum,
-                    MACHelmholtzStageInverseMomentum,
-                    MACOperatorStageInverseMomentum,
-                    MACVariableDensityStageInverseMomentum,
-                ),
-            )
-            else MACDiagonalStageInverseMomentum(
-                self.operators,
-                self.boundaries,
-                stage,
-                inverse_momentum,
-            )
-        )
-        if stage_inverse.operators.prepared_id != self.operators.prepared_id:
-            raise ValueError("Stage inverse momentum and projection operators differ.")
-        valid_coefficient = jnp.asarray(True)
-        marker_state = self.transfer.markers.validate_kinematics(kinematics)
-        relation = self.transfer.relation(marker_state.position)
-        route_state = self.transfer.route_state(relation)
-        route_unchanged = (
-            jnp.asarray(True)
-            if expected_routes is None
-            else self.transfer.routes_match(relation, expected_routes)
-        )
-        route_acceptable = route_unchanged | bool(allow_route_refresh)
         markers = self.transfer.markers
-        target_velocity = markers.active_values(marker_state.velocity)
         normal_mode = marker_constraint_normals is not None
         if normal_mode:
             raw_normals = jnp.asarray(marker_constraint_normals, dtype=dtype)
@@ -387,28 +357,32 @@ class MACImmersedBoundaryProjectionPlan(StrictModule, NonTrainableState):
 
             target_constraint = target_velocity
             constraint_mode = "full-vector"
-        bounded = boundary.affine_velocity(values)
-        bounded = self.operators.validate_velocity(bounded)
-        marker_before_velocity = self.transfer.gather(relation, bounded)
-        marker_before = gather_constraint(bounded)
-        divergence_before = self.operators.divergence(bounded)
-        incoming_pressure = (
-            jnp.zeros(self.operators.discretization.cell_shape, dtype=dtype)
-            if pressure is None
-            else self.operators.validate_pressure(pressure)
+        return (
+            unit_normals,
+            marker_space,
+            gather_constraint,
+            spread_constraint,
+            multiplier_vector,
+            multiplier_coordinates,
+            target_constraint,
+            constraint_mode,
         )
-        if self.boundaries.closure_kind == "neumann":
-            incoming_pressure = self.operators.gauge_project(incoming_pressure)
-        initial_force_density = (
-            markers.active_velocity_space.zeros()
-            if marker_force_density is None
-            else markers.active_velocity_space.validate(
-                jnp.asarray(marker_force_density, dtype=dtype)
-            )
-        )
-        initial_multiplier = multiplier_coordinates(initial_force_density)
-        ell = jnp.asarray(self.constraint_length, dtype=dtype)
-        zero_pressure = jnp.zeros_like(incoming_pressure)
+
+    def _certify_marker_mobility(
+        self,
+        stage_inverse: (
+            MACStageInverseMomentum
+            | MACOperatorStageInverseMomentum
+            | MACVariableDensityStageInverseMomentum
+        ),
+        marker_space: ArraySpace,
+        relation: MACMarkerRelation,
+        gather_constraint: Callable[[FaceVelocity], Array],
+        spread_constraint: Callable[[Array], FaceVelocity],
+        /,
+    ) -> tuple[bool, Array, Array, Array]:
+        """Certify rank on the actual marker restriction, within the planned cap."""
+        dtype = self.operators.pressure_space.dtype
         marker_rank_certified = marker_space.size <= self.maximum_rank_check_size
         if marker_rank_certified:
 
@@ -454,6 +428,102 @@ class MACImmersedBoundaryProjectionPlan(StrictModule, NonTrainableState):
             marker_rank = jnp.asarray(-1, dtype=jnp.int32)
             marker_condition = jnp.asarray(jnp.nan, dtype=dtype)
             marker_rank_valid = jnp.asarray(not self.require_rank_certification)
+        return marker_rank_certified, marker_rank, marker_condition, marker_rank_valid
+
+    def project(
+        self,
+        velocity: FaceVelocity,
+        inverse_momentum: MACStageInverseMomentum | ArrayLike,
+        kinematics: LagrangianMarkerKinematics,
+        /,
+        *,
+        pressure: ArrayLike | None = None,
+        marker_force_density: ArrayLike | None = None,
+        boundary_stage: MACBoundaryStageData | None = None,
+        expected_routes: MACMarkerRouteState | None = None,
+        allow_route_refresh: bool = False,
+        marker_constraint_normals: ArrayLike | None = None,
+    ) -> MACImmersedBoundaryProjectionResult:
+        stage = self._stage(boundary_stage)
+        boundary = self.boundaries.correction_descriptor(stage)
+        values = self.operators.validate_velocity(velocity)
+        dtype = self.operators.pressure_space.dtype
+        stage_inverse = (
+            inverse_momentum
+            if isinstance(
+                inverse_momentum,
+                (
+                    MACDiagonalStageInverseMomentum,
+                    MACHelmholtzStageInverseMomentum,
+                    MACOperatorStageInverseMomentum,
+                    MACVariableDensityStageInverseMomentum,
+                ),
+            )
+            else MACDiagonalStageInverseMomentum(
+                self.operators,
+                self.boundaries,
+                stage,
+                inverse_momentum,
+            )
+        )
+        if stage_inverse.operators.prepared_id != self.operators.prepared_id:
+            raise ValueError("Stage inverse momentum and projection operators differ.")
+        valid_coefficient = jnp.asarray(True)
+        marker_state = self.transfer.markers.validate_kinematics(kinematics)
+        relation = self.transfer.relation(marker_state.position)
+        route_state = self.transfer.route_state(relation)
+        route_unchanged = (
+            jnp.asarray(True)
+            if expected_routes is None
+            else self.transfer.routes_match(relation, expected_routes)
+        )
+        route_acceptable = route_unchanged | bool(allow_route_refresh)
+        markers = self.transfer.markers
+        target_velocity = markers.active_values(marker_state.velocity)
+        normal_mode = marker_constraint_normals is not None
+        (
+            unit_normals,
+            marker_space,
+            gather_constraint,
+            spread_constraint,
+            multiplier_vector,
+            multiplier_coordinates,
+            target_constraint,
+            constraint_mode,
+        ) = self._bind_marker_constraint(
+            relation, target_velocity, marker_constraint_normals
+        )
+        bounded = boundary.affine_velocity(values)
+        bounded = self.operators.validate_velocity(bounded)
+        marker_before_velocity = self.transfer.gather(relation, bounded)
+        marker_before = gather_constraint(bounded)
+        divergence_before = self.operators.divergence(bounded)
+        incoming_pressure = (
+            jnp.zeros(self.operators.discretization.cell_shape, dtype=dtype)
+            if pressure is None
+            else self.operators.validate_pressure(pressure)
+        )
+        if self.boundaries.closure_kind == "neumann":
+            incoming_pressure = self.operators.gauge_project(incoming_pressure)
+        initial_force_density = (
+            markers.active_velocity_space.zeros()
+            if marker_force_density is None
+            else markers.active_velocity_space.validate(
+                jnp.asarray(marker_force_density, dtype=dtype)
+            )
+        )
+        initial_multiplier = multiplier_coordinates(initial_force_density)
+        ell = jnp.asarray(self.constraint_length, dtype=dtype)
+        zero_pressure = jnp.zeros_like(incoming_pressure)
+        marker_rank_certified, marker_rank, marker_condition, marker_rank_valid = (
+            self._certify_marker_mobility(
+                stage_inverse,
+                marker_space,
+                relation,
+                gather_constraint,
+                spread_constraint,
+            )
+        )
         boundary_gradient = boundary.pressure_gradient(zero_pressure, homogeneous=False)
         boundary_divergence = self.operators.divergence(
             stage_inverse.apply_inverse(boundary_gradient)

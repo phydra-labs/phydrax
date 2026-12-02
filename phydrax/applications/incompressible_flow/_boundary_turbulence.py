@@ -624,43 +624,13 @@ class StochasticTurbulentInflowPlan(StrictModule, NonTrainableState):
             }
         )
 
-    def prepare(
+    def _factor_inflow_covariance(
         self,
-        coordinates: ArrayLike,
-        wall_normal: ArrayLike,
-        quadrature_weights: ArrayLike,
-        velocity_covariance: ArrayLike,
-        /,
-        *,
-        scalar_covariance: ArrayLike | None = None,
-        velocity_scalar_covariance: ArrayLike | None = None,
-        spectral_wavevectors: ArrayLike | None = None,
-        divergence_operator: ArrayLike | None = None,
-    ) -> PreparedStochasticTurbulentInflow:
-        points = np.asarray(coordinates, dtype=np.float64)
-        normals = np.asarray(wall_normal, dtype=np.float64)
-        weights = np.asarray(quadrature_weights, dtype=np.float64)
-        velocity_covariance_ = np.asarray(velocity_covariance)
-        if points.ndim != 2 or points.shape[0] < 2 or points.shape[1] not in (2, 3):
-            raise ValueError(
-                "Inflow coordinates must be an N-by-2 or N-by-3 matrix, N >= 2."
-            )
-        count, dimension = points.shape
-        if normals.shape == (dimension,):
-            normals = np.broadcast_to(normals, points.shape).copy()
-        if normals.shape != points.shape or weights.shape != (count,):
-            raise ValueError("Inflow normals/weights do not match boundary coordinates.")
-        if (
-            np.any(~np.isfinite(points))
-            or np.any(~np.isfinite(normals))
-            or np.any(~np.isfinite(weights))
-            or np.any(weights <= 0.0)
-        ):
-            raise ValueError("Inflow geometry must be finite with positive weights.")
-        normal_norm = np.linalg.norm(normals, axis=-1)
-        if np.any(normal_norm <= 0.0):
-            raise ValueError("Every inflow normal must be nonzero.")
-        unit_normals = normals / normal_norm[:, None]
+        velocity_covariance_: np.ndarray,
+        scalar_covariance: ArrayLike | None,
+        velocity_scalar_covariance: ArrayLike | None,
+        dimension: int,
+    ) -> tuple[np.ndarray, np.ndarray, int, int, float, float, float, float]:
         if velocity_covariance_.shape != (dimension, dimension) or np.iscomplexobj(
             velocity_covariance_
         ):
@@ -715,59 +685,72 @@ class StochasticTurbulentInflowPlan(StrictModule, NonTrainableState):
             raise ValueError(
                 "The prescribed covariance factorization is not accurate enough."
             )
+        return (
+            joint_covariance,
+            covariance_root,
+            scalar_count,
+            covariance_rank,
+            symmetry_error,
+            minimum_eigenvalue,
+            covariance_scale,
+            reconstruction_error,
+        )
 
-        compact_groups: tuple[tuple[int, ...], ...] = ()
-        compact_diameter = 0.0
-        if self.mode == "compact":
-            if spectral_wavevectors is not None:
-                raise ValueError("spectral_wavevectors are only valid in spectral mode.")
-            spatial_basis, compact_groups, compact_diameter = _compact_mass_neutral_basis(
-                points, self.compact_support_radius
+    def prepare(
+        self,
+        coordinates: ArrayLike,
+        wall_normal: ArrayLike,
+        quadrature_weights: ArrayLike,
+        velocity_covariance: ArrayLike,
+        /,
+        *,
+        scalar_covariance: ArrayLike | None = None,
+        velocity_scalar_covariance: ArrayLike | None = None,
+        spectral_wavevectors: ArrayLike | None = None,
+        divergence_operator: ArrayLike | None = None,
+    ) -> PreparedStochasticTurbulentInflow:
+        points = np.asarray(coordinates, dtype=np.float64)
+        normals = np.asarray(wall_normal, dtype=np.float64)
+        weights = np.asarray(quadrature_weights, dtype=np.float64)
+        velocity_covariance_ = np.asarray(velocity_covariance)
+        if points.ndim != 2 or points.shape[0] < 2 or points.shape[1] not in (2, 3):
+            raise ValueError(
+                "Inflow coordinates must be an N-by-2 or N-by-3 matrix, N >= 2."
             )
-            synthesis = ein.contract(
-                "nm,ca->ncma", spatial_basis, covariance_root, optimize=True
-            ).reshape((count, dimension + scalar_count, -1))
-            wavevectors = np.zeros((0, dimension), dtype=np.float64)
-        else:
-            if spectral_wavevectors is None:
-                if covariance_rank:
-                    raise ValueError(
-                        "spectral_wavevectors must provide one wavevector per covariance mode."
-                    )
-                wavevectors = np.zeros((0, dimension), dtype=np.float64)
-            else:
-                wavevectors = np.asarray(spectral_wavevectors, dtype=np.float64)
-            if wavevectors.shape != (covariance_rank, dimension) or np.any(
-                ~np.isfinite(wavevectors)
-            ):
-                raise ValueError(
-                    "spectral_wavevectors must have shape (covariance_rank, dimension)."
-                )
-            if covariance_rank:
-                wave_norm = np.linalg.norm(wavevectors, axis=-1)
-                if np.any(wave_norm <= 0.0):
-                    raise ValueError("Every active spectral wavevector must be nonzero.")
-                normal_wave = ein.contract(
-                    "rd,nd->rn", wavevectors, unit_normals, optimize=True
-                )
-                if (
-                    np.max(np.abs(normal_wave) / wave_norm[:, None])
-                    > self.compatibility_tolerance
-                ):
-                    raise ValueError(
-                        "Spectral wavevectors must be tangent to the boundary."
-                    )
-            synthesis = np.zeros(
-                (count, dimension + scalar_count, 2 * covariance_rank), dtype=np.float64
+        count, dimension = points.shape
+        if normals.shape == (dimension,):
+            normals = np.broadcast_to(normals, points.shape).copy()
+        if normals.shape != points.shape or weights.shape != (count,):
+            raise ValueError("Inflow normals/weights do not match boundary coordinates.")
+        if (
+            np.any(~np.isfinite(points))
+            or np.any(~np.isfinite(normals))
+            or np.any(~np.isfinite(weights))
+            or np.any(weights <= 0.0)
+        ):
+            raise ValueError("Inflow geometry must be finite with positive weights.")
+        normal_norm = np.linalg.norm(normals, axis=-1)
+        if np.any(normal_norm <= 0.0):
+            raise ValueError("Every inflow normal must be nonzero.")
+        unit_normals = normals / normal_norm[:, None]
+        (
+            joint_covariance,
+            covariance_root,
+            scalar_count,
+            covariance_rank,
+            symmetry_error,
+            minimum_eigenvalue,
+            covariance_scale,
+            reconstruction_error,
+        ) = self._factor_inflow_covariance(
+            velocity_covariance_, scalar_covariance, velocity_scalar_covariance, dimension
+        )
+
+        synthesis, wavevectors, compact_groups, compact_diameter = (
+            self._synthesize_inflow_modes(
+                points, unit_normals, covariance_root, scalar_count, spectral_wavevectors
             )
-            for mode_index in range(covariance_rank):
-                phase = points @ wavevectors[mode_index]
-                synthesis[:, :, 2 * mode_index] = (
-                    np.cos(phase)[:, None] * covariance_root[:, mode_index][None, :]
-                )
-                synthesis[:, :, 2 * mode_index + 1] = (
-                    np.sin(phase)[:, None] * covariance_root[:, mode_index][None, :]
-                )
+        )
 
         nodal_covariance = ein.contract(
             "ncl,ndl->ncd", synthesis, synthesis, optimize=True
@@ -796,64 +779,20 @@ class StochasticTurbulentInflowPlan(StrictModule, NonTrainableState):
                 "Prepared inflow modes are not compatible with boundary volume flux."
             )
 
-        divergence_blocks: list[np.ndarray] = []
-        divergence_kind = "unavailable"
-        if self.mode == "spectral":
-            analytic = np.zeros((count, synthesis.shape[-1]), dtype=np.float64)
-            for mode_index in range(covariance_rank):
-                phase = points @ wavevectors[mode_index]
-                coefficient = float(
-                    np.dot(
-                        wavevectors[mode_index],
-                        covariance_root[:dimension, mode_index],
-                    )
-                )
-                analytic[:, 2 * mode_index] = -np.sin(phase) * coefficient
-                analytic[:, 2 * mode_index + 1] = np.cos(phase) * coefficient
-            divergence_blocks.append(analytic)
-            divergence_kind = "analytic-represented-surface"
-        operator = np.zeros((0, count * dimension), dtype=np.float64)
-        if divergence_operator is not None:
-            operator_ = np.asarray(divergence_operator, dtype=np.float64)
-            if operator_.ndim == 3 and operator_.shape[1:] == (count, dimension):
-                operator_ = operator_.reshape((operator_.shape[0], count * dimension))
-            if (
-                operator_.ndim != 2
-                or operator_.shape[1] != count * dimension
-                or np.any(~np.isfinite(operator_))
-            ):
-                raise ValueError(
-                    "divergence_operator must map flattened boundary velocity values."
-                )
-            operator = operator_
-            discrete = operator @ synthesis[:, :dimension, :].reshape(
-                (count * dimension, synthesis.shape[-1])
-            )
-            divergence_blocks.append(discrete)
-            divergence_kind = (
-                "supplied-discrete"
-                if divergence_kind == "unavailable"
-                else f"{divergence_kind}+supplied-discrete"
-            )
-        divergence_loading = (
-            np.concatenate(divergence_blocks, axis=0)
-            if divergence_blocks
-            else np.zeros((0, synthesis.shape[-1]), dtype=np.float64)
+        (
+            divergence_loading,
+            operator,
+            divergence_kind,
+            divergence_available,
+            divergence_compatible,
+        ) = self._certify_represented_divergence(
+            points,
+            wavevectors,
+            covariance_root,
+            synthesis,
+            synthesis_scale,
+            divergence_operator,
         )
-        divergence_available = bool(divergence_blocks)
-        divergence_scale = max(synthesis_scale, float(np.finfo(np.float64).tiny))
-        if self.mode == "spectral" and covariance_rank:
-            divergence_scale *= max(float(np.max(np.abs(wavevectors))), 1.0)
-        if operator.size:
-            divergence_scale *= max(float(np.max(np.abs(operator))), 1.0)
-        divergence_defect = _relative_loading_defect(divergence_loading, divergence_scale)
-        divergence_compatible = (
-            divergence_available and divergence_defect <= self.compatibility_tolerance
-        )
-        if divergence_available and not divergence_compatible:
-            raise ValueError(
-                "Prepared inflow modes are incompatible with represented divergence."
-            )
 
         preparation_bytes = int(
             points.nbytes
@@ -941,6 +880,70 @@ class StochasticTurbulentInflowPlan(StrictModule, NonTrainableState):
             prepared_id=prepared_id,
         )
 
+    def _synthesize_inflow_modes(
+        self,
+        points: np.ndarray,
+        unit_normals: np.ndarray,
+        covariance_root: np.ndarray,
+        scalar_count: int,
+        spectral_wavevectors: ArrayLike | None,
+    ) -> tuple[np.ndarray, np.ndarray, tuple[tuple[int, ...], ...], float]:
+        count, dimension = points.shape
+        covariance_rank = covariance_root.shape[1]
+        compact_groups: tuple[tuple[int, ...], ...] = ()
+        compact_diameter = 0.0
+        if self.mode == "compact":
+            if spectral_wavevectors is not None:
+                raise ValueError("spectral_wavevectors are only valid in spectral mode.")
+            spatial_basis, compact_groups, compact_diameter = _compact_mass_neutral_basis(
+                points, self.compact_support_radius
+            )
+            synthesis = ein.contract(
+                "nm,ca->ncma", spatial_basis, covariance_root, optimize=True
+            ).reshape((count, dimension + scalar_count, -1))
+            wavevectors = np.zeros((0, dimension), dtype=np.float64)
+        else:
+            if spectral_wavevectors is None:
+                if covariance_rank:
+                    raise ValueError(
+                        "spectral_wavevectors must provide one wavevector per covariance mode."
+                    )
+                wavevectors = np.zeros((0, dimension), dtype=np.float64)
+            else:
+                wavevectors = np.asarray(spectral_wavevectors, dtype=np.float64)
+            if wavevectors.shape != (covariance_rank, dimension) or np.any(
+                ~np.isfinite(wavevectors)
+            ):
+                raise ValueError(
+                    "spectral_wavevectors must have shape (covariance_rank, dimension)."
+                )
+            if covariance_rank:
+                wave_norm = np.linalg.norm(wavevectors, axis=-1)
+                if np.any(wave_norm <= 0.0):
+                    raise ValueError("Every active spectral wavevector must be nonzero.")
+                normal_wave = ein.contract(
+                    "rd,nd->rn", wavevectors, unit_normals, optimize=True
+                )
+                if (
+                    np.max(np.abs(normal_wave) / wave_norm[:, None])
+                    > self.compatibility_tolerance
+                ):
+                    raise ValueError(
+                        "Spectral wavevectors must be tangent to the boundary."
+                    )
+            synthesis = np.zeros(
+                (count, dimension + scalar_count, 2 * covariance_rank), dtype=np.float64
+            )
+            for mode_index in range(covariance_rank):
+                phase = points @ wavevectors[mode_index]
+                synthesis[:, :, 2 * mode_index] = (
+                    np.cos(phase)[:, None] * covariance_root[:, mode_index][None, :]
+                )
+                synthesis[:, :, 2 * mode_index + 1] = (
+                    np.sin(phase)[:, None] * covariance_root[:, mode_index][None, :]
+                )
+        return synthesis, wavevectors, compact_groups, compact_diameter
+
     def prepare_mac_boundary(
         self,
         coordinates: ArrayLike,
@@ -973,6 +976,83 @@ class StochasticTurbulentInflowPlan(StrictModule, NonTrainableState):
             axis,
             side,
             boundary_shape,
+        )
+
+    def _certify_represented_divergence(
+        self,
+        points: np.ndarray,
+        wavevectors: np.ndarray,
+        covariance_root: np.ndarray,
+        synthesis: np.ndarray,
+        synthesis_scale: float,
+        divergence_operator: ArrayLike | None,
+    ) -> tuple[np.ndarray, np.ndarray, str, bool, bool]:
+        count, dimension = points.shape
+        covariance_rank = covariance_root.shape[1]
+        divergence_blocks: list[np.ndarray] = []
+        divergence_kind = "unavailable"
+        if self.mode == "spectral":
+            analytic = np.zeros((count, synthesis.shape[-1]), dtype=np.float64)
+            for mode_index in range(covariance_rank):
+                phase = points @ wavevectors[mode_index]
+                coefficient = float(
+                    np.dot(
+                        wavevectors[mode_index],
+                        covariance_root[:dimension, mode_index],
+                    )
+                )
+                analytic[:, 2 * mode_index] = -np.sin(phase) * coefficient
+                analytic[:, 2 * mode_index + 1] = np.cos(phase) * coefficient
+            divergence_blocks.append(analytic)
+            divergence_kind = "analytic-represented-surface"
+        operator = np.zeros((0, count * dimension), dtype=np.float64)
+        if divergence_operator is not None:
+            operator_ = np.asarray(divergence_operator, dtype=np.float64)
+            if operator_.ndim == 3 and operator_.shape[1:] == (count, dimension):
+                operator_ = operator_.reshape((operator_.shape[0], count * dimension))
+            if (
+                operator_.ndim != 2
+                or operator_.shape[1] != count * dimension
+                or np.any(~np.isfinite(operator_))
+            ):
+                raise ValueError(
+                    "divergence_operator must map flattened boundary velocity values."
+                )
+            operator = operator_
+            discrete = operator @ synthesis[:, :dimension, :].reshape(
+                (count * dimension, synthesis.shape[-1])
+            )
+            divergence_blocks.append(discrete)
+            divergence_kind = (
+                "supplied-discrete"
+                if divergence_kind == "unavailable"
+                else f"{divergence_kind}+supplied-discrete"
+            )
+        divergence_loading = (
+            np.concatenate(divergence_blocks, axis=0)
+            if divergence_blocks
+            else np.zeros((0, synthesis.shape[-1]), dtype=np.float64)
+        )
+        divergence_available = bool(divergence_blocks)
+        divergence_scale = max(synthesis_scale, float(np.finfo(np.float64).tiny))
+        if self.mode == "spectral" and covariance_rank:
+            divergence_scale *= max(float(np.max(np.abs(wavevectors))), 1.0)
+        if operator.size:
+            divergence_scale *= max(float(np.max(np.abs(operator))), 1.0)
+        divergence_defect = _relative_loading_defect(divergence_loading, divergence_scale)
+        divergence_compatible = (
+            divergence_available and divergence_defect <= self.compatibility_tolerance
+        )
+        if divergence_available and not divergence_compatible:
+            raise ValueError(
+                "Prepared inflow modes are incompatible with represented divergence."
+            )
+        return (
+            divergence_loading,
+            operator,
+            divergence_kind,
+            divergence_available,
+            divergence_compatible,
         )
 
 

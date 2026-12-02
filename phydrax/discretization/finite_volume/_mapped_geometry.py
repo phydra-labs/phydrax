@@ -125,24 +125,36 @@ def _evaluate_chunks(
     )
     cell_bytes = coordinates.dtype.itemsize * (q * per_point + local * 3)
     chunk = max(1, _GEOMETRY_WORKSET_BYTES // cell_bytes)
-    per_cell = isinstance(element, PerCellRestrictedCellGeometryElement)
-    table = None if per_cell else element.tabulate(points)
+    if isinstance(element, PerCellRestrictedCellGeometryElement):
+        tabulate_cells = element.tabulate_cells
+
+        def tabulate_rows(selected_rows: np.ndarray, /) -> tuple[np.ndarray, np.ndarray]:
+            values, gradients = tabulate_cells(selected_rows, points)
+            return (
+                np.asarray(values, dtype=coordinates.dtype),
+                np.asarray(gradients, dtype=coordinates.dtype),
+            )
+
+        tabs = tabulate_rows
+        mapped_rule, jacobian_rule = "nqi,nid->nqd", "nqir,nid->nqdr"
+    else:
+        values, gradients = element.tabulate(points)
+        table = (
+            np.asarray(values, dtype=coordinates.dtype),
+            np.asarray(gradients, dtype=coordinates.dtype),
+        )
+
+        def shared_table(_selected_rows: np.ndarray, /) -> tuple[np.ndarray, np.ndarray]:
+            return table
+
+        tabs = shared_table
+        mapped_rule, jacobian_rule = "qi,nid->nqd", "qir,nid->nqdr"
     for start in range(0, len(rows), chunk):
         selected_rows = rows[start : start + chunk]
         nodes = coordinates[route[selected_rows]]
-        if isinstance(element, PerCellRestrictedCellGeometryElement):
-            values, gradients = element.tabulate_cells(selected_rows, points)
-        else:
-            assert table is not None
-            values, gradients = table
-        values = np.asarray(values, dtype=coordinates.dtype)
-        gradients = np.asarray(gradients, dtype=coordinates.dtype)
-        if per_cell:
-            mapped = ein.contract("nqi,nid->nqd", values, nodes)
-            jacobian = ein.contract("nqir,nid->nqdr", gradients, nodes)
-        else:
-            mapped = ein.contract("qi,nid->nqd", values, nodes)
-            jacobian = ein.contract("qir,nid->nqdr", gradients, nodes)
+        values, gradients = tabs(selected_rows)
+        mapped = ein.contract(mapped_rule, values, nodes)
+        jacobian = ein.contract(jacobian_rule, gradients, nodes)
         yield start, selected_rows, np.asarray(mapped), np.asarray(jacobian)
 
 

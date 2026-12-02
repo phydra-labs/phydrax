@@ -22,7 +22,7 @@ def _problem(scale: Any = 1.0) -> Any:
     )
 
 
-def test_convex_program_lifecycle_scenario_1() -> None:
+def test_plan_prepare_refresh_and_solve_match_one_shot() -> None:
     initial = _problem()
     policy = phx.optim.ConvexSolvePolicy(
         phx.optim.DensePrimalDualQP(),
@@ -47,6 +47,9 @@ def test_convex_program_lifecycle_scenario_1() -> None:
     assert second.result.provenance.numeric_version == 1
     assert second.result.provenance.structure_id == refreshed_problem.structure_id
     assert second.result.provenance.policy_id == policy.policy_id
+
+
+def test_refresh_rejects_topology_and_identity_changes() -> None:
     prepared = phx.optim.prepare_convex_program(_problem())
     changed_dimension = phx.optim.QuadraticProgram(
         jnp.eye(3),
@@ -65,6 +68,9 @@ def test_convex_program_lifecycle_scenario_1() -> None:
     )
     with pytest.raises(ValueError, match="preserve the convex-program structure"):
         phx.optim.refresh_convex_program(prepared, changed_identity)
+
+
+def test_prepared_solve_rejects_policy_override() -> None:
     prepared = phx.optim.prepare_convex_program(_problem())
     with pytest.raises(ValueError, match="policy must be omitted"):
         phx.optim.solve_convex_program(

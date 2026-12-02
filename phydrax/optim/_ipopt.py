@@ -301,7 +301,8 @@ class _StructuredIpoptCallbacks:
     def hessian(
         self, value: np.ndarray, multipliers: np.ndarray, objective_factor: float
     ) -> np.ndarray:
-        if self._hessian is None or self.hessian_positions is None:
+        plan = self.program.hessian_plan
+        if plan is None or self._hessian is None or self.hessian_positions is None:
             return np.empty((0,), dtype=np.float64)
         self.counts.hessian += 1
         self.counts.host_to_device += 2
@@ -313,8 +314,7 @@ class _StructuredIpoptCallbacks:
             ),
             "Hessian",
         )
-        assert self.program.hessian_plan is not None
-        if coefficients.shape != (self.program.hessian_plan.nnz,):
+        if coefficients.shape != (plan.nnz,):
             raise ValueError("Structured Ipopt Hessian returned the wrong value count.")
         return coefficients[self.hessian_positions]
 

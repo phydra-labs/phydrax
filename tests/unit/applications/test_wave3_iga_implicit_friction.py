@@ -1463,9 +1463,7 @@ def test_iga_participant_jit_and_nonmonotone_step_limit() -> None:
 
 
 @pytest.mark.strict_jax
-def test_particle_physical_rejects_stalled_backtrack_and_supports_ift_grad() -> None:
-    """Particle-physical Newton never fabricates SUCCESS via alpha-backtracking and
-    supports exact IFT reverse-mode AD with fully-implicit friction and NURBS friction."""
+def test_particle_physical_stalled_merit_rejects_every_backtrack() -> None:
     # 1. Stalled residual where merit CANNOT decrease: line-search alpha shrink must FAIL,
     # never fabricate SUCCESS via small cand_phys = alpha * ||dq||.
     space = phx.linalg.ArraySpace((2, 2), dtype=jnp.float64)
@@ -1575,7 +1573,9 @@ def test_particle_physical_rejects_stalled_backtrack_and_supports_ift_grad() -> 
     assert not bool(res_s.accepted)
     assert int(res_s.nonlinear.diagnostics.accepted_steps) == 0
 
-    # 2. particle-physical + fully-implicit friction supports exact reverse-mode AD via IFT!
+
+@pytest.mark.strict_jax
+def test_particle_physical_fully_implicit_friction_gradient_matches_fd() -> None:
     base_plan, base_state, base_args, tangent, _ = _incline_monolithic_case(
         mu=0.2, theta=0.45, coupling="fully-implicit"
     )
@@ -1619,7 +1619,9 @@ def test_particle_physical_rejects_stalled_backtrack_and_supports_ift_grad() -> 
     assert np.isfinite(ad_grad)
     assert abs(ad_grad - fd_grad) / max(abs(fd_grad), 1.0e-12) < 1.0e-4
 
-    # 3. Direct NURBS friction with plan.friction=None supports reverse-mode AD via IFT!
+
+@pytest.mark.strict_jax
+def test_direct_nurbs_friction_gradient_matches_fd_without_a_friction_plan() -> None:
     nurbs_surf = NURBSSurfaceGeometry(
         np.asarray((0.0, 0.0, 1.0, 1.0), dtype=np.float64),
         np.asarray((0.0, 0.0, 1.0, 1.0), dtype=np.float64),
@@ -1742,6 +1744,7 @@ def test_particle_physical_rejects_stalled_backtrack_and_supports_ift_grad() -> 
 
     mu_n0 = jnp.asarray(0.25, dtype=jnp.float64)
     ad_n = float(jax.grad(loss_nurbs)(mu_n0))
+    eps = 1.0e-5
     fd_n = float((loss_nurbs(mu_n0 + eps) - loss_nurbs(mu_n0 - eps)) / (2.0 * eps))
     assert np.isfinite(ad_n)
     assert abs(ad_n) > 1.0e-6

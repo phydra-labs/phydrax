@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from fractions import Fraction
 from typing import Literal, SupportsFloat, TYPE_CHECKING
 
@@ -1715,6 +1715,123 @@ def _build_rolling_ball_realization_spec(
     )
 
 
+def _reduce_rolling_ball_solid_evidence(
+    traced: dict[int, _TracedEdgeData],
+    corners: dict[int, _CornerCapData],
+    coons_jac_lbs: list[float],
+    extra_pos_bound: float,
+    extra_ang_bound: float,
+    max_face_gap: float,
+    max_vertex_gap: float,
+    ribbons_separated: bool,
+) -> tuple[float, float, float | None, float, bool]:
+    pos_bound = max(
+        [extra_pos_bound, max_face_gap, max_vertex_gap]
+        + [td.pos_bound for td in traced.values()]
+        + [
+            cc.cap_result.position_gap_bound + cc.sphere_radial_bound
+            for cc in corners.values()
+            if cc.cap_result is not None
+        ]
+    )
+    ang_bound = max(
+        [extra_ang_bound]
+        + [td.g1_bound for td in traced.values()]
+        + [
+            cc.cap_result.g1_angle_bound
+            for cc in corners.values()
+            if cc.cap_result is not None
+        ]
+    )
+    # Do NOT drop None G2 bounds: solid has a certified G2 bound only if EVERY ribbon & cap has one.
+    all_curv: list[float | None] = [td.g2_bound for td in traced.values()] + [
+        cc.cap_result.curvature_bound
+        for cc in corners.values()
+        if cc.cap_result is not None
+    ]
+    curv_bound: float | None = (
+        None
+        if (not all_curv or any(c is None for c in all_curv))
+        else max(c for c in all_curv if c is not None)
+    )
+    jac_candidates = (
+        [td.min_jac_lb for td in traced.values()]
+        + [
+            cc.cap_result.minimum_jacobian_lower_bound
+            for cc in corners.values()
+            if cc.cap_result is not None
+        ]
+        + coons_jac_lbs
+    )
+    min_jac = min(jac_candidates) if jac_candidates else 0.0
+
+    # Honest non_self_intersection_certified: True ONLY if every ribbon is certified,
+    # all ribbons are separated, NO uncertified corner caps exist, and NO Coons faces exist.
+    all_ribbons_nsi = all(td.non_self_intersection_certified for td in traced.values())
+    all_caps_nsi = all(
+        cc.cap_result is not None
+        and cc.cap_result.evidence.non_self_intersection_certified
+        for cc in corners.values()
+    )
+    nsi_certified = bool(
+        all_ribbons_nsi and ribbons_separated and all_caps_nsi and not coons_jac_lbs
+    )
+    return pos_bound, ang_bound, curv_bound, min_jac, nsi_certified
+
+
+def _stage_unblended_source_edges(
+    model: BRepModel,
+    builder: _Builder,
+    traced: dict[int, _TracedEdgeData],
+    touched_vertices: set[int],
+    resolve_unblended_endpoint: Callable[[int, int, tuple[int, ...]], int],
+) -> dict[int, tuple[int, int, int, AbstractCurve, float, float]] | str:
+    g = model.geometry
+    unblended_edge_map: dict[int, tuple[int, int, int, AbstractCurve, float, float]] = {}
+    for e_idx in range(g.topology.num_edges):
+        if e_idx in traced or g.edge_curves[e_idx] < 0:
+            continue
+        v0, v1 = g.edge_vertices[e_idx]
+        u_faces = model.topology.edge_faces[e_idx]
+        nv0 = resolve_unblended_endpoint(e_idx, v0, u_faces)
+        nv1 = resolve_unblended_endpoint(e_idx, v1, u_faces)
+        if nv0 < 0 or nv1 < 0:
+            return f"Unblended edge {e_idx} meets blended vertex ({v0}, {v1}) with no shared support face."
+        t0, t1 = (float(v) for v in np.asarray(g.edge_ranges[e_idx], dtype=np.float64))
+        src_crv = g.curves[g.edge_curves[e_idx]]
+        if v0 not in touched_vertices and v1 not in touched_vertices:
+            new_e = builder.edge(src_crv, t0, t1, nv0, nv1)
+            unblended_edge_map[e_idx] = (new_e, nv0, nv1, src_crv, t0, t1)
+        else:
+            p0 = builder.vertices[nv0]
+            p1 = builder.vertices[nv1]
+            # Detect edge collapse / inversion when overlapping blends pass through each other.
+            if nv0 == nv1:
+                return f"Overlapping blends collapsed unblended edge {e_idx} to a single vertex."
+            if isinstance(src_crv, (LineCurve, ExactLineCurve)):
+                orig_p0 = np.asarray(g.vertex_points[v0], dtype=np.float64)
+                orig_p1 = np.asarray(g.vertex_points[v1], dtype=np.float64)
+                orig_vec = orig_p1 - orig_p0
+                orig_len2 = float(np.dot(orig_vec, orig_vec))
+                new_vec = p1 - p0
+                if float(np.dot(new_vec, orig_vec)) <= 1.0e-12 * max(1.0e-12, orig_len2):
+                    return f"Overlapping blends collapsed or inverted unblended edge {e_idx}."
+            tr_crv, nt0, nt1 = _trim_unblended_curve(
+                src_crv,
+                t0,
+                t1,
+                p0,
+                p1,
+                exact_start=builder.vertex_exact_points[nv0],
+                exact_end=builder.vertex_exact_points[nv1],
+            )
+            if nt1 <= nt0 + 1.0e-12:
+                return f"Overlapping blends exhausted parametric span of unblended edge {e_idx}."
+            new_e = builder.edge(tr_crv, nt0, nt1, nv0, nv1)
+            unblended_edge_map[e_idx] = (new_e, nv0, nv1, tr_crv, nt0, nt1)
+    return unblended_edge_map
+
+
 def _assemble_general_blended_solid(
     model: BRepModel,
     traced: dict[int, _TracedEdgeData],
@@ -1957,68 +2074,11 @@ def _assemble_general_blended_solid(
                 return rib_v_map[(b_edge, 1, end_i)]
         return src_v_map.get(v_src, -1)
 
-    unblended_edge_map: dict[int, tuple[int, int, int, AbstractCurve, float, float]] = {}
-    for e_idx in range(g.topology.num_edges):
-        if e_idx in traced or g.edge_curves[e_idx] < 0:
-            continue
-        v0, v1 = g.edge_vertices[e_idx]
-        u_faces = model.topology.edge_faces[e_idx]
-        nv0 = resolve_unblended_endpoint(e_idx, v0, u_faces)
-        nv1 = resolve_unblended_endpoint(e_idx, v1, u_faces)
-        if nv0 < 0 or nv1 < 0:
-            return (
-                None,
-                None,
-                None,
-                f"Unblended edge {e_idx} meets blended vertex ({v0}, {v1}) with no shared support face.",
-            )
-        t0, t1 = (float(v) for v in np.asarray(g.edge_ranges[e_idx], dtype=np.float64))
-        src_crv = g.curves[g.edge_curves[e_idx]]
-        if v0 not in touched_vertices and v1 not in touched_vertices:
-            new_e = builder.edge(src_crv, t0, t1, nv0, nv1)
-            unblended_edge_map[e_idx] = (new_e, nv0, nv1, src_crv, t0, t1)
-        else:
-            p0 = builder.vertices[nv0]
-            p1 = builder.vertices[nv1]
-            # Detect edge collapse / inversion when overlapping blends pass through each other.
-            if nv0 == nv1:
-                return (
-                    None,
-                    None,
-                    None,
-                    f"Overlapping blends collapsed unblended edge {e_idx} to a single vertex.",
-                )
-            if isinstance(src_crv, (LineCurve, ExactLineCurve)):
-                orig_p0 = np.asarray(g.vertex_points[v0], dtype=np.float64)
-                orig_p1 = np.asarray(g.vertex_points[v1], dtype=np.float64)
-                orig_vec = orig_p1 - orig_p0
-                orig_len2 = float(np.dot(orig_vec, orig_vec))
-                new_vec = p1 - p0
-                if float(np.dot(new_vec, orig_vec)) <= 1.0e-12 * max(1.0e-12, orig_len2):
-                    return (
-                        None,
-                        None,
-                        None,
-                        f"Overlapping blends collapsed or inverted unblended edge {e_idx}.",
-                    )
-            tr_crv, nt0, nt1 = _trim_unblended_curve(
-                src_crv,
-                t0,
-                t1,
-                p0,
-                p1,
-                exact_start=builder.vertex_exact_points[nv0],
-                exact_end=builder.vertex_exact_points[nv1],
-            )
-            if nt1 <= nt0 + 1.0e-12:
-                return (
-                    None,
-                    None,
-                    None,
-                    f"Overlapping blends exhausted parametric span of unblended edge {e_idx}.",
-                )
-            new_e = builder.edge(tr_crv, nt0, nt1, nv0, nv1)
-            unblended_edge_map[e_idx] = (new_e, nv0, nv1, tr_crv, nt0, nt1)
+    unblended_edge_map = _stage_unblended_source_edges(
+        model, builder, traced, touched_vertices, resolve_unblended_endpoint
+    )
+    if isinstance(unblended_edge_map, str):
+        return None, None, None, unblended_edge_map
 
     # Step 6: Rebuild every source face (untouched, trimmed support, or free-end face).
     source_to_ref_face = [-1] * len(model.patches)
@@ -2320,56 +2380,17 @@ def _assemble_general_blended_solid(
         else 0.0
     )
 
-    pos_bound = max(
-        [extra_pos_bound, max_face_gap, max_vertex_gap]
-        + [td.pos_bound for td in traced.values()]
-        + [
-            cc.cap_result.position_gap_bound + cc.sphere_radial_bound
-            for cc in corners.values()
-            if cc.cap_result is not None
-        ]
-    )
-    ang_bound = max(
-        [extra_ang_bound]
-        + [td.g1_bound for td in traced.values()]
-        + [
-            cc.cap_result.g1_angle_bound
-            for cc in corners.values()
-            if cc.cap_result is not None
-        ]
-    )
-    # Do NOT drop None G2 bounds: solid has a certified G2 bound only if EVERY ribbon & cap has one.
-    all_curv: list[float | None] = [td.g2_bound for td in traced.values()] + [
-        cc.cap_result.curvature_bound
-        for cc in corners.values()
-        if cc.cap_result is not None
-    ]
-    curv_bound: float | None = (
-        None
-        if (not all_curv or any(c is None for c in all_curv))
-        else max(c for c in all_curv if c is not None)
-    )
-    jac_candidates = (
-        [td.min_jac_lb for td in traced.values()]
-        + [
-            cc.cap_result.minimum_jacobian_lower_bound
-            for cc in corners.values()
-            if cc.cap_result is not None
-        ]
-        + coons_jac_lbs
-    )
-    min_jac = min(jac_candidates) if jac_candidates else 0.0
-
-    # Honest non_self_intersection_certified: True ONLY if every ribbon is certified,
-    # all ribbons are separated, NO uncertified corner caps exist, and NO Coons faces exist.
-    all_ribbons_nsi = all(td.non_self_intersection_certified for td in traced.values())
-    all_caps_nsi = all(
-        cc.cap_result is not None
-        and cc.cap_result.evidence.non_self_intersection_certified
-        for cc in corners.values()
-    )
-    nsi_certified = bool(
-        all_ribbons_nsi and ribbons_separated and all_caps_nsi and not coons_jac_lbs
+    pos_bound, ang_bound, curv_bound, min_jac, nsi_certified = (
+        _reduce_rolling_ball_solid_evidence(
+            traced,
+            corners,
+            coons_jac_lbs,
+            extra_pos_bound,
+            extra_ang_bound,
+            max_face_gap,
+            max_vertex_gap,
+            ribbons_separated,
+        )
     )
 
     pub_gaps = face_gaps if any(v > 0.0 for v in face_gaps) else None

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -1298,14 +1299,20 @@ def _final_optimizer_diagnostics(
             ),
         }
     iterative_diagnostics: dict[str, Any] = {}
-    if composite is not None or least_squares is not None or iterative is not None:
-        if composite is not None:
-            final_iterative_metrics = composite.step_metrics(opt_state)
-        elif least_squares is not None:
-            final_iterative_metrics = least_squares.step_metrics(opt_state)
-        else:
-            assert iterative is not None
-            final_iterative_metrics = iterative.step_metrics(opt_state)
+    residual_optimizer = composite if composite is not None else least_squares
+    iterative_optimizer = (
+        residual_optimizer if residual_optimizer is not None else iterative
+    )
+    if iterative_optimizer is not None:
+        residual_state = None
+        if residual_optimizer is not None:
+            if not isinstance(opt_state, LeastSquaresState):
+                raise TypeError(
+                    "Residual optimizer state has unexpected type "
+                    f"{type(opt_state).__name__}."
+                )
+            residual_state = opt_state
+        final_iterative_metrics = iterative_optimizer.step_metrics(opt_state)
         iterative_diagnostics = {
             "optimizer/iterative/objective": final_iterative_metrics.objective,
             "optimizer/iterative/residual_objective": (
@@ -1339,30 +1346,31 @@ def _final_optimizer_diagnostics(
             ),
             "optimizer/iterative/status": final_iterative_metrics.status,
         }
-        if composite is not None or least_squares is not None:
-            assert isinstance(opt_state, LeastSquaresState)
+        if residual_state is not None:
             iterative_diagnostics |= {
-                "optimizer/iterative/iterations": opt_state.iteration,
-                "optimizer/iterative/accepted_steps": opt_state.accepted_steps,
-                "optimizer/iterative/rejected_steps": opt_state.rejected_steps,
+                "optimizer/iterative/iterations": residual_state.iteration,
+                "optimizer/iterative/accepted_steps": residual_state.accepted_steps,
+                "optimizer/iterative/rejected_steps": residual_state.rejected_steps,
                 "optimizer/iterative/residual_evaluations": (
-                    opt_state.residual_evaluations
+                    residual_state.residual_evaluations
                 ),
-                "optimizer/iterative/jvp_evaluations": opt_state.jvp_evaluations,
-                "optimizer/iterative/vjp_evaluations": opt_state.vjp_evaluations,
-                "optimizer/iterative/linear_solves": opt_state.linear_solves,
+                "optimizer/iterative/jvp_evaluations": residual_state.jvp_evaluations,
+                "optimizer/iterative/vjp_evaluations": residual_state.vjp_evaluations,
+                "optimizer/iterative/linear_solves": residual_state.linear_solves,
                 "optimizer/iterative/linear_iterations_total": (
-                    opt_state.linear_iterations
+                    residual_state.linear_iterations
                 ),
                 "optimizer/iterative/direction_fallbacks": (
-                    opt_state.direction_fallbacks
+                    residual_state.direction_fallbacks
                 ),
-                "optimizer/iterative/scalar_evaluations": (opt_state.scalar_evaluations),
+                "optimizer/iterative/scalar_evaluations": (
+                    residual_state.scalar_evaluations
+                ),
                 "optimizer/iterative/scalar_gradient_evaluations": (
-                    opt_state.scalar_gradient_evaluations
+                    residual_state.scalar_gradient_evaluations
                 ),
                 "optimizer/iterative/scalar_hvp_evaluations": (
-                    opt_state.scalar_hvp_evaluations
+                    residual_state.scalar_hvp_evaluations
                 ),
             }
         else:
@@ -1555,6 +1563,100 @@ def _checkpoint_enforcement_template(
     )
 
 
+def _resolve_gradient_adjustments(
+    route: _FunctionalOptimizerRoute,
+    training: FunctionalTrainingPlan | None,
+    accumulation_steps: int,
+    train_term_sample_size: int | None,
+    term_count: int,
+    model_loss_names: tuple[str, ...],
+    /,
+) -> tuple[ConflictFreeGradientPolicy | None, ConflictFreeUpdatePolicy | None]:
+    if route.least_squares is not None and model_loss_names:
+        raise ValueError(
+            "Least-squares FunctionalSolver methods require a pure "
+            "ResidualPenalty objective without model-level scalar losses."
+        )
+    gradient_composition = None if training is None else training.gradient_composition
+    if gradient_composition is not None:
+        if route.standard is None:
+            raise ValueError(
+                "Functional gradient composition requires a standard Optax transformation."
+            )
+        if accumulation_steps != 1:
+            raise ValueError(
+                "Functional gradient composition does not support gradient accumulation."
+            )
+        if train_term_sample_size not in (None, term_count):
+            raise ValueError(
+                "Functional gradient composition requires every training term."
+            )
+        if model_loss_names:
+            raise ValueError(
+                "Functional gradient composition does not yet support attached model losses."
+            )
+    update_alignment = None if training is None else training.update_alignment
+    if update_alignment is not None:
+        if route.standard is None:
+            raise ValueError(
+                "Functional update alignment requires a standard Optax transformation."
+            )
+        if accumulation_steps != 1:
+            raise ValueError(
+                "Functional update alignment does not support gradient accumulation."
+            )
+        if train_term_sample_size not in (None, term_count):
+            raise ValueError("Functional update alignment requires every training term.")
+        if not term_count:
+            raise ValueError(
+                "Functional update alignment requires at least one objective term."
+            )
+        if model_loss_names:
+            raise ValueError(
+                "Functional update alignment does not yet support attached model losses."
+            )
+    return gradient_composition, update_alignment
+
+
+def _functional_report_terms(
+    objective: _FunctionalObjective,
+    prepared: _PreparedObjective | PreparedFunctionalUpdate | None,
+    evaluation_functions: PyTree,
+    active_term_indices: tuple[int, ...],
+    attempt_state: TrainingKernelState,
+    iteration: Array,
+    enforcement_state: EnforcementState | None,
+    evaluation_kwargs: Callable[[], dict[str, Any] | None],
+    precision: FunctionalPrecisionPolicy | None,
+    /,
+) -> tuple[tuple[dict[str, Any], ...], Array, tuple[dict[str, Any], ...]]:
+    if prepared is None:
+        raise RuntimeError("Functional attempt reporting has no prepared objective.")
+    with _precision_context(precision):
+        active_metrics = prepared_data_metrics(
+            _physical_prepared(prepared), evaluation_functions
+        )
+    expanded: list[dict[str, Any]] = [{} for _ in objective.training]
+    for index, metrics in zip(active_term_indices, active_metrics, strict=True):
+        expanded[index] = metrics
+    collocation = objective.collocation_data_metrics()
+    training_metrics = tuple(
+        data | adaptive for data, adaptive in zip(expanded, collocation, strict=True)
+    )
+    evaluation = objective.prepare_evaluation(
+        key=functional_site_key(attempt_state, "report-evaluation"),
+        iteration=iteration,
+        enforcement_state=enforcement_state,
+        evaluation_kwargs=evaluation_kwargs(),
+    )
+    with _precision_context(precision):
+        terms = evaluate_prepared_objective(
+            evaluation, evaluation_functions, include_model_losses=False
+        ).term_values
+        evaluation_metrics = prepared_data_metrics(evaluation, evaluation_functions)
+    return training_metrics, terms, evaluation_metrics
+
+
 def solve_gradient(
     self: "FunctionalSolver",
     *,
@@ -1718,51 +1820,14 @@ def solve_gradient(
         log_terms_ = bool(log_terms)
         term_names = tuple(_term_label(c) for c in self.terms)
         model_loss_names = function_model_loss_labels(self.functions)
-        if route.least_squares is not None and model_loss_names:
-            raise ValueError(
-                "Least-squares FunctionalSolver methods require a pure "
-                "ResidualPenalty objective without model-level scalar losses."
-            )
-        gradient_composition = None if training is None else training.gradient_composition
-        if gradient_composition is not None:
-            if route.standard is None:
-                raise ValueError(
-                    "Functional gradient composition requires a standard Optax transformation."
-                )
-            if accumulation_steps != 1:
-                raise ValueError(
-                    "Functional gradient composition does not support gradient accumulation."
-                )
-            if train_term_sample_size not in (None, len(self.terms)):
-                raise ValueError(
-                    "Functional gradient composition requires every training term."
-                )
-            if model_loss_names:
-                raise ValueError(
-                    "Functional gradient composition does not yet support attached model losses."
-                )
-        update_alignment = None if training is None else training.update_alignment
-        if update_alignment is not None:
-            if route.standard is None:
-                raise ValueError(
-                    "Functional update alignment requires a standard Optax transformation."
-                )
-            if accumulation_steps != 1:
-                raise ValueError(
-                    "Functional update alignment does not support gradient accumulation."
-                )
-            if train_term_sample_size not in (None, len(self.terms)):
-                raise ValueError(
-                    "Functional update alignment requires every training term."
-                )
-            if not self.terms:
-                raise ValueError(
-                    "Functional update alignment requires at least one objective term."
-                )
-            if model_loss_names:
-                raise ValueError(
-                    "Functional update alignment does not yet support attached model losses."
-                )
+        gradient_composition, update_alignment = _resolve_gradient_adjustments(
+            route,
+            training,
+            accumulation_steps,
+            train_term_sample_size,
+            len(self.terms),
+            model_loss_names,
+        )
         evaluation_term_names = tuple(_term_label(c) for c in self.evaluation_terms)
         term_sample_size = _train_term_sample_size(
             train_term_sample_size,
@@ -2510,54 +2575,26 @@ def solve_gradient(
                 )
                 report_step = log_step or tensorboard_step or session_step
                 iter_time_s = time.perf_counter() - iter_start
-                train_data_metrics: tuple[dict[str, Any], ...] = tuple(
-                    {} for _ in self.terms
-                )
-                eval_terms = jnp.zeros((0,), dtype=jnp.float64)
-                eval_data_metrics: tuple[dict[str, Any], ...] = tuple(
-                    {} for _ in self.evaluation_terms
-                )
                 if log_terms_ and report_step:
-                    evaluation_functions = _reconstruct_functions(
-                        current_evaluation_params, non_trainable
-                    )
-                    with _precision_context(precision):
-                        active_data_metrics = prepared_data_metrics(
-                            _physical_prepared(prepared), evaluation_functions
-                        )
-                    expanded_metrics: list[dict[str, Any]] = [
-                        {} for _ in objective.training
-                    ]
-                    for index, metrics in zip(
-                        active_term_indices,
-                        active_data_metrics,
-                        strict=True,
-                    ):
-                        expanded_metrics[index] = metrics
-                    collocation_metrics = objective.collocation_data_metrics()
-                    train_data_metrics = tuple(
-                        data_metrics | adaptive_metrics
-                        for data_metrics, adaptive_metrics in zip(
-                            expanded_metrics,
-                            collocation_metrics,
-                            strict=True,
+                    train_data_metrics, eval_terms, eval_data_metrics = (
+                        _functional_report_terms(
+                            objective,
+                            prepared,
+                            _reconstruct_functions(
+                                current_evaluation_params, non_trainable
+                            ),
+                            active_term_indices,
+                            attempt_state,
+                            iter_,
+                            enforcement_state,
+                            lambda: target_kwargs(state),
+                            precision,
                         )
                     )
-                    prepared_evaluation = objective.prepare_evaluation(
-                        key=functional_site_key(attempt_state, "report-evaluation"),
-                        iteration=iter_,
-                        enforcement_state=enforcement_state,
-                        evaluation_kwargs=target_kwargs(state),
-                    )
-                    with _precision_context(precision):
-                        eval_terms = evaluate_prepared_objective(
-                            prepared_evaluation,
-                            evaluation_functions,
-                            include_model_losses=False,
-                        ).term_values
-                        eval_data_metrics = prepared_data_metrics(
-                            prepared_evaluation, evaluation_functions
-                        )
+                else:
+                    train_data_metrics = tuple({} for _ in self.terms)
+                    eval_terms = jnp.zeros((0,), dtype=jnp.float64)
+                    eval_data_metrics = tuple({} for _ in self.evaluation_terms)
 
                 if report_step:
                     optimizer_metrics = _step_optimizer_metrics(

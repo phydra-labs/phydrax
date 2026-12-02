@@ -214,6 +214,169 @@ class MACHelmholtzResult(StrictModule):
         return self.converged
 
 
+def _certify_helmholtz_tensor_action(
+    momentum: PreparedMACMomentumOperators,
+    component: int,
+    method: MACHelmholtzSolveMethod,
+    space: ArraySpace,
+    tolerance: float,
+    budget: int,
+    /,
+) -> tuple[
+    TensorLinearTransform | None,
+    Array | None,
+    Array,
+    Array,
+    bool,
+    tuple[int, int, int, int] | None,
+]:
+    """Certify modal action and trace with the admitted tensor workspace."""
+    transform = None
+    modal_values = None
+    action_defect = jnp.asarray(jnp.inf, dtype=space.dtype)
+    trace_defect = jnp.asarray(jnp.inf, dtype=space.dtype)
+    direct_eligible = method in (
+        "auto",
+        "transform",
+    ) and normal_velocity_is_essential(momentum, component)
+    data: list[tuple[AbstractLinearTransform, Array, float]] = []
+    direct_resource_data = None
+    if direct_eligible:
+        for derivative_axis in range(momentum.dimension):
+            axis_data = velocity_face_axis_transform(momentum, component, derivative_axis)
+            if axis_data is None:
+                direct_eligible = False
+                break
+            data.append(axis_data)
+    if direct_eligible:
+        shape = _unknown_shape(momentum, component)
+        direct_dtype = jnp.result_type(*[item[0].modal_space.dtype for item in data])
+        direct_resource_data = diagonal_resource_counts(
+            shape, direct_dtype, budget, "MAC transform"
+        )
+        transform = TensorLinearTransform(tuple(item[0] for item in data))
+        modal_values = modal_sum(tuple(item[1] for item in data))
+        probe = jnp.sin(
+            0.37 * jnp.arange(int(np.prod(shape)), dtype=space.dtype).reshape(shape)
+            + component
+        )
+        exact = _PositiveUnknownLaplacian(momentum, component)(probe)
+        represented = jnp.real(
+            transform.synthesize(modal_values * transform.analyze(probe))
+        ).astype(exact.dtype)
+        action_defect, action_certified = certify_separable_action(
+            represented, exact, tolerance
+        )
+        expected_trace = sum(
+            int(np.prod(shape)) // shape[axis] * item[2] for axis, item in enumerate(data)
+        )
+        trace_defect = jnp.abs(jnp.sum(modal_values) - expected_trace)
+        epsilon = jnp.finfo(space.dtype).eps
+        direct_eligible = action_certified and bool(
+            np.asarray(
+                jnp.isfinite(trace_defect)
+                & (
+                    trace_defect
+                    <= jnp.maximum(
+                        100.0 * tolerance,
+                        4096.0 * epsilon * jnp.maximum(1.0, expected_trace),
+                    )
+                )
+            )
+        )
+        if not direct_eligible:
+            transform = None
+            modal_values = None
+    return (
+        transform,
+        modal_values,
+        action_defect,
+        trace_defect,
+        direct_eligible,
+        direct_resource_data,
+    )
+
+
+def _certify_helmholtz_retained_line(
+    momentum: PreparedMACMomentumOperators,
+    component: int,
+    method: MACHelmholtzSolveMethod,
+    hybrid_line_axis: int | None,
+    direct_eligible: bool,
+    space: ArraySpace,
+    tolerance: float,
+    action_defect: Array,
+    trace_defect: Array,
+    /,
+) -> tuple[TransformLineRepresentation | None, bool, Array, Array]:
+    """Certify the transverse transform and physical retained-line action."""
+    hybrid = None
+    hybrid_eligible = (
+        method in ("auto", "hybrid")
+        and (method == "hybrid" or not direct_eligible)
+        and hybrid_line_axis is not None
+        and normal_velocity_is_essential(momentum, component)
+    )
+    transverse_data: list[tuple[AbstractLinearTransform, Array, float]] = []
+    if hybrid_eligible:
+        for derivative_axis in range(momentum.dimension):
+            if derivative_axis == hybrid_line_axis:
+                continue
+            axis_data = velocity_face_axis_transform(momentum, component, derivative_axis)
+            if axis_data is None:
+                hybrid_eligible = False
+                break
+            transverse_data.append(axis_data)
+    if hybrid_eligible and hybrid_line_axis is not None:
+        grid_axis = momentum.operators.discretization.grid.structured_axes[
+            hybrid_line_axis
+        ]
+        count = grid_axis.interval_widths.size
+        if hybrid_line_axis == component and not grid_axis.periodic:
+            count -= 1
+        hybrid_eligible = count >= 1 and (not grid_axis.periodic or count >= 3)
+    if hybrid_eligible and hybrid_line_axis is not None:
+        lower, diagonal, upper, corners = velocity_face_line_coefficients(
+            momentum, component, hybrid_line_axis
+        )
+        transverse_modal = (
+            modal_sum(tuple(item[1] for item in transverse_data))
+            if transverse_data
+            else jnp.asarray(0.0, dtype=space.dtype)
+        )
+        hybrid = TransformLineRepresentation(
+            tuple(item[0] for item in transverse_data),
+            hybrid_line_axis,
+            lower,
+            diagonal,
+            upper,
+            transverse_modal,
+            periodic_corners=corners,
+            certification_tolerance=tolerance,
+            representation_id=canonical_fingerprint(
+                {
+                    "kind": "mac-transform-line",
+                    "momentum": momentum.prepared_id,
+                    "component": component,
+                    "line_axis": hybrid_line_axis,
+                }
+            ),
+        )
+        shape = _unknown_shape(momentum, component)
+        probe = jnp.cos(
+            0.29 * jnp.arange(int(np.prod(shape)), dtype=space.dtype).reshape(shape)
+            + component
+        )
+        exact = _PositiveUnknownLaplacian(momentum, component)(probe)
+        action_defect, hybrid_eligible = certify_separable_action(
+            hybrid.apply(probe), exact, tolerance
+        )
+        trace_defect = hybrid.report.trace_defect
+        if not hybrid_eligible:
+            hybrid = None
+    return hybrid, hybrid_eligible, action_defect, trace_defect
+
+
 class MACHelmholtzSolvePlan(StrictModule, NonTrainableState):
     """Prepared mass-minus-diffusion solve with affine boundary separation."""
 
@@ -365,133 +528,30 @@ class MACHelmholtzSolvePlan(StrictModule, NonTrainableState):
             raise TypeError("linear_policy must be LinearSolvePolicy or None.")
         prepared = prepare(problem, policy)
 
-        transform = None
-        modal_values = None
-        action_defect = jnp.asarray(jnp.inf, dtype=space.dtype)
-        trace_defect = jnp.asarray(jnp.inf, dtype=space.dtype)
-        direct_eligible = method in (
-            "auto",
-            "transform",
-        ) and normal_velocity_is_essential(momentum, component)
-        data: list[tuple[AbstractLinearTransform, Array, float]] = []
-        direct_resource_data = None
-        if direct_eligible:
-            for derivative_axis in range(momentum.dimension):
-                axis_data = velocity_face_axis_transform(
-                    momentum, component, derivative_axis
-                )
-                if axis_data is None:
-                    direct_eligible = False
-                    break
-                data.append(axis_data)
-        if direct_eligible:
-            shape = _unknown_shape(momentum, component)
-            direct_dtype = jnp.result_type(*[item[0].modal_space.dtype for item in data])
-            direct_resource_data = diagonal_resource_counts(
-                shape, direct_dtype, budget, "MAC transform"
-            )
-            transform = TensorLinearTransform(tuple(item[0] for item in data))
-            modal_values = modal_sum(tuple(item[1] for item in data))
-            probe = jnp.sin(
-                0.37 * jnp.arange(int(np.prod(shape)), dtype=space.dtype).reshape(shape)
-                + component
-            )
-            exact = _PositiveUnknownLaplacian(momentum, component)(probe)
-            represented = jnp.real(
-                transform.synthesize(modal_values * transform.analyze(probe))
-            ).astype(exact.dtype)
-            action_defect, action_certified = certify_separable_action(
-                represented, exact, tolerance
-            )
-            expected_trace = sum(
-                int(np.prod(shape)) // shape[axis] * item[2]
-                for axis, item in enumerate(data)
-            )
-            trace_defect = jnp.abs(jnp.sum(modal_values) - expected_trace)
-            epsilon = jnp.finfo(space.dtype).eps
-            direct_eligible = action_certified and bool(
-                np.asarray(
-                    jnp.isfinite(trace_defect)
-                    & (
-                        trace_defect
-                        <= jnp.maximum(
-                            100.0 * tolerance,
-                            4096.0 * epsilon * jnp.maximum(1.0, expected_trace),
-                        )
-                    )
-                )
-            )
-            if not direct_eligible:
-                transform = None
-                modal_values = None
-
-        hybrid = None
-        prepared_hybrid = None
-        hybrid_eligible = (
-            method in ("auto", "hybrid")
-            and (method == "hybrid" or not direct_eligible)
-            and hybrid_line_axis is not None
-            and normal_velocity_is_essential(momentum, component)
+        (
+            transform,
+            modal_values,
+            action_defect,
+            trace_defect,
+            direct_eligible,
+            direct_resource_data,
+        ) = _certify_helmholtz_tensor_action(
+            momentum, component, method, space, tolerance, budget
         )
-        transverse_data: list[tuple[AbstractLinearTransform, Array, float]] = []
-        if hybrid_eligible:
-            for derivative_axis in range(momentum.dimension):
-                if derivative_axis == hybrid_line_axis:
-                    continue
-                axis_data = velocity_face_axis_transform(
-                    momentum, component, derivative_axis
-                )
-                if axis_data is None:
-                    hybrid_eligible = False
-                    break
-                transverse_data.append(axis_data)
-        if hybrid_eligible and hybrid_line_axis is not None:
-            grid_axis = momentum.operators.discretization.grid.structured_axes[
-                hybrid_line_axis
-            ]
-            count = grid_axis.interval_widths.size
-            if hybrid_line_axis == component and not grid_axis.periodic:
-                count -= 1
-            hybrid_eligible = count >= 1 and (not grid_axis.periodic or count >= 3)
-        if hybrid_eligible and hybrid_line_axis is not None:
-            lower, diagonal, upper, corners = velocity_face_line_coefficients(
-                momentum, component, hybrid_line_axis
-            )
-            transverse_modal = (
-                modal_sum(tuple(item[1] for item in transverse_data))
-                if transverse_data
-                else jnp.asarray(0.0, dtype=space.dtype)
-            )
-            hybrid = TransformLineRepresentation(
-                tuple(item[0] for item in transverse_data),
+        hybrid, hybrid_eligible, action_defect, trace_defect = (
+            _certify_helmholtz_retained_line(
+                momentum,
+                component,
+                method,
                 hybrid_line_axis,
-                lower,
-                diagonal,
-                upper,
-                transverse_modal,
-                periodic_corners=corners,
-                certification_tolerance=tolerance,
-                representation_id=canonical_fingerprint(
-                    {
-                        "kind": "mac-transform-line",
-                        "momentum": momentum.prepared_id,
-                        "component": component,
-                        "line_axis": hybrid_line_axis,
-                    }
-                ),
+                direct_eligible,
+                space,
+                tolerance,
+                action_defect,
+                trace_defect,
             )
-            shape = _unknown_shape(momentum, component)
-            probe = jnp.cos(
-                0.29 * jnp.arange(int(np.prod(shape)), dtype=space.dtype).reshape(shape)
-                + component
-            )
-            exact = _PositiveUnknownLaplacian(momentum, component)(probe)
-            action_defect, hybrid_eligible = certify_separable_action(
-                hybrid.apply(probe), exact, tolerance
-            )
-            trace_defect = hybrid.report.trace_defect
-            if not hybrid_eligible:
-                hybrid = None
+        )
+        prepared_hybrid = None
 
         match method:
             case "transform":

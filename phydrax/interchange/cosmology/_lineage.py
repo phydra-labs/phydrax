@@ -255,69 +255,21 @@ def read_hbt_herons_catalog(
         export=export,
     )
     losses: list[AdapterLoss] = []
-    with h5py.File(BytesIO(resource.data), "r") as handle:
-        if "Subhalos" not in handle:
-            raise ValueError("HBT-HERONS SubSnap omits the Subhalos dataset.")
-        records = np.asarray(handle["Subhalos"])
-        if records.ndim != 1 or records.dtype.names is None:
-            raise ValueError(
-                "HBT-HERONS Subhalos must be a one-dimensional compound dataset."
-            )
-        count = records.shape[0]
-        if count < 1 or count > halo_capacity:
-            raise MemoryError("HBT-HERONS subhalo count violates maximum_halos.")
-        names = tuple(records.dtype.names)
-        if "TrackId" not in names:
-            raise ValueError(
-                "HBT-HERONS TrackId is required for stable lineage identity."
-            )
-        fields = tuple(
-            _pad_field(np.asarray(records[name]), count, halo_capacity) for name in names
-        )
-        bound_dataset = (
-            handle["SubhaloParticles"] if "SubhaloParticles" in handle else None
-        )
-        source_dataset = (
-            handle["SourceSubhaloParticles"]
-            if "SourceSubhaloParticles" in handle
-            else None
-        )
-        bound_membership_present = bound_dataset is not None
-        source_membership_present = source_dataset is not None
-        bound_ids, bound_mask = _memberships(
-            bound_dataset, count, halo_capacity, particle_capacity
-        )
-        source_ids, source_mask = _memberships(
-            source_dataset, count, halo_capacity, particle_capacity
-        )
-        if bound_dataset is None:
-            losses.append(
-                _loss(
-                    "SubhaloParticles",
-                    "Bound membership was not written by the source catalog.",
-                )
-            )
-        if source_dataset is None:
-            losses.append(
-                _loss(
-                    "SourceSubhaloParticles",
-                    "Source membership is absent; it is not equated with bound membership.",
-                )
-            )
-        if snapshot_index is None:
-            if "SnapshotId" not in handle.attrs:
-                raise ValueError("HBT-HERONS snapshot index is ambiguous.")
-            snapshot = int(handle.attrs["SnapshotId"])
-        else:
-            snapshot = int(snapshot_index)
-        for field in _HBT_FIELDS:
-            if field not in names:
-                losses.append(
-                    _loss(
-                        f"Subhalos.{field}",
-                        f"Documented HBT-HERONS field {field} was omitted by the producer.",
-                    )
-                )
+    (
+        records,
+        count,
+        names,
+        fields,
+        bound_membership_present,
+        source_membership_present,
+        bound_ids,
+        bound_mask,
+        source_ids,
+        source_mask,
+        snapshot,
+    ) = _read_hbt_subsnap_arrays(
+        resource.data, halo_capacity, particle_capacity, snapshot_index, losses
+    )
 
     track_values = np.asarray(records["TrackId"], dtype=np.int64)
     if np.any(track_values < 0) or len(set(track_values.tolist())) != count:
@@ -403,6 +355,75 @@ def read_hbt_herons_catalog(
         bound_membership_ids=bound_membership_ids,
     )
 
+    descendants, descendant_mask, sinks, sink_mask = _hbt_track_links(
+        records, names, count, halo_capacity
+    )
+
+    evidence = _hbt_tracer_evidence(records, names, count, halo_capacity)
+
+    ledger = _build_hbt_snapshot_events(
+        records,
+        names,
+        count,
+        halo_capacity,
+        snapshot,
+        tracks,
+        states,
+        sinks,
+        sink_mask,
+        death,
+    )
+    lineage = HaloLineageProduct(
+        (track_snapshot,),
+        ledger,
+        evidence,
+        descendants,
+        descendant_mask,
+        sinks,
+        sink_mask,
+        True,
+    )
+    sidecar = HbtHeronsSidecar(
+        names,
+        fields,
+        row_mask,
+        bound_ids,
+        bound_mask,
+        source_ids,
+        source_mask,
+        snapshot,
+    )
+    status = AdapterStatus.DECLARED_LOSS if losses else AdapterStatus.LOSSLESS
+    report = AdapterReport(
+        status,
+        "HBT-HERONS SubSnap HDF5",
+        "HaloLineageProduct with HBT-HERONS sidecar",
+        source_id=source.manifest_id,
+        target_id=lineage.lineage_id,
+        coordinate_mapping=("Subhalos[row] -> fixed-capacity halo track row",),
+        preserved_fields=tuple(names)
+        + (("SubhaloParticles",) if bound_membership_present else ())
+        + (("SourceSubhaloParticles",) if source_membership_present else ())
+        + (
+            "source_rights",
+            "sink_relation",
+            "descendant_relation",
+        ),
+        assumptions=(
+            "SinkTrackId remains a physical sink relation and is never substituted for DescendantTrackId.",
+            "HBT bound and source particle memberships retain distinct content identities.",
+        ),
+        losses=tuple(losses),
+    )
+    return HbtHeronsCatalogImport(lineage, sidecar, source, report)
+
+
+def _hbt_track_links(
+    records: np.ndarray,
+    names: tuple[str, ...],
+    count: int,
+    halo_capacity: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     descendants = np.full((1, halo_capacity), -1, dtype=np.int64)
     descendant_mask = np.zeros((1, halo_capacity), dtype=np.bool_)
     if "DescendantTrackId" in names:
@@ -413,31 +434,118 @@ def read_hbt_herons_catalog(
     if "SinkTrackId" in names:
         sinks[0, :count] = np.asarray(records["SinkTrackId"], dtype=np.int64)
         sink_mask[0, :count] = sinks[0, :count] >= 0
+    return descendants, descendant_mask, sinks, sink_mask
 
-    tracer_ids = np.full((1, halo_capacity, 1), -1, dtype=np.int64)
-    tracer_ranks = np.full((1, halo_capacity, 1), -1, dtype=np.int32)
-    tracer_present = np.zeros((1, halo_capacity, 1), dtype=np.bool_)
-    if "MostBoundParticleId" in names:
-        tracer_ids[0, :count, 0] = np.asarray(
-            records["MostBoundParticleId"], dtype=np.int64
+
+def _read_hbt_subsnap_arrays(
+    data: bytes,
+    halo_capacity: int,
+    particle_capacity: int,
+    snapshot_index: int | None,
+    losses: list[AdapterLoss],
+) -> tuple[
+    np.ndarray,
+    int,
+    tuple[str, ...],
+    tuple[np.ndarray, ...],
+    bool,
+    bool,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    int,
+]:
+    with h5py.File(BytesIO(data), "r") as handle:
+        if "Subhalos" not in handle:
+            raise ValueError("HBT-HERONS SubSnap omits the Subhalos dataset.")
+        records = np.asarray(handle["Subhalos"])
+        if records.ndim != 1 or records.dtype.names is None:
+            raise ValueError(
+                "HBT-HERONS Subhalos must be a one-dimensional compound dataset."
+            )
+        count = records.shape[0]
+        if count < 1 or count > halo_capacity:
+            raise MemoryError("HBT-HERONS subhalo count violates maximum_halos.")
+        names = tuple(records.dtype.names)
+        if "TrackId" not in names:
+            raise ValueError(
+                "HBT-HERONS TrackId is required for stable lineage identity."
+            )
+        fields = tuple(
+            _pad_field(np.asarray(records[name]), count, halo_capacity) for name in names
         )
-        tracer_present[0, :count, 0] = tracer_ids[0, :count, 0] >= 0
-    if "TracerIndex" in names:
-        tracer_ranks[0, :count, 0] = np.asarray(records["TracerIndex"], dtype=np.int32)
-    empty_rows = np.empty((0, halo_capacity), dtype=np.int32)
-    evidence = HaloTracerEvidence(
-        tracer_ids,
-        tracer_ranks,
-        tracer_present,
-        empty_rows,
-        empty_rows,
-        empty_rows,
-        np.empty((0, halo_capacity), dtype=np.float64),
-        np.empty((0, halo_capacity), dtype=np.bool_),
-        np.empty((0, halo_capacity), dtype=np.bool_),
-        np.empty((0,), dtype=np.bool_),
+        bound_dataset = (
+            handle["SubhaloParticles"] if "SubhaloParticles" in handle else None
+        )
+        source_dataset = (
+            handle["SourceSubhaloParticles"]
+            if "SourceSubhaloParticles" in handle
+            else None
+        )
+        bound_membership_present = bound_dataset is not None
+        source_membership_present = source_dataset is not None
+        bound_ids, bound_mask = _memberships(
+            bound_dataset, count, halo_capacity, particle_capacity
+        )
+        source_ids, source_mask = _memberships(
+            source_dataset, count, halo_capacity, particle_capacity
+        )
+        if bound_dataset is None:
+            losses.append(
+                _loss(
+                    "SubhaloParticles",
+                    "Bound membership was not written by the source catalog.",
+                )
+            )
+        if source_dataset is None:
+            losses.append(
+                _loss(
+                    "SourceSubhaloParticles",
+                    "Source membership is absent; it is not equated with bound membership.",
+                )
+            )
+        if snapshot_index is None:
+            if "SnapshotId" not in handle.attrs:
+                raise ValueError("HBT-HERONS snapshot index is ambiguous.")
+            snapshot = int(handle.attrs["SnapshotId"])
+        else:
+            snapshot = int(snapshot_index)
+        for field in _HBT_FIELDS:
+            if field not in names:
+                losses.append(
+                    _loss(
+                        f"Subhalos.{field}",
+                        f"Documented HBT-HERONS field {field} was omitted by the producer.",
+                    )
+                )
+    return (
+        records,
+        count,
+        names,
+        fields,
+        bound_membership_present,
+        source_membership_present,
+        bound_ids,
+        bound_mask,
+        source_ids,
+        source_mask,
+        snapshot,
     )
 
+
+def _build_hbt_snapshot_events(
+    records: np.ndarray,
+    names: tuple[str, ...],
+    count: int,
+    halo_capacity: int,
+    snapshot: int,
+    tracks: np.ndarray,
+    states: np.ndarray,
+    sinks: np.ndarray,
+    sink_mask: np.ndarray,
+    death: np.ndarray,
+) -> HaloLineageEventLedger:
     event_capacity = max(1, 5 * halo_capacity)
     event_kind = np.zeros(event_capacity, dtype=np.int8)
     event_snapshot = np.full(event_capacity, -1, dtype=np.int32)
@@ -490,7 +598,7 @@ def read_hbt_herons_catalog(
         event_related[index] = related
         event_active[index] = True
         event_success[index] = True
-    ledger = HaloLineageEventLedger(
+    return HaloLineageEventLedger(
         event_kind,
         event_snapshot,
         event_track,
@@ -498,49 +606,37 @@ def read_hbt_herons_catalog(
         event_active,
         event_success,
     )
-    lineage = HaloLineageProduct(
-        (track_snapshot,),
-        ledger,
-        evidence,
-        descendants,
-        descendant_mask,
-        sinks,
-        sink_mask,
-        True,
+
+
+def _hbt_tracer_evidence(
+    records: np.ndarray,
+    names: tuple[str, ...],
+    count: int,
+    halo_capacity: int,
+) -> HaloTracerEvidence:
+    tracer_ids = np.full((1, halo_capacity, 1), -1, dtype=np.int64)
+    tracer_ranks = np.full((1, halo_capacity, 1), -1, dtype=np.int32)
+    tracer_present = np.zeros((1, halo_capacity, 1), dtype=np.bool_)
+    if "MostBoundParticleId" in names:
+        tracer_ids[0, :count, 0] = np.asarray(
+            records["MostBoundParticleId"], dtype=np.int64
+        )
+        tracer_present[0, :count, 0] = tracer_ids[0, :count, 0] >= 0
+    if "TracerIndex" in names:
+        tracer_ranks[0, :count, 0] = np.asarray(records["TracerIndex"], dtype=np.int32)
+    empty_rows = np.empty((0, halo_capacity), dtype=np.int32)
+    return HaloTracerEvidence(
+        tracer_ids,
+        tracer_ranks,
+        tracer_present,
+        empty_rows,
+        empty_rows,
+        empty_rows,
+        np.empty((0, halo_capacity), dtype=np.float64),
+        np.empty((0, halo_capacity), dtype=np.bool_),
+        np.empty((0, halo_capacity), dtype=np.bool_),
+        np.empty((0,), dtype=np.bool_),
     )
-    sidecar = HbtHeronsSidecar(
-        names,
-        fields,
-        row_mask,
-        bound_ids,
-        bound_mask,
-        source_ids,
-        source_mask,
-        snapshot,
-    )
-    status = AdapterStatus.DECLARED_LOSS if losses else AdapterStatus.LOSSLESS
-    report = AdapterReport(
-        status,
-        "HBT-HERONS SubSnap HDF5",
-        "HaloLineageProduct with HBT-HERONS sidecar",
-        source_id=source.manifest_id,
-        target_id=lineage.lineage_id,
-        coordinate_mapping=("Subhalos[row] -> fixed-capacity halo track row",),
-        preserved_fields=tuple(names)
-        + (("SubhaloParticles",) if bound_membership_present else ())
-        + (("SourceSubhaloParticles",) if source_membership_present else ())
-        + (
-            "source_rights",
-            "sink_relation",
-            "descendant_relation",
-        ),
-        assumptions=(
-            "SinkTrackId remains a physical sink relation and is never substituted for DescendantTrackId.",
-            "HBT bound and source particle memberships retain distinct content identities.",
-        ),
-        losses=tuple(losses),
-    )
-    return HbtHeronsCatalogImport(lineage, sidecar, source, report)
 
 
 __all__ = [

@@ -22,18 +22,21 @@ def _grid(count: Any = 24, dimension: Any = 1) -> Any:
     return grid.prepare(bounds)
 
 
-def test_sbp_flux_differencing_scenario_1() -> None:
-    for order in (2, 4, 6, 8):
-        grid = _grid(max(12, order + 3))
-        prepared = phx.discretization.SBPDerivativePlan(
-            grid, "x", interior_order=order
-        ).prepare()
-        x = grid.axes[0].nodes
-        result = prepared.operator.mv(jnp.sin(2.0 * jnp.pi * x))
+@pytest.mark.parametrize("order", (2, 4, 6, 8))
+def test_periodic_sbp_derivative_has_skew_norm_identity(order: Any) -> None:
+    grid = _grid(max(12, order + 3))
+    prepared = phx.discretization.SBPDerivativePlan(
+        grid, "x", interior_order=order
+    ).prepare()
+    x = grid.axes[0].nodes
+    result = prepared.operator.mv(jnp.sin(2.0 * jnp.pi * x))
 
-        assert prepared.operator.stencil_set.kind == "periodic"
-        assert jnp.max(jnp.abs(prepared.identity_residual())) < 1e-12
-        assert jnp.max(jnp.abs(result - 2.0 * jnp.pi * jnp.cos(2.0 * jnp.pi * x))) < 0.3
+    assert prepared.operator.stencil_set.kind == "periodic"
+    assert jnp.max(jnp.abs(prepared.identity_residual())) < 1e-12
+    assert jnp.max(jnp.abs(result - 2.0 * jnp.pi * jnp.cos(2.0 * jnp.pi * x))) < 0.3
+
+
+def test_entropy_conservative_two_point_flux_is_symmetric_and_consistent() -> None:
     system = phx.equations.EulerSystem(2)
     flux = phx.discretization.EntropyConservativeEulerFluxPlan()
     left = system.primitive_to_conserved(jnp.asarray((1.1, 0.3, -0.2, 1.2)))

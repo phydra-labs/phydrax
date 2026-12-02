@@ -54,7 +54,7 @@ def test_point_observation_returns_exact_finite_values_and_selected_components()
     assert action.evidence.exact_scope == "finite_restriction"
 
 
-def test_cardinal_observation_providers_scenario_1() -> None:
+def test_cardinal_point_observations_use_declared_support_and_interpolation() -> None:
     for provider_type in (
         IDWCardinalCorrectionProvider,
         CompactCardinalCorrectionProvider,
@@ -80,6 +80,9 @@ def test_cardinal_observation_providers_scenario_1() -> None:
         )
         assert provider.evidence.restriction_scope == "exact_finite_observations"
         assert not provider.evidence.interpolation_exact_off_support
+
+
+def test_cardinal_observation_operator_preserves_transpose_pairing() -> None:
     domain = Interval1d(0.0, 1.0)
     anchors = _point_batch(domain, [0.0, 0.5, 1.0])
     observation = PointObservationAction("velocity", anchors, components=(2, 0))
@@ -116,6 +119,9 @@ def test_cardinal_observation_providers_scenario_1() -> None:
 
         with pytest.raises(ValueError, match="pairwise distinct"):
             provider_type(observation, domain)
+
+
+def test_cardinal_observation_global_idw_retains_envelope_evidence() -> None:
     domain = Interval1d(0.0, 2.0)
     anchors = _point_batch(domain, [0.0, 2.0])
     query = _point_batch(domain, [1.0])

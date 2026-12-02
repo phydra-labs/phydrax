@@ -34,7 +34,7 @@ from phydrax.applications.numerical_relativity._wave_extraction import (
 )
 
 
-def test_numerical_relativity_horizons_waves_scenario_1() -> None:
+def test_schwarzschild_and_kerr_surface_geometry_matches_analytic_values() -> None:
     surface_plan = SphericalSurfacePlan(3)
     mass = 1.0
     surface = surface_plan.constant(mass / 2.0)
@@ -70,6 +70,9 @@ def test_numerical_relativity_horizons_waves_scenario_1() -> None:
     np.testing.assert_allclose(kerr.christodoulou_mass, 2.0)
     np.testing.assert_allclose(kerr.dimensionless_spin, 0.5)
     assert bool(kerr.physically_valid)
+
+
+def test_psi4_respects_explicit_sign_and_spin_frame_conventions() -> None:
     surface_plan = SphericalSurfacePlan(3)
     multipole_plan = SpinWeightedMultipolePlan(3)
     sample_shape = multipole_plan.transform.sample_shape
@@ -108,6 +111,9 @@ def test_numerical_relativity_horizons_waves_scenario_1() -> None:
     assert bool(canonical.qualified)
     assert bool(sign_reversed.qualified)
     assert bool(quarter_turn.qualified)
+
+
+def test_multipole_strain_and_finite_radius_evidence_converges_at_fixed_shapes() -> None:
     multipole_plan = SpinWeightedMultipolePlan(4)
     coefficients = (
         jnp.zeros(multipole_plan.transform.coefficient_shape, dtype=jnp.complex128)

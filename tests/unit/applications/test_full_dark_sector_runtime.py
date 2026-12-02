@@ -262,7 +262,7 @@ def _component(
     )
 
 
-def test_full_dark_sector_runtime_scenario_1() -> None:
+def test_total_stress_has_exact_component_only_and_additive_limits() -> None:
     stage = _stage()
     matter = _component(stage, "matter", 2.0, projection_id="matter-stress")
     radiation = _component(stage, "radiation", 0.5, projection_id="radiation-stress")
@@ -282,6 +282,9 @@ def test_full_dark_sector_runtime_scenario_1() -> None:
         matter.projection.stress_covariant + radiation.projection.stress_covariant,
     )
     assert bool(coupled.successful)
+
+
+def test_shared_stage_mismatch_is_refused() -> None:
     stage = _stage(snapshot_token=7)
     stale = _component(
         stage,
@@ -293,6 +296,9 @@ def test_full_dark_sector_runtime_scenario_1() -> None:
 
     with pytest.raises(Exception, match="stage snapshot token"):
         assemble_full_dark_sector_stress((stale,), stage)
+
+
+def test_dark_radiation_four_force_is_exactly_opposite() -> None:
     stage = _stage()
     radiation = jnp.asarray((0.3, 0.1, -0.2, 0.4))
 
@@ -311,7 +317,7 @@ def test_full_dark_sector_runtime_scenario_1() -> None:
     assert jnp.array_equal(exchange.balance_residual, jnp.zeros((4,)))
 
 
-def _packet_runtime_owners() -> Any:
+def _dark_flat_frame() -> tuple[RelativisticUnitContract, LocalRelativisticFramePlan]:
     units = RelativisticUnitContract(
         RelativityScaleContract(DimensionalScaleContract.si(), 1, 1, 1, 1),
         RelativityConvention(metric_signature="mostly_minus"),
@@ -351,36 +357,21 @@ def _packet_runtime_owners() -> Any:
         observer_id="observer",
         orientation_id="right-handed-future",
     )
-    catalog = ParticleCatalogReference(
-        source_id="full-dark-sector-species",
-        provider_release="test",
-        checksum="checksum",
-        citation_url="https://example.test/full-dark-sector",
-    )
-    particles = ParticleSpeciesTable(
-        jnp.asarray((10, -10, 30, 32, 100, -100, 101, 200, -200)),
-        jnp.asarray((5.0, 5.0, 5.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0)),
-        jnp.asarray((1.0, -1.0, 0.0, 0.0, 1.0, -1.0, 0.0, 1.0, -1.0)),
-        catalog=catalog,
-        energy_unit=units.energy_unit,
-        charge_unit=COULOMB,
-    )
-    epoch = DarkSectorEpochPlan(
-        packet_capacity=2,
-        event_capacity=4,
-        product_capacity=8,
-        radiation_capacity=2,
-        work_capacity=8,
-        frontier_capacity=8,
-        packet_width=2,
-        event_width=8,
-        product_width=4,
-        radiation_width=20,
-        work_width=8,
-        frontier_width=8,
-        species_revision_id=particles.table_id,
-        topology_revision_id="2" * 64,
-    )
+    return units, frame
+
+
+def _kinetic_dark_packet_owners(
+    units: RelativisticUnitContract,
+    frame: LocalRelativisticFramePlan,
+    epoch: DarkSectorEpochPlan,
+) -> tuple[
+    QuantumDarkKineticsPlan,
+    ThermalDarkRatePlan,
+    CoherentTransportPlan,
+    OffShellTransportPlan,
+    KadanoffBaymTransportPlan,
+    GaugeCovariantWignerPlan,
+]:
     species = tuple(
         DarkSectorSpeciesPlan(
             name,
@@ -496,6 +487,73 @@ def _packet_runtime_owners() -> Any:
             path_names=("nearest",),
         ),
     )
+    return quantum, thermal, coherent, off_shell, kadanoff_baym, wigner
+
+
+def _dark_packet_gravity(
+    units: RelativisticUnitContract,
+) -> WeakFieldRelativisticPMPlan:
+    spectral = TensorSpectralPlan(
+        tuple(FourierBasisPlan(3) for _ in range(3)),
+        axis_names=("x", "y", "z"),
+        field_name="weak-field-metric",
+    ).prepare(tuple(AxisDomain.periodic(0.0, 1.0) for _ in range(3)))
+    capacity = spectral.grid.points.shape[0]
+    stress = RelativisticStressDepositPlan(
+        ParticleGridSplatPlan(spectral.grid).prepare(
+            ParticleSetPlan(
+                jnp.arange(capacity), jnp.ones((capacity,)), ambient_dimension=3
+            ).prepare()
+        ),
+        units,
+        jnp.asarray([1], dtype=jnp.int32),
+        jnp.asarray([1.0]),
+        mass_shell_relative_tolerance=1.0e-5,
+        conservation_tolerance=1.0e-5,
+        frame_momentum_relative_tolerance=1.0e-5,
+    )
+    gravity = WeakFieldRelativisticPMPlan(
+        stress, spectral, units, gravitational_constant=1.0e-4
+    )
+    return gravity
+
+
+def _packet_runtime_owners() -> Any:
+    units, frame = _dark_flat_frame()
+    # All packet routes share the same catalog and epoch.
+    catalog = ParticleCatalogReference(
+        source_id="full-dark-sector-species",
+        provider_release="test",
+        checksum="checksum",
+        citation_url="https://example.test/full-dark-sector",
+    )
+    particles = ParticleSpeciesTable(
+        jnp.asarray((10, -10, 30, 32, 100, -100, 101, 200, -200)),
+        jnp.asarray((5.0, 5.0, 5.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0)),
+        jnp.asarray((1.0, -1.0, 0.0, 0.0, 1.0, -1.0, 0.0, 1.0, -1.0)),
+        catalog=catalog,
+        energy_unit=units.energy_unit,
+        charge_unit=COULOMB,
+    )
+    epoch = DarkSectorEpochPlan(
+        packet_capacity=2,
+        event_capacity=4,
+        product_capacity=8,
+        radiation_capacity=2,
+        work_capacity=8,
+        frontier_capacity=8,
+        packet_width=2,
+        event_width=8,
+        product_width=4,
+        radiation_width=20,
+        work_width=8,
+        frontier_width=8,
+        species_revision_id=particles.table_id,
+        topology_revision_id="2" * 64,
+    )
+    quantum, thermal, coherent, off_shell, kadanoff_baym, wigner = (
+        _kinetic_dark_packet_owners(units, frame, epoch)
+    )
     shower = DarkShowerEpochPlan(
         epoch,
         particles,
@@ -593,28 +651,7 @@ def _packet_runtime_owners() -> Any:
         prompt_lifetime_cutoff=0.0,
         production_evidence_ids=("cascade-control",),
     )
-    spectral = TensorSpectralPlan(
-        tuple(FourierBasisPlan(3) for _ in range(3)),
-        axis_names=("x", "y", "z"),
-        field_name="weak-field-metric",
-    ).prepare(tuple(AxisDomain.periodic(0.0, 1.0) for _ in range(3)))
-    capacity = spectral.grid.points.shape[0]
-    stress = RelativisticStressDepositPlan(
-        ParticleGridSplatPlan(spectral.grid).prepare(
-            ParticleSetPlan(
-                jnp.arange(capacity), jnp.ones((capacity,)), ambient_dimension=3
-            ).prepare()
-        ),
-        units,
-        jnp.asarray([1], dtype=jnp.int32),
-        jnp.asarray([1.0]),
-        mass_shell_relative_tolerance=1.0e-5,
-        conservation_tolerance=1.0e-5,
-        frame_momentum_relative_tolerance=1.0e-5,
-    )
-    gravity = WeakFieldRelativisticPMPlan(
-        stress, spectral, units, gravitational_constant=1.0e-4
-    )
+    gravity = _dark_packet_gravity(units)
     radiation = DarkRadiationPacketPlan(
         2,
         2,

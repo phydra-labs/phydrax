@@ -37,7 +37,9 @@ def _regression_data() -> Any:
     return x, y
 
 
-def test_kernel_methods_scenario_1() -> None:
+def test_kernel_ridge_preserves_cases_masks_weights_complex_outputs_and_gradients() -> (
+    None
+):
     x, y = _regression_data()
     features = jnp.stack((x, 1.2 * x), axis=0)
     targets = jnp.stack((y + 0.2j * y, 2.0 * y - 0.1j * y), axis=0)
@@ -92,6 +94,11 @@ def test_kernel_methods_scenario_1() -> None:
     assert jnp.all(jnp.isfinite(target_gradient))
     assert jnp.all(jnp.isfinite(weight_gradient))
     assert jnp.isfinite(alpha_gradient)
+
+
+def test_kernel_pca_nystrom_and_random_features_have_key_geometry_and_jit_contracts() -> (
+    None
+):
     x, _ = _regression_data()
     kernel = SquaredExponentialKernel(length_scale=jnp.array([0.8, 1.3]))
     batch = MLBatch(x, sample_mask=jnp.array([True, True, True, False, True]))
@@ -138,6 +145,11 @@ def test_kernel_methods_scenario_1() -> None:
     assert jax.vmap(rff_model)(x[:2]).shape == (2, 8)
     # ty: ignore[unresolved-attribute]
     assert rff_model.as_kernel().matrix(x[:2], x[:2]).shape == (2, 2)
+
+
+def test_callable_kernel_supports_complex_coordinates_but_native_kernel_fails_closed() -> (
+    None
+):
     x = jnp.array([[1.0 + 0.2j, 0.0], [0.5 - 0.1j, 1.0], [-0.2 + 0.3j, 0.4]])
     y = jnp.array([1.0 + 0.5j, -0.2j, 0.7 - 0.1j])
     hermitian_kernel = lambda left, right: jnp.vdot(left, right) + 1.0
@@ -146,6 +158,9 @@ def test_kernel_methods_scenario_1() -> None:
     assert jnp.all(jnp.isfinite(result.as_trainable()(x)))
     with pytest.raises(TypeError, match="real coordinates"):
         KernelRidgeRecipe(SquaredExponentialKernel(), alpha=0.1).fit_batch(MLBatch(x, y))
+
+
+def test_ls_svm_svc_svr_and_one_class_expose_smooth_and_hard_contracts() -> None:
     x, y = _regression_data()
     labels = (y > 0).astype(jnp.int32)
     kernel = SquaredExponentialKernel(length_scale=1.1)

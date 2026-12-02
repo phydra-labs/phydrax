@@ -45,7 +45,9 @@ def _event_vector_field(time: Any, state: Any, args: Any) -> Any:
     return jnp.zeros_like(state)
 
 
-def test_astrodynamics_application_residuals_scenario_1() -> None:
+def test_single_pair_regularization_crosses_close_orbit_and_rolls_back_ambiguity() -> (
+    None
+):
     context = _context()
     radius = 0.1
     speed = np.sqrt(2.0 / radius)
@@ -80,6 +82,9 @@ def test_astrodynamics_application_residuals_scenario_1() -> None:
     assert not bool(rejected.successful)
     np.testing.assert_array_equal(rejected.positions, crowded)
     np.testing.assert_array_equal(rejected.velocities, crowded_velocity)
+
+
+def test_bundled_astronomy_assets_are_typed_bounded_and_offline() -> None:
     context = _context()
     gravity_context = astro.AstrodynamicsContext(
         context.scale,

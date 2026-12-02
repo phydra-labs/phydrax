@@ -881,16 +881,15 @@ def execute_homotopy_continuation(
             run=run,
             error="The fixed HomotopyContinuation worker changed during execution.",
         )
-    if runtime_error:
+    if runtime_error or run is None:
         return _execution(
             HomotopyContinuationExecutionStatus.PROVIDER_FAILED,
             provider,
             policy,
             request,
             run=run,
-            error=runtime_error,
+            error=runtime_error or "The pinned worker returned no execution evidence.",
         )
-    assert run is not None
     try:
         return _parse_output(
             run.output("homotopy-output.json"), provider, policy, request, run

@@ -51,7 +51,7 @@ def _operation(signature: Any, item: Any, key: Any, semantic_index: Any) -> Any:
     return item * topology_scale + noise + semantic_index.astype(item.dtype) * 0.0
 
 
-def test_execution_workset_scenario_1() -> None:
+def test_plan_canonicalizes_order_and_builds_homogeneous_fixed_buckets() -> None:
     plan = _plan()
     assert plan.semantic_ids == ("unit-0", "unit-1", "unit-2", "unit-3", "unit-4")
     prepared = plan.prepare()
@@ -64,12 +64,18 @@ def test_execution_workset_scenario_1() -> None:
             plan.signatures[int(item)].signature_id == signature.signature_id
             for item in active
         )
+
+
+def test_plan_identity_and_rng_indices_do_not_depend_on_input_order() -> None:
     first = _plan()
     ids = tuple(reversed(first.semantic_ids))
     signatures = tuple(reversed(first.signatures))
     second = ExecutionWorksetPlan(ids, signatures, bucket_capacity=2)
     assert first.plan_id == second.plan_id
     assert jnp.array_equal(first.semantic_rng_indices, second.semantic_rng_indices)
+
+
+def test_plan_accepts_real_multi_device_item_signatures() -> None:
     sharded = PoolExecutionSignature(
         topology_id="fast-fiber",
         method_id="explicit-map",
@@ -80,6 +86,9 @@ def test_execution_workset_scenario_1() -> None:
     plan = ExecutionWorksetPlan(("unit-0",), (sharded,))
     assert plan.signatures[0].shard_count == 2
     assert plan.prepare().bucket_signatures == (sharded,)
+
+
+def test_gather_scatter_is_an_exact_stable_permutation() -> None:
     prepared = _plan().prepare()
     values = {
         "state": jnp.arange(15, dtype=jnp.float32).reshape((5, 3)),
@@ -88,6 +97,9 @@ def test_execution_workset_scenario_1() -> None:
     recovered = prepared.scatter(prepared.gather(values))
     assert jnp.array_equal(recovered["state"], values["state"])
     assert jnp.array_equal(recovered["accepted"], values["accepted"])
+
+
+def test_serial_and_vmap_modes_are_exactly_equivalent() -> None:
     prepared = _plan().prepare()
     values = jnp.arange(15, dtype=jnp.float32).reshape((5, 3)) / 7.0
     counters = jnp.asarray([2, 1, 7, 0, 4], dtype=jnp.uint32)
@@ -181,7 +193,7 @@ def test_filter_vmap_worksets_map_only_the_declared_item_lane() -> None:
         )
 
 
-def test_execution_workset_scenario_2() -> None:
+def test_semantic_rng_keys_survive_a_bucket_capacity_change() -> None:
     first = _plan(capacity=2).prepare()
     second = _plan(capacity=4).prepare()
     counters = jnp.arange(5, dtype=jnp.uint32)
@@ -189,6 +201,9 @@ def test_execution_workset_scenario_2() -> None:
     first_keys = first.scatter(jax.random.key_data(first.semantic_keys(key, counters)))
     second_keys = second.scatter(jax.random.key_data(second.semantic_keys(key, counters)))
     assert jnp.array_equal(first_keys, second_keys)
+
+
+def test_semantic_rng_keys_do_not_depend_on_the_other_items() -> None:
     full = _plan().prepare()
     fast = _signature("fast-fiber")
     subset = ExecutionWorksetPlan(("unit-4", "unit-1"), (fast, fast)).prepare()
@@ -202,6 +217,9 @@ def test_execution_workset_scenario_2() -> None:
     by_id = dict(zip(full.plan.semantic_ids, full_keys, strict=True))
     for semantic_id, key_words in zip(subset.plan.semantic_ids, subset_keys, strict=True):
         assert jnp.array_equal(key_words, by_id[semantic_id])
+
+
+def test_checkpoint_validates_runtime_and_payload_identity() -> None:
     prepared = _plan().prepare()
     state = jnp.arange(10, dtype=jnp.float32).reshape((5, 2))
     counters = jnp.arange(5, dtype=jnp.uint32)
@@ -220,6 +238,9 @@ def test_execution_workset_scenario_2() -> None:
         restore_execution_workset_checkpoint(
             _plan(capacity=4).prepare(), checkpoint, numeric_revisions=()
         )
+
+
+def test_checkpoint_binds_the_numeric_revisions_of_bound_weights() -> None:
     prepared = _plan().prepare()
     state = jnp.ones((5, 2), dtype=jnp.float32)
     counters = jnp.zeros((5,), dtype=jnp.uint32)
@@ -246,6 +267,9 @@ def test_execution_workset_scenario_2() -> None:
         ExecutionWorksetCheckpoint(
             prepared, state, counters, numeric_revisions=(trained, trained)
         )
+
+
+def test_rng_counter_overflow_fails_without_a_continuation_state() -> None:
     prepared = _plan().prepare()
     counters = jnp.zeros((5,), dtype=jnp.uint32).at[2].set(jnp.iinfo(jnp.uint32).max)
     with pytest.raises((ValueError, eqx.EquinoxRuntimeError), match="counter overflow"):

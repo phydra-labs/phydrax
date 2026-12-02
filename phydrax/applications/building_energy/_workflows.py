@@ -36,7 +36,7 @@ from ...optim import (
     ProjectedLBFGS,
 )
 from ...uq import FunctionalConformal
-from ._model import BuildingCompilation, BuildingSource, compile_building
+from ._model import BuildingCompilation, BuildingSource, BuildingStep, compile_building
 
 
 if TYPE_CHECKING:
@@ -137,13 +137,12 @@ def _linear_hvac_problem(
     """Lower exact frozen physical transitions and costs; the native control compiler owns the QP."""
     count, n = time.size - 1, len(compilation.node_ids)
     devices = distribution.shape[1]
-    zero_state, zero_boundary = jnp.zeros(n), jnp.zeros(len(compilation.boundary_ids))
+    tangent_dtype = jnp.result_type(reference, compilation.matrix)
+    zero_delta = jnp.zeros(n, dtype=tangent_dtype)
+    state_directions = jnp.eye(n, dtype=tangent_dtype)
     dt = jnp.diff(time)
 
-    def checked_step(
-        state: Array, boundary: Array, heat: Array, duration: Array
-    ) -> Array:
-        result = compilation.step(state, boundary, heat, duration)
+    def checked(result: BuildingStep) -> Array:
         return eqx.error_if(
             result.temperature,
             ~result.successful,
@@ -153,16 +152,21 @@ def _linear_hvac_problem(
     def matrices(
         duration: Array, boundary: Array, gains: Array, factor: Array
     ) -> tuple[Array, Array, Array]:
-        a = jax.vmap(
-            lambda column: checked_step(column, zero_boundary, zero_state, duration)
-        )(jnp.eye(n)).T
         heat_columns = distribution * factor[None, :] * power_scale
+
+        # These signed directions solve the same RC equation in a perturbation
+        # chart, without asking step() to interpret a basis vector as Kelvin.
+        a = jax.vmap(
+            lambda direction: checked(
+                compilation._advance_frozen(direction, jnp.zeros_like(gains), duration)
+            )
+        )(state_directions).T
         b = jax.vmap(
-            lambda column: checked_step(zero_state, zero_boundary, column, duration),
+            lambda heat: checked(compilation._advance_frozen(zero_delta, heat, duration)),
             in_axes=1,
             out_axes=1,
         )(heat_columns)
-        bias = checked_step(reference, boundary, gains, duration) - reference
+        bias = checked(compilation.step(reference, boundary, gains, duration)) - reference
         return a, b, bias
 
     a, b, bias = jax.vmap(matrices)(dt, environments, base, factors)

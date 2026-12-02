@@ -16,7 +16,11 @@ from jax.typing import ArrayLike
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
-from ..atomistic import AtomisticPrecisionPolicy, AtomisticSystemPlan
+from ..atomistic import (
+    AtomisticPrecisionPolicy,
+    AtomisticSystemPlan,
+    AtomisticUnitSystem,
+)
 from ..typing import checked
 from ..units import ONE
 from ._model import ElectronicModelChemistryPlan, ElectronicReferenceKind
@@ -271,50 +275,17 @@ def make_electronic_evaluation(
     if dipole is not None and int(work_.property_evaluations) < 1:
         raise ValueError("Dipole results must report property-evaluation work.")
     units = calculation.system.units
-    if source_unit_ids is None:
-        source_values = [
-            ("energy", units.scale.energy_unit.unit_id),
-            ("length", units.scale.length_unit.unit_id),
-        ]
-        if forces is not None:
-            source_values.append(("forces", units.scale.force_unit.unit_id))
-        if hessian is not None:
-            source_values.append(("hessian", hessian_unit(units).unit_id))
-        if dipole is not None:
-            source_values.append(("dipole", dipole_unit(units).unit_id))
-        if stress is not None:
-            source_values.append(("stress", stress_unit(units).unit_id))
-        if band_energies is not None:
-            source_values.append(("band_energies", units.scale.energy_unit.unit_id))
-        if density_matrices is not None:
-            source_values.append(("density_matrices", ONE.unit_id))
-        if polarization is not None:
-            source_values.append(
-                ("polarization", polarization_density_unit(units).unit_id)
-            )
-        sources = tuple(source_values)
-    else:
-        sources = source_unit_ids
-    source_map = dict(sources)
-    required_source_fields = {"energy", "length"}
-    for name, supplied in (
-        ("forces", forces),
-        ("hessian", hessian),
-        ("dipole", dipole),
-        ("stress", stress),
-        ("band_energies", band_energies),
-        ("density_matrices", density_matrices),
-        ("polarization", polarization),
-    ):
-        if supplied is not None:
-            required_source_fields.add(name)
-    missing_source_fields = tuple(sorted(required_source_fields - source_map.keys()))
-    if missing_source_fields:
-        raise ValueError(
-            "source_unit_ids omit supplied result fields: "
-            + ", ".join(missing_source_fields)
-            + "."
-        )
+    sources = _provider_source_units(
+        units,
+        source_unit_ids,
+        forces,
+        hessian,
+        dipole,
+        stress,
+        band_energies,
+        density_matrices,
+        polarization,
+    )
     header = ElectronicEvaluationHeader(
         calculation.system.particle_ids,
         calculation.system.active_mask,
@@ -366,38 +337,8 @@ def make_electronic_evaluation(
     )
     periodic_supplied = any(value is not None for value in periodic_properties.values())
     if periodic_requested or periodic_supplied:
-        if calculation.system.cell is None:
-            raise ValueError("Periodic electronic results require a periodic system.")
-        if cell_vectors is None:
-            raise ValueError("Periodic electronic results require cell_vectors.")
-        if calculation.task.requires(
-            ElectronicProperty.HESSIAN
-        ) or calculation.task.requires(ElectronicProperty.DIPOLE):
-            raise ValueError(
-                "Periodic stress, band, density, or polarization results cannot "
-                "be combined with molecular Hessian or dipole variants."
-            )
-        missing = tuple(
-            property_.value
-            for property_, value in periodic_properties.items()
-            if calculation.task.requires(property_) and value is None
-        )
-        if missing:
-            raise ValueError(
-                "Periodic provider omitted requested properties: "
-                + ", ".join(missing)
-                + "."
-            )
-        if calculation.task.requires(ElectronicProperty.FORCES) and forces is None:
-            raise ValueError("Requested periodic force result is incomplete.")
-        return ElectronicPeriodicEvaluation(
-            header,
-            energy,
-            forces=forces,
-            stress=stress,
-            band_energies=band_energies,
-            density_matrices=density_matrices,
-            polarization=polarization,
+        return _make_periodic_evaluation(
+            calculation, header, energy, forces, cell_vectors, periodic_properties
         )
     if task.requires(ElectronicProperty.HESSIAN):
         if forces is None or hessian is None:
@@ -412,6 +353,105 @@ def make_electronic_evaluation(
             raise ValueError("Requested force result is incomplete.")
         return ElectronicEnergyForceEvaluation(header, energy, forces)
     return ElectronicEnergyEvaluation(header, energy)
+
+
+def _provider_source_units(
+    units: AtomisticUnitSystem,
+    source_unit_ids: tuple[tuple[str, str], ...] | None,
+    forces: ArrayLike | None,
+    hessian: ArrayLike | None,
+    dipole: ArrayLike | None,
+    stress: ArrayLike | None,
+    band_energies: ArrayLike | None,
+    density_matrices: ArrayLike | None,
+    polarization: ArrayLike | None,
+) -> tuple[tuple[str, str], ...]:
+    if source_unit_ids is None:
+        source_values = [
+            ("energy", units.scale.energy_unit.unit_id),
+            ("length", units.scale.length_unit.unit_id),
+        ]
+        if forces is not None:
+            source_values.append(("forces", units.scale.force_unit.unit_id))
+        if hessian is not None:
+            source_values.append(("hessian", hessian_unit(units).unit_id))
+        if dipole is not None:
+            source_values.append(("dipole", dipole_unit(units).unit_id))
+        if stress is not None:
+            source_values.append(("stress", stress_unit(units).unit_id))
+        if band_energies is not None:
+            source_values.append(("band_energies", units.scale.energy_unit.unit_id))
+        if density_matrices is not None:
+            source_values.append(("density_matrices", ONE.unit_id))
+        if polarization is not None:
+            source_values.append(
+                ("polarization", polarization_density_unit(units).unit_id)
+            )
+        sources = tuple(source_values)
+    else:
+        sources = source_unit_ids
+    source_map = dict(sources)
+    required_source_fields = {"energy", "length"}
+    for name, supplied in (
+        ("forces", forces),
+        ("hessian", hessian),
+        ("dipole", dipole),
+        ("stress", stress),
+        ("band_energies", band_energies),
+        ("density_matrices", density_matrices),
+        ("polarization", polarization),
+    ):
+        if supplied is not None:
+            required_source_fields.add(name)
+    missing_source_fields = tuple(sorted(required_source_fields - source_map.keys()))
+    if missing_source_fields:
+        raise ValueError(
+            "source_unit_ids omit supplied result fields: "
+            + ", ".join(missing_source_fields)
+            + "."
+        )
+    return sources
+
+
+def _make_periodic_evaluation(
+    calculation: ElectronicCalculationPlan,
+    header: ElectronicEvaluationHeader,
+    energy: ArrayLike,
+    forces: ArrayLike | None,
+    cell_vectors: ArrayLike | None,
+    properties: dict[ElectronicProperty, ArrayLike | None],
+) -> ElectronicPeriodicEvaluation:
+    if calculation.system.cell is None:
+        raise ValueError("Periodic electronic results require a periodic system.")
+    if cell_vectors is None:
+        raise ValueError("Periodic electronic results require cell_vectors.")
+    if calculation.task.requires(ElectronicProperty.HESSIAN) or calculation.task.requires(
+        ElectronicProperty.DIPOLE
+    ):
+        raise ValueError(
+            "Periodic stress, band, density, or polarization results cannot "
+            "be combined with molecular Hessian or dipole variants."
+        )
+    missing = tuple(
+        property_.value
+        for property_, value in properties.items()
+        if calculation.task.requires(property_) and value is None
+    )
+    if missing:
+        raise ValueError(
+            "Periodic provider omitted requested properties: " + ", ".join(missing) + "."
+        )
+    if calculation.task.requires(ElectronicProperty.FORCES) and forces is None:
+        raise ValueError("Requested periodic force result is incomplete.")
+    return ElectronicPeriodicEvaluation(
+        header,
+        energy,
+        forces=forces,
+        stress=properties[ElectronicProperty.STRESS],
+        band_energies=properties[ElectronicProperty.BAND_ENERGIES],
+        density_matrices=properties[ElectronicProperty.DENSITY_MATRIX],
+        polarization=properties[ElectronicProperty.POLARIZATION],
+    )
 
 
 __all__ = [

@@ -45,7 +45,7 @@ def _same_state(actual: Any, expected: Any) -> None:
         np.testing.assert_array_equal(a, b)
 
 
-def test_interactive_moist_column_scenario_1() -> None:
+def test_fixed_composition_diagnosis_and_finite_condensation() -> None:
     plan = _quiet()
     initial = plan.initialize(
         jnp.asarray([100.0]), 2.0, 285.0, 100.0, rain_mass=0.1, surface_water_mass=10.0
@@ -60,6 +60,9 @@ def test_interactive_moist_column_scenario_1() -> None:
     assert plan.diagnose(result.state).relative_humidity[0] > 1.0
     np.testing.assert_allclose(result.state.total_water, initial.total_water, atol=2e-13)
     np.testing.assert_allclose(result.state.total_energy, initial.total_energy, atol=2e-8)
+
+
+def test_rain_has_adjacent_cell_time_of_flight_not_instant_fallout() -> None:
     thermo = MoistThermodynamicPlan()
     plan = InteractiveMoistColumnPlan(
         thermo,
@@ -89,6 +92,9 @@ def test_interactive_moist_column_scenario_1() -> None:
     rejected = plan.step(initial, 20.01)
     assert not rejected.successful
     _same_state(rejected.state, initial)
+
+
+def test_below_cloud_rain_evaporation_cools_and_retains_latent_energy() -> None:
     plan = _quiet(condensation_timescale=1e12, rain_evaporation_timescale=20.0)
     initial = plan.initialize(jnp.asarray([100.0]), 0.3, 290.0, 100.0, rain_mass=0.2)
     result = plan.step(initial, 0.1)
@@ -108,7 +114,7 @@ def test_interactive_moist_column_scenario_1() -> None:
     assert almost_inert.rain_evaporated_water < result.rain_evaporated_water * 1e-8
 
 
-def test_interactive_moist_column_scenario_2() -> None:
+def test_interactive_moist_column_quiet_budget() -> None:
     for temperature, rain, snow, warms in [
         (280.0, 0.0, 1.0, False),
         (260.0, 1.0, 0.0, True),
@@ -136,6 +142,9 @@ def test_interactive_moist_column_scenario_2() -> None:
         np.testing.assert_allclose(
             result.state.total_water, initial.total_water, atol=1e-13
         )
+
+
+def test_interactive_moist_column_radiation_changes_energy() -> None:
     plan = _quiet(radiation=_radiation())
     initial = plan.initialize(
         jnp.asarray([100.0, 120.0]),
@@ -166,6 +175,9 @@ def test_interactive_moist_column_scenario_2() -> None:
         result.state.environment_energy, radiation.space_heating, atol=1e-12
     )
     np.testing.assert_allclose(result.state.total_energy, initial.total_energy, atol=2e-8)
+
+
+def test_interactive_moist_column_surface_exchange_is_conditional() -> None:
     exchange = BulkSurfaceExchangePlan(
         stability="neutral",
         heat_transfer_coefficient=0.0,
@@ -221,7 +233,7 @@ def test_restart_exactness_and_numeric_parameter_binding(tmp_path: Any) -> None:
     _same_state(native.accepted_state, direct.state)
 
 
-def test_interactive_moist_column_scenario_3() -> None:
+def test_moist_column_exchange_preserves_totals_and_rejects_overdraw() -> None:
     plan = _quiet(condensation_timescale=1e12, rain_evaporation_timescale=1e12)
     initial = plan.initialize(
         jnp.asarray([100.0, 110.0]),
@@ -245,6 +257,9 @@ def test_interactive_moist_column_scenario_3() -> None:
     rejected = plan.step(initial, 1.0, water_flux=0.21)
     assert not rejected.successful
     _same_state(rejected.state, initial)
+
+
+def test_moist_column_temperature_endpoints_report_nondifferentiability() -> None:
     for outward in [-1.0, 1.0]:
         with pxconfig.context(pxconfig.NumericsConfig(enable_x64=True)):
             plan = _quiet()

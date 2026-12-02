@@ -16,7 +16,7 @@ def _product_problem() -> Any:
     return domain, function
 
 
-def test_product_scenario_1() -> None:
+def test_deterministic_product_plan_composes_axis_rules() -> None:
     domain, function = _product_problem()
     plan = phx.integration.ProductIntegrationPlan(
         {
@@ -36,6 +36,9 @@ def test_product_scenario_1() -> None:
     assert jnp.allclose(jnp.asarray(estimate.value.data), 8.0 / 3.0, atol=1e-12)
     assert estimate.error_estimate is None
     assert estimate.provenance.method == "product"
+
+
+def test_sparse_grid_axis_group_composes_with_fixed_factor() -> None:
     x = phx.domain.ScalarInterval(0.0, 1.0, label="x")
     y = phx.domain.ScalarInterval(0.0, 1.0, label="y")
     t = phx.domain.ScalarInterval(0.0, 2.0, label="t")
@@ -55,6 +58,9 @@ def test_product_scenario_1() -> None:
     )
 
     assert jnp.allclose(jnp.asarray(estimate.value.data), 10.0 / 3.0, atol=1e-11)
+
+
+def test_mixed_fixed_and_iid_plan_reports_only_stochastic_axis_error() -> None:
     domain, function = _product_problem()
     plan = phx.integration.ProductIntegrationPlan(
         {
@@ -76,6 +82,9 @@ def test_product_scenario_1() -> None:
     assert estimate.error_kind == "iid-standard-error"
     # ty: ignore[unsupported-operator]
     assert estimate.error_estimate > 0.0
+
+
+def test_mixed_qmc_needs_replicates_for_uncertainty() -> None:
     domain, function = _product_problem()
     fixed = phx.integration.FixedQuadraturePlan(phx.integration.GaussLegendreRule(8))
     deterministic_plan = phx.integration.ProductIntegrationPlan(
@@ -107,6 +116,9 @@ def test_product_scenario_1() -> None:
     assert deterministic.error_kind is None
     assert jnp.allclose(jnp.asarray(randomized.value.data), 8.0 / 3.0, atol=2e-3)
     assert randomized.error_kind == "randomized-qmc-replicate-error"
+
+
+def test_mixed_product_density_preserves_a_normalized_component_base() -> None:
     space = phx.domain.ScalarInterval(0.0, 2.0, label="x")
     time = phx.domain.ScalarInterval(0.0, 3.0, label="t")
     domain = phx.domain.ProductDomain(space, time)
@@ -153,7 +165,7 @@ def test_stochastic_product_requires_declared_domain_functions() -> None:
         )
 
 
-def test_product_scenario_2() -> None:
+def test_grouped_qmc_uses_one_joint_reference_design() -> None:
     x = phx.domain.ScalarInterval(0.0, 1.0, label="x")
     y = phx.domain.ScalarInterval(0.0, 1.0, label="y")
     domain = phx.domain.ProductDomain(x, y)
@@ -178,6 +190,9 @@ def test_product_scenario_2() -> None:
     y_points = realization.batch.batches[0].points["y"].data
     assert not jnp.array_equal(x_points, y_points)
     assert estimate.value.data == pytest.approx(0.125)
+
+
+def test_product_plan_requires_exact_nonfixed_label_coverage() -> None:
     domain, function = _product_problem()
     plan = phx.integration.ProductIntegrationPlan(
         {"x": phx.integration.FixedQuadraturePlan()}
@@ -187,6 +202,9 @@ def test_product_scenario_2() -> None:
         phx.integration.integrate(
             function, phx.integration.over(domain.component()), plan
         )
+
+
+def test_product_plan_preserves_unintegrated_target_axes() -> None:
     domain, function = _product_problem()
     plan = phx.integration.ProductIntegrationPlan(
         {
@@ -208,6 +226,9 @@ def test_product_scenario_2() -> None:
     assert jnp.allclose(
         jnp.asarray(estimate.value.data), 1.0 / 3.0 + time_points.data, atol=1e-12
     )
+
+
+def test_product_plan_rejects_unsupported_control_variates() -> None:
     domain, function = _product_problem()
     control = domain.Function("t")(lambda t: t)
     estimator = phx.integration.ControlVariateEstimator(
@@ -232,6 +253,9 @@ def test_product_scenario_2() -> None:
             plan,
             key=jr.key(12),
         )
+
+
+def test_product_plan_integrates_multiple_complete_axis_blocks() -> None:
     x = phx.domain.ScalarInterval(0.0, 1.0, label="x")
     y = phx.domain.ScalarInterval(0.0, 1.0, label="y")
     t = phx.domain.ScalarInterval(0.0, 1.0, label="t")
@@ -255,6 +279,9 @@ def test_product_scenario_2() -> None:
     assert jnp.allclose(
         jnp.asarray(estimate.value.data), 1.0 + time_points.data, atol=1e-12
     )
+
+
+def test_product_density_normalization_uses_full_product_measure() -> None:
     domain, _ = _product_problem()
     function = domain.Function("x", "t")(lambda x, t: x + t)
     log_density = domain.Function("x", "t")(lambda x, t: jnp.log1p(x) + jnp.log1p(t))
@@ -275,19 +302,27 @@ def test_product_scenario_2() -> None:
     estimate = phx.integration.integrate(function, target, plan)
 
     assert jnp.allclose(jnp.asarray(estimate.value.data), 31.0 / 18.0, atol=1e-12)
-    for factor_plan in (
+
+
+@pytest.mark.parametrize(
+    "factor_plan",
+    (
         phx.integration.FixedQuadraturePlan(phx.integration.ClenshawCurtisRule(3)),
         phx.integration.SparseGridPlan(1, 2),
-    ):
-        probability = phx.domain.ProbabilityDomain(
-            phx.uq.Normal(0.0, 1.0),
-            label="z",
-        )
-        target = phx.integration.over(probability.component())
-        plan = phx.integration.ProductIntegrationPlan({"z": factor_plan})
+    ),
+)
+def test_endpoint_inclusive_probability_product_requires_bounded_support(
+    factor_plan: Any,
+) -> None:
+    probability = phx.domain.ProbabilityDomain(
+        phx.uq.Normal(0.0, 1.0),
+        label="z",
+    )
+    target = phx.integration.over(probability.component())
+    plan = phx.integration.ProductIntegrationPlan({"z": factor_plan})
 
-        with pytest.raises(ValueError, match="bounded probability support"):
-            phx.integration.materialize(target, plan)
+    with pytest.raises(ValueError, match="bounded probability support"):
+        phx.integration.materialize(target, plan)
 
 
 def test_randomized_product_materialization_is_jittable() -> None:

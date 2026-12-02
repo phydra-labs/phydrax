@@ -129,19 +129,21 @@ class CfCCell(AbstractTimeAwareRecurrentCell):
         feature_width = self.input_size + self.hidden_size
         weights: list[Array] = []
         biases: list[Array | None] = []
-        for layer_key in keys[:resolved_depth]:
-            assert resolved_width is not None
-            weights.append(
-                initializer(
-                    layer_key,
-                    (resolved_width, feature_width),
-                    resolved_dtype,
+        if resolved_width is not None:
+            for layer_key in keys[:resolved_depth]:
+                weights.append(
+                    initializer(
+                        layer_key,
+                        (resolved_width, feature_width),
+                        resolved_dtype,
+                    )
                 )
-            )
-            biases.append(
-                jnp.zeros((resolved_width,), dtype=resolved_dtype) if use_bias else None
-            )
-            feature_width = resolved_width
+                biases.append(
+                    jnp.zeros((resolved_width,), dtype=resolved_dtype)
+                    if use_bias
+                    else None
+                )
+                feature_width = resolved_width
         self.backbone_weights = tuple(weights)
         self.backbone_biases = tuple(biases)
 

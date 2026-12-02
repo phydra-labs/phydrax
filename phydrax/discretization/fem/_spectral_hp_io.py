@@ -554,6 +554,100 @@ def _geometry_permutation(cell_type: str, cell_kind: str, order: int, /) -> np.n
     return reference_node_permutation(cell_type, target)
 
 
+def _route_imported_cell_sets(
+    mesh: CellMesh,
+    topological_dimension: int,
+    source: NativeMeshData,
+    volume_routes: dict[int, np.ndarray],
+    compact: dict[int, int],
+    /,
+) -> tuple[dict[str, tuple[int, ...]], dict[str, tuple[int, ...]], set[tuple[int, int]]]:
+    connectivity = mesh.connectivity
+    if topological_dimension == 2:
+        # CellMesh builds polygonal connectivity for every two-dimensional mesh.
+        if not (isinstance(connectivity, PolygonalConnectivity)):
+            raise RuntimeError(
+                "Internal invariant failed: isinstance(connectivity, PolygonalConnectivity)."
+            )
+        facet_vertices = np.asarray(connectivity.edges)
+        facets_by_key = {
+            tuple(sorted(int(value) for value in vertices)): index
+            for index, vertices in enumerate(facet_vertices)
+        }
+    elif isinstance(connectivity, PolyhedralConnectivity):
+        offsets = np.asarray(connectivity.face_vertex_offsets, dtype=np.int32)
+        values = np.asarray(connectivity.face_vertex_values, dtype=np.int32)
+        facets_by_key = {
+            tuple(sorted(int(value) for value in values[int(start) : int(stop)])): index
+            for index, (start, stop) in enumerate(
+                zip(offsets[:-1], offsets[1:], strict=True)
+            )
+        }
+    else:
+        # Other three-dimensional CellMesh connectivity is tetrahedral or hexahedral.
+        if not (
+            isinstance(connectivity, (TetrahedralConnectivity, HexahedralConnectivity))
+        ):
+            raise RuntimeError(
+                "Internal invariant failed: isinstance(connectivity, (TetrahedralConnectivity, HexahedralConnectivity))."
+            )
+        facet_vertices = np.asarray(connectivity.faces)
+        facets_by_key = {
+            tuple(sorted(int(value) for value in vertices)): index
+            for index, vertices in enumerate(facet_vertices)
+        }
+    volume_groups: dict[str, set[int]] = {}
+    boundary_groups: dict[str, set[int]] = {}
+    selected_source_facets: set[tuple[int, int]] = set()
+    for group_name, selections in source.cell_sets.items():
+        group = str(group_name)
+        selected_volumes = volume_groups.setdefault(group, set())
+        selected_facets = boundary_groups.setdefault(group, set())
+        for source_index, selected in enumerate(selections):
+            if selected is None or len(selected) == 0:
+                continue
+            selected_indices = np.asarray(selected, dtype=np.int32)
+            if source_index in volume_routes:
+                selected_volumes.update(
+                    int(value) for value in volume_routes[source_index][selected_indices]
+                )
+                continue
+            cell_block = source.cells[source_index]
+            boundary_arity = (
+                2
+                if topological_dimension == 2
+                and cell_block.cell_type in ("line", "line3")
+                else 3
+                if topological_dimension == 3
+                and cell_block.cell_type in ("triangle", "triangle6")
+                else 4
+                if topological_dimension == 3
+                and cell_block.cell_type in ("quad", "quad9")
+                else 0
+            )
+            if boundary_arity == 0:
+                continue
+            for selected_index in selected_indices:
+                row = np.asarray(cell_block.data)[int(selected_index)]
+                source_vertices = tuple(row[:boundary_arity])
+                if any(value not in compact for value in source_vertices):
+                    raise ValueError("Boundary group references a non-volume vertex.")
+                compact_vertices = tuple(
+                    sorted(compact[value] for value in source_vertices)
+                )
+                if compact_vertices not in facets_by_key:
+                    raise ValueError("Boundary group references a non-volume facet.")
+                selected_facets.add(facets_by_key[compact_vertices])
+                selected_source_facets.add((source_index, int(selected_index)))
+    normalized_volumes = {
+        name: tuple(sorted(values)) for name, values in volume_groups.items() if values
+    }
+    normalized_boundaries = {
+        name: tuple(sorted(values)) for name, values in boundary_groups.items() if values
+    }
+    return normalized_volumes, normalized_boundaries, selected_source_facets
+
+
 def read_finite_element_mesh(
     path: str | Path,
     /,
@@ -661,89 +755,11 @@ def read_finite_element_mesh(
         points,
     )
 
-    connectivity = mesh.connectivity
-    if topological_dimension == 2:
-        # CellMesh builds polygonal connectivity for every two-dimensional mesh.
-        if not (isinstance(connectivity, PolygonalConnectivity)):
-            raise RuntimeError(
-                "Internal invariant failed: isinstance(connectivity, PolygonalConnectivity)."
-            )
-        facet_vertices = np.asarray(connectivity.edges)
-        facets_by_key = {
-            tuple(sorted(int(value) for value in vertices)): index
-            for index, vertices in enumerate(facet_vertices)
-        }
-    elif isinstance(connectivity, PolyhedralConnectivity):
-        offsets = np.asarray(connectivity.face_vertex_offsets, dtype=np.int32)
-        values = np.asarray(connectivity.face_vertex_values, dtype=np.int32)
-        facets_by_key = {
-            tuple(sorted(int(value) for value in values[int(start) : int(stop)])): index
-            for index, (start, stop) in enumerate(
-                zip(offsets[:-1], offsets[1:], strict=True)
-            )
-        }
-    else:
-        # Other three-dimensional CellMesh connectivity is tetrahedral or hexahedral.
-        if not (
-            isinstance(connectivity, (TetrahedralConnectivity, HexahedralConnectivity))
-        ):
-            raise RuntimeError(
-                "Internal invariant failed: isinstance(connectivity, (TetrahedralConnectivity, HexahedralConnectivity))."
-            )
-        facet_vertices = np.asarray(connectivity.faces)
-        facets_by_key = {
-            tuple(sorted(int(value) for value in vertices)): index
-            for index, vertices in enumerate(facet_vertices)
-        }
-    volume_groups: dict[str, set[int]] = {}
-    boundary_groups: dict[str, set[int]] = {}
-    selected_source_facets: set[tuple[int, int]] = set()
-    for group_name, selections in source.cell_sets.items():
-        group = str(group_name)
-        selected_volumes = volume_groups.setdefault(group, set())
-        selected_facets = boundary_groups.setdefault(group, set())
-        for source_index, selected in enumerate(selections):
-            if selected is None or len(selected) == 0:
-                continue
-            selected_indices = np.asarray(selected, dtype=np.int32)
-            if source_index in volume_routes:
-                selected_volumes.update(
-                    int(value) for value in volume_routes[source_index][selected_indices]
-                )
-                continue
-            cell_block = source.cells[source_index]
-            boundary_arity = (
-                2
-                if topological_dimension == 2
-                and cell_block.cell_type in ("line", "line3")
-                else 3
-                if topological_dimension == 3
-                and cell_block.cell_type in ("triangle", "triangle6")
-                else 4
-                if topological_dimension == 3
-                and cell_block.cell_type in ("quad", "quad9")
-                else 0
-            )
-            if boundary_arity == 0:
-                continue
-            for selected_index in selected_indices:
-                row = np.asarray(cell_block.data)[int(selected_index)]
-                source_vertices = tuple(row[:boundary_arity])
-                if any(value not in compact for value in source_vertices):
-                    raise ValueError("Boundary group references a non-volume vertex.")
-                compact_vertices = tuple(
-                    sorted(compact[value] for value in source_vertices)
-                )
-                if compact_vertices not in facets_by_key:
-                    raise ValueError("Boundary group references a non-volume facet.")
-                selected_facets.add(facets_by_key[compact_vertices])
-                selected_source_facets.add((source_index, int(selected_index)))
-    normalized_volumes = {
-        name: tuple(sorted(values)) for name, values in volume_groups.items() if values
-    }
-    normalized_boundaries = {
-        name: tuple(sorted(values)) for name, values in boundary_groups.items() if values
-    }
+    normalized_volumes, normalized_boundaries, selected_source_facets = (
+        _route_imported_cell_sets(
+            mesh, topological_dimension, source, volume_routes, compact
+        )
+    )
 
     source_volume_count = sum(
         np.asarray(block.data).shape[0] for _index, block in volume_blocks

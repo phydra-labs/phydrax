@@ -23,7 +23,7 @@ def _periodic_grid(points: Any = 64) -> Any:
     ).prepare(jnp.asarray([[0.0], [1.0]]))
 
 
-def test_stencil_evolution_scenario_1() -> None:
+def test_staggered_acoustic_plan_prepares_locations_cfl_and_sensors() -> None:
     grid = _periodic_grid()
     acoustic = phx.solver.StaggeredAcousticPlan(
         grid,
@@ -44,6 +44,9 @@ def test_stencil_evolution_scenario_1() -> None:
     assert acoustic.stable_dt < (grid.axes[0].nodes[1] - grid.axes[0].nodes[0])
     assert jnp.allclose(acoustic.observe(state), pressure[jnp.asarray([0, 16, 32])])
     assert len(acoustic.discretization.locations) == 2
+
+
+def test_staggered_leapfrog_has_bounded_energy_drift_on_periodic_medium() -> None:
     grid = _periodic_grid()
     acoustic = phx.solver.StaggeredAcousticPlan(
         grid,
@@ -62,6 +65,9 @@ def test_stencil_evolution_scenario_1() -> None:
     final_energy = acoustic.energy(state)
 
     assert jnp.abs(final_energy - initial_energy) / initial_energy < 2e-2
+
+
+def test_split_field_pml_profiles_are_nonnegative_and_decay_energy() -> None:
     grid = phx.discretization.TensorGridPlan(
         (phx.discretization.UniformCellAxisSpec(41),),
         axis_names=("x",),
@@ -92,6 +98,9 @@ def test_stencil_evolution_scenario_1() -> None:
     assert jnp.min(pressure_rate) < 0.0
     assert jnp.allclose(pressure_rate[10:-10], 0.0)
     assert acoustic.energy(stepped) < acoustic.energy(state)
+
+
+def test_split_field_pml_suppresses_outgoing_pulse_reflection() -> None:
     points = 96
     width = 16
     grid = phx.discretization.TensorGridPlan(
@@ -123,6 +132,9 @@ def test_stencil_evolution_scenario_1() -> None:
 
     reflected_amplitude = jnp.max(jnp.abs(state.pressure[width:-width]))
     assert reflected_amplitude < 1.5e-2
+
+
+def test_multidimensional_pml_damps_only_matching_pressure_split() -> None:
     grid = phx.discretization.TensorGridPlan(
         (
             phx.discretization.UniformCellAxisSpec(21),

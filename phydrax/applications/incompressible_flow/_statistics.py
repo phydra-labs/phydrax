@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, NamedTuple
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -167,6 +167,54 @@ class PeriodicModalTurbulenceStatistics(StrictModule):
     sgs_backscatter_id: str | None = eqx.field(static=True)
     spectral_viscosity_id: str | None = eqx.field(static=True)
     plan_id: str = eqx.field(static=True)
+
+
+class _ModalBudget(NamedTuple):
+    finite: Array
+    forcing_available: bool
+    spectral_viscosity_available: bool
+    modal_energy: Array
+    modal_molecular_dissipation: Array
+    energy_shells: ModalShellStatistic
+    molecular_shells: ModalShellStatistic
+    spectral_viscosity_shells: ModalShellStatistic
+    advective_shells: ModalShellStatistic
+    sgs_shells: ModalShellStatistic
+    forcing_shells: ModalShellStatistic
+    resolved_flux: Array
+    kinetic_energy: Array
+    molecular_dissipation: Array
+    spectral_viscosity_dissipation: Array
+    numerical_fraction_valid: Array
+    numerical_fraction: Array
+    advective_energy_rate: Array
+    sgs_energy_rate: Array
+    forcing_power: Array
+
+
+class _LESStatistics(NamedTuple):
+    modeled_dissipation: Array
+    identity_defect: Array
+    projection_defect: Array
+    regularization_count: Array
+    coefficient_minimum: Array
+    coefficient_mean: Array
+    coefficient_maximum: Array
+    backscatter_count: Array
+    backscatter_limit_count: Array
+    accepted_count: Array
+    rejected_count: Array
+    maximum_viscosity: Array
+    advective_limit: Array
+    diffusive_limit: Array
+    combined_limit: Array
+    etdrk_limit: Array
+    explicit_limit: Array
+    available: Array
+    regularization_available: Array
+    stability_available: Array
+    finite: Array
+    successful: Array
 
 
 class PeriodicModalTurbulenceStatisticsPlan(StrictModule, NonTrainableState):
@@ -443,77 +491,12 @@ class PeriodicModalTurbulenceStatisticsPlan(StrictModule, NonTrainableState):
             molecular_tail_fraction,
         )
 
-    def evaluate(
+    def _reduce_modal_budget(
         self,
-        time: ArrayLike,
-        velocity: ArrayLike,
-        args: Any = None,
-        /,
-        *,
-        stage: PeriodicIncompressibleStage | None = None,
-        additive_forcing_rate: ArrayLike | None = None,
-        step_restriction: PeriodicLESStepRestriction | None = None,
-        continuation_state: LagrangianDynamicLESState | None = None,
-        accepted_update_mask: ArrayLike = True,
-    ) -> PeriodicModalTurbulenceStatistics:
-        # Remaining phases deliberately retain their source order: LES evidence
-        # validation, term reductions, scalar diagnostics, and record assembly.
-        # Passing their many live intermediates through another state owner would
-        # obscure validation order and the source-faithful straight-line formulas.
-        value = self.projector.validate_state(velocity)
-        finite_velocity = jnp.all(jnp.isfinite(value))
-        clean_velocity = jnp.where(finite_velocity, value, jnp.zeros_like(value))
-        velocity_ = self.projector.zero_forbidden_modes(clean_velocity)
-        stage_ = (
-            self.dynamics.stage(
-                jnp.asarray(time),
-                velocity_,
-                args,
-                continuation_state=continuation_state,
-                accepted_update_mask=accepted_update_mask,
-            )
-            if stage is None
-            else stage
-        )
-        if not isinstance(stage_, PeriodicIncompressibleStage):
-            raise TypeError("stage must be PeriodicIncompressibleStage or None.")
-        algebraic_stage = stage_.algebraic_les
-        dynamic_stage = stage_.dynamic_les
-        if self.dynamics.algebraic_les is not None:
-            if algebraic_stage is None or dynamic_stage is not None:
-                raise ValueError("Static LES statistics require a static LES stage.")
-            if algebraic_stage.prepared_id != self.dynamics.algebraic_les.prepared_id:
-                raise ValueError("LES stage belongs to another prepared LES action.")
-            if step_restriction is None:
-                step_restriction = self.dynamics.step_restriction(
-                    velocity_,
-                    algebraic_les_stage=algebraic_stage,
-                )
-        elif self.dynamics.dynamic_les is not None:
-            if dynamic_stage is None or algebraic_stage is not None:
-                raise ValueError("Dynamic LES statistics require a dynamic LES stage.")
-            if dynamic_stage.prepared_id != self.dynamics.dynamic_les.prepared_id:
-                raise ValueError("Dynamic stage belongs to another prepared LES action.")
-            if step_restriction is None:
-                step_restriction = self.dynamics.step_restriction(
-                    velocity_,
-                    dynamic_les_stage=dynamic_stage,
-                )
-        elif (
-            algebraic_stage is not None
-            or dynamic_stage is not None
-            or step_restriction is not None
-        ):
-            raise ValueError("A no-LES statistics plan cannot consume LES evidence.")
-        if step_restriction is not None:
-            if not isinstance(step_restriction, PeriodicLESStepRestriction):
-                raise TypeError(
-                    "step_restriction must be PeriodicLESStepRestriction or None."
-                )
-            if step_restriction.prepared_id != self.sgs_prepared_action_id:
-                raise ValueError(
-                    "LES step restriction belongs to another prepared action."
-                )
+        velocity_: Array,
+        stage_: PeriodicIncompressibleStage,
+        additive_forcing_rate: ArrayLike | None,
+    ) -> _ModalBudget:
         rates = stage_.rates
         advective = self.projector.validate_state(
             rates.advective_rate, owner="Advective rate"
@@ -630,27 +613,78 @@ class PeriodicModalTurbulenceStatisticsPlan(StrictModule, NonTrainableState):
         advective_energy_rate = advective_shells.total
         sgs_energy_rate = sgs_shells.total
         forcing_power = forcing_shells.total
-        waves = tuple(
-            wave.astype(velocity_.real.dtype) for wave in self.projector.wavenumbers
+        return _ModalBudget(
+            finite_rates,
+            forcing_available,
+            spectral_viscosity_available,
+            modal_energy,
+            modal_molecular_dissipation,
+            energy_shells,
+            molecular_shells,
+            spectral_viscosity_shells,
+            advective_shells,
+            sgs_shells,
+            forcing_shells,
+            resolved_flux,
+            kinetic_energy,
+            molecular_dissipation,
+            spectral_viscosity_dissipation,
+            numerical_fraction_valid,
+            numerical_fraction,
+            advective_energy_rate,
+            sgs_energy_rate,
+            forcing_power,
         )
-        if self.projector.spatial_dimension == 3:
-            vorticity = 1j * jnp.stack(
-                (
-                    waves[1] * velocity_[..., 2] - waves[2] * velocity_[..., 1],
-                    waves[2] * velocity_[..., 0] - waves[0] * velocity_[..., 2],
-                    waves[0] * velocity_[..., 1] - waves[1] * velocity_[..., 0],
-                ),
-                axis=-1,
-            )
-            helicity = jnp.real(
-                ein.contract("...i,...i->", jnp.conj(velocity_), vorticity)
-            )
-            helicity_valid = jnp.asarray(True)
-        else:
-            vorticity = 1j * (waves[0] * velocity_[..., 1] - waves[1] * velocity_[..., 0])
-            helicity = jnp.asarray(0.0, dtype=velocity_.real.dtype)
-            helicity_valid = jnp.asarray(False)
-        enstrophy = 0.5 * jnp.sum(jnp.abs(vorticity) ** 2)
+
+    def evaluate(
+        self,
+        time: ArrayLike,
+        velocity: ArrayLike,
+        args: Any = None,
+        /,
+        *,
+        stage: PeriodicIncompressibleStage | None = None,
+        additive_forcing_rate: ArrayLike | None = None,
+        step_restriction: PeriodicLESStepRestriction | None = None,
+        continuation_state: LagrangianDynamicLESState | None = None,
+        accepted_update_mask: ArrayLike = True,
+    ) -> PeriodicModalTurbulenceStatistics:
+        value = self.projector.validate_state(velocity)
+        finite_velocity = jnp.all(jnp.isfinite(value))
+        clean_velocity = jnp.where(finite_velocity, value, jnp.zeros_like(value))
+        velocity_ = self.projector.zero_forbidden_modes(clean_velocity)
+        stage_, step_restriction = self._statistics_stage(
+            time,
+            velocity_,
+            args,
+            stage,
+            step_restriction,
+            continuation_state,
+            accepted_update_mask,
+        )
+        (
+            finite_rates,
+            forcing_available,
+            spectral_viscosity_available,
+            modal_energy,
+            modal_molecular_dissipation,
+            energy_shells,
+            molecular_shells,
+            spectral_viscosity_shells,
+            advective_shells,
+            sgs_shells,
+            forcing_shells,
+            resolved_flux,
+            kinetic_energy,
+            molecular_dissipation,
+            spectral_viscosity_dissipation,
+            numerical_fraction_valid,
+            numerical_fraction,
+            advective_energy_rate,
+            sgs_energy_rate,
+            forcing_power,
+        ) = self._reduce_modal_budget(velocity_, stage_, additive_forcing_rate)
+        enstrophy, helicity, helicity_valid = self._vortical_statistics(velocity_)
         mean_energy = kinetic_energy / self.volume
         mean_molecular_dissipation = molecular_dissipation / self.volume
         mean_enstrophy = enstrophy / self.volume
@@ -674,6 +708,139 @@ class PeriodicModalTurbulenceStatisticsPlan(StrictModule, NonTrainableState):
             mean_molecular_dissipation,
             spectral_viscosity_available,
         )
+        les = self._les_diagnostics(
+            velocity_, stage_, step_restriction, continuation_state
+        )
+        velocity_reality_defect = _hermitian_defect(velocity_, self.conjugate_indices)
+        divergence_norm = self.projector.divergence_norm(velocity_)
+        finite = (
+            finite_velocity
+            & finite_rates
+            & les.finite
+            & energy_shells.finite
+            & molecular_shells.finite
+            & spectral_viscosity_shells.finite
+            & jnp.isfinite(numerical_fraction)
+            & advective_shells.finite
+            & sgs_shells.finite
+            & forcing_shells.finite
+            & jnp.all(jnp.isfinite(resolved_flux))
+            & jnp.isfinite(enstrophy)
+            & jnp.isfinite(helicity)
+            & jnp.isfinite(taylor)
+            & jnp.isfinite(kolmogorov)
+            & jnp.isfinite(integral_scale)
+            & jnp.isfinite(energy_tail_fraction)
+            & jnp.isfinite(molecular_tail_fraction)
+        )
+        successful = (
+            finite
+            & les.successful
+            & (velocity_reality_defect <= self.reality_tolerance)
+            & (divergence_norm <= self.solenoidal_tolerance)
+        )
+        return PeriodicModalTurbulenceStatistics(
+            energy_shells=energy_shells,
+            molecular_dissipation_shells=molecular_shells,
+            spectral_viscosity_dissipation_shells=spectral_viscosity_shells,
+            advective_transfer_shells=advective_shells,
+            sgs_transfer_shells=sgs_shells,
+            forcing_injection_shells=forcing_shells,
+            resolved_spectral_flux=resolved_flux,
+            kinetic_energy=kinetic_energy,
+            mean_kinetic_energy=mean_energy,
+            molecular_dissipation=molecular_dissipation,
+            mean_molecular_dissipation=mean_molecular_dissipation,
+            spectral_viscosity_dissipation=spectral_viscosity_dissipation,
+            mean_spectral_viscosity_dissipation=spectral_viscosity_dissipation
+            / self.volume,
+            numerical_dissipation_fraction=numerical_fraction,
+            numerical_dissipation_fraction_valid=numerical_fraction_valid,
+            advective_energy_rate=advective_energy_rate,
+            mean_advective_energy_rate=advective_energy_rate / self.volume,
+            sgs_energy_rate=sgs_energy_rate,
+            mean_sgs_energy_rate=sgs_energy_rate / self.volume,
+            forcing_power=forcing_power,
+            mean_forcing_power=forcing_power / self.volume,
+            enstrophy=enstrophy,
+            mean_enstrophy=mean_enstrophy,
+            helicity=helicity,
+            mean_helicity=mean_helicity,
+            taylor_microscale=taylor,
+            kolmogorov_scale=kolmogorov,
+            kmax_kolmogorov=self.maximum_admissible_wavenumber * kolmogorov,
+            integral_scale=integral_scale,
+            energy_tail_fraction=energy_tail_fraction,
+            molecular_dissipation_tail_fraction=molecular_tail_fraction,
+            divergence_norm=divergence_norm,
+            velocity_reality_defect=velocity_reality_defect,
+            sgs_modeled_dissipation=les.modeled_dissipation,
+            sgs_energy_identity_defect=les.identity_defect,
+            sgs_projection_energy_defect=les.projection_defect,
+            sgs_regularization_activity_count=les.regularization_count,
+            sgs_dynamic_coefficient_minimum=les.coefficient_minimum,
+            sgs_dynamic_coefficient_mean=les.coefficient_mean,
+            sgs_dynamic_coefficient_maximum=les.coefficient_maximum,
+            sgs_backscatter_activity_count=les.backscatter_count,
+            sgs_backscatter_limit_count=les.backscatter_limit_count,
+            sgs_accepted_update_count=les.accepted_count,
+            sgs_rejected_update_count=les.rejected_count,
+            sgs_maximum_kinematic_viscosity=les.maximum_viscosity,
+            sgs_advective_step_limit=les.advective_limit,
+            sgs_diffusive_step_limit=les.diffusive_limit,
+            sgs_combined_step_limit=les.combined_limit,
+            sgs_etdrk_step_limit=les.etdrk_limit,
+            sgs_fully_explicit_step_limit=les.explicit_limit,
+            sgs_available=les.available,
+            sgs_regularization_available=les.regularization_available,
+            sgs_stability_available=les.stability_available,
+            forcing_available=jnp.asarray(forcing_available),
+            spectral_viscosity_available=jnp.asarray(spectral_viscosity_available),
+            helicity_valid=helicity_valid,
+            taylor_microscale_valid=scale_valid,
+            kolmogorov_scale_valid=scale_valid,
+            integral_scale_valid=integral_valid,
+            energy_tail_valid=energy_tail_valid,
+            molecular_dissipation_tail_valid=molecular_tail_valid,
+            finite=finite,
+            successful=successful,
+            tail_start_wavenumber=self.tail_start_wavenumber,
+            spectrum_convention=(
+                "full-complex native domain integral; density=integral/bin-width"
+            ),
+            resolved_flux_convention=(
+                "-cumulative-sum of ascending-shell advective transfer"
+            ),
+            integral_scale_convention="3*pi*sum(E_k/|k|)/(4*sum(E_k))",
+            tail_convention="modes with |k| >= tail_start_wavenumber",
+            source_problem_id=self.source_problem_id,
+            compilation_id=self.compilation_id,
+            discretization_id=self.discretization_id,
+            projector_id=self.projector_id,
+            sgs_filter_id=self.sgs_filter_id,
+            sgs_model_id=self.sgs_model_id,
+            sgs_prepared_model_id=self.sgs_prepared_model_id,
+            sgs_prepared_action_id=self.sgs_prepared_action_id,
+            sgs_regularization_id=self.sgs_regularization_id,
+            sgs_dynamic_provenance_id=self.sgs_dynamic_provenance_id,
+            sgs_averaging_id=self.sgs_averaging_id,
+            sgs_backscatter_id=self.sgs_backscatter_id,
+            spectral_viscosity_id=(
+                None
+                if self.dynamics.spectral_viscosity is None
+                else self.dynamics.spectral_viscosity.prepared_id
+            ),
+            plan_id=self.plan_id,
+        )
+
+    def _les_diagnostics(
+        self,
+        velocity_: Array,
+        stage_: PeriodicIncompressibleStage,
+        step_restriction: PeriodicLESStepRestriction | None,
+        continuation_state: LagrangianDynamicLESState | None,
+    ) -> _LESStatistics:
+        algebraic_stage, dynamic_stage = stage_.algebraic_les, stage_.dynamic_les
         scalar_dtype = velocity_.real.dtype
         zero = jnp.zeros((), dtype=scalar_dtype)
         zero_count = jnp.asarray(0, dtype=jnp.int32)
@@ -771,127 +938,124 @@ class PeriodicModalTurbulenceStatisticsPlan(StrictModule, NonTrainableState):
                 & step_restriction.finite
             )
             successful_les = successful_policy & step_restriction.finite
-        velocity_reality_defect = _hermitian_defect(velocity_, self.conjugate_indices)
-        divergence_norm = self.projector.divergence_norm(velocity_)
-        finite = (
-            finite_velocity
-            & finite_rates
-            & finite_les
-            & energy_shells.finite
-            & molecular_shells.finite
-            & spectral_viscosity_shells.finite
-            & jnp.isfinite(numerical_fraction)
-            & advective_shells.finite
-            & sgs_shells.finite
-            & forcing_shells.finite
-            & jnp.all(jnp.isfinite(resolved_flux))
-            & jnp.isfinite(enstrophy)
-            & jnp.isfinite(helicity)
-            & jnp.isfinite(taylor)
-            & jnp.isfinite(kolmogorov)
-            & jnp.isfinite(integral_scale)
-            & jnp.isfinite(energy_tail_fraction)
-            & jnp.isfinite(molecular_tail_fraction)
+        return _LESStatistics(
+            sgs_modeled_dissipation,
+            sgs_identity_defect,
+            sgs_projection_defect,
+            sgs_regularization_count,
+            coefficient_minimum,
+            coefficient_mean,
+            coefficient_maximum,
+            backscatter_count,
+            backscatter_limit_count,
+            accepted_count,
+            rejected_count,
+            sgs_maximum_viscosity,
+            advective_limit,
+            diffusive_limit,
+            combined_limit,
+            etdrk_limit,
+            explicit_limit,
+            sgs_available,
+            regularization_available,
+            stability_available,
+            finite_les,
+            successful_les,
         )
-        successful = (
-            finite
-            & successful_les
-            & (velocity_reality_defect <= self.reality_tolerance)
-            & (divergence_norm <= self.solenoidal_tolerance)
+
+    def _statistics_stage(
+        self,
+        time: ArrayLike,
+        velocity_: Array,
+        args: Any,
+        stage: PeriodicIncompressibleStage | None,
+        step_restriction: PeriodicLESStepRestriction | None,
+        continuation_state: LagrangianDynamicLESState | None,
+        accepted_update_mask: ArrayLike,
+    ) -> tuple[PeriodicIncompressibleStage, PeriodicLESStepRestriction | None]:
+        """Bind the evaluated or supplied stage to the exact LES action."""
+        stage_ = (
+            self.dynamics.stage(
+                jnp.asarray(time),
+                velocity_,
+                args,
+                continuation_state=continuation_state,
+                accepted_update_mask=accepted_update_mask,
+            )
+            if stage is None
+            else stage
         )
-        return PeriodicModalTurbulenceStatistics(
-            energy_shells=energy_shells,
-            molecular_dissipation_shells=molecular_shells,
-            spectral_viscosity_dissipation_shells=spectral_viscosity_shells,
-            advective_transfer_shells=advective_shells,
-            sgs_transfer_shells=sgs_shells,
-            forcing_injection_shells=forcing_shells,
-            resolved_spectral_flux=resolved_flux,
-            kinetic_energy=kinetic_energy,
-            mean_kinetic_energy=mean_energy,
-            molecular_dissipation=molecular_dissipation,
-            mean_molecular_dissipation=mean_molecular_dissipation,
-            spectral_viscosity_dissipation=spectral_viscosity_dissipation,
-            mean_spectral_viscosity_dissipation=spectral_viscosity_dissipation
-            / self.volume,
-            numerical_dissipation_fraction=numerical_fraction,
-            numerical_dissipation_fraction_valid=numerical_fraction_valid,
-            advective_energy_rate=advective_energy_rate,
-            mean_advective_energy_rate=advective_energy_rate / self.volume,
-            sgs_energy_rate=sgs_energy_rate,
-            mean_sgs_energy_rate=sgs_energy_rate / self.volume,
-            forcing_power=forcing_power,
-            mean_forcing_power=forcing_power / self.volume,
-            enstrophy=enstrophy,
-            mean_enstrophy=mean_enstrophy,
-            helicity=helicity,
-            mean_helicity=mean_helicity,
-            taylor_microscale=taylor,
-            kolmogorov_scale=kolmogorov,
-            kmax_kolmogorov=self.maximum_admissible_wavenumber * kolmogorov,
-            integral_scale=integral_scale,
-            energy_tail_fraction=energy_tail_fraction,
-            molecular_dissipation_tail_fraction=molecular_tail_fraction,
-            divergence_norm=divergence_norm,
-            velocity_reality_defect=velocity_reality_defect,
-            sgs_modeled_dissipation=sgs_modeled_dissipation,
-            sgs_energy_identity_defect=sgs_identity_defect,
-            sgs_projection_energy_defect=sgs_projection_defect,
-            sgs_regularization_activity_count=sgs_regularization_count,
-            sgs_dynamic_coefficient_minimum=coefficient_minimum,
-            sgs_dynamic_coefficient_mean=coefficient_mean,
-            sgs_dynamic_coefficient_maximum=coefficient_maximum,
-            sgs_backscatter_activity_count=backscatter_count,
-            sgs_backscatter_limit_count=backscatter_limit_count,
-            sgs_accepted_update_count=accepted_count,
-            sgs_rejected_update_count=rejected_count,
-            sgs_maximum_kinematic_viscosity=sgs_maximum_viscosity,
-            sgs_advective_step_limit=advective_limit,
-            sgs_diffusive_step_limit=diffusive_limit,
-            sgs_combined_step_limit=combined_limit,
-            sgs_etdrk_step_limit=etdrk_limit,
-            sgs_fully_explicit_step_limit=explicit_limit,
-            sgs_available=sgs_available,
-            sgs_regularization_available=regularization_available,
-            sgs_stability_available=stability_available,
-            forcing_available=jnp.asarray(forcing_available),
-            spectral_viscosity_available=jnp.asarray(spectral_viscosity_available),
-            helicity_valid=helicity_valid,
-            taylor_microscale_valid=scale_valid,
-            kolmogorov_scale_valid=scale_valid,
-            integral_scale_valid=integral_valid,
-            energy_tail_valid=energy_tail_valid,
-            molecular_dissipation_tail_valid=molecular_tail_valid,
-            finite=finite,
-            successful=successful,
-            tail_start_wavenumber=self.tail_start_wavenumber,
-            spectrum_convention=(
-                "full-complex native domain integral; density=integral/bin-width"
-            ),
-            resolved_flux_convention=(
-                "-cumulative-sum of ascending-shell advective transfer"
-            ),
-            integral_scale_convention="3*pi*sum(E_k/|k|)/(4*sum(E_k))",
-            tail_convention="modes with |k| >= tail_start_wavenumber",
-            source_problem_id=self.source_problem_id,
-            compilation_id=self.compilation_id,
-            discretization_id=self.discretization_id,
-            projector_id=self.projector_id,
-            sgs_filter_id=self.sgs_filter_id,
-            sgs_model_id=self.sgs_model_id,
-            sgs_prepared_model_id=self.sgs_prepared_model_id,
-            sgs_prepared_action_id=self.sgs_prepared_action_id,
-            sgs_regularization_id=self.sgs_regularization_id,
-            sgs_dynamic_provenance_id=self.sgs_dynamic_provenance_id,
-            sgs_averaging_id=self.sgs_averaging_id,
-            sgs_backscatter_id=self.sgs_backscatter_id,
-            spectral_viscosity_id=(
-                None
-                if self.dynamics.spectral_viscosity is None
-                else self.dynamics.spectral_viscosity.prepared_id
-            ),
-            plan_id=self.plan_id,
+        if not isinstance(stage_, PeriodicIncompressibleStage):
+            raise TypeError("stage must be PeriodicIncompressibleStage or None.")
+        return stage_, self._admit_les_statistics(stage_, velocity_, step_restriction)
+
+    def _admit_les_statistics(
+        self,
+        stage_: PeriodicIncompressibleStage,
+        velocity_: Array,
+        step_restriction: PeriodicLESStepRestriction | None,
+    ) -> PeriodicLESStepRestriction | None:
+        algebraic_stage, dynamic_stage = stage_.algebraic_les, stage_.dynamic_les
+        if self.dynamics.algebraic_les is not None:
+            if algebraic_stage is None or dynamic_stage is not None:
+                raise ValueError("Static LES statistics require a static LES stage.")
+            if algebraic_stage.prepared_id != self.dynamics.algebraic_les.prepared_id:
+                raise ValueError("LES stage belongs to another prepared LES action.")
+            if step_restriction is None:
+                step_restriction = self.dynamics.step_restriction(
+                    velocity_,
+                    algebraic_les_stage=algebraic_stage,
+                )
+        elif self.dynamics.dynamic_les is not None:
+            if dynamic_stage is None or algebraic_stage is not None:
+                raise ValueError("Dynamic LES statistics require a dynamic LES stage.")
+            if dynamic_stage.prepared_id != self.dynamics.dynamic_les.prepared_id:
+                raise ValueError("Dynamic stage belongs to another prepared LES action.")
+            if step_restriction is None:
+                step_restriction = self.dynamics.step_restriction(
+                    velocity_,
+                    dynamic_les_stage=dynamic_stage,
+                )
+        elif (
+            algebraic_stage is not None
+            or dynamic_stage is not None
+            or step_restriction is not None
+        ):
+            raise ValueError("A no-LES statistics plan cannot consume LES evidence.")
+        if step_restriction is not None:
+            if not isinstance(step_restriction, PeriodicLESStepRestriction):
+                raise TypeError(
+                    "step_restriction must be PeriodicLESStepRestriction or None."
+                )
+            if step_restriction.prepared_id != self.sgs_prepared_action_id:
+                raise ValueError(
+                    "LES step restriction belongs to another prepared action."
+                )
+        return step_restriction
+
+    def _vortical_statistics(self, velocity_: Array) -> tuple[Array, Array, Array]:
+        waves = tuple(
+            wave.astype(velocity_.real.dtype) for wave in self.projector.wavenumbers
         )
+        if self.projector.spatial_dimension == 3:
+            vorticity = 1j * jnp.stack(
+                (
+                    waves[1] * velocity_[..., 2] - waves[2] * velocity_[..., 1],
+                    waves[2] * velocity_[..., 0] - waves[0] * velocity_[..., 2],
+                    waves[0] * velocity_[..., 1] - waves[1] * velocity_[..., 0],
+                ),
+                axis=-1,
+            )
+            modal_helicity = jnp.real(
+                ein.contract("...i,...i->...", jnp.conj(velocity_), vorticity)
+            )
+            helicity = self.geometry.total_integral(modal_helicity)
+            helicity_valid = jnp.asarray(True)
+        else:
+            vorticity = 1j * (waves[0] * velocity_[..., 1] - waves[1] * velocity_[..., 0])
+            helicity = jnp.asarray(0.0, dtype=velocity_.real.dtype)
+            helicity_valid = jnp.asarray(False)
+        return 0.5 * jnp.sum(jnp.abs(vorticity) ** 2), helicity, helicity_valid
 
 
 class SpectralChannelStatistics(StrictModule):

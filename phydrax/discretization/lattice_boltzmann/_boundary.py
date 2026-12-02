@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Literal, TypeAlias
 
 import equinox as eqx
@@ -27,6 +27,7 @@ from ._boundary_wall import apply_wall_boundaries, LatticeBoltzmannWallLedger
 from ._discretization import LatticeBoltzmannDiscretization
 from ._link_geometry import FixedSDFLinkGeometry
 from ._link_topology import (
+    BoundaryFace,
     CompiledLatticeBoltzmannLinkTopology,
     LatticeBoltzmannBodyBoundary,
     LatticeBoltzmannBoundaryStage,
@@ -422,6 +423,145 @@ class StagedLatticeBoltzmannBoundaryPlan(StrictModule, NonTrainableState):
         )
 
 
+def _compile_exclusive_link_routes(
+    discretization: LatticeBoltzmannDiscretization,
+    geometry: FixedSDFLinkGeometry | None,
+    body_boundary_map: Mapping[str, LatticeBoltzmannBodyBoundary],
+    body_indices: Mapping[str, int],
+    axis_lookup: Mapping[str, int],
+    parameter_tables: Mapping[LatticeBoltzmannLinkOwner, dict[str, int]],
+    corner_map: Mapping[frozenset[BoundaryFace], BoundaryFace],
+    face_map: Mapping[BoundaryFace, LatticeBoltzmannFaceBoundary],
+    /,
+) -> tuple[
+    np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
+]:
+    """Assign exactly one pull-link owner, with authored corner precedence."""
+    shape = discretization.population_shape
+    owner = np.full(shape, int(LatticeBoltzmannLinkOwner.LOCAL), dtype=np.int8)
+    parameter_index = np.full(shape, -1, dtype=np.int32)
+    normal_axis = np.full(shape, -1, dtype=np.int8)
+    normal_sign = np.zeros(shape, dtype=np.int8)
+    body_index = np.full(shape, -1, dtype=np.int32)
+    link_fraction = np.zeros(shape, dtype=np.float64)
+    fluid = (
+        np.ones(discretization.grid.shape, dtype=np.bool_)
+        if geometry is None
+        else np.asarray(geometry.fluid_mask, dtype=np.bool_)
+    )
+    velocities = discretization.velocity_set.velocity_tuples
+
+    def assign_face(
+        index: tuple[int, ...],
+        face: LatticeBoltzmannFaceBoundary,
+    ) -> None:
+        axis = axis_lookup[face.axis]
+        sign = -1 if face.side == "lower" else 1
+        owner[index] = int(face.owner)
+        normal_axis[index] = axis
+        normal_sign[index] = sign
+        if face.parameter_id is not None:
+            parameter_index[index] = parameter_tables[face.owner][face.parameter_id]
+        if face.body_id is not None:
+            body_index[index] = body_indices[face.body_id]
+            link_fraction[index] = (
+                face.link_fraction
+                if face.owner is LatticeBoltzmannLinkOwner.BOUZIDI
+                else 0.5
+            )
+
+    def assign_geometry(index: tuple[int, ...], source: tuple[int, ...]) -> None:
+        if geometry is None:
+            raise RuntimeError("Geometry assignment requires FixedSDFLinkGeometry.")
+        label = int(np.asarray(geometry.body_labels)[source])
+        body_id = geometry.body_names[label]
+        declaration = body_boundary_map.get(body_id)
+        wall_owner = (
+            LatticeBoltzmannLinkOwner.BOUZIDI
+            if declaration is None
+            else declaration.owner
+        )
+        owner[index] = int(wall_owner)
+        body_index[index] = body_indices[body_id]
+        link_fraction[index] = (
+            float(np.asarray(geometry.link_fraction)[index])
+            if wall_owner is LatticeBoltzmannLinkOwner.BOUZIDI
+            else 0.5
+        )
+
+    for cell in np.ndindex(discretization.grid.shape):
+        if not fluid[cell]:
+            continue
+        for direction, velocity in enumerate(velocities):
+            if not any(velocity):
+                continue
+            destination = cell + (direction,)
+            source_values = []
+            crossed: list[BoundaryFace] = []
+            for axis, component in enumerate(velocity):
+                source = cell[axis] - component
+                if source < 0:
+                    crossed.append((discretization.grid.axis_names[axis], "lower"))
+                    source %= discretization.grid.shape[axis]
+                elif source >= discretization.grid.shape[axis]:
+                    crossed.append((discretization.grid.axis_names[axis], "upper"))
+                    source %= discretization.grid.shape[axis]
+                source_values.append(source)
+            source_cell = tuple(source_values)
+            if not crossed:
+                if geometry is not None and not fluid[source_cell]:
+                    assign_geometry(destination, source_cell)
+                continue
+            selected_face = None
+            if len(crossed) == 1:
+                selected_face = crossed[0]
+            else:
+                key = frozenset(crossed)
+                selected_face = corner_map.get(key)
+                candidates = tuple(face_map.get(face) for face in crossed)
+                ownership = tuple(
+                    None
+                    if candidate is None
+                    else (
+                        candidate.owner,
+                        candidate.parameter_id,
+                        candidate.body_id,
+                        candidate.link_fraction,
+                        candidate.flow_direction,
+                    )
+                    for candidate in candidates
+                )
+                equivalent = len(set(ownership)) == 1
+                if selected_face is None and not equivalent:
+                    raise ValueError(
+                        f"Conflicting corner ownership requires an explicit rule: {crossed}."
+                    )
+                if selected_face is None:
+                    selected_face = crossed[0]
+            declaration = face_map.get(selected_face)
+            if declaration is None:
+                selected_axis = axis_lookup[selected_face[0]]
+                if not discretization.periodic[selected_axis]:
+                    raise ValueError(
+                        f"Exterior face {selected_face} has no boundary declaration."
+                    )
+                if geometry is not None and not fluid[source_cell]:
+                    assign_geometry(destination, source_cell)
+                else:
+                    owner[destination] = int(LatticeBoltzmannLinkOwner.PERIODIC)
+                continue
+            assign_face(destination, declaration)
+    return (
+        owner,
+        parameter_index,
+        normal_axis,
+        normal_sign,
+        body_index,
+        link_fraction,
+        fluid,
+    )
+
+
 def compile_staged_lattice_boltzmann_boundary(
     discretization: LatticeBoltzmannDiscretization,
     /,
@@ -544,120 +684,18 @@ def compile_staged_lattice_boltzmann_boundary(
     )
     body_ids = geometry_body_ids + tuple(dict.fromkeys(wall_body_ids))
     body_indices = {value: index for index, value in enumerate(body_ids)}
-    shape = discretization.population_shape
-    owner = np.full(shape, int(LatticeBoltzmannLinkOwner.LOCAL), dtype=np.int8)
-    parameter_index = np.full(shape, -1, dtype=np.int32)
-    normal_axis = np.full(shape, -1, dtype=np.int8)
-    normal_sign = np.zeros(shape, dtype=np.int8)
-    body_index = np.full(shape, -1, dtype=np.int32)
-    link_fraction = np.zeros(shape, dtype=np.float64)
-    fluid = (
-        np.ones(discretization.grid.shape, dtype=np.bool_)
-        if geometry is None
-        else np.asarray(geometry.fluid_mask, dtype=np.bool_)
+    owner, parameter_index, normal_axis, normal_sign, body_index, link_fraction, fluid = (
+        _compile_exclusive_link_routes(
+            discretization,
+            geometry,
+            body_boundary_map,
+            body_indices,
+            axis_lookup,
+            parameter_tables,
+            corner_map,
+            face_map,
+        )
     )
-    velocities = discretization.velocity_set.velocity_tuples
-
-    def assign_face(
-        index: tuple[int, ...],
-        face: LatticeBoltzmannFaceBoundary,
-    ) -> None:
-        axis = axis_lookup[face.axis]
-        sign = -1 if face.side == "lower" else 1
-        owner[index] = int(face.owner)
-        normal_axis[index] = axis
-        normal_sign[index] = sign
-        if face.parameter_id is not None:
-            parameter_index[index] = parameter_tables[face.owner][face.parameter_id]
-        if face.body_id is not None:
-            body_index[index] = body_indices[face.body_id]
-            link_fraction[index] = (
-                face.link_fraction
-                if face.owner is LatticeBoltzmannLinkOwner.BOUZIDI
-                else 0.5
-            )
-
-    def assign_geometry(index: tuple[int, ...], source: tuple[int, ...]) -> None:
-        if geometry is None:
-            raise RuntimeError("Geometry assignment requires FixedSDFLinkGeometry.")
-        label = int(np.asarray(geometry.body_labels)[source])
-        body_id = geometry.body_names[label]
-        declaration = body_boundary_map.get(body_id)
-        wall_owner = (
-            LatticeBoltzmannLinkOwner.BOUZIDI
-            if declaration is None
-            else declaration.owner
-        )
-        owner[index] = int(wall_owner)
-        body_index[index] = body_indices[body_id]
-        link_fraction[index] = (
-            float(np.asarray(geometry.link_fraction)[index])
-            if wall_owner is LatticeBoltzmannLinkOwner.BOUZIDI
-            else 0.5
-        )
-
-    for cell in np.ndindex(discretization.grid.shape):
-        if not fluid[cell]:
-            continue
-        for direction, velocity in enumerate(velocities):
-            if not any(velocity):
-                continue
-            destination = cell + (direction,)
-            source_values = []
-            crossed = []
-            for axis, component in enumerate(velocity):
-                source = cell[axis] - component
-                if source < 0:
-                    crossed.append((discretization.grid.axis_names[axis], "lower"))
-                    source %= discretization.grid.shape[axis]
-                elif source >= discretization.grid.shape[axis]:
-                    crossed.append((discretization.grid.axis_names[axis], "upper"))
-                    source %= discretization.grid.shape[axis]
-                source_values.append(source)
-            source_cell = tuple(source_values)
-            if not crossed:
-                if geometry is not None and not fluid[source_cell]:
-                    assign_geometry(destination, source_cell)
-                continue
-            selected_face = None
-            if len(crossed) == 1:
-                selected_face = crossed[0]
-            else:
-                key = frozenset(crossed)
-                selected_face = corner_map.get(key)
-                candidates = tuple(face_map.get(face) for face in crossed)
-                ownership = tuple(
-                    None
-                    if candidate is None
-                    else (
-                        candidate.owner,
-                        candidate.parameter_id,
-                        candidate.body_id,
-                        candidate.link_fraction,
-                        candidate.flow_direction,
-                    )
-                    for candidate in candidates
-                )
-                equivalent = len(set(ownership)) == 1
-                if selected_face is None and not equivalent:
-                    raise ValueError(
-                        f"Conflicting corner ownership requires an explicit rule: {crossed}."
-                    )
-                if selected_face is None:
-                    selected_face = crossed[0]
-            declaration = face_map.get(selected_face)
-            if declaration is None:
-                selected_axis = axis_lookup[selected_face[0]]
-                if not discretization.periodic[selected_axis]:
-                    raise ValueError(
-                        f"Exterior face {selected_face} has no boundary declaration."
-                    )
-                if geometry is not None and not fluid[source_cell]:
-                    assign_geometry(destination, source_cell)
-                else:
-                    owner[destination] = int(LatticeBoltzmannLinkOwner.PERIODIC)
-                continue
-            assign_face(destination, declaration)
 
     topology_id = canonical_fingerprint(
         {

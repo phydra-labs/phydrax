@@ -57,7 +57,7 @@ def _record(
     )
 
 
-def test_iteration_execution_scenario_1() -> None:
+def test_trace_is_bounded_without_losing_terminal_evidence() -> None:
     observer = IterationTraceObserver(2, cadence=2)
     plan = IterationPlan(observers=(observer,))
     capabilities = IterationCapabilities(("terminal", "step"), device_stop=True)
@@ -79,6 +79,9 @@ def test_iteration_execution_scenario_1() -> None:
     assert jnp.array_equal(trace.records.metrics["value"], jnp.asarray([2.0, 4.0]))
     assert float(trace.initial.metrics["value"]) == -1.0
     assert float(trace.terminal.metrics["value"]) == 99.0
+
+
+def test_capabilities_reject_unsupported_granularity_control_and_children() -> None:
     terminal_only = IterationCapabilities.terminal_only()
     with pytest.raises(ValueError, match="granularity"):
         bind_iteration_scope(IterationPlan(), terminal_only, "direct")
@@ -101,6 +104,9 @@ def test_iteration_execution_scenario_1() -> None:
             terminal_only,
             "direct",
         )
+
+
+def test_host_sinks_and_control_have_separate_ordered_semantics() -> None:
     received = []
     sink = CallableIterationSink(
         lambda event: received.append((event.sequence, event.event_id)), "collector"
@@ -127,6 +133,9 @@ def test_iteration_execution_scenario_1() -> None:
     assert [sequence for sequence, _ in received] == [0, 1, 2]
     assert len({event_id for _, event_id in received}) == 3
     assert resumed.stop_requested
+
+
+def test_host_sink_return_value_cannot_control_execution() -> None:
     # ty: ignore[invalid-argument-type]
     sink = CallableIterationSink(lambda event: True, "invalid-sink")
     # ty: ignore[invalid-argument-type]

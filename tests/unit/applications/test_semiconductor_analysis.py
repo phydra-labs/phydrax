@@ -50,7 +50,7 @@ def _conductance_capacitance(device: Any) -> Any:
     return conductance, capacitance
 
 
-def test_semiconductor_analysis_scenario_1() -> None:
+def test_uniform_small_signal_matches_distributed_conductor_and_displacement() -> None:
     device = _uniform_device()
     point = device.equilibrium()
     frequencies = jnp.asarray([0.0, 1e5, 1e7])
@@ -65,6 +65,9 @@ def test_semiconductor_analysis_scenario_1() -> None:
     # Both terminal KCL and invariance to a common-mode voltage must survive AC.
     np.testing.assert_allclose(jnp.sum(response.admittance, axis=1), 0.0, atol=1e-17)
     np.testing.assert_allclose(jnp.sum(response.admittance, axis=2), 0.0, atol=1e-17)
+
+
+def test_native_transient_keeps_carriers_and_initial_displacement_consistent() -> None:
     device = _uniform_device(5)
     point = device.equilibrium()
     slope = 2e5
@@ -91,6 +94,11 @@ def test_semiconductor_analysis_scenario_1() -> None:
     np.testing.assert_allclose(
         p, jnp.broadcast_to(device.plan.intrinsic_density, p.shape), rtol=2e-7
     )
+
+
+def test_native_transfer_conserves_particles_and_rejects_reservoir_mass_creation_atomically() -> (
+    None
+):
     source = _triangle_result()
     device = _triangle_device(source)
     point = device.equilibrium()
@@ -126,6 +134,11 @@ def test_semiconductor_analysis_scenario_1() -> None:
         sc.semiconductor_reprepare(
             device, point, target, transition, source_result=transition.target
         )
+
+
+def test_depleted_pn_transient_resolves_screening_without_losing_terminal_charge() -> (
+    None
+):
     length, area, slope = 4e-6, 1e-12, 5e6
     device = sc.PreparedSemiconductorDevice(sc.pn_junction(21, length=length, area=area))
     equilibrium = device.equilibrium()
@@ -152,6 +165,9 @@ def test_semiconductor_analysis_scenario_1() -> None:
         0.0,
         atol=1e-18,
     )
+
+
+def test_depleted_junction_ac_and_implicit_response_match_biased_device_solves() -> None:
     device = sc.PreparedSemiconductorDevice(sc.pn_junction(21))
     volts = jnp.array([0.025, 0.0])
     point = device.solve(volts)
@@ -229,7 +245,7 @@ def test_implicit_bias_material_and_geometry_derivatives_match_ohms_law() -> Non
     np.testing.assert_allclose(sensitivity.derivatives, expected, rtol=2e-7, atol=1e-18)
 
 
-def test_semiconductor_analysis_scenario_2() -> None:
+def test_circuit_law_preserves_si_signs_and_carrier_storage_dynamics() -> None:
     device = _uniform_device()
     law = sc.SemiconductorCircuitLaw(device)
     voltage, slope = 0.003, 7e5
@@ -257,6 +273,9 @@ def test_semiconductor_analysis_scenario_2() -> None:
         atol=1e-20,
     )
     np.testing.assert_allclose(value.auxiliary_residual, 0.0, atol=1e-10)
+
+
+def test_failed_linear_solve_never_exposes_admittance_as_valid() -> None:
     device = _uniform_device(11)
     point = device.equilibrium()
     policy = LinearSolvePolicy(
@@ -271,6 +290,9 @@ def test_semiconductor_analysis_scenario_2() -> None:
     assert bool(
         jnp.all(result.evidence.residual_norm > result.evidence.residual_threshold)
     )
+
+
+def test_coupled_nanoampere_circuit_dc_and_rc_transient_are_physically_scaled() -> None:
     device = _uniform_device(3)
     plan, support = device.plan, device.plan.support
     conductance, capacitance = _conductance_capacitance(device)

@@ -11,7 +11,7 @@ import pytest
 from phydrax.signal import convolve
 
 
-def test_convolution_scenario_1() -> None:
+def test_convolution_matches_dense_valid_and_full_reference() -> None:
     for mode in ("full", "same", "valid"):
         for tap_count in (3, 4):
             values = np.linspace(-1.0, 1.0, 9)
@@ -30,6 +30,9 @@ def test_convolution_scenario_1() -> None:
 
             assert np.allclose(direct, expected, rtol=1e-12, atol=1e-12)
             assert np.allclose(transformed, expected, rtol=1e-12, atol=1e-12)
+
+
+def test_convolution_respects_nonconvolved_axes() -> None:
     values = jnp.arange(2 * 7 * 3, dtype="float64").reshape((2, 7, 3))
     taps = jnp.asarray((1.0 + 0.5j, -0.25j))
 
@@ -41,6 +44,9 @@ def test_convolution_scenario_1() -> None:
         output[1, :, 2],
         convolve(values[1, :, 2], taps, mode="same", method="direct"),
     )
+
+
+def test_convolution_rejects_incompatible_shape_and_mode() -> None:
     values = jnp.arange(8.0)
     taps = jnp.asarray((0.2, 0.5, -0.1))
     compiled = jax.jit(lambda x, h: convolve(x, h, mode="same", method="fft"))

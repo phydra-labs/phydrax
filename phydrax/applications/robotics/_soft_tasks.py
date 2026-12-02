@@ -1639,7 +1639,8 @@ class SmoothReducedRodTrajectoryPlan(StrictModule, NonTrainableState):
                 "A passive plant has no optimization control; use accepted_replay."
             )
         control_codec = self.control_codec
-        assert control_codec is not None
+        if control_codec is None:
+            raise RuntimeError("The controlled trajectory has no control codec.")
         transition = _ControlledPlantTransition(
             self.plant,
             self.state_codec,
@@ -1712,7 +1713,8 @@ class SmoothReducedRodTrajectoryPlan(StrictModule, NonTrainableState):
         step_count = self.time_grid.num_steps
         if self.controlled:
             control_codec = self.control_codec
-            assert control_codec is not None
+            if control_codec is None:
+                raise RuntimeError("The controlled trajectory has no control codec.")
             if command_vectors is None:
                 raise ValueError("Controlled plant replay requires command_vectors.")
             vectors = jnp.asarray(command_vectors)
@@ -1827,7 +1829,8 @@ class SmoothReducedRodTrajectoryPlan(StrictModule, NonTrainableState):
             control_bounds_valid = jnp.asarray(True)
         else:
             control_codec = self.control_codec
-            assert control_codec is not None
+            if control_codec is None:
+                raise RuntimeError("The controlled trajectory has no control codec.")
             lower, upper = control_bounds.materialize(
                 jnp.zeros((control_codec.size,), dtype=commands.dtype)
             )

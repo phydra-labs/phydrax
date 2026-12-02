@@ -43,9 +43,11 @@ from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ...linalg import (
     OperatorProperties,
+    prepare_local_block_factorization,
     prepare_sparse_factorization,
     PreparedSparseFactorization,
     refresh_sparse_factorization,
+    solve_local_blocks_detailed,
     SparseFactorizationPlan,
     SparseFactorizationPolicy,
 )
@@ -278,7 +280,9 @@ class PeriodicSimplexSpace(StrictModule, NonTrainableState):
         unknown = set(names) - set(self.block_names)
         if unknown:
             raise ValueError(f"Unknown block names {sorted(unknown)}.")
-        selected = np.asarray([name in names for name in self.block_names], dtype=bool)
+        selected = np.asarray(
+            [name in names for name in self.block_names], dtype=np.bool_
+        )
         return jnp.asarray(selected)[self.cell_blocks]
 
     def cell_coordinates(
@@ -314,15 +318,29 @@ class PeriodicSimplexSpace(StrictModule, NonTrainableState):
         return jnp.abs(jnp.linalg.det(vectors))
 
 
+def _signed_tetrahedron_volume(edges: Array, /) -> Array:
+    # The signed determinant, including its derivative at a collapsed cell,
+    # is an orientation observable independent of gradient solve admission.
+    return jnp.linalg.det(jnp.swapaxes(edges, -1, -2)) / 6.0
+
+
 def simplex_gradients(corners: Array, /) -> tuple[Array, Array]:
     """Signed volumes ``(cells,)`` and barycentric gradients ``(cells, 4, 3)``."""
-    edges = jnp.swapaxes(corners[:, 1:] - corners[:, :1], -1, -2)
-    determinant = jnp.linalg.det(edges)
-    inverse = jnp.linalg.inv(edges)
-    gradients = jnp.concatenate(
-        (-jnp.sum(inverse, axis=1, keepdims=True), inverse), axis=1
+    edges = corners[:, 1:] - corners[:, :1]
+    volumes = _signed_tetrahedron_volume(edges)
+    if edges.shape[0] == 0:
+        return volumes, jnp.empty_like(corners)
+    # Solve the affine interpolation constraints for all four shape gradients.
+    # Some highly anisotropic but invertible cells have useful gradients; no
+    # positive relative cutoff is implicit in this coordinate identity.
+    identity = jnp.eye(3, dtype=edges.dtype)
+    reference = jnp.concatenate((-jnp.ones((3, 1), dtype=edges.dtype), identity), axis=1)
+    factors = prepare_local_block_factorization(edges, relative_pivot_tolerance=0.0)
+    solved = solve_local_blocks_detailed(
+        factors, jnp.broadcast_to(reference, (edges.shape[0], 3, 4))
     )
-    return determinant / 6.0, gradients
+    gradients = jnp.swapaxes(solved.value, -2, -1)
+    return volumes, jnp.where(solved.failed_blocks[:, None, None], jnp.nan, gradients)
 
 
 @final
@@ -369,7 +387,7 @@ class PeriodicSimplexOperatorPattern(StrictModule, NonTrainableState):
         if width < 1:
             raise ValueError("components must be positive.")
         full = space.dof_count * width
-        pinned = np.zeros((full,), dtype=bool)
+        pinned = np.zeros((full,), dtype=np.bool_)
         gauge = np.asarray(space.gauge_dofs, dtype=np.int64)
         for component in range(width):
             pinned[gauge * width + component] = True

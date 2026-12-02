@@ -61,7 +61,7 @@ def _rest_state(ocean: Any) -> Any:
     return ocean.initial_state(velocity, temperature, salinity)
 
 
-def test_ocean_scenario_1() -> None:
+def test_linear_seawater_reference_density_compensation() -> None:
     reference = phx.applications.ocean.LinearSeawaterReference()
     temperature = jnp.asarray((11.0, 9.0))
     salinity = reference.reference_salinity + (
@@ -79,6 +79,9 @@ def test_ocean_scenario_1() -> None:
         ),
         1.0,
     )
+
+
+def test_scalar_cfl_uses_oriented_face_flux_not_canceling_average() -> None:
     ocean = _prepared_ocean()
     discretization = ocean.operators.discretization
     x_layout = discretization.face_layouts[0]
@@ -95,6 +98,9 @@ def test_ocean_scenario_1() -> None:
 
     assert jnp.isfinite(restriction.advective["temperature"])
     assert restriction.advective["temperature"] > 0.0
+
+
+def test_directional_scalar_diffusion_and_surface_flux_are_conservative() -> None:
     flux = phx.discretization.MACScalarBoundaryCondition("flux", 2.0e-6)
     ocean = _prepared_ocean(
         temperature_diffusivity=jnp.asarray((1.0e-4, 1.0e-4, 1.0e-5)),
@@ -148,7 +154,7 @@ def test_ocean_scenario_1() -> None:
     )
 
 
-def test_ocean_scenario_2() -> None:
+def test_mac_coriolis_is_weighted_power_neutral() -> None:
     ocean = _prepared_ocean(coriolis=0.5)
     discretization = ocean.operators.discretization
     x = jnp.arange(np.prod(discretization.face_layouts[0].shape)).reshape(
@@ -171,6 +177,9 @@ def test_ocean_scenario_2() -> None:
         <= evidence.coriolis_work_scale * 0 + 1e-12
     )
     np.testing.assert_allclose(evidence.surface_stress_power, 0.0)
+
+
+def test_ocean_stage_and_wave_restrictions_are_finite() -> None:
     ocean = _prepared_ocean(coriolis=0.25)
     state = _rest_state(ocean)
 
@@ -182,6 +191,9 @@ def test_ocean_scenario_2() -> None:
     assert restriction.ocean_forcing > 0.0
     assert jnp.isinf(restriction.stratification)
     np.testing.assert_allclose(stage.buoyancy.normalized_exchange_defect, 0.0)
+
+
+def test_dynamic_surface_scalar_flux_uses_stage_time_and_args() -> None:
     condition = phx.discretization.MACScalarBoundaryCondition(
         "flux",
         lambda time, coordinates, args: args * time * jnp.ones(coordinates.shape[:-1]),
@@ -241,7 +253,7 @@ def jax_tree_leaves(value: Any) -> Any:
     return jax.tree.leaves(value)
 
 
-def test_ocean_scenario_3() -> None:
+def test_surface_stress_is_tangential_and_top_layer_owned() -> None:
     ocean = _prepared_ocean(surface_stress=(2.0, 0.0, 0.0))
     discretization = ocean.operators.discretization
     velocity = (
@@ -259,6 +271,9 @@ def test_ocean_scenario_3() -> None:
     np.testing.assert_allclose(below, 0.0)
     np.testing.assert_allclose(evidence.surface_stress_force[2], 0.0)
     assert evidence.surface_stress_power > 0.0
+
+
+def test_coupled_stage_propagates_dynamic_boundary_data() -> None:
     grid = phx.discretization.TensorGridPlan(
         (
             phx.discretization.UniformCellAxisSpec(3, periodic=True),

@@ -127,7 +127,7 @@ def _ale_context(
     )
 
 
-def test_finite_volume_physical_boundaries_scenario_1() -> None:
+def test_slip_and_no_slip_walls_apply_distinct_velocity_parity() -> None:
     system = _system()
     interior = system.primitive_to_conserved(jnp.asarray([[1.0, 0.3, 1.0]]))
     coordinates = jnp.asarray([[0.0]])
@@ -149,6 +149,9 @@ def test_finite_volume_physical_boundaries_scenario_1() -> None:
 
     np.testing.assert_allclose(system.conserved_to_primitive(slip)[..., 1], -0.3)
     np.testing.assert_allclose(system.conserved_to_primitive(no_slip)[..., 1], -0.1)
+
+
+def test_isothermal_wall_places_target_temperature_at_face_average() -> None:
     system = _system()
     primitive = jnp.asarray([[1.0, 0.2, 2.0]])
     interior = system.primitive_to_conserved(primitive)
@@ -167,6 +170,9 @@ def test_finite_volume_physical_boundaries_scenario_1() -> None:
     face_temperature = 0.5 * (system.temperature(interior) + system.temperature(exterior))
     np.testing.assert_allclose(face_temperature, 1.5, rtol=1e-12)
     np.testing.assert_allclose(system.conserved_to_primitive(exterior)[..., 1], -0.2)
+
+
+def test_prepared_periodic_halo_wraps_declared_reconstruction_depth() -> None:
     grid = _grid(12, periodic=True)
     discretization = phx.discretization.FiniteVolumePlan(grid).prepare()
     reconstruction = phx.discretization.HighResolutionReconstructionPlan("weno_z")
@@ -271,7 +277,7 @@ def test_characteristic_boundaries_are_axis_independent_for_oblique_normals() ->
     assert jnp.all(system.admissible(first))
 
 
-def test_finite_volume_physical_boundaries_scenario_2() -> None:
+def test_halo_plan_rejects_insufficient_local_extent() -> None:
     grid = _grid(4, periodic=True)
     discretization = phx.discretization.FiniteVolumePlan(grid).prepare()
     with pytest.raises(ValueError, match="halo depth"):
@@ -280,6 +286,9 @@ def test_finite_volume_physical_boundaries_scenario_2() -> None:
             phx.discretization.HighResolutionReconstructionPlan("weno_z"),
             phx.discretization.FiniteVolumeBoundarySet.periodic(("x",)),
         )
+
+
+def test_viscous_flux_consumes_isothermal_wall_ghost_temperature() -> None:
     grid = _grid(12)
     system = _system()
     discretization = phx.discretization.FiniteVolumePlan(
@@ -308,6 +317,9 @@ def test_finite_volume_physical_boundaries_scenario_2() -> None:
 
     assert flux[0, -1] < 0.0
     assert flux[-1, -1] > 0.0
+
+
+def test_materialized_halo_contains_mirrored_coordinates_and_layer_states() -> None:
     grid = _grid(8)
     system = _system()
     discretization = phx.discretization.FiniteVolumePlan(
@@ -505,7 +517,7 @@ def test_moving_contracts() -> None:
     assert context.motion_plan_id == identity["motion_plan_id"]
 
 
-def test_finite_volume_physical_boundaries_scenario_3() -> None:
+def test_static_slip_wall_rejects_nonzero_conforming_grid_motion() -> None:
     system = phx.equations.EulerSystem(2)
     interior = system.primitive_to_conserved(jnp.asarray([[1.0, 0.2, 0.0, 1.0]]))
     context = _ale_context(_moving_wall(), [0.2, 0.0], [1.0, 0.0])
@@ -521,6 +533,9 @@ def test_finite_volume_physical_boundaries_scenario_3() -> None:
             0,
         )
         jax.block_until_ready(exterior)
+
+
+def test_static_slip_wall_accepts_oblique_ale_normal() -> None:
     system = phx.equations.EulerSystem(2)
     interior = system.primitive_to_conserved(jnp.asarray([[1.0, 0.7, -0.2, 1.1]]))
     normal = jnp.asarray([0.6, 0.8])
@@ -539,6 +554,9 @@ def test_finite_volume_physical_boundaries_scenario_3() -> None:
     )
 
     np.testing.assert_allclose(exterior, expected, rtol=1e-12, atol=1e-12)
+
+
+def test_conforming_translating_wall_has_zero_relative_mass_flux_and_wall_work() -> None:
     system = phx.equations.EulerSystem(2)
     pressure = 1.6
     wall_velocity = jnp.asarray([-0.4, 0.25])
@@ -571,6 +589,9 @@ def test_finite_volume_physical_boundaries_scenario_3() -> None:
         rtol=1e-12,
     )
     assert ale_flux[..., -1].item() > 0.0
+
+
+def test_ale_boundary_context_rejects_nonfinite_and_mismatched_geometry() -> None:
     boundary = _moving_wall()
     with pytest.raises(ValueError, match="same non-scalar shape"):
         phx.discretization.ALEBoundaryContext(
@@ -600,32 +621,40 @@ def test_finite_volume_physical_boundaries_scenario_3() -> None:
             relative_tolerance=boundary.relative_tolerance,
         )
         jax.block_until_ready(context.face_point)
-    for field, stale_value in (
+
+
+@pytest.mark.parametrize(
+    ("field", "stale_value"),
+    (
         ("topology_epoch_id", "topology-epoch:stale"),
         ("geometry_layout_id", "geometry-layout:stale"),
         ("geometry_version", jnp.asarray(12, dtype=jnp.int32)),
         ("face_block_id", "face-block:stale"),
         ("motion_plan_id", "motion-plan:stale"),
-    ):
-        identity = _ale_identity_kwargs()
-        context = _ale_context(
-            _moving_wall(),
-            [0.0, 0.0],
-            [1.0, 0.0],
-            identity=identity,
-        )
-        consumer_identity = dict(identity)
-        consumer_identity[field] = stale_value
+    ),
+)
+def test_ale_context_rejects_stale_consumer_stage_identity(
+    field: Any, stale_value: Any
+) -> None:
+    identity = _ale_identity_kwargs()
+    context = _ale_context(
+        _moving_wall(),
+        [0.0, 0.0],
+        [1.0, 0.0],
+        identity=identity,
+    )
+    consumer_identity = dict(identity)
+    consumer_identity[field] = stale_value
 
-        with pytest.raises(
-            (ValueError, eqx.EquinoxRuntimeError),
-            match=field,
-        ):
-            consumed = context.validate_consumer_identity(
-                jnp.ones((1, 4)),
-                **consumer_identity,
-            )
-            jax.block_until_ready(consumed)
+    with pytest.raises(
+        (ValueError, eqx.EquinoxRuntimeError),
+        match=field,
+    ):
+        consumed = context.validate_consumer_identity(
+            jnp.ones((1, 4)),
+            **consumer_identity,
+        )
+        jax.block_until_ready(consumed)
 
 
 def test_ale_context_consumer_version_check_is_jittable() -> None:
@@ -659,7 +688,7 @@ def test_ale_context_consumer_version_check_is_jittable() -> None:
         jax.block_until_ready(consume(jnp.asarray(24, dtype=jnp.int32)))
 
 
-def test_finite_volume_physical_boundaries_scenario_4() -> None:
+def test_axis_based_reflective_ale_boundary_rejects_oblique_normal() -> None:
     system = phx.equations.EulerSystem(2)
     interior = system.primitive_to_conserved(jnp.asarray([[1.0, 0.2, -0.1, 1.0]]))
     context = _ale_context(_moving_wall(), [0.0, 0.0], [0.6, 0.8])
@@ -670,38 +699,49 @@ def test_finite_volume_physical_boundaries_scenario_4() -> None:
     ):
         exterior = boundary.ale_exterior_state(system, interior, context, 0)
         jax.block_until_ready(exterior)
-    for kind in (
+
+
+@pytest.mark.parametrize(
+    "kind",
+    (
         "reflective",
         "characteristic-inflow",
         "characteristic-outflow",
         "far-field",
-    ):
-        system = phx.equations.EulerSystem(2)
-        interior = system.primitive_to_conserved(jnp.asarray([[1.0, 0.2, -0.1, 1.0]]))
-        normal = jnp.asarray([0.0, -1.0])
-        context = _ale_context(_moving_wall(), [0.0, 0.0], normal)
-        boundary = _axis_based_ale_boundary(kind)
+    ),
+)
+def test_axis_aligned_ale_boundary_dispatch_matches_static_parity(kind: Any) -> None:
+    system = phx.equations.EulerSystem(2)
+    interior = system.primitive_to_conserved(jnp.asarray([[1.0, 0.2, -0.1, 1.0]]))
+    normal = jnp.asarray([0.0, -1.0])
+    context = _ale_context(_moving_wall(), [0.0, 0.0], normal)
+    boundary = _axis_based_ale_boundary(kind)
 
-        exterior = boundary.ale_exterior_state(system, interior, context, 1)
-        expected = boundary.exterior_state(
-            system,
-            context.time,
-            interior,
-            context.face_point,
-            context.outward_normal,
-            1,
-            context.args,
-        )
+    exterior = boundary.ale_exterior_state(system, interior, context, 1)
+    expected = boundary.exterior_state(
+        system,
+        context.time,
+        interior,
+        context.face_point,
+        context.outward_normal,
+        1,
+        context.args,
+    )
 
-        np.testing.assert_allclose(exterior, expected, rtol=1e-12, atol=1e-12)
-    for kind in ("characteristic-inflow", "characteristic-outflow", "far-field"):
-        system = phx.equations.EulerSystem(2)
-        interior = system.primitive_to_conserved(jnp.asarray([[1.0, 0.2, -0.1, 1.0]]))
-        context = _ale_context(_moving_wall(), [0.0, 0.0], [0.6, 0.8])
-        boundary = _axis_based_ale_boundary(kind)
-        exterior = boundary.ale_exterior_state(system, interior, context, 0)
-        assert jnp.all(jnp.isfinite(exterior))
-        assert jnp.all(system.admissible(exterior))
+    np.testing.assert_allclose(exterior, expected, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "kind", ("characteristic-inflow", "characteristic-outflow", "far-field")
+)
+def test_characteristic_ale_boundaries_accept_oblique_normals(kind: Any) -> None:
+    system = phx.equations.EulerSystem(2)
+    interior = system.primitive_to_conserved(jnp.asarray([[1.0, 0.2, -0.1, 1.0]]))
+    context = _ale_context(_moving_wall(), [0.0, 0.0], [0.6, 0.8])
+    boundary = _axis_based_ale_boundary(kind)
+    exterior = boundary.ale_exterior_state(system, interior, context, 0)
+    assert jnp.all(jnp.isfinite(exterior))
+    assert jnp.all(system.admissible(exterior))
 
 
 def test_moving_slip_wall_is_jittable_and_differentiable_in_wall_speed() -> None:

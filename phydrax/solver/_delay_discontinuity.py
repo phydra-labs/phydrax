@@ -210,7 +210,10 @@ class StateDependentDiscontinuityTracker(StrictModule):
         isolation_steps = []
         for delay in delays:
             if not delay.monotone_argument:
-                assert delay.root_isolation_step is not None
+                if delay.root_isolation_step is None:
+                    raise ValueError(
+                        "Nonmonotone delayed arguments require root_isolation_step."
+                    )
                 isolation_steps.append(delay.root_isolation_step)
         self.maximum_isolation_step = (
             jnp.min(jnp.stack(isolation_steps))

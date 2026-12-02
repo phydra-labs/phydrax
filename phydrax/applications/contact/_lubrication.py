@@ -310,9 +310,8 @@ class ReynoldsFilmPlan(StrictModule, NonTrainableState):
             determinant = float(np.linalg.det(gram))
             if not np.isfinite(determinant) or determinant <= 0.0:
                 raise ValueError("Reynolds film contains a degenerate triangle.")
-            inverse = np.linalg.inv(gram)
             reduced_gradients = np.stack((first, second), axis=0)
-            physical = inverse @ reduced_gradients
+            physical = np.linalg.solve(gram, reduced_gradients)
             gradients[cell_index, 1:] = physical
             gradients[cell_index, 0] = -np.sum(physical, axis=0)
             areas[cell_index] = 0.5 * np.sqrt(determinant)

@@ -17,6 +17,8 @@ import phydrax.ein as ein
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
+from ..._validation import finite_real_scalar
+from ...sparse import EdgeRelation, RelationExecutionPlan, RelationExecutionState
 from ...typing import checked
 from ._moving_conservation import MovingTraceRoute
 
@@ -88,11 +90,44 @@ class SlidingMortarPlan(StrictModule, NonTrainableState):
         return tuple(contributions)
 
 
+def _cut_cell_routes(
+    volumes: np.ndarray, targets: np.ndarray, cutoff: float, /
+) -> RelationExecutionState | None:
+    small = (volumes > 0.0) & (volumes < cutoff)
+    if not np.any(small):
+        return None
+    if np.any(targets[small] < 0) or np.any(targets[small] >= volumes.size):
+        raise ValueError("Every small cut cell requires a valid merge target.")
+    identity = np.arange(volumes.size, dtype=np.int32)
+    terminal = np.where(small, -1, identity)
+    for source in np.flatnonzero(small):
+        cell = source
+        chain = []
+        while terminal[cell] == -1:
+            terminal[cell] = -2
+            chain.append(cell)
+            cell = targets[cell]
+        if terminal[cell] == -2:
+            raise ValueError("Small cut-cell merge targets contain a cycle.")
+        if volumes[terminal[cell]] == 0.0:
+            raise ValueError("Small cut cells must merge into an active terminal cell.")
+        terminal[chain] = terminal[cell]
+    relation = EdgeRelation(
+        identity, terminal, source_size=volumes.size, target_size=volumes.size
+    )
+    # Every retained target contributes its original content first. All incoming
+    # source rows follow in canonical cell order, even for indirect paths.
+    ordered = np.where(small, identity.astype(np.int64) + volumes.size, identity)
+    return RelationExecutionPlan().prepare(relation, stable_route_ids=ordered)
+
+
 class CutCellConservationPlan(StrictModule, NonTrainableState):
     volume_fractions: Array
     face_apertures: Array
     merge_targets: Array
     active: Array
+    execution: RelationExecutionState | None
+    minimum_volume_fraction: float = eqx.field(static=True)
     plan_id: str = eqx.field(static=True)
 
     def __init__(
@@ -104,21 +139,38 @@ class CutCellConservationPlan(StrictModule, NonTrainableState):
         *,
         minimum_volume_fraction: float = 0.05,
     ) -> None:
+        cutoff = finite_real_scalar(minimum_volume_fraction, "minimum_volume_fraction")
+        if not 0.0 <= cutoff <= 1.0:
+            raise ValueError("minimum_volume_fraction must lie in [0, 1].")
         volumes = jnp.asarray(volume_fractions)
         apertures = jnp.asarray(face_apertures)
-        targets = jnp.asarray(merge_targets, dtype=jnp.int32)
+        fractions = np.asarray(volumes)
+        face_values = np.asarray(apertures)
+        original = np.asarray(merge_targets)
+        if not np.issubdtype(original.dtype, np.integer):
+            raise TypeError("Cut-cell merge targets must be integers.")
         if (
-            volumes.ndim != 1
-            or apertures.ndim != 2
-            or apertures.shape[0] != volumes.shape[0]
-            or targets.shape != volumes.shape
-            or bool(jnp.any((volumes < 0.0) | (volumes > 1.0)))
-            or bool(jnp.any((apertures < 0.0) | (apertures > 1.0)))
+            fractions.ndim != 1
+            or face_values.ndim != 2
+            or face_values.shape[0] != fractions.size
+            or original.shape != fractions.shape
+            or not np.all(
+                np.isfinite(fractions) & (fractions >= 0.0) & (fractions <= 1.0)
+            )
+            or not np.all(
+                np.isfinite(face_values) & (face_values >= 0.0) & (face_values <= 1.0)
+            )
         ):
             raise ValueError("Cut-cell fractions, apertures, or merge targets invalid.")
-        small = (volumes > 0.0) & (volumes < float(minimum_volume_fraction))
-        if bool(jnp.any(small & ((targets < 0) | (targets >= volumes.size)))):
-            raise ValueError("Every small cut cell requires a valid merge target.")
+        if np.any(original < np.iinfo(np.int32).min) or np.any(
+            original > np.iinfo(np.int32).max
+        ):
+            raise ValueError("Cut-cell merge targets must fit int32 coordinates.")
+        source_targets = original.astype(np.int32, copy=False)
+        execution = _cut_cell_routes(fractions, source_targets, cutoff)
+        targets = jnp.asarray(source_targets)
+        self.minimum_volume_fraction = cutoff
+        self.execution = execution
         self.volume_fractions = volumes
         self.face_apertures = apertures
         self.merge_targets = targets
@@ -129,22 +181,22 @@ class CutCellConservationPlan(StrictModule, NonTrainableState):
                 "volumes": array_tree_fingerprint(np.asarray(volumes)),
                 "apertures": array_tree_fingerprint(np.asarray(apertures)),
                 "targets": array_tree_fingerprint(np.asarray(targets)),
+                "minimum_volume_fraction": cutoff,
             }
         )
 
     def merge_small_cell_contents(self, contents: ArrayLike, /) -> Array:
         values = jnp.asarray(contents)
-        if values.shape[0] != self.volume_fractions.shape[0]:
+        if values.ndim == 0 or values.shape[0] != self.volume_fractions.size:
             raise ValueError("Cut-cell contents changed cell count.")
-        result = values
-        for cell in range(self.volume_fractions.shape[0]):
-            small = (self.volume_fractions[cell] > 0.0) & (
-                self.volume_fractions[cell] < 0.05
+        if self.execution is None:
+            return eqx.error_if(
+                values, ~jnp.all(jnp.isfinite(values)), "Nonfinite cut-cell contents."
             )
-            target = jnp.maximum(self.merge_targets[cell], 0)
-            result = result.at[target].add(jnp.where(small, result[cell], 0.0))
-            result = result.at[cell].set(jnp.where(small, 0.0, result[cell]))
-        return result
+        merged, evidence = self.execution.reduce(values, accumulation="deterministic")
+        return eqx.error_if(
+            merged, ~evidence.successful, "Conservative cut-cell reduction failed."
+        )
 
 
 class OversetConnectivity(StrictModule, NonTrainableState):

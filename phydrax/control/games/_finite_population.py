@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from enum import IntEnum
 from math import isfinite
-from typing import Any, Literal, TypeAlias
+from typing import Any, Literal, NamedTuple, TypeAlias
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -576,6 +576,136 @@ def _compatible_laws(left: EmpiricalMeanField, right: EmpiricalMeanField, /) -> 
     )
 
 
+class _FiniteDeviationCertification(NamedTuple):
+    best_values: Array
+    raw_improvements: Array
+    exploitabilities: Array
+    numerical_errors: Array
+    statistical_errors: Array
+    upper_bounds: Array
+    response_valid: Array
+    bound_available: Array
+    cluster_counts: Array
+    deviation_policy_ids: tuple[str | None, ...]
+    missing: bool
+    failed: bool
+
+
+def _certify_finite_population_deviations(
+    problem: FinitePopulationGameProblem,
+    plan: FinitePopulationContinuationPlan,
+    joint: FinitePopulationJointPolicyEvaluation,
+    profile_values: Array,
+    args: Any,
+    /,
+) -> _FiniteDeviationCertification:
+    size = problem.population_size
+    best_values = jnp.full((size,), jnp.nan, dtype=profile_values.dtype)
+    raw_improvements = jnp.full((size,), jnp.nan, dtype=profile_values.dtype)
+    exploitabilities = jnp.full((size,), jnp.nan, dtype=profile_values.dtype)
+    numerical_errors = jnp.full((size,), jnp.nan, dtype=profile_values.dtype)
+    statistical_errors = jnp.full((size,), jnp.nan, dtype=profile_values.dtype)
+    upper_bounds = jnp.full((size,), jnp.nan, dtype=profile_values.dtype)
+    response_valid = jnp.zeros((size,), dtype=jnp.bool_)
+    bound_available = jnp.zeros((size,), dtype=jnp.bool_)
+    cluster_counts = jnp.zeros((size,), dtype=jnp.int32)
+    deviation_policy_ids: list[str | None] = [None] * size
+    missing = False
+    failed = False
+    for player, callback in enumerate(problem.best_response_callbacks):
+        if callback is None:
+            missing = True
+            continue
+        evidence = callback(joint, args)
+        if evidence is None:
+            missing = True
+            continue
+        if not isinstance(evidence, FinitePopulationBestResponseEvidence):
+            failed = True
+            continue
+        identity_valid = (
+            evidence.player_index == player
+            and evidence.best_response_id == problem.best_response_ids[player]
+            and evidence.feasible_deviation_id == problem.feasible_deviation_ids[player]
+        )
+        response_is_valid = (
+            bool(evidence.valid)
+            and bool(evidence.certified)
+            and identity_valid
+            and bool(jnp.isfinite(evidence.best_response_value))
+        )
+        response_valid = response_valid.at[player].set(response_is_valid)
+        cluster_counts = cluster_counts.at[player].set(evidence.independent_cluster_count)
+        deviation_policy_ids[player] = evidence.deviation_policy_id
+        if not response_is_valid:
+            failed = True
+            continue
+        numerical_available = bool(jnp.isfinite(evidence.numerical_error_bound))
+        statistical_available = (
+            bool(jnp.isfinite(evidence.statistical_error_bound))
+            and evidence.coverage_method == plan.coverage_method
+            and evidence.confidence >= plan.confidence
+            and int(evidence.independent_cluster_count) >= plan.minimum_clusters
+            and evidence.simultaneous
+            and (plan.coverage_method != "exact" or joint.statistically_exact)
+            and plan.coverage_method != "none"
+        )
+        available = numerical_available and statistical_available
+        raw = profile_values[player] - evidence.best_response_value
+        exploitability = jnp.maximum(raw, 0.0)
+        upper = (
+            exploitability
+            + evidence.numerical_error_bound
+            + evidence.statistical_error_bound
+        )
+        best_values = best_values.at[player].set(evidence.best_response_value)
+        raw_improvements = raw_improvements.at[player].set(raw)
+        exploitabilities = exploitabilities.at[player].set(exploitability)
+        numerical_errors = numerical_errors.at[player].set(evidence.numerical_error_bound)
+        statistical_errors = statistical_errors.at[player].set(
+            evidence.statistical_error_bound
+        )
+        bound_available = bound_available.at[player].set(available)
+        upper_bounds = upper_bounds.at[player].set(
+            jnp.where(available, upper, jnp.asarray(jnp.nan, dtype=upper.dtype))
+        )
+    return _FiniteDeviationCertification(
+        best_values,
+        raw_improvements,
+        exploitabilities,
+        numerical_errors,
+        statistical_errors,
+        upper_bounds,
+        response_valid,
+        bound_available,
+        cluster_counts,
+        tuple(deviation_policy_ids),
+        missing,
+        failed,
+    )
+
+
+def _continuation_law_evidence(
+    problem: FinitePopulationGameProblem,
+    joint: FinitePopulationJointPolicyEvaluation,
+    mfg_law: EmpiricalMeanField,
+    args: Any,
+    /,
+) -> tuple[EmpiricalMeanField | None, bool]:
+    finite_candidate = problem.finite_law_builder(joint, args)
+    finite_law = (
+        finite_candidate if isinstance(finite_candidate, EmpiricalMeanField) else None
+    )
+    finite_law_valid = (
+        finite_law is not None
+        and _compatible_laws(finite_law, mfg_law)
+        and finite_law.mean_field_id != mfg_law.mean_field_id
+        and finite_law.source_path_id is not None
+        and finite_law.source_path_id != mfg_law.source_path_id
+    )
+    return finite_law, finite_law_valid
+
+
 def evaluate_finite_population_continuation(
     problem: FinitePopulationGameProblem,
     plan: FinitePopulationContinuationPlan,
@@ -649,19 +779,11 @@ def evaluate_finite_population_continuation(
             deviation_policy_ids=(None,) * size,
         )
 
-    finite_candidate = problem.finite_law_builder(joint, args)
-    finite_law = (
-        finite_candidate if isinstance(finite_candidate, EmpiricalMeanField) else None
-    )
     mfg_law = problem.fixed_point_result.flow
-    finite_law_valid = (
-        finite_law is not None
-        and _compatible_laws(finite_law, mfg_law)
-        and finite_law.mean_field_id != mfg_law.mean_field_id
-        and finite_law.source_path_id is not None
-        and finite_law.source_path_id != mfg_law.source_path_id
+    finite_law, finite_law_valid = _continuation_law_evidence(
+        problem, joint, mfg_law, args
     )
-    if not finite_law_valid:
+    if finite_law is None or not finite_law_valid:
         return _make_result(
             problem,
             plan,
@@ -691,78 +813,12 @@ def evaluate_finite_population_continuation(
         )
 
     profile_values = jnp.mean(_cluster_means(joint), axis=1)
-    best_values = jnp.full((size,), jnp.nan, dtype=profile_values.dtype)
-    raw_improvements = jnp.full((size,), jnp.nan, dtype=profile_values.dtype)
-    exploitabilities = jnp.full((size,), jnp.nan, dtype=profile_values.dtype)
-    numerical_errors = jnp.full((size,), jnp.nan, dtype=profile_values.dtype)
-    statistical_errors = jnp.full((size,), jnp.nan, dtype=profile_values.dtype)
-    upper_bounds = jnp.full((size,), jnp.nan, dtype=profile_values.dtype)
-    response_valid = jnp.zeros((size,), dtype=jnp.bool_)
-    bound_available = jnp.zeros((size,), dtype=jnp.bool_)
-    cluster_counts = jnp.zeros((size,), dtype=jnp.int32)
-    deviation_policy_ids: list[str | None] = [None] * size
-    missing = False
-    failed = False
-    for player, callback in enumerate(problem.best_response_callbacks):
-        if callback is None:
-            missing = True
-            continue
-        evidence = callback(joint, args)
-        if evidence is None:
-            missing = True
-            continue
-        if not isinstance(evidence, FinitePopulationBestResponseEvidence):
-            failed = True
-            continue
-        identity_valid = (
-            evidence.player_index == player
-            and evidence.best_response_id == problem.best_response_ids[player]
-            and evidence.feasible_deviation_id == problem.feasible_deviation_ids[player]
-        )
-        response_is_valid = (
-            bool(evidence.valid)
-            and bool(evidence.certified)
-            and identity_valid
-            and bool(jnp.isfinite(evidence.best_response_value))
-        )
-        response_valid = response_valid.at[player].set(response_is_valid)
-        cluster_counts = cluster_counts.at[player].set(evidence.independent_cluster_count)
-        deviation_policy_ids[player] = evidence.deviation_policy_id
-        if not response_is_valid:
-            failed = True
-            continue
-        numerical_available = bool(jnp.isfinite(evidence.numerical_error_bound))
-        statistical_available = (
-            bool(jnp.isfinite(evidence.statistical_error_bound))
-            and evidence.coverage_method == plan.coverage_method
-            and evidence.confidence >= plan.confidence
-            and int(evidence.independent_cluster_count) >= plan.minimum_clusters
-            and evidence.simultaneous
-            and (plan.coverage_method != "exact" or joint.statistically_exact)
-            and plan.coverage_method != "none"
-        )
-        available = numerical_available and statistical_available
-        raw = profile_values[player] - evidence.best_response_value
-        exploitability = jnp.maximum(raw, 0.0)
-        upper = (
-            exploitability
-            + evidence.numerical_error_bound
-            + evidence.statistical_error_bound
-        )
-        best_values = best_values.at[player].set(evidence.best_response_value)
-        raw_improvements = raw_improvements.at[player].set(raw)
-        exploitabilities = exploitabilities.at[player].set(exploitability)
-        numerical_errors = numerical_errors.at[player].set(evidence.numerical_error_bound)
-        statistical_errors = statistical_errors.at[player].set(
-            evidence.statistical_error_bound
-        )
-        bound_available = bound_available.at[player].set(available)
-        upper_bounds = upper_bounds.at[player].set(
-            jnp.where(available, upper, jnp.asarray(jnp.nan, dtype=upper.dtype))
-        )
+    deviations = _certify_finite_population_deviations(
+        problem, plan, joint, profile_values, args
+    )
 
-    all_responses = bool(jnp.all(response_valid))
-    all_bounds = all_responses and bool(jnp.all(bound_available))
+    all_responses = bool(jnp.all(deviations.response_valid))
+    all_bounds = all_responses and bool(jnp.all(deviations.bound_available))
     law_value = jnp.asarray(jnp.nan, dtype=profile_values.dtype)
     law_distance_valid = False
     candidate_distance = jnp.asarray(
@@ -777,14 +833,14 @@ def evaluate_finite_population_continuation(
         law_distance_valid = True
     law_matches = law_distance_valid and float(law_value) <= plan.law_tolerance
     epsilon_upper = (
-        jnp.max(upper_bounds)
+        jnp.max(deviations.upper_bounds)
         if all_bounds
         else jnp.asarray(jnp.nan, dtype=profile_values.dtype)
     )
     epsilon_satisfied = all_bounds and float(epsilon_upper) <= plan.epsilon
-    if missing:
+    if deviations.missing:
         status = FinitePopulationContinuationStatus.MISSING_BEST_RESPONSE
-    elif failed or not all_responses:
+    elif deviations.failed or not all_responses:
         status = FinitePopulationContinuationStatus.FAILED_BEST_RESPONSE
     elif not all_bounds:
         status = FinitePopulationContinuationStatus.INCOMPLETE_BOUNDS
@@ -802,16 +858,16 @@ def evaluate_finite_population_continuation(
         joint=joint,
         finite_law=finite_law,
         profile_values=profile_values,
-        best_response_values=best_values,
-        raw_improvements=raw_improvements,
-        exploitabilities=exploitabilities,
-        numerical_errors=numerical_errors,
-        statistical_errors=statistical_errors,
-        upper_bounds=upper_bounds,
+        best_response_values=deviations.best_values,
+        raw_improvements=deviations.raw_improvements,
+        exploitabilities=deviations.exploitabilities,
+        numerical_errors=deviations.numerical_errors,
+        statistical_errors=deviations.statistical_errors,
+        upper_bounds=deviations.upper_bounds,
         epsilon_upper=epsilon_upper,
-        response_valid=response_valid,
-        bound_available=bound_available,
-        cluster_counts=cluster_counts,
+        response_valid=deviations.response_valid,
+        bound_available=deviations.bound_available,
+        cluster_counts=deviations.cluster_counts,
         law_distance=law_value,
         mfg_valid=True,
         joint_valid=True,
@@ -821,7 +877,7 @@ def evaluate_finite_population_continuation(
         law_matches=law_matches,
         epsilon_satisfied=epsilon_satisfied,
         status=status,
-        deviation_policy_ids=tuple(deviation_policy_ids),
+        deviation_policy_ids=deviations.deviation_policy_ids,
     )
 
 

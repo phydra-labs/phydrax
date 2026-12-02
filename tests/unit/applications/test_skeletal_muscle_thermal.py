@@ -35,7 +35,7 @@ def _double_precision() -> Any:
         yield
 
 
-def test_skeletal_muscle_thermal_scenario_1() -> None:
+def test_skeletal_muscle_thermal_propose_commit_preserves_energy_balance() -> None:
     prepared = manufactured_case(heterogeneous=True)
     initial = prepared.initial_state()
     source = manufactured_source(prepared, initial)
@@ -67,6 +67,7 @@ def test_skeletal_muscle_thermal_scenario_1() -> None:
         candidate.commit(
             initial, prepared=prepared, source_state_id="another-source-state"
         )
+
     changed = eqx.tree_at(
         lambda x: x.plan.parameters.capacity_J_per_m3_K,
         prepared,
@@ -92,6 +93,9 @@ def test_skeletal_muscle_thermal_scenario_1() -> None:
         ),
         initial,
     )
+
+
+def test_skeletal_muscle_thermal_insulated_and_perfused_boundaries_close_budget() -> None:
     initial = np.asarray([301.0, 302.0, 303.0, 304.0, 305.0, 306.0, 307.0, 308.0])
     insulated = manufactured_case(initial=initial)
     state = insulated.initial_state()
@@ -130,7 +134,9 @@ def test_skeletal_muscle_thermal_scenario_1() -> None:
         np.testing.assert_allclose(outgoing, -0.2, atol=1e-9)
 
 
-def test_skeletal_muscle_thermal_scenario_2() -> None:
+def test_sparse_source_projection_and_uchida_heat_corrections_are_not_double_counted() -> (
+    None
+):
     model = UchidaUmberger2010Plan(
         UchidaUmberger2010Parameters(
             # ty: ignore[invalid-argument-type]
@@ -219,6 +225,9 @@ def test_skeletal_muscle_thermal_scenario_2() -> None:
     )
     np.testing.assert_allclose(floor.category_power_W[3], [0.5, 1.0])
     np.testing.assert_allclose(floor.retained_power_W, [0.5, 1.0])
+
+
+def test_scalar_field_rejects_invalid_parameters_and_boundary_partition() -> None:
     prepared = manufactured_case()
     # ty: ignore[invalid-argument-type]
     invalid = Pennes1948Parameters([0.0], [8.0], [0.0], [4.0], [300.0])

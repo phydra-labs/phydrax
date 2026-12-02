@@ -20,6 +20,11 @@ from phydrax.applications.cosmology._mixed_matter import (
     WaveParticleGasCosmologyResult,
     WaveParticleGasCosmologyState,
 )
+from phydrax.applications.cosmology._particle_mesh import (
+    CosmologicalParticleMeshPlan,
+    CosmologicalParticleMeshResult,
+)
+from phydrax.applications.cosmology._particles import CosmologicalKDKPlan
 from phydrax.applications.cosmology._production_profiles import (
     PeriodicWaveProductionMethod,
     RareSIDMProductionMethod,
@@ -38,7 +43,12 @@ from phydrax.applications.cosmology._simulation_products import (
     WaveSimulationSnapshot,
     WaveSnapshotEvidence,
 )
+from phydrax.applications.cosmology._wave_dark_matter import (
+    PreparedPeriodicWaveDarkMatter,
+    WaveDarkMatterResult,
+)
 from phydrax.artifacts import ScientificArtifactEnvelope
+from phydrax.discretization.particle._core import ParticleDiscretization
 from phydrax.qualification import (
     CampaignRole,
     ReferenceArtifactManifest,
@@ -124,7 +134,7 @@ _CLAIM_FACTORIES = (
 )
 
 
-def test_dark_matter_production_scenario_1() -> None:
+def test_dark_matter_qualification_declares_owned_claim_metrics() -> None:
     for name, factory in _CLAIM_FACTORIES:
         metric_ids = qualification.dark_matter_claim_metric_ids(name)
         criteria = qualification.dark_matter_claim_criteria(
@@ -156,6 +166,9 @@ def test_dark_matter_production_scenario_1() -> None:
         assert set(value.metric_id for value in claim.criteria) == set(metric_ids)
         assert "changed-physics-or-support-identity" in claim.invalidation_triggers
         assert "missing-or-inadmissible-source-rights" in claim.invalidation_triggers
+
+
+def test_periodic_wave_production_prepares_and_advances_bound_run() -> None:
     prepared, state = _wave_case()
     method = PeriodicWaveProductionMethod(prepared)
     # ty: ignore[invalid-argument-type]
@@ -178,6 +191,9 @@ def test_dark_matter_production_scenario_1() -> None:
     np.testing.assert_array_equal(
         rejected.accepted_state.scale_factor, state.scale_factor
     )
+
+
+def test_rare_sidm_production_prepares_accepted_host_run() -> None:
     sidm, particles, support = _sidm_case()
     method = RareSIDMProductionMethod(sidm, cosmology.FLRWBackground(1.0, 0.3))
     initial = method.initialize(particles, jr.key(17), event_epoch=8)
@@ -479,9 +495,17 @@ def _artifact(kind: Any, *, parents: Any = ()) -> Any:
     )
 
 
-def test_typed_analysis_products_compose_without_becoming_restart_state() -> None:
+@pytest.fixture(scope="module")
+def wave_analysis_state() -> tuple[PreparedPeriodicWaveDarkMatter, WaveDarkMatterResult]:
     wave_prepared, wave_initial = _wave_case((0.5, 0.5001))
     wave_result = wave_prepared.solve(wave_initial)
+    return wave_prepared, wave_result
+
+
+def test_wave_analysis_snapshot_rejects_invalid_payload_and_restart_nesting(
+    wave_analysis_state: tuple[PreparedPeriodicWaveDarkMatter, WaveDarkMatterResult],
+) -> None:
+    wave_prepared, wave_result = wave_analysis_state
     poisson_result = wave_prepared.poisson(wave_result.state)
     wave_evidence = WaveSnapshotEvidence(wave_result)
     wave = WaveSimulationSnapshot(
@@ -520,6 +544,20 @@ def test_typed_analysis_products_compose_without_becoming_restart_state() -> Non
             schedule_cursor=1,
             output_cursor=1,
         )
+
+
+type _ParticleAnalysisState = tuple[
+    ParticleDiscretization,
+    CosmologicalKDKPlan,
+    CosmologicalParticleMeshPlan,
+    CosmologicalParticleMeshResult,
+    ParticleSnapshotEvidence,
+    ParticleSimulationSnapshot,
+]
+
+
+@pytest.fixture(scope="module")
+def particle_analysis_state() -> _ParticleAnalysisState:
     particle_support = phx.discretization.ParticleSetPlan(
         jnp.asarray((101, 7)),
         jnp.ones((2,)),
@@ -567,6 +605,28 @@ def test_typed_analysis_products_compose_without_becoming_restart_state() -> Non
         scale_id=particle_kinematics.scale.scale_id,
         coordinate_time_level="accepted-end-scale-factor",
     )
+    return (
+        particle_support,
+        particle_kinematics,
+        particle_plan,
+        particle_result,
+        particle_evidence,
+        particles,
+    )
+
+
+def test_particle_analysis_snapshot_rejects_duplicate_ids_and_cyclic_lineage(
+    particle_analysis_state: _ParticleAnalysisState,
+) -> None:
+    (
+        particle_support,
+        particle_kinematics,
+        particle_plan,
+        particle_result,
+        particle_evidence,
+        _,
+    ) = particle_analysis_state
+    particle_state = particle_result.state
     with pytest.raises(ValueError, match="typed result|contradicts"):
         ParticleSimulationSnapshot(
             jnp.asarray((101, 101)),
@@ -609,6 +669,17 @@ def test_typed_analysis_products_compose_without_becoming_restart_state() -> Non
             scale_id=particle_kinematics.scale.scale_id,
             coordinate_time_level="accepted-end-scale-factor",
         )
+
+
+def test_mixed_analysis_bundle_preserves_producer_and_child_artifact_identity(
+    wave_analysis_state: tuple[PreparedPeriodicWaveDarkMatter, WaveDarkMatterResult],
+    particle_analysis_state: _ParticleAnalysisState,
+) -> None:
+    wave_prepared, wave_result = wave_analysis_state
+    particle_support, _, particle_plan, particle_result, _, particles = (
+        particle_analysis_state
+    )
+    particle_state = particle_result.state
 
     gas_fields = jnp.zeros((2, 5)).at[:, 0].set(1.0).at[:, -1].set(2.0)
     gravity_density = jnp.ones((2,))

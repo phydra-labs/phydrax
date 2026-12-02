@@ -61,7 +61,7 @@ class _ScaledTransition(eqx.Module):
         )
 
 
-def test_status_aware_control_dynamics_scenario_1() -> None:
+def test_discrete_system_preserves_legacy_array_evaluation() -> None:
     system = DiscreteSystem(
         lambda context, state, control, args: state + context.duration * control,
         state_layout=StateLayout((1,)),
@@ -92,6 +92,9 @@ def test_status_aware_control_dynamics_scenario_1() -> None:
         system(context, state, inputs=control),
         result.accepted_state,
     )
+
+
+def test_invalid_control_and_post_failure_steps_are_unattempted() -> None:
     grid, parameterization = _grid_and_parameterization()
     dynamics = _dynamics(
         lambda context, state, control, args: state + control,

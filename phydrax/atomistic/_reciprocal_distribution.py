@@ -3813,38 +3813,34 @@ def _lanczos_minimum(
 # sites, the collective fields and the evidence; splitting it would reorder
 # the owner collectives, owner-sum reductions and the custom_linear_solve
 # implicit-derivative boundary on which every owner's status agrees.
-def solve_owner_polarization(
+class _OwnerPolarizationStart(NamedTuple):
+    initial: Array
+    history: Array
+    valid_count: Array
+    predictor_bound: Array
+
+
+class _OwnerPolarizationIterate(NamedTuple):
+    induced: Array
+    iterations: Array
+    converged: Array
+    breakdown: Array
+    rhs: Array
+    direct: Array
+    fields_ok: Array
+    capacity_ok: Array
+
+
+def _bind_owner_polarization_inputs(
     prepared: PreparedOwnerPolarization,
     positions: ArrayLike,
     sites: OwnerPolarizationSites,
     atom_mask: ArrayLike,
     cell_vectors: ArrayLike | None,
     axis_name: str,
-    relations: OwnerPolarizationRelations,
     /,
-    *,
-    predictor_state: PolarizationPredictorState | None = None,
-) -> OwnerPolarizationResult:
-    """Converged (PCG) or fixed-order (TCG) induced dipoles of the owned sites.
-
-    PCG uses the native distributed PCG with collective pairings inside
-    ``custom_linear_solve`` (implicit stationary sensitivity: the energy and
-    every derivative of it, including cell/strain, carry the implicit
-    induced-dipole response; derivative solves use the solver's
-    ``derivative_tolerance``). TCG differentiates its exactly ``tcg_order``
-    steps algorithmically and is never reported converged. ``predictor_state``
-    is this owner's local slice ``(2, local, 3)`` history (PCG only); a
-    history whose identity words name another preparation fails the solve
-    (``successful`` false) instead of raising, so the check is traceable.
-    """
-    if not isinstance(prepared, PreparedOwnerPolarization):
-        raise TypeError("prepared must be a PreparedOwnerPolarization.")
-    if axis_name != prepared.axis_name:
-        raise ValueError("Polarization must run on the ownership axis.")
-    solver = prepared.plan.solver
-    plan = solver.plan
-    operator = solver.operator
-    pcg = plan.kind is PolarizationSolverKind.PCG
+) -> tuple[_OwnerBound, Array, ReductionMode, Array]:
+    operator = prepared.plan.solver.operator
     position = jnp.asarray(positions)
     count = prepared.local_capacity
     if position.shape != (count, 3) or not jnp.issubdtype(position.dtype, jnp.floating):
@@ -3894,63 +3890,20 @@ def solve_owner_polarization(
         else prepared.reciprocal.plan.reduction_mode
     )
     inverse_alpha = jnp.where(polarizable, 1.0 / jnp.where(alpha > 0.0, alpha, 1.0), 1.0)
+    return bound, inputs_finite, mode, inverse_alpha
 
-    def form(
-        state: _OwnerBound, left: _Sites, right: _Sites, column: str
-    ) -> tuple[Array, Array, Array]:
-        return _polarization_form(
-            prepared, relations, state, left, right, column, axis_name
-        )
 
-    def field(state: _OwnerBound, column: str) -> tuple[Array, Array, Array]:
-        def share(dipoles: Array) -> tuple[Array, tuple[Array, Array]]:
-            value, ok, fits = form(
-                state, _induced_sites(state, dipoles), state.permanent, column
-            )
-            return value, (ok, fits)
-
-        gradient, (ok, fits) = jax.grad(share, has_aux=True)(
-            jnp.zeros((count, 3), dtype=dtype)
-        )
-        return jnp.where(state.polarizable[:, None], -gradient, 0.0), ok, fits
-
-    def induced_field(state: _OwnerBound, dipoles: Array) -> Array:
-        def share(value: Array) -> Array:
-            induced = _induced_sites(state, value)
-            return 0.5 * form(state, induced, induced, "mutual")[0]
-
-        return jnp.where(state.polarizable[:, None], -jax.grad(share)(dipoles), 0.0)
-
-    def matvec_for(state: _OwnerBound) -> Callable[[Array], Array]:
-        inverse = jnp.where(
-            state.polarizable,
-            1.0 / jnp.where(state.alpha > 0.0, state.alpha, 1.0),
-            1.0,
-        )
-
-        def matvec(value: Array) -> Array:
-            action = inverse[:, None] * value - induced_field(state, value)
-            return jnp.where(state.polarizable[:, None], action, value)
-
-        return matvec
-
-    rhs, rhs_ok, rhs_fits = field(bound, "polarization")
-    scaled_pairs = relations.corrections is not None
-    if scaled_pairs:
-        direct, direct_ok, direct_fits = field(bound, "direct")
-    else:
-        direct, direct_ok, direct_fits = rhs, rhs_ok, rhs_fits
-    fields_ok = rhs_ok & direct_ok
-    capacity_ok = rhs_fits & direct_fits
-    diagonal = solver.preconditioner.diagonal(alpha, polarizable)
-    pairing = DistributedPairing(
-        mask, axis_name=axis_name, pairing_id=f"{prepared.layout_id}:pairing"
-    )
-
-    def precondition(residual: Array, iteration: Array) -> Array:
-        del iteration
-        return residual / diagonal[:, None]
-
+def _owner_polarization_start(
+    prepared: PreparedOwnerPolarization,
+    bound: _OwnerBound,
+    direct: Array,
+    predictor_state: PolarizationPredictorState | None,
+    pcg: bool,
+    /,
+) -> _OwnerPolarizationStart:
+    solver = prepared.plan.solver
+    alpha, polarizable = bound.alpha, bound.polarizable
+    count, dtype = prepared.local_capacity, bound.positions.dtype
     fallback = (
         alpha[:, None] * direct
         if solver.predictor.direct_fallback
@@ -3996,91 +3949,68 @@ def solve_owner_polarization(
         # as in the canonical ``_guess``: the implicit solve owns the derivative.
         # The fixed-order TCG functional differentiates through its start.
         initial = jax.lax.stop_gradient(initial)
-    shape = (count, 3)
-    matvec = matvec_for(bound)
-    if pcg:
-        primal_policy = DistributedKrylovPolicy(
-            plan.maximum_iterations,
-            relative_tolerance=0.0,
-            absolute_tolerance=plan.tolerance,
-        )
-        derivative_policy = DistributedKrylovPolicy(
-            plan.maximum_iterations,
-            relative_tolerance=0.0,
-            absolute_tolerance=plan.derivative_tolerance,
-        )
+    return _OwnerPolarizationStart(initial, history, valid_count, predictor_bound)
 
-        def run(
-            policy: DistributedKrylovPolicy, start: Array | None
-        ) -> Callable[..., tuple[Array, tuple[Array, ...]]]:
-            def solve(
-                action: Callable[[Array], Array], right: Array
-            ) -> tuple[Array, tuple[Array, ...]]:
-                linear = DistributedLinearOperator(
-                    action,
-                    action,
-                    shape,
-                    shape,
-                    operator_id=f"{prepared.layout_id}:polarization-operator",
-                )
-                result = solve_distributed_pcg(
-                    linear,
-                    right,
-                    pairing,
-                    policy,
-                    initial=start,
-                    preconditioner=precondition,
-                )
-                return result.value, (
-                    result.iterations,
-                    result.residual_norm,
-                    result.converged,
-                    result.breakdown,
-                )
 
-            return solve
-
-        induced, (iterations, _, converged_flag, breakdown_status) = (
-            jax.lax.custom_linear_solve(
-                matvec,
-                rhs,
-                run(primal_policy, initial),
-                run(derivative_policy, None),
-                symmetric=True,
-                has_aux=True,
-            )
-        )
-        # The native PCG reports a KrylovBreakdownStatus code, not a flag:
-        # HAPPY is its certified true-residual stop and NONE an unfinished run;
-        # every other code is a genuine breakdown (canonical native mapping).
-        breakdown = (breakdown_status != int(KrylovBreakdownStatus.NONE)) & (
-            breakdown_status != int(KrylovBreakdownStatus.HAPPY)
-        )
-        converged = converged_flag & ~breakdown
-        iterations = jnp.asarray(iterations, dtype=jnp.int32).reshape(())
-    else:
-        value = initial
-        residual = rhs - matvec(value)
+def _solve_owner_tcg(
+    initial: Array,
+    rhs: Array,
+    matvec: Callable[[Array], Array],
+    precondition: Callable[[Array, Array], Array],
+    order: int,
+    axis_name: str,
+    mode: ReductionMode,
+    /,
+) -> tuple[Array, Array, Array, Array]:
+    value = initial
+    residual = rhs - matvec(value)
+    preconditioned = precondition(residual, jnp.zeros((), dtype=jnp.int32))
+    direction = preconditioned
+    rho = _inner(residual, preconditioned, axis_name, mode)
+    breakdown = jnp.asarray(False)
+    for _ in range(order):
+        product = matvec(direction)
+        curvature = _inner(direction, product, axis_name, mode)
+        ok = curvature > 0.0
+        breakdown = breakdown | ~ok
+        step = jnp.where(ok, rho / jnp.where(ok, curvature, 1.0), 0.0)
+        value = value + step * direction
+        residual = residual - step * product
         preconditioned = precondition(residual, jnp.zeros((), dtype=jnp.int32))
-        direction = preconditioned
-        rho = _inner(residual, preconditioned, axis_name, mode)
-        breakdown = jnp.asarray(False)
-        for _ in range(plan.tcg_order):
-            product = matvec(direction)
-            curvature = _inner(direction, product, axis_name, mode)
-            ok = curvature > 0.0
-            breakdown = breakdown | ~ok
-            step = jnp.where(ok, rho / jnp.where(ok, curvature, 1.0), 0.0)
-            value = value + step * direction
-            residual = residual - step * product
-            preconditioned = precondition(residual, jnp.zeros((), dtype=jnp.int32))
-            rho_next = _inner(residual, preconditioned, axis_name, mode)
-            ratio = jnp.where(rho != 0.0, rho_next / jnp.where(rho != 0.0, rho, 1.0), 0.0)
-            direction = preconditioned + ratio * direction
-            rho = rho_next
-        induced = value
-        converged = jnp.asarray(False)
-        iterations = jnp.asarray(plan.tcg_order, dtype=jnp.int32)
+        rho_next = _inner(residual, preconditioned, axis_name, mode)
+        ratio = jnp.where(rho != 0.0, rho_next / jnp.where(rho != 0.0, rho, 1.0), 0.0)
+        direction = preconditioned + ratio * direction
+        rho = rho_next
+    induced = value
+    converged = jnp.asarray(False)
+    iterations = jnp.asarray(order, dtype=jnp.int32)
+    return induced, iterations, converged, breakdown
+
+
+def _certify_owner_polarization(
+    prepared: PreparedOwnerPolarization,
+    relations: OwnerPolarizationRelations,
+    bound: _OwnerBound,
+    iterate: _OwnerPolarizationIterate,
+    inputs_finite: Array,
+    predictor_bound: Array,
+    pairing: DistributedPairing,
+    matvec: Callable[[Array], Array],
+    matvec_for: Callable[[_OwnerBound], Callable[[Array], Array]],
+    axis_name: str,
+    /,
+) -> tuple[PolarizationState, PolarizationStabilityEvidence, Array, Array]:
+    solver = prepared.plan.solver
+    plan = solver.plan
+    pcg = plan.kind is PolarizationSolverKind.PCG
+    polarizable = bound.polarizable
+    induced = iterate.induced
+    iterations = iterate.iterations
+    converged = iterate.converged
+    breakdown = iterate.breakdown
+    rhs = iterate.rhs
+    fields_ok = iterate.fields_ok
+    capacity_ok = iterate.capacity_ok
     induced = jnp.where(polarizable[:, None], induced, 0.0)
     frozen_residual = jax.lax.stop_gradient(rhs - matvec(induced))
     residual_norm = jnp.sqrt(
@@ -4160,6 +4090,24 @@ def solve_owner_polarization(
         stability_certificate=policy.certificate,
         stability_assumed=policy.assumed,
     )
+    return state, stability, induced, breakdown
+
+
+def _publish_owner_polarization(
+    prepared: PreparedOwnerPolarization,
+    bound: _OwnerBound,
+    state: PolarizationState,
+    stability: PolarizationStabilityEvidence,
+    induced: Array,
+    breakdown: Array,
+    iterate: _OwnerPolarizationIterate,
+    start: _OwnerPolarizationStart,
+    inverse_alpha: Array,
+    form: Callable[[_OwnerBound, _Sites, _Sites, str], tuple[Array, Array, Array]],
+    axis_name: str,
+    /,
+) -> OwnerPolarizationResult:
+    history, valid_count = start.history, start.valid_count
     induced_set = _induced_sites(bound, induced)
     mutual, mutual_ok, mutual_fits = form(bound, induced_set, induced_set, "mutual")
     permanent, permanent_ok, permanent_fits = form(
@@ -4168,7 +4116,7 @@ def solve_owner_polarization(
     self_term = 0.5 * contract("n,nd,nd->", inverse_alpha, induced, induced)
     share = self_term + 0.5 * mutual + permanent
     energy_ok = (
-        successful
+        state.successful
         & mutual_ok
         & permanent_ok
         & mutual_fits
@@ -4187,11 +4135,203 @@ def solve_owner_polarization(
         state=state,
         predictor_state=next_state,
         stability=stability,
-        permanent_field=rhs,
-        direct_field=direct,
-        initial_dipoles=initial,
+        permanent_field=iterate.rhs,
+        direct_field=iterate.direct,
+        initial_dipoles=start.initial,
         breakdown=breakdown,
         successful=energy_ok,
+    )
+
+
+def solve_owner_polarization(
+    prepared: PreparedOwnerPolarization,
+    positions: ArrayLike,
+    sites: OwnerPolarizationSites,
+    atom_mask: ArrayLike,
+    cell_vectors: ArrayLike | None,
+    axis_name: str,
+    relations: OwnerPolarizationRelations,
+    /,
+    *,
+    predictor_state: PolarizationPredictorState | None = None,
+) -> OwnerPolarizationResult:
+    """Converged (PCG) or fixed-order (TCG) induced dipoles of the owned sites.
+
+    PCG uses the native distributed PCG with collective pairings inside
+    ``custom_linear_solve`` (implicit stationary sensitivity: the energy and
+    every derivative of it, including cell/strain, carry the implicit
+    induced-dipole response; derivative solves use the solver's
+    ``derivative_tolerance``). TCG differentiates its exactly ``tcg_order``
+    steps algorithmically and is never reported converged. ``predictor_state``
+    is this owner's local slice ``(2, local, 3)`` history (PCG only); a
+    history whose identity words name another preparation fails the solve
+    (``successful`` false) instead of raising, so the check is traceable.
+    """
+    if not isinstance(prepared, PreparedOwnerPolarization):
+        raise TypeError("prepared must be a PreparedOwnerPolarization.")
+    if axis_name != prepared.axis_name:
+        raise ValueError("Polarization must run on the ownership axis.")
+    solver = prepared.plan.solver
+    plan = solver.plan
+    pcg = plan.kind is PolarizationSolverKind.PCG
+    bound, inputs_finite, mode, inverse_alpha = _bind_owner_polarization_inputs(
+        prepared, positions, sites, atom_mask, cell_vectors, axis_name
+    )
+    count = prepared.local_capacity
+    dtype = bound.positions.dtype
+    alpha, polarizable, mask = bound.alpha, bound.polarizable, bound.mask
+
+    def form(
+        state: _OwnerBound, left: _Sites, right: _Sites, column: str
+    ) -> tuple[Array, Array, Array]:
+        return _polarization_form(
+            prepared, relations, state, left, right, column, axis_name
+        )
+
+    def field(state: _OwnerBound, column: str) -> tuple[Array, Array, Array]:
+        def share(dipoles: Array) -> tuple[Array, tuple[Array, Array]]:
+            value, ok, fits = form(
+                state, _induced_sites(state, dipoles), state.permanent, column
+            )
+            return value, (ok, fits)
+
+        gradient, (ok, fits) = jax.grad(share, has_aux=True)(
+            jnp.zeros((count, 3), dtype=dtype)
+        )
+        return jnp.where(state.polarizable[:, None], -gradient, 0.0), ok, fits
+
+    def induced_field(state: _OwnerBound, dipoles: Array) -> Array:
+        def share(value: Array) -> Array:
+            induced = _induced_sites(state, value)
+            return 0.5 * form(state, induced, induced, "mutual")[0]
+
+        return jnp.where(state.polarizable[:, None], -jax.grad(share)(dipoles), 0.0)
+
+    def matvec_for(state: _OwnerBound) -> Callable[[Array], Array]:
+        inverse = jnp.where(
+            state.polarizable,
+            1.0 / jnp.where(state.alpha > 0.0, state.alpha, 1.0),
+            1.0,
+        )
+
+        def matvec(value: Array) -> Array:
+            action = inverse[:, None] * value - induced_field(state, value)
+            return jnp.where(state.polarizable[:, None], action, value)
+
+        return matvec
+
+    rhs, rhs_ok, rhs_fits = field(bound, "polarization")
+    scaled_pairs = relations.corrections is not None
+    if scaled_pairs:
+        direct, direct_ok, direct_fits = field(bound, "direct")
+    else:
+        direct, direct_ok, direct_fits = rhs, rhs_ok, rhs_fits
+    fields_ok = rhs_ok & direct_ok
+    capacity_ok = rhs_fits & direct_fits
+    diagonal = solver.preconditioner.diagonal(alpha, polarizable)
+    pairing = DistributedPairing(
+        mask, axis_name=axis_name, pairing_id=f"{prepared.layout_id}:pairing"
+    )
+
+    def precondition(residual: Array, iteration: Array) -> Array:
+        del iteration
+        return residual / diagonal[:, None]
+
+    start = _owner_polarization_start(prepared, bound, direct, predictor_state, pcg)
+    initial = start.initial
+    shape = (count, 3)
+    matvec = matvec_for(bound)
+    if pcg:
+        primal_policy = DistributedKrylovPolicy(
+            plan.maximum_iterations,
+            relative_tolerance=0.0,
+            absolute_tolerance=plan.tolerance,
+        )
+        derivative_policy = DistributedKrylovPolicy(
+            plan.maximum_iterations,
+            relative_tolerance=0.0,
+            absolute_tolerance=plan.derivative_tolerance,
+        )
+
+        def run(
+            policy: DistributedKrylovPolicy, start: Array | None
+        ) -> Callable[..., tuple[Array, tuple[Array, ...]]]:
+            def solve(
+                action: Callable[[Array], Array], right: Array
+            ) -> tuple[Array, tuple[Array, ...]]:
+                linear = DistributedLinearOperator(
+                    action,
+                    action,
+                    shape,
+                    shape,
+                    operator_id=f"{prepared.layout_id}:polarization-operator",
+                )
+                result = solve_distributed_pcg(
+                    linear,
+                    right,
+                    pairing,
+                    policy,
+                    initial=start,
+                    preconditioner=precondition,
+                )
+                return result.value, (
+                    result.iterations,
+                    result.residual_norm,
+                    result.converged,
+                    result.breakdown,
+                )
+
+            return solve
+
+        induced, (iterations, _, converged_flag, breakdown_status) = (
+            jax.lax.custom_linear_solve(
+                matvec,
+                rhs,
+                run(primal_policy, initial),
+                run(derivative_policy, None),
+                symmetric=True,
+                has_aux=True,
+            )
+        )
+        # The native PCG reports a KrylovBreakdownStatus code, not a flag:
+        # HAPPY is its certified true-residual stop and NONE an unfinished run;
+        # every other code is a genuine breakdown (canonical native mapping).
+        breakdown = (breakdown_status != int(KrylovBreakdownStatus.NONE)) & (
+            breakdown_status != int(KrylovBreakdownStatus.HAPPY)
+        )
+        converged = converged_flag & ~breakdown
+        iterations = jnp.asarray(iterations, dtype=jnp.int32).reshape(())
+    else:
+        induced, iterations, converged, breakdown = _solve_owner_tcg(
+            initial, rhs, matvec, precondition, plan.tcg_order, axis_name, mode
+        )
+    iterate = _OwnerPolarizationIterate(
+        induced, iterations, converged, breakdown, rhs, direct, fields_ok, capacity_ok
+    )
+    state, stability, induced, breakdown = _certify_owner_polarization(
+        prepared,
+        relations,
+        bound,
+        iterate,
+        inputs_finite,
+        start.predictor_bound,
+        pairing,
+        matvec,
+        matvec_for,
+        axis_name,
+    )
+    return _publish_owner_polarization(
+        prepared,
+        bound,
+        state,
+        stability,
+        induced,
+        breakdown,
+        iterate,
+        start,
+        inverse_alpha,
+        form,
+        axis_name,
     )
 
 

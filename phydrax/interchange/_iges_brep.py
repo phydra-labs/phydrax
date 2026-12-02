@@ -554,95 +554,15 @@ class _Resolver(_IgesGeometryResolver):
             entry.number: f"iges-definition-D{entry.number}"
             for entry in definition_entries
         }
-        children: dict[int, tuple[_Entry, ...]] = {}
-        links: dict[int, tuple[int, ...]] = {}
-        referenced_entities: set[int] = set()
-        referenced_definitions: set[int] = set()
-        instance_placements: dict[int, BRepAffinePlacement] = {}
-        definition_placements: dict[int, BRepAffinePlacement] = {}
-
-        for instance in instance_entries:
-            chain = (instance.name,)
-            self.entry(instance.number, (), (408,))
-            target = self.integer(instance, 0)
-            self.entry(target, chain, (308,))
-            referenced_definitions.add(target)
-            instance_placements[instance.number] = self._exact_instance_placement(
-                instance, chain
-            )
-
-        for definition in definition_entries:
-            chain = (definition.name,)
-            self.entry(definition.number, (), (308,))
-            declared_depth = self.integer(definition, 0)
-            if declared_depth < 0:
-                raise refuse(
-                    "malformed",
-                    definition.name,
-                    f"iges.subfigure.depth must be nonnegative; got {declared_depth}",
-                    chain,
-                )
-            definition_placements[definition.number] = self._exact_entry_placement(
-                definition, chain
-            )
-            count = self.count(definition, 2)
-            child_entries = tuple(
-                self.entry(
-                    self.integer(definition, 3 + index),
-                    chain,
-                    (186, 308, 408),
-                )
-                for index in range(count)
-            )
-            children[definition.number] = child_entries
-            definition_links: list[int] = []
-            for child in child_entries:
-                referenced_entities.add(child.number)
-                if child.entity_type == 308:
-                    definition_links.append(child.number)
-                    referenced_definitions.add(child.number)
-                elif child.entity_type == 408:
-                    target = self.integer(child, 0)
-                    self.entry(target, (*chain, child.name), (308,))
-                    instance_placements[child.number] = self._exact_instance_placement(
-                        child, (*chain, child.name)
-                    )
-                    definition_links.append(target)
-                    referenced_definitions.add(target)
-            links[definition.number] = tuple(definition_links)
-
-        state: dict[int, int] = {}
-        for root_number in definition_ids:
-            if state.get(root_number, 0) == 2:
-                continue
-            stack: list[tuple[int, bool]] = [(root_number, False)]
-            while stack:
-                number, exiting = stack.pop()
-                if exiting:
-                    state[number] = 2
-                    continue
-                current_state = state.get(number, 0)
-                if current_state == 2:
-                    continue
-                if current_state == 1:
-                    raise refuse(
-                        "cyclic-reference",
-                        f"D{number}",
-                        "iges.subfigure.graph must be acyclic; got a repeated definition",
-                    )
-                state[number] = 1
-                stack.append((number, True))
-                for child in reversed(links[number]):
-                    child_state = state.get(child, 0)
-                    if child_state == 1:
-                        raise refuse(
-                            "cyclic-reference",
-                            f"D{child}",
-                            "iges.subfigure.graph must be acyclic; got a cyclic reference",
-                            (f"D{number}",),
-                        )
-                    if child_state == 0:
-                        stack.append((child, False))
+        (
+            children,
+            links,
+            referenced_entities,
+            referenced_definitions,
+            instance_placements,
+            definition_placements,
+        ) = self._bind_iges_assembly_entries(definition_entries, instance_entries)
+        _require_acyclic_assembly_definitions(definition_ids, links)
 
         definitions: list[BRepAssemblyDefinition] = []
         identity = BRepAffinePlacement.identity()
@@ -759,48 +679,86 @@ class _Resolver(_IgesGeometryResolver):
             len(self.stage.solids),
         )
 
-        def orientation(placement: BRepAffinePlacement, /) -> int:
-            a, b, c = placement.matrix[0][:3]
-            d, e, f = placement.matrix[1][:3]
-            g, h, i = placement.matrix[2][:3]
-            determinant = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
-            return 1 if determinant > 0 else -1
-
-        definition_map = {value.definition_id: value for value in graph.definitions}
-        orientation_states: dict[str, set[int]] = {}
-        pending: list[tuple[str, int, tuple[str, ...]]] = []
-        for use in reversed(graph.roots):
-            sign = orientation(use.placement)
-            if use.solid_index is not None:
-                if sign < 0:
-                    raise refuse(
-                        "unsupported-entity",
-                        use.use_id,
-                        "iges.occurrence.placement must be proper rigid; got a reflection",
-                        (use.use_id,),
-                    )
-            elif use.definition_id is not None:
-                pending.append((use.definition_id, sign, (use.use_id,)))
-        while pending:
-            definition_id, outer_sign, chain = pending.pop()
-            seen_signs = orientation_states.setdefault(definition_id, set())
-            if outer_sign in seen_signs:
-                continue
-            seen_signs.add(outer_sign)
-            for use in reversed(definition_map[definition_id].uses):
-                sign = outer_sign * orientation(use.placement)
-                if use.solid_index is not None:
-                    if sign < 0:
-                        raise refuse(
-                            "unsupported-entity",
-                            use.use_id,
-                            "iges.occurrence.placement must be proper rigid; got a reflection",
-                            (*chain, use.use_id),
-                        )
-                elif use.definition_id is not None:
-                    pending.append((use.definition_id, sign, (*chain, use.use_id)))
+        _require_proper_iges_occurrence_orientation(graph)
         self.stage.assembly_graph = graph
         return graph
+
+    def _bind_iges_assembly_entries(
+        self,
+        definition_entries: tuple[_Entry, ...],
+        instance_entries: tuple[_Entry, ...],
+    ) -> tuple[
+        dict[int, tuple[_Entry, ...]],
+        dict[int, tuple[int, ...]],
+        set[int],
+        set[int],
+        dict[int, BRepAffinePlacement],
+        dict[int, BRepAffinePlacement],
+    ]:
+        children: dict[int, tuple[_Entry, ...]] = {}
+        links: dict[int, tuple[int, ...]] = {}
+        referenced_entities: set[int] = set()
+        referenced_definitions: set[int] = set()
+        instance_placements: dict[int, BRepAffinePlacement] = {}
+        definition_placements: dict[int, BRepAffinePlacement] = {}
+
+        for instance in instance_entries:
+            chain = (instance.name,)
+            self.entry(instance.number, (), (408,))
+            target = self.integer(instance, 0)
+            self.entry(target, chain, (308,))
+            referenced_definitions.add(target)
+            instance_placements[instance.number] = self._exact_instance_placement(
+                instance, chain
+            )
+
+        for definition in definition_entries:
+            chain = (definition.name,)
+            self.entry(definition.number, (), (308,))
+            declared_depth = self.integer(definition, 0)
+            if declared_depth < 0:
+                raise refuse(
+                    "malformed",
+                    definition.name,
+                    f"iges.subfigure.depth must be nonnegative; got {declared_depth}",
+                    chain,
+                )
+            definition_placements[definition.number] = self._exact_entry_placement(
+                definition, chain
+            )
+            count = self.count(definition, 2)
+            child_entries = tuple(
+                self.entry(
+                    self.integer(definition, 3 + index),
+                    chain,
+                    (186, 308, 408),
+                )
+                for index in range(count)
+            )
+            children[definition.number] = child_entries
+            definition_links: list[int] = []
+            for child in child_entries:
+                referenced_entities.add(child.number)
+                if child.entity_type == 308:
+                    definition_links.append(child.number)
+                    referenced_definitions.add(child.number)
+                elif child.entity_type == 408:
+                    target = self.integer(child, 0)
+                    self.entry(target, (*chain, child.name), (308,))
+                    instance_placements[child.number] = self._exact_instance_placement(
+                        child, (*chain, child.name)
+                    )
+                    definition_links.append(target)
+                    referenced_definitions.add(target)
+            links[definition.number] = tuple(definition_links)
+        return (
+            children,
+            links,
+            referenced_entities,
+            referenced_definitions,
+            instance_placements,
+            definition_placements,
+        )
 
     def trimmed_face(self, entry: _Entry) -> None:
         chain = (entry.name,)
@@ -1388,3 +1346,83 @@ def read_iges(
         decoder=partial(decode_iges_resource, healing_policy=healing_policy),
         trusted_root=trusted_root,
     )
+
+
+def _require_acyclic_assembly_definitions(
+    definition_ids: dict[int, str], links: dict[int, tuple[int, ...]]
+) -> None:
+    state: dict[int, int] = {}
+    for root_number in definition_ids:
+        if state.get(root_number, 0) == 2:
+            continue
+        stack: list[tuple[int, bool]] = [(root_number, False)]
+        while stack:
+            number, exiting = stack.pop()
+            if exiting:
+                state[number] = 2
+                continue
+            current_state = state.get(number, 0)
+            if current_state == 2:
+                continue
+            if current_state == 1:
+                raise refuse(
+                    "cyclic-reference",
+                    f"D{number}",
+                    "iges.subfigure.graph must be acyclic; got a repeated definition",
+                )
+            state[number] = 1
+            stack.append((number, True))
+            for child in reversed(links[number]):
+                child_state = state.get(child, 0)
+                if child_state == 1:
+                    raise refuse(
+                        "cyclic-reference",
+                        f"D{child}",
+                        "iges.subfigure.graph must be acyclic; got a cyclic reference",
+                        (f"D{number}",),
+                    )
+                if child_state == 0:
+                    stack.append((child, False))
+
+
+def _require_proper_iges_occurrence_orientation(graph: BRepAssemblyGraph) -> None:
+    def orientation(placement: BRepAffinePlacement, /) -> int:
+        a, b, c = placement.matrix[0][:3]
+        d, e, f = placement.matrix[1][:3]
+        g, h, i = placement.matrix[2][:3]
+        determinant = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+        return 1 if determinant > 0 else -1
+
+    definition_map = {value.definition_id: value for value in graph.definitions}
+    orientation_states: dict[str, set[int]] = {}
+    pending: list[tuple[str, int, tuple[str, ...]]] = []
+    for use in reversed(graph.roots):
+        sign = orientation(use.placement)
+        if use.solid_index is not None:
+            if sign < 0:
+                raise refuse(
+                    "unsupported-entity",
+                    use.use_id,
+                    "iges.occurrence.placement must be proper rigid; got a reflection",
+                    (use.use_id,),
+                )
+        elif use.definition_id is not None:
+            pending.append((use.definition_id, sign, (use.use_id,)))
+    while pending:
+        definition_id, outer_sign, chain = pending.pop()
+        seen_signs = orientation_states.setdefault(definition_id, set())
+        if outer_sign in seen_signs:
+            continue
+        seen_signs.add(outer_sign)
+        for use in reversed(definition_map[definition_id].uses):
+            sign = outer_sign * orientation(use.placement)
+            if use.solid_index is not None:
+                if sign < 0:
+                    raise refuse(
+                        "unsupported-entity",
+                        use.use_id,
+                        "iges.occurrence.placement must be proper rigid; got a reflection",
+                        (*chain, use.use_id),
+                    )
+            elif use.definition_id is not None:
+                pending.append((use.definition_id, sign, (*chain, use.use_id)))

@@ -227,7 +227,7 @@ def test_integral_functional_contracts() -> None:
     assert objective.nonfinite_integrand == "propagate"
 
 
-def test_integral_functional_scenario_1() -> None:
+def test_adaptive_plan_uses_the_same_integral_functional_and_trains_parameter() -> None:
     domain = phx.domain.ScalarInterval(0.0, 1.0, label="t")
     parameter = domain.Parameter(2.0)
     objective = phx.terms.IntegralFunctional.from_operator(
@@ -251,6 +251,9 @@ def test_integral_functional_scenario_1() -> None:
 
     assert jnp.allclose(initial, 1.0, atol=1e-12)
     assert jnp.allclose(trained.loss(), 0.4096, rtol=1e-8, atol=1e-10)
+
+
+def test_field_stationarity_reuses_one_prepared_scalar_term_realization() -> None:
     domain = phx.domain.ScalarInterval(0.0, 1.0, label="x")
     parameter = domain.Parameter(2.0)
     functions = {"u": parameter}

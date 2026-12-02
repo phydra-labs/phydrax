@@ -60,7 +60,7 @@ def _affine_problem(*, mask: Any = None, times: Any = None, values: Any = None) 
     )
 
 
-def test_continuous_discrete_scenario_1() -> None:
+def test_gaussian_moment_conditioning_matches_scalar_closed_form() -> None:
     conditioned = phx.uq.condition_gaussian_moments(
         jnp.asarray((0.0,)),
         jnp.asarray(((2.0,),)),
@@ -76,6 +76,9 @@ def test_continuous_discrete_scenario_1() -> None:
     assert jnp.allclose(conditioned.covariance, jnp.asarray(((2.0 / 3.0,),)))
     assert jnp.allclose(conditioned.normalized_innovation_squared, 1.0 / 3.0)
     assert conditioned.observed_count == 1
+
+
+def test_affine_continuous_discrete_oracle_and_smoother() -> None:
     for method in ["extended", "cubature", "unscented"]:
         problem = _affine_problem()
         expected_filter = phx.uq.kalman_filter(problem)
@@ -119,6 +122,11 @@ def test_continuous_discrete_scenario_1() -> None:
         assert jnp.all(result.status == phx.uq.CONTINUOUS_DISCRETE_GAUSSIAN_SUCCESS)
         assert jnp.all(result.solver_status == 0)
         assert jnp.all(result.successful)
+
+
+def test_missing_observations_are_forecast_only_and_likelihood_increments_accumulate() -> (
+    None
+):
     mask = jnp.asarray([[True], [False], [True]])
     result = phx.uq.continuous_discrete_gaussian_filter(
         _affine_problem(mask=mask), method="extended"
@@ -208,7 +216,7 @@ def test_irregular_typed_inputs_preserve_case_axes_and_physical_times() -> None:
     assert jnp.all(result.successful)
 
 
-def test_continuous_discrete_scenario_2() -> None:
+def test_nonlinear_observation_uses_declared_gaussian_transform() -> None:
     sequence = phx.stochastic.ObservationSequence(
         jnp.asarray([0.5]),
         jnp.asarray([[1.2]]),
@@ -250,6 +258,9 @@ def test_continuous_discrete_scenario_2() -> None:
     assert extended.observation_transform_method == "first-order-jvp-vjp"
     assert cubature.observation_transform_method == "spherical-radial-cubature"
     assert unscented.observation_transform_method == "scaled-unscented"
+
+
+def test_nonfinite_solver_output_has_precedence_without_fallback() -> None:
     problem = _differential_problem(max_steps=1)
     problem = eqx.tree_at(
         lambda node: node.args,
@@ -268,6 +279,9 @@ def test_continuous_discrete_scenario_2() -> None:
     assert not result.valid[0]
     assert result.incremental_log_likelihood[0] == -jnp.inf
     assert not result.successful
+
+
+def test_nonfinite_analytic_covariance_has_precedence_and_no_solver_code() -> None:
     problem = _provided_transition_problem(
         lambda start, end, context: jnp.full((2, 2), jnp.nan)
     )
@@ -277,6 +291,9 @@ def test_continuous_discrete_scenario_2() -> None:
     assert result.status[0] == phx.uq.CONTINUOUS_DISCRETE_GAUSSIAN_NONFINITE
     assert result.solver_status[0] == 0
     assert not result.valid[0]
+
+
+def test_incompatible_pathwise_sde_solver_is_rejected_before_dispatch() -> None:
     problem = _differential_problem(solver=dfx.ItoMilstein())
 
     with pytest.raises(ValueError, match="deterministic ODE-compatible"):
@@ -411,7 +428,7 @@ def _provided_transition_problem(covariance: Any) -> Any:
     )
 
 
-def test_continuous_discrete_scenario_3() -> None:
+def test_diffrax_backend_result_code_is_retained() -> None:
     signal = phx.stochastic.SampledStateSpaceInput(
         jnp.asarray([0.0, 5.0, 10.0]),
         jnp.zeros((3, 1)),
@@ -436,6 +453,9 @@ def test_continuous_discrete_scenario_3() -> None:
 
     assert result.solver_status[0] == dfx.RESULTS.max_steps_reached._value
     assert result.status[0] == phx.uq.CONTINUOUS_DISCRETE_GAUSSIAN_NONFINITE
+
+
+def test_invalid_analytic_transition_covariance_is_a_transform_failure() -> None:
     for covariance in (
         jnp.asarray([[0.1, 0.2], [0.0, 0.1]]),
         jnp.asarray([[-1.0, 0.0], [0.0, 0.0]]),
@@ -452,6 +472,9 @@ def test_continuous_discrete_scenario_3() -> None:
                 result.predicted_covariances[0],
                 result.predicted_covariances[0].T,
             )
+
+
+def test_nonsymmetric_nonlinear_observation_covariance_is_not_repaired() -> None:
     sequence = phx.stochastic.ObservationSequence(
         jnp.asarray([0.5]),
         jnp.zeros((1, 2)),
@@ -494,7 +517,7 @@ def test_continuous_discrete_scenario_3() -> None:
     )
 
 
-def test_continuous_discrete_scenario_4() -> None:
+def test_skipped_active_step_preserves_original_backend_provenance() -> None:
     problem = _differential_problem(
         max_steps=1,
         times=jnp.asarray([10.0, 20.0]),
@@ -518,6 +541,9 @@ def test_continuous_discrete_scenario_4() -> None:
             ]
         ),
     )
+
+
+def test_backward_smoothing_failure_invalidates_every_dependent_step() -> None:
     sequence = phx.stochastic.ObservationSequence(
         jnp.asarray([0.2, 0.5, 0.9]),
         jnp.zeros((3, 1)),

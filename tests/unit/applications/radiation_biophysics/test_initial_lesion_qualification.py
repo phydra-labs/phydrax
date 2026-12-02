@@ -235,7 +235,9 @@ def _form_prediction(
     )
 
 
-def test_initial_lesion_qualification_scenario_1() -> None:
+def test_history_coverage_preserves_reported_zeros_without_inventing_missing_zeros() -> (
+    None
+):
     profile = _profile()
     coverage = profile.coverage(("OH",), (0.0, 1.0))
 
@@ -244,6 +246,11 @@ def test_initial_lesion_qualification_scenario_1() -> None:
     assert profile.histories[2] not in coverage.zero_chemical_histories
     assert coverage.missing_references == ("dosimetry", "transport", "chemical-G")
     assert not coverage.complete
+
+
+def test_domain_stage_evidence_requires_profile_lineage_and_requested_use_rights() -> (
+    None
+):
     profile = _profile()
     assay = rad.PlasmidGelAssay(
         np.eye(3),

@@ -49,7 +49,7 @@ def _declared_path(
     )
 
 
-def test_diffrax_cde_scenario_1() -> None:
+def test_smooth_cde_matches_analytic_solution_and_preserves_provenance() -> None:
     rate = 0.7
     path = _declared_path(
         lambda time, side: jnp.asarray([time**2]),
@@ -91,6 +91,9 @@ def test_diffrax_cde_scenario_1() -> None:
         1.3 * jnp.exp(rate * 0.35**2),
         rtol=2e-7,
     )
+
+
+def test_smooth_cde_agrees_with_refined_geometric_rough_solve() -> None:
     rate = 0.45
     problem = phx.solver.RoughDifferentialProblem(
         lambda time, state, args: rate * state[..., None],
@@ -122,6 +125,9 @@ def test_diffrax_cde_scenario_1() -> None:
     )
 
     assert jnp.allclose(cde.states[0], rde.states[0], rtol=2e-6, atol=2e-6)
+
+
+def test_drift_and_multidimensional_control_contract_along_driver_axis() -> None:
     matrix = jnp.asarray([[1.0, -2.0], [0.5, 3.0]])
     drift = jnp.asarray([0.3, -0.2])
     initial = jnp.asarray([0.4, -1.0])
@@ -148,6 +154,9 @@ def test_diffrax_cde_scenario_1() -> None:
 
     expected = initial + drift + matrix @ jnp.asarray([1.0, -1.0])
     assert jnp.allclose(solution.states[0], expected, rtol=2e-8, atol=2e-9)
+
+
+def test_piecewise_linear_derivative_knot_is_declared_and_landed() -> None:
     path = phx.solver.PiecewiseLinearDrivingPath(
         jnp.asarray([0.0, 0.3, 1.0]),
         jnp.asarray([[0.0], [0.3], [3.1]]),
@@ -289,7 +298,7 @@ def test_gradients_flow_through_vector_field_and_path_coefficients() -> None:
     assert jnp.allclose(path_gradient, rate * expected, rtol=2e-5, atol=2e-6)
 
 
-def test_diffrax_cde_scenario_2() -> None:
+def test_rough_second_level_control_is_rejected_with_rde_direction() -> None:
     rough_path = phx.stochastic.GeometricRoughPath.from_values(
         jnp.asarray([0.0, 1.0]),
         jnp.asarray([[0.0], [1.0]]),
@@ -306,6 +315,9 @@ def test_diffrax_cde_scenario_2() -> None:
             rough_path,
             save_times=jnp.asarray([1.0]),
         )
+
+
+def test_complex_cde_uses_declared_real_coordinates() -> None:
     path = _declared_path(
         lambda time, side: jnp.asarray([time]),
         lambda time, side: jnp.asarray([1.0]),

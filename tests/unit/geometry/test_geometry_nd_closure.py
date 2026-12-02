@@ -39,7 +39,7 @@ class _HyperplaneMap(phx.geometry.BoundaryMap):
         return jnp.ones(jnp.asarray(chart_indices).shape, dtype=jnp.float64)
 
 
-def test_geometry_nd_closure_scenario_1() -> None:
+def test_ball_and_orthotope_are_dimension_generic_with_exact_mass() -> None:
     ball = phx.geometry.Ball(jnp.zeros((4,)), 2.0, feature_id="ball4").compile()
     box = phx.geometry.Orthotope(
         jnp.zeros((5,)), jnp.asarray((1.0, 2.0, 3.0, 4.0, 5.0)), feature_id="box5"
@@ -56,6 +56,9 @@ def test_geometry_nd_closure_scenario_1() -> None:
     samples = box.sample_boundary(128, key=jr.key(3)).points
     half_size = 0.5 * jnp.asarray((1.0, 2.0, 3.0, 4.0, 5.0))
     assert jnp.all(jnp.isclose(jnp.max(jnp.abs(samples / half_size), axis=-1), 1.0))
+
+
+def test_axis_aligned_ellipsoid_has_truthful_nd_capabilities() -> None:
     geometry = phx.geometry.AxisAlignedEllipsoid(
         jnp.zeros((4,)),
         jnp.asarray((1.0, 2.0, 3.0, 4.0)),
@@ -68,6 +71,9 @@ def test_geometry_nd_closure_scenario_1() -> None:
     assert jnp.all(
         jnp.sum((samples / jnp.asarray((1.0, 2.0, 3.0, 4.0))) ** 2, axis=-1) <= 1.0
     )
+
+
+def test_estimated_boundary_mass_and_scalar_point_contract_are_explicit() -> None:
     ellipse = phx.geometry.Ellipse((0.0, 0.0), (2.0, 1.0)).compile()
     domain = phx.domain.GeometryDomain(ellipse)
 
@@ -77,7 +83,7 @@ def test_geometry_nd_closure_scenario_1() -> None:
         domain.adf(jnp.asarray(0.5))
 
 
-def test_geometry_nd_closure_scenario_2() -> None:
+def test_extrusion_and_embedded_simplex_support_arbitrary_ambient_dimension() -> None:
     extrusion = phx.geometry.Extrusion(
         phx.geometry.Ball(jnp.zeros((4,)), 1.0),
         2.0,
@@ -97,6 +103,9 @@ def test_geometry_nd_closure_scenario_2() -> None:
     assert triangle.ambient_dimension == 5
     assert jnp.allclose(triangle.evidence.measure, 0.5)
     assert jnp.allclose(triangle.evidence.jacobian_measure, 1.0)
+
+
+def test_codimension_one_atlas_frame_and_partition_work_in_four_dimensions() -> None:
     atlas = phx.geometry.BoundaryAtlas(
         _HyperplaneMap(),
         source_entity_ids=jnp.asarray((0,), dtype=jnp.int32),
@@ -124,6 +133,9 @@ def test_geometry_nd_closure_scenario_2() -> None:
     assert jnp.all((sampled_points >= 0.0) & (sampled_points <= 1.0))
     assert jnp.all(sampled_strata == 0)
     assert jnp.allclose(jnp.sum(represented), 1.0)
+
+
+def test_planar_wall_exposes_three_tangential_coordinates_in_four_dimensions() -> None:
     wall = phx.geometry.PlanarWallFramePlan(
         jnp.zeros((4,)),
         jnp.asarray((1.0, 0.0, 0.0, 0.0)),
@@ -143,6 +155,8 @@ def test_geometry_nd_closure_scenario_2() -> None:
     coordinates = wall.coordinates(jnp.asarray(((0.5, 1.0, 2.0, 3.0),)))
     assert coordinates.tangential_coordinates.shape == (1, 3)
 
+
+def test_implicit_curve_realization_is_differentiable_in_radius() -> None:
     grid = phx.discretization.TensorGridPlan(
         tuple(phx.discretization.UniformAxisSpec(19) for _ in range(2)),
         axis_names=("x", "y"),
@@ -198,3 +212,35 @@ def test_implicit_curve_evidence_reports_projection_diagnostics() -> None:
     assert projection.plan_id == plan.projection.plan_id
     assert bool(jnp.all(jnp.isfinite(projection.root_residual)))
     assert bool(jnp.all(projection.minimum_gradient_norm > 0.0))
+
+
+@pytest.mark.parametrize(
+    "weight", [float("nan"), float("inf"), -1.0], ids=["nan", "infinite", "negative"]
+)
+def test_partition_refuses_invalid_allocation_weights(weight: float) -> None:
+    partition = phx.geometry.GeometryMeasurePartition(
+        jnp.asarray([[[0.0], [1.0]], [[1.0], [2.0]]]), jnp.ones(2), kind="segment"
+    )
+    with pytest.raises(ValueError, match="finite and nonnegative"):
+        partition.sample(8, key=jr.key(7), stratum_weights=jnp.asarray([1.0, weight]))
+
+
+def test_traced_largest_remainder_retains_finite_physical_mass() -> None:
+    maximum = jnp.finfo(jnp.float64).max
+    partition = phx.geometry.GeometryMeasurePartition(
+        jnp.asarray([[[0.0], [1.0]], [[1.0], [2.0]]]),
+        jnp.asarray([maximum, maximum]),
+        kind="segment",
+    )
+
+    @jax.jit
+    def draw(weights: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+        return partition.sample(
+            7, key=jr.key(8), minimum_per_stratum=1, stratum_weights=weights
+        )
+
+    _, indices, masses = draw(jnp.asarray([maximum, maximum / 2.0]))
+    assert sorted(jnp.bincount(indices, length=2).tolist()) == [3, 4]
+    assert jnp.allclose(
+        jnp.bincount(indices, weights=masses, length=2), jnp.asarray([0.5, 0.5])
+    )

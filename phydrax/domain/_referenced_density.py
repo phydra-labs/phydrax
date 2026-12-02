@@ -75,9 +75,11 @@ class ReferencedDensityField(StrictModule):
             points = jnp.asarray(coordinates)
             return jnp.zeros(points.shape[:-1], dtype=points.real.dtype)
         if self.reference == "riemannian-volume":
-            assert self.metric is not None
+            if self.metric is None:
+                raise RuntimeError("Riemannian-volume density has no reference metric.")
             return self.metric.log_volume_density(coordinates)
-        assert self.measure is not None
+        if self.measure is None:
+            raise RuntimeError("Weighted density has no reference measure.")
         return self.measure.log_coordinate_density(coordinates)
 
     def to_coordinate_value(

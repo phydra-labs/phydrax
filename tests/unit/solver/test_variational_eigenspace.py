@@ -43,7 +43,7 @@ def _term(domain: Any) -> Any:
     )
 
 
-def test_variational_eigenspace_scenario_1() -> None:
+def test_variational_eigenspace_recovers_dirichlet_laplacian_modes() -> None:
     domain, first, second = _dirichlet_modes()
     term = _term(domain)
     fields = {"u0": first, "u1": second}
@@ -61,6 +61,9 @@ def test_variational_eigenspace_scenario_1() -> None:
     )
     assert jnp.allclose(evaluation.mass, 0.5 * jnp.eye(2), atol=2e-12)
     assert jnp.allclose(evaluation.objective, 5.0 * jnp.pi**2, rtol=2e-10)
+
+
+def test_variational_eigenspace_rejects_collapsed_trial_span() -> None:
     domain, first, _second = _dirichlet_modes()
     term = _term(domain)
     fields = {"u0": first, "u1": 2.0 * first}
@@ -70,6 +73,9 @@ def test_variational_eigenspace_scenario_1() -> None:
         match="invalid|positive-definiteness|Gram|Cholesky",
     ):
         jax.block_until_ready(term.loss(fields))
+
+
+def test_variational_eigenspace_supports_complex_trial_phases() -> None:
     domain, first, second = _dirichlet_modes()
     term = _term(domain)
     fields = {"u0": 1.0j * first, "u1": -second}
@@ -83,6 +89,9 @@ def test_variational_eigenspace_scenario_1() -> None:
         rtol=2e-10,
         atol=2e-10,
     )
+
+
+def test_block_objective_is_basis_invariant_and_cluster_gradient_is_finite() -> None:
     stiffness = jnp.diag(jnp.asarray([2.0, 2.0]))
     mass = jnp.eye(2)
     change = jnp.asarray([[2.0, -1.0], [1.0, 3.0]])
@@ -105,6 +114,9 @@ def test_variational_eigenspace_scenario_1() -> None:
 
     assert jnp.allclose(original.objective, transformed.objective, atol=2e-12)
     assert jnp.allclose(gradient, 4.0, atol=2e-12)
+
+
+def test_single_mode_residual_exposes_scalar_convenience_only_for_one_field() -> None:
     domain, first, second = _dirichlet_modes()
     single = _strong_residual_term(domain, objective_vars=("u",))
     single_result = single.ritz({"u": first})

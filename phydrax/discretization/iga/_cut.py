@@ -815,6 +815,95 @@ class CutQuadratureRule(StrictModule, NonTrainableState):
         )
 
 
+def _integrate_trim_boundary(
+    loops: tuple[UVTrimLoop, ...],
+    bounds: np.ndarray,
+    order: int,
+    jacobian_: Callable[[np.ndarray], np.ndarray],
+    absolute: float,
+    relative: float,
+    maximum_depth: int,
+    /,
+) -> tuple[
+    list[np.ndarray],
+    list[np.ndarray],
+    list[np.ndarray],
+    list[np.ndarray],
+    list[np.ndarray],
+    float,
+    bool,
+    int,
+]:
+    clipped_segments: dict[
+        tuple[str, int, float, float], tuple[int, int, np.ndarray, np.ndarray]
+    ] = {}
+    for loop_id, loop in enumerate(loops):
+        vertices = np.asarray(loop.vertices)
+        for edge_id, start in enumerate(vertices):
+            end = vertices[(edge_id + 1) % vertices.shape[0]]
+            direction = end - start
+            normal = np.asarray((direction[1], -direction[0]), dtype=np.float64)
+            normal /= np.linalg.norm(normal)
+            for cell_id, cell in enumerate(bounds):
+                clipped = _clip_segment_box(start, end, cell)
+                if clipped is None:
+                    continue
+                segment = np.stack(clipped)
+                axis = int(np.argmax(np.abs(direction)))
+                first_parameter = float(
+                    (segment[0, axis] - start[axis]) / direction[axis]
+                )
+                last_parameter = float((segment[1, axis] - start[axis]) / direction[axis])
+                key = (loop.loop_id, edge_id, first_parameter, last_parameter)
+                previous = clipped_segments.get(key)
+                candidate = (cell_id, loop_id, segment, normal)
+                if previous is None or cell_id < previous[0]:
+                    clipped_segments[key] = candidate
+    boundary_point_blocks: list[np.ndarray] = []
+    boundary_weight_blocks: list[np.ndarray] = []
+    boundary_cell_blocks: list[np.ndarray] = []
+    boundary_normal_blocks: list[np.ndarray] = []
+    boundary_loop_blocks: list[np.ndarray] = []
+    boundary_error = 0.0
+    boundary_satisfied = True
+    segment_leaves = 0
+    for cell_id, loop_id, segment, normal in clipped_segments.values():
+        points, weights, error, satisfied, leaves = _adaptive_segment(
+            segment,
+            int(order),
+            jacobian_,
+            absolute / max(1, len(clipped_segments)),
+            relative,
+            0,
+            int(maximum_depth),
+        )
+        for point_block, weight_block in zip(points, weights, strict=True):
+            boundary_point_blocks.append(point_block)
+            boundary_weight_blocks.append(weight_block)
+            boundary_cell_blocks.append(
+                np.full(weight_block.shape, cell_id, dtype=np.int64)
+            )
+            boundary_normal_blocks.append(np.broadcast_to(normal, point_block.shape))
+            boundary_loop_blocks.append(
+                np.full(weight_block.shape, loop_id, dtype=np.int64)
+            )
+        boundary_error += error
+        boundary_satisfied = boundary_satisfied and satisfied
+        segment_leaves += leaves
+    if not boundary_weight_blocks:
+        raise ValueError("The supplied cells do not intersect the trim boundary.")
+    return (
+        boundary_point_blocks,
+        boundary_weight_blocks,
+        boundary_cell_blocks,
+        boundary_normal_blocks,
+        boundary_loop_blocks,
+        boundary_error,
+        boundary_satisfied,
+        segment_leaves,
+    )
+
+
 def build_trimmed_surface_quadrature(
     surface: UVTrimmedSurface,
     cell_bounds: ArrayLike,
@@ -921,64 +1010,18 @@ def build_trimmed_surface_quadrature(
     if not volume_weight_blocks:
         raise ValueError("The supplied cells do not intersect the trimmed domain.")
 
-    clipped_segments: dict[
-        tuple[str, int, float, float], tuple[int, int, np.ndarray, np.ndarray]
-    ] = {}
-    for loop_id, loop in enumerate(loops):
-        vertices = np.asarray(loop.vertices)
-        for edge_id, start in enumerate(vertices):
-            end = vertices[(edge_id + 1) % vertices.shape[0]]
-            direction = end - start
-            normal = np.asarray((direction[1], -direction[0]), dtype=np.float64)
-            normal /= np.linalg.norm(normal)
-            for cell_id, cell in enumerate(bounds):
-                clipped = _clip_segment_box(start, end, cell)
-                if clipped is None:
-                    continue
-                segment = np.stack(clipped)
-                axis = int(np.argmax(np.abs(direction)))
-                first_parameter = float(
-                    (segment[0, axis] - start[axis]) / direction[axis]
-                )
-                last_parameter = float((segment[1, axis] - start[axis]) / direction[axis])
-                key = (loop.loop_id, edge_id, first_parameter, last_parameter)
-                previous = clipped_segments.get(key)
-                candidate = (cell_id, loop_id, segment, normal)
-                if previous is None or cell_id < previous[0]:
-                    clipped_segments[key] = candidate
-    boundary_point_blocks: list[np.ndarray] = []
-    boundary_weight_blocks: list[np.ndarray] = []
-    boundary_cell_blocks: list[np.ndarray] = []
-    boundary_normal_blocks: list[np.ndarray] = []
-    boundary_loop_blocks: list[np.ndarray] = []
-    boundary_error = 0.0
-    boundary_satisfied = True
-    segment_leaves = 0
-    for cell_id, loop_id, segment, normal in clipped_segments.values():
-        points, weights, error, satisfied, leaves = _adaptive_segment(
-            segment,
-            int(order),
-            jacobian_,
-            absolute / max(1, len(clipped_segments)),
-            relative,
-            0,
-            int(maximum_depth),
-        )
-        for point_block, weight_block in zip(points, weights, strict=True):
-            boundary_point_blocks.append(point_block)
-            boundary_weight_blocks.append(weight_block)
-            boundary_cell_blocks.append(
-                np.full(weight_block.shape, cell_id, dtype=np.int64)
-            )
-            boundary_normal_blocks.append(np.broadcast_to(normal, point_block.shape))
-            boundary_loop_blocks.append(
-                np.full(weight_block.shape, loop_id, dtype=np.int64)
-            )
-        boundary_error += error
-        boundary_satisfied = boundary_satisfied and satisfied
-        segment_leaves += leaves
-    if not boundary_weight_blocks:
-        raise ValueError("The supplied cells do not intersect the trim boundary.")
+    (
+        boundary_point_blocks,
+        boundary_weight_blocks,
+        boundary_cell_blocks,
+        boundary_normal_blocks,
+        boundary_loop_blocks,
+        boundary_error,
+        boundary_satisfied,
+        segment_leaves,
+    ) = _integrate_trim_boundary(
+        loops, bounds, order, jacobian_, absolute, relative, maximum_depth
+    )
 
     volume_uv = np.concatenate(volume_points_blocks, axis=0)
     volume_weights = np.concatenate(volume_weight_blocks)

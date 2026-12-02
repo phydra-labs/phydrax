@@ -75,7 +75,7 @@ def _link(name: str, *, body_mass: float = 1.0, inertia: str = "1 1 1") -> str:
     """
 
 
-def test_robot_urdf_scenario_1() -> None:
+def test_urdf_lossless_adapter_preserves_model_and_neutral_kinematics() -> None:
     adaptation = parse_urdf_text(_TWO_LINK, root_policy="fixed_world")
     model = adaptation.model
 
@@ -122,6 +122,9 @@ def test_robot_urdf_scenario_1() -> None:
     assert zero.finite
     assert jnp.allclose(zero.bodies.position, reference.position)
     assert jnp.allclose(zero.bodies.orientation, reference.orientation)
+
+
+def test_urdf_fixed_joint_lowering_preserves_reference_position() -> None:
     text = f"""
     <robot name="frames">
       {_link("base")}
@@ -164,6 +167,9 @@ def test_robot_urdf_scenario_1() -> None:
     child_frame = int(frames.names.id_for_name("child"))
     assert int(np.asarray(frames.body_ids)[child_frame]) == child_id
     assert np.allclose(np.asarray(frames.translation)[child_frame], [-1.0, 0.0, 0.0])
+
+
+def test_urdf_input_order_does_not_change_canonical_ids() -> None:
     first = parse_urdf_text(_TWO_LINK, root_policy="fixed_world")
     second = parse_urdf_text(_TWO_LINK, root_policy="fixed_world")
 
@@ -295,7 +301,7 @@ def test_size_limit_is_enforced_for_text_and_files(tmp_path: Path) -> None:
     assert file_error.value.status == AdapterStatus.MALFORMED_SOURCE
 
 
-def test_robot_urdf_scenario_3() -> None:
+def test_urdf_calibration_frame_and_sensor_mapping_preserves_provider_identity() -> None:
     for body in (
         (
             '<link name="base"><inertial><mass value="1"/>'
@@ -334,6 +340,9 @@ def test_robot_urdf_scenario_3() -> None:
                 root_policy="fixed_world",
             )
         assert caught.value.status == AdapterStatus.INCONSISTENT_SOURCE
+
+
+def test_urdf_refuses_incompatible_joint_and_link_structure() -> None:
     duplicate = f'<robot name="duplicate">{_link("same")}{_link("same")}</robot>'
     with pytest.raises(URDFImportError) as duplicate_error:
         parse_urdf_text(duplicate, root_policy="fixed_world")
@@ -345,7 +354,7 @@ def test_robot_urdf_scenario_3() -> None:
     assert limit_error.value.status == AdapterStatus.MALFORMED_SOURCE
 
 
-def test_robot_urdf_scenario_4() -> None:
+def test_root_policy_is_required_and_never_implicitly_fixes_the_root() -> None:
     with pytest.raises(TypeError, match="root_policy"):
         # ty: ignore[missing-argument]
         parse_urdf_text(_TWO_LINK)
@@ -360,6 +369,9 @@ def test_robot_urdf_scenario_4() -> None:
         parse_urdf_text(_TWO_LINK, root_policy="reject_unpinned")
     assert rejected.value.status == AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC
     assert "does not encode a world attachment" in str(rejected.value)
+
+
+def test_xml_depth_node_attribute_and_loss_limits_fail_closed() -> None:
     deeply_nested = '<robot name="deep"><extension><a><b><c/></b></a></extension></robot>'
     cases = (
         (deeply_nested, {"max_depth": 4}),
@@ -379,6 +391,9 @@ def test_robot_urdf_scenario_4() -> None:
             # ty: ignore[invalid-argument-type]
             parse_urdf_text(text, root_policy="fixed_world", **limits)
         assert caught.value.status == AdapterStatus.MALFORMED_SOURCE
+
+
+def test_required_joint_limit_loss_cannot_be_waived() -> None:
     continuous = _TWO_LINK.replace('type="revolute"', 'type="continuous"')
     paths = (
         "/robot/joints/shoulder/limit/@lower",

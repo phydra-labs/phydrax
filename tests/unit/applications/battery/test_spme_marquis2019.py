@@ -219,7 +219,7 @@ def _observable(adapter: Any, output: Any, name: Any) -> Any:
     return output.values[..., adapter.observable_names.index(name)]
 
 
-def test_spme_marquis2019_scenario_1() -> None:
+def test_three_region_plan_prepares_exact_ordered_topology_and_nonuniform_faces() -> None:
     negative = ThroughCellRegionPlan(
         2,
         region="negative",
@@ -245,6 +245,11 @@ def test_spme_marquis2019_scenario_1() -> None:
         prepared.electrolyte_current_fraction_faces,
         jnp.asarray((0.0, 0.25, 1.0, 1.0, 0.25, 0.0)),
     )
+
+
+def test_single_face_flux_preserves_continuity_and_inventory_for_nonuniform_state() -> (
+    None
+):
     parameters = _parameters()
     adapter, prepared = _adapter()
     state = _state(adapter, prepared, parameters)
@@ -282,6 +287,9 @@ def test_spme_marquis2019_scenario_1() -> None:
     )
     np.testing.assert_allclose(jnp.sum(electrolyte.amount_rate_mol_s), 0.0, atol=1.0e-15)
     np.testing.assert_allclose(electrolyte.conservation_residual_mol_s, 0.0, atol=1.0e-15)
+
+
+def test_five_voltage_terms_are_exact_paper_averages_with_one_third_factors() -> None:
     parameters = _parameters()
     adapter, prepared = _adapter()
     state = _state(adapter, prepared, parameters)
@@ -660,7 +668,7 @@ def test_electrolyte_coefficients_are_frozen_at_typical_concentration_and_temper
     )
 
 
-def test_spme_marquis2019_scenario_2() -> None:
+def test_uniform_electrolyte_and_vanishing_ohmic_losses_reduce_exactly_to_spm() -> None:
     parameters = _parameters(transference=1.0)
     high_conductivity = _electrolyte_law(
         1.0e30,
@@ -712,6 +720,9 @@ def test_spme_marquis2019_scenario_2() -> None:
         rtol=1.0e-12,
         atol=1.0e-12,
     )
+
+
+def test_table6_quantities_and_eq49_use_actual_current_and_state() -> None:
     parameters = _parameters()
     adapter, prepared = _adapter()
     state = _state(adapter, prepared, parameters)
@@ -768,6 +779,9 @@ def test_spme_marquis2019_scenario_2() -> None:
     np.testing.assert_allclose(
         _observable(adapter, output, "table6:conditions_satisfied"), 1.0
     )
+
+
+def test_eq49_ocp_error_matches_independent_molar_perturbation_normalization() -> None:
     # The runtime passes q_scale=I*L/De [C/m3], whereas a Taylor expansion
     # uses delta_c=q_scale/F [mol/m3] and dimensionless voltage scale RT/F.
     molar_perturbation = jnp.asarray(2.0)
@@ -780,6 +794,9 @@ def test_spme_marquis2019_scenario_2() -> None:
         expected,
         rtol=1.0e-12,
     )
+
+
+def test_eq49_applicability_refuses_a_tabulated_ocp_kink_in_its_neighborhood() -> None:
     parameters = _parameters()
     kinked_ocp = TabulatedPropertyLaw(
         jnp.asarray((0.0, 0.5, 1.0)),
@@ -814,6 +831,9 @@ def test_spme_marquis2019_scenario_2() -> None:
     np.testing.assert_allclose(
         _observable(adapter, output, "table6:conditions_satisfied"), 0.0
     )
+
+
+def test_eq49_neighborhood_refuses_crossing_noncontiguous_table_support() -> None:
     disconnected_ocp = TabulatedPropertyLaw(
         jnp.asarray((0.0, 0.45, 0.5, 0.55, 1.0)),
         jnp.asarray((0.1, 0.145, 0.15, 0.155, 0.2)),
@@ -838,7 +858,7 @@ def test_spme_marquis2019_scenario_2() -> None:
     assert not bool(neighborhood_valid)
 
 
-def test_spme_marquis2019_scenario_3() -> None:
+def test_support_failures_are_explicit_and_outputs_remain_finite() -> None:
     parameters = _parameters(maximum_current=5.0)
     adapter, prepared = _adapter()
     state = _state(adapter, prepared, parameters)
@@ -861,6 +881,9 @@ def test_spme_marquis2019_scenario_3() -> None:
     )
     assert not bool(invalid.domain_valid)
     assert bool(jnp.all(jnp.isfinite(invalid.values)))
+
+
+def test_model_preflight_checks_later_amplitudes_and_complete_charge_inventory() -> None:
     parameters = _parameters(maximum_current=0.5)
     _, prepared = _adapter()
     initial = Marquis2019SpmeInitialCondition(0.5, 0.5)
@@ -891,6 +914,9 @@ def test_spme_marquis2019_scenario_3() -> None:
             too_long,
             BatteryProtocolValues(too_long, jnp.asarray((0.2,))),
         )
+
+
+def test_model_preflight_refuses_table6_failure_below_declared_current_bound() -> None:
     parameters = _parameters(maximum_current=20.0)
     _, prepared = _adapter()
     protocol = BatteryProtocolPlan((CurrentStepPlan(0.1),))

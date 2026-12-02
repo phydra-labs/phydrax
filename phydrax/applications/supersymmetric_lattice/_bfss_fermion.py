@@ -442,9 +442,11 @@ def _rational_values(
     /,
 ) -> Array:
     value = jnp.full_like(eigenvalues, coefficients[0])
-    for index in range(shifts.shape[0]):
-        value = value + coefficients[index + 1] / (eigenvalues + shifts[index])
-    return value
+
+    def add_shift(index: Array, accumulated: Array) -> Array:
+        return accumulated + coefficients[index + 1] / (eigenvalues + shifts[index])
+
+    return jax.lax.fori_loop(0, shifts.shape[0], add_shift, value)
 
 
 def _pseudofermion_action(
@@ -458,14 +460,17 @@ def _pseudofermion_action(
     normal = operator.normal_matrix()
     value = prepared.coefficients[0] * jnp.real(jnp.vdot(pseudofermion, pseudofermion))
     identity = jnp.eye(normal.shape[0], dtype=normal.dtype)
-    for index in range(prepared.shifts.shape[0]):
+
+    def add_shift(index: Array, accumulated: Array) -> Array:
         solution = jnp.linalg.solve(
             normal + prepared.shifts[index] * identity,
             pseudofermion,
         )
-        value = value + prepared.coefficients[index + 1] * jnp.real(
+        return accumulated + prepared.coefficients[index + 1] * jnp.real(
             jnp.vdot(pseudofermion, solution)
         )
+
+    value = jax.lax.fori_loop(0, prepared.shifts.shape[0], add_shift, value)
     return prepared.bosonic_action.action(configuration) + value
 
 

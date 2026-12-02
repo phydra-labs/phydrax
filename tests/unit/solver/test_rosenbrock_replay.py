@@ -47,7 +47,7 @@ def _grid(identifier: str = "replay-grid") -> Any:
     )
 
 
-def test_rosenbrock_replay_scenario_1() -> None:
+def test_adaptive_rosenbrock_wrms_is_covariant_to_component_scale() -> None:
     unit = phx.solver.solve_rosenbrock(
         _scaled_decay_problem(1.0),
         _grid("wrms-unit"),
@@ -72,6 +72,9 @@ def test_rosenbrock_replay_scenario_1() -> None:
     scaled_adequacy = scaled.stats["replay_adequacy"]
     assert unit_adequacy.maximum_error_ratio <= 1.0
     assert scaled_adequacy.maximum_error_ratio <= 1.0
+
+
+def test_scheduled_rosenbrock_rejects_incompatible_sources_and_inputs() -> None:
     prepared = phx.solver.prepare_rosenbrock(
         _scaled_decay_problem(1.0),
         _grid("compatible"),

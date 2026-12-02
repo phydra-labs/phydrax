@@ -291,7 +291,7 @@ def _assert_same_tree(left: Any, right: Any) -> None:
         np.testing.assert_array_equal(left_value, right_value)
 
 
-def test_smooth_compressible_fv_hybrid_scenario_1() -> None:
+def test_fixed_runtime_uses_stage_weighted_equal_opposite_population_flux_once() -> None:
     runtime = _fixed_runtime()
     state = _fixed_state(runtime)
 
@@ -338,6 +338,9 @@ def test_smooth_compressible_fv_hybrid_scenario_1() -> None:
         result.candidate.finite_volume.cell_average(),
         result.finite_volume.attempted.runtime_state.cell_average(),
     )
+
+
+def test_fixed_runtime_refuses_wrong_dt_and_any_fv_retry_policy() -> None:
     with pytest.raises(ValueError, match="forbids finite-volume retries"):
         _fixed_runtime(retries=1)
     runtime = _fixed_runtime()
@@ -354,6 +357,11 @@ def test_smooth_compressible_fv_hybrid_scenario_1() -> None:
         runtime.advance(
             FixedPartitionHybridState(wrong_fv, state.kinetic), jnp.asarray(0.01)
         )
+
+
+def test_failed_learned_support_rolls_back_both_sides_and_checkpoints_only_commit() -> (
+    None
+):
     runtime = _fixed_runtime(velocity_bound=0.001)
     state = _fixed_state(runtime)
 
@@ -370,6 +378,9 @@ def test_smooth_compressible_fv_hybrid_scenario_1() -> None:
     foreign = _fixed_runtime(velocity_bound=0.002)
     with pytest.raises(ValueError, match="artifact is incompatible"):
         foreign.restore(checkpoint)
+
+
+def test_finite_volume_runtime_without_provider_retains_existing_ssprk_result() -> None:
     method = _kinetic_method()
     runtime = _finite_volume_runtime(method)
     average = jnp.broadcast_to(_conserved(), (5, 5, 4))

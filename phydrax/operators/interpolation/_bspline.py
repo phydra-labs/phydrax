@@ -410,6 +410,115 @@ def _constrained_lstsq(
     return particular + null_space @ correction
 
 
+def _fit_grid(
+    grid: BSplineGrid | None,
+    plan: BSplineInterpolationPlan,
+    nodes: Array,
+    unique_count: int,
+    boundary_count: int,
+    /,
+) -> BSplineGrid:
+    """Resolve the degree and constraint-dependent coefficient budget."""
+    if grid is not None:
+        if plan.num_intervals is not None:
+            raise ValueError("num_intervals cannot be combined with an explicit grid.")
+        return grid
+    if plan.boundary == "natural":
+        boundary_count += 2
+    elif plan.boundary == "periodic":
+        boundary_count += plan.degree
+    interval_count = plan.num_intervals
+    if interval_count is None:
+        coefficient_count = (
+            nodes.size + boundary_count if plan.mode == "interpolate" else unique_count
+        )
+        interval_count = coefficient_count - plan.degree
+        if interval_count < 1:
+            raise ValueError(
+                "The observations and constraints do not define enough spline coefficients."
+            )
+    return BSplineGrid.open_uniform(
+        plan.degree,
+        interval_count,
+        interval=(float(nodes[0]), float(nodes[-1])),
+    )
+
+
+def _solve_fit(
+    plan: BSplineInterpolationPlan,
+    grid: BSplineGrid,
+    basis: Array,
+    observations: Array,
+    weights: Array,
+    constraint_matrix: Array,
+    constraint_values: Array,
+    /,
+) -> tuple[Array, int, float, Array]:
+    """Assemble and admit the chosen square, regression, or constrained solve."""
+    regularization_matrix = jnp.empty((0, grid.coefficient_count), dtype=grid.knots.dtype)
+    if plan.mode == "interpolate":
+        system = jnp.concatenate((basis, constraint_matrix), axis=0)
+        right_hand_side = jnp.concatenate((observations, constraint_values), axis=0)
+        if system.shape[0] != grid.coefficient_count:
+            raise ValueError(
+                "Exact B-spline interpolation requires observations plus constraints to equal the coefficient count."
+            )
+        rank, condition = _rank_and_condition(system, plan.rcond)
+        if rank != grid.coefficient_count:
+            raise ValueError("Exact B-spline interpolation system is rank deficient.")
+        solve_dtype = jnp.result_type(system, right_hand_side)
+        coefficients = solve(
+            LinearSystem(DenseLinearOperator(system.astype(solve_dtype))),
+            right_hand_side.astype(solve_dtype),
+            policy=LinearSolvePolicy(DenseLU(), failure=FailurePolicy("error")),
+        ).value
+        return coefficients, rank, condition, regularization_matrix
+
+    square_root_weights = jnp.sqrt(weights)
+    system = basis * square_root_weights[:, None]
+    right_hand_side = observations * square_root_weights[:, None]
+    if plan.mode == "smooth":
+        quadrature_points, quadrature_weights = grid.derivative_quadrature(
+            plan.regularization_order
+        )
+        derivative_basis = _basis_matrix(
+            grid, quadrature_points, plan.regularization_order
+        )
+        regularization_matrix = jnp.sqrt(quadrature_weights)[:, None] * derivative_basis
+        system = jnp.concatenate(
+            (system, jnp.sqrt(plan.smoothing) * regularization_matrix), axis=0
+        )
+        right_hand_side = jnp.concatenate(
+            (
+                right_hand_side,
+                jnp.zeros(
+                    (regularization_matrix.shape[0], observations.shape[1]),
+                    dtype=observations.dtype,
+                ),
+            ),
+            axis=0,
+        )
+    combined = jnp.concatenate((system, constraint_matrix), axis=0)
+    rank, condition = _rank_and_condition(combined, plan.rcond)
+    if rank != grid.coefficient_count:
+        raise ValueError("B-spline fitting system is underdetermined or rank deficient.")
+    if constraint_matrix.shape[0] == 0:
+        regression = solve_weighted_least_squares(
+            system,
+            right_hand_side,
+            rcond=plan.rcond,
+            min_samples=grid.coefficient_count,
+        )
+        if not bool(regression.valid):
+            raise ValueError("B-spline least-squares solve failed.")
+        coefficients = regression.coefficients
+    else:
+        coefficients = _constrained_lstsq(
+            system, right_hand_side, constraint_matrix, constraint_values, plan.rcond
+        )
+    return coefficients, rank, condition, regularization_matrix
+
+
 def fit_bspline(
     nodes: ArrayLike,
     values: ArrayLike,
@@ -462,34 +571,7 @@ def fit_bspline(
     if plan_.mode == "interpolate" and unique_count != nodes_.size:
         raise ValueError("Exact B-spline interpolation requires distinct nodes.")
 
-    boundary_count = len(constraints_)
-    if plan_.boundary == "natural":
-        boundary_count += 2
-    elif plan_.boundary == "periodic":
-        boundary_count += plan_.degree
-    if grid is None:
-        if plan_.num_intervals is None:
-            coefficient_count = (
-                nodes_.size + boundary_count
-                if plan_.mode == "interpolate"
-                else unique_count
-            )
-            interval_count = coefficient_count - plan_.degree
-            if interval_count < 1:
-                raise ValueError(
-                    "The observations and constraints do not define enough spline coefficients."
-                )
-        else:
-            interval_count = plan_.num_intervals
-        grid_ = BSplineGrid.open_uniform(
-            plan_.degree,
-            interval_count,
-            interval=(float(nodes_[0]), float(nodes_[-1])),
-        )
-    else:
-        if plan_.num_intervals is not None:
-            raise ValueError("num_intervals cannot be combined with an explicit grid.")
-        grid_ = grid
+    grid_ = _fit_grid(grid, plan_, nodes_, unique_count, len(constraints_))
     lower, upper = (float(value) for value in grid_.active_interval)
     if float(nodes_[0]) < lower or float(nodes_[-1]) > upper:
         raise ValueError("B-spline fitting nodes lie outside the grid active interval.")
@@ -515,80 +597,9 @@ def fit_bspline(
     constraint_matrix, constraint_values = _constraint_system(
         grid_, plan_, constraints_, output_shape, value_dtype
     )
-    regularization_matrix = jnp.empty(
-        (0, grid_.coefficient_count), dtype=grid_.knots.dtype
+    coefficients_flat, rank, condition, regularization_matrix = _solve_fit(
+        plan_, grid_, basis, observations, weights_, constraint_matrix, constraint_values
     )
-
-    if plan_.mode == "interpolate":
-        system = jnp.concatenate((basis, constraint_matrix), axis=0)
-        right_hand_side = jnp.concatenate((observations, constraint_values), axis=0)
-        if system.shape[0] != grid_.coefficient_count:
-            raise ValueError(
-                "Exact B-spline interpolation requires observations plus constraints to equal the coefficient count."
-            )
-        rank, condition = _rank_and_condition(system, plan_.rcond)
-        if rank != grid_.coefficient_count:
-            raise ValueError("Exact B-spline interpolation system is rank deficient.")
-        solve_dtype = jnp.result_type(system, right_hand_side)
-        coefficients_flat = solve(
-            LinearSystem(DenseLinearOperator(system.astype(solve_dtype))),
-            right_hand_side.astype(solve_dtype),
-            policy=LinearSolvePolicy(
-                DenseLU(),
-                failure=FailurePolicy("error"),
-            ),
-        ).value
-    else:
-        square_root_weights = jnp.sqrt(weights_)
-        system = basis * square_root_weights[:, None]
-        right_hand_side = observations * square_root_weights[:, None]
-        if plan_.mode == "smooth":
-            quadrature_points, quadrature_weights = grid_.derivative_quadrature(
-                plan_.regularization_order
-            )
-            derivative_basis = _basis_matrix(
-                grid_, quadrature_points, plan_.regularization_order
-            )
-            regularization_matrix = (
-                jnp.sqrt(quadrature_weights)[:, None] * derivative_basis
-            )
-            system = jnp.concatenate(
-                (system, jnp.sqrt(plan_.smoothing) * regularization_matrix), axis=0
-            )
-            right_hand_side = jnp.concatenate(
-                (
-                    right_hand_side,
-                    jnp.zeros(
-                        (regularization_matrix.shape[0], payload_size),
-                        dtype=value_dtype,
-                    ),
-                ),
-                axis=0,
-            )
-        combined = jnp.concatenate((system, constraint_matrix), axis=0)
-        rank, condition = _rank_and_condition(combined, plan_.rcond)
-        if rank != grid_.coefficient_count:
-            raise ValueError(
-                "B-spline fitting system is underdetermined or rank deficient."
-            )
-        if constraint_matrix.shape[0] == 0:
-            regression = solve_weighted_least_squares(
-                system,
-                right_hand_side,
-                rcond=plan_.rcond,
-                min_samples=grid_.coefficient_count,
-            )
-            if not bool(regression.valid):
-                raise ValueError("B-spline least-squares solve failed.")
-            coefficients_flat = regression.coefficients
-        else:
-            coefficients_flat = _constrained_lstsq(
-                system,
-                right_hand_side,
-                constraint_matrix,
-                constraint_values,
-                plan_.rcond,
-            )
 
     fitted = basis @ coefficients_flat
     weighted_residual = jnp.sqrt(weights_)[:, None] * (fitted - observations)

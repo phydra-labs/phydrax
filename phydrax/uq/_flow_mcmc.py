@@ -7,6 +7,7 @@ from __future__ import annotations
 import importlib.metadata
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast, get_args, Literal, TypeAlias
 
@@ -82,45 +83,6 @@ _PRODUCTION_TAG = 8
 
 _FlowNUTSMetrics: TypeAlias = dict[str, Array]
 _FlowNUTSPhase: TypeAlias = Literal["adaptation", "stabilization", "production"]
-# Restored checkpoint: chain states and tuning, replay and flow, adaptation
-# histories, phase counters, retained draws and metrics, initialization count,
-# phase durations, total duration, and frozen flow fingerprint.
-_FlowNUTSCheckpoint: TypeAlias = tuple[
-    HMCState,
-    HMCState,
-    Array,
-    Array,
-    Array,
-    _ReplayBuffer,
-    AbstractFlowDistribution,
-    list[Array],
-    list[Array],
-    list[float],
-    list[Array],
-    list[Array],
-    list[Array],
-    int,
-    int,
-    int,
-    Array,
-    Array,
-    Array,
-    Array,
-    Array,
-    Array,
-    Array,
-    Array,
-    Array,
-    Array,
-    Array,
-    int,
-    float,
-    float,
-    float,
-    float,
-    float,
-    dict[str, Any] | None,
-]
 
 
 class FlowNUTSConfig(StrictModule):
@@ -575,6 +537,113 @@ def sample_flow_nuts(
     flat_logdensity = lambda position: problem.log_density(unravel(position))
     started = time.perf_counter()
 
+    schedule = _FlowRunSchedule(
+        flow_config,
+        root_key,
+        chain_keys,
+        flat_logdensity,
+        doublings,
+        method,
+        interval,
+        destination,
+        compatibility,
+        started,
+    )
+    progress = _prepare_flow_nuts_run(
+        schedule,
+        resume_from,
+        problem,
+        initial_positions,
+        flat_reference,
+        dimension,
+        chains,
+        kinetic_plan,
+        warmup_steps,
+        draws,
+        target,
+        initial_step,
+    )
+    _adapt_flow_nuts_rounds(schedule, progress)
+    flow = progress.flow
+    if flow is None:
+        raise RuntimeError("Flow adaptation completed without a proposal distribution.")
+    if progress.frozen_flow_fingerprint is None:
+        progress.frozen_flow_fingerprint = _flow_fingerprint(flow)
+    _stabilize_flow_nuts(schedule, progress, flow)
+    _retain_flow_nuts_draws(schedule, progress, flow, draws)
+    return _flow_nuts_run_result(schedule, progress, flow, problem, chains, unravel)
+
+
+@dataclass(frozen=True, slots=True)
+class _FlowRunSchedule:
+    config: FlowNUTSConfig
+    root_key: Array
+    chain_keys: Array
+    flat_logdensity: _LogDensity
+    doublings: int
+    method: ChainMethod
+    interval: int
+    destination: Path | None
+    compatibility: Mapping[str, Any] | None
+    started: float
+
+
+@dataclass(slots=True)
+class _FlowNUTSRunState:
+    current_states: HMCState
+    warmup_states: HMCState
+    step_sizes: Array
+    inverse_mass_matrices: Array
+    warmup_durations: Array
+    replay: _ReplayBuffer
+    flow: AbstractFlowDistribution | None
+    training_losses: list[Array]
+    validation_losses: list[Array]
+    flow_training_durations: list[float]
+    adaptation_acceptance: list[Array]
+    adaptation_ess: list[Array]
+    adaptation_history_size: list[Array]
+    completed_rounds: int
+    completed_stabilization: int
+    completed_draws: int
+    flat_samples: Array
+    log_density: Array
+    acceptance_rate: Array
+    divergent: Array
+    energy: Array
+    num_integration_steps_array: Array
+    num_trajectory_expansions_array: Array
+    global_acceptance_rate: Array
+    global_accepted_count: Array
+    global_mean_log_acceptance_ratio: Array
+    global_nonfinite_count: Array
+    num_unique_initial_positions: int
+    nuts_adaptation_duration: float
+    flow_adaptation_duration: float
+    stabilization_duration: float
+    sampling_duration: float
+    previous_duration: float
+    frozen_flow_fingerprint: dict[str, Any] | None
+
+
+def _prepare_flow_nuts_run(
+    schedule: _FlowRunSchedule,
+    resume_from: str | Path | None,
+    problem: PosteriorProblem,
+    initial_positions: PyTree[Any] | None,
+    flat_reference: Array,
+    dimension: int,
+    chains: int,
+    kinetic_plan: MCMCMassAdaptationPlan,
+    warmup_steps: int,
+    draws: int,
+    target: float,
+    initial_step: float,
+) -> _FlowNUTSRunState:
+    root_key, chain_keys = schedule.root_key, schedule.chain_keys
+    method, doublings = schedule.method, schedule.doublings
+    flow_config, flat_logdensity = schedule.config, schedule.flat_logdensity
+    compatibility = schedule.compatibility
     if resume_from is None:
         if initial_positions is None:
             if problem.parameter_space.priors is None:
@@ -661,45 +730,46 @@ def sample_flow_nuts(
         sampling_duration = 0.0
         previous_duration = 0.0
         frozen_flow_fingerprint = None
+        progress = _FlowNUTSRunState(
+            current_states=current_states,
+            warmup_states=warmup_states,
+            step_sizes=step_sizes,
+            inverse_mass_matrices=inverse_mass_matrices,
+            warmup_durations=warmup_durations,
+            replay=replay,
+            flow=flow,
+            training_losses=training_losses,
+            validation_losses=validation_losses,
+            flow_training_durations=flow_training_durations,
+            adaptation_acceptance=adaptation_acceptance,
+            adaptation_ess=adaptation_ess,
+            adaptation_history_size=adaptation_history_size,
+            completed_rounds=completed_rounds,
+            completed_stabilization=completed_stabilization,
+            completed_draws=completed_draws,
+            flat_samples=flat_samples,
+            log_density=log_density,
+            acceptance_rate=acceptance_rate,
+            divergent=divergent,
+            energy=energy,
+            num_integration_steps_array=num_integration_steps_array,
+            num_trajectory_expansions_array=num_trajectory_expansions_array,
+            global_acceptance_rate=global_acceptance_rate,
+            global_accepted_count=global_accepted_count,
+            global_mean_log_acceptance_ratio=global_mean_log_acceptance_ratio,
+            global_nonfinite_count=global_nonfinite_count,
+            num_unique_initial_positions=num_unique_initial_positions,
+            nuts_adaptation_duration=nuts_adaptation_duration,
+            flow_adaptation_duration=flow_adaptation_duration,
+            stabilization_duration=stabilization_duration,
+            sampling_duration=sampling_duration,
+            previous_duration=previous_duration,
+            frozen_flow_fingerprint=frozen_flow_fingerprint,
+        )
     else:
         if compatibility is None:
             raise RuntimeError("Flow-NUTS resume compatibility was not initialized.")
-        (
-            current_states,
-            warmup_states,
-            step_sizes,
-            inverse_mass_matrices,
-            warmup_durations,
-            replay,
-            flow,
-            training_losses,
-            validation_losses,
-            flow_training_durations,
-            adaptation_acceptance,
-            adaptation_ess,
-            adaptation_history_size,
-            completed_rounds,
-            completed_stabilization,
-            completed_draws,
-            flat_samples,
-            log_density,
-            acceptance_rate,
-            divergent,
-            energy,
-            num_integration_steps_array,
-            num_trajectory_expansions_array,
-            global_acceptance_rate,
-            global_accepted_count,
-            global_mean_log_acceptance_ratio,
-            global_nonfinite_count,
-            num_unique_initial_positions,
-            nuts_adaptation_duration,
-            flow_adaptation_duration,
-            stabilization_duration,
-            sampling_duration,
-            previous_duration,
-            frozen_flow_fingerprint,
-        ) = _read_flow_nuts_checkpoint(
+        progress = _read_flow_nuts_checkpoint(
             Path(resume_from),
             compatibility=compatibility,
             problem=problem,
@@ -709,24 +779,85 @@ def sample_flow_nuts(
             chains=chains,
             config=flow_config,
         )
-        if completed_draws > draws:
+        if progress.completed_draws > draws:
             raise ValueError(
                 "num_samples cannot be smaller than completed checkpoint draws."
             )
+    return progress
 
-    while completed_rounds < flow_config.num_adaptation_rounds:
+
+def _publish_flow_nuts_run_checkpoint(
+    schedule: _FlowRunSchedule,
+    progress: _FlowNUTSRunState,
+    phase: _FlowNUTSPhase,
+    flow: AbstractFlowDistribution,
+) -> None:
+    destination, compatibility = schedule.destination, schedule.compatibility
+    started = schedule.started
+    chains = schedule.chain_keys.shape[0]
+    if destination is not None and compatibility is not None:
+        _write_flow_nuts_checkpoint(
+            destination,
+            compatibility=compatibility,
+            phase=phase,
+            completed_rounds=progress.completed_rounds,
+            completed_stabilization=progress.completed_stabilization,
+            completed_draws=progress.completed_draws,
+            current_states=progress.current_states,
+            warmup_states=progress.warmup_states,
+            step_sizes=progress.step_sizes,
+            inverse_mass_matrices=progress.inverse_mass_matrices,
+            warmup_durations=progress.warmup_durations,
+            replay=progress.replay,
+            flow=flow,
+            training_losses=tuple(progress.training_losses),
+            validation_losses=tuple(progress.validation_losses),
+            flow_training_durations=tuple(progress.flow_training_durations),
+            adaptation_acceptance=_stack_rows(progress.adaptation_acceptance, chains),
+            adaptation_ess=jnp.asarray(progress.adaptation_ess),
+            adaptation_history_size=jnp.asarray(progress.adaptation_history_size),
+            flat_samples=progress.flat_samples,
+            log_density=progress.log_density,
+            acceptance_rate=progress.acceptance_rate,
+            divergent=progress.divergent,
+            energy=progress.energy,
+            num_integration_steps=progress.num_integration_steps_array,
+            num_trajectory_expansions=progress.num_trajectory_expansions_array,
+            global_acceptance_rate=progress.global_acceptance_rate,
+            global_accepted_count=progress.global_accepted_count,
+            global_mean_log_acceptance_ratio=(progress.global_mean_log_acceptance_ratio),
+            global_nonfinite_count=progress.global_nonfinite_count,
+            num_unique_initial_positions=progress.num_unique_initial_positions,
+            nuts_adaptation_duration=progress.nuts_adaptation_duration,
+            flow_adaptation_duration=progress.flow_adaptation_duration,
+            stabilization_duration=progress.stabilization_duration,
+            sampling_duration=progress.sampling_duration,
+            duration_seconds=progress.previous_duration + time.perf_counter() - started,
+            frozen_flow_fingerprint=(
+                None if phase == "adaptation" else progress.frozen_flow_fingerprint
+            ),
+        )
+
+
+def _adapt_flow_nuts_rounds(
+    schedule: _FlowRunSchedule, progress: _FlowNUTSRunState
+) -> None:
+    chain_keys, root_key = schedule.chain_keys, schedule.root_key
+    flat_logdensity = schedule.flat_logdensity
+    flow_config, doublings, method = schedule.config, schedule.doublings, schedule.method
+    while progress.completed_rounds < flow_config.num_adaptation_rounds:
         round_started = time.perf_counter()
         local_keys = _indexed_chain_keys(
             chain_keys,
             phase=_ADAPTATION_LOCAL_TAG,
-            group=completed_rounds,
+            group=progress.completed_rounds,
             start=0,
             count=flow_config.num_local_adaptation_steps,
         )
-        current_states, local_positions, _ = _advance_nuts_collect(
-            current_states,
-            step_sizes,
-            inverse_mass_matrices,
+        progress.current_states, local_positions, _ = _advance_nuts_collect(
+            progress.current_states,
+            progress.step_sizes,
+            progress.inverse_mass_matrices,
             local_keys,
             flat_logdensity,
             max_num_doublings=doublings,
@@ -736,12 +867,15 @@ def sample_flow_nuts(
         replay_keys = _indexed_chain_keys(
             chain_keys,
             phase=_REPLAY_TAG,
-            group=completed_rounds,
+            group=progress.completed_rounds,
             start=0,
             count=replay_samples.shape[1],
         )
-        replay = _update_replay_compiled(replay, replay_samples, replay_keys)
-        replay_data = _replay_data(replay)
+        progress.replay = _update_replay_compiled(
+            progress.replay, replay_samples, replay_keys
+        )
+        replay_data = _replay_data(progress.replay)
+        flow = progress.flow
         if flow is None:
             flow = _build_default_flow(
                 _fold_path(root_key, _FLOW_INITIALIZATION_TAG),
@@ -752,7 +886,7 @@ def sample_flow_nuts(
             )
         training_started = time.perf_counter()
         flow, train_loss, validation_loss = _fit_flow(
-            _fold_path(root_key, _FLOW_TRAINING_TAG, completed_rounds),
+            _fold_path(root_key, _FLOW_TRAINING_TAG, progress.completed_rounds),
             flow,
             replay_data,
             learning_rate=flow_config.learning_rate,
@@ -761,172 +895,111 @@ def sample_flow_nuts(
             batch_size=flow_config.batch_size,
             validation_fraction=flow_config.validation_fraction,
         )
-        flow_training_durations.append(time.perf_counter() - training_started)
+        progress.flow_training_durations.append(time.perf_counter() - training_started)
         _validate_flow(
             flow,
             replay_data,
-            _fold_path(root_key, _FLOW_TRAINING_TAG, completed_rounds, 1),
+            _fold_path(root_key, _FLOW_TRAINING_TAG, progress.completed_rounds, 1),
         )
         global_keys = _indexed_chain_keys(
             chain_keys,
             phase=_ADAPTATION_GLOBAL_TAG,
-            group=completed_rounds,
+            group=progress.completed_rounds,
             start=0,
             count=1,
         )[:, 0]
         flow_states, flow_info = _advance_flow_chains(
             flow,
-            current_states,
+            progress.current_states,
             global_keys,
             flat_logdensity,
             num_steps=flow_config.num_global_adaptation_steps,
             chain_method=method,
         )
-        current_states = _initialize_nuts_states(
+        progress.current_states = _initialize_nuts_states(
             flow_states.position,
             flat_logdensity,
             chain_method=method,
         )
-        training_losses.append(train_loss)
-        validation_losses.append(validation_loss)
-        adaptation_acceptance.append(jnp.mean(flow_info.accepted, axis=1))
-        adaptation_ess.append(
+        progress.training_losses.append(train_loss)
+        progress.validation_losses.append(validation_loss)
+        progress.adaptation_acceptance.append(jnp.mean(flow_info.accepted, axis=1))
+        progress.adaptation_ess.append(
             _proposal_effective_sample_size(
                 flow_info.proposed_log_target,
                 flow_info.proposed_log_density,
             )
         )
-        adaptation_history_size.append(jnp.sum(replay.size))
-        completed_rounds += 1
-        jax.block_until_ready(current_states.position)
-        flow_adaptation_duration += time.perf_counter() - round_started
-        if destination is not None and compatibility is not None:
-            _write_flow_nuts_checkpoint(
-                destination,
-                compatibility=compatibility,
-                phase="adaptation",
-                completed_rounds=completed_rounds,
-                completed_stabilization=completed_stabilization,
-                completed_draws=completed_draws,
-                current_states=current_states,
-                warmup_states=warmup_states,
-                step_sizes=step_sizes,
-                inverse_mass_matrices=inverse_mass_matrices,
-                warmup_durations=warmup_durations,
-                replay=replay,
-                flow=flow,
-                training_losses=tuple(training_losses),
-                validation_losses=tuple(validation_losses),
-                flow_training_durations=tuple(flow_training_durations),
-                adaptation_acceptance=_stack_rows(adaptation_acceptance, chains),
-                adaptation_ess=jnp.asarray(adaptation_ess),
-                adaptation_history_size=jnp.asarray(adaptation_history_size),
-                flat_samples=flat_samples,
-                log_density=log_density,
-                acceptance_rate=acceptance_rate,
-                divergent=divergent,
-                energy=energy,
-                num_integration_steps=num_integration_steps_array,
-                num_trajectory_expansions=num_trajectory_expansions_array,
-                global_acceptance_rate=global_acceptance_rate,
-                global_accepted_count=global_accepted_count,
-                global_mean_log_acceptance_ratio=(global_mean_log_acceptance_ratio),
-                global_nonfinite_count=global_nonfinite_count,
-                num_unique_initial_positions=num_unique_initial_positions,
-                nuts_adaptation_duration=nuts_adaptation_duration,
-                flow_adaptation_duration=flow_adaptation_duration,
-                stabilization_duration=stabilization_duration,
-                sampling_duration=sampling_duration,
-                duration_seconds=previous_duration + time.perf_counter() - started,
-                frozen_flow_fingerprint=None,
-            )
+        progress.adaptation_history_size.append(jnp.sum(progress.replay.size))
+        progress.completed_rounds += 1
+        jax.block_until_ready(progress.current_states.position)
+        progress.flow_adaptation_duration += time.perf_counter() - round_started
+        progress.flow = flow
+        _publish_flow_nuts_run_checkpoint(schedule, progress, "adaptation", flow)
 
-    if flow is None:
-        raise RuntimeError("Flow adaptation completed without a proposal distribution.")
-    if frozen_flow_fingerprint is None:
-        frozen_flow_fingerprint = _flow_fingerprint(flow)
 
-    while completed_stabilization < flow_config.num_stabilization_steps:
+def _stabilize_flow_nuts(
+    schedule: _FlowRunSchedule,
+    progress: _FlowNUTSRunState,
+    flow: AbstractFlowDistribution,
+) -> None:
+    chain_keys = schedule.chain_keys
+    flat_logdensity = schedule.flat_logdensity
+    flow_config, doublings, method = schedule.config, schedule.doublings, schedule.method
+    interval = schedule.interval
+    while progress.completed_stabilization < flow_config.num_stabilization_steps:
         chunk = min(
             interval,
-            flow_config.num_stabilization_steps - completed_stabilization,
+            flow_config.num_stabilization_steps - progress.completed_stabilization,
         )
         phase_started = time.perf_counter()
         draw_keys = _indexed_chain_keys(
             chain_keys,
             phase=_STABILIZATION_TAG,
             group=0,
-            start=completed_stabilization,
+            start=progress.completed_stabilization,
             count=chunk,
         )
-        current_states, _, _ = _advance_nuts_collect(
-            current_states,
-            step_sizes,
-            inverse_mass_matrices,
+        progress.current_states, _, _ = _advance_nuts_collect(
+            progress.current_states,
+            progress.step_sizes,
+            progress.inverse_mass_matrices,
             draw_keys,
             flat_logdensity,
             max_num_doublings=doublings,
             chain_method=method,
         )
-        jax.block_until_ready(current_states.position)
-        stabilization_duration += time.perf_counter() - phase_started
-        completed_stabilization += chunk
-        if destination is not None and compatibility is not None:
-            _write_flow_nuts_checkpoint(
-                destination,
-                compatibility=compatibility,
-                phase="stabilization",
-                completed_rounds=completed_rounds,
-                completed_stabilization=completed_stabilization,
-                completed_draws=completed_draws,
-                current_states=current_states,
-                warmup_states=warmup_states,
-                step_sizes=step_sizes,
-                inverse_mass_matrices=inverse_mass_matrices,
-                warmup_durations=warmup_durations,
-                replay=replay,
-                flow=flow,
-                training_losses=tuple(training_losses),
-                validation_losses=tuple(validation_losses),
-                flow_training_durations=tuple(flow_training_durations),
-                adaptation_acceptance=_stack_rows(adaptation_acceptance, chains),
-                adaptation_ess=jnp.asarray(adaptation_ess),
-                adaptation_history_size=jnp.asarray(adaptation_history_size),
-                flat_samples=flat_samples,
-                log_density=log_density,
-                acceptance_rate=acceptance_rate,
-                divergent=divergent,
-                energy=energy,
-                num_integration_steps=num_integration_steps_array,
-                num_trajectory_expansions=num_trajectory_expansions_array,
-                global_acceptance_rate=global_acceptance_rate,
-                global_accepted_count=global_accepted_count,
-                global_mean_log_acceptance_ratio=(global_mean_log_acceptance_ratio),
-                global_nonfinite_count=global_nonfinite_count,
-                num_unique_initial_positions=num_unique_initial_positions,
-                nuts_adaptation_duration=nuts_adaptation_duration,
-                flow_adaptation_duration=flow_adaptation_duration,
-                stabilization_duration=stabilization_duration,
-                sampling_duration=sampling_duration,
-                duration_seconds=previous_duration + time.perf_counter() - started,
-                frozen_flow_fingerprint=frozen_flow_fingerprint,
-            )
+        jax.block_until_ready(progress.current_states.position)
+        progress.stabilization_duration += time.perf_counter() - phase_started
+        progress.completed_stabilization += chunk
+        _publish_flow_nuts_run_checkpoint(schedule, progress, "stabilization", flow)
 
-    while completed_draws < draws:
-        chunk = min(interval, draws - completed_draws)
+
+def _retain_flow_nuts_draws(
+    schedule: _FlowRunSchedule,
+    progress: _FlowNUTSRunState,
+    flow: AbstractFlowDistribution,
+    draws: int,
+) -> None:
+    chain_keys = schedule.chain_keys
+    flat_logdensity = schedule.flat_logdensity
+    flow_config, doublings, method = schedule.config, schedule.doublings, schedule.method
+    interval = schedule.interval
+    while progress.completed_draws < draws:
+        chunk = min(interval, draws - progress.completed_draws)
         phase_started = time.perf_counter()
         draw_keys = _indexed_chain_keys(
             chain_keys,
             phase=_PRODUCTION_TAG,
             group=0,
-            start=completed_draws,
+            start=progress.completed_draws,
             count=chunk,
         )
-        current_states, chunk_positions, metrics = _advance_composite_chains(
+        progress.current_states, chunk_positions, metrics = _advance_composite_chains(
             flow,
-            current_states,
-            step_sizes,
-            inverse_mass_matrices,
+            progress.current_states,
+            progress.step_sizes,
+            progress.inverse_mass_matrices,
             draw_keys,
             flat_logdensity,
             num_global_steps=flow_config.num_global_steps,
@@ -935,125 +1008,104 @@ def sample_flow_nuts(
             chain_method=method,
         )
         jax.block_until_ready(metrics["log_density"])
-        sampling_duration += time.perf_counter() - phase_started
-        flat_samples = jnp.concatenate((flat_samples, chunk_positions), axis=1)
-        log_density = jnp.concatenate((log_density, metrics["log_density"]), axis=1)
-        acceptance_rate = jnp.concatenate(
-            (acceptance_rate, metrics["acceptance_rate"]), axis=1
+        progress.sampling_duration += time.perf_counter() - phase_started
+        progress.flat_samples = jnp.concatenate(
+            (progress.flat_samples, chunk_positions), axis=1
         )
-        divergent = jnp.concatenate((divergent, metrics["divergent"]), axis=1)
-        energy = jnp.concatenate((energy, metrics["energy"]), axis=1)
-        num_integration_steps_array = jnp.concatenate(
+        progress.log_density = jnp.concatenate(
+            (progress.log_density, metrics["log_density"]), axis=1
+        )
+        progress.acceptance_rate = jnp.concatenate(
+            (progress.acceptance_rate, metrics["acceptance_rate"]), axis=1
+        )
+        progress.divergent = jnp.concatenate(
+            (progress.divergent, metrics["divergent"]), axis=1
+        )
+        progress.energy = jnp.concatenate((progress.energy, metrics["energy"]), axis=1)
+        progress.num_integration_steps_array = jnp.concatenate(
             (
-                num_integration_steps_array,
+                progress.num_integration_steps_array,
                 metrics["num_integration_steps"],
             ),
             axis=1,
         )
-        num_trajectory_expansions_array = jnp.concatenate(
+        progress.num_trajectory_expansions_array = jnp.concatenate(
             (
-                num_trajectory_expansions_array,
+                progress.num_trajectory_expansions_array,
                 metrics["num_trajectory_expansions"],
             ),
             axis=1,
         )
-        global_acceptance_rate = jnp.concatenate(
-            (global_acceptance_rate, metrics["global_acceptance_rate"]), axis=1
+        progress.global_acceptance_rate = jnp.concatenate(
+            (progress.global_acceptance_rate, metrics["global_acceptance_rate"]), axis=1
         )
-        global_accepted_count = jnp.concatenate(
-            (global_accepted_count, metrics["global_accepted_count"]), axis=1
+        progress.global_accepted_count = jnp.concatenate(
+            (progress.global_accepted_count, metrics["global_accepted_count"]), axis=1
         )
-        global_mean_log_acceptance_ratio = jnp.concatenate(
+        progress.global_mean_log_acceptance_ratio = jnp.concatenate(
             (
-                global_mean_log_acceptance_ratio,
+                progress.global_mean_log_acceptance_ratio,
                 metrics["global_mean_log_acceptance_ratio"],
             ),
             axis=1,
         )
-        global_nonfinite_count = jnp.concatenate(
-            (global_nonfinite_count, metrics["global_nonfinite_count"]), axis=1
+        progress.global_nonfinite_count = jnp.concatenate(
+            (progress.global_nonfinite_count, metrics["global_nonfinite_count"]), axis=1
         )
-        completed_draws += chunk
-        if destination is not None and compatibility is not None:
-            _write_flow_nuts_checkpoint(
-                destination,
-                compatibility=compatibility,
-                phase="production",
-                completed_rounds=completed_rounds,
-                completed_stabilization=completed_stabilization,
-                completed_draws=completed_draws,
-                current_states=current_states,
-                warmup_states=warmup_states,
-                step_sizes=step_sizes,
-                inverse_mass_matrices=inverse_mass_matrices,
-                warmup_durations=warmup_durations,
-                replay=replay,
-                flow=flow,
-                training_losses=tuple(training_losses),
-                validation_losses=tuple(validation_losses),
-                flow_training_durations=tuple(flow_training_durations),
-                adaptation_acceptance=_stack_rows(adaptation_acceptance, chains),
-                adaptation_ess=jnp.asarray(adaptation_ess),
-                adaptation_history_size=jnp.asarray(adaptation_history_size),
-                flat_samples=flat_samples,
-                log_density=log_density,
-                acceptance_rate=acceptance_rate,
-                divergent=divergent,
-                energy=energy,
-                num_integration_steps=num_integration_steps_array,
-                num_trajectory_expansions=num_trajectory_expansions_array,
-                global_acceptance_rate=global_acceptance_rate,
-                global_accepted_count=global_accepted_count,
-                global_mean_log_acceptance_ratio=(global_mean_log_acceptance_ratio),
-                global_nonfinite_count=global_nonfinite_count,
-                num_unique_initial_positions=num_unique_initial_positions,
-                nuts_adaptation_duration=nuts_adaptation_duration,
-                flow_adaptation_duration=flow_adaptation_duration,
-                stabilization_duration=stabilization_duration,
-                sampling_duration=sampling_duration,
-                duration_seconds=previous_duration + time.perf_counter() - started,
-                frozen_flow_fingerprint=frozen_flow_fingerprint,
-            )
+        progress.completed_draws += chunk
+        _publish_flow_nuts_run_checkpoint(schedule, progress, "production", flow)
 
-    if _flow_fingerprint(flow) != frozen_flow_fingerprint:
+
+def _flow_nuts_run_result(
+    schedule: _FlowRunSchedule,
+    progress: _FlowNUTSRunState,
+    flow: AbstractFlowDistribution,
+    problem: PosteriorProblem,
+    chains: int,
+    unravel: Callable[[Array], PyTree[Array]],
+) -> FlowNUTSResult:
+    started = schedule.started
+    chain_keys, root_key = schedule.chain_keys, schedule.root_key
+    flow_config, doublings, method = schedule.config, schedule.doublings, schedule.method
+    if _flow_fingerprint(flow) != progress.frozen_flow_fingerprint:
         raise RuntimeError("Frozen flow parameters changed during retained sampling.")
-    unconstrained_samples = jax.vmap(jax.vmap(unravel))(flat_samples)
+    unconstrained_samples = jax.vmap(jax.vmap(unravel))(progress.flat_samples)
     samples = problem.parameter_space.constrain(unconstrained_samples)
     diagnostics = mcmc_diagnostics(
         samples,
-        acceptance_rate=acceptance_rate,
-        divergent=divergent,
+        acceptance_rate=progress.acceptance_rate,
+        divergent=progress.divergent,
     )
     jax.block_until_ready(diagnostics.max_rhat)
     final_state_tuple = tuple(
         _unravel_hmc_state(state, unravel)
-        for state in _unstack_tree(current_states, chains)
+        for state in _unstack_tree(progress.current_states, chains)
     )
     warmup_state_tuple = tuple(
         _unravel_hmc_state(state, unravel)
-        for state in _unstack_tree(warmup_states, chains)
+        for state in _unstack_tree(progress.warmup_states, chains)
     )
     warmups = tuple(
         MCMCChainWarmup(
             state=warmup_state_tuple[index],
-            step_size=step_sizes[index],
-            inverse_mass_matrix=inverse_mass_matrices[index],
+            step_size=progress.step_sizes[index],
+            inverse_mass_matrix=progress.inverse_mass_matrices[index],
             num_integration_steps=None,
-            duration_seconds=float(warmup_durations[index]),
+            duration_seconds=float(progress.warmup_durations[index]),
         )
         for index in range(chains)
     )
-    total_duration = previous_duration + time.perf_counter() - started
+    total_duration = progress.previous_duration + time.perf_counter() - started
     mcmc = MCMCResult(
         problem=problem,
         samples=samples,
         unconstrained_samples=unconstrained_samples,
-        log_density=log_density,
-        acceptance_rate=acceptance_rate,
-        divergent=divergent,
-        energy=energy,
-        num_integration_steps=num_integration_steps_array,
-        num_trajectory_expansions=num_trajectory_expansions_array,
+        log_density=progress.log_density,
+        acceptance_rate=progress.acceptance_rate,
+        divergent=progress.divergent,
+        energy=progress.energy,
+        num_integration_steps=progress.num_integration_steps_array,
+        num_trajectory_expansions=progress.num_trajectory_expansions_array,
         final_states=final_state_tuple,
         warmup=warmups,
         diagnostics=diagnostics,
@@ -1064,31 +1116,35 @@ def sample_flow_nuts(
         max_num_doublings=doublings,
         chain_method=method,
         adaptation_duration_seconds=(
-            nuts_adaptation_duration + flow_adaptation_duration + stabilization_duration
+            progress.nuts_adaptation_duration
+            + progress.flow_adaptation_duration
+            + progress.stabilization_duration
         ),
-        sampling_duration_seconds=sampling_duration,
+        sampling_duration_seconds=progress.sampling_duration,
     )
     return FlowNUTSResult(
         mcmc=mcmc,
         flow=flow,
         config=flow_config,
-        training_losses=tuple(training_losses),
-        validation_losses=tuple(validation_losses),
-        flow_training_duration_seconds=tuple(flow_training_durations),
-        adaptation_global_acceptance_rate=_stack_rows(adaptation_acceptance, chains),
-        adaptation_proposal_ess=jnp.asarray(adaptation_ess),
-        adaptation_history_size=jnp.asarray(adaptation_history_size),
-        global_acceptance_rate=global_acceptance_rate,
-        global_accepted_count=global_accepted_count,
-        global_mean_log_acceptance_ratio=global_mean_log_acceptance_ratio,
-        global_nonfinite_count=global_nonfinite_count,
-        num_unique_initial_positions=num_unique_initial_positions,
-        nuts_adaptation_duration_seconds=nuts_adaptation_duration,
-        flow_adaptation_duration_seconds=flow_adaptation_duration,
-        stabilization_duration_seconds=stabilization_duration,
-        sampling_duration_seconds=sampling_duration,
+        training_losses=tuple(progress.training_losses),
+        validation_losses=tuple(progress.validation_losses),
+        flow_training_duration_seconds=tuple(progress.flow_training_durations),
+        adaptation_global_acceptance_rate=_stack_rows(
+            progress.adaptation_acceptance, chains
+        ),
+        adaptation_proposal_ess=jnp.asarray(progress.adaptation_ess),
+        adaptation_history_size=jnp.asarray(progress.adaptation_history_size),
+        global_acceptance_rate=progress.global_acceptance_rate,
+        global_accepted_count=progress.global_accepted_count,
+        global_mean_log_acceptance_ratio=progress.global_mean_log_acceptance_ratio,
+        global_nonfinite_count=progress.global_nonfinite_count,
+        num_unique_initial_positions=progress.num_unique_initial_positions,
+        nuts_adaptation_duration_seconds=progress.nuts_adaptation_duration,
+        flow_adaptation_duration_seconds=progress.flow_adaptation_duration,
+        stabilization_duration_seconds=progress.stabilization_duration,
+        sampling_duration_seconds=progress.sampling_duration,
         duration_seconds=total_duration,
-        history_memory_bytes=_tree_nbytes(replay),
+        history_memory_bytes=_tree_nbytes(progress.replay),
     )
 
 
@@ -1558,7 +1614,7 @@ def _read_flow_nuts_checkpoint(
     root_key: Array,
     chains: int,
     config: FlowNUTSConfig,
-) -> _FlowNUTSCheckpoint:
+) -> _FlowNUTSRunState:
     state, arrays = read_checkpoint_archive(
         source,
         kind="flow_nuts",
@@ -1710,7 +1766,7 @@ def _read_flow_nuts_checkpoint(
         _replay_data(replay),
         _fold_path(root_key, _FLOW_TRAINING_TAG, completed_rounds, 1),
     )
-    return (
+    return _FlowNUTSRunState(
         current_states,
         warmup_states,
         step_sizes,

@@ -2030,6 +2030,544 @@ class NativePlanarSource(StrictModule, NonTrainableState):
         return fresh
 
 
+type _CurveEndpointIds = tuple[tuple[str | None, str | None], ...]
+type _NativeScopeKeyBanks = tuple[tuple[tuple[str, tuple[str, ...]], ...], ...]
+
+
+def _prepare_curve_chart_identity(
+    curves: BoundaryAtlas | SegmentMesh,
+    curve_entity_ids: ArrayLike | None,
+    chart_ids: tuple[str, ...] | None,
+    chart_parameter_ranges: ArrayLike | None,
+    chart_endpoint_ids: _CurveEndpointIds | None,
+    /,
+) -> tuple[
+    int, str, np.ndarray, bool, np.ndarray | None, tuple[str, ...], _CurveEndpointIds
+]:
+    if isinstance(curves, BoundaryAtlas):
+        if curves.reference_dimension != 1 or curves.num_charts == 0:
+            raise ValueError("BoundaryAtlas curve sources need nonempty 1D charts.")
+        ambient = curves.ambient_dimension
+        source = normalized_identifier(curves.source_id, "source_id")
+        entity_ids = _entity_ids(
+            curves.source_entity_ids,
+            curves.num_charts,
+            "atlas-curve",
+            allow_repeated=True,
+        )
+    elif isinstance(curves, SegmentMesh):
+        ambient = 2
+        source = normalized_identifier(curves.source_id, "source_id")
+        entity_ids = _entity_ids(
+            curve_entity_ids,
+            curves.edges.shape[0],
+            "segment-curve",
+            allow_repeated=True,
+        )
+    else:
+        raise TypeError("curves must be BoundaryAtlas or SegmentMesh.")
+    if isinstance(curves, BoundaryAtlas) and curve_entity_ids is not None:
+        entity_ids = _entity_ids(
+            curve_entity_ids,
+            curves.num_charts,
+            "atlas-curve",
+            allow_repeated=True,
+        )
+    repeated = np.unique(entity_ids).size != entity_ids.size
+    ranges = None
+    if chart_parameter_ranges is not None:
+        ranges = np.asarray(chart_parameter_ranges, dtype=np.float64)
+        if (
+            ranges.shape != (entity_ids.size, 2)
+            or not np.all(np.isfinite(ranges))
+            or np.any(ranges[:, 0] == ranges[:, 1])
+        ):
+            raise ValueError(
+                "chart_parameter_ranges must contain two distinct finite source parameters per chart."
+            )
+        ranges = np.array(ranges, dtype=np.float64, copy=True)
+        ranges.setflags(write=False)
+    if chart_ids is None:
+        if repeated:
+            raise ValueError(
+                "Repeated curve entity IDs require persistent chart_ids and source parameter ranges."
+            )
+        chart_names = tuple(f"{source}:curve:{int(value)}" for value in entity_ids)
+    else:
+        chart_names = tuple(normalized_identifier(name, "chart_id") for name in chart_ids)
+        if len(chart_names) != entity_ids.size or len(set(chart_names)) != len(
+            chart_names
+        ):
+            raise ValueError("chart_ids must be unique, with one ID per source chart.")
+    if repeated and ranges is None:
+        raise ValueError(
+            "Repeated curve entity IDs require source-defined chart_parameter_ranges."
+        )
+    raw_endpoint_ids: tuple[tuple[str | None, str | None], ...] = (
+        () if chart_endpoint_ids is None else tuple(chart_endpoint_ids)
+    )
+    if raw_endpoint_ids and (
+        len(raw_endpoint_ids) != entity_ids.size
+        or any(len(pair) != 2 for pair in raw_endpoint_ids)
+    ):
+        raise ValueError(
+            "chart_endpoint_ids must contain two source vertex IDs per chart."
+        )
+    endpoint_ids: tuple[tuple[str | None, str | None], ...] = tuple(
+        (pair[0], pair[1]) for pair in raw_endpoint_ids
+    )
+    if any(
+        value is not None and (not isinstance(value, str) or not value.strip())
+        for pair in endpoint_ids
+        for value in pair
+    ):
+        raise ValueError("chart_endpoint_ids must contain nonempty source vertex IDs.")
+    return ambient, source, entity_ids, repeated, ranges, chart_names, endpoint_ids
+
+
+def _prepare_curve_endpoint_identity(
+    curves: BoundaryAtlas | SegmentMesh,
+    gap_domain: MeshingDomain | None,
+    source: str,
+    revision: str,
+    entity_ids: np.ndarray,
+    endpoint_ids: _CurveEndpointIds,
+    vertex_entity_ids: ArrayLike | None,
+    /,
+) -> tuple[_CurveEndpointIds, np.ndarray, tuple[str | int, ...], tuple[str, ...]]:
+    if gap_domain is not None:
+        if not isinstance(gap_domain, MeshingDomain):
+            raise TypeError("gap_domain must be a MeshingDomain or None.")
+        if (gap_domain.source_id, gap_domain.source_revision) != (source, revision):
+            raise ValueError("gap_domain must bind the curve source ID and revision.")
+        if endpoint_ids:
+            domain_vertex_slot_by_key = {
+                gap_domain.entity_id(0, slot): slot
+                for slot in range(len(gap_domain.source_indices[0]))
+            }
+            resolved_pairs: list[tuple[str | None, str | None]] = []
+            for pair in endpoint_ids:
+                resolved: list[str | None] = []
+                for endpoint in pair:
+                    if endpoint is None:
+                        resolved.append(None)
+                        continue
+                    direct_slot = domain_vertex_slot_by_key.get(endpoint)
+                    raw_identity = source_entity_id(
+                        source,
+                        revision,
+                        gap_domain.source_kinds[0],
+                        endpoint,
+                    )
+                    raw_slot = domain_vertex_slot_by_key.get(raw_identity)
+                    if (
+                        direct_slot is not None
+                        and raw_slot is not None
+                        and direct_slot != raw_slot
+                    ):
+                        raise ValueError(
+                            "Curve endpoint key has conflicting canonical and authored-source resolutions."
+                        )
+                    slot = direct_slot if direct_slot is not None else raw_slot
+                    if slot is None:
+                        raise ValueError(
+                            "Curve endpoint key is absent from gap_domain's declared source corners."
+                        )
+                    resolved.append(gap_domain.entity_id(0, slot))
+                resolved_pairs.append((resolved[0], resolved[1]))
+            endpoint_ids = tuple(resolved_pairs)
+        else:
+            resolved_endpoints: list[tuple[str | None, str | None]] = []
+            for curve_id in entity_ids.tolist():
+                curve_identity = source_entity_id(
+                    source,
+                    revision,
+                    gap_domain.source_kinds[1],
+                    int(curve_id),
+                )
+                curve_slot = gap_domain.resolve_entity_id(1, curve_identity)
+                curve = gap_domain.curves[curve_slot]
+                resolved_endpoints.append(
+                    (
+                        gap_domain.entity_id(0, curve.start),
+                        gap_domain.entity_id(0, curve.end),
+                    )
+                )
+            endpoint_ids = tuple(resolved_endpoints)
+
+        domain_ids = np.asarray(gap_domain.scope_entity_ids(0), dtype=np.int64)
+        domain_keys = tuple(
+            gap_domain.source_entity_key_for_scope(0, int(identifier))[0]
+            for identifier in domain_ids.tolist()
+        )
+        if isinstance(curves, SegmentMesh):
+            vertex_ids = _entity_ids(
+                vertex_entity_ids, curves.vertices.shape[0], "segment-vertex"
+            )
+            domain_key_by_id = {
+                int(identifier): key
+                for identifier, key in zip(domain_ids.tolist(), domain_keys, strict=True)
+            }
+            if any(int(identifier) not in domain_key_by_id for identifier in vertex_ids):
+                raise ValueError(
+                    "SegmentMesh vertex IDs must resolve in gap_domain's declared corner bank."
+                )
+            vertex_keys = tuple(
+                domain_key_by_id[int(identifier)] for identifier in vertex_ids.tolist()
+            )
+        else:
+            if vertex_entity_ids is not None:
+                explicit = _entity_ids(vertex_entity_ids, len(domain_ids), "atlas-vertex")
+                if not np.array_equal(explicit, domain_ids):
+                    raise ValueError(
+                        "Explicit atlas vertex IDs must equal the bound gap_domain corner bank."
+                    )
+            vertex_ids = np.array(domain_ids, dtype=np.int64, copy=True)
+            vertex_keys = domain_keys
+        vertex_source_ids = tuple(
+            key
+            if isinstance(key, str)
+            else source_entity_id(source, revision, "vertex", key)
+            for key in vertex_keys
+        )
+    elif isinstance(curves, SegmentMesh):
+        vertex_ids = _entity_ids(
+            vertex_entity_ids, curves.vertices.shape[0], "segment-vertex"
+        )
+        vertex_keys = tuple(int(value) for value in vertex_ids.tolist())
+        vertex_source_ids = tuple(
+            source_entity_id(source, revision, "vertex", key) for key in vertex_keys
+        )
+    else:
+        vertex_keys = tuple(
+            sorted(
+                {value for pair in endpoint_ids for value in pair if value is not None}
+            )
+        )
+        vertex_source_ids = tuple(
+            source_entity_id(source, revision, "vertex", key) for key in vertex_keys
+        )
+        if vertex_entity_ids is None:
+            vertex_ids = np.asarray(
+                _numeric_entity_ids(
+                    "native-curve-vertex",
+                    vertex_source_ids,
+                    tuple(() for _ in vertex_source_ids),
+                ),
+                dtype=np.int64,
+            )
+        else:
+            vertex_ids = _entity_ids(vertex_entity_ids, len(vertex_keys), "atlas-vertex")
+    vertex_ids = np.array(vertex_ids, dtype=np.int64, copy=True)
+    vertex_ids.setflags(write=False)
+    return endpoint_ids, vertex_ids, vertex_keys, vertex_source_ids
+
+
+def _prepare_curve_scope_identity(
+    gap_domain: MeshingDomain | None,
+    source: str,
+    revision: str,
+    entity_ids: np.ndarray,
+    endpoint_ids: _CurveEndpointIds,
+    vertex_ids: np.ndarray,
+    vertex_source_ids: tuple[str, ...],
+    /,
+) -> tuple[tuple[np.ndarray, ...], _NativeScopeKeyBanks, tuple[str, ...], np.ndarray]:
+    scope_id_banks: list[np.ndarray] = []
+    scope_key_banks: list[tuple[tuple[str, tuple[str, ...]], ...]] = []
+    scope_set_ids: list[str] = []
+    if gap_domain is not None:
+        for dimension in range(4):
+            raw_ids = gap_domain.scope_entity_ids(dimension)
+            identifiers = np.array(raw_ids, dtype=np.int64, copy=True)
+            keys = tuple(
+                gap_domain.source_entity_key_for_scope(dimension, int(identifier))
+                for identifier in identifiers.tolist()
+            )
+            identifiers.setflags(write=False)
+            scope_id_banks.append(identifiers)
+            scope_key_banks.append(keys)
+            scope_set_ids.append(gap_domain.scope_entity_set_id(dimension))
+
+        domain_curve_scope_ids = np.asarray(
+            gap_domain.scope_entity_ids(1), dtype=np.int64
+        )
+        domain_curve_scope_id_by_key = dict(
+            zip(
+                scope_key_banks[1],
+                domain_curve_scope_ids.tolist(),
+                strict=True,
+            )
+        )
+
+        chart_scope_ids = np.empty((entity_ids.size,), dtype=np.int64)
+        for row, (curve_id, endpoints) in enumerate(
+            zip(entity_ids.tolist(), endpoint_ids, strict=True)
+        ):
+            candidates = [
+                slot
+                for slot, source_curve_id in enumerate(gap_domain.source_indices[1])
+                if int(source_curve_id) == int(curve_id)
+            ]
+            declared = {value for value in endpoints if value is not None}
+            if declared:
+                candidates = [
+                    slot
+                    for slot in candidates
+                    if declared.issubset(
+                        {
+                            gap_domain.entity_id(0, gap_domain.curves[slot].start),
+                            gap_domain.entity_id(0, gap_domain.curves[slot].end),
+                        }
+                    )
+                ]
+            if len(candidates) != 1:
+                raise ValueError(
+                    "Curve chart must resolve to exactly one source curve occurrence in gap_domain."
+                )
+            candidate = candidates[0]
+            candidate_key = (
+                gap_domain.entity_id(1, candidate),
+                gap_domain.source_occurrences[1][candidate],
+            )
+            try:
+                chart_scope_ids[row] = domain_curve_scope_id_by_key[candidate_key]
+            except KeyError as error:
+                raise ValueError(
+                    "Curve chart is absent from gap_domain's canonical scope bank."
+                ) from error
+    else:
+        vertex_bank = tuple(
+            sorted(
+                zip(
+                    vertex_source_ids,
+                    (tuple() for _ in vertex_source_ids),
+                    (int(value) for value in vertex_ids.tolist()),
+                    strict=True,
+                ),
+                key=lambda bank_row: bank_row[2],
+            )
+        )
+        curve_scope_values = tuple(int(value) for value in np.unique(entity_ids).tolist())
+        curve_bank = tuple(
+            (
+                source_entity_id(source, revision, "curve", curve_id),
+                (),
+                curve_id,
+            )
+            for curve_id in curve_scope_values
+        )
+        banks = (
+            vertex_bank,
+            curve_bank,
+            (),
+            (),
+        )
+        for dimension, bank in enumerate(banks):
+            identifiers = np.asarray([value for _, _, value in bank], dtype=np.int64)
+            identifiers.setflags(write=False)
+            scope_id_banks.append(identifiers)
+            scope_key_banks.append(tuple((name, path) for name, path, _ in bank))
+            scope_set_ids.append(_plc_scope_set_id(source, revision, dimension, bank))
+        chart_scope_ids = np.array(entity_ids, dtype=np.int64, copy=True)
+    chart_scope_ids.setflags(write=False)
+    return (
+        tuple(scope_id_banks),
+        tuple(scope_key_banks),
+        tuple(scope_set_ids),
+        chart_scope_ids,
+    )
+
+
+def _validate_point_query_curve_charts(
+    source: NativeCurveSource, query: ParametricCurveBoundarySource, /
+) -> list[int]:
+    chart_row_by_id = {identifier: row for row, identifier in enumerate(source.chart_ids)}
+    source_chart_rows: list[int] = []
+    curve_scope_ids: list[int] = []
+    for row, (entity_id, occurrence, chart_id, parameter_range) in enumerate(
+        zip(
+            query.curve_entity_ids,
+            query.occurrence_paths,
+            query.chart_ids,
+            query.parameter_ranges,
+            strict=True,
+        )
+    ):
+        chart_row = chart_row_by_id.get(chart_id)
+        if chart_row is None:
+            raise ValueError(
+                "Curve point query names a chart absent from the source owner."
+            )
+        source_chart_rows.append(chart_row)
+        curve_scope_id = int(source.chart_scope_entity_ids[chart_row])
+        curve_scope_ids.append(curve_scope_id)
+        expected_key = source.source_entity_key_for_scope(1, curve_scope_id)
+        expected_range = (
+            (0.0, 1.0)
+            if source.chart_parameter_ranges is None
+            else tuple(float(value) for value in source.chart_parameter_ranges[chart_row])
+        )
+        if (entity_id, tuple(occurrence)) != expected_key or tuple(
+            float(value) for value in parameter_range
+        ) != expected_range:
+            raise ValueError(
+                "Curve point query changed an authored chart identity or range."
+            )
+        carrier = query.curves[row]
+        first, last = expected_range
+        if isinstance(source.curves, SegmentMesh):
+            edge = np.asarray(source.curves.edges, dtype=np.int64)[chart_row]
+            source_points = np.asarray(source.curves.vertices, dtype=np.float64)[edge]
+            if (
+                not isinstance(carrier, SegmentChartCurve)
+                or not np.array_equal(np.asarray(carrier.start), source_points[0])
+                or not np.array_equal(np.asarray(carrier.end), source_points[1])
+                or carrier.first != first
+                or carrier.last != last
+            ):
+                raise ValueError(
+                    "Curve point query changed its SegmentMesh source chart."
+                )
+        else:
+            from ._native_curve import _AtlasCurveCarrier
+
+            if (
+                not isinstance(carrier, _AtlasCurveCarrier)
+                or carrier.mapping is not source.curves.mapping
+                or carrier.chart_row != chart_row
+                or carrier.first != first
+                or carrier.last != last
+            ):
+                raise ValueError(
+                    "Curve point query changed its BoundaryAtlas source chart."
+                )
+    source.validate_curve_boundary_query(
+        query, np.asarray(sorted(set(curve_scope_ids)), dtype=np.int64)
+    )
+    return source_chart_rows
+
+
+def _authored_atlas_endpoint_enclosures(
+    source: NativeCurveSource,
+    query: ParametricCurveBoundarySource,
+    query_row: int,
+    source_row: int,
+    /,
+) -> tuple[
+    tuple[tuple[str, tuple[str, ...]] | None, ...],
+    tuple[tuple[tuple[float, ...], tuple[float, ...]] | None, ...],
+]:
+    endpoints = (
+        (None, None)
+        if not source.chart_endpoint_ids
+        else source.chart_endpoint_ids[source_row]
+    )
+    point_keys_list: list[tuple[str, tuple[str, ...]] | None] = []
+    supplied_pairs_list: list[tuple[tuple[float, ...], tuple[float, ...]] | None] = []
+    for endpoint in endpoints:
+        if endpoint is None:
+            point_keys_list.append(None)
+            supplied_pairs_list.append(None)
+            continue
+        vertex_row = (
+            source.vertex_entity_keys.index(endpoint)
+            if source.gap_domain is None
+            else source.gap_domain.resolve_entity_id(0, endpoint)
+        )
+        point_id = int(source.vertex_entity_ids[vertex_row])
+        point_keys_list.append(source.source_entity_key_for_scope(0, point_id))
+        if source.gap_domain is None:
+            supplied_pairs_list.append(None)
+            continue
+        source_lower, source_upper = source.gap_domain.source_corner_point_bounds(
+            vertex_row
+        )
+        supplied = query.endpoint_point_bounds[query_row][len(point_keys_list) - 1]
+        if supplied is None:
+            raise ValueError(
+                "Curve point query omits its domain-bound endpoint enclosure."
+            )
+        for value, low, high in zip(supplied[0], source_lower, source_upper, strict=True):
+            if Fraction.from_float(float(value)) > low:
+                raise ValueError("Curve endpoint lower bound excludes its source corner.")
+        for value, low, high in zip(supplied[1], source_lower, source_upper, strict=True):
+            if Fraction.from_float(float(value)) < high:
+                raise ValueError("Curve endpoint upper bound excludes its source corner.")
+        supplied_pairs_list.append(supplied)
+    return tuple(point_keys_list), tuple(supplied_pairs_list)
+
+
+def _point_query_endpoint_enclosures(
+    source: NativeCurveSource,
+    query: ParametricCurveBoundarySource,
+    source_chart_rows: list[int],
+    /,
+) -> dict[tuple[str, tuple[str, ...]], tuple[np.ndarray, np.ndarray]]:
+    expected_point_bounds: dict[
+        tuple[str, tuple[str, ...]], tuple[np.ndarray, np.ndarray]
+    ] = {}
+    for query_row, source_row in enumerate(source_chart_rows):
+        curve_id = query.chart_ids[query_row]
+        parameter_range = query.parameter_ranges[query_row]
+        if isinstance(source.curves, SegmentMesh):
+            edge = np.asarray(source.curves.edges, dtype=np.int64)[source_row]
+            vertex_rows = tuple(int(value) for value in edge)
+            point_keys = tuple(
+                source.source_entity_key_for_scope(
+                    0, int(source.vertex_entity_ids[vertex_row])
+                )
+                for vertex_row in vertex_rows
+            )
+            source_points = np.asarray(source.curves.vertices, dtype=np.float64)[
+                np.asarray(vertex_rows, dtype=np.int64)
+            ]
+            supplied_pairs = tuple(
+                (tuple(point), tuple(point)) for point in source_points
+            )
+        else:
+            point_keys, supplied_pairs = _authored_atlas_endpoint_enclosures(
+                source, query, query_row, source_row
+            )
+        actual_keys = query.endpoint_source_keys[query_row]
+        if point_keys != actual_keys:
+            raise ValueError(
+                "Curve point query endpoint identities differ from the source owner."
+            )
+        for side, (key, parameter, supplied) in enumerate(
+            zip(point_keys, parameter_range, supplied_pairs, strict=True)
+        ):
+            if key is None:
+                if supplied is not None:
+                    raise ValueError(
+                        "An unidentified curve endpoint cannot carry source point bounds."
+                    )
+                continue
+            if supplied is not None:
+                if query.endpoint_point_bounds[query_row][side] != supplied:
+                    raise ValueError(
+                        "Curve point query changed a source endpoint enclosure."
+                    )
+            lower, upper = query.chart_point_bounds(curve_id, parameter)
+            if supplied is not None:
+                lower = np.maximum(lower, np.asarray(supplied[0], dtype=np.float64))
+                upper = np.minimum(upper, np.asarray(supplied[1], dtype=np.float64))
+            if np.any(lower > upper):
+                raise ValueError(
+                    "Curve endpoint point enclosures have empty intersection."
+                )
+            previous = expected_point_bounds.get(key)
+            if previous is not None:
+                lower = np.maximum(lower, previous[0])
+                upper = np.minimum(upper, previous[1])
+                if np.any(lower > upper):
+                    raise ValueError(
+                        "Repeated curve endpoint identities have disjoint enclosures."
+                    )
+            expected_point_bounds[key] = (np.asarray(lower), np.asarray(upper))
+    return expected_point_bounds
+
+
 @final
 class NativeCurveSource(StrictModule, NonTrainableState):
     """Parametric curve charts or a source segment network.
@@ -2079,90 +2617,15 @@ class NativeCurveSource(StrictModule, NonTrainableState):
     ) -> None:
         declared_revision = normalized_identifier(source_revision, "source_revision")
         revision = declared_revision
-        if isinstance(curves, BoundaryAtlas):
-            if curves.reference_dimension != 1 or curves.num_charts == 0:
-                raise ValueError("BoundaryAtlas curve sources need nonempty 1D charts.")
-            ambient = curves.ambient_dimension
-            source = normalized_identifier(curves.source_id, "source_id")
-            entity_ids = _entity_ids(
-                curves.source_entity_ids,
-                curves.num_charts,
-                "atlas-curve",
-                allow_repeated=True,
-            )
-        elif isinstance(curves, SegmentMesh):
-            ambient = 2
-            source = normalized_identifier(curves.source_id, "source_id")
-            entity_ids = _entity_ids(
+        ambient, source, entity_ids, repeated, ranges, chart_names, endpoint_ids = (
+            _prepare_curve_chart_identity(
+                curves,
                 curve_entity_ids,
-                curves.edges.shape[0],
-                "segment-curve",
-                allow_repeated=True,
+                chart_ids,
+                chart_parameter_ranges,
+                chart_endpoint_ids,
             )
-        else:
-            raise TypeError("curves must be BoundaryAtlas or SegmentMesh.")
-        if isinstance(curves, BoundaryAtlas) and curve_entity_ids is not None:
-            entity_ids = _entity_ids(
-                curve_entity_ids,
-                curves.num_charts,
-                "atlas-curve",
-                allow_repeated=True,
-            )
-        repeated = np.unique(entity_ids).size != entity_ids.size
-        ranges = None
-        if chart_parameter_ranges is not None:
-            ranges = np.asarray(chart_parameter_ranges, dtype=np.float64)
-            if (
-                ranges.shape != (entity_ids.size, 2)
-                or not np.all(np.isfinite(ranges))
-                or np.any(ranges[:, 0] == ranges[:, 1])
-            ):
-                raise ValueError(
-                    "chart_parameter_ranges must contain two distinct finite source parameters per chart."
-                )
-            ranges = np.array(ranges, dtype=np.float64, copy=True)
-            ranges.setflags(write=False)
-        if chart_ids is None:
-            if repeated:
-                raise ValueError(
-                    "Repeated curve entity IDs require persistent chart_ids and source parameter ranges."
-                )
-            chart_names = tuple(f"{source}:curve:{int(value)}" for value in entity_ids)
-        else:
-            chart_names = tuple(
-                normalized_identifier(name, "chart_id") for name in chart_ids
-            )
-            if len(chart_names) != entity_ids.size or len(set(chart_names)) != len(
-                chart_names
-            ):
-                raise ValueError(
-                    "chart_ids must be unique, with one ID per source chart."
-                )
-        if repeated and ranges is None:
-            raise ValueError(
-                "Repeated curve entity IDs require source-defined chart_parameter_ranges."
-            )
-        raw_endpoint_ids: tuple[tuple[str | None, str | None], ...] = (
-            () if chart_endpoint_ids is None else tuple(chart_endpoint_ids)
         )
-        if raw_endpoint_ids and (
-            len(raw_endpoint_ids) != entity_ids.size
-            or any(len(pair) != 2 for pair in raw_endpoint_ids)
-        ):
-            raise ValueError(
-                "chart_endpoint_ids must contain two source vertex IDs per chart."
-            )
-        endpoint_ids: tuple[tuple[str | None, str | None], ...] = tuple(
-            (pair[0], pair[1]) for pair in raw_endpoint_ids
-        )
-        if any(
-            value is not None and (not isinstance(value, str) or not value.strip())
-            for pair in endpoint_ids
-            for value in pair
-        ):
-            raise ValueError(
-                "chart_endpoint_ids must contain nonempty source vertex IDs."
-            )
         if gap_domain is None:
             revision = canonical_fingerprint(
                 {
@@ -2181,245 +2644,28 @@ class NativeCurveSource(StrictModule, NonTrainableState):
                     else array_tree_fingerprint(np.asarray(vertex_entity_ids)),
                 }
             )
-        if gap_domain is not None:
-            if not isinstance(gap_domain, MeshingDomain):
-                raise TypeError("gap_domain must be a MeshingDomain or None.")
-            if (gap_domain.source_id, gap_domain.source_revision) != (source, revision):
-                raise ValueError("gap_domain must bind the curve source ID and revision.")
-            if endpoint_ids:
-                domain_vertex_slot_by_key = {
-                    gap_domain.entity_id(0, slot): slot
-                    for slot in range(len(gap_domain.source_indices[0]))
-                }
-                resolved_pairs: list[tuple[str | None, str | None]] = []
-                for pair in endpoint_ids:
-                    resolved: list[str | None] = []
-                    for endpoint in pair:
-                        if endpoint is None:
-                            resolved.append(None)
-                            continue
-                        direct_slot = domain_vertex_slot_by_key.get(endpoint)
-                        raw_identity = source_entity_id(
-                            source,
-                            revision,
-                            gap_domain.source_kinds[0],
-                            endpoint,
-                        )
-                        raw_slot = domain_vertex_slot_by_key.get(raw_identity)
-                        if (
-                            direct_slot is not None
-                            and raw_slot is not None
-                            and direct_slot != raw_slot
-                        ):
-                            raise ValueError(
-                                "Curve endpoint key has conflicting canonical and authored-source resolutions."
-                            )
-                        slot = direct_slot if direct_slot is not None else raw_slot
-                        if slot is None:
-                            raise ValueError(
-                                "Curve endpoint key is absent from gap_domain's declared source corners."
-                            )
-                        resolved.append(gap_domain.entity_id(0, slot))
-                    resolved_pairs.append((resolved[0], resolved[1]))
-                endpoint_ids = tuple(resolved_pairs)
-            else:
-                resolved_endpoints: list[tuple[str | None, str | None]] = []
-                for curve_id in entity_ids.tolist():
-                    curve_identity = source_entity_id(
-                        source,
-                        revision,
-                        gap_domain.source_kinds[1],
-                        int(curve_id),
-                    )
-                    curve_slot = gap_domain.resolve_entity_id(1, curve_identity)
-                    curve = gap_domain.curves[curve_slot]
-                    resolved_endpoints.append(
-                        (
-                            gap_domain.entity_id(0, curve.start),
-                            gap_domain.entity_id(0, curve.end),
-                        )
-                    )
-                endpoint_ids = tuple(resolved_endpoints)
-
-            domain_ids = np.asarray(gap_domain.scope_entity_ids(0), dtype=np.int64)
-            domain_keys = tuple(
-                gap_domain.source_entity_key_for_scope(0, int(identifier))[0]
-                for identifier in domain_ids.tolist()
+        endpoint_ids, vertex_ids, vertex_keys, vertex_source_ids = (
+            _prepare_curve_endpoint_identity(
+                curves,
+                gap_domain,
+                source,
+                revision,
+                entity_ids,
+                endpoint_ids,
+                vertex_entity_ids,
             )
-            if isinstance(curves, SegmentMesh):
-                vertex_ids = _entity_ids(
-                    vertex_entity_ids, curves.vertices.shape[0], "segment-vertex"
-                )
-                domain_key_by_id = {
-                    int(identifier): key
-                    for identifier, key in zip(
-                        domain_ids.tolist(), domain_keys, strict=True
-                    )
-                }
-                if any(
-                    int(identifier) not in domain_key_by_id for identifier in vertex_ids
-                ):
-                    raise ValueError(
-                        "SegmentMesh vertex IDs must resolve in gap_domain's declared corner bank."
-                    )
-                vertex_keys = tuple(
-                    domain_key_by_id[int(identifier)]
-                    for identifier in vertex_ids.tolist()
-                )
-            else:
-                if vertex_entity_ids is not None:
-                    explicit = _entity_ids(
-                        vertex_entity_ids, len(domain_ids), "atlas-vertex"
-                    )
-                    if not np.array_equal(explicit, domain_ids):
-                        raise ValueError(
-                            "Explicit atlas vertex IDs must equal the bound gap_domain corner bank."
-                        )
-                vertex_ids = np.array(domain_ids, dtype=np.int64, copy=True)
-                vertex_keys = domain_keys
-            vertex_source_ids = tuple(
-                key
-                if isinstance(key, str)
-                else source_entity_id(source, revision, "vertex", key)
-                for key in vertex_keys
+        )
+        scope_id_banks, scope_key_banks, scope_set_ids, chart_scope_ids = (
+            _prepare_curve_scope_identity(
+                gap_domain,
+                source,
+                revision,
+                entity_ids,
+                endpoint_ids,
+                vertex_ids,
+                vertex_source_ids,
             )
-        elif isinstance(curves, SegmentMesh):
-            vertex_ids = _entity_ids(
-                vertex_entity_ids, curves.vertices.shape[0], "segment-vertex"
-            )
-            vertex_keys = tuple(int(value) for value in vertex_ids.tolist())
-            vertex_source_ids = tuple(
-                source_entity_id(source, revision, "vertex", key) for key in vertex_keys
-            )
-        else:
-            vertex_keys = tuple(
-                sorted(
-                    {
-                        value
-                        for pair in endpoint_ids
-                        for value in pair
-                        if value is not None
-                    }
-                )
-            )
-            vertex_source_ids = tuple(
-                source_entity_id(source, revision, "vertex", key) for key in vertex_keys
-            )
-            if vertex_entity_ids is None:
-                vertex_ids = np.asarray(
-                    _numeric_entity_ids(
-                        "native-curve-vertex",
-                        vertex_source_ids,
-                        tuple(() for _ in vertex_source_ids),
-                    ),
-                    dtype=np.int64,
-                )
-            else:
-                vertex_ids = _entity_ids(
-                    vertex_entity_ids, len(vertex_keys), "atlas-vertex"
-                )
-        vertex_ids = np.array(vertex_ids, dtype=np.int64, copy=True)
-        vertex_ids.setflags(write=False)
-        scope_id_banks: list[np.ndarray] = []
-        scope_key_banks: list[tuple[tuple[str, tuple[str, ...]], ...]] = []
-        scope_set_ids: list[str] = []
-        if gap_domain is not None:
-            for dimension in range(4):
-                raw_ids = gap_domain.scope_entity_ids(dimension)
-                identifiers = np.array(raw_ids, dtype=np.int64, copy=True)
-                keys = tuple(
-                    gap_domain.source_entity_key_for_scope(dimension, int(identifier))
-                    for identifier in identifiers.tolist()
-                )
-                identifiers.setflags(write=False)
-                scope_id_banks.append(identifiers)
-                scope_key_banks.append(keys)
-                scope_set_ids.append(gap_domain.scope_entity_set_id(dimension))
-
-            domain_curve_scope_ids = np.asarray(
-                gap_domain.scope_entity_ids(1), dtype=np.int64
-            )
-            domain_curve_scope_id_by_key = dict(
-                zip(
-                    scope_key_banks[1],
-                    domain_curve_scope_ids.tolist(),
-                    strict=True,
-                )
-            )
-
-            chart_scope_ids = np.empty((entity_ids.size,), dtype=np.int64)
-            for row, (curve_id, endpoints) in enumerate(
-                zip(entity_ids.tolist(), endpoint_ids, strict=True)
-            ):
-                candidates = [
-                    slot
-                    for slot, source_curve_id in enumerate(gap_domain.source_indices[1])
-                    if int(source_curve_id) == int(curve_id)
-                ]
-                declared = {value for value in endpoints if value is not None}
-                if declared:
-                    candidates = [
-                        slot
-                        for slot in candidates
-                        if declared.issubset(
-                            {
-                                gap_domain.entity_id(0, gap_domain.curves[slot].start),
-                                gap_domain.entity_id(0, gap_domain.curves[slot].end),
-                            }
-                        )
-                    ]
-                if len(candidates) != 1:
-                    raise ValueError(
-                        "Curve chart must resolve to exactly one source curve occurrence in gap_domain."
-                    )
-                candidate = candidates[0]
-                candidate_key = (
-                    gap_domain.entity_id(1, candidate),
-                    gap_domain.source_occurrences[1][candidate],
-                )
-                try:
-                    chart_scope_ids[row] = domain_curve_scope_id_by_key[candidate_key]
-                except KeyError as error:
-                    raise ValueError(
-                        "Curve chart is absent from gap_domain's canonical scope bank."
-                    ) from error
-        else:
-            vertex_bank = tuple(
-                sorted(
-                    zip(
-                        vertex_source_ids,
-                        (tuple() for _ in vertex_source_ids),
-                        (int(value) for value in vertex_ids.tolist()),
-                        strict=True,
-                    ),
-                    key=lambda bank_row: bank_row[2],
-                )
-            )
-            curve_scope_values = tuple(
-                int(value) for value in np.unique(entity_ids).tolist()
-            )
-            curve_bank = tuple(
-                (
-                    source_entity_id(source, revision, "curve", curve_id),
-                    (),
-                    curve_id,
-                )
-                for curve_id in curve_scope_values
-            )
-            banks = (
-                vertex_bank,
-                curve_bank,
-                (),
-                (),
-            )
-            for dimension, bank in enumerate(banks):
-                identifiers = np.asarray([value for _, _, value in bank], dtype=np.int64)
-                identifiers.setflags(write=False)
-                scope_id_banks.append(identifiers)
-                scope_key_banks.append(tuple((name, path) for name, path, _ in bank))
-                scope_set_ids.append(_plc_scope_set_id(source, revision, dimension, bank))
-            chart_scope_ids = np.array(entity_ids, dtype=np.int64, copy=True)
-        chart_scope_ids.setflags(write=False)
+        )
         vertex_scope_set_id = scope_set_ids[0]
         curve_scope_set_id = scope_set_ids[1]
         if repeated and not endpoint_ids and gap_domain is None:
@@ -2720,181 +2966,10 @@ class NativeCurveSource(StrictModule, NonTrainableState):
                 "requested_point_ids must be a nonempty set of unique point IDs."
             )
 
-        chart_row_by_id = {
-            identifier: row for row, identifier in enumerate(self.chart_ids)
-        }
-        source_chart_rows: list[int] = []
-        curve_scope_ids: list[int] = []
-        for row, (entity_id, occurrence, chart_id, parameter_range) in enumerate(
-            zip(
-                query.curve_entity_ids,
-                query.occurrence_paths,
-                query.chart_ids,
-                query.parameter_ranges,
-                strict=True,
-            )
-        ):
-            chart_row = chart_row_by_id.get(chart_id)
-            if chart_row is None:
-                raise ValueError(
-                    "Curve point query names a chart absent from the source owner."
-                )
-            source_chart_rows.append(chart_row)
-            curve_scope_id = int(self.chart_scope_entity_ids[chart_row])
-            curve_scope_ids.append(curve_scope_id)
-            expected_key = self.source_entity_key_for_scope(1, curve_scope_id)
-            expected_range = (
-                (0.0, 1.0)
-                if self.chart_parameter_ranges is None
-                else tuple(
-                    float(value) for value in self.chart_parameter_ranges[chart_row]
-                )
-            )
-            if (entity_id, tuple(occurrence)) != expected_key or tuple(
-                float(value) for value in parameter_range
-            ) != expected_range:
-                raise ValueError(
-                    "Curve point query changed an authored chart identity or range."
-                )
-            carrier = query.curves[row]
-            first, last = expected_range
-            if isinstance(self.curves, SegmentMesh):
-                edge = np.asarray(self.curves.edges, dtype=np.int64)[chart_row]
-                source_points = np.asarray(self.curves.vertices, dtype=np.float64)[edge]
-                if (
-                    not isinstance(carrier, SegmentChartCurve)
-                    or not np.array_equal(np.asarray(carrier.start), source_points[0])
-                    or not np.array_equal(np.asarray(carrier.end), source_points[1])
-                    or carrier.first != first
-                    or carrier.last != last
-                ):
-                    raise ValueError(
-                        "Curve point query changed its SegmentMesh source chart."
-                    )
-            else:
-                from ._native_curve import _AtlasCurveCarrier
-
-                if (
-                    not isinstance(carrier, _AtlasCurveCarrier)
-                    or carrier.mapping is not self.curves.mapping
-                    or carrier.chart_row != chart_row
-                    or carrier.first != first
-                    or carrier.last != last
-                ):
-                    raise ValueError(
-                        "Curve point query changed its BoundaryAtlas source chart."
-                    )
-        self.validate_curve_boundary_query(
-            query, np.asarray(sorted(set(curve_scope_ids)), dtype=np.int64)
+        source_chart_rows = _validate_point_query_curve_charts(self, query)
+        expected_point_bounds = _point_query_endpoint_enclosures(
+            self, query, source_chart_rows
         )
-
-        expected_point_bounds: dict[
-            tuple[str, tuple[str, ...]], tuple[np.ndarray, np.ndarray]
-        ] = {}
-        for query_row, source_row in enumerate(source_chart_rows):
-            curve_id = query.chart_ids[query_row]
-            parameter_range = query.parameter_ranges[query_row]
-            if isinstance(self.curves, SegmentMesh):
-                edge = np.asarray(self.curves.edges, dtype=np.int64)[source_row]
-                vertex_rows = tuple(int(value) for value in edge)
-                point_keys = tuple(
-                    self.source_entity_key_for_scope(
-                        0, int(self.vertex_entity_ids[vertex_row])
-                    )
-                    for vertex_row in vertex_rows
-                )
-                source_points = np.asarray(self.curves.vertices, dtype=np.float64)[
-                    np.asarray(vertex_rows, dtype=np.int64)
-                ]
-                supplied_pairs = tuple(
-                    (tuple(point), tuple(point)) for point in source_points
-                )
-            else:
-                endpoints = (
-                    (None, None)
-                    if not self.chart_endpoint_ids
-                    else self.chart_endpoint_ids[source_row]
-                )
-                point_keys_list = []
-                supplied_pairs_list = []
-                for endpoint in endpoints:
-                    if endpoint is None:
-                        point_keys_list.append(None)
-                        supplied_pairs_list.append(None)
-                        continue
-                    vertex_row = (
-                        self.vertex_entity_keys.index(endpoint)
-                        if self.gap_domain is None
-                        else self.gap_domain.resolve_entity_id(0, endpoint)
-                    )
-                    point_id = int(self.vertex_entity_ids[vertex_row])
-                    point_keys_list.append(self.source_entity_key_for_scope(0, point_id))
-                    if self.gap_domain is None:
-                        supplied_pairs_list.append(None)
-                        continue
-                    source_lower, source_upper = (
-                        self.gap_domain.source_corner_point_bounds(vertex_row)
-                    )
-                    supplied = query.endpoint_point_bounds[query_row][
-                        len(point_keys_list) - 1
-                    ]
-                    if supplied is None:
-                        raise ValueError(
-                            "Curve point query omits its domain-bound endpoint enclosure."
-                        )
-                    for value, low, high in zip(
-                        supplied[0], source_lower, source_upper, strict=True
-                    ):
-                        if Fraction.from_float(float(value)) > low:
-                            raise ValueError(
-                                "Curve endpoint lower bound excludes its source corner."
-                            )
-                    for value, low, high in zip(
-                        supplied[1], source_lower, source_upper, strict=True
-                    ):
-                        if Fraction.from_float(float(value)) < high:
-                            raise ValueError(
-                                "Curve endpoint upper bound excludes its source corner."
-                            )
-                    supplied_pairs_list.append(supplied)
-                point_keys = tuple(point_keys_list)
-                supplied_pairs = tuple(supplied_pairs_list)
-            actual_keys = query.endpoint_source_keys[query_row]
-            if point_keys != actual_keys:
-                raise ValueError(
-                    "Curve point query endpoint identities differ from the source owner."
-                )
-            for side, (key, parameter, supplied) in enumerate(
-                zip(point_keys, parameter_range, supplied_pairs, strict=True)
-            ):
-                if key is None:
-                    if supplied is not None:
-                        raise ValueError(
-                            "An unidentified curve endpoint cannot carry source point bounds."
-                        )
-                    continue
-                if supplied is not None:
-                    if query.endpoint_point_bounds[query_row][side] != supplied:
-                        raise ValueError(
-                            "Curve point query changed a source endpoint enclosure."
-                        )
-                lower, upper = query.chart_point_bounds(curve_id, parameter)
-                if supplied is not None:
-                    lower = np.maximum(lower, np.asarray(supplied[0], dtype=np.float64))
-                    upper = np.minimum(upper, np.asarray(supplied[1], dtype=np.float64))
-                if np.any(lower > upper):
-                    raise ValueError(
-                        "Curve endpoint point enclosures have empty intersection."
-                    )
-                previous = expected_point_bounds.get(key)
-                if previous is not None:
-                    lower = np.maximum(lower, previous[0])
-                    upper = np.minimum(upper, previous[1])
-                    if np.any(lower > upper):
-                        raise ValueError(
-                            "Repeated curve endpoint identities have disjoint enclosures."
-                        )
-                expected_point_bounds[key] = (np.asarray(lower), np.asarray(upper))
 
         expected_keys = tuple(sorted(expected_point_bounds))
         actual_keys = tuple(
@@ -4097,6 +4172,575 @@ class _StoredOwnerDefault:
 _STORED_OWNER = _StoredOwnerDefault()
 
 
+def _admit_layer_core_incidence(
+    layers: BoundaryLayerMesh,
+    complex_: PiecewiseLinearComplex,
+    source: str,
+    revision: str,
+    column_index: np.ndarray,
+    vertex_layer_ids: ArrayLike,
+    cap_polygon_ids: ArrayLike,
+    layer_regions: ArrayLike,
+    region_entity_ids: ArrayLike,
+    region_occurrence_paths: tuple[tuple[str, ...], ...],
+    region_ids: tuple[str, ...] | None,
+    core_region_map: ArrayLike | None,
+    /,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    tuple[str, ...],
+    np.ndarray,
+    np.ndarray,
+    tuple[tuple[str, ...], ...],
+    tuple[np.ndarray, ...],
+    _NativeScopeKeyBanks,
+    tuple[str, ...],
+]:
+    vertex_map = np.asarray(vertex_layer_ids)
+    polygon_map = np.asarray(cap_polygon_ids)
+    regions_input = np.asarray(layer_regions)
+    columns = np.asarray(column_index)
+    vertex_count = len(complex_.vertex_ids)
+    layer_cell_count = sum(block.cell_count for block in layers.mesh.blocks)
+    layer_vertex_count = layers.mesh.coordinates.shape[0]
+    cap_cell_count = (
+        0 if layers.cap is None else sum(block.cell_count for block in layers.cap.blocks)
+    )
+    if (
+        vertex_map.shape != (vertex_count,)
+        or not np.issubdtype(vertex_map.dtype, np.integer)
+        or np.any(vertex_map < -1)
+        or np.any(vertex_map >= layer_vertex_count)
+    ):
+        raise ValueError(
+            "vertex_layer_ids must map PLC vertices into layer vertices or -1."
+        )
+    polygon_count = np.asarray(complex_.polygon_facets).shape[0]
+    if (
+        polygon_map.shape != (cap_cell_count,)
+        or not np.issubdtype(polygon_map.dtype, np.integer)
+        or np.any(polygon_map < 0)
+        or np.any(polygon_map >= polygon_count)
+        or np.unique(polygon_map).size != polygon_map.size
+    ):
+        raise ValueError(
+            "cap_polygon_ids must map each cap cell to a distinct PLC polygon."
+        )
+    if regions_input.shape != (layer_cell_count,) or not np.issubdtype(
+        regions_input.dtype, np.integer
+    ):
+        raise ValueError(
+            "layer_regions must contain one integer material per layer cell."
+        )
+    names, core_map = prepare_layer_region_identity(
+        complex_,
+        np.asarray(regions_input, dtype=np.int64),
+        region_ids,
+        core_region_map,
+    )
+    region_entity_ids_array = np.asarray(region_entity_ids)
+    region_paths = tuple(
+        tuple(normalized_identifier(part, "region_occurrence") for part in path)
+        for path in region_occurrence_paths
+    )
+    if (
+        region_entity_ids_array.shape != (len(names),)
+        or not np.issubdtype(region_entity_ids_array.dtype, np.integer)
+        or np.any(region_entity_ids_array < 0)
+        or np.unique(region_entity_ids_array).size != len(names)
+        or len(region_paths) != len(names)
+    ):
+        raise ValueError(
+            "region_entity_ids and region_occurrence_paths must align with authored composite region IDs."
+        )
+    region_entity_ids_array = np.array(region_entity_ids_array, dtype=np.int64, copy=True)
+    region_entity_ids_array.setflags(write=False)
+    plc_id_banks, plc_key_banks, plc_set_ids = _prepare_plc_scope_banks(
+        complex_, source, revision
+    )
+    region_order = np.argsort(region_entity_ids_array, kind="stable")
+    region_scope_ids = np.array(
+        region_entity_ids_array[region_order], dtype=np.int64, copy=True
+    )
+    region_scope_ids.setflags(write=False)
+    region_scope_keys = tuple(
+        (names[int(row)], region_paths[int(row)]) for row in region_order.tolist()
+    )
+    region_scope_set_id = canonical_fingerprint(
+        {
+            "kind": "layer-core-region-entity-set",
+            "source_id": source,
+            "source_revision": revision,
+            "entities": region_scope_keys,
+        }
+    )
+    scope_id_banks = (*plc_id_banks[:3], region_scope_ids)
+    scope_key_banks = (*plc_key_banks[:3], region_scope_keys)
+    scope_set_ids = (*plc_set_ids[:3], region_scope_set_id)
+    if (
+        columns.shape != (layer_cell_count,)
+        or not np.issubdtype(columns.dtype, np.integer)
+        or np.any(columns < 0)
+    ):
+        raise ValueError(
+            "column_index must give one stable nonnegative column ID per layer cell."
+        )
+    return (
+        vertex_map,
+        polygon_map,
+        regions_input,
+        names,
+        core_map,
+        region_entity_ids_array,
+        region_paths,
+        scope_id_banks,
+        scope_key_banks,
+        scope_set_ids,
+    )
+
+
+def _admit_layer_core_boundary(
+    source: str,
+    revision: str,
+    source_wall: CellMesh,
+    source_boundary_scope: MeshingScope | None,
+    source_domain: MeshingDomain | PiecewiseLinearDomain | None,
+    fidelity_source: SourceBoundaryQuery | None,
+    source_wall_charts: SurfaceSourceCharts | None,
+    source_boundary_charts: SurfaceSourceCharts | None,
+    source_boundary_schedule: NativeSurfaceSchedule | None,
+    /,
+) -> None:
+    if source_boundary_scope is not None and (
+        source_boundary_scope.source_id != source
+        or source_boundary_scope.source_revision != revision
+    ):
+        raise ValueError("source_boundary_scope must bind source_id and source_revision.")
+    if source_domain is not None and (
+        source_domain.source_id != source or source_domain.source_revision != revision
+    ):
+        raise ValueError("source_domain must bind source_id and source_revision.")
+    if fidelity_source is not None:
+        _bound_source_query(fidelity_source, source, revision)
+    if source_wall_charts is not None:
+        if not isinstance(source_wall_charts, SurfaceSourceCharts):
+            raise TypeError("source_wall_charts must be SurfaceSourceCharts or None.")
+        if (source_wall_charts.source_id, source_wall_charts.source_revision) != (
+            source,
+            revision,
+        ):
+            raise ValueError("source_wall_charts must bind source identity.")
+        source_wall_charts.require_root(source_wall, source_wall_charts.geometry)
+        if source_domain is not None and (
+            not isinstance(source_domain, MeshingDomain)
+            or source_wall_charts.domain.domain_id != source_domain.domain_id
+        ):
+            raise ValueError("source_wall_charts must retain the original source domain.")
+    if source_boundary_charts is not None:
+        if not isinstance(source_boundary_charts, SurfaceSourceCharts):
+            raise TypeError("source_boundary_charts must be SurfaceSourceCharts or None.")
+        if (
+            fidelity_source is None
+            or (
+                source_domain is not None
+                and (
+                    not isinstance(source_domain, MeshingDomain)
+                    or source_boundary_charts.domain.domain_id != source_domain.domain_id
+                )
+            )
+            or (
+                source_wall_charts is not None
+                and source_wall_charts.domain.domain_id
+                != source_boundary_charts.domain.domain_id
+            )
+        ):
+            raise ValueError(
+                "Full boundary charts require their original domain and query."
+            )
+        source_boundary_charts.require_root(
+            source_boundary_charts.mesh, source_boundary_charts.geometry
+        )
+        source_boundary_charts.require_bound(
+            source_boundary_charts.mesh,
+            source_boundary_charts.geometry,
+            fidelity_source,
+        )
+    if source_boundary_schedule is not None:
+        if not isinstance(source_boundary_schedule, NativeSurfaceSchedule):
+            raise TypeError(
+                "source_boundary_schedule must be NativeSurfaceSchedule or None."
+            )
+        if source_boundary_charts is None:
+            raise ValueError(
+                "An original surface schedule requires its source boundary atlas."
+            )
+        stored_curve = source_boundary_schedule.curve_schedule
+        curve_schedule = NativeCurveSchedule(
+            quadrature_intervals=stored_curve.quadrature_intervals,
+            quadrature_order=stored_curve.quadrature_order,
+            fidelity_samples=stored_curve.fidelity_samples,
+        )
+        schedule = NativeSurfaceSchedule(
+            quality_angle_degrees=source_boundary_schedule.quality_angle_degrees,
+            spacing_fraction=source_boundary_schedule.spacing_fraction,
+            minimum_edge_samples=source_boundary_schedule.minimum_edge_samples,
+            normal_deviation_aim=source_boundary_schedule.normal_deviation_aim,
+            maximum_curve_samples=source_boundary_schedule.maximum_curve_samples,
+            curve_schedule=curve_schedule,
+        )
+        if (
+            curve_schedule.schedule_id != stored_curve.schedule_id
+            or schedule.schedule_id != source_boundary_schedule.schedule_id
+        ):
+            raise ValueError("The original boundary surface schedule changed.")
+
+
+def _admit_layer_core_wall_projection(
+    source: str,
+    revision: str,
+    source_domain: MeshingDomain | PiecewiseLinearDomain | None,
+    wall_association: GeometryAssociation | None,
+    source_wall_projection: NativeBRepProjection | None,
+    source_wall_association_policy: AssociationPropagationPolicy | None,
+    /,
+) -> None:
+    if wall_association is not None and (
+        wall_association.source_id != source
+        or wall_association.source_revision != revision
+    ):
+        raise ValueError("wall_association must bind source_id and source_revision.")
+    if (source_wall_projection is None) != (source_wall_association_policy is None):
+        raise ValueError(
+            "Wall projection and association policy must be retained together."
+        )
+    if source_wall_projection is not None:
+        if not isinstance(source_wall_projection, NativeBRepProjection) or not isinstance(
+            source_wall_association_policy, AssociationPropagationPolicy
+        ):
+            raise TypeError(
+                "Projected wall authority requires its native BRep query and association policy."
+            )
+        if (
+            wall_association is None
+            or wall_association.association_kind is not GeometryAssociationKind.BREP
+            or not isinstance(source_domain, MeshingDomain)
+            or source_domain.brep_authority is None
+            or source_wall_projection.model_id != source_domain.brep_authority.model_id
+            or source_wall_projection.source_id != source
+            or source_wall_projection.source_revision != revision
+            or source_wall_projection.ambient_dimension != 3
+        ):
+            raise ValueError(
+                "Wall projection must bind the original BRep model and wall association."
+            )
+        stored_projection_policy = source_wall_projection.policy
+        projection_policy = BRepProjectionPolicy(
+            ambiguity_tolerance=stored_projection_policy.ambiguity_tolerance,
+            parametric_tolerance=stored_projection_policy.parametric_tolerance,
+            classifier_tolerance=stored_projection_policy.classifier_tolerance,
+        )
+        association_policy = AssociationPropagationPolicy(
+            classification_tolerance=source_wall_association_policy.classification_tolerance,
+            maximum_residual=source_wall_association_policy.maximum_residual,
+        )
+        if (
+            projection_policy.policy_id != stored_projection_policy.policy_id
+            or association_policy.policy_id != source_wall_association_policy.policy_id
+        ):
+            raise ValueError("Wall projection or association policy changed.")
+
+
+def _admit_layer_core_refinement(
+    layers: BoundaryLayerMesh,
+    source_domain: MeshingDomain | PiecewiseLinearDomain | None,
+    cap_refinement: Literal["fixed", "conforming"],
+    noncap_refinement: Literal["fixed", "conforming"],
+    layer_control: BoundaryLayerControl | None,
+    layer_policy: BoundaryLayerPolicy | None,
+    /,
+) -> None:
+    if cap_refinement not in ("fixed", "conforming"):
+        raise ValueError("cap_refinement must be 'fixed' or 'conforming'.")
+    if noncap_refinement not in ("fixed", "conforming"):
+        raise ValueError("noncap_refinement must be 'fixed' or 'conforming'.")
+    if (layer_control is None) != (layer_policy is None):
+        raise ValueError("Authored layer control and policy must be retained together.")
+    if (
+        cap_refinement == "conforming" or noncap_refinement == "conforming"
+    ) and layer_control is None:
+        raise ValueError(
+            "Conforming execution requires the authored layer control and policy."
+        )
+    if layer_control is not None:
+        if not isinstance(layer_control, BoundaryLayerControl) or not isinstance(
+            layer_policy, BoundaryLayerPolicy
+        ):
+            raise TypeError(
+                "Authored layers require BoundaryLayerControl and BoundaryLayerPolicy."
+            )
+        model = (
+            source_domain.brep_authority
+            if isinstance(source_domain, MeshingDomain)
+            else None
+        )
+        control = BoundaryLayerControl.from_stored_fields(
+            layer_control, source_model=model
+        )
+        from ...discretization._cell_geometry_validity import CellValidityPolicy
+
+        validity = CellValidityPolicy(
+            relative_determinant_floor=layer_policy.validity.relative_determinant_floor,
+            relative_planarity_tolerance=layer_policy.validity.relative_planarity_tolerance,
+        )
+        policy = BoundaryLayerPolicy(
+            proximity_samples=layer_policy.proximity_samples,
+            proximity_fraction=layer_policy.proximity_fraction,
+            curvature_fraction=layer_policy.curvature_fraction,
+            medial_tolerance=layer_policy.medial_tolerance,
+            reduction_factor=layer_policy.reduction_factor,
+            simplex_cap=layer_policy.simplex_cap,
+            validity=validity,
+        )
+        if (
+            control.control_id != layers.control_id
+            or validity.policy_id != layer_policy.validity.policy_id
+            or policy.policy_id != layer_policy.policy_id
+            or policy.policy_id != layers.policy_id
+        ):
+            raise ValueError(
+                "Authored control and policy must match the accepted layers."
+            )
+
+
+def _admit_layer_core_transport(
+    source: str,
+    revision: str,
+    complex_: PiecewiseLinearComplex,
+    cap_refinement: Literal["fixed", "conforming"],
+    noncap_refinement: Literal["fixed", "conforming"],
+    reference_source: NativeLayerCoreSource | None,
+    mapped_domain: MappedReferenceDomain | None,
+    core_power_source: NativePolyhedralSource | None,
+    /,
+) -> None:
+    if reference_source is not None and (
+        reference_source.cap_refinement != cap_refinement
+        or reference_source.noncap_refinement != noncap_refinement
+    ):
+        raise ValueError(
+            "Mapped physical and reference sources must share cap refinement."
+        )
+    if (reference_source is None) != (mapped_domain is None):
+        raise ValueError("reference_source and mapped_domain must be supplied together.")
+    if mapped_domain is not None and (
+        mapped_domain.source_id != source or mapped_domain.source_revision != revision
+    ):
+        raise ValueError("mapped_domain must bind source_id and source_revision.")
+    if core_power_source is not None:
+        if not isinstance(core_power_source, NativePolyhedralSource):
+            raise TypeError("core_power_source must be NativePolyhedralSource or None.")
+        if (
+            (core_power_source.source_id, core_power_source.source_revision)
+            != (source, revision)
+            or core_power_source.complex.complex_id != complex_.complex_id
+            or (
+                None
+                if core_power_source.mapped_domain is None
+                else core_power_source.mapped_domain.domain_id
+            )
+            != (None if mapped_domain is None else mapped_domain.domain_id)
+        ):
+            raise ValueError(
+                "core_power_source must bind this fixed core PLC and mapped domain."
+            )
+
+
+def _admit_layer_core_facet_ancestry(
+    complex_: PiecewiseLinearComplex,
+    source_domain: MeshingDomain | PiecewiseLinearDomain | None,
+    core_facet_source_ids: tuple[str | None, ...] | None,
+    core_facet_source_occurrence_paths: tuple[tuple[str, ...] | None, ...] | None,
+    /,
+) -> tuple[tuple[str | None, ...], tuple[tuple[str, ...] | None, ...]]:
+    facet_sources = (
+        tuple(complex_.facet_ids)
+        if core_facet_source_ids is None
+        else tuple(core_facet_source_ids)
+    )
+    if len(facet_sources) != len(complex_.facet_ids) or any(
+        value is not None and (not isinstance(value, str) or not value.strip())
+        for value in facet_sources
+    ):
+        raise ValueError("core_facet_source_ids must align with PLC facet identities.")
+    facet_paths = (
+        tuple(None for _ in facet_sources)
+        if core_facet_source_occurrence_paths is None
+        else tuple(
+            None
+            if path is None
+            else tuple(normalized_identifier(part, "source_occurrence") for part in path)
+            for path in core_facet_source_occurrence_paths
+        )
+    )
+    if (
+        len(facet_paths) != len(facet_sources)
+        or any(
+            (facet is None) != (path is None)
+            for facet, path in zip(facet_sources, facet_paths, strict=True)
+        )
+        or (
+            source_domain is not None
+            and any(
+                facet is not None and path is None
+                for facet, path in zip(facet_sources, facet_paths, strict=True)
+            )
+        )
+    ):
+        raise ValueError(
+            "Core facet source IDs and occurrence paths must align exactly with source-domain incidence."
+        )
+    return facet_sources, facet_paths
+
+
+def _admit_layer_core_periodic_ancestry(
+    layers: BoundaryLayerMesh,
+    complex_: PiecewiseLinearComplex,
+    core_vertex_representatives: ArrayLike | None,
+    core_vertex_shifts: ArrayLike | None,
+    core_seam_polygon_pairs: ArrayLike | None,
+    /,
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, str | None]:
+    vertex_count = len(complex_.vertex_ids)
+    periodic_values = (
+        core_vertex_representatives,
+        core_vertex_shifts,
+        core_seam_polygon_pairs,
+    )
+    periodic_topology = layers.mesh.periodic_topology
+    periodic_topology_id = (
+        None if periodic_topology is None else periodic_topology.periodic_topology_id
+    )
+    if all(value is None for value in periodic_values):
+        representatives = shifts = seam_pairs = None
+    elif any(value is None for value in periodic_values):
+        raise ValueError(
+            "Periodic core representatives, shifts, and seam pairs are joint data."
+        )
+    else:
+        if periodic_topology is None:
+            raise ValueError(
+                "Periodic core ancestry requires a periodic accepted layer mesh."
+            )
+        representatives = np.asarray(core_vertex_representatives)
+        shifts = np.asarray(core_vertex_shifts)
+        seam_pairs = np.asarray(core_seam_polygon_pairs)
+        polygon_count = np.asarray(complex_.polygon_facets).shape[0]
+        if (
+            representatives.shape != (vertex_count,)
+            or not np.issubdtype(representatives.dtype, np.integer)
+            or np.any(representatives < 0)
+            or np.any(representatives >= vertex_count)
+            or shifts.shape != (vertex_count, periodic_topology.cell.rank)
+            or not np.issubdtype(shifts.dtype, np.integer)
+            or seam_pairs.ndim != 2
+            or seam_pairs.shape[1] != 2
+            or not np.issubdtype(seam_pairs.dtype, np.integer)
+            or np.any(seam_pairs < 0)
+            or np.any(seam_pairs >= polygon_count)
+            or np.any(seam_pairs[:, 0] == seam_pairs[:, 1])
+        ):
+            raise ValueError(
+                "Periodic core ancestry must align with PLC vertices, the layer orbit rank, and polygons."
+            )
+        representatives = np.array(representatives, dtype=np.int64, copy=True)
+        shifts = np.array(shifts, dtype=np.int64, copy=True)
+        seam_pairs = np.array(seam_pairs, dtype=np.int64, copy=True)
+        for array in (representatives, shifts, seam_pairs):
+            array.setflags(write=False)
+    return representatives, shifts, seam_pairs, periodic_topology_id
+
+
+def _layer_core_binding_identity(binding: NativeLayerCoreSource, /) -> str:
+    """Fingerprint only the admitted, stored layer/core authorities and maps."""
+    return canonical_fingerprint(
+        {
+            "kind": "native-layer-core-source",
+            "source": binding.source_id,
+            "revision": binding.source_revision,
+            "layers": binding.layers.result_id,
+            "complex": binding.complex.complex_id,
+            "cap_refinement": binding.cap_refinement,
+            **(
+                {"noncap_refinement": binding.noncap_refinement}
+                if binding.noncap_refinement != "fixed"
+                else {}
+            ),
+            "layer_control": None
+            if binding.layer_control is None
+            else binding.layer_control.control_id,
+            "layer_policy": None
+            if binding.layer_policy is None
+            else binding.layer_policy.policy_id,
+            "identity_maps": array_tree_fingerprint(
+                (binding.vertex_layer_ids, binding.cap_polygon_ids, binding.layer_regions)
+            ),
+            "region_ids": binding.region_ids,
+            "region_entity_ids": array_tree_fingerprint(binding.region_entity_ids),
+            "region_occurrence_paths": binding.region_occurrence_paths,
+            "core_region_map": array_tree_fingerprint(binding.core_region_map),
+            "original_boundary": None
+            if binding.source_boundary_scope is None
+            else binding.source_boundary_scope.scope_id,
+            "original_domain": None
+            if binding.source_domain is None
+            else binding.source_domain.domain_id,
+            "fidelity_source": None
+            if binding.fidelity_source is None
+            else (
+                binding.fidelity_source.source_id,
+                binding.fidelity_source.source_revision,
+            ),
+            "source_wall_charts": None
+            if binding.source_wall_charts is None
+            else binding.source_wall_charts.source_chart_id,
+            "source_boundary_charts": None
+            if binding.source_boundary_charts is None
+            else binding.source_boundary_charts.source_chart_id,
+            "source_boundary_schedule": None
+            if binding.source_boundary_schedule is None
+            else binding.source_boundary_schedule.schedule_id,
+            "source_wall_projection": None
+            if binding.source_wall_projection is None
+            else binding.source_wall_projection.projection_id,
+            "source_wall_association_policy": None
+            if binding.source_wall_association_policy is None
+            else binding.source_wall_association_policy.policy_id,
+            "maximum_deviation": binding.maximum_deviation,
+            "core_facet_source_ids": binding.core_facet_source_ids,
+            "core_facet_source_occurrence_paths": binding.core_facet_source_occurrence_paths,
+            "core_power_source": None
+            if binding.core_power_source is None
+            else binding.core_power_source.binding_id,
+            "periodic_topology_id": binding.periodic_topology_id,
+            "core_periodic_ancestry": array_tree_fingerprint(
+                (
+                    binding.core_vertex_representatives,
+                    binding.core_vertex_shifts,
+                    binding.core_seam_polygon_pairs,
+                )
+            ),
+            "reference_source": None
+            if binding.reference_source is None
+            else binding.reference_source.binding_id,
+            "mapped_domain": None
+            if binding.mapped_domain is None
+            else binding.mapped_domain.domain_id,
+        }
+    )
+
+
 @final
 class NativeLayerCoreSource(StrictModule, NonTrainableState):
     """Bind accepted layers and a PLC core by source and material ancestry.
@@ -4202,411 +4846,84 @@ class NativeLayerCoreSource(StrictModule, NonTrainableState):
             raise TypeError("wall_association must be GeometryAssociation or None.")
         source = normalized_identifier(source_id, "source_id")
         revision = normalized_identifier(source_revision, "source_revision")
-        vertex_map = np.asarray(vertex_layer_ids)
-        polygon_map = np.asarray(cap_polygon_ids)
-        regions_input = np.asarray(layer_regions)
-        columns = np.asarray(column_index)
-        vertex_count = len(complex_.vertex_ids)
-        layer_cell_count = sum(block.cell_count for block in layers.mesh.blocks)
-        layer_vertex_count = layers.mesh.coordinates.shape[0]
-        cap_cell_count = (
-            0
-            if layers.cap is None
-            else sum(block.cell_count for block in layers.cap.blocks)
-        )
-        if (
-            vertex_map.shape != (vertex_count,)
-            or not np.issubdtype(vertex_map.dtype, np.integer)
-            or np.any(vertex_map < -1)
-            or np.any(vertex_map >= layer_vertex_count)
-        ):
-            raise ValueError(
-                "vertex_layer_ids must map PLC vertices into layer vertices or -1."
-            )
-        polygon_count = np.asarray(complex_.polygon_facets).shape[0]
-        if (
-            polygon_map.shape != (cap_cell_count,)
-            or not np.issubdtype(polygon_map.dtype, np.integer)
-            or np.any(polygon_map < 0)
-            or np.any(polygon_map >= polygon_count)
-            or np.unique(polygon_map).size != polygon_map.size
-        ):
-            raise ValueError(
-                "cap_polygon_ids must map each cap cell to a distinct PLC polygon."
-            )
-        if regions_input.shape != (layer_cell_count,) or not np.issubdtype(
-            regions_input.dtype, np.integer
-        ):
-            raise ValueError(
-                "layer_regions must contain one integer material per layer cell."
-            )
-        names, core_map = prepare_layer_region_identity(
+        (
+            vertex_map,
+            polygon_map,
+            regions_input,
+            names,
+            core_map,
+            region_entity_ids_array,
+            region_paths,
+            scope_id_banks,
+            scope_key_banks,
+            scope_set_ids,
+        ) = _admit_layer_core_incidence(
+            layers,
             complex_,
-            np.asarray(regions_input, dtype=np.int64),
+            source,
+            revision,
+            column_index,
+            vertex_layer_ids,
+            cap_polygon_ids,
+            layer_regions,
+            region_entity_ids,
+            region_occurrence_paths,
             region_ids,
             core_region_map,
         )
-        region_entity_ids_array = np.asarray(region_entity_ids)
-        region_paths = tuple(
-            tuple(normalized_identifier(part, "region_occurrence") for part in path)
-            for path in region_occurrence_paths
+        _admit_layer_core_boundary(
+            source,
+            revision,
+            source_wall,
+            source_boundary_scope,
+            source_domain,
+            fidelity_source,
+            source_wall_charts,
+            source_boundary_charts,
+            source_boundary_schedule,
         )
-        if (
-            region_entity_ids_array.shape != (len(names),)
-            or not np.issubdtype(region_entity_ids_array.dtype, np.integer)
-            or np.any(region_entity_ids_array < 0)
-            or np.unique(region_entity_ids_array).size != len(names)
-            or len(region_paths) != len(names)
-        ):
-            raise ValueError(
-                "region_entity_ids and region_occurrence_paths must align with authored composite region IDs."
-            )
-        region_entity_ids_array = np.array(
-            region_entity_ids_array, dtype=np.int64, copy=True
-        )
-        region_entity_ids_array.setflags(write=False)
-        plc_id_banks, plc_key_banks, plc_set_ids = _prepare_plc_scope_banks(
-            complex_, source, revision
-        )
-        region_order = np.argsort(region_entity_ids_array, kind="stable")
-        region_scope_ids = np.array(
-            region_entity_ids_array[region_order], dtype=np.int64, copy=True
-        )
-        region_scope_ids.setflags(write=False)
-        region_scope_keys = tuple(
-            (names[int(row)], region_paths[int(row)]) for row in region_order.tolist()
-        )
-        region_scope_set_id = canonical_fingerprint(
-            {
-                "kind": "layer-core-region-entity-set",
-                "source_id": source,
-                "source_revision": revision,
-                "entities": region_scope_keys,
-            }
-        )
-        scope_id_banks = (*plc_id_banks[:3], region_scope_ids)
-        scope_key_banks = (*plc_key_banks[:3], region_scope_keys)
-        scope_set_ids = (*plc_set_ids[:3], region_scope_set_id)
-        if (
-            columns.shape != (layer_cell_count,)
-            or not np.issubdtype(columns.dtype, np.integer)
-            or np.any(columns < 0)
-        ):
-            raise ValueError(
-                "column_index must give one stable nonnegative column ID per layer cell."
-            )
-        if source_boundary_scope is not None and (
-            source_boundary_scope.source_id != source
-            or source_boundary_scope.source_revision != revision
-        ):
-            raise ValueError(
-                "source_boundary_scope must bind source_id and source_revision."
-            )
-        if source_domain is not None and (
-            source_domain.source_id != source or source_domain.source_revision != revision
-        ):
-            raise ValueError("source_domain must bind source_id and source_revision.")
-        if fidelity_source is not None:
-            _bound_source_query(fidelity_source, source, revision)
-        if source_wall_charts is not None:
-            if not isinstance(source_wall_charts, SurfaceSourceCharts):
-                raise TypeError("source_wall_charts must be SurfaceSourceCharts or None.")
-            if (source_wall_charts.source_id, source_wall_charts.source_revision) != (
-                source,
-                revision,
-            ):
-                raise ValueError("source_wall_charts must bind source identity.")
-            source_wall_charts.require_root(source_wall, source_wall_charts.geometry)
-            if source_domain is not None and (
-                not isinstance(source_domain, MeshingDomain)
-                or source_wall_charts.domain.domain_id != source_domain.domain_id
-            ):
-                raise ValueError(
-                    "source_wall_charts must retain the original source domain."
-                )
-        if source_boundary_charts is not None:
-            if not isinstance(source_boundary_charts, SurfaceSourceCharts):
-                raise TypeError(
-                    "source_boundary_charts must be SurfaceSourceCharts or None."
-                )
-            if (
-                fidelity_source is None
-                or (
-                    source_domain is not None
-                    and (
-                        not isinstance(source_domain, MeshingDomain)
-                        or source_boundary_charts.domain.domain_id
-                        != source_domain.domain_id
-                    )
-                )
-                or (
-                    source_wall_charts is not None
-                    and source_wall_charts.domain.domain_id
-                    != source_boundary_charts.domain.domain_id
-                )
-            ):
-                raise ValueError(
-                    "Full boundary charts require their original domain and query."
-                )
-            source_boundary_charts.require_root(
-                source_boundary_charts.mesh, source_boundary_charts.geometry
-            )
-            source_boundary_charts.require_bound(
-                source_boundary_charts.mesh,
-                source_boundary_charts.geometry,
-                fidelity_source,
-            )
-        if source_boundary_schedule is not None:
-            if not isinstance(source_boundary_schedule, NativeSurfaceSchedule):
-                raise TypeError(
-                    "source_boundary_schedule must be NativeSurfaceSchedule or None."
-                )
-            if source_boundary_charts is None:
-                raise ValueError(
-                    "An original surface schedule requires its source boundary atlas."
-                )
-            stored_curve = source_boundary_schedule.curve_schedule
-            curve_schedule = NativeCurveSchedule(
-                quadrature_intervals=stored_curve.quadrature_intervals,
-                quadrature_order=stored_curve.quadrature_order,
-                fidelity_samples=stored_curve.fidelity_samples,
-            )
-            schedule = NativeSurfaceSchedule(
-                quality_angle_degrees=source_boundary_schedule.quality_angle_degrees,
-                spacing_fraction=source_boundary_schedule.spacing_fraction,
-                minimum_edge_samples=source_boundary_schedule.minimum_edge_samples,
-                normal_deviation_aim=source_boundary_schedule.normal_deviation_aim,
-                maximum_curve_samples=source_boundary_schedule.maximum_curve_samples,
-                curve_schedule=curve_schedule,
-            )
-            if (
-                curve_schedule.schedule_id != stored_curve.schedule_id
-                or schedule.schedule_id != source_boundary_schedule.schedule_id
-            ):
-                raise ValueError("The original boundary surface schedule changed.")
         deviation = _source_deviation(maximum_deviation)
-        if wall_association is not None and (
-            wall_association.source_id != source
-            or wall_association.source_revision != revision
-        ):
-            raise ValueError("wall_association must bind source_id and source_revision.")
-        if (source_wall_projection is None) != (source_wall_association_policy is None):
-            raise ValueError(
-                "Wall projection and association policy must be retained together."
-            )
-        if source_wall_projection is not None:
-            if not isinstance(
-                source_wall_projection, NativeBRepProjection
-            ) or not isinstance(
-                source_wall_association_policy, AssociationPropagationPolicy
-            ):
-                raise TypeError(
-                    "Projected wall authority requires its native BRep query and association policy."
-                )
-            if (
-                wall_association is None
-                or wall_association.association_kind is not GeometryAssociationKind.BREP
-                or not isinstance(source_domain, MeshingDomain)
-                or source_domain.brep_authority is None
-                or source_wall_projection.model_id
-                != source_domain.brep_authority.model_id
-                or source_wall_projection.source_id != source
-                or source_wall_projection.source_revision != revision
-                or source_wall_projection.ambient_dimension != 3
-            ):
-                raise ValueError(
-                    "Wall projection must bind the original BRep model and wall association."
-                )
-            stored_projection_policy = source_wall_projection.policy
-            projection_policy = BRepProjectionPolicy(
-                ambiguity_tolerance=stored_projection_policy.ambiguity_tolerance,
-                parametric_tolerance=stored_projection_policy.parametric_tolerance,
-                classifier_tolerance=stored_projection_policy.classifier_tolerance,
-            )
-            association_policy = AssociationPropagationPolicy(
-                classification_tolerance=source_wall_association_policy.classification_tolerance,
-                maximum_residual=source_wall_association_policy.maximum_residual,
-            )
-            if (
-                projection_policy.policy_id != stored_projection_policy.policy_id
-                or association_policy.policy_id
-                != source_wall_association_policy.policy_id
-            ):
-                raise ValueError("Wall projection or association policy changed.")
-        if cap_refinement not in ("fixed", "conforming"):
-            raise ValueError("cap_refinement must be 'fixed' or 'conforming'.")
-        if noncap_refinement not in ("fixed", "conforming"):
-            raise ValueError("noncap_refinement must be 'fixed' or 'conforming'.")
-        if (layer_control is None) != (layer_policy is None):
-            raise ValueError(
-                "Authored layer control and policy must be retained together."
-            )
-        if (
-            cap_refinement == "conforming" or noncap_refinement == "conforming"
-        ) and layer_control is None:
-            raise ValueError(
-                "Conforming execution requires the authored layer control and policy."
-            )
-        if layer_control is not None:
-            if not isinstance(layer_control, BoundaryLayerControl) or not isinstance(
-                layer_policy, BoundaryLayerPolicy
-            ):
-                raise TypeError(
-                    "Authored layers require BoundaryLayerControl and BoundaryLayerPolicy."
-                )
-            model = (
-                source_domain.brep_authority
-                if isinstance(source_domain, MeshingDomain)
-                else None
-            )
-            control = BoundaryLayerControl.from_stored_fields(
-                layer_control, source_model=model
-            )
-            from ...discretization._cell_geometry_validity import CellValidityPolicy
-
-            validity = CellValidityPolicy(
-                relative_determinant_floor=layer_policy.validity.relative_determinant_floor,
-                relative_planarity_tolerance=layer_policy.validity.relative_planarity_tolerance,
-            )
-            policy = BoundaryLayerPolicy(
-                proximity_samples=layer_policy.proximity_samples,
-                proximity_fraction=layer_policy.proximity_fraction,
-                curvature_fraction=layer_policy.curvature_fraction,
-                medial_tolerance=layer_policy.medial_tolerance,
-                reduction_factor=layer_policy.reduction_factor,
-                simplex_cap=layer_policy.simplex_cap,
-                validity=validity,
-            )
-            if (
-                control.control_id != layers.control_id
-                or validity.policy_id != layer_policy.validity.policy_id
-                or policy.policy_id != layer_policy.policy_id
-                or policy.policy_id != layers.policy_id
-            ):
-                raise ValueError(
-                    "Authored control and policy must match the accepted layers."
-                )
-        if reference_source is not None and (
-            reference_source.cap_refinement != cap_refinement
-            or reference_source.noncap_refinement != noncap_refinement
-        ):
-            raise ValueError(
-                "Mapped physical and reference sources must share cap refinement."
-            )
-        if (reference_source is None) != (mapped_domain is None):
-            raise ValueError(
-                "reference_source and mapped_domain must be supplied together."
-            )
-        if mapped_domain is not None and (
-            mapped_domain.source_id != source or mapped_domain.source_revision != revision
-        ):
-            raise ValueError("mapped_domain must bind source_id and source_revision.")
-        if core_power_source is not None:
-            if not isinstance(core_power_source, NativePolyhedralSource):
-                raise TypeError(
-                    "core_power_source must be NativePolyhedralSource or None."
-                )
-            if (
-                (core_power_source.source_id, core_power_source.source_revision)
-                != (source, revision)
-                or core_power_source.complex.complex_id != complex_.complex_id
-                or (
-                    None
-                    if core_power_source.mapped_domain is None
-                    else core_power_source.mapped_domain.domain_id
-                )
-                != (None if mapped_domain is None else mapped_domain.domain_id)
-            ):
-                raise ValueError(
-                    "core_power_source must bind this fixed core PLC and mapped domain."
-                )
-        facet_sources = (
-            tuple(complex_.facet_ids)
-            if core_facet_source_ids is None
-            else tuple(core_facet_source_ids)
+        _admit_layer_core_wall_projection(
+            source,
+            revision,
+            source_domain,
+            wall_association,
+            source_wall_projection,
+            source_wall_association_policy,
         )
-        if len(facet_sources) != len(complex_.facet_ids) or any(
-            value is not None and (not isinstance(value, str) or not value.strip())
-            for value in facet_sources
-        ):
-            raise ValueError(
-                "core_facet_source_ids must align with PLC facet identities."
-            )
-        facet_paths = (
-            tuple(None for _ in facet_sources)
-            if core_facet_source_occurrence_paths is None
-            else tuple(
-                None
-                if path is None
-                else tuple(
-                    normalized_identifier(part, "source_occurrence") for part in path
-                )
-                for path in core_facet_source_occurrence_paths
+        _admit_layer_core_refinement(
+            layers,
+            source_domain,
+            cap_refinement,
+            noncap_refinement,
+            layer_control,
+            layer_policy,
+        )
+        _admit_layer_core_transport(
+            source,
+            revision,
+            complex_,
+            cap_refinement,
+            noncap_refinement,
+            reference_source,
+            mapped_domain,
+            core_power_source,
+        )
+        facet_sources, facet_paths = _admit_layer_core_facet_ancestry(
+            complex_,
+            source_domain,
+            core_facet_source_ids,
+            core_facet_source_occurrence_paths,
+        )
+        representatives, shifts, seam_pairs, periodic_topology_id = (
+            _admit_layer_core_periodic_ancestry(
+                layers,
+                complex_,
+                core_vertex_representatives,
+                core_vertex_shifts,
+                core_seam_polygon_pairs,
             )
         )
-        if (
-            len(facet_paths) != len(facet_sources)
-            or any(
-                (facet is None) != (path is None)
-                for facet, path in zip(facet_sources, facet_paths, strict=True)
-            )
-            or (
-                source_domain is not None
-                and any(
-                    facet is not None and path is None
-                    for facet, path in zip(facet_sources, facet_paths, strict=True)
-                )
-            )
-        ):
-            raise ValueError(
-                "Core facet source IDs and occurrence paths must align exactly with source-domain incidence."
-            )
-        periodic_values = (
-            core_vertex_representatives,
-            core_vertex_shifts,
-            core_seam_polygon_pairs,
-        )
-        periodic_topology = layers.mesh.periodic_topology
-        periodic_topology_id = (
-            None if periodic_topology is None else periodic_topology.periodic_topology_id
-        )
-        if all(value is None for value in periodic_values):
-            representatives = shifts = seam_pairs = None
-        elif any(value is None for value in periodic_values):
-            raise ValueError(
-                "Periodic core representatives, shifts, and seam pairs are joint data."
-            )
-        else:
-            if periodic_topology is None:
-                raise ValueError(
-                    "Periodic core ancestry requires a periodic accepted layer mesh."
-                )
-            representatives = np.asarray(core_vertex_representatives)
-            shifts = np.asarray(core_vertex_shifts)
-            seam_pairs = np.asarray(core_seam_polygon_pairs)
-            polygon_count = np.asarray(complex_.polygon_facets).shape[0]
-            if (
-                representatives.shape != (vertex_count,)
-                or not np.issubdtype(representatives.dtype, np.integer)
-                or np.any(representatives < 0)
-                or np.any(representatives >= vertex_count)
-                or shifts.shape != (vertex_count, periodic_topology.cell.rank)
-                or not np.issubdtype(shifts.dtype, np.integer)
-                or seam_pairs.ndim != 2
-                or seam_pairs.shape[1] != 2
-                or not np.issubdtype(seam_pairs.dtype, np.integer)
-                or np.any(seam_pairs < 0)
-                or np.any(seam_pairs >= polygon_count)
-                or np.any(seam_pairs[:, 0] == seam_pairs[:, 1])
-            ):
-                raise ValueError(
-                    "Periodic core ancestry must align with PLC vertices, the layer orbit rank, and polygons."
-                )
-            representatives = np.array(representatives, dtype=np.int64, copy=True)
-            shifts = np.array(shifts, dtype=np.int64, copy=True)
-            seam_pairs = np.array(seam_pairs, dtype=np.int64, copy=True)
-            for array in (representatives, shifts, seam_pairs):
-                array.setflags(write=False)
         vertex_map = np.array(vertex_map, dtype=np.int64, copy=True)
         polygon_map = np.array(polygon_map, dtype=np.int64, copy=True)
         regions_array = np.array(regions_input, dtype=np.int64, copy=True)
@@ -4647,72 +4964,7 @@ class NativeLayerCoreSource(StrictModule, NonTrainableState):
         self.scope_entity_id_banks = scope_id_banks
         self.scope_entity_key_banks = scope_key_banks
         self.scope_entity_set_ids = scope_set_ids
-        self.binding_id = canonical_fingerprint(
-            {
-                "kind": "native-layer-core-source",
-                "source": source,
-                "revision": revision,
-                "layers": layers.result_id,
-                "complex": complex_.complex_id,
-                "cap_refinement": cap_refinement,
-                **(
-                    {"noncap_refinement": noncap_refinement}
-                    if noncap_refinement != "fixed"
-                    else {}
-                ),
-                "layer_control": None
-                if layer_control is None
-                else layer_control.control_id,
-                "layer_policy": None if layer_policy is None else layer_policy.policy_id,
-                "identity_maps": array_tree_fingerprint(
-                    (vertex_map, polygon_map, regions_array)
-                ),
-                "region_ids": names,
-                "region_entity_ids": array_tree_fingerprint(region_entity_ids_array),
-                "region_occurrence_paths": region_paths,
-                "core_region_map": array_tree_fingerprint(core_map),
-                "original_boundary": None
-                if source_boundary_scope is None
-                else source_boundary_scope.scope_id,
-                "original_domain": None
-                if source_domain is None
-                else source_domain.domain_id,
-                "fidelity_source": None
-                if fidelity_source is None
-                else (fidelity_source.source_id, fidelity_source.source_revision),
-                "source_wall_charts": None
-                if source_wall_charts is None
-                else source_wall_charts.source_chart_id,
-                "source_boundary_charts": None
-                if source_boundary_charts is None
-                else source_boundary_charts.source_chart_id,
-                "source_boundary_schedule": None
-                if source_boundary_schedule is None
-                else source_boundary_schedule.schedule_id,
-                "source_wall_projection": None
-                if source_wall_projection is None
-                else source_wall_projection.projection_id,
-                "source_wall_association_policy": None
-                if source_wall_association_policy is None
-                else source_wall_association_policy.policy_id,
-                "maximum_deviation": deviation,
-                "core_facet_source_ids": facet_sources,
-                "core_facet_source_occurrence_paths": facet_paths,
-                "core_power_source": None
-                if core_power_source is None
-                else core_power_source.binding_id,
-                "periodic_topology_id": periodic_topology_id,
-                "core_periodic_ancestry": array_tree_fingerprint(
-                    (representatives, shifts, seam_pairs)
-                ),
-                "reference_source": None
-                if reference_source is None
-                else reference_source.binding_id,
-                "mapped_domain": None
-                if mapped_domain is None
-                else mapped_domain.domain_id,
-            }
-        )
+        self.binding_id = _layer_core_binding_identity(self)
 
     @classmethod
     def fixed_core(

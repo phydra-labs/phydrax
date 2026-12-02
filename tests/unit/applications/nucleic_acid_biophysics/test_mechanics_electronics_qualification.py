@@ -133,7 +133,7 @@ def _fit_mechanics(calibration: Any, locked: Any, **overrides: Any) -> Any:
     )
 
 
-def test_mechanics_electronics_qualification_scenario_1() -> None:
+def test_restricted_mechanics_propagates_fit_covariance_to_locked_units() -> None:
     model, _ = make_fixture(4)
     source = _reference("mechanical-response")
     calibration = _mechanical_data("cal", ("prep-a", "prep-b"), model, source)
@@ -196,6 +196,9 @@ def test_mechanics_electronics_qualification_scenario_1() -> None:
             issued_at=1,
             expires_at=100,
         )
+
+
+def test_nearly_singular_mechanics_fit_is_inconclusive_despite_binary_rank() -> None:
     model, _ = make_fixture(4)
     source = _reference("ill-conditioned-response")
     calibration = _mechanical_data(
@@ -211,6 +214,9 @@ def test_mechanics_electronics_qualification_scenario_1() -> None:
     assert "parameter-identifiability" in assessment.missing_prerequisites
     assert assessment.parameter_covariance is None
     assert assessment.locked_prediction_standard_errors is None
+
+
+def test_mechanics_reports_unavailable_training_rights_as_inconclusive() -> None:
     model, _ = make_fixture(4)
     source = _reference("restricted-response", training=False)
     calibration = _mechanical_data("cal", ("prep-a", "prep-b"), model, source)

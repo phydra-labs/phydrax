@@ -42,7 +42,7 @@ def _hierarchy() -> Any:
 
 @pytest.mark.meshcore
 @requires_meshcore
-def test_block_amr_execution_production_scenario_1() -> None:
+def test_signature_policy_generates_aligned_finite_envelopes() -> None:
     policy = phx.discretization.PatchSignaturePolicy(
         (2, 2),
         (16, 16),
@@ -54,6 +54,11 @@ def test_block_amr_execution_production_scenario_1() -> None:
     assert signature.envelope_shape == (8, 4)
     assert signature.halo_width == (2, 2)
     assert signature.admits((6, 4))
+
+
+@pytest.mark.meshcore
+@requires_meshcore
+def test_cut_cell_partition_uses_live_execution_group_sharding() -> None:
     complex_ = _cut_complex()
     group = phx.execution.ExecutionRuntime.current().root_group
     partition = phx.discretization.DistributedCutCellPartitionPlan(
@@ -86,6 +91,11 @@ def test_block_amr_execution_production_scenario_1() -> None:
     )
     np.testing.assert_allclose(partition.unpack(local_state), canonical)
     assert partition.collective_accept(jnp.asarray(True))
+
+
+@pytest.mark.meshcore
+@requires_meshcore
+def test_frozen_cut_transition_jvp_and_vjp_are_exact_pair() -> None:
     complex_ = _cut_complex()
     transition = phx.discretization.MultivaluedCutCellTransition(
         complex_,

@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import json
-from typing import assert_never, final, NoReturn, SupportsIndex
+from typing import assert_never, final, NoReturn, SupportsIndex, TYPE_CHECKING
 
 import equinox as eqx
 import numpy as np
@@ -84,6 +84,10 @@ from ._layer_core_root_geometry import ComputedLayerCoreRoot
 from ._native_cad_certificate import NativeCadCertificate
 from ._native_construction import NativeMeshOrganization
 from ._organization import MeshAttribute, MeshLabel, MeshPatch, MeshZone
+
+
+if TYPE_CHECKING:
+    from ..geometry.implicit._source_charts import _ImplicitChartHandoff
 
 
 def _require_route_geometry(inputs: MeshCertificationInputs, /) -> None:
@@ -598,6 +602,379 @@ class _ComputedSurfaceAcceptance:
         )
 
 
+def _require_bound_root_premises(
+    inputs: MeshCertificationInputs,
+    computed_root: ComputedLayerCoreRoot | None,
+    validated_chart_parent_embedding: ValidatedGlobalEmbedding | None,
+    /,
+) -> None:
+    """Check the exact root objects carried by in-hand source proofs."""
+    if computed_root is not None:
+        from .providers._native_sources import NativeLayerCoreSource
+
+        root = inputs.layer_core_root_geometry
+        if (
+            type(computed_root) is not ComputedLayerCoreRoot
+            or type(inputs.feature_source) is not NativeLayerCoreSource
+            or root is None
+        ):
+            raise ValueError(
+                "Computed root requires its exact layer/core source and root."
+            )
+        computed_root.require(
+            inputs.feature_source, root.specification, root.mesh, root.geometry, root
+        )
+    if validated_chart_parent_embedding is not None:
+        from ..geometry._mapped_reference_domain import MappedReferenceDomain
+
+        root = inputs.layer_core_root_geometry
+        if (
+            type(validated_chart_parent_embedding) is not ValidatedGlobalEmbedding
+            or not isinstance(inputs.domain, MappedReferenceDomain)
+            or root is None
+        ):
+            raise ValueError("Validated chart parent requires its mapped root.")
+        validated_chart_parent_embedding.require(
+            root.mesh, root.geometry, validated_chart_parent_embedding.validity
+        )
+
+
+def _acceptance_embedding(
+    inputs: MeshCertificationInputs,
+    policy: CellMeshAuditPolicy,
+    /,
+    *,
+    validity: CellValidityCertificate | None,
+    validity_parent: CellValidityCertificate
+    | ValidatedCellValidityParent
+    | tuple[CellValidityCertificate | ValidatedCellValidityParent, ...]
+    | None,
+    computed_validity: ComputedCellValidity | None,
+    embedding: GlobalEmbeddingCertificate | None,
+    embedding_premise: NestedRestrictionPremise | None,
+    validated_embedding: ValidatedGlobalEmbedding | None,
+    computed_surface: _ComputedSurfaceAcceptance | None,
+    fidelity_premise: ImplicitChartPremise | None,
+    validated_chart_parent: ValidatedImplicitChartParent | None,
+) -> tuple[
+    CellValidityCertificate,
+    GlobalEmbeddingCertificate,
+    ValidatedGlobalEmbedding | None,
+    int,
+    _ComputedSurfaceAcceptance | None,
+]:
+    """Bind cell validity and embedding, including the requested native CAD proof."""
+    validated_validity = None
+    reused_embedding = False
+    if validated_embedding is not None:
+        if type(validated_embedding) is not ValidatedGlobalEmbedding:
+            raise TypeError(
+                "validated_embedding must be ValidatedGlobalEmbedding or None."
+            )
+        # The route may also hand over the validated embedding's own
+        # certificate; that is the same proof, not another one.
+        if (
+            (embedding is not None and embedding is not validated_embedding.certificate)
+            or embedding_premise is not None
+            or validity is not None
+        ):
+            raise ValueError(
+                "A validated embedding cannot be combined with another in-hand proof."
+            )
+        if computed_validity is not None and (
+            computed_validity.certificate is not validated_embedding.validity
+        ):
+            raise ValueError("Computed validity and embedding bind different proofs.")
+        if validated_embedding.validity.policy_id == policy.validity_policy.policy_id:
+            embedding = validated_embedding.require(
+                inputs.mesh, inputs.geometry, validated_embedding.validity
+            )
+            if embedding.binding.junction_vertices != _junction_ids(
+                inputs.mesh, inputs.junction_vertices
+            ):
+                raise ValueError(
+                    "Validated embedding binds another declared junction set."
+                )
+            validity = validated_embedding.validity
+            reused_embedding = True
+    if not reused_embedding:
+        validity, validated_validity = _acceptance_validity(
+            inputs, policy, validity, validity_parent, computed_validity
+        )
+    if validity is None:
+        raise RuntimeError("Cell validity certificate was not produced.")
+    reuse_surface = (
+        type(computed_surface) is _ComputedSurfaceAcceptance
+        and computed_surface.matches(inputs)
+        and embedding is None
+        and embedding_premise is None
+        and fidelity_premise is None
+        and validated_chart_parent is None
+        and _same_tree_content(validity, computed_surface.report.embedding.validity)
+    )
+    if reuse_surface:
+        if computed_surface is None:
+            raise RuntimeError("Surface acceptance reuse requires computed_surface.")
+        embedding = computed_surface.report.embedding
+    cad_degree = 1
+    cad_embedding = None
+    if inputs.native_cad_surface is not None:
+        from ..discretization.fem._reference import FiniteElementSpec
+
+        element_degrees = {
+            element.degree
+            for element in inputs.geometry.elements
+            if isinstance(element, FiniteElementSpec)
+        }
+        # This selects the verifier; the certificate authenticates every
+        # block against that degree's complete canonical basis.
+        cad_degree = 2 if 2 in element_degrees else 3 if 3 in element_degrees else 1
+        if (
+            cad_degree != 1
+            and inputs.junction_vertices is None
+            and embedding_premise is None
+        ):
+            if reused_embedding:
+                cad_embedding = validated_embedding
+            else:
+                if embedding is not None:
+                    embedding.require_inputs(inputs.mesh, inputs.geometry, validity)
+                cad_embedding = ValidatedGlobalEmbedding(
+                    inputs.mesh,
+                    inputs.geometry,
+                    validity,
+                    validated_validity=validated_validity,
+                )
+                embedding = cad_embedding.certificate
+    if embedding is None:
+        embedding = certify_global_embedding(
+            inputs.mesh,
+            inputs.geometry,
+            validity,
+            junction_vertices=inputs.junction_vertices,
+            nested_restriction=embedding_premise,
+            validated_validity=validated_validity,
+            tetrahedral_degree=inputs.schedule.route == "volume_plc",
+        )
+    else:
+        embedding.require_inputs(
+            inputs.mesh,
+            inputs.geometry,
+            validity,
+            junction_vertices=inputs.junction_vertices,
+        )
+    return (
+        validity,
+        embedding,
+        cad_embedding,
+        cad_degree,
+        computed_surface if reuse_surface else None,
+    )
+
+
+def _acceptance_fidelity(
+    inputs: MeshCertificationInputs,
+    validated: tuple[ValidatedSourceFidelityWitness, ...],
+    findings: list[MeshCertificateFinding],
+    /,
+    *,
+    embedding: GlobalEmbeddingCertificate,
+    cad_embedding: ValidatedGlobalEmbedding | None,
+    cad_degree: int,
+    computed_surface: _ComputedSurfaceAcceptance | None,
+    fidelity_premise: ImplicitChartPremise | None,
+    validated_chart_parent: ValidatedImplicitChartParent | None,
+    stored_main: SourceFidelityCertificate | None,
+    stored_scoped: tuple[SourceFidelityCertificate, ...] | None,
+) -> tuple[
+    SourceFidelityCertificate | None,
+    NativeCadCertificate | None,
+    tuple[SourceFidelityCertificate, ...],
+    _ImplicitChartHandoff | None,
+]:
+    """Prove source and scoped fidelity, adopting stored evidence after reproof."""
+    from ..geometry.implicit._adaptive_discovery import AdaptiveImplicitSurface
+    from ..geometry.implicit._source_charts import _ImplicitChartHandoff
+
+    chart_handoff = (
+        _ImplicitChartHandoff()
+        if isinstance(inputs.domain, AdaptiveImplicitSurface)
+        else None
+    )
+    fidelity = None
+    native_cad = None
+    if inputs.native_cad_surface is not None:
+        # The native verifiers own source fidelity and material coverage.
+        if not isinstance(inputs.domain, MeshingDomain):
+            raise TypeError("Native CAD certification requires a MeshingDomain.")
+        if inputs.fidelity_tolerance is None:
+            raise ValueError("Native CAD certification requires fidelity_tolerance.")
+        if inputs.native_cad_records is None:
+            raise ValueError("Native CAD certification requires native_cad_records.")
+        if inputs.cell_regions is None:
+            raise ValueError("Native CAD proof requires its cell regions.")
+        native_cad = NativeCadCertificate(
+            inputs.mesh,
+            inputs.geometry,
+            inputs.domain,
+            inputs.native_cad_surface,
+            inputs.native_cad_records,
+            inputs.cell_regions,
+            inputs.fidelity_tolerance,
+            inputs.protected_features,
+            inputs.maximum_normal_deviation,
+            embedding=cad_embedding if cad_degree != 1 else embedding,
+            degree=cad_degree,
+        )
+        findings.extend(native_cad.findings)
+    elif inputs.source is not None:
+        if inputs.fidelity_tolerance is None:
+            raise ValueError("Fidelity source requires its physical tolerance.")
+        if computed_surface is not None:
+            fidelity = computed_surface.report.fidelity
+            if fidelity is None:
+                raise RuntimeError(
+                    "Reused surface acceptance lacks a source fidelity certificate."
+                )
+            fidelity.require_inputs(
+                inputs.mesh,
+                inputs.geometry,
+                inputs.source,
+                tolerance=inputs.fidelity_tolerance,
+                maximum_normal_deviation=inputs.maximum_normal_deviation,
+                witness=inputs.fidelity_witness,
+            )
+        else:
+            fidelity = certify_source_fidelity(
+                inputs.mesh,
+                inputs.geometry,
+                inputs.source,
+                tolerance=inputs.fidelity_tolerance,
+                maximum_normal_deviation=inputs.maximum_normal_deviation,
+                witness=None
+                if inputs.fidelity_witness is None
+                else validated_fidelity_witness(
+                    validated,
+                    inputs.mesh,
+                    inputs.geometry,
+                    inputs.source,
+                    inputs.fidelity_witness,
+                ),
+                chart_parent=fidelity_premise,
+                _root_chart_handoff=chart_handoff,
+                validated_chart_parent=validated_chart_parent,
+            )
+        if stored_main is not None:
+            fidelity = stored_main.adopt_reproof(fidelity)
+        findings.extend(fidelity.findings)
+    scoped_certificates: list[SourceFidelityCertificate] = []
+    for index, (query, witness, tolerance) in enumerate(inputs.scoped_fidelity):
+        scoped_witness = validated_fidelity_witness(
+            validated, inputs.mesh, inputs.geometry, query, witness
+        )
+        # Reuse only this operation's identical proof, not a matching claimed ID.
+        if (
+            fidelity is not None
+            and query is inputs.source
+            and witness is inputs.fidelity_witness
+            and _same_fidelity_control(tolerance, inputs.fidelity_tolerance)
+            and inputs.maximum_normal_deviation is None
+            and (
+                (fidelity_premise is None and validated_chart_parent is None)
+                or (
+                    # Identity-reused implicit rows are the full direct proof;
+                    # nested restrictions retain different proof evidence.
+                    fidelity.status == "certified"
+                    and fidelity.chart_rows is not None
+                    and fidelity.chart_restriction is None
+                    and fidelity.chart_premise is None
+                )
+            )
+        ):
+            certificate = fidelity
+        else:
+            certificate = certify_source_fidelity(
+                inputs.mesh,
+                inputs.geometry,
+                query,
+                tolerance=tolerance,
+                witness=scoped_witness,
+            )
+        if stored_scoped is not None:
+            certificate = stored_scoped[index].adopt_reproof(certificate)
+        scoped_certificates.append(certificate)
+    scoped = tuple(scoped_certificates)
+    for certificate in scoped:
+        findings.extend(certificate.findings)
+    return fidelity, native_cad, scoped, chart_handoff
+
+
+def _acceptance_coverage(
+    inputs: MeshCertificationInputs,
+    embedding: GlobalEmbeddingCertificate,
+    findings: list[MeshCertificateFinding],
+    /,
+    *,
+    native_cad: NativeCadCertificate | None,
+    fidelity: SourceFidelityCertificate | None,
+    chart_handoff: _ImplicitChartHandoff | None,
+    computed_root: ComputedLayerCoreRoot | None,
+    validated_chart_parent_embedding: ValidatedGlobalEmbedding | None,
+) -> DomainCoverageCertificate | None:
+    """Establish material coverage only on an established global embedding."""
+    if inputs.domain is None or native_cad is not None:
+        return None
+    if inputs.cell_regions is None:
+        raise ValueError("Domain coverage requires its material assignments.")
+    if embedding.status != "certified":
+        findings.append(
+            MeshCertificateFinding(
+                "domain_embedding_premise",
+                "unresolved",
+                "mesh",
+                detail="Material coverage requires an established global target embedding.",
+            )
+        )
+        return None
+    from ..geometry._mapped_reference_domain import MappedReferenceDomain
+
+    chart_parent = None
+    root = inputs.layer_core_root_geometry
+    if isinstance(inputs.domain, MappedReferenceDomain) and root is not None:
+        from .providers._native_sources import NativeLayerCoreSource
+
+        if type(inputs.feature_source) is not NativeLayerCoreSource:
+            raise ValueError("Mapped chart parent requires its actual layer/core source.")
+        if computed_root is None:
+            root.require_current(inputs.feature_source, root.specification)
+        chart_parent = (root.mesh, root.geometry)
+    coverage_source, coverage_fidelity = _coverage_operands(inputs, fidelity)
+    root_charts = None if chart_handoff is None else chart_handoff.root_charts
+    if root_charts is not None and (
+        coverage_source is not root_charts.source
+        or root_charts._surface is not inputs.domain
+        or coverage_fidelity is None
+        or coverage_fidelity.witness is not root_charts.witness
+    ):
+        root_charts = None
+    coverage = certify_domain_coverage(
+        inputs.mesh,
+        inputs.geometry,
+        inputs.domain,
+        inputs.cell_regions,
+        embedding=embedding,
+        source=coverage_source,
+        fidelity=coverage_fidelity,
+        source_coverage_witness=inputs.source_coverage_witness,
+        root_charts=root_charts,
+        chart_parent=chart_parent,
+        _validated_parent_embedding=validated_chart_parent_embedding,
+        tetrahedral_degree=inputs.schedule.route == "volume_plc",
+    )
+    findings.extend(coverage.findings)
+    return coverage
+
+
 @final
 class MeshCertificationReport(StrictModule, NonTrainableState):
     """Computed acceptance, retaining its source premises for independent renewal.
@@ -709,34 +1086,9 @@ class MeshCertificationReport(StrictModule, NonTrainableState):
             raise TypeError("embedding must be GlobalEmbeddingCertificate or None.")
         if validity is not None and validity_parent is not None:
             raise ValueError("Pass either an in-hand validity proof or its parents.")
-        if computed_root is not None:
-            from .providers._native_sources import NativeLayerCoreSource
-
-            root = inputs.layer_core_root_geometry
-            if (
-                type(computed_root) is not ComputedLayerCoreRoot
-                or type(inputs.feature_source) is not NativeLayerCoreSource
-                or root is None
-            ):
-                raise ValueError(
-                    "Computed root requires its exact layer/core source and root."
-                )
-            computed_root.require(
-                inputs.feature_source, root.specification, root.mesh, root.geometry, root
-            )
-        if _validated_chart_parent_embedding is not None:
-            from ..geometry._mapped_reference_domain import MappedReferenceDomain
-
-            root = inputs.layer_core_root_geometry
-            if (
-                type(_validated_chart_parent_embedding) is not ValidatedGlobalEmbedding
-                or not isinstance(inputs.domain, MappedReferenceDomain)
-                or root is None
-            ):
-                raise ValueError("Validated chart parent requires its mapped root.")
-            _validated_chart_parent_embedding.require(
-                root.mesh, root.geometry, _validated_chart_parent_embedding.validity
-            )
+        _require_bound_root_premises(
+            inputs, computed_root, _validated_chart_parent_embedding
+        )
         _require_route_geometry(inputs)
         organization_ = NativeMeshOrganization() if organization is None else organization
         if inputs.native_cad_records is not None:
@@ -756,108 +1108,21 @@ class MeshCertificationReport(StrictModule, NonTrainableState):
             source=inputs.source,
             validated=validated,
         )
-        validated_validity = None
-        reused_embedding = False
-        if validated_embedding is not None:
-            if type(validated_embedding) is not ValidatedGlobalEmbedding:
-                raise TypeError(
-                    "validated_embedding must be ValidatedGlobalEmbedding or None."
-                )
-            # The route may also hand over the validated embedding's own
-            # certificate; that is the same proof, not another one.
-            if (
-                (
-                    embedding is not None
-                    and embedding is not validated_embedding.certificate
-                )
-                or embedding_premise is not None
-                or validity is not None
-            ):
-                raise ValueError(
-                    "A validated embedding cannot be combined with another in-hand proof."
-                )
-            if computed_validity is not None and (
-                computed_validity.certificate is not validated_embedding.validity
-            ):
-                raise ValueError("Computed validity and embedding bind different proofs.")
-            if validated_embedding.validity.policy_id == policy.validity_policy.policy_id:
-                embedding = validated_embedding.require(
-                    inputs.mesh, inputs.geometry, validated_embedding.validity
-                )
-                if embedding.binding.junction_vertices != _junction_ids(
-                    inputs.mesh, inputs.junction_vertices
-                ):
-                    raise ValueError(
-                        "Validated embedding binds another declared junction set."
-                    )
-                validity = validated_embedding.validity
-                reused_embedding = True
-        if not reused_embedding:
-            validity, validated_validity = _acceptance_validity(
-                inputs, policy, validity, validity_parent, computed_validity
+        validity, embedding, cad_embedding, cad_degree, reused_surface = (
+            _acceptance_embedding(
+                inputs,
+                policy,
+                validity=validity,
+                validity_parent=validity_parent,
+                computed_validity=computed_validity,
+                embedding=embedding,
+                embedding_premise=embedding_premise,
+                validated_embedding=validated_embedding,
+                computed_surface=computed_surface,
+                fidelity_premise=fidelity_premise,
+                validated_chart_parent=validated_chart_parent,
             )
-        if validity is None:
-            raise RuntimeError("Cell validity certificate was not produced.")
-        reuse_surface = (
-            type(computed_surface) is _ComputedSurfaceAcceptance
-            and computed_surface.matches(inputs)
-            and embedding is None
-            and embedding_premise is None
-            and fidelity_premise is None
-            and validated_chart_parent is None
-            and _same_tree_content(validity, computed_surface.report.embedding.validity)
         )
-        if reuse_surface:
-            if computed_surface is None:
-                raise RuntimeError("Surface acceptance reuse requires computed_surface.")
-            embedding = computed_surface.report.embedding
-        cad_degree = 1
-        cad_embedding = None
-        if inputs.native_cad_surface is not None:
-            from ..discretization.fem._reference import FiniteElementSpec
-
-            element_degrees = {
-                element.degree
-                for element in inputs.geometry.elements
-                if isinstance(element, FiniteElementSpec)
-            }
-            # This selects the verifier; the certificate authenticates every
-            # block against that degree's complete canonical basis.
-            cad_degree = 2 if 2 in element_degrees else 3 if 3 in element_degrees else 1
-            if (
-                cad_degree != 1
-                and inputs.junction_vertices is None
-                and embedding_premise is None
-            ):
-                if reused_embedding:
-                    cad_embedding = validated_embedding
-                else:
-                    if embedding is not None:
-                        embedding.require_inputs(inputs.mesh, inputs.geometry, validity)
-                    cad_embedding = ValidatedGlobalEmbedding(
-                        inputs.mesh,
-                        inputs.geometry,
-                        validity,
-                        validated_validity=validated_validity,
-                    )
-                    embedding = cad_embedding.certificate
-        if embedding is None:
-            embedding = certify_global_embedding(
-                inputs.mesh,
-                inputs.geometry,
-                validity,
-                junction_vertices=inputs.junction_vertices,
-                nested_restriction=embedding_premise,
-                validated_validity=validated_validity,
-                tetrahedral_degree=inputs.schedule.route == "volume_plc",
-            )
-        else:
-            embedding.require_inputs(
-                inputs.mesh,
-                inputs.geometry,
-                validity,
-                junction_vertices=inputs.junction_vertices,
-            )
         audit = audit_cell_mesh(
             inputs.mesh,
             inputs.geometry,
@@ -879,175 +1144,29 @@ class MeshCertificationReport(StrictModule, NonTrainableState):
         )
         findings = list(_audit_findings(inputs, audit, multiregion))
         findings.extend(embedding.findings)
-        from ..geometry.implicit._adaptive_discovery import AdaptiveImplicitSurface
-        from ..geometry.implicit._source_charts import _ImplicitChartHandoff
-
-        chart_handoff = (
-            _ImplicitChartHandoff()
-            if isinstance(inputs.domain, AdaptiveImplicitSurface)
-            else None
+        fidelity, native_cad, scoped, chart_handoff = _acceptance_fidelity(
+            inputs,
+            validated_,
+            findings,
+            embedding=embedding,
+            cad_embedding=cad_embedding,
+            cad_degree=cad_degree,
+            computed_surface=reused_surface,
+            fidelity_premise=fidelity_premise,
+            validated_chart_parent=validated_chart_parent,
+            stored_main=stored_main,
+            stored_scoped=None if stored_fidelity is None else stored_scoped,
         )
-        fidelity = None
-        native_cad = None
-        if inputs.native_cad_surface is not None:
-            # The native verifiers own source fidelity and material coverage.
-            if not isinstance(inputs.domain, MeshingDomain):
-                raise TypeError("Native CAD certification requires a MeshingDomain.")
-            if inputs.fidelity_tolerance is None:
-                raise ValueError("Native CAD certification requires fidelity_tolerance.")
-            if inputs.native_cad_records is None:
-                raise ValueError("Native CAD certification requires native_cad_records.")
-            if inputs.cell_regions is None:
-                raise ValueError("Native CAD proof requires its cell regions.")
-            native_cad = NativeCadCertificate(
-                inputs.mesh,
-                inputs.geometry,
-                inputs.domain,
-                inputs.native_cad_surface,
-                inputs.native_cad_records,
-                inputs.cell_regions,
-                inputs.fidelity_tolerance,
-                inputs.protected_features,
-                inputs.maximum_normal_deviation,
-                embedding=cad_embedding if cad_degree != 1 else embedding,
-                degree=cad_degree,
-            )
-            findings.extend(native_cad.findings)
-        elif inputs.source is not None:
-            if inputs.fidelity_tolerance is None:
-                raise ValueError("Fidelity source requires its physical tolerance.")
-            if reuse_surface:
-                if computed_surface is None:
-                    raise RuntimeError(
-                        "Surface acceptance reuse requires computed_surface."
-                    )
-                fidelity = computed_surface.report.fidelity
-                if fidelity is None:
-                    raise RuntimeError(
-                        "Reused surface acceptance lacks a source fidelity certificate."
-                    )
-                fidelity.require_inputs(
-                    inputs.mesh,
-                    inputs.geometry,
-                    inputs.source,
-                    tolerance=inputs.fidelity_tolerance,
-                    maximum_normal_deviation=inputs.maximum_normal_deviation,
-                    witness=inputs.fidelity_witness,
-                )
-            else:
-                fidelity = certify_source_fidelity(
-                    inputs.mesh,
-                    inputs.geometry,
-                    inputs.source,
-                    tolerance=inputs.fidelity_tolerance,
-                    maximum_normal_deviation=inputs.maximum_normal_deviation,
-                    witness=None
-                    if inputs.fidelity_witness is None
-                    else validated_fidelity_witness(
-                        validated_,
-                        inputs.mesh,
-                        inputs.geometry,
-                        inputs.source,
-                        inputs.fidelity_witness,
-                    ),
-                    chart_parent=fidelity_premise,
-                    _root_chart_handoff=chart_handoff,
-                    validated_chart_parent=validated_chart_parent,
-                )
-            if stored_main is not None:
-                fidelity = stored_main.adopt_reproof(fidelity)
-            findings.extend(fidelity.findings)
-        scoped_certificates: list[SourceFidelityCertificate] = []
-        for index, (query, witness, tolerance) in enumerate(inputs.scoped_fidelity):
-            scoped_witness = validated_fidelity_witness(
-                validated_, inputs.mesh, inputs.geometry, query, witness
-            )
-            # Reuse only this operation's identical proof, not a matching claimed ID.
-            if (
-                fidelity is not None
-                and query is inputs.source
-                and witness is inputs.fidelity_witness
-                and _same_fidelity_control(tolerance, inputs.fidelity_tolerance)
-                and inputs.maximum_normal_deviation is None
-                and (
-                    (fidelity_premise is None and validated_chart_parent is None)
-                    or (
-                        # Identity-reused implicit rows are the full direct proof;
-                        # nested restrictions retain different proof evidence.
-                        fidelity.status == "certified"
-                        and fidelity.chart_rows is not None
-                        and fidelity.chart_restriction is None
-                        and fidelity.chart_premise is None
-                    )
-                )
-            ):
-                certificate = fidelity
-            else:
-                certificate = certify_source_fidelity(
-                    inputs.mesh,
-                    inputs.geometry,
-                    query,
-                    tolerance=tolerance,
-                    witness=scoped_witness,
-                )
-            if stored_fidelity is not None:
-                certificate = stored_scoped[index].adopt_reproof(certificate)
-            scoped_certificates.append(certificate)
-        scoped = tuple(scoped_certificates)
-        for certificate in scoped:
-            findings.extend(certificate.findings)
-        coverage = None
-        if inputs.domain is not None and native_cad is None:
-            if inputs.cell_regions is None:
-                raise ValueError("Domain coverage requires its material assignments.")
-            if embedding.status == "certified":
-                from ..geometry._mapped_reference_domain import MappedReferenceDomain
-
-                chart_parent = None
-                root = inputs.layer_core_root_geometry
-                if isinstance(inputs.domain, MappedReferenceDomain) and root is not None:
-                    from .providers._native_sources import NativeLayerCoreSource
-
-                    if type(inputs.feature_source) is not NativeLayerCoreSource:
-                        raise ValueError(
-                            "Mapped chart parent requires its actual layer/core source."
-                        )
-                    if computed_root is None:
-                        root.require_current(inputs.feature_source, root.specification)
-                    chart_parent = (root.mesh, root.geometry)
-                coverage_source, coverage_fidelity = _coverage_operands(inputs, fidelity)
-                root_charts = None if chart_handoff is None else chart_handoff.root_charts
-                if root_charts is not None and (
-                    coverage_source is not root_charts.source
-                    or root_charts._surface is not inputs.domain
-                    or coverage_fidelity is None
-                    or coverage_fidelity.witness is not root_charts.witness
-                ):
-                    root_charts = None
-                coverage = certify_domain_coverage(
-                    inputs.mesh,
-                    inputs.geometry,
-                    inputs.domain,
-                    inputs.cell_regions,
-                    embedding=embedding,
-                    source=coverage_source,
-                    fidelity=coverage_fidelity,
-                    source_coverage_witness=inputs.source_coverage_witness,
-                    root_charts=root_charts,
-                    chart_parent=chart_parent,
-                    _validated_parent_embedding=_validated_chart_parent_embedding,
-                    tetrahedral_degree=inputs.schedule.route == "volume_plc",
-                )
-                findings.extend(coverage.findings)
-            else:
-                findings.append(
-                    MeshCertificateFinding(
-                        "domain_embedding_premise",
-                        "unresolved",
-                        "mesh",
-                        detail="Material coverage requires an established global target embedding.",
-                    )
-                )
+        coverage = _acceptance_coverage(
+            inputs,
+            embedding,
+            findings,
+            native_cad=native_cad,
+            fidelity=fidelity,
+            chart_handoff=chart_handoff,
+            computed_root=computed_root,
+            validated_chart_parent_embedding=_validated_chart_parent_embedding,
+        )
         feature_findings, recorded = _feature_findings(inputs, scoped, native_cad)
         findings.extend(feature_findings)
         self.inputs = inputs

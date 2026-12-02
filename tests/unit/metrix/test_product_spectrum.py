@@ -22,7 +22,7 @@ def _two_point_basis(decomposition_id: Any = "two-point") -> Any:
     )
 
 
-def test_product_spectrum_scenario_1() -> None:
+def test_product_laplacian_materializes_kronecker_basis_and_summed_values() -> None:
     first = _two_point_basis("first")
     second = _two_point_basis("second")
     product = phx.metrix.product_laplacian_eigenbasis(
@@ -40,6 +40,9 @@ def test_product_spectrum_scenario_1() -> None:
         @ (product.probability_measure[:, None] * product.eigenfunctions),
         jnp.eye(4),
     )
+
+
+def test_product_mode_selection_preserves_complete_degenerate_clusters() -> None:
     factors = (_two_point_basis("first"), _two_point_basis("second"))
 
     with pytest.raises(ValueError, match="degenerate product eigenspace"):
@@ -51,6 +54,9 @@ def test_product_spectrum_scenario_1() -> None:
     assert product.report.next_eigenvalue == pytest.approx(4.0)
     # ty: ignore[unresolved-attribute]
     assert not product.report.exact
+
+
+def test_product_spectrum_uses_certified_factor_tail() -> None:
     report = phx.discretization.LaplacianEigenbasisReport(
         method_id="test-truncation",
         source_id="truncated-factor",
@@ -82,6 +88,9 @@ def test_product_spectrum_scenario_1() -> None:
     assert product.report.next_eigenvalue == pytest.approx(5.0)
     # ty: ignore[unresolved-attribute]
     assert not product.report.exact
+
+
+def test_product_spectral_kernel_reuses_exact_weight_space_gp() -> None:
     product = phx.metrix.product_laplacian_eigenbasis(
         (_two_point_basis("first"), _two_point_basis("second")),
         num_modes=3,
@@ -100,6 +109,9 @@ def test_product_spectrum_scenario_1() -> None:
     assert isinstance(
         model.factor(state=state), phx.uq.FiniteFeatureGaussianProcessFactor
     )
+
+
+def test_isotropic_product_matern_is_distinct_from_separable_kernel_product() -> None:
     first = _two_point_basis("first")
     second = _two_point_basis("second")
     product_basis = phx.metrix.product_laplacian_eigenbasis(

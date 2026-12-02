@@ -75,11 +75,37 @@ from ._structure import (
 
 
 if TYPE_CHECKING:
+    from ._domain import JointFactor
     from .graph._batch import GraphBatch
 
 
 def _as_field(x: Array, *, dims: tuple[str | None, ...]) -> cx.AxisArray:
     return cx.AxisArray(x, dims=dims)
+
+
+def _fixed_field(
+    factor: JointFactor, selection: Selection, label: str, /
+) -> cx.AxisArray:
+    if isinstance(factor, AbstractScalarDomain):
+        if isinstance(selection, FixedStart):
+            value = factor.fixed("start")
+        elif isinstance(selection, FixedEnd):
+            value = factor.fixed("end")
+        elif isinstance(selection, Fixed):
+            value = selection.value
+        else:
+            raise ValueError(f"Missing fixed scalar selection for {label!r}.")
+        return cx.AxisArray(jnp.asarray(value, dtype=jnp.float64).reshape(()), dims=())
+    if isinstance(factor, AbstractGeometry):
+        if not isinstance(selection, Fixed):
+            raise TypeError(f"Fixed geometry label {label!r} requires Fixed(...).")
+        return cx.AxisArray(
+            jnp.asarray(selection.value, dtype=jnp.float64).reshape(
+                (factor.spatial_dim,)
+            ),
+            dims=(None,),
+        )
+    raise TypeError(f"Unsupported domain factor type {type(factor).__name__}.")
 
 
 class _NormalCallable(StrictModule):
@@ -248,7 +274,7 @@ def _coordinate_face_grid(
     label: str,
     *,
     axis_specs: tuple[AbstractAxisSpec, ...] | None,
-    counts: tuple[int, ...] | None,
+    counts: tuple[int, ...],
     sampler: str,
     key: PRNGKey,
     axis_discretization_by_axis: dict[str, AxisDiscretization],
@@ -263,7 +289,7 @@ def _coordinate_face_grid(
     lower, upper = geom.coordinate_face_bounds()
     tangential = tuple(i for i in range(geom.spatial_dim) if i != face.axis)
     requested = axis_specs if axis_specs is not None else counts
-    if requested is None or len(requested) != len(tangential):
+    if len(requested) != len(tangential):
         raise ValueError(
             f"coord_separable[{label!r}] on CoordinateFace({face.axis}, {face.side!r}) "
             f"must request the {len(tangential)} tangential components."
@@ -278,8 +304,6 @@ def _coordinate_face_grid(
     elif tangential:
         from ._hyperrectangle import HyperRectangle
 
-        if counts is None:
-            raise RuntimeError("Tangential face sampling requires coordinate counts.")
         transverse = HyperRectangle(
             jnp.delete(lower, face.axis), jnp.delete(upper, face.axis)
         )
@@ -571,24 +595,21 @@ class DomainComponent(StrictModule):
         from .graph._dataset import GraphDatasetDomain
         from .graph._domain import GraphDomain
 
-        graph_labels: list[str] = []
+        graph_factors: list[tuple[str, GraphDomain | GraphDatasetDomain]] = []
         for lbl in self.domain.labels:
             factor = self.domain.factor(lbl)
 
             if isinstance(factor, (GraphDomain, GraphDatasetDomain)):
-                graph_labels.append(lbl)
+                graph_factors.append((lbl, factor))
 
-        if not graph_labels:
+        if not graph_factors:
             return None
-        if len(graph_labels) > 1:
+        if len(graph_factors) > 1:
             raise ValueError(
                 "Sampling multiple GraphDomain factors is not supported yet."
             )
 
-        graph_label = graph_labels[0]
-        graph_factor = self.domain.factor(graph_label)
-
-        assert isinstance(graph_factor, (GraphDomain, GraphDatasetDomain))
+        graph_label, graph_factor = graph_factors[0]
 
         fixed_labels = frozenset(
             lbl
@@ -657,30 +678,8 @@ class DomainComponent(StrictModule):
             factor = self.domain.factor(lbl)
 
             if lbl in fixed_labels:
-                if isinstance(factor, AbstractScalarDomain):
-                    if isinstance(comp, FixedStart):
-                        val = factor.fixed("start")
-                    elif isinstance(comp, FixedEnd):
-                        val = factor.fixed("end")
-                    else:
-                        assert isinstance(comp, Fixed)
-                        val = jnp.asarray(comp.value, dtype=jnp.float64).reshape(())
-                    points[lbl] = _as_field(
-                        jnp.asarray(val, dtype=jnp.float64).reshape(()), dims=()
-                    )
-                    continue
-
-                if isinstance(factor, AbstractGeometry):
-                    assert isinstance(comp, Fixed)
-                    val = jnp.asarray(comp.value, dtype=jnp.float64).reshape(
-                        (factor.spatial_dim,)
-                    )
-                    points[lbl] = _as_field(val, dims=(None,))
-                    continue
-
-                raise TypeError(
-                    f"Unsupported domain factor type {type(factor).__name__}."
-                )
+                points[lbl] = _fixed_field(factor, comp, lbl)
+                continue
 
             axis = structure_out.axis_for(lbl)
             if axis is None:
@@ -771,34 +770,8 @@ class DomainComponent(StrictModule):
             selection = self.spec.selection_for(label)
             factor = self.domain.factor(label)
             if label in fixed_labels:
-                if isinstance(factor, AbstractScalarDomain):
-                    if isinstance(selection, FixedStart):
-                        value = factor.fixed("start")
-                    elif isinstance(selection, FixedEnd):
-                        value = factor.fixed("end")
-                    else:
-                        assert isinstance(selection, Fixed)
-                        value = jnp.asarray(selection.value, dtype=jnp.float64).reshape(
-                            ()
-                        )
-                    points[label] = cx.AxisArray(
-                        jnp.asarray(value, dtype=jnp.float64).reshape(()),
-                        dims=(),
-                    )
-                    continue
-                if isinstance(factor, AbstractGeometry):
-                    if not isinstance(selection, Fixed):
-                        raise TypeError(
-                            f"Fixed geometry label {label!r} requires Fixed(...)."
-                        )
-                    value = jnp.asarray(selection.value, dtype=jnp.float64).reshape(
-                        (int(factor.spatial_dim),)
-                    )
-                    points[label] = cx.AxisArray(value, dims=(None,))
-                    continue
-                raise TypeError(
-                    f"Explicit points do not support fixed factor {type(factor).__name__} for label {label!r}."
-                )
+                points[label] = _fixed_field(factor, selection, label)
+                continue
 
             if label not in raw:
                 raise KeyError(
@@ -1042,30 +1015,8 @@ class DomainComponent(StrictModule):
             factor = self.domain.factor(lbl)
 
             if lbl in fixed_labels:
-                if isinstance(factor, AbstractScalarDomain):
-                    if isinstance(comp, FixedStart):
-                        val = factor.fixed("start")
-                    elif isinstance(comp, FixedEnd):
-                        val = factor.fixed("end")
-                    else:
-                        assert isinstance(comp, Fixed)
-                        val = jnp.asarray(comp.value, dtype=jnp.float64).reshape(())
-                    points[lbl] = _as_field(
-                        jnp.asarray(val, dtype=jnp.float64).reshape(()), dims=()
-                    )
-                    continue
-
-                if isinstance(factor, AbstractGeometry):
-                    assert isinstance(comp, Fixed)
-                    val = jnp.asarray(comp.value, dtype=jnp.float64).reshape(
-                        (factor.spatial_dim,)
-                    )
-                    points[lbl] = _as_field(val, dims=(None,))
-                    continue
-
-                raise TypeError(
-                    f"Unsupported domain factor type {type(factor).__name__}."
-                )
+                points[lbl] = _fixed_field(factor, comp, lbl)
+                continue
 
             axis = structure.axis_for(lbl)
             if axis is None:
@@ -1161,28 +1112,8 @@ class DomainComponent(StrictModule):
         factor = self.domain.factor(lbl)
 
         if lbl in fixed_labels:
-            if isinstance(factor, AbstractScalarDomain):
-                if isinstance(comp, FixedStart):
-                    val = factor.fixed("start")
-                elif isinstance(comp, FixedEnd):
-                    val = factor.fixed("end")
-                else:
-                    assert isinstance(comp, Fixed)
-                    val = jnp.asarray(comp.value, dtype=jnp.float64).reshape(())
-                points[lbl] = _as_field(
-                    jnp.asarray(val, dtype=jnp.float64).reshape(()), dims=()
-                )
-                return
-
-            if isinstance(factor, AbstractGeometry):
-                assert isinstance(comp, Fixed)
-                val = jnp.asarray(comp.value, dtype=jnp.float64).reshape(
-                    (factor.spatial_dim,)
-                )
-                points[lbl] = _as_field(val, dims=(None,))
-                return
-
-            raise TypeError(f"Unsupported domain factor type {type(factor).__name__}.")
+            points[lbl] = _fixed_field(factor, comp, lbl)
+            return
 
         if lbl in coord_label_set:
             if isinstance(factor, AbstractGeometry):
@@ -1212,7 +1143,7 @@ class DomainComponent(StrictModule):
             where_fn = self.where.get(lbl)
 
             axis_specs: tuple[AbstractAxisSpec, ...] | None = None
-            counts: tuple[int, ...] | None = None
+            counts: tuple[int, ...] = ()
 
             if isinstance(n_spec, TensorGridPlan):
                 axis_specs = n_spec.axes
@@ -1316,7 +1247,6 @@ class DomainComponent(StrictModule):
                     coords_out = coords_tuple
                     mask = mask_arr
                 else:
-                    assert counts is not None
                     if len(counts) != var_dim:
                         raise ValueError(
                             f"coord_separable[{lbl!r}] must have length {var_dim}."
@@ -1328,7 +1258,6 @@ class DomainComponent(StrictModule):
                         key=coord_key_by_label[lbl],
                     )
             else:
-                assert isinstance(factor, AbstractScalarDomain)
                 if axis_specs is not None:
                     if len(axis_specs) != 1:
                         raise ValueError(f"coord_separable[{lbl!r}] must have length 1.")
@@ -1341,7 +1270,6 @@ class DomainComponent(StrictModule):
                     axis_name = _axis_name_for_coord(lbl, 0)
                     axis_discretization_by_axis[axis_name] = disc
                 else:
-                    assert counts is not None
                     if len(counts) != 1:
                         raise ValueError(f"coord_separable[{lbl!r}] must have length 1.")
                     coord = jnp.asarray(

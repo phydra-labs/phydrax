@@ -45,7 +45,7 @@ def _ionization() -> Any:
     )
 
 
-def test_semiconductor_thermodynamics_scenario_1() -> None:
+def test_semiconductor_carrier_statistics_respect_electrostatic_gauge() -> None:
     for statistics in ["boltzmann", "fermi-dirac"]:
         bands = _bands(statistics)
         temperature = jnp.asarray([150.0, 300.0, 500.0])
@@ -96,6 +96,9 @@ def test_semiconductor_thermodynamics_scenario_1() -> None:
         np.testing.assert_allclose(
             shifted.hole_density(potential, efp + offset, temperature), p, rtol=3e-12
         )
+
+
+def test_semiconductor_boltzmann_carriers_match_mass_action_and_einstein_ratio() -> None:
     bands = _bands("boltzmann")
     temperature = jnp.asarray([150.0, 300.0, 500.0])
     potential = 0.12
@@ -121,6 +124,9 @@ def test_semiconductor_thermodynamics_scenario_1() -> None:
     np.testing.assert_allclose(
         bands.hole_energy_density(p, temperature), 1.5 * p * KB * temperature, rtol=2e-14
     )
+
+
+def test_semiconductor_fermi_dirac_statistics_match_reference_asymptotes() -> None:
     fd = _bands()
     eta = jnp.asarray([-32.0, -24.0, -18.0])
     np.testing.assert_allclose(fd.statistics_value(eta), jnp.exp(eta), rtol=6e-9)
@@ -155,6 +161,9 @@ def test_semiconductor_thermodynamics_scenario_1() -> None:
     np.testing.assert_allclose(
         bands.statistics_value(degenerate_eta), sommerfeld, rtol=2e-10
     )
+
+
+def test_semiconductor_fermi_dirac_tangents_match_compiled_derivatives() -> None:
     bands = _bands()
     eta = jnp.asarray([-50.0, -4.0, 0.0, 7.0, 60.0])
     population = bands.statistics_value(eta)
@@ -171,6 +180,7 @@ def test_semiconductor_thermodynamics_scenario_1() -> None:
     np.testing.assert_allclose(
         adjoint * bands.statistics_derivative(eta), 1.0, rtol=3e-10
     )
+
     temperature, potential = 320.0, 0.1
     ec, ev = bands.band_edges(potential, temperature)
     efn, efp = ec + 5 * KB * temperature, ev - 3 * KB * temperature
@@ -204,7 +214,7 @@ def test_semiconductor_thermodynamics_scenario_1() -> None:
     )
 
 
-def test_semiconductor_thermodynamics_scenario_2() -> None:
+def test_semiconductor_fermi_energy_round_trip_matches_density() -> None:
     bands = _bands()
     temperature = 300.0
     ec, _ = bands.band_edges(0.0, temperature)
@@ -273,6 +283,9 @@ def test_semiconductor_thermodynamics_scenario_2() -> None:
                 rtol=3e-11,
             )
             assert float(internal_energy(0.0, temperature)) == 0.0
+
+
+def test_semiconductor_band_and_density_of_states_preserve_units() -> None:
     per_cm3 = derived_unit("1/cm3", ((CENTIMETER, -3),))
     bands = _bands(
         "boltzmann",
@@ -296,6 +309,7 @@ def test_semiconductor_thermodynamics_scenario_2() -> None:
     nc, nv = bands.density_of_states(temperature)
     np.testing.assert_allclose(nc, 2.8e25 * (temperature / 300) ** 1.5, rtol=3e-14)
     np.testing.assert_allclose(nv, 1.04e25 * (temperature / 300) ** 1.5, rtol=3e-14)
+
     sensitivity = jax.grad(lambda T: bands.density_of_states(T)[0])(300.0)
     np.testing.assert_allclose(sensitivity, 1.5 * 2.8e25 / 300, rtol=3e-14)
     bands.admit_temperature(temperature)
@@ -391,7 +405,7 @@ def test_pair_material_energy_is_reference_independent_with_varshni_heat_capacit
     )
 
 
-def test_semiconductor_thermodynamics_scenario_3() -> None:
+def test_explicit_impurity_degeneracies_occupancies_and_energy_share_levels() -> None:
     bands, ionization = _bands(), _ionization()
     ionization.admit(bands)
     temperature, potential = 260.0, 0.17
@@ -427,6 +441,9 @@ def test_semiconductor_thermodynamics_scenario_3() -> None:
         rtol=3e-12,
         atol=1e-12,
     )
+
+
+def test_neutral_equilibrium_includes_freeze_out_compensation_and_gauge() -> None:
     bands, ionization = _bands(), _ionization()
     temperature = jnp.asarray([50.0, 300.0, 300.0])
     donors = jnp.asarray([1e21, 1e21, 2e21])
@@ -455,6 +472,9 @@ def test_semiconductor_thermodynamics_scenario_3() -> None:
         potential + 0.4, temperature, donors, acceptors, ionization=ionization
     )
     np.testing.assert_allclose(shifted, ef - Q * 0.4, rtol=0, atol=1e-31)
+
+
+def test_runtime_domain_rejections_do_not_clip_or_extrapolate() -> None:
     bands = _bands()
     transformed_domain_error = (ValueError, RuntimeError, eqx.EquinoxRuntimeError)
     with pytest.raises(transformed_domain_error):

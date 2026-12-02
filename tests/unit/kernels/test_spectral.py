@@ -30,7 +30,7 @@ def _path_basis() -> Any:
     )
 
 
-def test_spectral_scenario_1() -> None:
+def test_spectral_feature_kernel_matches_basis_gram_action() -> None:
     basis = _path_basis()
     kernel = phx.kernels.SpectralFeatureKernel(
         basis,
@@ -63,6 +63,9 @@ def test_spectral_scenario_1() -> None:
         kernel.features(jnp.asarray([jnp.inf]))
     with pytest.raises(ValueError):
         kernel.pairwise(jnp.asarray([0, 1]), 0)
+
+
+def test_heat_spectral_multiplier_obeys_diffusion_decay() -> None:
     basis = _path_basis()
     multiplier = phx.kernels.HeatSpectralMultiplier(0.4)
     kernel = phx.kernels.SpectralFeatureKernel(basis, multiplier, normalize=False)
@@ -72,6 +75,9 @@ def test_spectral_scenario_1() -> None:
         jnp.sum(basis.probability_measure * kernel.diagonal(jnp.arange(3))),
         expected_mass,
     )
+
+
+def test_matern_spectral_multiplier_preserves_spectral_density_contract() -> None:
     basis = _path_basis()
     length_scale = 0.8
     matern = phx.kernels.MaternSpectralMultiplier(length_scale, 1e8)
@@ -109,7 +115,7 @@ def test_spectral_hyperparameter_gradients_and_jit_are_finite() -> None:
     assert jnp.all(jnp.isfinite(jnp.asarray(gradients)))
 
 
-def test_spectral_scenario_2() -> None:
+def test_entity_permutation_and_eigenbasis_gauge_changes_preserve_covariance() -> None:
     basis = _path_basis()
     multiplier = phx.kernels.HeatSpectralMultiplier(0.3)
     entities = jnp.arange(3)
@@ -141,6 +147,9 @@ def test_spectral_scenario_2() -> None:
         entities, entities
     )
     assert jnp.allclose(signed, reference)
+
+
+def test_rotation_within_degenerate_eigenspace_leaves_kernel_unchanged() -> None:
     values = jnp.asarray([0.0, 2.0, 2.0, 4.0])
     functions = 2.0 * jnp.asarray(
         [
@@ -179,6 +188,9 @@ def test_spectral_scenario_2() -> None:
         jnp.arange(4), jnp.arange(4)
     )
     assert jnp.allclose(first, second, atol=1e-10)
+
+
+def test_extreme_valid_multiplier_parameters_remain_finite() -> None:
     basis = _path_basis()
     for multiplier in (
         phx.kernels.HeatSpectralMultiplier(1e6),

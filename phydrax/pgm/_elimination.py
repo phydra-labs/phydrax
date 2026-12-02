@@ -116,7 +116,8 @@ def _choose_order(
     graph: DiscreteFactorGraph, method: VariableEliminationMethod
 ) -> tuple[tuple[int, ...], tuple[tuple[int, ...], ...], int, int]:
     if method.ordering == "given":
-        assert method.order is not None
+        if method.order is None:
+            raise RuntimeError("The given-order elimination method is missing its order.")
         if sorted(method.order) != list(range(graph.num_variables)):
             raise ValueError("Elimination order must be a permutation of all variables.")
         order = method.order

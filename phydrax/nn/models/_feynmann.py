@@ -405,11 +405,8 @@ class FeynmaNN(_AbstractBaseModel):
                     f"`x` must have scalar shape () or singleton feature shape (1,), got {x_arr.shape}."
                 )
 
-        assert (
-            self.complexify is not None
-            and self.blocks is not None
-            and self.activs is not None
-        )
+        if self.complexify is None or self.blocks is None or self.activs is None:
+            raise RuntimeError("FeynmaNN is missing its complex hidden layers.")
         z = self.complexify(x)
         if self._scan_enabled and self._scan_static is not None and len(self.blocks) > 1:
             repeated_steps = tuple(
@@ -434,7 +431,10 @@ class FeynmaNN(_AbstractBaseModel):
         if self.latent_project is not None:
             y = self.latent_project(z)
         else:
-            assert self.readout is not None
+            if self.readout is None:
+                raise RuntimeError(
+                    "FeynmaNN has neither a latent projection nor a readout."
+                )
             y = self.readout(z)
 
         # Scalarize if needed (handle batched and unbatched)

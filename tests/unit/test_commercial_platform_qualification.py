@@ -273,7 +273,7 @@ def test_commercial_platform_qualification_scenario_1() -> None:
     verify_provider_qualification(artifact)
 
 
-def test_commercial_platform_qualification_scenario_2() -> None:
+def test_undeclared_effects_fail_and_provider_construction_is_inert() -> None:
     route = "oidc-jwks"
     boundary = "platform.no-hidden-external-effects"
     provider_id, deployment, dependency, resolved, context, source, matrix = _bindings(
@@ -329,6 +329,9 @@ def test_commercial_platform_qualification_scenario_2() -> None:
     assert constructor_boundary["initial_effects_clean"] is False
     assert constructor_boundary["outcome"] == "failed"
     verify_provider_qualification(constructor_artifact)
+
+
+def test_provider_deployment_and_support_mismatch_fail_before_exercise() -> None:
     route = "s3-repository"
     provider_id, deployment, dependency, resolved, context, source, matrix = _bindings(
         route
@@ -395,6 +398,9 @@ def test_commercial_platform_qualification_scenario_2() -> None:
             performance_criteria=("performance.reference",),
         )
     assert provider.calls == []
+
+
+def test_operational_evidence_cannot_satisfy_scientific_gate() -> None:
     route = "production-local"
     provider_id, deployment, dependency, resolved, context, source, matrix = _bindings(
         route
@@ -440,7 +446,7 @@ def test_commercial_platform_qualification_scenario_2() -> None:
     verify_provider_qualification(artifact)
 
 
-def test_commercial_platform_qualification_scenario_3() -> None:
+def test_expired_scientific_evidence_is_not_current() -> None:
     route = "production-local"
     provider_id, deployment, dependency, resolved, context, source, matrix = _bindings(
         route
@@ -480,6 +486,9 @@ def test_commercial_platform_qualification_scenario_3() -> None:
     # ty: ignore[not-subscriptable]
     reasons = artifact["gates"][0]["coverage"]["gaps"][0]["reasons"]
     assert any(reason.startswith("expired-evidence:") for reason in reasons)
+
+
+def test_artifacts_are_deterministic_provider_specific_and_tamper_evident() -> None:
     first, _ = _produce("durable-service")
     second, _ = _produce("durable-service")
     assert first == second

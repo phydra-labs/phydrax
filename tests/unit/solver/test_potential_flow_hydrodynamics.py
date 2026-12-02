@@ -84,7 +84,7 @@ def submerged_problem() -> Any:
     return prepared, result
 
 
-def test_potential_flow_hydrodynamics_scenario_1() -> None:
+def test_finite_depth_dispersion_root_has_residual_and_provenance() -> None:
     root = solve_finite_depth_dispersion_3d(
         1.7,
         9.81,
@@ -102,6 +102,9 @@ def test_potential_flow_hydrodynamics_scenario_1() -> None:
     assert root.unit_system_id == "si-water"
     assert root.ambient_dimension == 3
     assert root.non_goals == ("capillary dispersion", "current-modified dispersion")
+
+
+def test_finite_depth_green_is_reciprocal_and_retains_tail_evidence() -> None:
     green = prepare_free_surface_green_3d(
         1.7,
         9.81,
@@ -132,6 +135,9 @@ def test_potential_flow_hydrodynamics_scenario_1() -> None:
     assert green.errors.wavenumber_cutoff > green.wavenumber
     assert not green.errors.continuum_discretization_error_estimated
     assert not green.errors.quadrature_convergence_estimated
+
+
+def test_transversal_cube_hydrostatics_and_waterline_invalidity() -> None:
     cube = trimesh.creation.box(extents=(2.0, 2.0, 2.0))
     hydrostatics = prepare_hydrostatic_properties_3d(
         _region(cube, feature_id="surface-piercing-cube"),

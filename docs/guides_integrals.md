@@ -999,6 +999,7 @@ truncation bound.
 
 `translation_route="dense"` (the default) applies M2M, M2L, and L2L by
 equivalent-charge projection on a prepared spherical quadrature.
+The dense route checks the quadrature, economy factorization and translation table against `maximum_coefficient_bytes` before setup; a rank-deficient table cannot represent the declared harmonic modes.
 `translation_route="rotation"` instead rotates each displacement onto the
 polar axis with the shared spherical rotation substrate, applies the exact
 axial translation coefficients of the same orthonormal complex `(ell,m)`

@@ -945,7 +945,8 @@ def _prism_nodal_h1_dof_layout(
                             "Shared H1 traces have incompatible nodal coordinates."
                         )
                     signatures[dimension][entity] = signature
-                    occurrences.append((local, row, dofs, dimension, entity, keys))
+                    positions = tuple(signature.index(key) for key in keys)
+                    occurrences.append((local, row, dofs, dimension, entity, positions))
     widths = tuple(
         np.asarray(
             [len(value) if value is not None else 0 for value in level], dtype=np.int32
@@ -958,11 +959,10 @@ def _prism_nodal_h1_dof_layout(
         offsets[degree] + np.cumsum(np.r_[0, level[:-1]], dtype=np.int64)
         for degree, level in enumerate(widths)
     )
-    for local, row, dofs, dimension, entity, keys in occurrences:
-        signature = signatures[dimension][entity]
-        assert signature is not None
-        for dof, key in zip(dofs, keys, strict=True):
-            local[row, dof] = starts[dimension][entity] + signature.index(key)
+    for local, row, dofs, dimension, entity, positions in occurrences:
+        start = starts[dimension][entity]
+        for dof, position in zip(dofs, positions, strict=True):
+            local[row, dof] = start + position
     if any(np.any(route < 0) for route in block_routes):
         raise ValueError("Mixed nodal elements must assign every local DOF to an entity.")
     boundary = np.zeros((int(offsets[-1]),), dtype=np.bool_)

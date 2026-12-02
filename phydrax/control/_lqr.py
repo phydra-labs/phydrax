@@ -126,7 +126,10 @@ class AffineFeedbackPolicy(AbstractControlParameterization, NonTrainableState):
     def _selected_gain(self, time: Array, /) -> tuple[Array, Array]:
         if not self.finite_horizon:
             return self.feedback_gain, self.feedforward
-        assert self.time_grid is not None
+        if self.time_grid is None:
+            raise RuntimeError(
+                "A finite-horizon feedback policy is missing its time grid."
+            )
         time = eqx.error_if(
             time,
             ~jnp.isfinite(time) | (time < self.time_grid.t0) | (time > self.time_grid.t1),
@@ -254,7 +257,10 @@ class QuadraticValueFunction(StrictModule):
         if tuple(state_.shape) != expected:
             raise ValueError(f"state must have shape {expected}; got {state_.shape}.")
         if self.finite_horizon:
-            assert self.time_grid is not None
+            if self.time_grid is None:
+                raise RuntimeError(
+                    "A finite-horizon value function is missing its time grid."
+                )
             query = eqx.error_if(
                 query,
                 ~jnp.isfinite(query)

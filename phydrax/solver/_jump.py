@@ -41,6 +41,7 @@ from ..typing import checked, parse
 from ._differential import DifferentialProblem
 from ._hybrid_event import (
     empty_hybrid_event_tape,
+    HybridEventPlan,
     HybridEventTape,
     HybridReplayPolicy,
     localize_hybrid_event,
@@ -1341,6 +1342,14 @@ def _batched_schedule_result(
     )
 
 
+def _required_hybrid_action(scheduled: ScheduledHybridGuard, /) -> HybridEventPlan:
+    """Narrow the explicit-ODE action required by hybrid schedule preparation."""
+    action = scheduled.event
+    if action is None:
+        raise RuntimeError("Prepared hybrid guard is missing its event action.")
+    return action
+
+
 def _hybrid_one(
     problem: JumpDifferentialProblem,
     poisson: PoissonClockRealization,
@@ -1486,8 +1495,7 @@ def _hybrid_one(
                                 < prepared_schedule.plan.minimum_event_separation
                             )
                             if scheduled.guard.direction == 0:
-                                event_plan = scheduled.event
-                                assert event_plan is not None
+                                event_plan = _required_hybrid_action(scheduled)
                                 event_flow = jnp.asarray(
                                     event_plan.vector_field_after(
                                         t,
@@ -1641,8 +1649,7 @@ def _hybrid_one(
                     for candidate_index, scheduled in enumerate(
                         prepared_schedule.plan.events
                     ):
-                        event_plan = scheduled.event
-                        assert event_plan is not None
+                        event_plan = _required_hybrid_action(scheduled)
 
                         def state_at_time(query_time: Array, args: Any) -> Array:
                             del args
@@ -1888,13 +1895,15 @@ def _hybrid_one(
                     )
 
                 def apply_deterministic(_: None) -> _HybridCarry:
-                    assert tape is not None
+                    if tape is None:
+                        raise RuntimeError(
+                            "Prepared hybrid schedule is missing its event tape."
+                        )
 
                     def make_branch(
                         scheduled: ScheduledHybridGuard,
                     ) -> Callable[[None], _StageResetOutput]:
-                        event_plan = scheduled.event
-                        assert event_plan is not None
+                        event_plan = _required_hybrid_action(scheduled)
 
                         def branch(_: None) -> _StageResetOutput:
                             reset_state = jnp.asarray(
@@ -2385,6 +2394,36 @@ def solve_jump_differential(
         )
         realization = poisson_realization
 
+    return _publish_jump_differential(
+        arrays,
+        problem,
+        times,
+        sample_shape,
+        capacity,
+        realization,
+        prepared_schedule,
+        type(selected_solver).__name__,
+        event_rtol,
+        event_atol,
+    )
+
+
+def _publish_jump_differential(
+    arrays: _HybridPathResult,
+    problem: JumpDifferentialProblem,
+    times: Array,
+    sample_shape: tuple[int, ...],
+    capacity: int,
+    realization: StochasticRealization,
+    prepared_schedule: PreparedHybridSchedule | None,
+    solver_name: str,
+    event_rtol: float,
+    event_atol: float,
+    /,
+) -> JumpDifferentialSolution:
+    """Restore sample axes and certify the stochastic and scheduled event tapes."""
+    jumps = problem.jumps
+    state_shape = jumps.state_shape
     (
         states,
         path_valid,
@@ -2452,7 +2491,7 @@ def solve_jump_differential(
         events,
         realization,
         state_shape=state_shape,
-        solver_name=type(selected_solver).__name__,
+        solver_name=solver_name,
         deterministic_events=deterministic_events,
         terminal=terminal,
         numerical_successful=numerical_successful,

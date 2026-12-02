@@ -28,7 +28,7 @@ from .._cad_revision import (
 )
 from ._model import BRepEntityId, BRepModel
 from ._parameter_range import CertifiedParameterRange, unknown_parameter_range
-from ._patches import BSplineCurve, OffsetSurface, RevolutionSurface
+from ._patches import BSplineCurve, CircleCurve, OffsetSurface, RevolutionSurface
 
 
 BRepOffsetVolumeStatus: TypeAlias = Literal["certified", "unresolved"]
@@ -699,112 +699,22 @@ def _offset_certificate(
     return BRepOffsetEmbeddingCertificate(status, reason)
 
 
-@checked
-def certify_revolution_offset_embedding(
-    model: BRepModel, offset: OffsetSurface, /
-) -> BRepOffsetEmbeddingCertificate:
-    """Prove exact whole-chart normal isotopy for a closed B-spline meridian.
-
-    Admission is one unplaced solid with one self-glued, pole-free RevolutionSurface
-    chart over a positive-weight BSplineCurve. The axis is exactly unit, the
-    meridian controls lie exactly in one plane containing that axis, and its
-    closed endpoint value and tangent agree exactly. Adaptive rational Bernstein
-    enclosures prove regularity and an axis-separated isotopy. Local tangent
-    monotonicity excludes adjacent-cell contacts; disjoint interval images exclude
-    every nonadjacent meridian contact. Subdivision stops only when binary64 has
-    no interior parameter value, which returns unresolved rather than relying on
-    samples or work quotas.
-    """
-    from ..._interpolation import rational_bspline_curve_spans
+def _admit_revolution_offset_seams(
+    model: BRepModel,
+    patch: RevolutionSurface,
+    curve: BSplineCurve,
+    bounds: np.ndarray,
+    u_lower: Fraction,
+    u_upper: Fraction,
+    v_lower: Fraction,
+    v_upper: Fraction,
+) -> CircleCurve | BRepOffsetEmbeddingCertificate:
     from .._rational import rational_vector
-    from ._assembly import BRepAffinePlacement
     from ._carrier_pieces import carrier_payload
     from ._intersection import NativePeriodEndpoint
-    from ._patches import BSplineCurve, CircleCurve, LineCurve, RevolutionSurface
+    from ._patches import LineCurve
 
-    if not isinstance(offset, OffsetSurface):
-        return _offset_certificate(
-            "unsupported", "offset carrier is not an exact OffsetSurface."
-        )
     geometry = model.geometry
-    if len(model.patches) != 1:
-        return _offset_certificate(
-            "unsupported",
-            "the helper admits only one RevolutionSurface with a B-spline meridian.",
-        )
-    patch = model.patches[0]
-    if not isinstance(patch, RevolutionSurface):
-        return _offset_certificate(
-            "unsupported", "the source face is not a RevolutionSurface."
-        )
-    curve = patch.curve
-    if not isinstance(curve, BSplineCurve):
-        return _offset_certificate(
-            "unsupported", "the source revolution has no B-spline meridian."
-        )
-    if canonical_fingerprint(carrier_payload(offset.base)) != canonical_fingerprint(
-        carrier_payload(patch)
-    ):
-        return _offset_certificate(
-            "unsupported", "offset base is not the exact source face carrier."
-        )
-    if offset.frame_sign not in (-1, 1):
-        return _offset_certificate(
-            "unresolved", "the source normal orientation is not proved."
-        )
-    occurrences = tuple(geometry.assembly_graph.iter_occurrences())
-    identity = BRepAffinePlacement.identity().identity_payload()
-    if (
-        len(occurrences) != 1
-        or occurrences[0].solid_index != 0
-        or occurrences[0].placement.identity_payload() != identity
-        or geometry.topology.num_solids != 1
-        or geometry.topology.num_faces != 1
-        or geometry.topology.num_edges != 2
-        or geometry.topology.num_vertices != 1
-        or geometry.solid_shells != ((0,),)
-        or geometry.shell_faces != ((0,),)
-        or len(geometry.face_loops) != 1
-        or len(geometry.face_loops[0]) != 1
-        or len(geometry.face_loops[0][0]) != 4
-        or any(vertices != (0, 0) for vertices in geometry.edge_vertices)
-        or any(root is not None for root in geometry.vertex_roots)
-    ):
-        return _offset_certificate(
-            "unsupported",
-            "source topology is not one unplaced, self-glued, pole-free chart.",
-        )
-    if patch.native_period_symbols() != ("two_pi", None):
-        return _offset_certificate(
-            "unsupported", "the revolution chart lacks its native full turn."
-        )
-    if curve.parameter_domain is None or not curve.is_c1_on(*curve.parameter_domain):
-        return _offset_certificate(
-            "unresolved", "the B-spline meridian is not C1 over its source domain."
-        )
-    bounds = np.asarray(model.parameter_bounds, dtype=np.float64)
-    if bounds.shape != (1, 2, 2):
-        return _offset_certificate(
-            "unsupported", "the source has no single rectangular chart bound."
-        )
-    domain = np.asarray(patch.parameter_domain, dtype=np.float64)
-    if not np.array_equal(bounds[0], domain):
-        return _offset_certificate(
-            "unsupported", "the source face does not cover the full revolution chart."
-        )
-    u_lower, v_lower = (Fraction.from_float(float(value)) for value in bounds[0, 0])
-    u_upper, v_upper = (Fraction.from_float(float(value)) for value in bounds[0, 1])
-    period = patch.periods[0]
-    if (
-        period is None
-        or u_lower != 0
-        or u_upper != Fraction.from_float(float(period))
-        or v_lower >= v_upper
-    ):
-        return _offset_certificate(
-            "unsupported", "the source chart does not span one canonical revolution turn."
-        )
-
     if len(geometry.edge_curves) != 2 or len(geometry.coedge_edges) != 4:
         return _offset_certificate(
             "unsupported", "the chart boundary has unsupported edge incidence."
@@ -968,102 +878,16 @@ def certify_revolution_offset_embedding(
         return _offset_certificate(
             "unsupported", "the spline seam is not the exact meridian carrier."
         )
+    return turn_curve
 
-    frame = _axis_meridian_frame(patch, curve)
-    if frame is None:
-        return _offset_certificate(
-            "unsupported", "the meridian is not exactly planar about a unit source axis."
-        )
-    axis, origin, (plane_normal, radial_axis) = frame
-    try:
-        spans = rational_bspline_curve_spans(
-            curve.exact_control_points,
-            curve.exact_weights,
-            curve.exact_knots,
-            curve.degree,
-        )
-    except (TypeError, ValueError, ZeroDivisionError) as error:
-        return _offset_certificate(
-            "unresolved", f"rational meridian spans are unresolved: {error}"
-        )
-    if not spans:
-        return _offset_certificate(
-            "unresolved", "the B-spline meridian has no active rational spans."
-        )
-    endpoint_first = _endpoint_spline_jet(spans[0], v_lower)
-    endpoint_last = _endpoint_spline_jet(spans[-1], v_upper)
-    if endpoint_first is None or endpoint_last is None:
-        return _offset_certificate(
-            "unresolved", "the closed meridian endpoints have no exact rational jets."
-        )
-    if endpoint_first != endpoint_last:
-        return _offset_certificate(
-            "unresolved",
-            "the closed meridian endpoints do not have an exact common point and tangent.",
-        )
-    circle = turn_curve
-    profile_point = endpoint_first[0]
-    relative_point = tuple(
-        value - base for value, base in zip(profile_point, origin, strict=True)
-    )
-    axial = sum(
-        (
-            component * value
-            for component, value in zip(axis, relative_point, strict=True)
-        ),
-        Fraction(0),
-    )
-    expected_center = tuple(
-        base + axial * component for base, component in zip(origin, axis, strict=True)
-    )
-    radial_point = tuple(
-        value - axial * component
-        for value, component in zip(relative_point, axis, strict=True)
-    )
-    radial_squared = sum((value * value for value in radial_point), Fraction(0))
-    first_axis, second_axis = circle.first_axis_exact, circle.second_axis_exact
-    turn_frame = (
-        first_axis[1] * second_axis[2] - first_axis[2] * second_axis[1],
-        first_axis[2] * second_axis[0] - first_axis[0] * second_axis[2],
-        first_axis[0] * second_axis[1] - first_axis[1] * second_axis[0],
-    )
-    circle_start = tuple(
-        center + circle.radius_exact * direction
-        for center, direction in zip(
-            circle.center_exact, circle.first_axis_exact, strict=True
-        )
-    )
-    if (
-        circle.center_exact != expected_center
-        or radial_squared != circle.radius_exact**2
-        or turn_frame != axis
-        or circle_start != profile_point
-    ):
-        return _offset_certificate(
-            "unsupported",
-            "the turn edge is not the exact revolution of the spline seam endpoint.",
-        )
-    delta = offset.distance_exact * offset.frame_sign
-    if any(not isinstance(knot, Fraction) for knot in curve.exact_knots):
-        return _offset_certificate(
-            "unresolved", "the exact B-spline knots are not rational source parameters."
-        )
-    cells: list[tuple[Fraction, Fraction, RationalBSplineCurveSpan]] = []
-    for span in spans:
-        span_lower, span_upper = span.parameter_bounds
-        if not isinstance(span_lower, Fraction) or not isinstance(span_upper, Fraction):
-            return _offset_certificate(
-                "unresolved", "a spline knot interval is not a rational source interval."
-            )
-        first = max(v_lower, span_lower)
-        last = min(v_upper, span_upper)
-        if first < last:
-            cells.append((first, last, span))
-    if not cells:
-        return _offset_certificate(
-            "unresolved", "the meridian has no positive-width parameter spans."
-        )
 
+def _certify_meridian_normal_isotopy(
+    cells: list[tuple[Fraction, Fraction, RationalBSplineCurveSpan]],
+    axis: _ExactVector3,
+    origin: _ExactVector3,
+    radial_axis: _ExactVector3,
+    delta: Fraction,
+) -> BRepOffsetEmbeddingCertificate:
     def split_cells(
         source_cells: list[tuple[Fraction, Fraction, RationalBSplineCurveSpan]],
         indices: set[int],
@@ -1242,3 +1066,211 @@ def certify_revolution_offset_embedding(
                 "normal-isotopy separation remains undecided at parameter resolution.",
             )
         cells = refined
+
+
+@checked
+def certify_revolution_offset_embedding(
+    model: BRepModel, offset: OffsetSurface, /
+) -> BRepOffsetEmbeddingCertificate:
+    """Prove exact whole-chart normal isotopy for a closed B-spline meridian.
+
+    Admission is one unplaced solid with one self-glued, pole-free RevolutionSurface
+    chart over a positive-weight BSplineCurve. The axis is exactly unit, the
+    meridian controls lie exactly in one plane containing that axis, and its
+    closed endpoint value and tangent agree exactly. Adaptive rational Bernstein
+    enclosures prove regularity and an axis-separated isotopy. Local tangent
+    monotonicity excludes adjacent-cell contacts; disjoint interval images exclude
+    every nonadjacent meridian contact. Subdivision stops only when binary64 has
+    no interior parameter value, which returns unresolved rather than relying on
+    samples or work quotas.
+    """
+    from ..._interpolation import rational_bspline_curve_spans
+    from ._assembly import BRepAffinePlacement
+    from ._carrier_pieces import carrier_payload
+    from ._patches import BSplineCurve, RevolutionSurface
+
+    if not isinstance(offset, OffsetSurface):
+        return _offset_certificate(
+            "unsupported", "offset carrier is not an exact OffsetSurface."
+        )
+    geometry = model.geometry
+    if len(model.patches) != 1:
+        return _offset_certificate(
+            "unsupported",
+            "the helper admits only one RevolutionSurface with a B-spline meridian.",
+        )
+    patch = model.patches[0]
+    if not isinstance(patch, RevolutionSurface):
+        return _offset_certificate(
+            "unsupported", "the source face is not a RevolutionSurface."
+        )
+    curve = patch.curve
+    if not isinstance(curve, BSplineCurve):
+        return _offset_certificate(
+            "unsupported", "the source revolution has no B-spline meridian."
+        )
+    if canonical_fingerprint(carrier_payload(offset.base)) != canonical_fingerprint(
+        carrier_payload(patch)
+    ):
+        return _offset_certificate(
+            "unsupported", "offset base is not the exact source face carrier."
+        )
+    if offset.frame_sign not in (-1, 1):
+        return _offset_certificate(
+            "unresolved", "the source normal orientation is not proved."
+        )
+    occurrences = tuple(geometry.assembly_graph.iter_occurrences())
+    identity = BRepAffinePlacement.identity().identity_payload()
+    if (
+        len(occurrences) != 1
+        or occurrences[0].solid_index != 0
+        or occurrences[0].placement.identity_payload() != identity
+        or geometry.topology.num_solids != 1
+        or geometry.topology.num_faces != 1
+        or geometry.topology.num_edges != 2
+        or geometry.topology.num_vertices != 1
+        or geometry.solid_shells != ((0,),)
+        or geometry.shell_faces != ((0,),)
+        or len(geometry.face_loops) != 1
+        or len(geometry.face_loops[0]) != 1
+        or len(geometry.face_loops[0][0]) != 4
+        or any(vertices != (0, 0) for vertices in geometry.edge_vertices)
+        or any(root is not None for root in geometry.vertex_roots)
+    ):
+        return _offset_certificate(
+            "unsupported",
+            "source topology is not one unplaced, self-glued, pole-free chart.",
+        )
+    if patch.native_period_symbols() != ("two_pi", None):
+        return _offset_certificate(
+            "unsupported", "the revolution chart lacks its native full turn."
+        )
+    if curve.parameter_domain is None or not curve.is_c1_on(*curve.parameter_domain):
+        return _offset_certificate(
+            "unresolved", "the B-spline meridian is not C1 over its source domain."
+        )
+    bounds = np.asarray(model.parameter_bounds, dtype=np.float64)
+    if bounds.shape != (1, 2, 2):
+        return _offset_certificate(
+            "unsupported", "the source has no single rectangular chart bound."
+        )
+    domain = np.asarray(patch.parameter_domain, dtype=np.float64)
+    if not np.array_equal(bounds[0], domain):
+        return _offset_certificate(
+            "unsupported", "the source face does not cover the full revolution chart."
+        )
+    u_lower, v_lower = (Fraction.from_float(float(value)) for value in bounds[0, 0])
+    u_upper, v_upper = (Fraction.from_float(float(value)) for value in bounds[0, 1])
+    period = patch.periods[0]
+    if (
+        period is None
+        or u_lower != 0
+        or u_upper != Fraction.from_float(float(period))
+        or v_lower >= v_upper
+    ):
+        return _offset_certificate(
+            "unsupported", "the source chart does not span one canonical revolution turn."
+        )
+
+    turn_curve = _admit_revolution_offset_seams(
+        model, patch, curve, bounds, u_lower, u_upper, v_lower, v_upper
+    )
+    if isinstance(turn_curve, BRepOffsetEmbeddingCertificate):
+        return turn_curve
+
+    frame = _axis_meridian_frame(patch, curve)
+    if frame is None:
+        return _offset_certificate(
+            "unsupported", "the meridian is not exactly planar about a unit source axis."
+        )
+    axis, origin, (_, radial_axis) = frame
+    try:
+        spans = rational_bspline_curve_spans(
+            curve.exact_control_points,
+            curve.exact_weights,
+            curve.exact_knots,
+            curve.degree,
+        )
+    except (TypeError, ValueError, ZeroDivisionError) as error:
+        return _offset_certificate(
+            "unresolved", f"rational meridian spans are unresolved: {error}"
+        )
+    if not spans:
+        return _offset_certificate(
+            "unresolved", "the B-spline meridian has no active rational spans."
+        )
+    endpoint_first = _endpoint_spline_jet(spans[0], v_lower)
+    endpoint_last = _endpoint_spline_jet(spans[-1], v_upper)
+    if endpoint_first is None or endpoint_last is None:
+        return _offset_certificate(
+            "unresolved", "the closed meridian endpoints have no exact rational jets."
+        )
+    if endpoint_first != endpoint_last:
+        return _offset_certificate(
+            "unresolved",
+            "the closed meridian endpoints do not have an exact common point and tangent.",
+        )
+    circle = turn_curve
+    profile_point = endpoint_first[0]
+    relative_point = tuple(
+        value - base for value, base in zip(profile_point, origin, strict=True)
+    )
+    axial = sum(
+        (
+            component * value
+            for component, value in zip(axis, relative_point, strict=True)
+        ),
+        Fraction(0),
+    )
+    expected_center = tuple(
+        base + axial * component for base, component in zip(origin, axis, strict=True)
+    )
+    radial_point = tuple(
+        value - axial * component
+        for value, component in zip(relative_point, axis, strict=True)
+    )
+    radial_squared = sum((value * value for value in radial_point), Fraction(0))
+    first_axis, second_axis = circle.first_axis_exact, circle.second_axis_exact
+    turn_frame = (
+        first_axis[1] * second_axis[2] - first_axis[2] * second_axis[1],
+        first_axis[2] * second_axis[0] - first_axis[0] * second_axis[2],
+        first_axis[0] * second_axis[1] - first_axis[1] * second_axis[0],
+    )
+    circle_start = tuple(
+        center + circle.radius_exact * direction
+        for center, direction in zip(
+            circle.center_exact, circle.first_axis_exact, strict=True
+        )
+    )
+    if (
+        circle.center_exact != expected_center
+        or radial_squared != circle.radius_exact**2
+        or turn_frame != axis
+        or circle_start != profile_point
+    ):
+        return _offset_certificate(
+            "unsupported",
+            "the turn edge is not the exact revolution of the spline seam endpoint.",
+        )
+    delta = offset.distance_exact * offset.frame_sign
+    if any(not isinstance(knot, Fraction) for knot in curve.exact_knots):
+        return _offset_certificate(
+            "unresolved", "the exact B-spline knots are not rational source parameters."
+        )
+    cells: list[tuple[Fraction, Fraction, RationalBSplineCurveSpan]] = []
+    for span in spans:
+        span_lower, span_upper = span.parameter_bounds
+        if not isinstance(span_lower, Fraction) or not isinstance(span_upper, Fraction):
+            return _offset_certificate(
+                "unresolved", "a spline knot interval is not a rational source interval."
+            )
+        first = max(v_lower, span_lower)
+        last = min(v_upper, span_upper)
+        if first < last:
+            cells.append((first, last, span))
+    if not cells:
+        return _offset_certificate(
+            "unresolved", "the meridian has no positive-width parameter spans."
+        )
+
+    return _certify_meridian_normal_isotopy(cells, axis, origin, radial_axis, delta)

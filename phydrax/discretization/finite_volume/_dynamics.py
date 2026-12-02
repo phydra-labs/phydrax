@@ -495,6 +495,94 @@ class FiniteVolumeResidualDiagnostics(StrictModule):
     entropy: FiniteVolumeEntropyDiagnostics | None
 
 
+def _cartesian_residual_balance(
+    plan: PreparedFiniteVolumeDynamics,
+    source: Array,
+    diffusive_source: Array,
+    bed_source: Array,
+    residual: Array,
+    boundary_chunks: tuple[Array, ...],
+    boundary_flux: Array,
+    /,
+) -> tuple[Array, Array, Array, Array]:
+    """Reduce the signed conservation ledger in its fixed chunk order."""
+    self = plan
+    spatial_axes = tuple(range(len(self.discretization.cell_shape)))
+    total_source = self.precision.reduction(source) + self.precision.reduction(
+        diffusive_source
+    )
+    source_terms = self.precision.reduction(
+        self.effective_volumes[..., None] * total_source
+    )
+    diffusive_source_terms = self.precision.reduction(
+        self.effective_volumes[..., None] * diffusive_source
+    )
+    change_terms = self.precision.reduction(self.effective_volumes[..., None] * residual)
+    source_integral = compensated_sum(source_terms, axis=spatial_axes)
+    diffusive_source_integral = compensated_sum(diffusive_source_terms, axis=spatial_axes)
+    balance_chunks = (change_terms, -source_terms) + boundary_chunks
+    bed_source_terms = self.precision.reduction(
+        self.effective_volumes[..., None] * bed_source
+    )
+    bed_source_integral = compensated_sum(bed_source_terms, axis=spatial_axes)
+    balance_chunks = balance_chunks + (-bed_source_terms,)
+    conservative_interface = isinstance(
+        self.method.interface_solver,
+        (AbstractNumericalFluxPlan, ShallowWaterHydrostaticHLLPlan),
+    )
+    defect = (
+        compensated_sum_chunks(balance_chunks, output_ndim=1)
+        if conservative_interface
+        else boundary_flux
+    )
+    return source_integral, diffusive_source_integral, bed_source_integral, defect
+
+
+def _resolve_cartesian_bathymetry(
+    method: FiniteVolumeMethodPlan,
+    discretization: FiniteVolumeDiscretization | MappedFiniteVolumeDiscretization,
+    capacity: ArrayLike | None,
+    bathymetry: ArrayLike
+    | ShallowWaterBathymetryPlan
+    | PreparedShallowWaterBathymetry
+    | None,
+    precision_: FiniteVolumePrecisionPolicy,
+    /,
+) -> PreparedShallowWaterBathymetry | None:
+    """Bind an admitted hydrostatic bed to the exact geometry and precision."""
+    if isinstance(method.interface_solver, ShallowWaterHydrostaticHLLPlan):
+        if capacity is not None:
+            raise ValueError(
+                "Initial hydrostatic shallow water does not support capacity fields."
+            )
+        if bathymetry is None:
+            raise ValueError("Hydrostatic shallow water requires a bathymetry field.")
+        if isinstance(bathymetry, ShallowWaterBathymetryPlan):
+            bathymetry_ = bathymetry.prepare(discretization, precision=precision_)
+        elif isinstance(bathymetry, PreparedShallowWaterBathymetry):
+            if (
+                bathymetry.geometry_id != discretization.prepared_id
+                or bathymetry.precision_id != precision_.policy_id
+            ):
+                raise ValueError(
+                    "Prepared bathymetry belongs to different geometry/precision."
+                )
+            bathymetry_ = bathymetry
+        else:
+            bathymetry_ = PreparedShallowWaterBathymetry(
+                bathymetry,
+                discretization.cell_shape,
+                geometry_id=discretization.prepared_id,
+                precision_id=precision_.policy_id,
+                dtype=precision_.reconstruction_dtype,
+            )
+    else:
+        if bathymetry is not None:
+            raise ValueError("Bathymetry requires hydrostatic shallow-water dynamics.")
+        bathymetry_ = None
+    return bathymetry_
+
+
 class PreparedFiniteVolumeDynamics(StrictModule):
     """Pure structured finite-volume semidiscretization."""
 
@@ -612,38 +700,9 @@ class PreparedFiniteVolumeDynamics(StrictModule):
             jnp.any(~jnp.isfinite(capacity_) | (capacity_ <= 0.0)),
             "Finite-volume capacity must be finite and positive.",
         )
-        if isinstance(method.interface_solver, ShallowWaterHydrostaticHLLPlan):
-            if capacity is not None:
-                raise ValueError(
-                    "Initial hydrostatic shallow water does not support capacity fields."
-                )
-            if bathymetry is None:
-                raise ValueError("Hydrostatic shallow water requires a bathymetry field.")
-            if isinstance(bathymetry, ShallowWaterBathymetryPlan):
-                bathymetry_ = bathymetry.prepare(discretization, precision=precision_)
-            elif isinstance(bathymetry, PreparedShallowWaterBathymetry):
-                if (
-                    bathymetry.geometry_id != discretization.prepared_id
-                    or bathymetry.precision_id != precision_.policy_id
-                ):
-                    raise ValueError(
-                        "Prepared bathymetry belongs to different geometry/precision."
-                    )
-                bathymetry_ = bathymetry
-            else:
-                bathymetry_ = PreparedShallowWaterBathymetry(
-                    bathymetry,
-                    discretization.cell_shape,
-                    geometry_id=discretization.prepared_id,
-                    precision_id=precision_.policy_id,
-                    dtype=precision_.reconstruction_dtype,
-                )
-        else:
-            if bathymetry is not None:
-                raise ValueError(
-                    "Bathymetry requires hydrostatic shallow-water dynamics."
-                )
-            bathymetry_ = None
+        bathymetry_ = _resolve_cartesian_bathymetry(
+            method, discretization, capacity, bathymetry, precision_
+        )
         if source is not None and not callable(source):
             raise TypeError("source must be callable or None.")
         source_identifier = None if source_id is None else str(source_id)
@@ -1604,37 +1663,16 @@ class PreparedFiniteVolumeDynamics(StrictModule):
                 jnp.nan,
                 dtype=jnp.dtype(self.precision.reduction_dtype),
             )
-        spatial_axes = tuple(range(len(self.discretization.cell_shape)))
-        total_source = self.precision.reduction(source) + self.precision.reduction(
-            diffusive_source
-        )
-        source_terms = self.precision.reduction(
-            self.effective_volumes[..., None] * total_source
-        )
-        diffusive_source_terms = self.precision.reduction(
-            self.effective_volumes[..., None] * diffusive_source
-        )
-        change_terms = self.precision.reduction(
-            self.effective_volumes[..., None] * residual
-        )
-        source_integral = compensated_sum(source_terms, axis=spatial_axes)
-        diffusive_source_integral = compensated_sum(
-            diffusive_source_terms, axis=spatial_axes
-        )
-        balance_chunks = (change_terms, -source_terms) + boundary_chunks
-        bed_source_terms = self.precision.reduction(
-            self.effective_volumes[..., None] * bed_source
-        )
-        bed_source_integral = compensated_sum(bed_source_terms, axis=spatial_axes)
-        balance_chunks = balance_chunks + (-bed_source_terms,)
-        conservative_interface = isinstance(
-            self.method.interface_solver,
-            (AbstractNumericalFluxPlan, ShallowWaterHydrostaticHLLPlan),
-        )
-        defect = (
-            compensated_sum_chunks(balance_chunks, output_ndim=1)
-            if conservative_interface
-            else boundary_flux
+        source_integral, diffusive_source_integral, bed_source_integral, defect = (
+            _cartesian_residual_balance(
+                self,
+                source,
+                diffusive_source,
+                bed_source,
+                residual,
+                boundary_chunks,
+                boundary_flux,
+            )
         )
         rate = self._rate_from_speeds(speeds)
         entropy = None

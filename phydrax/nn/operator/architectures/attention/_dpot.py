@@ -591,7 +591,7 @@ class DPOT(AbstractOperatorModel):
         elif values.shape != channel_shape:
             raise ValueError(f"DPOT source values must have shape {channel_shape}.")
         mask = samples.mask_array(case_shape=case_shape)
-        values = values * mask[..., None].astype(values.dtype)
+        values = jnp.where(mask[..., None], values, jnp.zeros((), dtype=values.dtype))
         return values, mask
 
     def _normalize_history(
@@ -599,9 +599,9 @@ class DPOT(AbstractOperatorModel):
         values: Array,
         mask: Array,
         /,
-    ) -> tuple[Array, Array | None, Array | None]:
+    ) -> tuple[Array, tuple[Array, Array] | None]:
         if not self.normalize:
-            return values, None, None
+            return values, None
         weights = mask[..., None].astype(values.dtype)
         count = jnp.maximum(jnp.sum(weights, axis=(1, 2, 3), keepdims=True), 1.0)
         mean = jnp.sum(values, axis=(1, 2, 3), keepdims=True) / count
@@ -611,7 +611,7 @@ class DPOT(AbstractOperatorModel):
         )
         std = jnp.sqrt(variance + 1e-6)
         normalized = (values - mean) / std
-        return normalized * weights, mean, std
+        return jnp.where(mask[..., None], normalized, 0.0), (mean, std)
 
     def _coordinate_grid(self, batch: int, /) -> Array:
         height, width = self.image_shape
@@ -626,7 +626,7 @@ class DPOT(AbstractOperatorModel):
 
     def _evaluate(self, history: Array, mask: Array, /) -> Array:
         batch = history.shape[0]
-        history, mean, std = self._normalize_history(history, mask)
+        history, moments = self._normalize_history(history, mask)
         history = jnp.concatenate((history, self._coordinate_grid(batch)), axis=-1)
         per_time = history.transpose((0, 3, 1, 2, 4)).reshape(
             batch * self.history_steps,
@@ -647,14 +647,15 @@ class DPOT(AbstractOperatorModel):
             self.embed_dim,
         ).transpose((0, 2, 3, 1, 4))
         hidden = self.temporal_aggregation(embedded)
-        if self.normalize:
-            assert mean is not None
-            assert std is not None
+        if moments is not None:
+            mean, std = moments
             statistics = jnp.concatenate((mean, std), axis=-1).reshape(
                 batch, 2 * _get_size(self.in_size)
             )
-            assert self.scale_features_mean is not None
-            assert self.scale_features_std is not None
+            if self.scale_features_mean is None or self.scale_features_std is None:
+                raise ValueError(
+                    "Normalized DPOT requires both mean and scale feature projections."
+                )
             hidden = (
                 self.scale_features_std(statistics)[:, None, None, :] * hidden
                 + self.scale_features_mean(statistics)[:, None, None, :]
@@ -667,9 +668,8 @@ class DPOT(AbstractOperatorModel):
         output = output.reshape(
             (batch,) + self.image_shape + (self.forecast_steps, _get_size(self.out_size))
         )
-        if self.normalize:
-            assert mean is not None
-            assert std is not None
+        if moments is not None:
+            mean, std = moments
             output = output * std + mean
         return output
 

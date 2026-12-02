@@ -24,7 +24,7 @@ def _basis(space: Any, matrix: Any, name: Any) -> Any:
     )
 
 
-def test_production_closure_scenario_1() -> None:
+def test_physical_pod_resources_and_capability_governance() -> None:
     space = phx.linalg.ArraySpace((3,), dtype=jnp.float64, space_id="pod-space")
     result = phx.ml.decomposition.PhysicalPODPlan(
         2, retained_energy=1.0, centered=False
@@ -48,6 +48,9 @@ def test_production_closure_scenario_1() -> None:
     )
     profile = declaration.profile(provider="phydrax", version="current")
     assert not profile.released
+
+
+def test_rectangular_projection_affine_evolution_and_trace_lift() -> None:
     full = phx.linalg.ArraySpace((2,), dtype=jnp.float64, space_id="system-full")
     trial = _basis(full, [[1.0], [0.0]], "trial")
     test = _basis(full, [[1.0, 0.0], [0.0, 1.0]], "test")
@@ -107,6 +110,9 @@ def test_production_closure_scenario_1() -> None:
         None,
     )
     np.testing.assert_allclose(residual, 0.0, atol=1e-12)
+
+
+def test_quadratic_neural_atlas_sensor_and_assimilation_contracts() -> None:
     latent = phx.linalg.ArraySpace((2,), dtype=jnp.float64, space_id="latent")
     full = phx.linalg.ArraySpace((3,), dtype=jnp.float64, space_id="chart-full")
     quadratic = phx.rom.QuadraticStateChart(
@@ -240,7 +246,7 @@ def test_scm_primal_dual_bundle_and_immutable_generation(tmp_path: Any) -> None:
     assert transaction.child.generation == 1
 
 
-def test_production_closure_scenario_2() -> None:
+def test_ssm_balancing_interpolatory_and_structure_preserving_reductions() -> None:
     evidence = phx.dynamics.identification.SpectralSubmanifoldEvidence(
         jnp.asarray([-1.0, -2.0]),
         jnp.asarray(1.0),
@@ -287,6 +293,9 @@ def test_production_closure_scenario_2() -> None:
         jnp.eye(2),
     )
     assert port.system_matrix().shape == (2, 2)
+
+
+def test_rom_execution_requirements_declare_batch_and_reduced_axes() -> None:
     requirements = phx.rom.rom_execution_requirements(
         "rom-owner",
         batch_axis=4,

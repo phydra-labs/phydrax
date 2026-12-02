@@ -40,63 +40,12 @@ class PeriodicSeamPartition:
     second: tuple[tuple[_Stencil, _Stencil, _Stencil], ...]
 
 
-def partition_periodic_seams(
-    source: sources_owner.NativeLayerCoreSource, partition: NestedLayerPartition, /
-) -> tuple[PeriodicSeamPartition, ...]:
-    """Refine paired source seam quads using accepted-cap edge stencils.
-
-    Exact coplanarity is required before removing the internal source diagonal.
-    """
-    periodic = source.layers.mesh.periodic_topology
-    pairs = source.core_seam_polygon_pairs
-    roots = source.core_vertex_representatives
-    shifts = source.core_vertex_shifts
-    if periodic is None or pairs is None or roots is None or shifts is None:
-        raise ValueError(
-            "Periodic seam refinement requires authored seam and vertex orbits."
-        )
-    if not isinstance(partition, NestedLayerPartition):
-        raise TypeError("partition must be NestedLayerPartition.")
-    _refined_layer_orbits(source, partition)
-    complex_ = source.complex
-    offsets = np.asarray(complex_.polygon_offsets, dtype=np.int64)
-    vertices = np.asarray(complex_.polygon_vertices, dtype=np.int64)
-    polygons = tuple(
-        tuple(int(v) for v in vertices[a:b])
-        for a, b in zip(offsets[:-1], offsets[1:], strict=True)
-    )
-    if any(len(polygon) != 3 for polygon in polygons):
-        raise ValueError("Periodic seam refinement requires triangular source polygons.")
-    polygons_array = np.asarray(polygons, dtype=np.int64)
-    roots, shifts = periodic_topology_owner.validate_periodic_vertex_orbits(
-        complex_.vertices, periodic.cell, roots, shifts
-    )
-    _require_seams(source, polygons_array, roots, shifts)
-    pairs = np.asarray(pairs, dtype=np.int64)
-    cap_edges: set[tuple[int, int]] = set()
-    for index in np.asarray(source.cap_polygon_ids, dtype=np.int64):
-        polygon = polygons[int(index)]
-        cap_edges.update(
-            (min(polygon[i], polygon[(i + 1) % 3]), max(polygon[i], polygon[(i + 1) % 3]))
-            for i in range(3)
-        )
-    layer_ids = np.asarray(source.layers.mesh.vertex_global_ids, dtype=np.int64)
-    source_layers = np.asarray(source.vertex_layer_ids, dtype=np.int64)
-    edge_points: dict[tuple[int, int], dict[Fraction, _Stencil]] = {}
-    for edge in cap_edges:
-        a, b = edge
-        if source_layers[a] < 0 or source_layers[b] < 0:
-            raise ValueError("A cap edge lost its accepted layer vertex ancestry.")
-        id_a, id_b = int(layer_ids[source_layers[a]]), int(layer_ids[source_layers[b]])
-        edge_stencils: dict[Fraction, _Stencil] = {}
-        for stencil in partition.stencils:
-            weights = dict(stencil)
-            if set(weights).issubset((id_a, id_b)):
-                t = weights.get(id_b, Fraction(0))
-                if 0 < t < 1:
-                    edge_stencils[t] = ((a, 1 - t), (b, t))
-        edge_points[edge] = edge_stencils
-
+def _pair_coplanar_seam_quads(
+    polygons: tuple[tuple[int, ...], ...],
+    pairs: np.ndarray,
+    cap_edges: set[tuple[int, int]],
+    exact: tuple[tuple[Fraction, ...], ...],
+) -> tuple[dict[int, tuple[int, tuple[int, int, int, int]]], dict[int, int]]:
     seam_rows = {int(index) for pair in pairs for index in pair}
     seam_edges = {
         row: {
@@ -109,11 +58,6 @@ def partition_periodic_seams(
         for row in seam_rows
     }
     quads: dict[int, tuple[int, tuple[int, int, int, int]]] = {}
-    exact = tuple(
-        tuple(Fraction(float(value)) for value in point)
-        for point in np.asarray(complex_.vertices)
-    )
-
     opposite = {int(a): int(b) for a, b in pairs}
     opposite.update({int(b): int(a) for a, b in pairs})
     cap_rows = {
@@ -192,11 +136,74 @@ def partition_periodic_seams(
         if (a, b) not in tuple((oriented[i], oriented[(i + 1) % 3]) for i in range(3)):
             a, b, upper_a, upper_b = b, a, upper_b, upper_a
         quads[row] = (other, (a, b, upper_b, upper_a))
+    return quads, opposite
+
+
+def partition_periodic_seams(
+    source: sources_owner.NativeLayerCoreSource, partition: NestedLayerPartition, /
+) -> tuple[PeriodicSeamPartition, ...]:
+    """Refine paired source seam quads using accepted-cap edge stencils.
+
+    Exact coplanarity is required before removing the internal source diagonal.
+    """
+    periodic = source.layers.mesh.periodic_topology
+    pairs = source.core_seam_polygon_pairs
+    roots = source.core_vertex_representatives
+    shifts = source.core_vertex_shifts
+    if periodic is None or pairs is None or roots is None or shifts is None:
+        raise ValueError(
+            "Periodic seam refinement requires authored seam and vertex orbits."
+        )
+    if not isinstance(partition, NestedLayerPartition):
+        raise TypeError("partition must be NestedLayerPartition.")
+    _refined_layer_orbits(source, partition)
+    complex_ = source.complex
+    offsets = np.asarray(complex_.polygon_offsets, dtype=np.int64)
+    vertices = np.asarray(complex_.polygon_vertices, dtype=np.int64)
+    polygons = tuple(
+        tuple(int(v) for v in vertices[a:b])
+        for a, b in zip(offsets[:-1], offsets[1:], strict=True)
+    )
+    if any(len(polygon) != 3 for polygon in polygons):
+        raise ValueError("Periodic seam refinement requires triangular source polygons.")
+    polygons_array = np.asarray(polygons, dtype=np.int64)
+    roots, shifts = periodic_topology_owner.validate_periodic_vertex_orbits(
+        complex_.vertices, periodic.cell, roots, shifts
+    )
+    _require_seams(source, polygons_array, roots, shifts)
+    pairs = np.asarray(pairs, dtype=np.int64)
+    cap_edges: set[tuple[int, int]] = set()
+    for index in np.asarray(source.cap_polygon_ids, dtype=np.int64):
+        polygon = polygons[int(index)]
+        cap_edges.update(
+            (min(polygon[i], polygon[(i + 1) % 3]), max(polygon[i], polygon[(i + 1) % 3]))
+            for i in range(3)
+        )
+    layer_ids = np.asarray(source.layers.mesh.vertex_global_ids, dtype=np.int64)
+    source_layers = np.asarray(source.vertex_layer_ids, dtype=np.int64)
+    edge_points: dict[tuple[int, int], dict[Fraction, _Stencil]] = {}
+    for edge in cap_edges:
+        a, b = edge
+        if source_layers[a] < 0 or source_layers[b] < 0:
+            raise ValueError("A cap edge lost its accepted layer vertex ancestry.")
+        id_a, id_b = int(layer_ids[source_layers[a]]), int(layer_ids[source_layers[b]])
+        edge_stencils: dict[Fraction, _Stencil] = {}
+        for stencil in partition.stencils:
+            weights = dict(stencil)
+            if set(weights).issubset((id_a, id_b)):
+                t = weights.get(id_b, Fraction(0))
+                if 0 < t < 1:
+                    edge_stencils[t] = ((a, 1 - t), (b, t))
+        edge_points[edge] = edge_stencils
+
+    exact = tuple(
+        tuple(Fraction(float(value)) for value in point)
+        for point in np.asarray(complex_.vertices)
+    )
+    quads, opposite = _pair_coplanar_seam_quads(polygons, pairs, cap_edges, exact)
 
     result = []
     orders = identification_orders(periodic.cell)
-    opposite = {int(a): int(b) for a, b in pairs}
-    opposite.update({int(b): int(a) for a, b in pairs})
     for first_row in sorted(quads):
         other, first = quads[first_row]
         second_row = opposite[first_row]

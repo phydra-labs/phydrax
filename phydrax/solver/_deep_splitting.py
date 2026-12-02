@@ -280,6 +280,44 @@ def _label_provider(
     return provider
 
 
+def _prepare_deep_splitting_paths(
+    problem: BSDEProblem,
+    root_key: PRNGKey,
+    time_grid: ArrayLike | None,
+    sampling_mode: DeepSplittingSamplingMode,
+    fixed_paths: BSDEPathBatch | None,
+    validation_paths: BSDEPathBatch | None,
+    /,
+) -> tuple[BSDEPathBatch, Array, BSDEPathBatch | None]:
+    """Bind training and validation paths to the same admitted backward time grid."""
+    held_out_paths = (
+        problem.sample(jr.fold_in(root_key, 200))
+        if validation_paths is None
+        else validation_paths
+    )
+    if held_out_paths.process_id != problem.process_id:
+        raise ValueError("Validation paths do not match the BSDE process.")
+    times = (
+        jnp.asarray(held_out_paths.times)
+        if time_grid is None
+        else jnp.asarray(time_grid, dtype=jnp.float64)
+    )
+    if times.ndim != 1 or times.shape[0] < 2:
+        raise ValueError("time_grid must be one-dimensional with at least two nodes.")
+    if bool(jnp.any(~jnp.isfinite(times))) or bool(jnp.any(jnp.diff(times) <= 0.0)):
+        raise ValueError("time_grid must be finite and strictly increasing.")
+    _require_time_grid(held_out_paths, times)
+    training_paths = None
+    if sampling_mode == "fixed":
+        training_paths = (
+            problem.sample(jr.fold_in(root_key, 100))
+            if fixed_paths is None
+            else fixed_paths
+        )
+        _require_time_grid(training_paths, times)
+    return held_out_paths, times, training_paths
+
+
 def solve_deep_splitting(
     solver: FunctionalSolver,
     problem: BSDEProblem,
@@ -317,31 +355,9 @@ def solve_deep_splitting(
     if optim is None:
         optim = adam(1e-3)
     root_key = jr.key(int(seed))
-    held_out_paths = (
-        problem.sample(jr.fold_in(root_key, 200))
-        if validation_paths is None
-        else validation_paths
+    held_out_paths, times, training_paths = _prepare_deep_splitting_paths(
+        problem, root_key, time_grid, sampling_mode, fixed_paths, validation_paths
     )
-    if held_out_paths.process_id != problem.process_id:
-        raise ValueError("Validation paths do not match the BSDE process.")
-    times = (
-        jnp.asarray(held_out_paths.times)
-        if time_grid is None
-        else jnp.asarray(time_grid, dtype=jnp.float64)
-    )
-    if times.ndim != 1 or times.shape[0] < 2:
-        raise ValueError("time_grid must be one-dimensional with at least two nodes.")
-    if bool(jnp.any(~jnp.isfinite(times))) or bool(jnp.any(jnp.diff(times) <= 0.0)):
-        raise ValueError("time_grid must be finite and strictly increasing.")
-    _require_time_grid(held_out_paths, times)
-    training_paths = None
-    if sampling_mode == "fixed":
-        training_paths = (
-            problem.sample(jr.fold_in(root_key, 100))
-            if fixed_paths is None
-            else fixed_paths
-        )
-        _require_time_grid(training_paths, times)
 
     num_steps = times.shape[0] - 1
     slice_models: list[DomainFunction | None] = [None] * num_steps

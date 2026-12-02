@@ -125,7 +125,7 @@ def _data_pairing(left: Any, right: Any) -> Any:
     return value
 
 
-def test_conic_sensitivity_scenario_1() -> None:
+def test_cone_dual_projection_smoothness_margins_locate_kinks() -> None:
     zero = phx.optim.ZeroCone(2)
     nonnegative = phx.optim.NonnegativeCone(3)
     soc = phx.optim.SecondOrderCone(3)
@@ -152,6 +152,9 @@ def test_conic_sensitivity_scenario_1() -> None:
     np.testing.assert_allclose(product.dual_projection_smoothness_margin(blocks), 0.5)
     empty = phx.optim.ProductCone(())
     assert jnp.isinf(empty.dual_projection_smoothness_margin(jnp.empty((0,))))
+
+
+def test_dense_sensitivity_rejects_sparse_tangent_operator() -> None:
     problem = phx.optim.ConicProgram(
         jnp.ones((1, 1)),
         jnp.asarray([-2.0]),
@@ -183,6 +186,9 @@ def test_conic_sensitivity_scenario_1() -> None:
 
     with pytest.raises(TypeError, match="dense tangent data"):
         phx.optim.conic_primal_jvp(sensitivity, tangent)
+
+
+def test_active_orthant_primal_jvp_is_linear_at_small_scale() -> None:
     problem = phx.optim.ConicProgram(
         jnp.ones((1, 1)),
         jnp.asarray([-2.0]),
@@ -221,7 +227,7 @@ def test_conic_sensitivity_scenario_1() -> None:
     )
 
 
-def test_conic_sensitivity_scenario_2() -> None:
+def test_soc_projection_qcp_matches_analytic_jvp_and_adjoint() -> None:
     cone = phx.optim.SecondOrderCone(2)
     center = jnp.asarray([0.0, 2.0])
     direction = jnp.asarray([0.3, -0.2])
@@ -261,6 +267,9 @@ def test_conic_sensitivity_scenario_2() -> None:
         rtol=2e-7,
     )
     assert adjoint.available
+
+
+def test_batched_soc_sensitivity_maps_common_residual_over_array_leaves() -> None:
     cone = phx.optim.SecondOrderCone(2)
     centers = jnp.asarray([[0.0, 2.0], [0.0, 3.0]])
     directions = jnp.asarray([[0.3, -0.2], [-0.4, 0.1]])
@@ -302,6 +311,9 @@ def test_conic_sensitivity_scenario_2() -> None:
         rtol=3e-7,
     )
     np.testing.assert_array_equal(adjoint.available, jnp.asarray([True, True]))
+
+
+def test_fixed_bound_sensitivity_uses_diagonal_tangent_and_symmetric_pullback() -> None:
     problem = phx.optim.ConicProgram(
         jnp.ones((1, 1)),
         jnp.zeros(1),
@@ -336,7 +348,7 @@ def test_conic_sensitivity_scenario_2() -> None:
         jax.block_until_ready(phx.optim.conic_primal_jvp(sensitivity, invalid).value)
 
 
-def test_conic_sensitivity_scenario_3() -> None:
+def test_weak_complementarity_returns_nonregular_nan_sensitivity() -> None:
     problem = phx.optim.ConicProgram(
         jnp.ones((1, 1)),
         jnp.zeros(1),
@@ -366,6 +378,9 @@ def test_conic_sensitivity_scenario_3() -> None:
     assert derivative.active_set.roles[0] == int(phx.optim.ConicConstraintRole.AMBIGUOUS)
     assert not derivative.available
     assert jnp.isnan(derivative.value[0])
+
+
+def test_regularized_linear_conic_objective_differentiates_executed_map() -> None:
     problem = phx.optim.ConicProgram(
         None,
         jnp.asarray([-1.0]),
@@ -395,6 +410,9 @@ def test_conic_sensitivity_scenario_3() -> None:
     adjoint = phx.optim.conic_primal_vjp(sensitivity, jnp.ones(1))
     assert adjoint.value.quadratic is None
     np.testing.assert_allclose(adjoint.value.linear, jnp.asarray([-0.5]), atol=2e-7)
+
+
+def test_prepared_sensitivity_rejects_independent_same_version_binding() -> None:
     solution = (
         jnp.ones(1),
         jnp.zeros(1),
@@ -445,7 +463,7 @@ def test_prepared_sensitivity_rejects_stale_numeric_execution() -> None:
         phx.optim.prepare_conic_sensitivity(refreshed, execution)
 
 
-def test_conic_sensitivity_scenario_4() -> None:
+def test_projection_regularity_uses_the_differentiated_residual_point() -> None:
     problem = phx.optim.ConicProgram(
         jnp.ones((1, 1)),
         jnp.asarray([-2.0]),
@@ -477,6 +495,9 @@ def test_conic_sensitivity_scenario_4() -> None:
         phx.optim.ConicSensitivityStatus.FORWARD_FAILED
     )
     np.testing.assert_allclose(sensitivity.active_set.primal_residual_norm, 1.0)
+
+
+def test_damped_derivative_svd_is_rejected() -> None:
     problem = phx.optim.ConicProgram(
         jnp.ones((1, 1)),
         jnp.asarray([-2.0]),
@@ -499,6 +520,9 @@ def test_conic_sensitivity_scenario_4() -> None:
             ),
             linear=damped,
         )
+
+
+def test_advanced_cone_projection_qcps_match_native_regular_jvps() -> None:
     psd = phx.optim.PositiveSemidefiniteCone(2)
     cases = (
         (
@@ -559,6 +583,9 @@ def test_conic_sensitivity_scenario_4() -> None:
             atol=5e-6,
             rtol=5e-6,
         )
+
+
+def test_advanced_cone_projection_boundaries_are_nonregular() -> None:
     psd = phx.optim.PositiveSemidefiniteCone(2)
     cases = (
         (psd, psd.pack(jnp.diag(jnp.asarray([1.0, 0.0])))),

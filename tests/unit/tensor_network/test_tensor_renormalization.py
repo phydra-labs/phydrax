@@ -75,7 +75,7 @@ def test_pair_partition_tensor_accepts_singular_positive_semidefinite_weights() 
     np.testing.assert_allclose(result.tensor.value, expected, atol=2e-12)
 
 
-def test_tensor_renormalization_scenario_1() -> None:
+def test_tensor_partition_builders_preserve_bond_dimensions_and_positivity() -> None:
     value = jnp.ones((2, 3, 2, 3), dtype=jnp.float64)
     tensor = tn.UniformSquareTensor(value)
     assert tensor.vertical_bond_dimension == 2
@@ -118,6 +118,9 @@ def test_tensor_renormalization_scenario_1() -> None:
         assert not result.diagnostics.global_error_bound_claimed
         assert jnp.allclose(result.log_partition_density, jnp.log(2.0), atol=1e-12)
         assert result.final_tensor.value.shape == (1, 1, 1, 1)
+
+
+def test_tensor_renormalization_refuses_nonfinite_and_invalid_real_support() -> None:
     nonfinite = tn.UniformSquareTensor(jnp.asarray([[[[jnp.nan]]]], dtype=jnp.float64))
     nonfinite_result = _run(nonfinite, tn.TRGMethod(), bond=1, steps=1)
     assert int(nonfinite_result.diagnostics.status) == int(
@@ -144,6 +147,9 @@ def test_tensor_renormalization_scenario_1() -> None:
     )
     with pytest.raises(TypeError, match="real partition tensors"):
         tn.TensorRenormalizationProblem(complex_partition)
+
+
+def test_tensor_renormalization_enforces_factorization_budget() -> None:
     problem = tn.TensorRenormalizationProblem(_ising_tensor(0.2))
     resources = tn.TensorRenormalizationResourcePolicy(maximum_factorization_elements=1)
     policy = tn.TensorRenormalizationPolicy(
@@ -154,6 +160,9 @@ def test_tensor_renormalization_scenario_1() -> None:
     )
     with pytest.raises(MemoryError, match="factorization"):
         tn.plan_tensor_renormalization(problem, policy)
+
+
+def test_tensor_renormalization_uses_declared_storage_precision() -> None:
     precision = tn.TensorNetworkPrecisionPolicy(
         storage_dtype="float32",
         contraction_dtype="float32",
@@ -170,7 +179,7 @@ def test_tensor_renormalization_scenario_1() -> None:
     assert result.diagnostics.first_discarded_weight_history.dtype == jnp.dtype("float64")
 
 
-def test_tensor_renormalization_scenario_2() -> None:
+def test_tensor_renormalization_handles_signed_or_zero_tensor() -> None:
     value = (
         jax.random.uniform(
             jax.random.key(7),
@@ -210,6 +219,9 @@ def test_tensor_renormalization_scenario_2() -> None:
         assert result.successful
         assert jnp.isfinite(result.log_partition_density)
         assert abs(float(result.log_partition_density) - _CRITICAL_LOG_PARTITION) < 5e-3
+
+
+def test_ising_pair_partition_renormalization_matches_reference() -> None:
     beta = 2.0 * _CRITICAL_BETA
     pair_weight = jnp.asarray(
         ((math.exp(beta), 1.0), (1.0, math.exp(beta))),
@@ -222,7 +234,7 @@ def test_tensor_renormalization_scenario_2() -> None:
     assert abs(float(result.log_partition_density) - reference) < 5e-3
 
 
-def test_tensor_renormalization_scenario_3() -> None:
+def test_hotrg_plan_preserves_anisotropy_and_alternates_directions() -> None:
     tensor = tn.UniformSquareTensor(jnp.ones((2, 3, 2, 3), dtype=jnp.float64))
     problem = tn.TensorRenormalizationProblem(tensor)
     plan = tn.plan_tensor_renormalization(
@@ -240,6 +252,9 @@ def test_tensor_renormalization_scenario_3() -> None:
     assert plan.stages[0].output_shape == (2, 4, 2, 4)
     assert plan.stages[1].output_shape == (4, 4, 4, 4)
     assert plan.stages[0].maximum_factorization_elements == 2 * 2**2 * 3**4
+
+
+def test_prepared_refresh_reuses_plan_but_changes_partition_density() -> None:
     tensor = _ising_tensor(0.2)
     problem = tn.TensorRenormalizationProblem(tensor)
     policy = tn.TensorRenormalizationPolicy(

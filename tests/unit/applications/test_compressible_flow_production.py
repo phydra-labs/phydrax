@@ -112,7 +112,7 @@ def _peng_robinson_model() -> Any:
     )
 
 
-def test_compressible_flow_production_scenario_1() -> None:
+def test_one_and_multi_species_ideal_and_pr_density_energy_round_trips() -> None:
     cases = (
         (_ideal_model(1), jnp.asarray((1.0, 0.2, 500.0))),
         (_ideal_model(2), jnp.asarray((0.35, 0.65, 0.2, 500.0))),
@@ -137,6 +137,11 @@ def test_compressible_flow_production_scenario_1() -> None:
         variables = system.entropy_variables(conserved)
         entropy_gradient = jax.grad(system.entropy)(conserved)
         np.testing.assert_allclose(variables, entropy_gradient, rtol=2.0e-4, atol=2.0e-4)
+
+
+def test_entropy_requires_positive_chemical_evidence_and_flash_stays_solver_owned() -> (
+    None
+):
     model = _ideal_model(2)
     system = HomogeneousMixtureEulerSystem(model, 1)
     zero_species = system.primitive_to_conserved(jnp.asarray((1.0, 0.0, 0.2, 500.0)))
@@ -149,6 +154,9 @@ def test_compressible_flow_production_scenario_1() -> None:
             flash,
             "structured-fv",
         )
+
+
+def test_canonical_ns_frozen_and_mass_closed_species_enthalpy_flux() -> None:
     model = _ideal_model(2)
     primitive = jnp.asarray((0.35, 0.65, 0.2, -0.1, 500.0))
     frozen = HomogeneousMixtureCompressibleNavierStokesSystem(
@@ -181,6 +189,9 @@ def test_compressible_flow_production_scenario_1() -> None:
     )
     assert float(diffusive.maximum_diffusivity(state)) >= 2.0e-5
     assert bool(jnp.all(jnp.isfinite(mechanical_and_fourier)))
+
+
+def test_canonical_mixture_wall_and_fv_diffusion_preserve_species_contracts() -> None:
     system = HomogeneousMixtureCompressibleNavierStokesSystem(
         _ideal_model(2),
         ConstantTransport(0.02, 0.03),
@@ -246,7 +257,7 @@ def test_compressible_flow_production_scenario_1() -> None:
     np.testing.assert_array_equal(diffusion.cell_source, jnp.zeros_like(state))
 
 
-def test_compressible_flow_production_scenario_2() -> None:
+def test_low_mach_scaling_and_generic_hll_fallback_ledger_are_explicit() -> None:
     all_speed = AllSpeedCompressiblePolicy(reference_mach=1.0)
     mach = jnp.asarray((1.0e-3, 2.0e-3, 4.0e-3))
     np.testing.assert_allclose(all_speed.pressure_dissipation_scale(mach), mach)
@@ -258,6 +269,9 @@ def test_compressible_flow_production_scenario_2() -> None:
     )
     np.testing.assert_array_equal(ledger.fallback_used, jnp.asarray((False, True, True)))
     assert int(ledger.fallback_count) == 2
+
+
+def test_structured_fv_real_shock_aware_all_speed_and_ale_fallback() -> None:
     system = HomogeneousMixtureEulerSystem(_ideal_model(2), 1)
     low_dissipation = StructuredFVCompressibleProductionPlan(
         shock=ShockResolvingPolicy(
@@ -290,6 +304,9 @@ def test_compressible_flow_production_scenario_2() -> None:
     assert bool(selected.fallback_activated)
     np.testing.assert_allclose(selected.normal_flux, fallback.normal_flux)
     assert "generic-hll" in low_dissipation.route_label
+
+
+def test_smooth_route_refuses_absent_entropy_evidence_and_fv_never_claims_dns() -> None:
     with pytest.raises(TypeError, match="entropy evidence"):
         # ty: ignore[invalid-argument-type]
         SmoothCompressibleProductionPlan(HLLFluxPlan(), HLLFluxPlan())
@@ -389,7 +406,7 @@ def test_manufactured_canonical_mixture_navier_stokes_source_identity() -> None:
     assert bool(jnp.all(system.admissible(evidence.state)))
 
 
-def test_compressible_flow_production_scenario_3() -> None:
+def test_case_identity_binds_exact_transport_system() -> None:
     model = _ideal_model(1)
     first = HomogeneousMixtureCompressibleNavierStokesSystem(
         model, ConstantTransport(0.02, 0.03), 1
@@ -400,6 +417,9 @@ def test_compressible_flow_production_scenario_3() -> None:
     first_case = CompressibleFlowCaseSpec("transport-bound", first, "structured-fv")
     second_case = CompressibleFlowCaseSpec("transport-bound", second, "structured-fv")
     assert first_case.case_id != second_case.case_id
+
+
+def test_navier_stokes_case_reports_its_thermal_iteration_budget() -> None:
     system = HomogeneousMixtureCompressibleNavierStokesSystem(
         _ideal_model(2),
         ConstantTransport(0.02, 0.03),

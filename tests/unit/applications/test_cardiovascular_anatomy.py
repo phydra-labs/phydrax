@@ -125,7 +125,7 @@ def _harmonic_fields() -> Any:
     return mesh, roles, plan, candidate.commit()
 
 
-def test_cardiovascular_anatomy_scenario_1() -> None:
+def test_boundary_profiles_are_extensible_and_validate_closure_contracts() -> None:
     mesh, roles = _affine_lv_slab()
     assert bool(roles.evidence.successful)
     assert int(roles.evidence.unassigned_face_count) == 0
@@ -156,6 +156,9 @@ def test_cardiovascular_anatomy_scenario_1() -> None:
     )
     with pytest.raises(ValueError, match="disjoint face ownership"):
         CardiacBoundaryRoles(mesh, overlapping, profile=roles.profile)
+
+
+def test_chamber_profiles_and_coordinate_recipes_keep_explicit_semantics() -> None:
     lv_profile = left_ventricular_boundary_profile(
         endocardium="endo",
         epicardium="epi",
@@ -236,6 +239,9 @@ def test_cardiovascular_anatomy_scenario_1() -> None:
         biventricular_coordinate_specs(roles=roles)
     with pytest.raises(ValueError, match="distinct names"):
         atrial_coordinate_specs(right_endocardium="la-endocardium")
+
+
+def test_chamber_surface_ids_are_canonical_and_open_surfaces_are_rejected() -> None:
     vertices, triangles = _tetrahedral_cavity()
     first = ChamberSurfacePlan("lv", vertices, triangles)
     second = ChamberSurfacePlan("lv", vertices, triangles[::-1, ::-1])
@@ -245,6 +251,9 @@ def test_cardiovascular_anatomy_scenario_1() -> None:
     open_faces = jnp.asarray(((0, 1, 2), (0, 2, 3), (0, 3, 1), (1, 3, 4)))
     with pytest.raises(ValueError, match="exactly two faces per edge"):
         ChamberSurfacePlan("open-lv", open_vertices, open_faces).prepare()
+
+
+def test_affine_p1_harmonic_coordinates_reproduce_linear_fields_and_gradients() -> None:
     mesh, _, plan, fields = _harmonic_fields()
     coordinates = np.asarray(mesh.coordinates)
     cells = np.asarray(mesh.blocks[0].vertices)
@@ -270,7 +279,7 @@ def test_cardiovascular_anatomy_scenario_1() -> None:
     assert plan.plan_id == HarmonicCoordinatePlan(mesh, plan.roles, plan.specs).plan_id
 
 
-def test_cardiovascular_anatomy_scenario_2() -> None:
+def test_exact_helix_rule_material_frame_and_line_tensor_sign_invariance() -> None:
     _, _, _, fields = _harmonic_fields()
     plan = VentricularMicrostructurePlan(
         "transmural",
@@ -324,6 +333,9 @@ def test_cardiovascular_anatomy_scenario_2() -> None:
         -np.asarray(microstructure.fiber),
         atol=4.0e-6,
     )
+
+
+def test_microstructure_degeneracy_is_fail_closed_without_epsilon_repair() -> None:
     _, _, _, fields = _harmonic_fields()
     degenerate_gradients = np.asarray(fields.cell_gradients).copy()
     degenerate_gradients[fields.coordinate_index("longitudinal")] = degenerate_gradients[
@@ -350,6 +362,9 @@ def test_cardiovascular_anatomy_scenario_2() -> None:
     assert not bool(candidate.evidence.all_successful)
     assert np.all(~np.asarray(candidate.evidence.nondegenerate))
     assert np.all(np.isnan(np.asarray(candidate.material_frame.fiber)))
+
+
+def test_closed_chamber_orientation_volume_derivative_and_translation_evidence() -> None:
     vertices, triangles = _tetrahedral_cavity()
     surface = ChamberSurfacePlan("manufactured-lv-cavity", vertices, triangles).prepare()
     result = surface.evaluate().commit()

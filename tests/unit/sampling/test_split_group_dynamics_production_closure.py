@@ -64,7 +64,7 @@ def _prepared(
     return prepare_split_group_dynamics(_torus_target(), plan)
 
 
-def test_split_group_dynamics_production_closure_scenario_1() -> None:
+def test_leapfrog_and_omelyan_coefficients_are_palindromic() -> None:
     leapfrog = _prepared(integrator="leapfrog")
     omelyan = _prepared(integrator="omelyan")
 
@@ -73,6 +73,9 @@ def test_split_group_dynamics_production_closure_scenario_1() -> None:
     assert jnp.allclose(omelyan.kick_coefficients, omelyan.kick_coefficients[::-1])
     assert jnp.allclose(omelyan.drift_coefficients, omelyan.drift_coefficients[::-1])
     assert leapfrog.frozen and omelyan.frozen
+
+
+def test_split_integrator_is_reversible_on_flat_torus() -> None:
     for integrator in ["leapfrog", "omelyan"]:
         prepared = _prepared(integrator=integrator)
         state = initialize_split_group_dynamics_state(
@@ -99,6 +102,9 @@ def test_split_group_dynamics_production_closure_scenario_1() -> None:
         assert jnp.allclose(reverse[0], state.position, atol=2e-5)
         assert jnp.allclose(reverse[1], state.momentum, atol=2e-5)
         assert forward[4] and reverse[4]
+
+
+def test_generalized_hmc_uses_exact_target_correction_and_partial_refresh() -> None:
     prepared = _prepared(persistence=0.6)
     state = initialize_split_group_dynamics_state(
         prepared,
@@ -116,7 +122,7 @@ def test_split_group_dynamics_production_closure_scenario_1() -> None:
     assert 0.0 <= result.evidence.acceptance_probability <= 1.0
 
 
-def test_split_group_dynamics_production_closure_scenario_2() -> None:
+def test_finite_metric_adaptation_returns_rebound_frozen_production_state() -> None:
     prepared = _prepared(integrator="leapfrog", persistence=0.0)
     state = initialize_split_group_dynamics_state(prepared, jnp.asarray([0.15, -0.2]))
     result = adapt_split_group_metric(
@@ -137,6 +143,9 @@ def test_split_group_dynamics_production_closure_scenario_2() -> None:
     assert jnp.all(result.inverse_mass_history >= 0.02)
     assert jnp.all(result.inverse_mass_history <= 5.0)
     assert result.state.prepared_id == result.prepared.prepared_id
+
+
+def test_transported_u_turn_uses_endpoint_velocities_in_one_tangent_space() -> None:
     prepared = _prepared()
     forward = transported_group_u_turn(
         prepared,
@@ -156,6 +165,9 @@ def test_split_group_dynamics_production_closure_scenario_2() -> None:
     assert forward.finite and not forward.turning
     assert turning.finite and turning.turning
     assert jnp.allclose(forward.displacement, jnp.asarray([0.5, 0.0]))
+
+
+def test_transported_group_nuts_has_finite_tree_and_detects_turning() -> None:
     prepared = _prepared(dynamics="nuts-reference", persistence=0.0)
     state = initialize_split_group_dynamics_state(prepared, jnp.asarray([2.6, -2.4]))
     result = split_group_transition(prepared, state, key=jax.random.key(23))
@@ -164,6 +176,9 @@ def test_split_group_dynamics_production_closure_scenario_2() -> None:
     assert prepared.target.geometry.contains(result.state.position)
     assert result.evidence.u_turn_detected | result.evidence.maximum_depth_reached
     assert result.reference_measure == "flat-torus"
+
+
+def test_su_n_is_supported_and_noncompact_geometry_fails_before_execution() -> None:
     group = SpecialUnitaryGroup(2)
     geometry = PointwiseStateGeometry(
         LieGroupStateGeometry(group),

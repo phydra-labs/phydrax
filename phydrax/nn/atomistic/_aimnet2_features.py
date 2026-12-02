@@ -309,7 +309,7 @@ def source_ahg_initialization(
         y = y / y.std(axis=-1, ddof=1, keepdims=True)
         distances = np.linalg.norm(y[:, None, :] - y[None, :, :], axis=-1)
         selected = np.zeros((combinations, shifts))
-        available = np.ones(y.shape[0], dtype=bool)
+        available = np.ones(y.shape[0], dtype=np.bool_)
         first = int(np.argmax(distances.sum(axis=-1)))
         selected[0] = y[first]
         available[first] = False

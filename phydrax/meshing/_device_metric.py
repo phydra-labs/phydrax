@@ -3967,6 +3967,13 @@ def _check_state(layout: DeviceMetricLayout, state: DeviceMetricState, /) -> Non
         raise ValueError("The state does not belong to this device metric layout.")
 
 
+@eqx.filter_jit
+def _maximum_active_valence(cells: Array, active: Array, capacity: int, /) -> Array:
+    # bincount with a static length drops the inactive-slot sentinel.
+    vertices = jnp.where(active[:, None], cells, capacity)
+    return jnp.max(jnp.bincount(vertices.reshape(-1), length=capacity), initial=0)
+
+
 def _grow_metric_layout(
     layout: DeviceMetricLayout,
     state: DeviceMetricState,
@@ -3982,10 +3989,13 @@ def _grow_metric_layout(
     width = layout.ball_width
     if grow_ball:
         work = _work(state)
-        active = np.asarray(jax.device_get(work.cell_active))
-        rows = np.asarray(jax.device_get(work.cells))[active]
-        valence = np.bincount(rows.reshape((-1,)), minlength=layout.vertex_capacity)
-        required = int(np.max(valence, initial=0))
+        required = int(
+            jax.device_get(
+                _maximum_active_valence(
+                    work.cells, work.cell_active, layout.vertex_capacity
+                )
+            )
+        )
         width = max(width + 1, required)
         if grow_slots:
             width = max(width, min(cells, 2 * layout.ball_width))
@@ -4011,35 +4021,36 @@ def _resize_device_state(
     def padded(values: Array, capacity: int, fill: Any, /) -> Array:
         if values.shape[0] == capacity:
             return values
-        current = np.asarray(jax.device_get(values))
-        result = np.full((capacity, *current.shape[1:]), fill, dtype=current.dtype)
-        result[: current.shape[0]] = current
-        return jnp.asarray(result)
+        return jnp.pad(
+            values,
+            ((0, capacity - values.shape[0]),) + ((0, 0),) * (values.ndim - 1),
+            constant_values=fill,
+        )
 
     def padded_members(values: Array, rows: int, width: int, /) -> Array:
         if values.shape == (rows, width):
             return values
-        current = np.asarray(jax.device_get(values))
-        result = np.full((rows, width), -1, dtype=current.dtype)
-        result[: min(rows, current.shape[0]), : min(width, current.shape[1])] = current[
-            :rows, :width
-        ]
-        return jnp.asarray(result)
+        kept = values[:rows, :width]
+        return jnp.pad(
+            kept,
+            ((0, rows - kept.shape[0]), (0, width - kept.shape[1])),
+            constant_values=-1,
+        )
 
     metric = work.metric
     if metric.shape[0] != vertices:
-        current = np.asarray(jax.device_get(metric))
-        result = np.broadcast_to(np.eye(2), (vertices, 2, 2)).copy()
-        result[: current.shape[0]] = current
-        metric = jnp.asarray(result)
+        identity = jnp.broadcast_to(
+            jnp.eye(2, dtype=metric.dtype), (vertices - metric.shape[0], 2, 2)
+        )
+        metric = jnp.concatenate((metric, identity))
 
     ancestry = work.ancestry
     if ancestry.shape[0] != layout.ancestry_capacity:
-        pairs = int(np.asarray(jax.device_get(work.cursors))[_PAIRS])
-        result = np.zeros((layout.ancestry_capacity, 2), dtype=np.int32)
-        result[:, 0] = cells
-        result[:pairs] = np.asarray(jax.device_get(ancestry))[:pairs]
-        ancestry = jnp.asarray(result)
+        ancestry = padded(ancestry, layout.ancestry_capacity, 0)
+        occupied = jnp.arange(layout.ancestry_capacity) < work.cursors[_PAIRS]
+        ancestry = jnp.where(
+            occupied[:, None], ancestry, jnp.asarray((cells, 0), dtype=jnp.int32)
+        )
 
     resized = _Work(
         coordinates=padded(work.coordinates, vertices, 0.0),
@@ -4196,12 +4207,16 @@ def _periodic_device_adaptation(
     def ensure_ball_workspace() -> None:
         nonlocal current_layout, current_state, current_prepared
         work = _work(current_state)
-        active = np.asarray(jax.device_get(work.cell_active), dtype=np.bool_)
-        cells = np.asarray(jax.device_get(work.cells), dtype=np.int64)[active]
-        valence = np.bincount(
-            cells.reshape((-1,)), minlength=current_layout.vertex_capacity
+        required = max(
+            1,
+            int(
+                jax.device_get(
+                    _maximum_active_valence(
+                        work.cells, work.cell_active, current_layout.vertex_capacity
+                    )
+                )
+            ),
         )
-        required = max(1, int(np.max(valence, initial=0)))
         if required <= current_layout.ball_width:
             return
         current_layout = DeviceMetricLayout(
@@ -4227,6 +4242,8 @@ def _periodic_device_adaptation(
         nonlocal current_layout, current_state, current_prepared
         phase_applied = 0
         while True:
+            # Only the fixed-size edit outcome crosses here. Committed edits
+            # rebind exact orbit tables before any following device batch.
             update = _compiled_periodic_round(
                 current_layout,
                 _work(current_state),
@@ -4464,6 +4481,8 @@ def adapt_device_metric(
     current_layout, current_state = layout, state
     capacity_status = int(AdaptiveSimplexStatus.CAPACITY_EXCEEDED)
     while True:
+        # The compiled epoch owns iteration at fixed shape. Only a capacity
+        # or cavity refusal can require a larger host-owned static layout.
         update = _compiled_adapt(current_layout, current_state)
         status, rejected_cavity = jax.device_get(
             (update.report.status, update.report.rejected_cavity)
@@ -4854,8 +4873,7 @@ def _install_periodic_tables(
         periodic_vertex_winding=jnp.asarray(tables.vertex_winding, dtype=jnp.int64),
         periodic_edge_winding=jnp.asarray(tables.edge_winding, dtype=jnp.int64),
     )
-    # The refreshed state is host-fetched; its cursors may be a NumPy array.
-    cursors = jnp.asarray(work.cursors)
+    cursors = work.cursors
     if tables.next_quotient_vertex >= 0:
         cursors = cursors.at[_NEXT_QUOTIENT_VERTEX].set(tables.next_quotient_vertex)
     work = work._replace(cursors=cursors)
@@ -4889,7 +4907,7 @@ def _refresh_periodic_device_state(
         host,
         mode,
     )
-    return _install_periodic_tables(layout, host, tables)
+    return _install_periodic_tables(layout, state, tables)
 
 
 def _device_state(

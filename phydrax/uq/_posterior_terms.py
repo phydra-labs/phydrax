@@ -460,7 +460,6 @@ class ComputationAwareGaussianProcessELBO(AbstractPosteriorTerm):
             raise TypeError(
                 "GP actions callback must return an AbstractGaussianProcessActionPolicy."
             )
-        assert action_policy is not None
         value = self.discrepancy.elbo(
             physical_mean,
             state=state,

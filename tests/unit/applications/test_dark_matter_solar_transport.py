@@ -115,7 +115,7 @@ def _thermal_scattering() -> Any:
     )
 
 
-def test_dark_matter_solar_transport_scenario_1() -> None:
+def test_stellar_enclosed_mass_interpolation_is_center_regular() -> None:
     profile = _profile(_context())
     evaluated = profile.evaluate(
         jnp.asarray(
@@ -140,6 +140,9 @@ def test_dark_matter_solar_transport_scenario_1() -> None:
     assert energy.finite
     assert energy.quadrature_error_m2_s2 >= 0.0
     assert energy.sign_qualified
+
+
+def test_solar_transport_rejects_non_si_or_non_inertial_contexts() -> None:
     contexts = (
         _context(length_unit=CENTIMETER),
         _context(pseudo_inertial=False),
@@ -161,6 +164,9 @@ def test_dark_matter_solar_transport_scenario_1() -> None:
         )
         with pytest.raises(ValueError, match="continuous, pseudo-inertial physical SI"):
             propagate_exterior_kepler(state, 1.0, 1.0e22, context)
+
+
+def test_solar_simulation_uses_guarded_interior_and_analytic_exterior() -> None:
     context = _context()
     profile = _profile(context)
     observation_radius = 2.0e7
@@ -212,6 +218,9 @@ def test_dark_matter_solar_transport_scenario_1() -> None:
     ]
     assert result.observation_crossings.diagnostics.crossing_count == 1
     assert jnp.sqrt(jnp.sum(result.final_states[0, :3] ** 2)) >= observation_radius
+
+
+def test_solar_outcomes_are_exclusive_and_numerical_failure_is_unresolved() -> None:
     classified = classify_solar_outcomes(
         jnp.asarray((1.0, -1.0, 1.0, 1.0, -1.0e-15)),
         jnp.asarray((0, 3, 2, 4, 1)),
@@ -229,6 +238,9 @@ def test_dark_matter_solar_transport_scenario_1() -> None:
         int(TransportOutcome.UNRESOLVED),
     ]
     assert jnp.all(jnp.sum(classified.one_hot, axis=-1) == 1)
+
+
+def test_exterior_kepler_propagation_preserves_specific_energy() -> None:
     context = _context()
     state = BodyFrameTransportState(
         jnp.asarray((2.0e7, 0.0, 0.0)),
@@ -258,7 +270,7 @@ def test_dark_matter_solar_transport_scenario_1() -> None:
     assert jnp.allclose(compiled_energy, result.specific_energy_after_m2_s2)
 
 
-def test_dark_matter_solar_transport_scenario_2() -> None:
+def test_zero_cross_section_focusing_is_fixed_by_kepler_energy() -> None:
     context = _context()
     profile = _profile(context)
     observation_radius = 2.0e7
@@ -329,6 +341,9 @@ def test_dark_matter_solar_transport_scenario_2() -> None:
     assert bound_valid[0]
     assert jnp.array_equal(bound_final[0], bound_surface[0])
     assert bound_outcome.outcomes[0] == int(TransportOutcome.CAPTURED)
+
+
+def test_thermal_target_marks_follow_rate_weighted_bounded_law() -> None:
     table = _thermal_scattering()
     temperature = 1.0e6
     projectile = jnp.asarray((2.0e5, 0.0, 0.0))
@@ -340,6 +355,9 @@ def test_dark_matter_solar_transport_scenario_2() -> None:
     assert jnp.allclose(jnp.mean(marks[:, 1:3], axis=0), 0.0, atol=5.0e3)
     assert jnp.allclose(jnp.sum(marks[:, 3:] ** 2, axis=-1), 1.0, atol=1.0e-6)
     assert table.mark_sampler.maxwellian_tail_probability_bound < 1.0e-7
+
+
+def test_observation_radius_flux_uses_spherical_area_and_exposure() -> None:
     radius = 2.0e7
     state = jnp.asarray((radius, 0.0, 0.0, 300.0, 0.0, 0.0))
     source = WeightedSampleBatch(

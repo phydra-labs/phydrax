@@ -3697,39 +3697,94 @@ def _continuation_result(
     )
 
 
+def _record_accepted_point_events(
+    prepared: PreparedContinuation,
+    events: list[ContinuationEvent],
+    brackets: list[EventBracket],
+    previous: BranchPoint,
+    current: BranchPoint,
+    fold_candidate: bool,
+    /,
+) -> int:
+    if fold_candidate:
+        point_id = current.point_id
+        bracket_id = f"{point_id}/fold-bracket"
+        brackets.append(
+            EventBracket(
+                "fold-candidate",
+                bracket_id=bracket_id,
+                left_point_id=previous.point_id,
+                right_point_id=point_id,
+                left_coordinate=previous.coordinate,
+                right_coordinate=current.coordinate,
+                left_indicator=previous.indicators.fold,
+                right_indicator=current.indicators.fold,
+            )
+        )
+        events.append(
+            ContinuationEvent(
+                "fold-candidate",
+                current.coordinate,
+                indicator=current.tangent_coordinate,
+                point_id=point_id,
+                bracket_id=bracket_id,
+                message=(
+                    "The oriented coordinate tangent changed sign; this is a "
+                    "heuristic fold bracket, not a certified bifurcation."
+                ),
+            )
+        )
+    _record_stability_events(events, brackets, previous, current)
+    return _observe_monitors(
+        prepared.plan.monitors, prepared.problem, previous, current, prepared.args, events
+    )
+
+
 class _ContinuationIterationEmitter:
-    __slots__ = ("scope", "session", "steps", "stop_requested")
+    __slots__ = ("observer", "steps", "stop_requested")
 
     def __init__(
         self,
         session: IterationSession | None,
-        scope: IterationScope | None,
+        method_id: str,
         steps: list[ContinuationStepResult],
         /,
     ) -> None:
-        self.session = session
-        self.scope = scope
+        self.observer: tuple[IterationSession, IterationScope] | None = None
+        if session is not None:
+            capabilities = IterationCapabilities(
+                ("terminal", "step", "attempt"),
+                host_stop=True,
+                host_streaming=True,
+                checkpointable=True,
+            )
+            scope = bind_iteration_scope(
+                IterationPlan(granularity="attempt"),
+                capabilities,
+                f"continuation:{method_id}",
+            )
+            self.observer = session, scope
         self.steps = steps
         self.stop_requested = False
 
     def emit(self, step: ContinuationStepResult, phase: IterationPhase, /) -> None:
-        if self.session is None:
+        if self.observer is None:
             return
-        assert self.scope is not None
-        requested = self.session.emit(
-            self.scope,
+        session, scope = self.observer
+        requested = session.emit(
+            scope,
             _continuation_iteration_record(step, len(self.steps), phase),
         )
         if bool(step.accepted):
             self.stop_requested = self.stop_requested or requested
 
     def finish(self, result: ContinuationResult, /) -> ContinuationResult:
-        if self.session is None:
+        if self.observer is None:
             return result
-        assert self.scope is not None
+        session, scope = self.observer
         terminal_step = self.steps[-1]
-        self.session.emit(
-            self.scope,
+        session.emit(
+            scope,
             _continuation_iteration_record(
                 terminal_step,
                 len(self.steps),
@@ -3741,7 +3796,7 @@ class _ContinuationIterationEmitter:
         return eqx.tree_at(
             lambda value: value.iteration_session_state,
             result,
-            self.session.snapshot(),
+            session.snapshot(),
             is_leaf=lambda value: value is None,
         )
 
@@ -3768,21 +3823,7 @@ def run_continuation(
     brackets: list[EventBracket] = []
     points: list[BranchPoint] = []
     steps: list[ContinuationStepResult] = []
-    iteration_scope: IterationScope | None = None
-    if session is not None:
-        capabilities = IterationCapabilities(
-            ("terminal", "step", "attempt"),
-            host_stop=True,
-            host_streaming=True,
-            checkpointable=True,
-        )
-        iteration_scope = bind_iteration_scope(
-            IterationPlan(granularity="attempt"),
-            capabilities,
-            f"continuation:{plan.method.method_id}",
-        )
-
-    iteration_emitter = _ContinuationIterationEmitter(session, iteration_scope, steps)
+    iteration_emitter = _ContinuationIterationEmitter(session, method.method_id, steps)
 
     application_state = prepared.application_state
     accepted_application_state: ContinuationAcceptedState | None = None
@@ -4803,41 +4844,8 @@ def run_continuation(
             parent_point_id=previous_point.point_id,
             stability=stability,
         )
-        if fold_candidate:
-            bracket_id = f"{point_id}/fold-bracket"
-            brackets.append(
-                EventBracket(
-                    "fold-candidate",
-                    bracket_id=bracket_id,
-                    left_point_id=previous_point.point_id,
-                    right_point_id=point_id,
-                    left_coordinate=previous_point.coordinate,
-                    right_coordinate=current_point.coordinate,
-                    left_indicator=previous_point.indicators.fold,
-                    right_indicator=current_point.indicators.fold,
-                )
-            )
-            events.append(
-                ContinuationEvent(
-                    "fold-candidate",
-                    coordinate,
-                    indicator=coordinate_tangent,
-                    point_id=point_id,
-                    bracket_id=bracket_id,
-                    message=(
-                        "The oriented coordinate tangent changed sign; this is a "
-                        "heuristic fold bracket, not a certified bifurcation."
-                    ),
-                )
-            )
-        _record_stability_events(events, brackets, previous_point, current_point)
-        monitor_events += _observe_monitors(
-            plan.monitors,
-            problem,
-            previous_point,
-            current_point,
-            args,
-            events,
+        monitor_events += _record_accepted_point_events(
+            prepared, events, brackets, previous_point, current_point, fold_candidate
         )
         points.append(current_point)
         accepted_steps += 1

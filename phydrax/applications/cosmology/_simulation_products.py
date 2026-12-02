@@ -840,6 +840,43 @@ class WaveSimulationSnapshot(StrictModule, NonTrainableState):
         )
 
 
+def _particle_inactive_preservation(
+    active: Array,
+    inactive: np.ndarray,
+    actual: tuple[Array, Array, Array, Array],
+    references: tuple[
+        ArrayLike | None, ArrayLike | None, ArrayLike | None, ArrayLike | None
+    ],
+) -> tuple[bool, str | None]:
+    if np.any(inactive) and any(value is None for value in references):
+        raise ValueError(
+            "Inactive particle slots require an explicit preservation reference."
+        )
+    if not any(value is not None for value in references):
+        return True, None
+    if any(value is None for value in references):
+        raise ValueError("Inactive particle references must be supplied together.")
+    reference_arrays = tuple(np.asarray(value) for value in references)
+    actual_arrays = tuple(np.asarray(value) for value in actual)
+    if any(
+        reference.shape != value.shape
+        for reference, value in zip(reference_arrays, actual_arrays, strict=True)
+    ):
+        raise ValueError("Inactive particle reference shapes changed.")
+    preserved = all(
+        np.array_equal(value[inactive], reference[inactive], equal_nan=True)
+        for value, reference in zip(actual_arrays, reference_arrays, strict=True)
+    )
+    reference_id = canonical_fingerprint(
+        {
+            "kind": "particle-inactive-slot-reference",
+            "arrays": array_tree_fingerprint(reference_arrays),
+            "mask": array_tree_fingerprint(active),
+        }
+    )
+    return preserved, reference_id
+
+
 class ParticleSimulationSnapshot(StrictModule, NonTrainableState):
     stable_ids: Array
     positions: Array
@@ -972,45 +1009,17 @@ class ParticleSimulationSnapshot(StrictModule, NonTrainableState):
         incarnation_host = np.asarray(incarnation)
         lineage_host = np.asarray(lineage)
         stable_ids_unique = len(set(ids_host.tolist())) == count
-        inactive = ~active_host
-        references = (
-            inactive_reference_positions,
-            inactive_reference_momenta,
-            inactive_reference_masses,
-            inactive_reference_weights,
+        inactive_preserved, inactive_reference_id = _particle_inactive_preservation(
+            active,
+            ~active_host,
+            (position, momentum, mass, weights),
+            (
+                inactive_reference_positions,
+                inactive_reference_momenta,
+                inactive_reference_masses,
+                inactive_reference_weights,
+            ),
         )
-        if np.any(inactive) and any(value is None for value in references):
-            raise ValueError(
-                "Inactive particle slots require an explicit preservation reference."
-            )
-        if any(value is not None for value in references):
-            if any(value is None for value in references):
-                raise ValueError(
-                    "Inactive particle references must be supplied together."
-                )
-            reference_arrays = tuple(np.asarray(value) for value in references)
-            actual_arrays = tuple(
-                np.asarray(value) for value in (position, momentum, mass, weights)
-            )
-            if any(
-                reference.shape != actual.shape
-                for reference, actual in zip(reference_arrays, actual_arrays, strict=True)
-            ):
-                raise ValueError("Inactive particle reference shapes changed.")
-            inactive_preserved = all(
-                np.array_equal(actual[inactive], reference[inactive], equal_nan=True)
-                for actual, reference in zip(actual_arrays, reference_arrays, strict=True)
-            )
-            inactive_reference_id = canonical_fingerprint(
-                {
-                    "kind": "particle-inactive-slot-reference",
-                    "arrays": array_tree_fingerprint(reference_arrays),
-                    "mask": array_tree_fingerprint(active),
-                }
-            )
-        else:
-            inactive_preserved = True
-            inactive_reference_id = None
         finite = (
             bool(np.isfinite(np.asarray(scale)))
             and float(np.asarray(scale)) > 0.0

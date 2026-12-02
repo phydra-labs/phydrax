@@ -113,7 +113,7 @@ def test_common_fermi_is_exact_detailed_balance_with_full_linear_conductance() -
         np.testing.assert_allclose(actual_species, expected_species, rtol=2e-13)
 
 
-def test_semiconductor_continuum_scenario_1() -> None:
+def test_srh_is_pair_recombination_and_resolves_near_equilibrium_imbalance() -> None:
     prepared = _resistor()
     u = prepared.plan.equilibrium_coordinates()
     u = u.at[:, 1].set(1e-12)
@@ -132,6 +132,9 @@ def test_semiconductor_continuum_scenario_1() -> None:
     assert bool(jnp.all(rate > 0))
     generation = prepared.recombination(u.at[:, 1].set(-1e-12))
     assert bool(jnp.all(generation < 0))
+
+
+def test_multidimensional_flux_and_srh_satisfy_terminal_charge_continuity() -> None:
     prepared = _resistor(multidimensional=True)
     support = prepared.plan.support
     x, y = support.positions[:, 0] / 1e-6, support.positions[:, 1] / 0.6e-6
@@ -150,6 +153,9 @@ def test_semiconductor_continuum_scenario_1() -> None:
     )
     currents = prepared.terminal_current(u)
     np.testing.assert_allclose(jnp.sum(currents), integrated_charge_residual, rtol=2e-13)
+
+
+def test_storage_derivative_is_density_dependent_and_algebraic_rows_are_empty() -> None:
     prepared = PreparedSemiconductorDevice(
         mos_capacitor(semiconductor_nodes=5, oxide_nodes=3)
     )
@@ -174,7 +180,7 @@ def test_semiconductor_continuum_scenario_1() -> None:
     np.testing.assert_array_equal(prepared.storage(u)[~prepared.differential_mask], 0)
 
 
-def test_semiconductor_continuum_scenario_2() -> None:
+def test_semiconductor_resistor_equilibrium_reconstructs_declared_coordinates() -> None:
     prepared = _resistor()
     plan = prepared.plan
     voltage = 0.075
@@ -189,6 +195,9 @@ def test_semiconductor_continuum_scenario_2() -> None:
     np.testing.assert_allclose(
         prepared.terminal_current(u), jnp.asarray([expected, -expected]), rtol=2e-13
     )
+
+
+def test_semiconductor_device_prepares_dielectric_transport_support() -> None:
     area, length, permittivity = 1e-12, 1e-6, 3.9 * 8.8541878188e-12
     support = TransportSupport.interval(
         np.asarray([0, 0.1, 0.35, 0.8, 1.0]) * length, area=area
@@ -236,6 +245,9 @@ def test_semiconductor_continuum_scenario_2() -> None:
         0,
         atol=2e-14,
     )
+
+
+def test_semiconductor_pn_junction_solve_qualifies_equilibrium() -> None:
     prepared = PreparedSemiconductorDevice(pn_junction(nodes=17))
     equilibrium = prepared.equilibrium()
     assert bool(equilibrium.successful)
@@ -253,6 +265,9 @@ def test_semiconductor_continuum_scenario_2() -> None:
     assert not bool(point.evidence.valid)
     assert not bool(point.nonlinear_result.successful)
     assert point.evidence.scaled_residual_norm > 1e-12
+
+
+def test_semiconductor_pn_junction_candidate_refuses_invalid_state() -> None:
     prepared = PreparedSemiconductorDevice(pn_junction(nodes=17))
     failed = prepared.equilibrium(
         termination=NonlinearTermination(

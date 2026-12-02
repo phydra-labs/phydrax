@@ -248,7 +248,7 @@ def _batch() -> Any:
     )
 
 
-def test_pipeline_target_scenario_1() -> None:
+def test_pipeline_is_leakage_safe_deterministic_and_preserves_batch_metadata() -> None:
     batch = _batch()
     contract = _contract(
         {
@@ -299,6 +299,9 @@ def test_pipeline_target_scenario_1() -> None:
     assert jnp.allclose(jax.jit(lambda value: fitted(value))(point), fitted(point))
     gradient = jax.grad(lambda value: jnp.sum(fitted(value)))(point)
     assert jnp.allclose(gradient, jnp.ones_like(point))
+
+
+def test_pipeline_reports_the_most_severe_child_status() -> None:
     result = Pipeline(
         (
             ("first", _StatusRecipe(phx.ml.ML_INSUFFICIENT_DATA)),
@@ -308,6 +311,9 @@ def test_pipeline_target_scenario_1() -> None:
 
     assert int(result.status) == phx.ml.ML_CAPACITY_EXHAUSTED
     assert int(result.diagnostics.status) == phx.ml.ML_CAPACITY_EXHAUSTED
+
+
+def test_pipeline_propagates_feature_masks_and_case_dependent_bindings() -> None:
     masked = phx.ml.MLBatch(
         jnp.asarray([[1.0, 2.0], [3.0, 99.0], [5.0, 6.0]]),
         feature_mask=jnp.asarray([[True, True], [True, False], [True, True]]),
@@ -345,6 +351,11 @@ def test_pipeline_target_scenario_1() -> None:
 
     assert case_model.input_binding().batch_mode == "blockwise"
     assert jnp.allclose(case_model(case_batch.features), expected)
+
+
+def test_transformed_target_regressor_uses_fitted_inverse_and_composes_contracts() -> (
+    None
+):
     features = jnp.array([[0.0], [1.0], [2.0], [3.0]])
     targets = jnp.array([2.0, 4.0, 8.0, 10.0])
     weights = jnp.array([1.0, 1.0, 2.0, 0.0])
@@ -379,6 +390,9 @@ def test_pipeline_target_scenario_1() -> None:
     assert contract.route is DerivativeRoute.DIRECT
     assert "Positive total sample weight is held fixed." in contract.conditions
     assert any("inverse_transform" in condition for condition in contract.conditions)
+
+
+def test_transformed_target_regressor_rejects_non_regression_target_semantics() -> None:
     batch = phx.ml.MLBatch(
         jnp.ones((3, 1)),
         jnp.array([0, 1, 0]),

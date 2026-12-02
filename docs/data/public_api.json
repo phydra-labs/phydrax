@@ -1,6 +1,6 @@
 {
   "kind": "public-api-manifest",
-  "manifest_id": "e56b572ae334409b509ca22d09d63c2088fa66c1549b52ae1b1bae179f55fb61",
+  "manifest_id": "9c9638e94d25c899b425e62d69105287b4d6b45ac29ed20306dfe1ecc2887e98",
   "modules": {
     "phydrax": [
       "phydrax.AbstractArrayModel",
@@ -36178,6 +36178,7 @@
       "phydrax.optim.SampleBatch",
       "phydrax.optim.ScaledLoss",
       "phydrax.optim.SchurComplementPlan",
+      "phydrax.optim.SchurSolveResult",
       "phydrax.optim.SciPyMinimize",
       "phydrax.optim.SecondOrderCone",
       "phydrax.optim.SelfScalingPolicy",

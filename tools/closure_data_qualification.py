@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -238,70 +239,9 @@ def _partition_failures(
     return tuple(failures)
 
 
-def build_closure_data_candidate(
-    profile: CapabilityProfile,
-    prepared_filter: PreparedFilter,
-    alignment: PreparedConservativeAlignment,
-    dag: ClosureAnalysisDAG,
-    dataset: ChunkedClosureDatasetManifest,
-    partition: LeakageSafePartition,
-    quality: ClosureQualityReport,
-    run_spec: ResolvedRunSpec,
-    evidence: Sequence[QualificationEvidence],
-    /,
-    *,
-    at_time: int,
-    normalizer: TrainOnlyNormalizer | None = None,
-    binding: LearnedClosureBindingPlan | None = None,
-    alignment_result: ConservativeAlignmentResult | None = None,
-    commutation_reports: Sequence[FilterCommutationReport | FilterRefinementReport] = (),
-    reference_manifests: Sequence[ReferenceArtifactManifest] = (),
-) -> dict[str, object]:
-    """Bind filter, alignment, DAG, dataset, leakage, and deployment evidence."""
-
-    _validate_pipeline(
-        prepared_filter, alignment, dag, dataset, partition, normalizer, binding
-    )
-    if not isinstance(profile, CapabilityProfile):
-        raise TypeError("profile must be a CapabilityProfile.")
-    expected_support = closure_support_tuple(
-        prepared_filter,
-        alignment,
-        dag,
-        dataset,
-        partition,
-        normalizer=normalizer,
-        binding=binding,
-    )
-    if (
-        not profile.supports(expected_support)
-        or profile.released
-        or profile.release_evidence
-    ):
-        raise ValueError("Profile must be the matching unsigned closure candidate.")
-    if any(not isinstance(value, SupportDependency) for value in profile.dependencies):
-        raise ValueError("Closure qualification requires exact support dependencies.")
-    if not isinstance(quality, ClosureQualityReport):
-        raise TypeError("quality must be a ClosureQualityReport.")
-    if not isinstance(run_spec, ResolvedRunSpec):
-        raise TypeError("run_spec must be a ResolvedRunSpec.")
-    if alignment_result is not None and not isinstance(
-        alignment_result, ConservativeAlignmentResult
-    ):
-        raise TypeError("alignment_result must be ConservativeAlignmentResult or None.")
-    reports = tuple(commutation_reports)
-    if any(
-        not isinstance(value, (FilterCommutationReport, FilterRefinementReport))
-        for value in reports
-    ):
-        raise TypeError("commutation_reports contain an unsupported report.")
-    references = tuple(reference_manifests)
-    if any(not isinstance(value, ReferenceArtifactManifest) for value in references):
-        raise TypeError(
-            "reference_manifests must contain ReferenceArtifactManifest values."
-        )
-    for reference in references:
-        reference.require_uncertainty()
+def _categorize_closure_evidence(
+    evidence: Sequence[QualificationEvidence], /
+) -> dict[str, tuple[QualificationEvidence, ...]]:
     evidence_ = tuple(evidence)
     if any(not isinstance(value, QualificationEvidence) for value in evidence_):
         raise TypeError("evidence must contain QualificationEvidence values.")
@@ -319,11 +259,23 @@ def build_closure_data_candidate(
         raise ValueError(
             "Closure candidate evidence must use scientific/reference, performance, operational, or security kinds."
         )
-    subject_id = dataset.manifest_id if binding is None else binding.binding_id
+    return grouped
+
+
+def _closure_scientific_failures(
+    evidence: tuple[QualificationEvidence, ...],
+    subject_id: str,
+    quality: ClosureQualityReport,
+    prepared_filter: PreparedFilter,
+    alignment: PreparedConservativeAlignment,
+    alignment_result: ConservativeAlignmentResult | None,
+    reports: tuple[FilterCommutationReport | FilterRefinementReport, ...],
+    /,
+) -> list[str]:
     scientific_failures = (
         [] if quality.passed else [f"closure-quality:{quality.report_id}"]
     )
-    for value in grouped["scientific"]:
+    for value in evidence:
         if subject_id not in value.subject_ids:
             scientific_failures.append(f"route-subject-mismatch:{value.evidence_id}")
     if (
@@ -344,6 +296,43 @@ def build_closure_data_candidate(
             scientific_failures.append(
                 f"filter-refinement-plan-mismatch:{report.report_id}"
             )
+    return scientific_failures
+
+
+@dataclass(frozen=True, slots=True)
+class _ClosureSupportAdmission:
+    profile_id: str
+    support_tuple_id: str
+    dependencies: tuple[SupportDependency, ...]
+
+
+def _closure_candidate_gates(
+    grouped: Mapping[str, tuple[QualificationEvidence, ...]],
+    subject_id: str,
+    support: _ClosureSupportAdmission,
+    run_spec: ResolvedRunSpec,
+    prepared_filter: PreparedFilter,
+    alignment: PreparedConservativeAlignment,
+    quality: ClosureQualityReport,
+    partition: LeakageSafePartition,
+    /,
+    *,
+    at_time: int,
+    normalizer: TrainOnlyNormalizer | None,
+    binding: LearnedClosureBindingPlan | None,
+    alignment_result: ConservativeAlignmentResult | None,
+    reports: tuple[FilterCommutationReport | FilterRefinementReport, ...],
+    references: tuple[ReferenceArtifactManifest, ...],
+) -> tuple[dict[str, dict[str, object]], str, tuple[SupportDependency, ...]]:
+    scientific_failures = _closure_scientific_failures(
+        grouped["scientific"],
+        subject_id,
+        quality,
+        prepared_filter,
+        alignment,
+        alignment_result,
+        reports,
+    )
 
     security_failures = list(_partition_failures(partition, normalizer, binding))
     for manifest in references:
@@ -354,9 +343,7 @@ def build_closure_data_candidate(
                 training_use=True,
             )
         )
-    exact_dependency = SupportDependency(
-        profile.profile_id, expected_support.support_tuple_id
-    )
+    exact_dependency = SupportDependency(support.profile_id, support.support_tuple_id)
     run_dependencies = (
         *run_spec.scientific_dependencies,
         *run_spec.deployment_dependencies,
@@ -364,10 +351,8 @@ def build_closure_data_candidate(
     operational_failures = []
     run_dependency_ids = frozenset(value.dependency_id for value in run_dependencies)
     operational_failures.extend(
-        # ty: ignore[unresolved-attribute]
         f"resolved-run-missing-profile-dependency:{value.dependency_id}"
-        for value in profile.dependencies
-        # ty: ignore[unresolved-attribute]
+        for value in support.dependencies
         if value.dependency_id not in run_dependency_ids
     )
     if all(
@@ -423,6 +408,97 @@ def build_closure_data_candidate(
         else "inconclusive"
         if "inconclusive" in outcomes
         else "passed"
+    )
+    return gates, status, run_dependencies
+
+
+def build_closure_data_candidate(
+    profile: CapabilityProfile,
+    prepared_filter: PreparedFilter,
+    alignment: PreparedConservativeAlignment,
+    dag: ClosureAnalysisDAG,
+    dataset: ChunkedClosureDatasetManifest,
+    partition: LeakageSafePartition,
+    quality: ClosureQualityReport,
+    run_spec: ResolvedRunSpec,
+    evidence: Sequence[QualificationEvidence],
+    /,
+    *,
+    at_time: int,
+    normalizer: TrainOnlyNormalizer | None = None,
+    binding: LearnedClosureBindingPlan | None = None,
+    alignment_result: ConservativeAlignmentResult | None = None,
+    commutation_reports: Sequence[FilterCommutationReport | FilterRefinementReport] = (),
+    reference_manifests: Sequence[ReferenceArtifactManifest] = (),
+) -> dict[str, object]:
+    """Bind filter, alignment, DAG, dataset, leakage, and deployment evidence."""
+
+    _validate_pipeline(
+        prepared_filter, alignment, dag, dataset, partition, normalizer, binding
+    )
+    if not isinstance(profile, CapabilityProfile):
+        raise TypeError("profile must be a CapabilityProfile.")
+    expected_support = closure_support_tuple(
+        prepared_filter,
+        alignment,
+        dag,
+        dataset,
+        partition,
+        normalizer=normalizer,
+        binding=binding,
+    )
+    if (
+        not profile.supports(expected_support)
+        or profile.released
+        or profile.release_evidence
+    ):
+        raise ValueError("Profile must be the matching unsigned closure candidate.")
+    dependencies: list[SupportDependency] = []
+    for dependency in profile.dependencies:
+        if not isinstance(dependency, SupportDependency):
+            raise ValueError("Closure qualification requires exact support dependencies.")
+        dependencies.append(dependency)
+    support = _ClosureSupportAdmission(
+        profile.profile_id, expected_support.support_tuple_id, tuple(dependencies)
+    )
+    if not isinstance(quality, ClosureQualityReport):
+        raise TypeError("quality must be a ClosureQualityReport.")
+    if not isinstance(run_spec, ResolvedRunSpec):
+        raise TypeError("run_spec must be a ResolvedRunSpec.")
+    if alignment_result is not None and not isinstance(
+        alignment_result, ConservativeAlignmentResult
+    ):
+        raise TypeError("alignment_result must be ConservativeAlignmentResult or None.")
+    reports = tuple(commutation_reports)
+    if any(
+        not isinstance(value, (FilterCommutationReport, FilterRefinementReport))
+        for value in reports
+    ):
+        raise TypeError("commutation_reports contain an unsupported report.")
+    references = tuple(reference_manifests)
+    if any(not isinstance(value, ReferenceArtifactManifest) for value in references):
+        raise TypeError(
+            "reference_manifests must contain ReferenceArtifactManifest values."
+        )
+    for reference in references:
+        reference.require_uncertainty()
+    grouped = _categorize_closure_evidence(evidence)
+    subject_id = dataset.manifest_id if binding is None else binding.binding_id
+    gates, status, run_dependencies = _closure_candidate_gates(
+        grouped,
+        subject_id,
+        support,
+        run_spec,
+        prepared_filter,
+        alignment,
+        quality,
+        partition,
+        at_time=at_time,
+        normalizer=normalizer,
+        binding=binding,
+        alignment_result=alignment_result,
+        reports=reports,
+        references=references,
     )
     route = (
         "offline-closure-data"

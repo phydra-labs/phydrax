@@ -116,6 +116,22 @@ class Design(StrictModule):
         self.samples = batch.sample_count
         self.features = batch.feature_count
 
+    def dense_matrix(self) -> Array:
+        if self.dense is None:
+            raise ValueError("This design operation requires dense features.")
+        return self.dense
+
+    def sparse_rows(self) -> tuple[Array, Array, Array]:
+        if self.values is None or self.indices is None or self.entry_valid is None:
+            raise ValueError(
+                "This design operation requires fixed-width sparse feature rows."
+            )
+        return self.values, self.indices, self.entry_valid
+
+    @property
+    def feature_dtype(self) -> jnp.dtype:
+        return (self.sparse_rows()[0] if self.sparse else self.dense_matrix()).dtype
+
 
 class PreparedBatch(StrictModule):
     design: Design
@@ -140,9 +156,7 @@ def prepare_supervised(
     if require_real and jnp.issubdtype(target.dtype, jnp.complexfloating):
         raise TypeError("This linear family requires real-valued targets.")
     design = Design(batch)
-    feature_values = design.values if design.sparse else design.dense
-    assert feature_values is not None
-    feature_dtype = feature_values.dtype
+    feature_dtype = design.feature_dtype
     if require_real and jnp.issubdtype(feature_dtype, jnp.complexfloating):
         raise TypeError("This linear family requires real-valued features.")
     data_dtype = jnp.result_type(feature_dtype, target.dtype, jnp.float32)
@@ -152,7 +166,8 @@ def prepare_supervised(
     outputs = _product(target_shape)
     raw_y = target.reshape((cases, batch.sample_count, outputs))
     mask = batch.target_mask
-    assert mask is not None
+    if mask is None:
+        raise RuntimeError("Supervised ML batch is missing its target mask.")
     target_mask = mask.reshape(raw_y.shape)
     y_finite = _finite(raw_y)
     y = jnp.where(target_mask & y_finite, raw_y, 0)
@@ -205,19 +220,8 @@ def prepare_supervised(
 
 def parameter_dtype(prepared: PreparedBatch, /) -> jnp.dtype:
     """Return the lossless floating/complex dtype shared by data and weights."""
-    design = prepared.design
-    if design.sparse:
-        values = design.values
-        if values is None:
-            raise RuntimeError("Sparse design is missing its value buffer.")
-        feature_dtype = values.dtype
-    else:
-        dense = design.dense
-        if dense is None:
-            raise RuntimeError("Dense design is missing its matrix.")
-        feature_dtype = dense.dtype
     return jnp.result_type(
-        feature_dtype,
+        prepared.design.feature_dtype,
         prepared.targets.dtype,
         prepared.weights.dtype,
         jnp.float32,
@@ -234,12 +238,9 @@ def restore_case_shape(prepared: PreparedBatch, value: Array, /) -> Array:
 
 def design_matmul(design: Design, coefficients: Array, /) -> Array:
     """Apply a case-flattened design to ``(case, feature, output)`` weights."""
-    if not design.sparse:
-        assert design.dense is not None
+    if design.dense is not None:
         return ein.contract("cnf,cfo->cno", design.dense, coefficients)
-    assert design.values is not None
-    assert design.indices is not None
-    assert design.entry_valid is not None
+    entries, columns, valid = design.sparse_rows()
 
     def one(values: Array, indices: Array, valid: Array, beta: Array) -> Array:
         gathered = beta[indices]
@@ -247,17 +248,14 @@ def design_matmul(design: Design, coefficients: Array, /) -> Array:
             jnp.where(valid[..., None], values[..., None] * gathered, 0), axis=1
         )
 
-    return jax.vmap(one)(design.values, design.indices, design.entry_valid, coefficients)
+    return jax.vmap(one)(entries, columns, valid, coefficients)
 
 
 def design_transpose_matmul(design: Design, values: Array, /) -> Array:
     """Apply the conjugate transpose to ``(case, sample, output)`` values."""
-    if not design.sparse:
-        assert design.dense is not None
+    if design.dense is not None:
         return ein.contract("cnf,cno->cfo", jnp.conj(design.dense), values)
-    assert design.values is not None
-    assert design.indices is not None
-    assert design.entry_valid is not None
+    entries, columns, valid = design.sparse_rows()
 
     def one(entries: Array, indices: Array, valid: Array, residual: Array) -> Array:
         updates = jnp.where(
@@ -269,33 +267,28 @@ def design_transpose_matmul(design: Design, values: Array, /) -> Array:
             .add(updates)
         )
 
-    return jax.vmap(one)(design.values, design.indices, design.entry_valid, values)
+    return jax.vmap(one)(entries, columns, valid, values)
 
 
 def design_row_norm_bound(design: Design, /) -> Array:
     """Squared row-norm upper bound, exact for dense rows and safe with sparse duplicates."""
-    if not design.sparse:
-        assert design.dense is not None
+    if design.dense is not None:
         return jnp.sum(jnp.abs(design.dense) ** 2, axis=-1)
-    assert design.values is not None
-    assert design.entry_valid is not None
-    absolute = jnp.where(design.entry_valid, jnp.abs(design.values), 0.0)
+    entries, _, valid = design.sparse_rows()
+    absolute = jnp.where(valid, jnp.abs(entries), 0.0)
     return jnp.sum(absolute, axis=-1) ** 2
 
 
 def weighted_feature_gram(design: Design, weights: Array, /) -> Array:
     """Return exact per-output ``Xᴴ W X`` matrices without densifying sparse rows."""
-    if not design.sparse:
-        assert design.dense is not None
+    if design.dense is not None:
         return ein.contract(
             "cnf,cno,cng->cofg",
             jnp.conj(design.dense),
             weights,
             design.dense,
         )
-    assert design.values is not None
-    assert design.indices is not None
-    assert design.entry_valid is not None
+    entries, columns, valid = design.sparse_rows()
 
     def one_case(
         entries: Array, indices: Array, valid: Array, case_weights: Array
@@ -319,7 +312,7 @@ def weighted_feature_gram(design: Design, weights: Array, /) -> Array:
 
         return jax.vmap(one_output, in_axes=1, out_axes=0)(case_weights)
 
-    return jax.vmap(one_case)(design.values, design.indices, design.entry_valid, weights)
+    return jax.vmap(one_case)(entries, columns, valid, weights)
 
 
 def weighted_rank_condition(design: Design, weights: Array, /) -> tuple[Array, Array]:

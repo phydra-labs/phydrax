@@ -21,12 +21,15 @@ def _assert_tree_allclose(actual: Any, expected: Any) -> None:
         np.testing.assert_allclose(actual_leaf, expected_leaf, rtol=1.0e-10, atol=1.0e-12)
 
 
-def test_free_energy_kernels_scenario_1() -> None:
+def test_fep_kernel_lowers_and_matches_eager() -> None:
     values = jnp.asarray([0.0, 0.2, -0.1, 0.1])
     mask = jnp.asarray([True, True, True, True])
     weight = jnp.ones_like(values)
     lowered = jax.jit(fep_kernel).lower(values, mask, weight).compile()
     _assert_tree_allclose(lowered(values, mask, weight), fep_kernel(values, mask, weight))
+
+
+def test_ti_kernel_lowers_and_matches_eager() -> None:
     values = jnp.asarray(
         [
             [1.9, 2.0, 2.1, 2.0],

@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Any, TypeVar
+from typing import Any, TYPE_CHECKING, TypeVar
 
 import equinox as eqx
 import jax
@@ -70,7 +70,7 @@ from ..discretization.finite_volume._shallow_water import (
 from ..discretization.finite_volume._unstructured_motion import (
     UnstructuredALEStepGeometry,
 )
-from ..lifecycle import CompositionRebindReceipt
+from ..lifecycle import CompositionEntry, CompositionRebindReceipt
 from ..typing import checked
 from ._finite_volume import (
     collective_branch,
@@ -86,13 +86,28 @@ from ._finite_volume_content import FiniteVolumeConservativeContentState
 from ._finite_volume_topology_events import (
     _OwnerLocalRepartitionTransfer,
     FiniteVolumeContentTransferSemantics,
+    FiniteVolumeTopologyArtifactEvidence,
     FiniteVolumeTopologyArtifacts,
     FiniteVolumeTopologyEventJournal,
     FiniteVolumeTopologyEventRequest,
     FiniteVolumeTopologyEventScheduler,
+    FiniteVolumeTopologyEventTransactionResult,
     TopologyEventKind,
     TopologyEventStatus,
 )
+
+
+if TYPE_CHECKING:
+    from .._execution_runtime import ExecutionGroup
+    from ..discretization._distributed_field import DistributedHaloPlan
+    from ..discretization._view_support import (
+        OwnerLocalCellGeometry,
+        OwnerLocalCompositeCellGeometry,
+    )
+    from ..discretization._views import PreparedFieldReconstruction
+    from ..discretization.finite_volume import UnstructuredOversetPlan
+    from ..meshing._assembly import MeshAssembly
+    from ..meshing._overset import OversetConnectivity
 
 
 _TreeT = TypeVar("_TreeT")
@@ -195,6 +210,55 @@ def _owner_local_view_types() -> tuple[type, ...]:
     return (OwnerLocalCellGeometry, OwnerLocalCompositeCellGeometry)
 
 
+def _require_owner_local_stencil_coverage(
+    local_ids: np.ndarray,
+    local_owned: np.ndarray,
+    graph_ids: np.ndarray,
+    offsets: np.ndarray,
+    neighbor_ids: np.ndarray,
+    required_stencil_depth: int,
+    /,
+) -> None:
+    if (
+        offsets.shape != (graph_ids.size + 1,)
+        or offsets[0] != 0
+        or offsets[-1] != neighbor_ids.size
+        or np.any(np.diff(offsets) < 0)
+        or set(int(value) for value in graph_ids)
+        != set(int(value) for value in local_ids[local_owned])
+    ):
+        raise ValueError("Owner-local FV reconstruction-neighbor routes are malformed.")
+    graph_row_by_id = {int(identifier): row for row, identifier in enumerate(graph_ids)}
+    if (
+        isinstance(required_stencil_depth, bool)
+        or not isinstance(required_stencil_depth, (int, np.integer))
+        or required_stencil_depth < 1
+    ):
+        raise ValueError("Owner-local FV stencil depth must be a positive integer.")
+    resident = set(int(value) for value in local_ids)
+    frontier = {int(local_ids[row]) for row in np.flatnonzero(local_owned)}
+    reached = set(frontier)
+    for _ in range(int(required_stencil_depth)):
+        next_frontier: set[int] = set()
+        for identifier in frontier:
+            row = graph_row_by_id.get(identifier)
+            if row is None:
+                raise ValueError(
+                    "Owner-local FV view lacks neighbor rows for a ghost cell inside "
+                    "the reconstruction-stencil depth."
+                )
+            neighbors = neighbor_ids[offsets[row] : offsets[row + 1]]
+            missing = [int(value) for value in neighbors if int(value) not in resident]
+            if missing:
+                raise ValueError(
+                    "Owner-local FV view omits required reconstruction-stencil halo cells."
+                )
+            next_frontier.update(int(value) for value in neighbors)
+        next_frontier.difference_update(reached)
+        reached.update(next_frontier)
+        frontier = next_frontier
+
+
 def _prepare_owner_local_fv_stage_state_provider(
     owner_local_view: Any,
     execution_group: Any,
@@ -264,44 +328,9 @@ def _prepare_owner_local_fv_stage_state_provider(
     graph_ids = np.asarray(owner_local_view.owned_cell_ids, dtype=np.int64)
     offsets = np.asarray(owner_local_view.cell_neighbor_offsets, dtype=np.int64)
     neighbor_ids = np.asarray(owner_local_view.cell_neighbor_ids, dtype=np.int64)
-    if (
-        offsets.shape != (graph_ids.size + 1,)
-        or offsets[0] != 0
-        or offsets[-1] != neighbor_ids.size
-        or np.any(np.diff(offsets) < 0)
-        or set(int(value) for value in graph_ids)
-        != set(int(value) for value in local_ids[local_owned])
-    ):
-        raise ValueError("Owner-local FV reconstruction-neighbor routes are malformed.")
-    graph_row_by_id = {int(identifier): row for row, identifier in enumerate(graph_ids)}
-    if (
-        isinstance(required_stencil_depth, bool)
-        or not isinstance(required_stencil_depth, (int, np.integer))
-        or required_stencil_depth < 1
-    ):
-        raise ValueError("Owner-local FV stencil depth must be a positive integer.")
-    resident = set(int(value) for value in local_ids)
-    frontier = {int(local_ids[row]) for row in np.flatnonzero(local_owned)}
-    reached = set(frontier)
-    for _ in range(int(required_stencil_depth)):
-        next_frontier: set[int] = set()
-        for identifier in frontier:
-            row = graph_row_by_id.get(identifier)
-            if row is None:
-                raise ValueError(
-                    "Owner-local FV view lacks neighbor rows for a ghost cell inside "
-                    "the reconstruction-stencil depth."
-                )
-            neighbors = neighbor_ids[offsets[row] : offsets[row + 1]]
-            missing = [int(value) for value in neighbors if int(value) not in resident]
-            if missing:
-                raise ValueError(
-                    "Owner-local FV view omits required reconstruction-stencil halo cells."
-                )
-            next_frontier.update(int(value) for value in neighbors)
-        next_frontier.difference_update(reached)
-        reached.update(next_frontier)
-        frontier = next_frontier
+    _require_owner_local_stencil_coverage(
+        local_ids, local_owned, graph_ids, offsets, neighbor_ids, required_stencil_depth
+    )
     outgoing_requests: list[np.ndarray] = [
         np.empty((0, 2), dtype=np.int64) for _ in members
     ]
@@ -499,6 +528,76 @@ def _prepare_owner_local_fv_stage_state_provider(
     return provider, jnp.asarray(local_owned[plan_to_view]), plan_to_view
 
 
+def _owner_local_overset_debit_routes(
+    count_matrix: np.ndarray,
+    local_rank: int,
+    outgoing: list[np.ndarray],
+    incoming: dict[int, np.ndarray],
+    plan_row_by_id: dict[int, int],
+    plan_owner: np.ndarray,
+    /,
+) -> list[tuple[DistributedHaloPlan, int, int, np.ndarray, np.ndarray, int, int, int]]:
+    from ..discretization._distributed_field import DistributedHaloPlan
+    from ..meshing._distribution import _owner_pair_channel_plan
+
+    member_count = count_matrix.shape[0]
+    routes = []
+    # The sender returns ghost debits to the receiver that owns those rows.
+    for sender in range(member_count):
+        for receiver in range(member_count):
+            count = int(count_matrix[sender, receiver])
+            if not count:
+                continue
+            pair = _owner_pair_channel_plan(sender, receiver, member_count)
+            if not isinstance(pair, DistributedHaloPlan):
+                raise TypeError("Owner channel builder returned an invalid halo plan.")
+            send_rows = np.zeros((count,), dtype=np.int32)
+            receive_rows = np.zeros((count,), dtype=np.int32)
+            if local_rank == sender:
+                send_rows = np.asarray(outgoing[receiver][:, 1], dtype=np.int32)
+            if local_rank == receiver:
+                requests = incoming.get(sender)
+                if requests is None or requests.shape != (count, 2):
+                    raise ValueError("Overset debit routes do not match their owner.")
+                try:
+                    receive_rows = np.asarray(
+                        [
+                            plan_row_by_id[int(identifier)]
+                            for identifier in requests[:, 0]
+                        ],
+                        dtype=np.int32,
+                    )
+                except KeyError as error:
+                    raise ValueError(
+                        "An overset donor cell is absent from its accepted owner."
+                    ) from error
+                if np.any(plan_owner[receive_rows] != local_rank):
+                    raise ValueError("An overset donor debit targets a non-owned cell.")
+            pair_ids = np.asarray(pair.local_global_ids, dtype=np.int64)
+            pair_owned = np.asarray(pair.local_owned, dtype=np.bool_)
+            send_slots = np.flatnonzero((pair_ids[sender] == 0) & pair_owned[sender])
+            receive_slots = np.flatnonzero(
+                (pair_ids[receiver] == 0) & ~pair_owned[receiver]
+            )
+            if send_slots.size != 1 or receive_slots.size != 1:
+                raise ValueError(
+                    "Overset owner-pair channel does not expose one exact payload slot."
+                )
+            routes.append(
+                (
+                    pair,
+                    sender,
+                    receiver,
+                    send_rows,
+                    receive_rows,
+                    int(send_slots[0]),
+                    int(receive_slots[0]),
+                    count,
+                )
+            )
+    return routes
+
+
 def _prepare_owner_local_fv_stage_route_provider(
     owner_local_view: Any,
     execution_group: Any,
@@ -516,11 +615,9 @@ def _prepare_owner_local_fv_stage_route_provider(
     """
     import jax
 
-    from ..discretization._distributed_field import DistributedHaloPlan
     from ..meshing._distribution import (
         _owner_exchange_message_banks,
         _owner_group_allgather,
-        _owner_pair_channel_plan,
     )
 
     if dynamics.coupling.overset is None:
@@ -577,60 +674,9 @@ def _prepare_owner_local_fv_stage_route_provider(
         raise ValueError("Owner-local overset route counts are malformed.")
     if not np.any(count_matrix):
         return None
-    routes = []
-    # count_matrix[sender, receiver]: ghost debits the sender returns to owners.
-    for sender in range(len(members)):
-        for receiver in range(len(members)):
-            count = int(count_matrix[sender, receiver])
-            if not count:
-                continue
-            pair = _owner_pair_channel_plan(sender, receiver, len(members))
-            if not isinstance(pair, DistributedHaloPlan):
-                raise TypeError("Owner channel builder returned an invalid halo plan.")
-            send_rows = np.zeros((count,), dtype=np.int32)
-            receive_rows = np.zeros((count,), dtype=np.int32)
-            if local_rank == sender:
-                send_rows = np.asarray(outgoing[receiver][:, 1], dtype=np.int32)
-            if local_rank == receiver:
-                requests = incoming.get(sender)
-                if requests is None or requests.shape != (count, 2):
-                    raise ValueError("Overset debit routes do not match their owner.")
-                try:
-                    receive_rows = np.asarray(
-                        [
-                            plan_row_by_id[int(identifier)]
-                            for identifier in requests[:, 0]
-                        ],
-                        dtype=np.int32,
-                    )
-                except KeyError as error:
-                    raise ValueError(
-                        "An overset donor cell is absent from its accepted owner."
-                    ) from error
-                if np.any(plan_owner[receive_rows] != local_rank):
-                    raise ValueError("An overset donor debit targets a non-owned cell.")
-            pair_ids = np.asarray(pair.local_global_ids, dtype=np.int64)
-            pair_owned = np.asarray(pair.local_owned, dtype=np.bool_)
-            send_slots = np.flatnonzero((pair_ids[sender] == 0) & pair_owned[sender])
-            receive_slots = np.flatnonzero(
-                (pair_ids[receiver] == 0) & ~pair_owned[receiver]
-            )
-            if send_slots.size != 1 or receive_slots.size != 1:
-                raise ValueError(
-                    "Overset owner-pair channel does not expose one exact payload slot."
-                )
-            routes.append(
-                (
-                    pair,
-                    sender,
-                    receiver,
-                    send_rows,
-                    receive_rows,
-                    int(send_slots[0]),
-                    int(receive_slots[0]),
-                    count,
-                )
-            )
+    routes = _owner_local_overset_debit_routes(
+        count_matrix, local_rank, outgoing, incoming, plan_row_by_id, plan_owner
+    )
     capacity = max(
         1,
         int(
@@ -1375,6 +1421,305 @@ class FiniteVolumeScheduledAdvanceResult(StrictModule):
     stability_margin: Array = fixed_field()
 
 
+def _owner_local_donor_bindings(
+    assembly: MeshAssembly, group: ExecutionGroup, field_name: str, /
+) -> tuple[dict[str, PreparedFieldReconstruction], dict[str, np.ndarray]]:
+    from ..discretization._view_support import OwnerLocalCellGeometry
+    from ..discretization.finite_volume._field_view import (
+        prepare_owner_local_finite_volume_field_reconstruction,
+    )
+    from ..meshing._overset_exchange import _synchronize_owner_search_failure
+
+    reconstructions = {}
+    coefficient_ids = {}
+    local_error: Exception | None = None
+    try:
+        for part in assembly.parts:
+            view = part.carrier
+            if not isinstance(view, OwnerLocalCellGeometry):
+                raise TypeError(
+                    "Automatic owner-local donor reconstruction requires owner-local cell geometry."
+                )
+            nonempty = tuple(block for block in view.blocks if block.cell_ids.size)
+            if len(nonempty) > 1:
+                raise ValueError(
+                    "Automatic owner-local donor reconstruction requires one canonical cell block per part; pass an exact prepared field binding for multiblock views."
+                )
+            if nonempty:
+                block = nonempty[0]
+                reconstructions[part.name] = (
+                    prepare_owner_local_finite_volume_field_reconstruction(
+                        view, block.name, field_name
+                    )
+                )
+                coefficient_ids[part.name] = np.asarray(block.cell_ids, dtype=np.int64)
+    except Exception as error:
+        # All ranks must reach the same collective before any can refuse.
+        local_error = error
+    if _synchronize_owner_search_failure(
+        local_error is not None, group.devices, "finite_volume_owner_local_reconstruction"
+    ):
+        detail = (
+            str(local_error)
+            if local_error is not None
+            else "another rank rejected its owner-local donor reconstruction"
+        )
+        raise ValueError(
+            "Owner-local donor reconstruction failed collectively: " + detail
+        )
+    if local_error is not None:
+        raise ValueError("Owner-local donor reconstruction failed collectively.")
+    return reconstructions, coefficient_ids
+
+
+def _continues_overset_epoch(
+    previous: OversetConnectivity, candidate: OversetConnectivity, /
+) -> bool:
+    return (
+        candidate.epoch == previous.epoch + 1
+        and candidate.predecessor_id == previous.connectivity_id
+    )
+
+
+def _bound_motion_map(
+    previous: PreparedUnstructuredFiniteVolumeDynamics,
+    successor: PreparedUnstructuredFiniteVolumeDynamics,
+    candidate: OversetConnectivity,
+    /,
+) -> UnstructuredOversetPlan | None:
+    target = successor.coupling.overset
+    if (
+        target is None
+        or target.native_connectivity_id != candidate.connectivity_id
+        or successor.source_id != previous.source_id
+        or successor.system.system_id != previous.system.system_id
+    ):
+        return None
+    return target
+
+
+def _owner_motion_admission(
+    previous: OversetConnectivity,
+    candidate: OversetConnectivity | None,
+    dynamics: PreparedUnstructuredFiniteVolumeDynamics,
+    successor: PreparedUnstructuredFiniteVolumeDynamics | None,
+    moving: bool,
+    /,
+) -> str | None:
+    if candidate is None:
+        return "native donor reanalysis produced no owner-local candidate"
+    if not candidate.owner_local:
+        return "owner-local source produced a root-geometry candidate"
+    if not _continues_overset_epoch(previous, candidate):
+        return "candidate native connectivity does not continue its predecessor"
+    if not candidate.complete:
+        return "candidate native donor search contains orphan receptors"
+    if not isinstance(successor, PreparedUnstructuredFiniteVolumeDynamics):
+        return "successor finite-volume dynamics are missing"
+    if _bound_motion_map(dynamics, successor, candidate) is None:
+        return "successor dynamics are stale or change the accepted source/system"
+    if moving and successor.coupling.motion is None:
+        return "continuous ALE motion requires a successor motion plan"
+    if not isinstance(
+        dynamics.discretization, UnstructuredFiniteVolumeDiscretization
+    ) or not isinstance(successor.discretization, UnstructuredFiniteVolumeDiscretization):
+        return "owner-local physical rezone requires unstructured cell geometry"
+    return None
+
+
+def _accepted_overset_entry(
+    state: FiniteVolumeRuntimeState,
+    route: CompositionEntry,
+    layout_id: str,
+    runtime_id: str,
+    system_id: str,
+    step: int,
+    /,
+) -> CompositionEntry:
+    revision_id = canonical_fingerprint(
+        {
+            "kind": "finite-volume-accepted-state",
+            "runtime": runtime_id,
+            "time": float(np.asarray(state.time)).hex(),
+            "accepted_step": step,
+            "content": array_tree_fingerprint(state.content_state.conservative_content),
+            "controller": array_tree_fingerprint(state.controller_state),
+            "integrator": array_tree_fingerprint(state.integrator_state),
+            "output_cursor": int(np.asarray(state.output_cursor)),
+        }
+    )
+    return CompositionEntry(
+        state,
+        entry_id="finite-volume/state",
+        role="physical-state",
+        owner_id="phydrax.solver.PreparedFiniteVolumeRuntime",
+        structure_id=layout_id,
+        revision_id=revision_id,
+        semantics_id=system_id,
+        dependencies=(route.binding("revision"),),
+    )
+
+
+def _record_fv_topology_refusal(
+    accepted_state: FiniteVolumeRuntimeState,
+    request: FiniteVolumeTopologyEventRequest,
+    epoch: TopologyEpoch,
+    artifacts: FiniteVolumeTopologyArtifacts,
+    accepted_step: int,
+    event_time: float,
+    evidence: FiniteVolumeTopologyArtifactEvidence,
+    status: TopologyEventStatus,
+    /,
+) -> FiniteVolumeTopologyEventTransactionResult:
+    """Journal refusal against the accepted predecessor, not the candidate."""
+    scheduler = FiniteVolumeTopologyEventScheduler(accepted_state.topology_journal)
+    scheduler.submit(request, accepted_step, event_time)
+    return scheduler.transact(
+        accepted=True,
+        source_content=accepted_state.content_state,
+        candidate_epoch=epoch,
+        candidate_artifacts=artifacts,
+        remap=evidence,
+        metrics=evidence,
+        evidence=evidence,
+        status=status,
+    )
+
+
+def _roll_back_fv_state(
+    accepted_state: FiniteVolumeRuntimeState,
+    journal: FiniteVolumeTopologyEventJournal,
+    content: FiniteVolumeConservativeContentState,
+    /,
+) -> FiniteVolumeRuntimeState:
+    return FiniteVolumeRuntimeState(
+        content,
+        journal,
+        accepted_state.step_size,
+        accepted_step=accepted_state.accepted_step,
+        last_status=accepted_state.last_status,
+        controller_state=accepted_state.controller_state,
+        integrator_state=accepted_state.integrator_state,
+        output_cursor=accepted_state.output_cursor,
+        sliding_coupling=accepted_state.sliding_coupling,
+        sliding_shift=accepted_state.sliding_shift,
+        sliding_event_id=accepted_state.sliding_event_id,
+    )
+
+
+def _publish_overset_motion(
+    accepted_result: FiniteVolumeAdvanceResult,
+    next_state: FiniteVolumeRuntimeState,
+    successor_runtime: PreparedFiniteVolumeRuntime,
+    receipt: CompositionRebindReceipt,
+    /,
+) -> FiniteVolumeAdvanceResult:
+    answer = eqx.tree_at(
+        lambda result: result.runtime_state,
+        accepted_result,
+        next_state,
+    )
+    answer = eqx.tree_at(
+        lambda result: result.successor_runtime,
+        answer,
+        successor_runtime,
+        is_leaf=lambda node: node is None,
+    )
+    return eqx.tree_at(
+        lambda result: result.overset_motion_receipt,
+        answer,
+        receipt,
+        is_leaf=lambda node: node is None,
+    )
+
+
+def _bind_owner_local_fv_stage(
+    dynamics: (
+        PreparedFiniteVolumeDynamics
+        | PreparedTriangleFiniteVolumeDynamics
+        | PreparedUnstructuredFiniteVolumeDynamics
+    ),
+    owner_local_view: object,
+    execution_group: object,
+    stage_state_provider: FiniteVolumeStageStateProvider | None,
+    owner_local_axis_name: str,
+    /,
+) -> tuple[
+    OwnerLocalCellGeometry | OwnerLocalCompositeCellGeometry | None,
+    ExecutionGroup | None,
+    FiniteVolumeStageStateProvider | None,
+    Array | None,
+    FiniteVolumeStageDecisionProvider | None,
+    Callable[[Array], Array] | None,
+    FiniteVolumeStageRouteProvider | None,
+    str,
+]:
+    if (
+        owner_local_view is None
+        and isinstance(dynamics, PreparedUnstructuredFiniteVolumeDynamics)
+        and isinstance(dynamics.discretization, UnstructuredFiniteVolumeDiscretization)
+    ):
+        owner_local_view = dynamics.discretization.owner_local_view
+    owner_axis = str(owner_local_axis_name).strip()
+    if owner_local_view is None:
+        if execution_group is not None:
+            raise ValueError(
+                "execution_group requires a canonical owner-local FV geometry view."
+            )
+        return None, None, stage_state_provider, None, None, None, None, ""
+
+    from .._execution_runtime import ExecutionGroup
+    from ..discretization._view_support import (
+        OwnerLocalCellGeometry,
+        OwnerLocalCompositeCellGeometry,
+    )
+
+    if not isinstance(
+        owner_local_view, (OwnerLocalCellGeometry, OwnerLocalCompositeCellGeometry)
+    ):
+        raise TypeError("owner_local_geometry must be an owner-local FV cell layout.")
+    if not isinstance(dynamics, PreparedUnstructuredFiniteVolumeDynamics):
+        raise TypeError("Owner-local geometry requires unstructured FV dynamics.")
+    if not isinstance(dynamics.discretization, UnstructuredFiniteVolumeDiscretization):
+        raise TypeError("Owner-local geometry requires unstructured discretization.")
+    if not isinstance(execution_group, ExecutionGroup):
+        raise TypeError("Owner-local finite-volume runtime requires ExecutionGroup.")
+    if stage_state_provider is not None:
+        raise ValueError(
+            "Owner-local FV runtimes require their canonical stage halo provider."
+        )
+    _require_owner_local_fv_geometry_current(
+        owner_local_view, dynamics, execution_group, f"{owner_axis}_directory"
+    )
+    stage_provider, owned_mask, _ = _prepare_owner_local_fv_stage_state_provider(
+        owner_local_view,
+        execution_group,
+        dynamics.discretization.cell_global_ids,
+        axis_name=owner_axis,
+        required_stencil_depth=_owner_local_reconstruction_stencil_depth(dynamics),
+    )
+    # The halo and reductions in one advance program share one device mesh axis.
+    decision_provider = _owner_local_global_decision_provider(
+        execution_group, axis_name=f"{owner_axis}_stage"
+    )
+    scalar_min_provider = _owner_local_global_scalar_min_provider(
+        execution_group, axis_name=f"{owner_axis}_stage"
+    )
+    route_provider = _prepare_owner_local_fv_stage_route_provider(
+        owner_local_view, execution_group, dynamics, axis_name=owner_axis
+    )
+    return (
+        owner_local_view,
+        execution_group,
+        stage_provider,
+        owned_mask,
+        decision_provider,
+        scalar_min_provider,
+        route_provider,
+        owner_axis,
+    )
+
+
 class PreparedFiniteVolumeRuntime(StrictModule):
     """Content-authoritative SSPRK3 runtime with bounded positivity retries."""
 
@@ -1455,83 +1800,22 @@ class PreparedFiniteVolumeRuntime(StrictModule):
         policy_ = FiniteVolumeStepPolicy() if policy is None else policy
         if not isinstance(policy_, FiniteVolumeStepPolicy):
             raise TypeError("policy must be FiniteVolumeStepPolicy.")
-        owner_local_view = owner_local_geometry
-        if (
-            owner_local_view is None
-            and isinstance(dynamics, PreparedUnstructuredFiniteVolumeDynamics)
-            and isinstance(
-                dynamics.discretization, UnstructuredFiniteVolumeDiscretization
-            )
-        ):
-            owner_local_view = dynamics.discretization.owner_local_view
-        owner_local_group = execution_group
-        owner_local_owned_mask = None
-        owner_local_decision_provider = None
-        owner_local_scalar_min_provider = None
-        owner_local_route_provider = None
-        owner_axis = str(owner_local_axis_name).strip()
-        if owner_local_view is None:
-            if execution_group is not None:
-                raise ValueError(
-                    "execution_group requires a canonical owner-local FV geometry view."
-                )
-            owner_axis = ""
-        else:
-            from .._execution_runtime import ExecutionGroup
-
-            if not isinstance(owner_local_view, _owner_local_view_types()):
-                raise TypeError(
-                    "owner_local_geometry must be an owner-local FV cell layout."
-                )
-            if not isinstance(dynamics, PreparedUnstructuredFiniteVolumeDynamics):
-                raise TypeError("Owner-local geometry requires unstructured FV dynamics.")
-            if not isinstance(
-                dynamics.discretization, UnstructuredFiniteVolumeDiscretization
-            ):
-                raise TypeError(
-                    "Owner-local geometry requires unstructured discretization."
-                )
-            if not isinstance(owner_local_group, ExecutionGroup):
-                raise TypeError(
-                    "Owner-local finite-volume runtime requires ExecutionGroup."
-                )
-            if stage_state_provider is not None:
-                raise ValueError(
-                    "Owner-local FV runtimes require their canonical stage halo provider."
-                )
-            _require_owner_local_fv_geometry_current(
-                owner_local_view,
-                dynamics,
-                owner_local_group,
-                f"{owner_axis}_directory",
-            )
-            stage_state_provider, owner_local_owned_mask, _ = (
-                _prepare_owner_local_fv_stage_state_provider(
-                    owner_local_view,
-                    owner_local_group,
-                    dynamics.discretization.cell_global_ids,
-                    axis_name=owner_axis,
-                    required_stencil_depth=_owner_local_reconstruction_stencil_depth(
-                        dynamics
-                    ),
-                )
-            )
-            # Every collective traced into one advance program must name the
-            # same device mesh axis, so the providers share the stage axis.
-            owner_local_decision_provider = _owner_local_global_decision_provider(
-                owner_local_group,
-                axis_name=f"{owner_axis}_stage",
-            )
-            owner_local_scalar_min_provider = _owner_local_global_scalar_min_provider(
-                owner_local_group,
-                axis_name=f"{owner_axis}_stage",
-            )
-            owner_local_route_provider = _prepare_owner_local_fv_stage_route_provider(
-                owner_local_view,
-                owner_local_group,
-                dynamics,
-                axis_name=owner_axis,
-            )
+        (
+            owner_local_view,
+            owner_local_group,
+            stage_state_provider,
+            owner_local_owned_mask,
+            owner_local_decision_provider,
+            owner_local_scalar_min_provider,
+            owner_local_route_provider,
+            owner_axis,
+        ) = _bind_owner_local_fv_stage(
+            dynamics,
+            owner_local_geometry,
+            execution_group,
+            stage_state_provider,
+            owner_local_axis_name,
+        )
         if stage_state_provider is not None:
             if not isinstance(stage_state_provider, FiniteVolumeStageStateProvider):
                 raise TypeError(
@@ -2446,10 +2730,6 @@ class PreparedFiniteVolumeRuntime(StrictModule):
     ) -> FiniteVolumeValidatedRuntimeState:
         """Validate a decoded accepted shard against this exact source runtime."""
         from .._execution_runtime import ExecutionGroup
-        from ..discretization._view_support import (
-            OwnerLocalCellGeometry,
-            OwnerLocalCompositeCellGeometry,
-        )
         from ..meshing._distribution import _owner_group_fail_if_any
 
         execution_group = self.owner_local_execution_group
@@ -3452,7 +3732,6 @@ class PreparedFiniteVolumeRuntime(StrictModule):
         )
         from ..lifecycle import (
             Composition,
-            CompositionEntry,
             CompositionTransport,
         )
         from ..meshing._assembly import MeshPart
@@ -3464,9 +3743,6 @@ class PreparedFiniteVolumeRuntime(StrictModule):
             prepare_overset_motion_rebind,
         )
         from ..meshing._result import CellMeshingResult
-        from ._finite_volume_topology_events import (
-            FiniteVolumeTopologyArtifactEvidence,
-        )
 
         if not isinstance(accepted_result, FiniteVolumeAdvanceResult):
             raise TypeError("accepted_result must be FiniteVolumeAdvanceResult.")
@@ -3548,62 +3824,13 @@ class PreparedFiniteVolumeRuntime(StrictModule):
                     owner_local_field_reconstructions is None
                     and owner_local_coefficient_ids is None
                 ):
-                    from ..discretization.finite_volume._field_view import (
-                        prepare_owner_local_finite_volume_field_reconstruction,
+                    owner_local_field_reconstructions, owner_local_coefficient_ids = (
+                        _owner_local_donor_bindings(
+                            owner_local_successor_assembly,
+                            execution_group,
+                            owner_local_field_name,
+                        )
                     )
-                    from ..meshing._overset_exchange import (
-                        _synchronize_owner_search_failure,
-                    )
-
-                    local_reconstructions = {}
-                    local_coefficient_ids = {}
-                    local_error: Exception | None = None
-                    try:
-                        for part in owner_local_successor_assembly.parts:
-                            view = part.carrier
-                            nonempty_blocks = tuple(
-                                block
-                                for block in view.blocks
-                                if np.asarray(block.cell_ids).size
-                            )
-                            if len(nonempty_blocks) > 1:
-                                raise ValueError(
-                                    "Automatic owner-local donor reconstruction requires one canonical cell block per part; pass an exact prepared field binding for multiblock views."
-                                )
-                            if nonempty_blocks:
-                                block = nonempty_blocks[0]
-                                local_reconstructions[part.name] = (
-                                    prepare_owner_local_finite_volume_field_reconstruction(
-                                        view,
-                                        block.name,
-                                        owner_local_field_name,
-                                    )
-                                )
-                                local_coefficient_ids[part.name] = np.asarray(
-                                    block.cell_ids, dtype=np.int64
-                                )
-                    except Exception as error:
-                        local_error = error
-                    if _synchronize_owner_search_failure(
-                        local_error is not None,
-                        execution_group.devices,
-                        "finite_volume_owner_local_reconstruction",
-                    ):
-                        detail = (
-                            str(local_error)
-                            if local_error is not None
-                            else "another rank rejected its owner-local donor reconstruction"
-                        )
-                        raise ValueError(
-                            "Owner-local donor reconstruction failed collectively: "
-                            + detail
-                        )
-                    if local_error is not None:
-                        raise ValueError(
-                            "Owner-local donor reconstruction failed collectively."
-                        )
-                    owner_local_field_reconstructions = local_reconstructions
-                    owner_local_coefficient_ids = local_coefficient_ids
                 derived_candidate = previous_connectivity.moved_from_advances(
                     motion_advances,
                     successor_specs=owner_local_successor_specs,
@@ -3660,24 +3887,6 @@ class PreparedFiniteVolumeRuntime(StrictModule):
         accepted_step = int(np.asarray(accepted_state.accepted_step))
         event_time = float(np.asarray(accepted_state.time))
 
-        def with_journal(
-            journal: FiniteVolumeTopologyEventJournal,
-            content: FiniteVolumeConservativeContentState,
-        ) -> FiniteVolumeRuntimeState:
-            return FiniteVolumeRuntimeState(
-                content,
-                journal,
-                accepted_state.step_size,
-                accepted_step=accepted_state.accepted_step,
-                last_status=accepted_state.last_status,
-                controller_state=accepted_state.controller_state,
-                integrator_state=accepted_state.integrator_state,
-                output_cursor=accepted_state.output_cursor,
-                sliding_coupling=accepted_state.sliding_coupling,
-                sliding_shift=accepted_state.sliding_shift,
-                sliding_event_id=accepted_state.sliding_event_id,
-            )
-
         def fail(
             status: TopologyEventStatus,
             reason: str,
@@ -3701,21 +3910,19 @@ class PreparedFiniteVolumeRuntime(StrictModule):
                     }
                 ),
             )
-            scheduler = FiniteVolumeTopologyEventScheduler(
-                accepted_state.topology_journal
+            transaction = _record_fv_topology_refusal(
+                accepted_state,
+                request,
+                current_epoch,
+                current_artifacts,
+                accepted_step,
+                event_time,
+                evidence,
+                status,
             )
-            scheduler.submit(request, accepted_step, event_time)
-            transaction = scheduler.transact(
-                accepted=True,
-                source_content=accepted_state.content_state,
-                candidate_epoch=current_epoch,
-                candidate_artifacts=current_artifacts,
-                remap=evidence,
-                metrics=evidence,
-                evidence=evidence,
-                status=status,
+            rolled_back = _roll_back_fv_state(
+                accepted_state, transaction.journal, transaction.content_state
             )
-            rolled_back = with_journal(transaction.journal, transaction.content_state)
             answer = eqx.tree_at(
                 lambda result: result.runtime_state,
                 accepted_result,
@@ -4616,50 +4823,21 @@ class PreparedFiniteVolumeRuntime(StrictModule):
                         "Accepted Composition does not bind the predecessor overset route."
                     )
 
-                def state_entry(
-                    state: FiniteVolumeRuntimeState,
-                    route: Any,
-                    layout_id: str,
-                    runtime_id: str,
-                    /,
-                ) -> CompositionEntry:
-                    content = state.content_state
-                    revision_id = canonical_fingerprint(
-                        {
-                            "kind": "finite-volume-accepted-state",
-                            "runtime": runtime_id,
-                            "time": float(np.asarray(state.time)).hex(),
-                            "accepted_step": int(np.asarray(state.accepted_step)),
-                            "content": array_tree_fingerprint(
-                                content.conservative_content
-                            ),
-                            "controller": array_tree_fingerprint(state.controller_state),
-                            "integrator": array_tree_fingerprint(state.integrator_state),
-                            "output_cursor": int(np.asarray(state.output_cursor)),
-                        }
-                    )
-                    return CompositionEntry(
-                        state,
-                        entry_id="finite-volume/state",
-                        role="physical-state",
-                        owner_id="phydrax.solver.PreparedFiniteVolumeRuntime",
-                        structure_id=layout_id,
-                        revision_id=revision_id,
-                        semantics_id=successor_dynamics_for_commit.system.system_id,
-                        dependencies=(route.binding("revision"),),
-                    )
-
-                source_state_entry = state_entry(
+                source_state_entry = _accepted_overset_entry(
                     accepted_state,
                     previous_route,
                     accepted_state.content_state.geometry_layout_id,
                     self.runtime_id,
+                    successor_dynamics_for_commit.system.system_id,
+                    accepted_step,
                 )
-                target_state_entry = state_entry(
+                target_state_entry = _accepted_overset_entry(
                     next_state,
                     candidate_route,
                     transaction.content_state.geometry_layout_id,
                     successor_runtime.runtime_id,
+                    successor_dynamics_for_commit.system.system_id,
+                    int(np.asarray(next_state.accepted_step)),
                 )
                 preserved_entries = tuple(
                     entry
@@ -4766,22 +4944,8 @@ class PreparedFiniteVolumeRuntime(StrictModule):
                     coverage_error=coverage_error,
                     conservation_defect=conservation_defect,
                 )
-            answer = eqx.tree_at(
-                lambda result: result.runtime_state,
-                accepted_result,
-                next_state,
-            )
-            answer = eqx.tree_at(
-                lambda result: result.successor_runtime,
-                answer,
-                successor_runtime,
-                is_leaf=lambda node: node is None,
-            )
-            return eqx.tree_at(
-                lambda result: result.overset_motion_receipt,
-                answer,
-                receipt,
-                is_leaf=lambda node: node is None,
+            return _publish_overset_motion(
+                accepted_result, next_state, successor_runtime, receipt
             )
 
         if previous_connectivity.owner_local:
@@ -4792,62 +4956,17 @@ class PreparedFiniteVolumeRuntime(StrictModule):
                 )
             from ..meshing._overset_exchange import _synchronize_owner_search_failure
 
-            admission_error = ale_error or candidate_error
-            if candidate_connectivity is None:
-                admission_error = admission_error or (
-                    "native donor reanalysis produced no owner-local candidate"
+            admission_error = (
+                ale_error
+                or candidate_error
+                or _owner_motion_admission(
+                    previous_connectivity,
+                    candidate_connectivity,
+                    self.dynamics,
+                    successor_dynamics,
+                    ale_result is not None,
                 )
-            else:
-                if not candidate_connectivity.owner_local:
-                    admission_error = admission_error or (
-                        "owner-local source produced a root-geometry candidate"
-                    )
-                if (
-                    candidate_connectivity.epoch != previous_connectivity.epoch + 1
-                    or candidate_connectivity.predecessor_id
-                    != previous_connectivity.connectivity_id
-                ):
-                    admission_error = admission_error or (
-                        "candidate native connectivity does not continue its predecessor"
-                    )
-                if not candidate_connectivity.complete:
-                    admission_error = admission_error or (
-                        "candidate native donor search contains orphan receptors"
-                    )
-            if successor_dynamics is None or not isinstance(
-                successor_dynamics, PreparedUnstructuredFiniteVolumeDynamics
-            ):
-                admission_error = admission_error or (
-                    "successor finite-volume dynamics are missing"
-                )
-            else:
-                target_map = successor_dynamics.coupling.overset
-                if (
-                    target_map is None
-                    or candidate_connectivity is None
-                    or target_map.native_connectivity_id
-                    != candidate_connectivity.connectivity_id
-                    or successor_dynamics.source_id != self.dynamics.source_id
-                    or successor_dynamics.system.system_id
-                    != self.dynamics.system.system_id
-                ):
-                    admission_error = admission_error or (
-                        "successor dynamics are stale or change the accepted source/system"
-                    )
-                if ale_result is not None and successor_dynamics.coupling.motion is None:
-                    admission_error = admission_error or (
-                        "continuous ALE motion requires a successor motion plan"
-                    )
-                if not isinstance(
-                    self.dynamics.discretization,
-                    UnstructuredFiniteVolumeDiscretization,
-                ) or not isinstance(
-                    successor_dynamics.discretization,
-                    UnstructuredFiniteVolumeDiscretization,
-                ):
-                    admission_error = admission_error or (
-                        "owner-local physical rezone requires unstructured cell geometry"
-                    )
+            )
             # A refused motion is a failed event of the current epoch (journaled),
             # not a stale request; motion acceptance is itself collective.
             motion_refused = _synchronize_owner_search_failure(
@@ -4888,11 +5007,7 @@ class PreparedFiniteVolumeRuntime(StrictModule):
                 TopologyEventStatus.FAILED_MISSING_ARTIFACT,
                 "native donor reanalysis produced no candidate",
             )
-        if (
-            candidate_connectivity.epoch != previous_connectivity.epoch + 1
-            or candidate_connectivity.predecessor_id
-            != previous_connectivity.connectivity_id
-        ):
+        if not _continues_overset_epoch(previous_connectivity, candidate_connectivity):
             return fail(
                 TopologyEventStatus.FAILED_STALE_EPOCH,
                 "candidate native connectivity does not continue its predecessor",
@@ -4910,13 +5025,10 @@ class PreparedFiniteVolumeRuntime(StrictModule):
                 TopologyEventStatus.FAILED_MISSING_ARTIFACT,
                 "successor finite-volume dynamics are missing",
             )
-        target_map = successor_dynamics.coupling.overset
-        if (
-            target_map is None
-            or target_map.native_connectivity_id != candidate_connectivity.connectivity_id
-            or successor_dynamics.source_id != self.dynamics.source_id
-            or successor_dynamics.system.system_id != self.dynamics.system.system_id
-        ):
+        target_map = _bound_motion_map(
+            self.dynamics, successor_dynamics, candidate_connectivity
+        )
+        if target_map is None:
             return fail(
                 TopologyEventStatus.FAILED_MISSING_ARTIFACT,
                 "successor dynamics are stale or change the accepted source/system",
@@ -5368,48 +5480,21 @@ class PreparedFiniteVolumeRuntime(StrictModule):
                 entry for entry in candidate_entries if entry.role == "interface-route"
             )
 
-            def state_entry(
-                state: FiniteVolumeRuntimeState,
-                route: CompositionEntry,
-                geometry_layout_id: str,
-                runtime_id: str,
-                /,
-            ) -> CompositionEntry:
-                content = state.content_state
-                revision_id = canonical_fingerprint(
-                    {
-                        "kind": "finite-volume-accepted-state",
-                        "runtime": runtime_id,
-                        "time": float(np.asarray(state.time)).hex(),
-                        "accepted_step": int(np.asarray(state.accepted_step)),
-                        "content": array_tree_fingerprint(content.conservative_content),
-                        "controller": array_tree_fingerprint(state.controller_state),
-                        "integrator": array_tree_fingerprint(state.integrator_state),
-                        "output_cursor": int(np.asarray(state.output_cursor)),
-                    }
-                )
-                return CompositionEntry(
-                    state,
-                    entry_id="finite-volume/state",
-                    role="physical-state",
-                    owner_id="phydrax.solver.PreparedFiniteVolumeRuntime",
-                    structure_id=geometry_layout_id,
-                    revision_id=revision_id,
-                    semantics_id=self.dynamics.system.system_id,
-                    dependencies=(route.binding("revision"),),
-                )
-
-            source_state_entry = state_entry(
+            source_state_entry = _accepted_overset_entry(
                 accepted_state,
                 previous_route,
                 accepted_state.content_state.geometry_layout_id,
                 self.runtime_id,
+                self.dynamics.system.system_id,
+                accepted_step,
             )
-            target_state_entry = state_entry(
+            target_state_entry = _accepted_overset_entry(
                 next_state,
                 candidate_route,
                 transaction.content_state.geometry_layout_id,
                 successor_runtime.runtime_id,
+                self.dynamics.system.system_id,
+                int(np.asarray(next_state.accepted_step)),
             )
             if accepted_composition is None:
                 composition_entries = previous_entries
@@ -5481,22 +5566,8 @@ class PreparedFiniteVolumeRuntime(StrictModule):
                 coverage_error=coverage_error,
                 conservation_defect=conservation_defect,
             )
-        answer = eqx.tree_at(
-            lambda result: result.runtime_state,
-            accepted_result,
-            next_state,
-        )
-        answer = eqx.tree_at(
-            lambda result: result.successor_runtime,
-            answer,
-            successor_runtime,
-            is_leaf=lambda node: node is None,
-        )
-        return eqx.tree_at(
-            lambda result: result.overset_motion_receipt,
-            answer,
-            receipt,
-            is_leaf=lambda node: node is None,
+        return _publish_overset_motion(
+            accepted_result, next_state, successor_runtime, receipt
         )
 
     def commit_remesh(
@@ -5522,10 +5593,7 @@ class PreparedFiniteVolumeRuntime(StrictModule):
         """
         from ..geometry._supermesh import CommonRefinementPolicy
         from ..meshing import CellMeshTransition
-        from ._finite_volume_topology_events import (
-            FiniteVolumeRemeshArtifact,
-            FiniteVolumeTopologyArtifactEvidence,
-        )
+        from ._finite_volume_topology_events import FiniteVolumeRemeshArtifact
 
         if not isinstance(accepted_result, FiniteVolumeAdvanceResult):
             raise TypeError("accepted_result must be FiniteVolumeAdvanceResult.")
@@ -5615,19 +5683,15 @@ class PreparedFiniteVolumeRuntime(StrictModule):
                     }
                 ),
             )
-            scheduler = FiniteVolumeTopologyEventScheduler(
-                accepted_state.topology_journal
-            )
-            scheduler.submit(request, accepted_step, event_time)
-            rejected = scheduler.transact(
-                accepted=True,
-                source_content=accepted_state.content_state,
-                candidate_epoch=current_epoch,
-                candidate_artifacts=current_artifacts,
-                remap=evidence,
-                metrics=evidence,
-                evidence=evidence,
-                status=status,
+            rejected = _record_fv_topology_refusal(
+                accepted_state,
+                request,
+                current_epoch,
+                current_artifacts,
+                accepted_step,
+                event_time,
+                evidence,
+                status,
             )
             answer = eqx.tree_at(
                 lambda result: result.runtime_state,
@@ -5798,7 +5862,6 @@ class PreparedFiniteVolumeRuntime(StrictModule):
             prepare_overset_motion_rebind,
         )
         from ..meshing._overset_exchange import _synchronize_owner_search_failure
-        from ._finite_volume_topology_events import FiniteVolumeTopologyArtifactEvidence
 
         if not isinstance(previous_connectivity, OversetConnectivity) or not isinstance(
             candidate_connectivity, OversetConnectivity
@@ -5858,24 +5921,6 @@ class PreparedFiniteVolumeRuntime(StrictModule):
         accepted_step = int(np.asarray(accepted_state.accepted_step))
         event_time = float(np.asarray(accepted_state.time))
 
-        def with_journal(
-            journal: FiniteVolumeTopologyEventJournal,
-            content: FiniteVolumeConservativeContentState,
-        ) -> FiniteVolumeRuntimeState:
-            return FiniteVolumeRuntimeState(
-                content,
-                journal,
-                accepted_state.step_size,
-                accepted_step=accepted_state.accepted_step,
-                last_status=accepted_state.last_status,
-                controller_state=accepted_state.controller_state,
-                integrator_state=accepted_state.integrator_state,
-                output_cursor=accepted_state.output_cursor,
-                sliding_coupling=accepted_state.sliding_coupling,
-                sliding_shift=accepted_state.sliding_shift,
-                sliding_event_id=accepted_state.sliding_event_id,
-            )
-
         def rollback_result(
             journal: FiniteVolumeTopologyEventJournal,
             content: FiniteVolumeConservativeContentState,
@@ -5884,7 +5929,7 @@ class PreparedFiniteVolumeRuntime(StrictModule):
             /,
         ) -> FiniteVolumeOwnerLocalRepartitionResult:
             return FiniteVolumeOwnerLocalRepartitionResult(
-                with_journal(journal, content),
+                _roll_back_fv_state(accepted_state, journal, content),
                 jnp.asarray(False),
                 jnp.asarray(int(event_status), dtype=jnp.int32),
                 refusal=reason,
@@ -5909,19 +5954,15 @@ class PreparedFiniteVolumeRuntime(StrictModule):
                     }
                 ),
             )
-            scheduler = FiniteVolumeTopologyEventScheduler(
-                accepted_state.topology_journal
-            )
-            scheduler.submit(request, accepted_step, event_time)
-            transaction = scheduler.transact(
-                accepted=True,
-                source_content=source_content,
-                candidate_epoch=current_epoch,
-                candidate_artifacts=current_artifacts,
-                remap=evidence,
-                metrics=evidence,
-                evidence=evidence,
-                status=status,
+            transaction = _record_fv_topology_refusal(
+                accepted_state,
+                request,
+                current_epoch,
+                current_artifacts,
+                accepted_step,
+                event_time,
+                evidence,
+                status,
             )
             return rollback_result(
                 transaction.journal, transaction.content_state, status, reason
@@ -6408,32 +6449,13 @@ class PreparedFiniteVolumeRuntime(StrictModule):
                     "Every non-connectivity Composition entry needs an explicit repartition "
                     f"disposition; unresolved entries: {unknown!r}."
                 )
-            source_state_entry = CompositionEntry(
+            source_state_entry = _accepted_overset_entry(
                 accepted_state,
-                entry_id="finite-volume/state",
-                role="physical-state",
-                owner_id="phydrax.solver.PreparedFiniteVolumeRuntime",
-                structure_id=source_content.geometry_layout_id,
-                revision_id=canonical_fingerprint(
-                    {
-                        "kind": "finite-volume-accepted-state",
-                        "runtime": self.runtime_id,
-                        "time": float(np.asarray(accepted_state.time)).hex(),
-                        "accepted_step": accepted_step,
-                        "content": array_tree_fingerprint(
-                            source_content.conservative_content
-                        ),
-                        "controller": array_tree_fingerprint(
-                            accepted_state.controller_state
-                        ),
-                        "integrator": array_tree_fingerprint(
-                            accepted_state.integrator_state
-                        ),
-                        "output_cursor": int(np.asarray(accepted_state.output_cursor)),
-                    }
-                ),
-                semantics_id=self.dynamics.system.system_id,
-                dependencies=(previous_route.binding("revision"),),
+                previous_route,
+                source_content.geometry_layout_id,
+                self.runtime_id,
+                self.dynamics.system.system_id,
+                accepted_step,
             )
             source_composition = Composition(
                 (
@@ -7087,36 +7109,6 @@ class PreparedFiniteVolumeRuntime(StrictModule):
                 True,
             )
 
-        def target_state_entry(
-            state: FiniteVolumeRuntimeState,
-            route: CompositionEntry,
-            runtime: PreparedFiniteVolumeRuntime,
-            /,
-        ) -> CompositionEntry:
-            content = state.content_state
-            revision_id = canonical_fingerprint(
-                {
-                    "kind": "finite-volume-accepted-state",
-                    "runtime": runtime.runtime_id,
-                    "time": float(np.asarray(state.time)).hex(),
-                    "accepted_step": int(np.asarray(state.accepted_step)),
-                    "content": array_tree_fingerprint(content.conservative_content),
-                    "controller": array_tree_fingerprint(state.controller_state),
-                    "integrator": array_tree_fingerprint(state.integrator_state),
-                    "output_cursor": int(np.asarray(state.output_cursor)),
-                }
-            )
-            return CompositionEntry(
-                state,
-                entry_id="finite-volume/state",
-                role="physical-state",
-                owner_id="phydrax.solver.PreparedFiniteVolumeRuntime",
-                structure_id=content.geometry_layout_id,
-                revision_id=revision_id,
-                semantics_id=target_runtime.dynamics.system.system_id,
-                dependencies=(route.binding("revision"),),
-            )
-
         def remap_dependencies(
             source_entry: CompositionEntry,
             target_entry: CompositionEntry,
@@ -7169,8 +7161,13 @@ class PreparedFiniteVolumeRuntime(StrictModule):
                     sliding_event_id=accepted_state.sliding_event_id,
                 )
                 target_runtime._validate_sliding_state(next_state)
-                target_state = target_state_entry(
-                    next_state, candidate_route, target_runtime
+                target_state = _accepted_overset_entry(
+                    next_state,
+                    candidate_route,
+                    next_state.content_state.geometry_layout_id,
+                    target_runtime.runtime_id,
+                    target_runtime.dynamics.system.system_id,
+                    int(np.asarray(next_state.accepted_step)),
                 )
                 target_entry_map = {
                     entry.entry_id: entry

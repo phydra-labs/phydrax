@@ -1189,6 +1189,8 @@ def _verify_declared_incidence(
     )
     jet = DAEJet(names, ones)
     runtime = (args,) if assembly.input_layout is None else (inputs, args)
+    edges: list[tuple[str, str, int]] = []
+    violations: list[Array] = []
     for equation in assembly.equations:
         declared = {
             (edge.variable_name, edge.derivative_order) for edge in equation.incidence
@@ -1211,14 +1213,19 @@ def _verify_declared_incidence(
                     (jet.derivatives,),
                     (tangent_values,),
                 )[1]
-                if (
-                    np.any(np.asarray(jax.device_get(jnp.abs(action) > 1.0e-12)))
-                    and (variable.name, order) not in declared
-                ):
-                    raise ValueError(
-                        f"Equation {equation.name!r} has an undeclared JVP "
-                        f"incidence on {variable.name!r} derivative {order}."
-                    )
+                if (variable.name, order) not in declared:
+                    edges.append((equation.name, variable.name, order))
+                    violations.append(jnp.any(jnp.abs(action) > 1.0e-12))
+    if violations:
+        detected = jax.device_get(jnp.stack(violations)).tolist()
+        for (equation_name, variable_name, order), violated in zip(
+            edges, detected, strict=True
+        ):
+            if violated:
+                raise ValueError(
+                    f"Equation {equation_name!r} has an undeclared JVP "
+                    f"incidence on {variable_name!r} derivative {order}."
+                )
 
 
 def compile_acausal_dae(

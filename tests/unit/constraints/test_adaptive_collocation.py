@@ -7,6 +7,7 @@ from typing import Any
 
 import jax.numpy as jnp
 import jax.random as jr
+import pytest
 
 import phydrax as phx
 import phydrax.axes as cx
@@ -57,7 +58,7 @@ def _coordinates(population: Any) -> Any:
     return jnp.asarray(field.data).reshape((-1,))
 
 
-def test_adaptive_collocation_scenario_1() -> None:
+def test_periodic_collocation_replaces_a_fixed_size_population() -> None:
     policy = PeriodicCollocation(refresh_every=2, sampler="uniform")
     _domain, term, functions = _interval_term(policy)
     initial = policy.initialize(term, key=jr.key(0))
@@ -66,6 +67,9 @@ def test_adaptive_collocation_scenario_1() -> None:
     assert refreshed.batch.structure == initial.batch.structure
     assert _coordinates(refreshed).shape == _coordinates(initial).shape
     assert not jnp.allclose(_coordinates(refreshed), _coordinates(initial))
+
+
+def test_collocation_policy_accepts_typed_reference_design() -> None:
     policy = R3(
         refresh_every=1,
         sampler=HaltonDesign(scrambled=True),
@@ -83,6 +87,9 @@ def test_adaptive_collocation_scenario_1() -> None:
 
     assert isinstance(policy.sampler, HaltonDesign)
     assert isinstance(refreshed.batch, PointBatch)
+
+
+def test_r3_retains_difficult_points_and_preserves_population_size() -> None:
     policy = R3(refresh_every=1, sampler="uniform")
     _domain, term, functions = _interval_term(policy, num_points=64)
     initial = policy.initialize(term, key=jr.key(4))
@@ -277,3 +284,26 @@ def test_coreset_contracts() -> None:
         > metrics["coreset_coverage_baseline_fill_distance"]
     )
     assert jnp.isfinite(metrics["coreset_selection_mmd"])
+
+
+@pytest.mark.parametrize("scale", [float("nan"), float("inf")], ids=["nan", "infinite"])
+def test_invalid_active_residual_refuses_adaptive_refresh(scale: float) -> None:
+    policy = R3(refresh_every=1, sampler="uniform")
+    _, term, functions = _interval_term(policy, residual_scale=scale)
+    population = policy.initialize(term, key=jr.key(33))
+    with pytest.raises(ValueError, match="Active collocation scores"):
+        policy.refresh(term, functions, population, key=jr.key(34), iter_=1)
+
+
+def test_extreme_finite_scores_retain_relative_support_under_tempering() -> None:
+    from phydrax.sampling.collocation._adaptive import _normalized_importance
+
+    limit = jnp.finfo(jnp.float64).max
+    probabilities, ess, _, _ = _normalized_importance(
+        jnp.asarray([0.0, limit / 2, limit]),
+        exponent=jnp.asarray(limit),
+        uniform_fraction=jnp.asarray(0.0),
+        minimum_ess_fraction=jnp.asarray(0.0),
+        epsilon=jnp.asarray(1.0),
+    )
+    assert jnp.array_equal(probabilities, jnp.asarray([0.0, 0.0, 1.0])) and ess == 1.0

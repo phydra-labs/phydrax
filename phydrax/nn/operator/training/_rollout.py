@@ -194,9 +194,9 @@ def _validate_rollout_route(
         raise ValueError(
             "Rollout prediction_name is not port-bound to the routed task field."
         )
-    assert field.query_name is not None
+    query_name, output = field._target_binding()
     source = batch.function_input(route.source_name)
-    query = batch.query(field.query_name)
+    query = batch.query(query_name)
     if (
         source.support_id != query.support_id or source.sample_shape != query.sample_shape
     ) and route.transfer is None:
@@ -205,8 +205,7 @@ def _validate_rollout_route(
         )
     if source.values is None:
         raise ValueError("Operator rollout state source has no values.")
-    assert field.output_spec is not None
-    expected = batch.case_shape + source.sample_shape + field.output_spec.channel_shape
+    expected = batch.case_shape + source.sample_shape + output.channel_shape
     if tuple(source.values.shape) != expected:
         raise ValueError("Operator rollout source values do not match the target spec.")
 
@@ -237,10 +236,12 @@ def _feedback_physical_batch(
     inputs = dict(batch.inputs)
     source = batch.function_input(route.source_name)
     values = prediction.field(route.task_field).values
-    assert source.values is not None
+    current = source.values
+    if current is None:
+        raise ValueError("Operator rollout state source has no values.")
     if route.transfer is not None:
         values = route.transfer(values, prediction.field(route.task_field), source)
-    values = jnp.asarray(values).astype(source.values.dtype)
+    values = jnp.asarray(values).astype(current.dtype)
     inputs[route.source_name] = function_samples_with_values(source, values)
     return OperatorBatch(
         inputs=inputs,
@@ -536,8 +537,9 @@ def infer_operator_rollout_routes(
     for prediction, field in _operator_output_routes(task, output_ports, port_binding):
         if not field.is_source or not field.is_target or field.is_classification:
             continue
-        assert field.source_name is not None
-        routes.append(OperatorRolloutRoute(field.source_name, prediction, field.name))
+        routes.append(
+            OperatorRolloutRoute(field._source_binding(), prediction, field.name)
+        )
     if not routes or len({route.source_name for route in routes}) != len(routes):
         raise ValueError("Operator rollout semantics are absent or ambiguous.")
     for route in routes:

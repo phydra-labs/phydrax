@@ -104,7 +104,7 @@ def _cubic(points: Any) -> Any:
     return value
 
 
-def test_fem_high_order_simplex_topology_scenario_1() -> None:
+def test_simplex_topology_orients_shared_entities_across_random_cells() -> None:
     for cell_kind in ("triangle", "tetrahedron"):
         for order in (3, 4):
             for seed in (0, 1):
@@ -122,6 +122,9 @@ def test_fem_high_order_simplex_topology_scenario_1() -> None:
                 # Distinct global DOFs are distinct physical nodes (no collapsed routes).
                 rounded = np.round(global_points, decimals=9)
                 assert np.unique(rounded, axis=0).shape[0] == global_points.shape[0]
+
+
+def test_p3_interpolation_of_cubic_is_exact_and_continuous() -> None:
     for cell_kind in ("triangle", "tetrahedron"):
         mesh = _randomly_oriented_mesh(cell_kind, 3)
         element = phx.discretization.lagrange_element(cell_kind, 3)

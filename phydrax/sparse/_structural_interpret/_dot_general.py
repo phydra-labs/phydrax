@@ -92,7 +92,7 @@ def _prop_dot_general(
         contract_coords = (
             np.indices(contract_sizes).reshape(len(contract_sizes), -1)
             if contract_sizes
-            else np.empty((0, 1), dtype=int)
+            else np.empty((0, 1), dtype=np.intp)
         )
         result: IndexSet = _empty_index_set()
         for position in range(contract_coords.shape[1]):
@@ -144,7 +144,7 @@ def _prop_dot_general(
     contract_coords = (
         np.indices(contract_sizes).reshape(len(contract_sizes), -1)
         if contract_sizes
-        else np.empty((0, 1), dtype=int)
+        else np.empty((0, 1), dtype=np.intp)
     )
 
     out_indices: list[IndexSet] = _empty_index_sets(out_size)

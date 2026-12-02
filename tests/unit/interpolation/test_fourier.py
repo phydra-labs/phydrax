@@ -17,7 +17,7 @@ from phydrax._spectral._nonuniform_fourier import (
 )
 
 
-def test_fourier_scenario_1() -> None:
+def test_uniform_fourier_interpolation_preserves_resampled_fields() -> None:
     count = 9
     origin = 2.5
     period = 3.0
@@ -160,6 +160,9 @@ def test_fourier_scenario_1() -> None:
         assert chunked.values.shape == direct.values.shape
         assert jnp.array_equal(chunked.support, direct.support)
         assert jnp.allclose(chunked.values, direct.values, rtol=2e-8, atol=2e-8)
+
+
+def test_nonuniform_fourier_plan_evaluates_at_scattered_coordinates() -> None:
     points = jnp.zeros((0, 2))
     coefficients = jnp.ones((3, 4), dtype=jnp.complex64)
     type2 = PreparedNonuniformFourier(

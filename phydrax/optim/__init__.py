@@ -247,6 +247,7 @@ from ._nls_planner import (
     plan_least_squares_route,
     prepare_schur_plan,
     SchurComplementPlan,
+    SchurSolveResult,
     solve_schur_system,
 )
 from ._nonlinear_constraints import AugmentedLagrangian, FilterGlobalization, SQP
@@ -995,6 +996,7 @@ __all__ = [
     "LeastSquaresRoutePlan",
     "LeastSquaresRoutePolicy",
     "SchurComplementPlan",
+    "SchurSolveResult",
     "plan_least_squares_route",
     "prepare_schur_plan",
     "solve_schur_system",

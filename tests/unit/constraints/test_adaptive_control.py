@@ -57,12 +57,15 @@ def _x(population: Any) -> Any:
     return population.current.batch.points["x"].data
 
 
-def test_adaptive_control_scenario_1() -> None:
+def test_policy_support_tiers_cover_retained_methods() -> None:
     assert collocation_policy_support(None).tier == "stable"
     assert collocation_policy_support(PeriodicCollocation()).tier == "stable"
     assert collocation_policy_support(R3()).tier == "stable"
     assert collocation_policy_support(RARD()).tier == "conditional"
     assert collocation_policy_support("hierarchical_axes").tier == "conditional"
+
+
+def test_controlled_population_uses_a_fixed_independent_monitor() -> None:
     domain, constraint, policy = _controlled_interval()
     population = policy.initialize(constraint, key=jr.key(1))
     assert isinstance(population, ControlledCollocationPopulation)
@@ -84,6 +87,9 @@ def test_adaptive_control_scenario_1() -> None:
     assert int(refreshed.monitor_evaluations) == 16
     assert int(refreshed.candidate_evaluations) == 16
     assert bool(refreshed.proposal_pending)
+
+
+def test_controlled_coreset_policy_preserves_selection_metrics_through_anchors() -> None:
     domain = Interval1d(0.0, 1.0)
     structure = SampleLayout((("x",),))
     policy = controlled_collocation(
@@ -119,6 +125,9 @@ def test_adaptive_control_scenario_1() -> None:
     assert jnp.array_equal(_x(refreshed)[:4], anchors)
     assert int(metrics["coreset_candidate_count"]) == 48
     assert jnp.isfinite(metrics["coreset_selection_mmd"])
+
+
+def test_validation_guard_rolls_back_a_regressing_population() -> None:
     domain, constraint, policy = _controlled_interval(
         guard=RefreshGuard(
             max_relative_regression=0.0,
@@ -151,7 +160,7 @@ def test_adaptive_control_scenario_1() -> None:
     assert bool(policy.should_refresh(rejected, 9))
 
 
-def test_adaptive_control_scenario_2() -> None:
+def test_terminal_settlement_rolls_back_without_admitting_another_proposal() -> None:
     domain, constraint, policy = _controlled_interval()
     initial = policy.initialize(constraint, key=jr.key(15))
     baseline_x = _x(initial)
@@ -174,6 +183,9 @@ def test_adaptive_control_scenario_2() -> None:
     assert int(settled.refresh_attempt_count) == 1
     assert int(settled.refresh_reject_count) == 1
     assert not bool(settled.proposal_pending)
+
+
+def test_coverage_anchors_survive_population_proposals() -> None:
     domain, constraint, policy = _controlled_interval(anchors=0.25)
     initial = policy.initialize(constraint, key=jr.key(6))
     anchors = _x(initial)[:4]
@@ -187,6 +199,9 @@ def test_adaptive_control_scenario_2() -> None:
 
     assert jnp.array_equal(_x(refreshed)[:4], anchors)
     assert float(policy.data_metrics(refreshed)["control_anchor_fraction"]) == 0.25
+
+
+def test_budget_prevents_refresh_before_overspending_candidate_scores() -> None:
     _domain, constraint, policy = _controlled_interval(
         budget=AdaptationBudget(max_candidate_evaluations=15)
     )
@@ -195,7 +210,7 @@ def test_adaptive_control_scenario_2() -> None:
     assert not bool(policy.should_refresh(population, 1))
 
 
-def test_adaptive_control_scenario_3() -> None:
+def test_exhausted_candidate_budget_still_validates_the_last_proposal() -> None:
     domain, constraint, policy = _controlled_interval(
         budget=AdaptationBudget(max_candidate_evaluations=16)
     )
@@ -225,6 +240,9 @@ def test_adaptive_control_scenario_3() -> None:
     assert int(settled.refresh_attempt_count) == 1
     assert int(settled.candidate_evaluations) == 16
     assert int(settled.monitor_evaluations) == 32
+
+
+def test_monitor_budget_reserves_validation_for_every_proposal() -> None:
     domain, constraint, policy = _controlled_interval(
         budget=AdaptationBudget(max_monitor_evaluations=32)
     )

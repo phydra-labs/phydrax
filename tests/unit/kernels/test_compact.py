@@ -26,7 +26,7 @@ def _assert_psd(matrix: Any, tolerance: Any = 1e-9) -> None:
     assert np.min(np.linalg.eigvalsh(np.asarray(matrix))) >= -tolerance
 
 
-def test_compact_scenario_1() -> None:
+def test_sphere_circle_levels_match_fourier_chebyshev_closed_form() -> None:
     points = jnp.asarray([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]])
     time = 0.3
     kernel = phx.kernels.SphereSpectralKernel(
@@ -45,6 +45,9 @@ def test_compact_scenario_1() -> None:
     assert jnp.allclose(kernel.matrix(points, points), expected)
     assert kernel.spectrum.mode_count == 5
     _assert_psd(kernel.matrix(points, points))
+
+
+def test_sphere_two_levels_match_legendre_addition_theorem() -> None:
     points = jnp.eye(3)
     time = 0.2
     kernel = phx.kernels.SphereSpectralKernel(
@@ -62,6 +65,9 @@ def test_compact_scenario_1() -> None:
 
     assert jnp.allclose(kernel.matrix(points, points), expected)
     assert kernel.spectrum.mode_count == 9
+
+
+def test_sphere_level_multiplicities_preserve_large_integer_exactness() -> None:
     spectrum = phx.metrix.SphereLaplacianLevels(16, 64)
     expected = math.comb(80, 16) - math.comb(78, 16)
 
@@ -69,6 +75,9 @@ def test_compact_scenario_1() -> None:
     assert isinstance(spectrum.multiplicities, tuple)
     assert spectrum.multiplicities[-1] == expected
     assert spectrum.mode_count == sum(spectrum.multiplicities)
+
+
+def test_sphere_kernel_binds_spherical_discretization_radius_and_bandlimit() -> None:
     space = phx.discretization.SphericalSpectralPlan(4).prepare(radius=2.0)
     kernel = phx.kernels.SphereSpectralKernel.from_discretization(
         space,
@@ -85,6 +94,9 @@ def test_compact_scenario_1() -> None:
     _assert_psd(matrix)
     with pytest.raises(eqx.EquinoxRuntimeError, match="declared round sphere"):
         kernel.matrix(points / 2.0, points)
+
+
+def test_tolerance_near_sphere_points_are_canonicalized_before_expansion() -> None:
     squared_radii = jnp.asarray([0.9995, 1.0, 1.0005])
     points = jnp.sqrt(squared_radii)[:, None] * jnp.asarray([[1.0, 0.0, 0.0]])
     kernel = phx.kernels.SphereSpectralKernel(
@@ -100,6 +112,9 @@ def test_compact_scenario_1() -> None:
     _assert_psd(matrix)
     with pytest.raises(ValueError, match="one sphere point"):
         kernel.pairwise(points[:2], points[0])
+
+
+def test_special_orthogonal_character_kernel_is_biinvariant_and_psd() -> None:
     points = jnp.stack([_rotation(0.0), _rotation(0.4), _rotation(-0.8)])
     left = _rotation(0.3)
     right = _rotation(-0.2)
@@ -114,6 +129,9 @@ def test_compact_scenario_1() -> None:
     assert jnp.allclose(matrix, kernel.matrix(transformed, transformed))
     assert jnp.allclose(jnp.diag(matrix), 1.0)
     _assert_psd(matrix)
+
+
+def test_special_unitary_character_kernel_is_biinvariant_real_and_psd() -> None:
     angles = jnp.asarray([0.0, 0.3, -0.7])
     points = jax.vmap(
         lambda angle: jnp.diag(jnp.asarray([jnp.exp(1j * angle), jnp.exp(-1j * angle)]))
@@ -164,7 +182,9 @@ def test_sphere_kernel_is_rotation_invariant_unit_diagonal_and_differentiable() 
         kernel.matrix(jnp.asarray([[2.0, 0.0, 0.0]]), points)
 
 
-def test_compact_scenario_2() -> None:
+def test_homogeneous_diagonal_tracks_tolerance_near_input_and_pairwise_is_scalar() -> (
+    None
+):
     point = jnp.sqrt(1.0005) * jnp.eye(2)
     kernel = phx.kernels.SpecialOrthogonalCharacterKernel(
         2,
@@ -177,6 +197,11 @@ def test_compact_scenario_2() -> None:
     assert not kernel.is_unit_diagonal
     with pytest.raises(ValueError, match="one homogeneous-space point"):
         kernel.pairwise(jnp.stack((jnp.eye(2), point)), point)
+
+
+def test_stiefel_kernel_is_left_invariant_and_grassmann_kernel_is_quotient_invariant() -> (
+    None
+):
     first = jnp.eye(3)[:, :2]
     second = jnp.asarray([[1.0, 0.0], [0.0, 0.0], [0.0, 1.0]])
     frames = jnp.stack((first, second))
@@ -199,6 +224,9 @@ def test_compact_scenario_2() -> None:
     _assert_psd(grassmann_matrix)
     assert jnp.allclose(jnp.diag(stiefel_matrix), 1.0)
     assert jnp.allclose(jnp.diag(grassmann_matrix), 1.0)
+
+
+def test_real_compact_kernel_families_reject_complex_coordinates() -> None:
     sphere = phx.kernels.SphereSpectralKernel(
         1,
         2,

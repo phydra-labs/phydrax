@@ -33,7 +33,7 @@ def _bands(statistics: Any = "boltzmann") -> Any:
     )
 
 
-def test_semiconductor_thermal_scenario_1() -> None:
+def test_lattice_capacity_is_energy_derivative_and_has_invertible_datum() -> None:
     law = ConstantLatticeHeatCapacity(
         2e6,
         reference_temperature=300.0,
@@ -54,6 +54,9 @@ def test_semiconductor_thermal_scenario_1() -> None:
     np.testing.assert_allclose(
         volume * (law.internal_energy(450.0) - law.internal_energy(350.0)), 6e-10
     )
+
+
+def test_thermal_boundary_is_passive_and_exactly_closes_reservoir_power() -> None:
     conductor = ThermalConductance(
         0.04,
         # ty: ignore[invalid-argument-type]
@@ -68,6 +71,9 @@ def test_semiconductor_thermal_scenario_1() -> None:
     )
     assert np.all(result.entropy_production >= 0)
     np.testing.assert_allclose(result.entropy_production[-1], 0.02)
+
+
+def test_degenerate_carrier_relaxation_uses_shared_energy_and_cancels_heat() -> None:
     bands = _bands("fermi-dirac")
     law = CarrierEnergyRelaxation(
         bands,

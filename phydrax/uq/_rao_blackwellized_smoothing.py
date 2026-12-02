@@ -5,22 +5,36 @@
 from __future__ import annotations
 
 from math import prod
+from typing import NamedTuple
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import numpy as np
 from jax import Array
 
 from .._strict import StrictModule
-from ..stochastic._state_space import state_space_key
+from ..linalg._dense_svd import economy_svd
+from ..stochastic._state_space import _state_space_case_key, StateSpaceStepContext
 from ..typing import PRNGKey
-from ._covariance import _solve_covariance_system
+from ._backward_gaussian import (
+    append_rows,
+    assimilate_rows,
+    GaussianRows,
+    observation_rows,
+    predicted_root,
+    pullback_message,
+    SquareRootState,
+)
+from ._gaussian_factor import (
+    compress_gaussian_factor,
+    gaussian_factor_from_covariance,
+    GaussianFactor,
+)
 from ._particle import normalize_log_weights
 from ._rao_blackwellized import (
-    _condition_linear_state,
     RaoBlackwellizedFilterResult,
+    RaoBlackwellizedStateSpaceModel,
 )
 
 
@@ -87,6 +101,245 @@ def _sample_shape(value: tuple[int, ...], /) -> tuple[tuple[int, ...], int]:
     return shape, prod(shape) if shape else 1
 
 
+class _Bank(NamedTuple):
+    modes: Array
+    means: Array
+    covariances: Array
+    weights: Array
+
+
+class _History(NamedTuple):
+    initial: _Bank
+    steps: _Bank
+    initial_time: Array
+    times: Array
+    active: Array
+    valid: Array
+    values: Array
+    masks: Array
+
+
+def _case_history(result: RaoBlackwellizedFilterResult, case: Array) -> _History:
+    def aligned(data: Array) -> Array:
+        return data.reshape(
+            (len(result.case_ids),) + data.shape[len(result.case_shape) :]
+        )[case]
+
+    return _History(
+        _Bank(
+            *(
+                aligned(v)
+                for v in (
+                    result.initial_nonlinear_particles,
+                    result.initial_linear_means,
+                    result.initial_linear_covariances,
+                    result.initial_log_weights,
+                )
+            )
+        ),
+        _Bank(
+            *(
+                aligned(v)
+                for v in (
+                    result.nonlinear_particles,
+                    result.linear_means,
+                    result.linear_covariances,
+                    result.log_weights,
+                )
+            )
+        ),
+        aligned(result.problem.initial_time),
+        aligned(result.times),
+        aligned(result.step_valid),
+        aligned(result.valid),
+        aligned(result.problem.observations.values),
+        aligned(result.problem.observations.observation_mask),
+    )
+
+
+def _dynamics(
+    model: RaoBlackwellizedStateSpaceModel,
+    previous: Array,
+    selected: Array,
+    start: Array,
+    end: Array,
+    context: StateSpaceStepContext,
+) -> tuple[Array, Array, Array, Array]:
+    d = prod(model.linear_state_shape)
+
+    def transition() -> tuple[Array, Array, Array, Array]:
+        matrix, offset, noise = model.linear_transition_parameters(
+            previous, selected, start, end, context
+        )
+        root = gaussian_factor_from_covariance(noise)
+        return matrix, offset, root.factor, root.valid
+
+    def identity() -> tuple[Array, Array, Array, Array]:
+        return (
+            jnp.eye(d, dtype=jnp.float64),
+            jnp.zeros(d, dtype=jnp.float64),
+            jnp.zeros((d, d), dtype=jnp.float64),
+            jnp.asarray(True),
+        )
+
+    return jax.lax.cond(start == end, identity, transition)
+
+
+def _backward_weights(
+    model: RaoBlackwellizedStateSpaceModel,
+    bank: _Bank,
+    selected: Array,
+    start: Array,
+    end: Array,
+    context: StateSpaceStepContext,
+    rows: GaussianRows,
+) -> tuple[Array, Array]:
+    def score(particle: _Bank) -> Array:
+        mode, mean, covariance, weight = particle
+        nonlinear_density = jax.lax.cond(
+            start == end,
+            lambda: jnp.where(jnp.all(selected == mode), 0.0, -jnp.inf),
+            lambda: (
+                model.nonlinear_transition.log_prob(selected, mode, start, end, context)
+                .reshape(())
+                .astype(mean.dtype)
+            ),
+        )
+        matrix, offset, noise, admitted = _dynamics(
+            model, mode, selected, start, end, context
+        )
+        updated, _ = assimilate_rows(
+            predicted_root(mean, covariance, matrix, offset, noise), rows
+        )
+        return jnp.where(
+            admitted & updated.valid,
+            weight + nonlinear_density + updated.log_density,
+            -jnp.inf,
+        )
+
+    weights, _, valid = normalize_log_weights(jax.lax.map(score, bank))
+    return weights, valid
+
+
+def _case_path(
+    result: RaoBlackwellizedFilterResult,
+    case: Array,
+    member: Array,
+    draw_base: Array,
+    initial_base: Array,
+) -> tuple[Array, Array, Array, Array]:
+    history = _case_history(result, case)
+    model = result.problem.model
+    terminal = jnp.sum(history.active.astype(jnp.int32), dtype=jnp.int32) - 1
+    weights, _, valid = normalize_log_weights(history.steps.weights[terminal])
+
+    def sample(base: Array, step: Array, probabilities: Array) -> Array:
+        key = jr.fold_in(
+            jr.fold_in(base, step.astype(jnp.uint32)), member.astype(jnp.uint32)
+        )
+        return jr.categorical(key, probabilities).astype(jnp.int32)
+
+    index = sample(draw_base, terminal, weights)
+    d = prod(model.linear_state_shape)
+    neutral = GaussianRows(
+        jnp.zeros((d, d), dtype=jnp.float64),
+        jnp.zeros(d, dtype=jnp.float64),
+        jnp.ones(d, dtype=jnp.float64),
+    )
+    type Carry = tuple[Array, GaussianRows, Array]
+
+    def step(carry: Carry, k: Array) -> tuple[Carry, Array]:
+        selected_index, suffix, live = carry
+
+        def choose() -> Carry:
+            selected = history.steps.modes[k, selected_index]
+            previous = jax.lax.cond(
+                k == 0,
+                lambda: history.initial,
+                lambda: _Bank(*(v[k - 1] for v in history.steps)),
+            )
+            start = jnp.where(k == 0, history.initial_time, history.times[k - 1])
+            end = history.times[k]
+            context = result.problem.step_context(case, k)
+            observation, observed = observation_rows(
+                *model.observation_parameters(selected, end, context),
+                history.values[k],
+                history.masks[k],
+            )
+            rows = append_rows(observation, suffix)
+            scores, supported = _backward_weights(
+                model, previous, selected, start, end, context, rows
+            )
+            chosen = sample(
+                jax.lax.select(k == 0, initial_base, draw_base),
+                jnp.maximum(k - 1, 0),
+                scores,
+            )
+
+            def propagate() -> tuple[GaussianRows, Array]:
+                matrix, offset, noise, admitted = _dynamics(
+                    model, previous.modes[chosen], selected, start, end, context
+                )
+                reduced, ok = pullback_message(rows, matrix, offset, noise)
+                return reduced, ok & admitted
+
+            reduced, ok = jax.lax.cond(
+                k > 0, propagate, lambda: (suffix, jnp.asarray(True))
+            )
+            return chosen, reduced, live & supported & observed & ok & context.input_valid
+
+        return jax.lax.cond(history.active[k] & live, choose, lambda: carry), jnp.where(
+            history.active[k], selected_index, -1
+        )
+
+    live = valid & jnp.all(history.valid | ~history.active)
+    (first, _, ok), indices = jax.lax.scan(
+        step,
+        (index, neutral, live),
+        jnp.arange(history.times.size, dtype=jnp.int32),
+        reverse=True,
+    )
+    path = history.steps.modes[
+        jnp.arange(history.times.size), jnp.maximum(indices, 0)
+    ].astype(jnp.float64)
+    mask = (history.active & ok).reshape(
+        (history.times.size,) + (1,) * len(model.nonlinear_state_shape)
+    )
+    return (
+        jnp.where(mask, path, jnp.nan),
+        jnp.where(ok, history.initial.modes[first].astype(jnp.float64), jnp.nan),
+        jnp.where(ok, jnp.concatenate((first[None], indices)), -1),
+        ok,
+    )
+
+
+@eqx.filter_jit
+def _draw_paths(
+    result: RaoBlackwellizedFilterResult, key: PRNGKey, count: int
+) -> tuple[Array, Array, Array, Array]:
+    bases = jnp.stack(
+        [
+            _state_space_case_key(key, "rao-blackwellized-backward-simulation", name)
+            for name in result.case_ids
+        ]
+    )
+    initial = jnp.stack(
+        [
+            _state_space_case_key(
+                key, "rao-blackwellized-backward-simulation-initial", name
+            )
+            for name in result.case_ids
+        ]
+    )
+    n = len(result.case_ids)
+
+    def draw(lane: Array) -> tuple[Array, Array, Array, Array]:
+        case = lane % n
+        return _case_path(result, case, lane // n, bases[case], initial[case])
+
+    return jax.lax.map(draw, jnp.arange(count * n, dtype=jnp.int32))
+
+
 def rao_blackwellized_backward_simulation(
     key: PRNGKey,
     result: RaoBlackwellizedFilterResult,
@@ -103,159 +356,13 @@ def rao_blackwellized_backward_simulation(
             "Rao-Blackwellized backward simulation requires a normalized nonlinear transition density."
         )
     samples, sample_count = _sample_shape(sample_shape)
-    case_shape = result.case_shape
-    case_count = prod(case_shape) if case_shape else 1
+    paths, initial, indices, valid = _draw_paths(result, key, sample_count)
+    prefix = samples + result.case_shape
     num_steps = result.step_valid.shape[-1]
-    count = result.num_particles
-    nonlinear_shape = result.nonlinear_state_shape
-    nonlinear_size = prod(nonlinear_shape) if nonlinear_shape else 1
-    particles = result.nonlinear_particles.reshape(
-        (case_count, num_steps, count, nonlinear_size)
-    )
-    log_weights = result.log_weights.reshape((case_count, num_steps, count))
-    initial_particles = result.initial_nonlinear_particles.reshape(
-        (case_count, count, nonlinear_size)
-    )
-    initial_weights = result.initial_log_weights.reshape((case_count, count))
-    times = result.times.reshape((case_count, num_steps))
-    initial_times = result.problem.initial_time.reshape((case_count,))
-    active = result.step_valid.reshape((case_count, num_steps))
-    filter_valid = result.valid.reshape((case_count, num_steps))
-    paths = np.full((sample_count, case_count, num_steps, nonlinear_size), np.nan)
-    initial_states = np.full((sample_count, case_count, nonlinear_size), np.nan)
-    indices = np.full((sample_count, case_count, num_steps + 1), -1, dtype=np.int32)
-    valid = np.zeros((sample_count, case_count), dtype=np.bool_)
-    members = jnp.arange(sample_count, dtype=jnp.uint32)
-    steps = jnp.arange(num_steps, dtype=jnp.uint32)
-    for case_index, case_id in enumerate(result.case_ids):
-        active_count = int(np.sum(np.asarray(jax.device_get(active[case_index]))))
-        if active_count == 0 or not bool(
-            jnp.all(filter_valid[case_index, :active_count])
-        ):
-            continue
-        terminal = active_count - 1
-        terminal_weights, _, terminal_valid = normalize_log_weights(
-            log_weights[case_index, terminal]
-        )
-        if not bool(terminal_valid):
-            continue
-        terminal_keys = jax.vmap(
-            lambda member: state_space_key(
-                key,
-                "rao-blackwellized-backward-simulation",
-                case_id,
-                terminal,
-                member=member,
-            )
-        )(members)
-        draw_keys = jax.vmap(
-            lambda member: jax.vmap(
-                lambda step: state_space_key(
-                    key,
-                    "rao-blackwellized-backward-simulation",
-                    case_id,
-                    step,
-                    member=member,
-                )
-            )(steps)
-        )(members)
-        initial_keys = jax.vmap(
-            lambda member: state_space_key(
-                key,
-                "rao-blackwellized-backward-simulation-initial",
-                case_id,
-                0,
-                member=member,
-            )
-        )(members)
-        case_particles = particles[case_index]
-        case_log_weights = log_weights[case_index]
-        case_initial_particles = initial_particles[case_index]
-        case_initial_weights = initial_weights[case_index]
-        case_times = times[case_index]
-        case_initial_time = initial_times[case_index]
-
-        def draw_path(
-            terminal_key: Array, path_keys: Array, initial_key: Array
-        ) -> tuple[Array, Array, Array, Array]:
-            particle_index = jr.categorical(terminal_key, terminal_weights).astype(
-                jnp.int32
-            )
-            path = jnp.full((num_steps, nonlinear_size), jnp.nan, dtype=jnp.float64)
-            path = path.at[terminal].set(case_particles[terminal, particle_index])
-            path_indices = jnp.full((num_steps + 1,), -1, dtype=jnp.int32)
-            path_indices = path_indices.at[terminal + 1].set(particle_index)
-            path_is_valid = jnp.asarray(True)
-            for step in range(terminal - 1, -1, -1):
-                next_state = path[step + 1]
-                context = result.problem.step_context(case_index, step + 1)
-                density = jax.vmap(
-                    lambda previous_particle: transition.log_prob(
-                        next_state.reshape(nonlinear_shape),
-                        previous_particle.reshape(nonlinear_shape),
-                        case_times[step],
-                        case_times[step + 1],
-                        context,
-                    ).reshape(())
-                )(case_particles[step])
-                backward_weights, _, weights_valid = normalize_log_weights(
-                    case_log_weights[step] + density
-                )
-                particle_index = jr.categorical(path_keys[step], backward_weights).astype(
-                    jnp.int32
-                )
-                path = path.at[step].set(case_particles[step, particle_index])
-                path_indices = path_indices.at[step + 1].set(particle_index)
-                path_is_valid = path_is_valid & weights_valid
-            first_state = path[0]
-            initial_context = result.problem.step_context(case_index, 0)
-            initial_density = jax.vmap(
-                lambda initial_particle: transition.log_prob(
-                    first_state.reshape(nonlinear_shape),
-                    initial_particle.reshape(nonlinear_shape),
-                    case_initial_time,
-                    case_times[0],
-                    initial_context,
-                ).reshape(())
-            )(case_initial_particles)
-            backward_initial, _, initial_valid = normalize_log_weights(
-                case_initial_weights + initial_density
-            )
-            initial_index = jr.categorical(initial_key, backward_initial).astype(
-                jnp.int32
-            )
-            path_indices = path_indices.at[0].set(initial_index)
-            initial_state = case_initial_particles[initial_index]
-            path_is_valid = path_is_valid & initial_valid
-            return (
-                jnp.where(path_is_valid, path, jnp.nan),
-                jnp.where(path_is_valid, initial_state, jnp.nan),
-                jnp.where(path_is_valid, path_indices, -1),
-                path_is_valid,
-            )
-
-        case_paths, case_initial_states, case_indices, case_valid = jax.jit(
-            jax.vmap(draw_path)
-        )(terminal_keys, draw_keys, initial_keys)
-        paths[:, case_index] = np.asarray(case_paths)
-        initial_states[:, case_index] = np.asarray(case_initial_states)
-        indices[:, case_index] = np.asarray(case_indices)
-        valid[:, case_index] = np.asarray(case_valid)
-    output_paths = jnp.asarray(paths).reshape(
-        samples + case_shape + (num_steps,) + nonlinear_shape
-    )
-    output_initial = jnp.asarray(initial_states).reshape(
-        samples + case_shape + nonlinear_shape
-    )
-    output_indices = jax.lax.stop_gradient(
-        jnp.asarray(indices).reshape(samples + case_shape + (num_steps + 1,))
-    )
-    output_valid = jnp.asarray(valid).reshape(samples + case_shape)
-    if not samples:
-        output_paths = output_paths.reshape(case_shape + (num_steps,) + nonlinear_shape)
-        output_initial = output_initial.reshape(case_shape + nonlinear_shape)
-        output_indices = output_indices.reshape(case_shape + (num_steps + 1,))
-        output_valid = output_valid.reshape(case_shape)
+    output_paths = paths.reshape(prefix + (num_steps,) + result.nonlinear_state_shape)
+    output_initial = initial.reshape(prefix + result.nonlinear_state_shape)
+    output_indices = jax.lax.stop_gradient(indices.reshape(prefix + (num_steps + 1,)))
+    output_valid = valid.reshape(prefix)
     problem = result.problem
     return RaoBlackwellizedBackwardSimulationResult(
         initial_nonlinear_states=output_initial,
@@ -289,6 +396,151 @@ def sample_rao_blackwellized_backward_paths(
     ).nonlinear_paths
 
 
+class _FilterStep(NamedTuple):
+    forecast: Array
+    mean: Array
+    covariance: Array
+    gain: Array
+    conditional_covariance: Array
+    valid: Array
+
+
+def _case_moments(
+    result: RaoBlackwellizedFilterResult, case: Array, indices: Array, valid: Array
+) -> tuple[Array, Array, Array, Array, Array, Array]:
+    history = _case_history(result, case)
+    model = result.problem.model
+    n = history.times.size
+    d = prod(model.linear_state_shape)
+    initial = jnp.maximum(indices[0], 0)
+    root = gaussian_factor_from_covariance(history.initial.covariances[initial])
+    type FilterCarry = tuple[Array, Array, Array, Array]
+
+    def forward(carry: FilterCarry, step: Array) -> tuple[FilterCarry, _FilterStep]:
+        mode, mean, factor, time = carry
+        covariance = factor @ factor.T
+
+        def advance() -> tuple[FilterCarry, _FilterStep]:
+            selected = history.steps.modes[step, jnp.maximum(indices[step + 1], 0)]
+            end = history.times[step]
+            context = result.problem.step_context(case, step)
+            matrix, offset, noise, admitted = _dynamics(
+                model, mode, selected, time, end, context
+            )
+            rows, observed = observation_rows(
+                *model.observation_parameters(selected, end, context),
+                history.values[step],
+                history.masks[step],
+            )
+            forecast = matrix @ mean + offset
+            forecast_root = jnp.concatenate((matrix @ factor, noise), axis=1)
+            joint_prev = jnp.concatenate((factor, jnp.zeros_like(noise)), axis=1)
+            left, singular, right = economy_svd(forecast_root)
+            active = singular > (
+                jnp.finfo(singular.dtype).eps * max(forecast_root.shape) * singular[0]
+            )
+            gain = (
+                (joint_prev @ right.T)
+                * jnp.where(active, 1.0 / jnp.where(active, singular, 1.0), 0.0)
+            ) @ left.T
+            conditional_root = joint_prev - gain @ forecast_root
+            prior = SquareRootState(
+                forecast, forecast_root, jnp.zeros((), mean.dtype), admitted & observed
+            )
+            updated, _ = assimilate_rows(prior, rows)
+            compressed = compress_gaussian_factor(GaussianFactor(updated.factor))
+            ok = updated.valid & compressed.valid & jnp.all(jnp.isfinite(gain))
+            return (selected, updated.mean, compressed.factor, end), _FilterStep(
+                forecast,
+                updated.mean,
+                compressed.covariance,
+                gain,
+                conditional_root @ conditional_root.T,
+                ok,
+            )
+
+        def inactive() -> tuple[FilterCarry, _FilterStep]:
+            return carry, _FilterStep(
+                mean,
+                mean,
+                covariance,
+                jnp.zeros_like(covariance),
+                covariance,
+                jnp.asarray(True),
+            )
+
+        return jax.lax.cond(history.active[step] & valid, advance, inactive)
+
+    _, records = jax.lax.scan(
+        forward,
+        (
+            history.initial.modes[initial],
+            history.initial.means[initial].ravel(),
+            root.factor,
+            history.initial_time,
+        ),
+        jnp.arange(n, dtype=jnp.int32),
+    )
+
+    def reverse(
+        carry: tuple[Array, Array], k: Array
+    ) -> tuple[tuple[Array, Array], tuple[Array, Array, Array]]:
+        next_mean, next_cov = carry
+        connected = (k + 1 < n) & history.active[jnp.minimum(k + 1, n - 1)]
+        next_k = jnp.minimum(k + 1, n - 1)
+        gain = records.gain[next_k]
+        mean = jnp.where(
+            connected,
+            records.mean[k] + gain @ (next_mean - records.forecast[next_k]),
+            records.mean[k],
+        )
+        cov = jnp.where(
+            connected,
+            records.conditional_covariance[next_k] + gain @ next_cov @ gain.T,
+            records.covariance[k],
+        )
+        return (mean, cov), (mean, cov, jnp.where(connected, next_cov @ gain.T, 0.0))
+
+    _, (means, covariances, lag) = jax.lax.scan(
+        reverse,
+        (jnp.zeros(d, root.factor.dtype), jnp.zeros_like(root.factor)),
+        jnp.arange(n, dtype=jnp.int32),
+        reverse=True,
+    )
+    ok = (
+        valid
+        & root.valid
+        & jnp.all(records.valid)
+        & jnp.all(jnp.isfinite(means))
+        & jnp.all(jnp.isfinite(covariances))
+    )
+    mask = ok & history.active
+    status = jnp.where(
+        mask, RAO_BLACKWELLIZED_SMOOTHER_SUCCESS, RAO_BLACKWELLIZED_SMOOTHER_NONFINITE
+    ).astype(jnp.int32)
+    return (
+        jnp.where(mask[:, None], means, jnp.nan),
+        jnp.where(mask[:, None, None], covariances, jnp.nan),
+        jnp.where(mask[1:, None, None], records.gain[1:], 0.0),
+        jnp.where(mask[1:, None, None], lag[:-1], 0.0),
+        mask,
+        status,
+    )
+
+
+@eqx.filter_jit
+def _path_moments(
+    result: RaoBlackwellizedFilterResult, indices: Array, valid: Array
+) -> tuple[Array, Array, Array, Array, Array, Array]:
+    banks = indices.reshape((-1, indices.shape[-1]))
+    mask = valid.ravel()
+
+    def smooth(lane: Array) -> tuple[Array, Array, Array, Array, Array, Array]:
+        return _case_moments(result, lane % len(result.case_ids), banks[lane], mask[lane])
+
+    return jax.lax.map(smooth, jnp.arange(mask.size, dtype=jnp.int32))
+
+
 def rao_blackwellized_particle_smoother(
     key: PRNGKey,
     result: RaoBlackwellizedFilterResult,
@@ -301,224 +553,18 @@ def rao_blackwellized_particle_smoother(
         key, result, sample_shape=sample_shape
     )
     samples = backward.sample_shape
-    sample_count = prod(samples) if samples else 1
-    case_shape = result.case_shape
-    case_count = prod(case_shape) if case_shape else 1
-    num_steps = result.step_valid.shape[-1]
-    nonlinear_shape = result.nonlinear_state_shape
-    nonlinear_size = prod(nonlinear_shape) if nonlinear_shape else 1
-    linear_shape = result.linear_state_shape
-    linear_size = prod(linear_shape) if linear_shape else 1
-    model = result.problem.model
-    paths = backward.nonlinear_paths.reshape(
-        (sample_count, case_count, num_steps, nonlinear_size)
+    prefix = samples + result.case_shape
+    n = result.step_valid.shape[-1]
+    d = prod(result.linear_state_shape)
+    means, covs, gains, lag, valid, status = _path_moments(
+        result, backward.particle_indices, backward.valid
     )
-    initial_states = backward.initial_nonlinear_states.reshape(
-        (sample_count, case_count, nonlinear_size)
-    )
-    path_valid = backward.valid.reshape((sample_count, case_count))
-    active = result.step_valid.reshape((case_count, num_steps))
-    times = result.times.reshape((case_count, num_steps))
-    initial_times = result.problem.initial_time.reshape((case_count,))
-    values = result.problem.observations.values.reshape(
-        (case_count, num_steps) + model.observation_shape
-    )
-    masks = result.problem.observations.observation_mask.reshape(
-        (case_count, num_steps) + model.observation_shape
-    )
-    smoothed_means = np.full((sample_count, case_count, num_steps, linear_size), np.nan)
-    smoothed_covariances = np.full(
-        (sample_count, case_count, num_steps, linear_size, linear_size), np.nan
-    )
-    gains = np.zeros(
-        (sample_count, case_count, max(num_steps - 1, 0), linear_size, linear_size)
-    )
-    lag_one = np.zeros_like(gains)
-    output_valid = np.zeros((sample_count, case_count, num_steps), dtype=np.bool_)
-    status = np.full(
-        (sample_count, case_count, num_steps),
-        RAO_BLACKWELLIZED_SMOOTHER_NONFINITE,
-        dtype=np.int32,
-    )
-    for case_index in range(case_count):
-        active_count = int(np.sum(np.asarray(jax.device_get(active[case_index]))))
-        if active_count == 0:
-            continue
-        case_times = times[case_index]
-        case_initial_time = initial_times[case_index]
-        case_values = values[case_index]
-        case_masks = masks[case_index]
-
-        def smooth_path(
-            nonlinear_path: Array, initial_nonlinear: Array, supplied_valid: Array
-        ) -> tuple[Array, Array, Array, Array, Array, Array]:
-            mean, covariance = model.initial_linear_gaussian(
-                initial_nonlinear.reshape(nonlinear_shape), result.problem.args
-            )
-            forecast_means = []
-            forecast_covariances = []
-            filtered_means = []
-            filtered_covariances = []
-            transitions = []
-            step_validity = []
-            previous_nonlinear = initial_nonlinear
-            previous_time = case_initial_time
-            for step in range(active_count):
-                nonlinear = nonlinear_path[step]
-                context = result.problem.step_context(case_index, step)
-                transition_matrix, _, _ = model.linear_transition_parameters(
-                    previous_nonlinear.reshape(nonlinear_shape),
-                    nonlinear.reshape(nonlinear_shape),
-                    previous_time,
-                    case_times[step],
-                    context,
-                )
-                conditioned = _condition_linear_state(
-                    model,
-                    previous_nonlinear.reshape(nonlinear_shape),
-                    nonlinear.reshape(nonlinear_shape),
-                    mean,
-                    covariance,
-                    previous_time,
-                    case_times[step],
-                    case_values[step],
-                    case_masks[step],
-                    context,
-                )
-                forecast_mean, forecast_covariance = conditioned[:2]
-                filtered_mean, filtered_covariance, _, linear_valid = conditioned[2:]
-                forecast_means.append(forecast_mean.reshape((linear_size,)))
-                forecast_covariances.append(forecast_covariance)
-                filtered_means.append(filtered_mean.reshape((linear_size,)))
-                filtered_covariances.append(filtered_covariance)
-                transitions.append(transition_matrix)
-                step_validity.append(linear_valid)
-                mean = filtered_mean
-                covariance = filtered_covariance
-                previous_nonlinear = nonlinear
-                previous_time = case_times[step]
-            forecast_means_array = jnp.stack(forecast_means)
-            forecast_covariances_array = jnp.stack(forecast_covariances)
-            filtered_means_array = jnp.stack(filtered_means)
-            filtered_covariances_array = jnp.stack(filtered_covariances)
-            transitions_array = jnp.stack(transitions)
-            sample_is_valid = supplied_valid & jnp.all(jnp.stack(step_validity))
-            means = filtered_means_array
-            covariances = filtered_covariances_array
-            path_gains = jnp.zeros(
-                (max(active_count - 1, 0), linear_size, linear_size),
-                dtype=means.dtype,
-            )
-            path_lag_one = jnp.zeros_like(path_gains)
-            for step in range(active_count - 2, -1, -1):
-                cross = filtered_covariances_array[step] @ transitions_array[step + 1].T
-                solve_result = _solve_covariance_system(
-                    forecast_covariances_array[step + 1],
-                    cross.T,
-                )
-                gain = solve_result.value.T
-                proposed_mean = filtered_means_array[step] + gain @ (
-                    means[step + 1] - forecast_means_array[step + 1]
-                )
-                proposed_covariance = (
-                    filtered_covariances_array[step]
-                    + gain
-                    @ (covariances[step + 1] - forecast_covariances_array[step + 1])
-                    @ gain.T
-                )
-                proposed_covariance = 0.5 * (proposed_covariance + proposed_covariance.T)
-                sample_is_valid = (
-                    sample_is_valid
-                    & jnp.all(solve_result.successful)
-                    & jnp.all(jnp.isfinite(gain))
-                    & jnp.all(jnp.isfinite(proposed_mean))
-                    & jnp.all(jnp.isfinite(proposed_covariance))
-                )
-                means = means.at[step].set(proposed_mean)
-                covariances = covariances.at[step].set(proposed_covariance)
-                path_gains = path_gains.at[step].set(gain)
-                path_lag_one = path_lag_one.at[step].set(covariances[step + 1] @ gain.T)
-            full_means = (
-                jnp.full((num_steps, linear_size), jnp.nan, dtype=means.dtype)
-                .at[:active_count]
-                .set(means)
-            )
-            full_covariances = (
-                jnp.full(
-                    (num_steps, linear_size, linear_size),
-                    jnp.nan,
-                    dtype=covariances.dtype,
-                )
-                .at[:active_count]
-                .set(covariances)
-            )
-            full_gains = jnp.zeros(
-                (max(num_steps - 1, 0), linear_size, linear_size),
-                dtype=path_gains.dtype,
-            )
-            full_lag_one = jnp.zeros_like(full_gains)
-            if active_count > 1:
-                full_gains = full_gains.at[: active_count - 1].set(path_gains)
-                full_lag_one = full_lag_one.at[: active_count - 1].set(path_lag_one)
-            active_steps = jnp.arange(num_steps) < active_count
-            valid_steps = active_steps & sample_is_valid
-            path_status = jnp.where(
-                valid_steps,
-                RAO_BLACKWELLIZED_SMOOTHER_SUCCESS,
-                RAO_BLACKWELLIZED_SMOOTHER_NONFINITE,
-            )
-            return (
-                jnp.where(sample_is_valid, full_means, jnp.nan),
-                jnp.where(sample_is_valid, full_covariances, jnp.nan),
-                jnp.where(sample_is_valid, full_gains, 0.0),
-                jnp.where(sample_is_valid, full_lag_one, 0.0),
-                valid_steps,
-                path_status,
-            )
-
-        (
-            case_means,
-            case_covariances,
-            case_gains,
-            case_lag_one,
-            case_valid,
-            case_status,
-        ) = jax.jit(jax.vmap(smooth_path))(
-            paths[:, case_index],
-            initial_states[:, case_index],
-            path_valid[:, case_index],
-        )
-        smoothed_means[:, case_index] = np.asarray(case_means)
-        smoothed_covariances[:, case_index] = np.asarray(case_covariances)
-        gains[:, case_index] = np.asarray(case_gains)
-        lag_one[:, case_index] = np.asarray(case_lag_one)
-        output_valid[:, case_index] = np.asarray(case_valid)
-        status[:, case_index] = np.asarray(case_status)
-    output_means = jnp.asarray(smoothed_means).reshape(
-        samples + case_shape + (num_steps,) + linear_shape
-    )
-    output_covariances = jnp.asarray(smoothed_covariances).reshape(
-        samples + case_shape + (num_steps, linear_size, linear_size)
-    )
-    output_gains = jnp.asarray(gains).reshape(
-        samples + case_shape + (max(num_steps - 1, 0), linear_size, linear_size)
-    )
-    output_lag_one = jnp.asarray(lag_one).reshape(output_gains.shape)
-    output_valid_array = jnp.asarray(output_valid).reshape(
-        samples + case_shape + (num_steps,)
-    )
-    output_status = jnp.asarray(status).reshape(samples + case_shape + (num_steps,))
-    if not samples:
-        output_means = output_means.reshape(case_shape + (num_steps,) + linear_shape)
-        output_covariances = output_covariances.reshape(
-            case_shape + (num_steps, linear_size, linear_size)
-        )
-        output_gains = output_gains.reshape(
-            case_shape + (max(num_steps - 1, 0), linear_size, linear_size)
-        )
-        output_lag_one = output_lag_one.reshape(output_gains.shape)
-        output_valid_array = output_valid_array.reshape(case_shape + (num_steps,))
-        output_status = output_status.reshape(case_shape + (num_steps,))
+    output_means = means.reshape(prefix + (n,) + result.linear_state_shape)
+    output_covariances = covs.reshape(prefix + (n, d, d))
+    output_gains = gains.reshape(prefix + (n - 1, d, d))
+    output_lag_one = lag.reshape(output_gains.shape)
+    output_valid_array = valid.reshape(prefix + (n,))
+    output_status = status.reshape(output_valid_array.shape)
     return RaoBlackwellizedSmootherResult(
         linear_means=output_means,
         linear_covariances=output_covariances,

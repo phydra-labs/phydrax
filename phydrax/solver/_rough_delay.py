@@ -402,21 +402,24 @@ def _validate_rough_delay_control(
     control: AbstractRoughControl,
     solver: AbstractRoughSolver,
     /,
-) -> bool:
+) -> tuple[ConstantDelay, ...] | None:
     if control.dimension != problem.driver_dimension:
         raise ValueError("Problem and rough control driver dimensions must match.")
     if isinstance(solver, RoughEuler):
         required_depth = 1
         minimum_hurst = 0.5
-        davie = False
+        davie_delays = None
     elif isinstance(solver, Davie):
         required_depth = 2
         minimum_hurst = 1.0 / 3.0
-        davie = True
-        if any(not isinstance(term, ConstantDelay) for term in problem.delay_terms):
-            raise ValueError(
-                "Davie rough delay execution requires constant point delays and their delayed cross iterated integrals."
-            )
+        constant_delays: list[ConstantDelay] = []
+        for term in problem.delay_terms:
+            if not isinstance(term, ConstantDelay):
+                raise ValueError(
+                    "Davie rough delay execution requires constant point delays and their delayed cross iterated integrals."
+                )
+            constant_delays.append(term)
+        davie_delays = tuple(constant_delays)
     else:
         raise TypeError("Rough delay execution currently supports RoughEuler or Davie.")
     if control.depth < required_depth:
@@ -430,14 +433,63 @@ def _validate_rough_delay_control(
             f"{solver.solver_name} requires fractional Gaussian Hurst > {threshold}."
         )
     if (
-        davie
+        davie_delays is not None
         and not (problem.state_shape == problem.local_shape == problem.tangent_shape)
         and not problem.geometry.supports_transport
     ):
         raise ValueError(
             "Unequal-space Davie rough delay execution requires tangent transport."
         )
-    return davie
+    return davie_delays
+
+
+def _davie_current_correction(
+    problem: RoughDelayDifferentialProblem,
+    fields_at: Callable[[Array], Array],
+    fields: Array,
+    state: Array,
+    second_increment: Array,
+    equal_roles: bool,
+    tangent_size: int,
+    /,
+) -> Array:
+    """Contract current-point directional actions against the rough second level."""
+    directions = jnp.moveaxis(fields, -1, 0)
+    if equal_roles:
+        derivatives = jax.vmap(
+            lambda direction: jax.jvp(fields_at, (state,), (direction,))[1]
+        )(directions)
+    else:
+        if not problem.geometry.supports_transport:
+            raise ValueError(
+                "Unequal-space rough delay Davie correction requires tangent transport."
+            )
+        tangent_zero = jnp.zeros(problem.tangent_shape, dtype=state.dtype)
+        local_zero = problem.geometry.retraction_inverse_jvp(state, state, tangent_zero)
+        local_directions = jax.vmap(
+            lambda direction: problem.geometry.retraction_inverse_jvp(
+                state, state, direction
+            )
+        )(directions)
+
+        def fields_in_base(local: Array) -> Array:
+            point = problem.geometry.retract(state, local)
+            point_fields = fields_at(point)
+            return jax.vmap(
+                lambda tangent: problem.geometry.transport_tangent(point, state, tangent),
+                in_axes=-1,
+                out_axes=-1,
+            )(point_fields)
+
+        derivatives = jax.vmap(
+            lambda direction: jax.jvp(fields_in_base, (local_zero,), (direction,))[1]
+        )(local_directions)
+    flattened = derivatives.reshape(
+        (problem.driver_dimension, tangent_size, problem.driver_dimension)
+    )
+    return ein.contract("isj,ij->s", flattened, second_increment).reshape(
+        problem.tangent_shape
+    )
 
 
 def _rough_delay_integrate(
@@ -446,13 +498,13 @@ def _rough_delay_integrate(
     solver: AbstractRoughSolver,
     /,
 ) -> tuple[Array, Array, Mapping[str, Array]]:
-    davie = _validate_rough_delay_control(problem, control, solver)
+    davie_delays = _validate_rough_delay_control(problem, control, solver)
     first_level = control.levels[0]
     causal_violation = (
         jnp.abs(control.times[0] - problem.t0)
         > 100.0 * jnp.finfo(control.times.dtype).eps
     ) | jnp.any(jnp.diff(control.times) > problem.minimum_delay)
-    if davie:
+    if davie_delays is not None:
         tolerance = (
             100.0
             * jnp.finfo(control.times.dtype).eps
@@ -461,8 +513,7 @@ def _rough_delay_integrate(
                 jnp.max(jnp.abs(control.times)),
             )
         )
-        for term in problem.delay_terms:
-            assert isinstance(term, ConstantDelay)
+        for term in davie_delays:
             shifted_start = control.times[:-1] - term.delay
             shifted_end = control.times[1:] - term.delay
             active = shifted_start >= problem.t0 - tolerance
@@ -489,7 +540,7 @@ def _rough_delay_integrate(
         "exceed the minimum delay, and Davie delay translations must align with "
         "partition nodes.",
     )
-    second_level = control.levels[1] if davie else None
+    second_level = control.levels[1] if davie_delays is not None else None
     steps = jnp.diff(control.times)
     indices = jnp.arange(control.num_steps, dtype=jnp.int32)
 
@@ -540,80 +591,25 @@ def _rough_delay_integrate(
                 first_increment,
                 axes=((-1,), (0,)),
             )
-            if davie:
-                directions = jnp.moveaxis(fields, -1, 0)
+            if davie_delays is not None:
                 equal_roles = (
                     problem.state_shape == problem.local_shape == problem.tangent_shape
                 )
-                if equal_roles:
-                    derivatives = jax.vmap(
-                        lambda direction: jax.jvp(
-                            fields_at,
-                            (state,),
-                            (direction,),
-                        )[1]
-                    )(directions)
-                else:
-                    if not problem.geometry.supports_transport:
-                        raise ValueError(
-                            "Unequal-space rough delay Davie correction requires tangent transport."
-                        )
-                    tangent_zero = jnp.zeros(
-                        problem.tangent_shape,
-                        dtype=state.dtype,
-                    )
-                    local_zero = problem.geometry.retraction_inverse_jvp(
-                        state,
-                        state,
-                        tangent_zero,
-                    )
-                    local_directions = jax.vmap(
-                        lambda direction: problem.geometry.retraction_inverse_jvp(
-                            state,
-                            state,
-                            direction,
-                        )
-                    )(directions)
-
-                    def fields_in_base(local: Array) -> Array:
-                        point = problem.geometry.retract(state, local)
-                        point_fields = fields_at(point)
-                        return jax.vmap(
-                            lambda tangent: problem.geometry.transport_tangent(
-                                point,
-                                state,
-                                tangent,
-                            ),
-                            in_axes=-1,
-                            out_axes=-1,
-                        )(point_fields)
-
-                    derivatives = jax.vmap(
-                        lambda direction: jax.jvp(
-                            fields_in_base,
-                            (local_zero,),
-                            (direction,),
-                        )[1]
-                    )(local_directions)
                 tangent_size = int(np.prod(problem.tangent_shape))
-                flattened = derivatives.reshape(
-                    (
-                        problem.driver_dimension,
-                        tangent_size,
-                        problem.driver_dimension,
-                    )
-                )
-                current_second_update = ein.contract(
-                    "isj,ij->s",
-                    flattened,
+                current_second_update = _davie_current_correction(
+                    problem,
+                    fields_at,
+                    fields,
+                    state,
                     second_increment,
-                ).reshape(problem.tangent_shape)
+                    equal_roles,
+                    tangent_size,
+                )
                 delayed_second_update = jnp.zeros(
                     problem.tangent_shape,
                     dtype=state.dtype,
                 )
-                for memory_index, term in enumerate(problem.delay_terms):
-                    assert isinstance(term, ConstantDelay)
+                for memory_index, term in enumerate(davie_delays):
                     delayed_time = time - term.delay
                     delayed_index = _nearest_time_index(control.times, delayed_time)
                     safe_delayed_index = jnp.clip(

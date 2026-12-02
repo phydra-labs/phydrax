@@ -332,6 +332,53 @@ class TensorGridProcessor(StrictModule):
         return output
 
 
+def _admit_geometry_support(
+    conditions_: tuple[tuple[str, int], ...],
+    keys_: tuple[str, ...],
+    processor: object,
+    latent_geometry: LatentGeometry,
+    latent_support_key: str | None,
+    latent_support_kind: LatentSupportKind,
+    latent_support_neighbors: int,
+    latent_support_radius: float | None,
+    /,
+) -> tuple[str | None, LatentSupportKind]:
+    if len({name for name, _ in conditions_}) != len(conditions_):
+        raise ValueError("Conditioning channel names must be unique.")
+    if any(width <= 0 for _, width in conditions_):
+        raise ValueError("Conditioning channel widths must be positive.")
+    condition_names = {name for name, _ in conditions_}
+    if condition_names.intersection(keys_):
+        raise ValueError("Conditioning inputs cannot also be encoded sources.")
+    latent_support_kind = parse(
+        latent_support_kind, LatentSupportKind, "latent_support_kind"
+    )
+    if int(latent_support_neighbors) <= 0:
+        raise ValueError("latent_support_neighbors must be positive.")
+    if latent_support_radius is not None and float(latent_support_radius) <= 0.0:
+        raise ValueError("latent_support_radius must be positive when supplied.")
+    support_key = None if latent_support_key is None else str(latent_support_key)
+    if support_key is not None and support_key in condition_names:
+        raise ValueError("A latent support input cannot be a case condition.")
+    if (conditions_ or support_key is not None) and (
+        not isinstance(processor, TensorGridProcessor)
+        or processor.execution != "operator_batch"
+    ):
+        raise ValueError(
+            "Conditioning and hard latent support require an operator-batch TensorGridProcessor."
+        )
+    if support_key is not None and not isinstance(
+        latent_geometry, TensorGridLatentGeometry
+    ):
+        raise ValueError("Hard latent support requires tensor-grid geometry.")
+    if conditions_ and (
+        not isinstance(processor, TensorGridProcessor)
+        or processor.conditioning_channels != conditions_
+    ):
+        raise ValueError("Processor conditioning channels must match the geometry core.")
+    return support_key, latent_support_kind
+
+
 class _GeometryOperatorCore(StrictModule):
     """Shared source-to-latent, process, latent-to-query execution core."""
 
@@ -410,41 +457,16 @@ class _GeometryOperatorCore(StrictModule):
                 )
         elif latent_mixer is not None:
             raise ValueError("latent_mixer is only used with multiple source encoders.")
-        if len({name for name, _ in conditions_}) != len(conditions_):
-            raise ValueError("Conditioning channel names must be unique.")
-        if any(width <= 0 for _, width in conditions_):
-            raise ValueError("Conditioning channel widths must be positive.")
-        condition_names = {name for name, _ in conditions_}
-        if condition_names.intersection(keys_):
-            raise ValueError("Conditioning inputs cannot also be encoded sources.")
-        latent_support_kind = parse(
-            latent_support_kind, LatentSupportKind, "latent_support_kind"
+        support_key, latent_support_kind = _admit_geometry_support(
+            conditions_,
+            keys_,
+            processor,
+            latent_geometry,
+            latent_support_key,
+            latent_support_kind,
+            latent_support_neighbors,
+            latent_support_radius,
         )
-        if int(latent_support_neighbors) <= 0:
-            raise ValueError("latent_support_neighbors must be positive.")
-        if latent_support_radius is not None and float(latent_support_radius) <= 0.0:
-            raise ValueError("latent_support_radius must be positive when supplied.")
-        support_key = None if latent_support_key is None else str(latent_support_key)
-        if support_key is not None and support_key in condition_names:
-            raise ValueError("A latent support input cannot be a case condition.")
-        if (conditions_ or support_key is not None) and (
-            not isinstance(processor, TensorGridProcessor)
-            or processor.execution != "operator_batch"
-        ):
-            raise ValueError(
-                "Conditioning and hard latent support require an operator-batch TensorGridProcessor."
-            )
-        if support_key is not None and not isinstance(
-            latent_geometry, TensorGridLatentGeometry
-        ):
-            raise ValueError("Hard latent support requires tensor-grid geometry.")
-        if conditions_ and (
-            not isinstance(processor, TensorGridProcessor)
-            or processor.conditioning_channels != conditions_
-        ):
-            raise ValueError(
-                "Processor conditioning channels must match the geometry core."
-            )
         conservation_key = (
             None if conservation_source_key is None else str(conservation_source_key)
         )

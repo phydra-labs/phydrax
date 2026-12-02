@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from enum import IntEnum
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 from jax import Array
 from jax.typing import ArrayLike
@@ -71,20 +72,27 @@ class QuantumInstrument(StrictModule):
             raise ValueError("Instrument masks do not match Kraus capacities.")
         dimension = values.shape[-1]
         total = jnp.zeros((dimension, dimension), dtype=values.dtype)
-        for outcome in range(values.shape[0]):
-            for index in range(values.shape[1]):
-                operator = values[outcome, index]
-                total = total + jnp.where(
-                    outcomes[outcome] & active[outcome, index],
-                    jnp.conj(operator.T) @ operator,
-                    0.0,
-                )
+
+        def accumulate(carry: Array, row: tuple[Array, Array]) -> tuple[Array, None]:
+            operator, used = row
+            updated = carry + jnp.where(used, jnp.conj(operator.T) @ operator, 0.0)
+            return updated, None
+
+        total, _ = jax.lax.scan(
+            accumulate,
+            total,
+            (
+                values.reshape(-1, dimension, dimension),
+                (outcomes[:, None] & active).reshape(-1),
+            ),
+        )
         residual = jnp.max(jnp.abs(total - jnp.eye(dimension, dtype=values.dtype)))
         self.kraus = values
         self.outcome_active = outcomes
         self.kraus_active = active
         self.completeness_residual = residual
-        self.valid = jnp.all(jnp.isfinite(values)) & (residual <= 1e-8)
+        used = (outcomes[:, None] & active)[:, :, None, None]
+        self.valid = jnp.all(~used | jnp.isfinite(values)) & (residual <= 1e-8)
         self.instrument_id = str(instrument_id)
 
     @property
@@ -203,18 +211,29 @@ class CausalProcessTensor(StrictModule):
                 )
             updated = jnp.zeros_like(state)
             tensor = state.reshape(system, memory, system, memory)
-            for index in range(instrument.kraus.shape[1]):
-                local = instrument.kraus[outcome, index]
+
+            def apply_kraus(
+                accumulator: Array, row: tuple[Array, Array]
+            ) -> tuple[Array, None]:
+                local, active = row
                 left = contract("ai,imjn->amjn", local, tensor)
                 transformed = contract("amjn,bj->ambn", left, jnp.conj(local))
-                updated = updated + jnp.where(
-                    instrument.kraus_active[outcome, index],
-                    transformed.reshape(state.shape),
-                    0.0,
-                )
-            state = jnp.zeros_like(updated)
-            for operator in self.channel_kraus[slot]:
-                state = state + operator @ updated @ jnp.conj(operator.T)
+                return accumulator + jnp.where(
+                    active, transformed.reshape(state.shape), 0.0
+                ), None
+
+            updated, _ = jax.lax.scan(
+                apply_kraus,
+                updated,
+                (instrument.kraus[outcome], instrument.kraus_active[outcome]),
+            )
+
+            def evolve(carry: Array, operator: Array) -> tuple[Array, None]:
+                return carry + operator @ updated @ jnp.conj(operator.T), None
+
+            state, _ = jax.lax.scan(
+                evolve, jnp.zeros_like(updated), self.channel_kraus[slot]
+            )
             valid = valid & instrument.valid & jnp.all(jnp.isfinite(state))
         probability = jnp.real(jnp.trace(state))
         tensor = state.reshape((system, memory, system, memory))

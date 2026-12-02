@@ -335,7 +335,10 @@ def prepare_jacobian(
     )
     residual = target.validate(residual)
     if policy.mode == "explicit":
-        assert policy.operator_function is not None
+        if policy.operator_function is None:
+            raise ValueError(
+                "Explicit Jacobian preparation requires an operator function."
+            )
         operator = (
             policy.operator_function(state, args)
             if problem.trial_validity_function is None

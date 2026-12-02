@@ -61,7 +61,8 @@ class DeformedMeasureState(StrictModule):
         normal = self.reference_normal if frame == "reference" else self.current_normal
         if frame not in ("reference", "current"):
             raise ValueError("Normal frame must be 'reference' or 'current'.")
-        assert normal is not None
+        if normal is None:
+            raise ValueError("Surface measure state is missing its oriented normal.")
         return normal
 
 
@@ -141,6 +142,12 @@ class DeformedMeasurePlan(StrictModule, NonTrainableState):
         self.kind = kind
         self.plan_id = identifier
 
+    def _require_surface_normal(self) -> Array:
+        normal = self.reference_normal
+        if normal is None:
+            raise RuntimeError("A surface measure plan is missing its reference normal.")
+        return normal
+
     def evaluate(self, deformation_gradient: ArrayLike, /) -> DeformedMeasureState:
         """Evaluate the current measure without freezing deformation dependence."""
         from ..operators.mechanics import finite_strain_kinematics, nanson_transform
@@ -158,9 +165,8 @@ class DeformedMeasurePlan(StrictModule, NonTrainableState):
             reference_normal = None
             current_normal = None
         else:
-            assert self.reference_normal is not None
             reference_normal = jnp.broadcast_to(
-                self.reference_normal, leading + (deformation.shape[-1],)
+                self._require_surface_normal(), leading + (deformation.shape[-1],)
             )
             current_area = nanson_transform(deformation_gradient, reference_normal)
             ratio = jnp.sqrt(jnp.sum(current_area * current_area, axis=-1))

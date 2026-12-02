@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from math import prod, sqrt
 from typing import Literal, TypeAlias, TypedDict
 
@@ -1098,230 +1098,257 @@ class Flower(AbstractOperatorModel):
         corrected = output + correction.reshape(broadcast)
         return corrected * target_mask[..., None].astype(corrected.dtype)
 
-    def _evaluate(
+    def _execute_learned_levels(
         self,
-        values: Array,
-        axes: tuple[OperatorAxis, ...],
+        hidden: Array,
         condition: Array | None,
+        normalized_nodes: tuple[Array, ...],
+        mask: Array,
+        block_keys: Iterator[EvalKey],
+        diagnostics: list[RectilinearWarpDiagnostics],
+        level_shapes: list[tuple[int, ...]],
+        return_diagnostics: bool,
         /,
-        *,
-        source_mask: Array | None = None,
-        query_coordinates: Array | None = None,
-        query_mask: Array | None = None,
-        query_weights: Array | None = None,
-        key: EvalKey = None,
-        return_diagnostics: bool = False,
-    ) -> tuple[Array, FlowerDiagnostics | None]:
-        array, case_shape = self._prepare_values(values, axes)
-        if condition is not None and tuple(condition.shape[:-1]) != case_shape:
-            raise ValueError(
-                f"Flower condition case shape must be {case_shape}; got {condition.shape[:-1]}."
-            )
-        spatial_shape = tuple(axis.size for axis in axes)
-        normalized_nodes, axis_weights, array = self._axis_geometry(axes, array)
-        mask, array = self._source_mask(
-            source_mask,
-            case_shape,
-            spatial_shape,
-            array,
-        )
-        source_values = array
-        source_weights = self._tensor_product_weights(axis_weights, case_shape)
-        if self.coordinate_embedding:
-            array = jnp.concatenate(
-                (
-                    array,
-                    self._coordinate_features(
-                        normalized_nodes,
-                        case_shape,
-                        array.dtype,
-                    ),
-                ),
-                axis=-1,
-            )
-        hidden = self.lift(array)
-        block_keys = iter(split_eval_key(key, 2 * self.levels - 1))
-        diagnostics = []
-        level_shapes = []
-        use_geometry = (
-            self.transition_mode == "resolution_consistent"
-            or self.source_mask_mode != "reject"
-        )
-
-        if self.transition_mode == "learned":
-            skips = []
-            for block, down in zip(
-                self.encoder_blocks,
-                self.down_convolutions,
-                strict=True,
-            ):
-                block_key = next(block_keys)
-                level_shapes.append(tuple(hidden.shape[-self.spatial_ndim - 1 : -1]))
-                if return_diagnostics:
-                    diagnostics.append(
-                        block.diagnostics(
-                            hidden,
-                            condition,
-                            axis_nodes=normalized_nodes if use_geometry else None,
-                            source_mask=mask if use_geometry else None,
-                            key=block_key,
-                        )
-                    )
-                skips.append(hidden)
-                hidden = block(
-                    hidden,
-                    condition,
-                    axis_nodes=normalized_nodes if use_geometry else None,
-                    source_mask=mask if use_geometry else None,
-                    key=block_key,
-                )
-                if not isinstance(down, _StrideTwoConvND):
-                    raise RuntimeError("Flower learned encoder transition mismatch.")
-                hidden = jax.nn.relu(down(hidden))
-            bottleneck_key = next(block_keys)
+    ) -> Array:
+        use_geometry = self.source_mask_mode != "reject"
+        skips = []
+        for block, down in zip(
+            self.encoder_blocks,
+            self.down_convolutions,
+            strict=True,
+        ):
+            block_key = next(block_keys)
             level_shapes.append(tuple(hidden.shape[-self.spatial_ndim - 1 : -1]))
             if return_diagnostics:
                 diagnostics.append(
-                    self.bottleneck.diagnostics(
+                    block.diagnostics(
+                        hidden,
+                        condition,
+                        axis_nodes=normalized_nodes if use_geometry else None,
+                        source_mask=mask if use_geometry else None,
+                        key=block_key,
+                    )
+                )
+            skips.append(hidden)
+            hidden = block(
+                hidden,
+                condition,
+                axis_nodes=normalized_nodes if use_geometry else None,
+                source_mask=mask if use_geometry else None,
+                key=block_key,
+            )
+            if not isinstance(down, _StrideTwoConvND):
+                raise RuntimeError("Flower learned encoder transition mismatch.")
+            hidden = jax.nn.relu(down(hidden))
+        bottleneck_key = next(block_keys)
+        level_shapes.append(tuple(hidden.shape[-self.spatial_ndim - 1 : -1]))
+        if return_diagnostics:
+            diagnostics.append(
+                self.bottleneck.diagnostics(
+                    hidden,
+                    condition,
+                    axis_nodes=None,
+                    source_mask=None,
+                    key=bottleneck_key,
+                )
+            )
+        hidden = self.bottleneck(hidden, condition, key=bottleneck_key)
+        for block, up, skip in zip(
+            self.decoder_blocks,
+            self.up_convolutions,
+            reversed(skips),
+            strict=True,
+        ):
+            block_key = next(block_keys)
+            if return_diagnostics:
+                diagnostics.append(
+                    block.diagnostics(
                         hidden,
                         condition,
                         axis_nodes=None,
                         source_mask=None,
-                        key=bottleneck_key,
+                        key=block_key,
                     )
                 )
-            hidden = self.bottleneck(hidden, condition, key=bottleneck_key)
-            for block, up, skip in zip(
-                self.decoder_blocks,
-                self.up_convolutions,
-                reversed(skips),
-                strict=True,
-            ):
-                block_key = next(block_keys)
-                if return_diagnostics:
-                    diagnostics.append(
-                        block.diagnostics(
-                            hidden,
-                            condition,
-                            axis_nodes=None,
-                            source_mask=None,
-                            key=block_key,
-                        )
-                    )
-                if not isinstance(up, _StrideTwoConvND):
-                    raise RuntimeError("Flower learned decoder transition mismatch.")
-                hidden = jax.nn.relu(up(block(hidden, condition, key=block_key)))
-                if hidden.shape[:-1] != skip.shape[:-1]:
-                    raise ValueError(
-                        f"Flower decoder and skip shapes disagree: {hidden.shape} versus {skip.shape}."
-                    )
-                hidden = jnp.concatenate((hidden, skip), axis=-1)
-        else:
-            skips = []
-            current_nodes = normalized_nodes
-            current_weights = axis_weights
-            current_mask = mask
-            for block, down in zip(
-                self.encoder_blocks,
-                self.down_convolutions,
-                strict=True,
-            ):
-                block_key = next(block_keys)
-                level_shapes.append(tuple(current_mask.shape[-self.spatial_ndim :]))
-                if return_diagnostics:
-                    diagnostics.append(
-                        block.diagnostics(
-                            hidden,
-                            condition,
-                            axis_nodes=current_nodes,
-                            source_mask=current_mask,
-                            key=block_key,
-                        )
-                    )
-                hidden = block(
-                    hidden,
-                    condition,
-                    axis_nodes=current_nodes,
-                    source_mask=current_mask,
-                    key=block_key,
+            if not isinstance(up, _StrideTwoConvND):
+                raise RuntimeError("Flower learned decoder transition mismatch.")
+            hidden = jax.nn.relu(up(block(hidden, condition, key=block_key)))
+            if hidden.shape[:-1] != skip.shape[:-1]:
+                raise ValueError(
+                    f"Flower decoder and skip shapes disagree: {hidden.shape} versus {skip.shape}."
                 )
-                skips.append((hidden, current_nodes, current_weights, current_mask))
-                if not isinstance(down, _ResolutionConsistentTransitionND):
-                    raise RuntimeError(
-                        "Flower resolution-consistent encoder transition mismatch."
-                    )
-                hidden, current_nodes, current_weights, current_mask = down(
-                    hidden,
-                    current_nodes,
-                    current_weights,
-                    current_mask,
-                )
-                hidden = jax.nn.relu(hidden)
-            bottleneck_key = next(block_keys)
+            hidden = jnp.concatenate((hidden, skip), axis=-1)
+        return hidden
+
+    def _execute_resolution_levels(
+        self,
+        hidden: Array,
+        condition: Array | None,
+        normalized_nodes: tuple[Array, ...],
+        axis_weights: tuple[Array, ...],
+        mask: Array,
+        block_keys: Iterator[EvalKey],
+        diagnostics: list[RectilinearWarpDiagnostics],
+        level_shapes: list[tuple[int, ...]],
+        return_diagnostics: bool,
+        /,
+    ) -> Array:
+        skips = []
+        current_nodes = normalized_nodes
+        current_weights = axis_weights
+        current_mask = mask
+        for block, down in zip(
+            self.encoder_blocks,
+            self.down_convolutions,
+            strict=True,
+        ):
+            block_key = next(block_keys)
             level_shapes.append(tuple(current_mask.shape[-self.spatial_ndim :]))
             if return_diagnostics:
                 diagnostics.append(
-                    self.bottleneck.diagnostics(
+                    block.diagnostics(
                         hidden,
                         condition,
                         axis_nodes=current_nodes,
                         source_mask=current_mask,
-                        key=bottleneck_key,
+                        key=block_key,
                     )
                 )
-            hidden = self.bottleneck(
+            hidden = block(
                 hidden,
                 condition,
                 axis_nodes=current_nodes,
                 source_mask=current_mask,
-                key=bottleneck_key,
+                key=block_key,
             )
-            for block, up, skip_data in zip(
-                self.decoder_blocks,
-                self.up_convolutions,
-                reversed(skips),
-                strict=True,
-            ):
-                skip, target_nodes, target_weights, target_mask = skip_data
-                block_key = next(block_keys)
-                if return_diagnostics:
-                    diagnostics.append(
-                        block.diagnostics(
-                            hidden,
-                            condition,
-                            axis_nodes=current_nodes,
-                            source_mask=current_mask,
-                            key=block_key,
-                        )
-                    )
-                hidden = block(
+            skips.append((hidden, current_nodes, current_weights, current_mask))
+            if not isinstance(down, _ResolutionConsistentTransitionND):
+                raise RuntimeError(
+                    "Flower resolution-consistent encoder transition mismatch."
+                )
+            hidden, current_nodes, current_weights, current_mask = down(
+                hidden,
+                current_nodes,
+                current_weights,
+                current_mask,
+            )
+            hidden = jax.nn.relu(hidden)
+        bottleneck_key = next(block_keys)
+        level_shapes.append(tuple(current_mask.shape[-self.spatial_ndim :]))
+        if return_diagnostics:
+            diagnostics.append(
+                self.bottleneck.diagnostics(
                     hidden,
                     condition,
                     axis_nodes=current_nodes,
                     source_mask=current_mask,
-                    key=block_key,
+                    key=bottleneck_key,
                 )
-                if not isinstance(up, _ResolutionConsistentTransitionND):
-                    raise RuntimeError(
-                        "Flower resolution-consistent decoder transition mismatch."
+            )
+        hidden = self.bottleneck(
+            hidden,
+            condition,
+            axis_nodes=current_nodes,
+            source_mask=current_mask,
+            key=bottleneck_key,
+        )
+        for block, up, skip_data in zip(
+            self.decoder_blocks,
+            self.up_convolutions,
+            reversed(skips),
+            strict=True,
+        ):
+            skip, target_nodes, target_weights, target_mask = skip_data
+            block_key = next(block_keys)
+            if return_diagnostics:
+                diagnostics.append(
+                    block.diagnostics(
+                        hidden,
+                        condition,
+                        axis_nodes=current_nodes,
+                        source_mask=current_mask,
+                        key=block_key,
                     )
-                hidden, current_nodes, current_weights, current_mask = up(
-                    hidden,
-                    current_nodes,
-                    current_weights,
-                    current_mask,
-                    target_nodes=target_nodes,
-                    target_weights=target_weights,
-                    target_mask=target_mask,
                 )
-                hidden = jax.nn.relu(hidden)
-                if hidden.shape[:-1] != skip.shape[:-1]:
-                    raise ValueError(
-                        f"Flower decoder and skip shapes disagree: {hidden.shape} versus {skip.shape}."
-                    )
-                hidden = jnp.concatenate((hidden, skip), axis=-1)
+            hidden = block(
+                hidden,
+                condition,
+                axis_nodes=current_nodes,
+                source_mask=current_mask,
+                key=block_key,
+            )
+            if not isinstance(up, _ResolutionConsistentTransitionND):
+                raise RuntimeError(
+                    "Flower resolution-consistent decoder transition mismatch."
+                )
+            hidden, current_nodes, current_weights, current_mask = up(
+                hidden,
+                current_nodes,
+                current_weights,
+                current_mask,
+                target_nodes=target_nodes,
+                target_weights=target_weights,
+                target_mask=target_mask,
+            )
+            hidden = jax.nn.relu(hidden)
+            if hidden.shape[:-1] != skip.shape[:-1]:
+                raise ValueError(
+                    f"Flower decoder and skip shapes disagree: {hidden.shape} versus {skip.shape}."
+                )
+            hidden = jnp.concatenate((hidden, skip), axis=-1)
+        return hidden
 
-        output = self.projection(jax.nn.relu(self.projection_hidden(hidden)))
+    def _execute_levels(
+        self,
+        hidden: Array,
+        condition: Array | None,
+        normalized_nodes: tuple[Array, ...],
+        axis_weights: tuple[Array, ...],
+        mask: Array,
+        key: EvalKey,
+        return_diagnostics: bool,
+        /,
+    ) -> tuple[Array, list[RectilinearWarpDiagnostics], list[tuple[int, ...]]]:
+        block_keys = iter(split_eval_key(key, 2 * self.levels - 1))
+        diagnostics: list[RectilinearWarpDiagnostics] = []
+        level_shapes: list[tuple[int, ...]] = []
+        if self.transition_mode == "learned":
+            hidden = self._execute_learned_levels(
+                hidden,
+                condition,
+                normalized_nodes,
+                mask,
+                block_keys,
+                diagnostics,
+                level_shapes,
+                return_diagnostics,
+            )
+        else:
+            hidden = self._execute_resolution_levels(
+                hidden,
+                condition,
+                normalized_nodes,
+                axis_weights,
+                mask,
+                block_keys,
+                diagnostics,
+                level_shapes,
+                return_diagnostics,
+            )
+        return hidden, diagnostics, level_shapes
+
+    def _decode_query(
+        self,
+        output: Array,
+        source_values: Array,
+        source_weights: Array,
+        normalized_nodes: tuple[Array, ...],
+        mask: Array,
+        query_coordinates: Array | None,
+        query_mask: Array | None,
+        query_weights: Array | None,
+        /,
+    ) -> Array:
         if query_coordinates is None:
             final_mask = (
                 mask
@@ -1381,6 +1408,70 @@ class Flower(AbstractOperatorModel):
                 mask,
                 final_mask,
             )
+        return output
+
+    def _evaluate(
+        self,
+        values: Array,
+        axes: tuple[OperatorAxis, ...],
+        condition: Array | None,
+        /,
+        *,
+        source_mask: Array | None = None,
+        query_coordinates: Array | None = None,
+        query_mask: Array | None = None,
+        query_weights: Array | None = None,
+        key: EvalKey = None,
+        return_diagnostics: bool = False,
+    ) -> tuple[Array, FlowerDiagnostics | None]:
+        array, case_shape = self._prepare_values(values, axes)
+        if condition is not None and tuple(condition.shape[:-1]) != case_shape:
+            raise ValueError(
+                f"Flower condition case shape must be {case_shape}; got {condition.shape[:-1]}."
+            )
+        spatial_shape = tuple(axis.size for axis in axes)
+        normalized_nodes, axis_weights, array = self._axis_geometry(axes, array)
+        mask, array = self._source_mask(
+            source_mask,
+            case_shape,
+            spatial_shape,
+            array,
+        )
+        source_values = array
+        source_weights = self._tensor_product_weights(axis_weights, case_shape)
+        if self.coordinate_embedding:
+            array = jnp.concatenate(
+                (
+                    array,
+                    self._coordinate_features(
+                        normalized_nodes,
+                        case_shape,
+                        array.dtype,
+                    ),
+                ),
+                axis=-1,
+            )
+        hidden = self.lift(array)
+        hidden, diagnostics, level_shapes = self._execute_levels(
+            hidden,
+            condition,
+            normalized_nodes,
+            axis_weights,
+            mask,
+            key,
+            return_diagnostics,
+        )
+        output = self.projection(jax.nn.relu(self.projection_hidden(hidden)))
+        output = self._decode_query(
+            output,
+            source_values,
+            source_weights,
+            normalized_nodes,
+            mask,
+            query_coordinates,
+            query_mask,
+            query_weights,
+        )
         result = output[..., 0] if self.out_size == "scalar" else output
         diagnostic_result = (
             FlowerDiagnostics(

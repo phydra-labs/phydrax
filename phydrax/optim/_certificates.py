@@ -107,14 +107,7 @@ def reconcile_optimization_status(
     )
 
 
-def _least_squares_objective(
-    problem: NonlinearLeastSquaresProblem,
-    parameters: Any,
-    args: Any,
-    /,
-    precision: NonlinearPrecisionPolicy,
-) -> Array:
-    residual, _ = problem.value(parameters, args)
+def _residual_objective(residual: Any, precision: NonlinearPrecisionPolicy, /) -> Array:
     flat = precision.accumulation(ravel_pytree(residual)[0])
     return precision.decision(0.5 * jnp.real(jnp.sum(jnp.conj(flat) * flat)))
 
@@ -145,12 +138,7 @@ def certify_least_squares_physical(
     physical_parameters = precision_.certificate(parameters)
     coordinates, unflatten = ravel_pytree(physical_parameters)
     physical_residual, _ = problem.value(physical_parameters, args)
-    objective = _least_squares_objective(
-        problem,
-        physical_parameters,
-        args,
-        precision_,
-    )
+    objective = _residual_objective(physical_residual, precision_)
     epsilon_dtype = (
         coordinates.real.dtype
         if precision_.certificate_dtype is None
@@ -163,94 +151,53 @@ def certify_least_squares_physical(
         lower_tree, upper_tree = problem.bounds.materialize(physical_parameters)
         lower = ravel_pytree(lower_tree)[0]
         upper = ravel_pytree(upper_tree)[0]
-    gradients = []
+    scale = jnp.sqrt(epsilon) * (1.0 + jnp.abs(coordinates))
+    step = scale if certificate_step is None else jnp.maximum(scale, certificate_step)
+    left = jnp.maximum(coordinates - lower, 0.0)
+    right = jnp.maximum(upper - coordinates, 0.0)
+    central = jnp.minimum(step, jnp.minimum(left, right))
+    forward = jnp.minimum(step, 0.5 * right)
+    backward = jnp.minimum(step, 0.5 * left)
+    fixed = jnp.isfinite(lower) & jnp.isfinite(upper) & (lower == upper)
+    use_central = (central > 0.0) & (central >= forward) & (central >= backward)
+    use_forward = (forward > 0.0) & (forward >= backward)
+    method = jnp.select(
+        [fixed, use_central, use_forward, backward > 0.0], [0, 1, 2, 3], default=4
+    )
+    distance = jnp.select(
+        [use_central, use_forward], [central, forward], default=backward
+    )
+
+    def evaluate(point: Array) -> Array:
+        sampled, _ = problem.value(unflatten(point), args)
+        return _residual_objective(sampled, precision_)
+
+    # Physical certification admits opaque host callbacks. Observe the complete
+    # stencil schedule once, then evaluate only its two actual points in order.
     evaluations = 1
-    for index in range(coordinates.size):
-        scale_step = jnp.sqrt(epsilon) * (1.0 + jnp.abs(coordinates[index]))
-        step = (
-            scale_step
-            if certificate_step is None
-            else jnp.maximum(scale_step, certificate_step)
-        )
-        lower_room = jnp.maximum(coordinates[index] - lower[index], 0.0)
-        upper_room = jnp.maximum(upper[index] - coordinates[index], 0.0)
-        central_step = jnp.minimum(
-            step,
-            jnp.minimum(lower_room, upper_room),
-        )
-        forward_step = jnp.minimum(step, 0.5 * upper_room)
-        backward_step = jnp.minimum(step, 0.5 * lower_room)
-        fixed = (
-            jnp.isfinite(lower[index])
-            & jnp.isfinite(upper[index])
-            & (lower[index] == upper[index])
-        )
-        use_central = (
-            (central_step > 0.0)
-            & (central_step >= forward_step)
-            & (central_step >= backward_step)
-        )
-        use_forward = (forward_step > 0.0) & (forward_step >= backward_step)
-        if bool(jax.device_get(fixed)):
-            gradient_value = jnp.asarray(0.0, dtype=objective.dtype)
-            used = 0
-        elif bool(jax.device_get(use_central)):
-            direction = jnp.zeros_like(coordinates).at[index].set(central_step)
-            plus = _least_squares_objective(
-                problem,
-                unflatten(coordinates + direction),
-                args,
-                precision_,
+    gradients = []
+    for index, branch in enumerate(jax.device_get(method).tolist()):
+        if branch in (0, 4):
+            gradients.append(
+                jnp.asarray(0.0 if branch == 0 else jnp.nan, dtype=objective.dtype)
             )
-            minus = _least_squares_objective(
-                problem,
-                unflatten(coordinates - direction),
-                args,
-                precision_,
-            )
-            gradient_value = (plus - minus) / (2.0 * central_step)
-            used = 2
-        elif bool(jax.device_get(use_forward)):
-            direction = jnp.zeros_like(coordinates).at[index].set(forward_step)
-            plus = _least_squares_objective(
-                problem,
-                unflatten(coordinates + direction),
-                args,
-                precision_,
-            )
-            plus_two = _least_squares_objective(
-                problem,
-                unflatten(coordinates + 2.0 * direction),
-                args,
-                precision_,
-            )
-            gradient_value = (-3.0 * objective + 4.0 * plus - plus_two) / (
-                2.0 * forward_step
-            )
-            used = 2
-        elif bool(jax.device_get(backward_step > 0.0)):
-            direction = jnp.zeros_like(coordinates).at[index].set(backward_step)
-            minus = _least_squares_objective(
-                problem,
-                unflatten(coordinates - direction),
-                args,
-                precision_,
-            )
-            minus_two = _least_squares_objective(
-                problem,
-                unflatten(coordinates - 2.0 * direction),
-                args,
-                precision_,
-            )
-            gradient_value = (3.0 * objective - 4.0 * minus + minus_two) / (
-                2.0 * backward_step
-            )
-            used = 2
+            continue
+        size = distance[index]
+        direction = jnp.zeros_like(coordinates).at[index].set(size)
+        if branch == 1:
+            plus = evaluate(coordinates + direction)
+            minus = evaluate(coordinates - direction)
+            derivative = (plus - minus) / (2.0 * size)
+        elif branch == 2:
+            plus = evaluate(coordinates + direction)
+            second = evaluate(coordinates + 2.0 * direction)
+            derivative = (-3.0 * objective + 4.0 * plus - second) / (2.0 * size)
         else:
-            gradient_value = jnp.asarray(jnp.nan, dtype=objective.dtype)
-            used = 0
-        gradients.append(gradient_value)
-        evaluations += used
+            minus = evaluate(coordinates - direction)
+            second = evaluate(coordinates - 2.0 * direction)
+            derivative = (3.0 * objective - 4.0 * minus + second) / (2.0 * size)
+        gradients.append(derivative)
+        evaluations += 2
     gradient_coordinates = jnp.stack(gradients)
     gradient = unflatten(gradient_coordinates)
     projected = (
@@ -302,12 +249,11 @@ def _independent_active_multipliers(
     active_mask: Array,
     precision: NonlinearPrecisionPolicy,
     linear: LinearSolvePolicy | None,
-) -> tuple[Array, Array]:
-    active_indices = [
-        int(index) for index in jax.device_get(jnp.where(active_mask)[0]).tolist()
-    ]
-    selected = list(active_indices)
+) -> tuple[Array, Array, Array]:
+    selected = jax.device_get(jnp.where(active_mask)[0]).tolist()
     equality_count = equality_jacobian.shape[0]
+    # Each removal changes the actual operator dimension passed to the linear
+    # policy. Padding would change rank/cutoff and provider resource evidence.
     while True:
         selected_indices = jnp.asarray(selected, dtype=jnp.int32)
         selected_jacobian = inequality_jacobian[selected_indices]
@@ -326,15 +272,22 @@ def _independent_active_multipliers(
                 linear,
             )
             multipliers = precision.direction(multiplier_result.value)
+            successful = multiplier_result.successful
         else:
             multipliers = jnp.empty((0,), dtype=gradient.dtype)
+            successful = jnp.asarray(True)
         selected_multipliers = multipliers[equality_count:]
-        selected_values = jax.device_get(selected_multipliers).tolist()
-        negative = [index for index, value in enumerate(selected_values) if value < 0.0]
-        if not negative:
+        if not selected:
             break
-        worst = min(negative, key=selected_values.__getitem__)
-        selected.pop(worst)
+        negative = selected_multipliers < 0.0
+        # Transfer only the next structural decision, not multiplier values.
+        # argmin chooses the first equal minimum, in the unchanged column order.
+        worst = jnp.argmin(jnp.where(negative, selected_multipliers, jnp.inf))
+        decision = jnp.where(successful & jnp.any(negative), worst, -1)
+        index = int(jax.device_get(decision))
+        if index < 0:
+            break
+        selected.pop(index)
     equality_multipliers = multipliers[:equality_count]
     inequality_multipliers = jnp.zeros(
         (inequality_jacobian.shape[0],),
@@ -344,7 +297,7 @@ def _independent_active_multipliers(
         inequality_multipliers = inequality_multipliers.at[
             jnp.asarray(selected, dtype=jnp.int32)
         ].set(selected_multipliers)
-    return equality_multipliers, inequality_multipliers
+    return equality_multipliers, inequality_multipliers, successful
 
 
 def certify_constrained_physical(
@@ -379,17 +332,20 @@ def certify_constrained_physical(
     tolerance_ = precision_.decision(tolerance)
     active_mask = evaluation.inequality_slacks <= jnp.sqrt(tolerance_)
     if kind == "active-kkt":
-        equality_multipliers, inequality_multipliers = _independent_active_multipliers(
-            evaluation.gradient,
-            equality_jacobian,
-            inequality_jacobian,
-            active_mask,
-            precision_,
-            linear,
+        equality_multipliers, inequality_multipliers, multiplier_successful = (
+            _independent_active_multipliers(
+                evaluation.gradient,
+                equality_jacobian,
+                inequality_jacobian,
+                active_mask,
+                precision_,
+                linear,
+            )
         )
     else:
         equality_multipliers = canonical.equality_multipliers
         inequality_multipliers = canonical.inequality_multipliers
+        multiplier_successful = jnp.asarray(True)
     gradient_ = precision_.accumulation(evaluation.gradient)
     equality_jacobian_ = precision_.accumulation(equality_jacobian)
     inequality_jacobian_ = precision_.accumulation(inequality_jacobian)
@@ -446,8 +402,10 @@ def certify_constrained_physical(
             linear,
         )
         regular = (
-            regularity_result.diagnostics.rank >= active_rows.shape[0]
-        ) & jnp.isfinite(regularity_result.diagnostics.condition_estimate)
+            regularity_result.successful
+            & (regularity_result.diagnostics.rank >= active_rows.shape[0])
+            & jnp.isfinite(regularity_result.diagnostics.condition_estimate)
+        )
     finite = (
         evaluation.finite
         & jnp.all(jnp.isfinite(equality_multipliers))
@@ -460,6 +418,7 @@ def certify_constrained_physical(
     certified = (
         finite
         & regular
+        & multiplier_successful
         & (stationarity <= tolerance_)
         & (primal <= tolerance_)
         & (dual <= tolerance_)

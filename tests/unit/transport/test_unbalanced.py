@@ -70,7 +70,7 @@ def _solver(
     )
 
 
-def test_unbalanced_scenario_1() -> None:
+def test_one_atom_unequal_mass_matches_generalized_kl_analytic_solution() -> None:
     source_mass = 2.0
     target_mass = 5.0
     cost = 3.0
@@ -107,6 +107,9 @@ def test_unbalanced_scenario_1() -> None:
         + result.target_marginal_regularization,
     )
     assert jnp.allclose(result.regularized_cost, result.dual_cost, atol=1e-9)
+
+
+def test_asymmetric_penalties_have_oriented_physical_semantics() -> None:
     source = _measure([[0.0]], [2.0])
     target = _measure([[1.0]], [5.0])
     source_relaxed = _solver()(
@@ -123,6 +126,9 @@ def test_unbalanced_scenario_1() -> None:
     )
     assert source_relaxed.problem.source_marginal_penalty == 0.2
     assert source_relaxed.problem.target_marginal_penalty == 4.0
+
+
+def test_large_marginal_penalties_recover_balanced_sinkhorn_for_unit_mass() -> None:
     source = phx.integration.discrete(
         jnp.asarray([[0.0], [1.0], [2.0]]),
         cx.AxisArray(jnp.asarray([0.2, 0.5, 0.3]), dims=("atom",)),
@@ -159,7 +165,7 @@ def test_unbalanced_scenario_1() -> None:
     )
 
 
-def test_unbalanced_scenario_2() -> None:
+def test_unbalanced_blockwise_transport_matches_dense_oracle() -> None:
     for block_size in [1, 2, 4, 8]:
         source = _measure(
             jnp.linspace(-1.0, 1.0, 5)[:, None],
@@ -193,6 +199,9 @@ def test_unbalanced_scenario_2() -> None:
             atol=1e-10,
         )
         assert jnp.allclose(blockwise.regularized_cost, dense.regularized_cost, rtol=1e-9)
+
+
+def test_unbalanced_transport_masks_zero_mass_rows() -> None:
     source = _measure(
         [[0.0], [jnp.nan], [2.0]],
         [1.0, jnp.nan, 3.0],
@@ -266,7 +275,7 @@ def test_unbalanced_solver_is_jittable_vmappable_and_differentiable() -> None:
     assert jnp.all(jnp.isfinite(mapped))
 
 
-def test_unbalanced_scenario_3() -> None:
+def test_nonconvergence_and_transport_mass_collapse_have_distinct_statuses() -> None:
     problem = _problem(
         _measure([[0.0], [1.0]], [1.0, 2.0]),
         _measure([[10.0], [12.0]], [2.0, 1.0]),
@@ -292,6 +301,11 @@ def test_unbalanced_scenario_3() -> None:
     assert collapsed.diagnostics.status == int(
         phx.transport.TransportStatus.TRANSPORT_MASS_COLLAPSED
     )
+
+
+def test_unbalanced_divergence_keeps_three_solves_mass_correction_and_prepared_target() -> (
+    None
+):
     source = _measure([[0.0], [1.0]], [1.0, 2.0])
     target = _measure([[0.5], [1.5]], [2.0, 3.0])
     solver = _solver()
@@ -316,6 +330,9 @@ def test_unbalanced_scenario_3() -> None:
     assert jnp.allclose(result.value, prepared.value, atol=1e-10)
     assert jnp.allclose(identical.value, 0.0, atol=1e-12)
     assert prepared.target_self is reference.target_self
+
+
+def test_unbalanced_training_term_rejects_nonconverged_scientific_solve() -> None:
     source = _measure([[0.0], [1.0]], [1.0, 2.0])
     target = _measure([[10.0], [12.0]], [2.0, 3.0])
     reference = phx.transport.prepare_unbalanced_sinkhorn_reference(
@@ -337,6 +354,9 @@ def test_unbalanced_scenario_3() -> None:
 
     with pytest.raises((ValueError, eqx.EquinoxRuntimeError), match="did not converge"):
         jax.block_until_ready(term.term_evaluation({}).value)
+
+
+def test_unbalanced_public_catalogs_are_explicit() -> None:
     transport_symbols = {
         "PreparedUnbalancedSinkhornReference",
         "UnbalancedSinkhorn",
@@ -353,6 +373,9 @@ def test_unbalanced_scenario_3() -> None:
     assert transport_symbols <= set(phx.transport.__all__)
     assert "spatial_unbalanced_sinkhorn_divergence" in phx.uq.__all__
     assert "SpatialUnbalancedSinkhornDivergenceTerm" in phx.terms.__all__
+
+
+def test_density_and_materialized_realization_inputs_preserve_physical_mass() -> None:
     base = _measure([[0.0], [1.0]], [1.0, 2.0], provenance="base-intensity")
     density = phx.integration.density(base, jnp.log(jnp.asarray([2.0, 3.0])))
     realization = phx.integration.materialize(base)

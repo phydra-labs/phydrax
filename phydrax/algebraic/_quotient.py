@@ -739,6 +739,51 @@ def _commutator_error(matrices: np.ndarray, /) -> float:
     return maximum
 
 
+def _quotient_multiplication(
+    plan: QuotientRootPlan,
+    monomials: np.ndarray,
+    basis_indices: tuple[int, ...],
+    pivot_indices: tuple[int, ...],
+    pivot_reductions: np.ndarray,
+    dtype: np.dtype,
+    /,
+) -> tuple[np.ndarray, bool]:
+    basis_lookup = {index: column for column, index in enumerate(basis_indices)}
+    pivot_lookup = {index: row for row, index in enumerate(pivot_indices)}
+    monomial_lookup = {
+        tuple(int(exponent) for exponent in np.take(monomials, index, axis=0)): index
+        for index in range(monomials.shape[0])
+    }
+    quotient_dimension = len(basis_indices)
+    multiplication = np.zeros(
+        (plan.variable_count, quotient_dimension, quotient_dimension),
+        dtype=dtype,
+    )
+    closure_valid = True
+    for variable in range(plan.variable_count):
+        increment = np.zeros((plan.variable_count,), dtype=np.int64)
+        increment[variable] = 1
+        for basis_column, monomial_index in enumerate(basis_indices):
+            monomial = np.take(monomials, monomial_index, axis=0)
+            product = tuple(int(exponent) for exponent in monomial + increment)
+            product_index = monomial_lookup.get(product)
+            if product_index is None:
+                closure_valid = False
+                continue
+            basis_row = basis_lookup.get(product_index)
+            if basis_row is not None:
+                multiplication[variable, basis_row, basis_column] = 1.0
+            else:
+                pivot_row = pivot_lookup.get(product_index)
+                if pivot_row is None:
+                    closure_valid = False
+                else:
+                    multiplication[variable, :, basis_column] = pivot_reductions[
+                        pivot_row
+                    ]
+    return multiplication, closure_valid
+
+
 def _prepare_numeric(
     system: SparsePolynomialSystem,
     plan: QuotientRootPlan,
@@ -886,38 +931,14 @@ def _prepare_numeric(
             refresh_count=refresh_count,
             prepared_id=prepared_id,
         )
-    basis_lookup = {index: column for column, index in enumerate(basis_indices)}
-    pivot_lookup = {index: row for row, index in enumerate(pivot_indices)}
-    monomial_lookup = {
-        tuple(int(exponent) for exponent in np.take(monomials, index, axis=0)): index
-        for index in range(monomials.shape[0])
-    }
-    multiplication = np.zeros(
-        (plan.variable_count, quotient_dimension, quotient_dimension),
-        dtype=np.result_type(host_matrix, np.complex128),
+    multiplication, closure_valid = _quotient_multiplication(
+        plan,
+        monomials,
+        basis_indices,
+        pivot_indices,
+        pivot_reductions,
+        np.result_type(host_matrix, np.complex128),
     )
-    closure_valid = True
-    for variable in range(plan.variable_count):
-        increment = np.zeros((plan.variable_count,), dtype=np.int64)
-        increment[variable] = 1
-        for basis_column, monomial_index in enumerate(basis_indices):
-            monomial = np.take(monomials, monomial_index, axis=0)
-            product = tuple(int(exponent) for exponent in monomial + increment)
-            product_index = monomial_lookup.get(product)
-            if product_index is None:
-                closure_valid = False
-                continue
-            basis_row = basis_lookup.get(product_index)
-            if basis_row is not None:
-                multiplication[variable, basis_row, basis_column] = 1.0
-            else:
-                pivot_row = pivot_lookup.get(product_index)
-                if pivot_row is None:
-                    closure_valid = False
-                else:
-                    multiplication[variable, :, basis_column] = pivot_reductions[
-                        pivot_row
-                    ]
     if not closure_valid:
         return _failed_prepared(
             system,
@@ -1064,7 +1085,10 @@ def _joint_schur_recovery(
             )
             best = (roots, weights, separation, lower_error, joint)
             best_scaled_separation = scaled
-    assert best is not None
+    if best is None:
+        raise np.linalg.LinAlgError(
+            "Joint Schur recovery found no comparable separation."
+        )
     return best
 
 

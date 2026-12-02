@@ -90,68 +90,22 @@ def _gate_conservation_residual(
     return residual
 
 
-def apply_abelian_two_site_gate(
-    state: AbelianMatrixProductState,
-    left_site: int,
-    gate: ArrayLike,
-    /,
-    *,
-    maximum_bond_dimension: int,
-    normalize: bool = True,
-    conservation_tolerance: float = 1e-10,
-    protected_charges: Sequence[Sequence[int]] = (),
-    prepared_routes: tuple[
-        tuple[
-            tuple[tuple[int, int, int], ...],
-            tuple[tuple[int, int, int], ...],
-        ],
-        ...,
-    ]
-    | None = None,
-) -> tuple[AbelianMatrixProductState, AbelianTensorTruncationEvidence]:
-    """Apply a conserving gate through sector blocks and truncate globally."""
+type _SectorRoute = tuple[tuple[int, int, int], ...]
+type _GateRoutes = tuple[tuple[_SectorRoute, _SectorRoute], ...]
+type _GateDecomposition = tuple[_SectorRoute, _SectorRoute, Array, Array, Array]
 
-    if not isinstance(state, AbelianMatrixProductState):
-        raise TypeError("state must be AbelianMatrixProductState.")
-    if (
-        not isinstance(left_site, Integral)
-        or isinstance(left_site, bool)
-        or not isinstance(maximum_bond_dimension, Integral)
-        or isinstance(maximum_bond_dimension, bool)
-    ):
-        raise TypeError("left_site and maximum_bond_dimension must be integers.")
-    site = int(left_site)
-    if not 0 <= site < state.site_count - 1:
-        raise ValueError("Two-site gate index is outside the Abelian MPS.")
-    capacity = int(maximum_bond_dimension)
-    if capacity < 1:
-        raise ValueError("maximum_bond_dimension must be positive.")
-    precision = state.precision
-    left_tensor = state.tensors[site]
-    right_tensor = state.tensors[site + 1]
+
+def _decompose_gate_sectors(
+    gate_: Array,
+    left_tensor: AbelianTensor,
+    right_tensor: AbelianTensor,
+    precision: TensorNetworkPrecisionPolicy,
+    prepared_routes: _GateRoutes | None,
+    /,
+) -> tuple[list[_GateDecomposition], list[Array], Array, int]:
     left_physical = left_tensor.layout.legs[1]
     middle = left_tensor.layout.legs[2]
     right_physical = right_tensor.layout.legs[1]
-    gate_ = precision.contraction(jnp.asarray(gate))
-    expected = (
-        left_physical.size,
-        right_physical.size,
-        left_physical.size,
-        right_physical.size,
-    )
-    if gate_.shape != expected:
-        raise ValueError("Abelian two-site gate shape is invalid.")
-    gate_ = eqx.error_if(
-        gate_,
-        _gate_conservation_residual(gate_, left_physical, right_physical)
-        > float(conservation_tolerance),
-        "Two-site gate violates the declared Abelian charge conservation.",
-    )
-    protected = tuple(
-        left_physical.group.normalize(charge) for charge in protected_charges
-    )
-    if len(set(protected)) != len(protected):
-        raise ValueError("Protected Abelian charges must be unique.")
     left_virtual = left_tensor.layout.legs[0]
     right_virtual = right_tensor.layout.legs[2]
     left_physical_offsets = _offsets(left_physical)
@@ -267,14 +221,24 @@ def apply_abelian_two_site_gate(
         decompositions.append((row_routes, column_routes, u_pad, s_pad, vh_pad))
         retained_spectra.append(s_pad)
         total_available += singular_values.shape[0]
+    return decompositions, retained_spectra, overflow_weight, total_available
+
+
+def _select_gate_modes(
+    retained_spectra: list[Array],
+    middle: AbelianLeg,
+    capacity: int,
+    protected: tuple[tuple[int, ...], ...],
+    overflow_weight: Array,
+    precision: TensorNetworkPrecisionPolicy,
+    /,
+) -> tuple[Array, int, Array]:
     spectrum = jnp.concatenate(retained_spectra)
     retained_limit = min(capacity, spectrum.shape[0])
     selected = jnp.zeros(spectrum.shape, dtype=jnp.bool_)
-    sector_starts = []
     cursor = 0
     protected_selected = 0
     for sector, charge in enumerate(middle.charges):
-        sector_starts.append(cursor)
         if charge in protected and middle.capacities[sector] > 0:
             local = retained_spectra[sector]
             local_index = jnp.argmax(jnp.abs(local))
@@ -295,6 +259,79 @@ def apply_abelian_two_site_gate(
     retained = retained_limit
     discarded_within = precision.sum(jnp.where(selected, 0.0, jnp.abs(spectrum) ** 2))
     discarded = precision.decision(discarded_within + overflow_weight)
+    return selected, retained, discarded
+
+
+def apply_abelian_two_site_gate(
+    state: AbelianMatrixProductState,
+    left_site: int,
+    gate: ArrayLike,
+    /,
+    *,
+    maximum_bond_dimension: int,
+    normalize: bool = True,
+    conservation_tolerance: float = 1e-10,
+    protected_charges: Sequence[Sequence[int]] = (),
+    prepared_routes: tuple[
+        tuple[
+            tuple[tuple[int, int, int], ...],
+            tuple[tuple[int, int, int], ...],
+        ],
+        ...,
+    ]
+    | None = None,
+) -> tuple[AbelianMatrixProductState, AbelianTensorTruncationEvidence]:
+    """Apply a conserving gate through sector blocks and truncate globally."""
+
+    if not isinstance(state, AbelianMatrixProductState):
+        raise TypeError("state must be AbelianMatrixProductState.")
+    if (
+        not isinstance(left_site, Integral)
+        or isinstance(left_site, bool)
+        or not isinstance(maximum_bond_dimension, Integral)
+        or isinstance(maximum_bond_dimension, bool)
+    ):
+        raise TypeError("left_site and maximum_bond_dimension must be integers.")
+    site = int(left_site)
+    if not 0 <= site < state.site_count - 1:
+        raise ValueError("Two-site gate index is outside the Abelian MPS.")
+    capacity = int(maximum_bond_dimension)
+    if capacity < 1:
+        raise ValueError("maximum_bond_dimension must be positive.")
+    precision = state.precision
+    left_tensor = state.tensors[site]
+    right_tensor = state.tensors[site + 1]
+    left_physical = left_tensor.layout.legs[1]
+    middle = left_tensor.layout.legs[2]
+    right_physical = right_tensor.layout.legs[1]
+    gate_ = precision.contraction(jnp.asarray(gate))
+    expected = (
+        left_physical.size,
+        right_physical.size,
+        left_physical.size,
+        right_physical.size,
+    )
+    if gate_.shape != expected:
+        raise ValueError("Abelian two-site gate shape is invalid.")
+    gate_ = eqx.error_if(
+        gate_,
+        _gate_conservation_residual(gate_, left_physical, right_physical)
+        > float(conservation_tolerance),
+        "Two-site gate violates the declared Abelian charge conservation.",
+    )
+    protected = tuple(
+        left_physical.group.normalize(charge) for charge in protected_charges
+    )
+    if len(set(protected)) != len(protected):
+        raise ValueError("Protected Abelian charges must be unique.")
+    decompositions, retained_spectra, overflow_weight, total_available = (
+        _decompose_gate_sectors(
+            gate_, left_tensor, right_tensor, precision, prepared_routes
+        )
+    )
+    selected, retained, discarded = _select_gate_modes(
+        retained_spectra, middle, capacity, protected, overflow_weight, precision
+    )
     left_blocks = [
         jnp.zeros(shape, dtype=gate_.dtype) for shape in left_tensor.layout.block_shapes
     ]

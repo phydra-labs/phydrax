@@ -35,7 +35,7 @@ def _rod(dimension: int) -> Any:
     )
 
 
-def test_rod_native_spaces_scenario_1() -> None:
+def test_rod_native_configuration_velocity_and_effort_spaces_preserve_shape() -> None:
     for dimension, orientation_shape, angular_shape, configuration_sizes in (
         (2, (2,), (2,), ((3, 2), (2,))),
         (3, (2, 4), (2, 3), ((3, 3), (2, 4))),
@@ -72,6 +72,9 @@ def test_rod_native_spaces_scenario_1() -> None:
         assert jnp.array_equal(replaced.orientations, state.orientations)
         assert jnp.array_equal(replaced.velocities, state.velocities)
         assert jnp.array_equal(replaced.angular_velocities, state.angular_velocities)
+
+
+def test_rod_native_space_shape_refusal_and_spatial_quaternion_layout() -> None:
     rod = _rod(3)
     with pytest.raises(ValueError, match="shape"):
         rod.effort_from_load(jnp.zeros((3, 3)), jnp.zeros((2, 4)))
@@ -87,6 +90,9 @@ def test_rod_native_spaces_scenario_1() -> None:
         "world_node_linear_velocity",
         "material_segment_angular_velocity",
     )
+
+
+def test_rod_native_load_effort_round_trip_preserves_virtual_work() -> None:
     rod = _rod(3)
     linear_velocity = jnp.asarray(((0.2, -0.1, 0.4), (-0.3, 0.5, 0.7), (0.6, -0.2, -0.8)))
     body_angular_velocity = jnp.asarray(((0.3, -0.4, 0.1), (-0.5, 0.2, 0.6)))

@@ -32,7 +32,7 @@ def _mixed_layout(dimension: Any = 2) -> Any:
     )
 
 
-def test_tensor_field_equivariance_scenario_1() -> None:
+def test_tensor_layout_round_trips_packed_fields_and_schema() -> None:
     layout = _mixed_layout()
     values = jnp.arange(5 * layout.channel_count, dtype="float64").reshape(
         5, layout.channel_count
@@ -48,6 +48,9 @@ def test_tensor_field_equivariance_scenario_1() -> None:
         values,
     )
     assert TensorFieldLayout.from_dict(layout.to_dict()).to_dict() == layout.to_dict()
+
+
+def test_tensor_actions_respect_variance_rank_and_reflection_parity() -> None:
     reflection = jnp.diag(jnp.array([1.0, -1.0]))
     vector = TensorType(("contravariant",), dimension=2)
     covector = TensorType(("covariant",), dimension=2)
@@ -67,6 +70,11 @@ def test_tensor_field_equivariance_scenario_1() -> None:
     matrix = jnp.array([[1.0, 2.0], [3.0, 4.0]])
     expected = reflection @ matrix @ reflection.T
     assert jnp.array_equal(rank_two.transform(matrix, reflection), expected)
+
+
+def test_tensor_normalization_contract_rejects_non_equivariant_affine_statistics() -> (
+    None
+):
     layout = _mixed_layout()
     valid_scale = (2.0, 3.0, 4.0, 4.0, 5.0)
     valid_offset = (1.0, -2.0, 0.0, 0.0, 0.0)
@@ -82,6 +90,9 @@ def test_tensor_field_equivariance_scenario_1() -> None:
             valid_scale,
             (1.0, -2.0, 0.1, 0.0, 0.0),
         )
+
+
+def test_builtin_finite_groups_have_exact_group_metadata() -> None:
     for construct, order, proper in (
         (FiniteOrthogonalGroup.c4, 4, True),
         (FiniteOrthogonalGroup.d4, 8, False),
@@ -101,6 +112,9 @@ def test_tensor_field_equivariance_scenario_1() -> None:
             assert group.compose(inverse, left) == identity
         restored = FiniteOrthogonalGroup.from_dict(group.to_dict())
         assert restored.fingerprint == group.fingerprint
+
+
+def test_finite_group_field_actions_compose_for_mixed_tensor_fields_under_jit() -> None:
     group = FiniteOrthogonalGroup.d4()
     layout = _mixed_layout()
     values = jnp.arange(5 * 5 * layout.channel_count, dtype="float64").reshape(

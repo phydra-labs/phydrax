@@ -179,23 +179,20 @@ def immersed_profile_record(
     return {**core, "candidate_profile_id": canonical_fingerprint(core)}
 
 
-def build_immersed_candidate(
+def _admit_immersed_candidate(
     profile: ImmersedDNSQualificationProfile,
     campaign: ImmersedReferenceCampaignPlan,
     regime: ImmersedBodyRegimePlan,
     coverage: QualificationCoverageReport,
     admission: ImmersedRuntimeAdmissionResult,
-    run_spec: ResolvedRunSpec,
     evidence: Sequence[QualificationEvidence],
+    reference_manifests: Sequence[ReferenceArtifactManifest],
     /,
-    *,
-    at_time: int,
-    reference_manifests: Sequence[ReferenceArtifactManifest] = (),
-    restart_relation: TopologyRestartRelation | None = None,
-    restart_admission: RestartAdmission | None = None,
-) -> dict[str, object]:
-    """Bind one exact immersed route to evidence while remaining unreleased."""
-
+) -> tuple[
+    tuple[ReferenceArtifactManifest, ...],
+    dict[str, tuple[QualificationEvidence, ...]],
+    dict[str, tuple[str, ...]],
+]:
     if not isinstance(profile, ImmersedDNSQualificationProfile):
         raise TypeError("profile must be an ImmersedDNSQualificationProfile.")
     if not isinstance(campaign, ImmersedReferenceCampaignPlan):
@@ -250,6 +247,25 @@ def build_immersed_candidate(
         )
         for name, values in grouped.items()
     }
+    return references, grouped, subject_failures
+
+
+def _immersed_candidate_gates(
+    profile: ImmersedDNSQualificationProfile,
+    regime: ImmersedBodyRegimePlan,
+    coverage: QualificationCoverageReport,
+    admission: ImmersedRuntimeAdmissionResult,
+    run_spec: ResolvedRunSpec,
+    references: tuple[ReferenceArtifactManifest, ...],
+    grouped: Mapping[str, tuple[QualificationEvidence, ...]],
+    subject_failures: Mapping[str, tuple[str, ...]],
+    at_time: int,
+    restart_relation: TopologyRestartRelation | None,
+    restart_admission: RestartAdmission | None,
+    /,
+) -> tuple[
+    dict[str, dict[str, object]], dict[str, object] | None, dict[str, object], str
+]:
     scientific_failures: list[str] = []
     scientific_gaps: list[str] = []
     if coverage.outcome == "failed":
@@ -345,6 +361,43 @@ def build_immersed_candidate(
         if "inconclusive" in outcomes
         else "passed"
     )
+    return gates, restart_record, run_record, status
+
+
+def build_immersed_candidate(
+    profile: ImmersedDNSQualificationProfile,
+    campaign: ImmersedReferenceCampaignPlan,
+    regime: ImmersedBodyRegimePlan,
+    coverage: QualificationCoverageReport,
+    admission: ImmersedRuntimeAdmissionResult,
+    run_spec: ResolvedRunSpec,
+    evidence: Sequence[QualificationEvidence],
+    /,
+    *,
+    at_time: int,
+    reference_manifests: Sequence[ReferenceArtifactManifest] = (),
+    restart_relation: TopologyRestartRelation | None = None,
+    restart_admission: RestartAdmission | None = None,
+) -> dict[str, object]:
+    """Bind one exact immersed route to evidence while remaining unreleased."""
+
+    references, grouped, subject_failures = _admit_immersed_candidate(
+        profile, campaign, regime, coverage, admission, evidence, reference_manifests
+    )
+    gates, restart_record, run_record, status = _immersed_candidate_gates(
+        profile,
+        regime,
+        coverage,
+        admission,
+        run_spec,
+        references,
+        grouped,
+        subject_failures,
+        at_time,
+        restart_relation,
+        restart_admission,
+    )
+    runtime = admission.runtime_evidence
     core = {
         "kind": "immersed-commercial-qualification-candidate",
         "route": regime.regime,

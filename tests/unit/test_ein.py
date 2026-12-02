@@ -14,10 +14,12 @@ import pytest
 import phydrax as phx
 
 
-def test_ein_scenario_1() -> None:
+def test_ein_public_facade_exposes_native_operations() -> None:
     assert phx.ein.__all__ == ["contract", "rearrange", "reduce", "repeat"]
     assert phx.ein.contract is oe.contract
 
+
+def test_ein_rearrange_preserves_order_and_zero_elements() -> None:
     values = jnp.arange(6.0).reshape(2, 3)
     weight = jnp.arange(12.0).reshape(3, 4)
     apply = jax.jit(
@@ -73,6 +75,9 @@ def test_ein_scenario_1() -> None:
         row=2,
     )
     assert factored_empty.shape == (2, 0)
+
+
+def test_ein_reduce_matches_axis_reference_and_precision() -> None:
     cases = (
         ("sum", jnp.sum, jnp.arange(24).reshape(2, 3, 4)),
         ("mean", jnp.mean, jnp.arange(24.0).reshape(2, 3, 4)),
@@ -129,7 +134,7 @@ def test_ein_scenario_1() -> None:
             )
 
 
-def test_ein_scenario_2() -> None:
+def test_ein_repeat_preserves_existing_axes_and_empty_support() -> None:
     values = jnp.arange(6).reshape(2, 3)
     repeated = phx.ein.repeat(
         values,
@@ -155,6 +160,9 @@ def test_ein_scenario_2() -> None:
         replica=2,
     )
     assert empty.shape == (0, 2, 3)
+
+
+def test_ein_pattern_errors_report_source_location() -> None:
     cases: tuple[tuple[Callable[[], object], str], ...] = (
         (lambda: phx.ein.rearrange(jnp.ones((2,)), "axis"), "exactly one"),
         (
@@ -242,6 +250,9 @@ def test_ein_scenario_2() -> None:
         with pytest.raises((TypeError, ValueError), match=message) as error:
             call()
         assert "^" in str(error.value), message
+
+
+def test_ein_transform_requires_static_integer_extent() -> None:
     transform = jax.jit(
         lambda values, copies: phx.ein.repeat(
             values,

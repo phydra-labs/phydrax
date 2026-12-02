@@ -53,7 +53,7 @@ def _source() -> Any:
     }
 
 
-def test_polymer_construction_scenario_1() -> None:
+def test_recipe_adapter_and_lowering_preserve_explicit_material_semantics() -> None:
     adapted = pc.polymer_recipe_from_mapping(
         _source(), phx.atomistic.AtomisticUnitSystem.reduced()
     )
@@ -67,6 +67,9 @@ def test_polymer_construction_scenario_1() -> None:
     assert (
         pc.polymer_recipe_to_mapping(adapted.recipe)["material_id"] == "two-chain-network"
     )
+
+
+def test_nonperiodic_reaction_epoch_is_atomic_and_network_observable() -> None:
     adapted = pc.polymer_recipe_from_mapping(
         _source(), phx.atomistic.AtomisticUnitSystem.reduced()
     )
@@ -100,6 +103,9 @@ def test_polymer_construction_scenario_1() -> None:
     assert repair.event.reaction_kind is pc.PolymerReactionKind.REPAIR
     assert int(repaired_network.component_count) == 2
     np.testing.assert_allclose(repaired_network.conversion, 0.0)
+
+
+def test_periodic_cure_requires_explicit_winding_and_detects_spanning_cycle() -> None:
     cell = phx.discretization.PeriodicCell(jnp.eye(3) * 8.0)
     adapted = pc.polymer_recipe_from_mapping(
         _source(), phx.atomistic.AtomisticUnitSystem.reduced(), cell=cell

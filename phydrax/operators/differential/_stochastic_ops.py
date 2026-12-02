@@ -202,9 +202,11 @@ class _KolmogorovCallable(StrictModule):
 
         if self.covariance is None:
             return out
-        assert self.observable_hessian is not None
+        observable_hessian = self.observable_hessian
+        if observable_hessian is None:
+            raise RuntimeError("A diffusive generator requires the observable Hessian.")
         hessian_value = jnp.asarray(
-            self.observable_hessian.func(
+            observable_hessian.func(
                 *_field_args(args, self.hessian_positions), key=key, **kwargs
             )
         )

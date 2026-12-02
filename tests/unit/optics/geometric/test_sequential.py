@@ -61,7 +61,7 @@ def _one_surface(
     )
 
 
-def test_sequential_scenario_1() -> None:
+def test_sequential_optics_intersects_declared_analytic_surfaces() -> None:
     for kind, curvature, conic, coefficient in (
         ("plane", 0.0, 0.0, 0.0),
         ("sphere", 0.2, 0.0, 0.0),
@@ -94,6 +94,9 @@ def test_sequential_scenario_1() -> None:
             np.testing.assert_allclose(
                 result.rays.origins[2], 1.0 + expected_sag, atol=2.0e-9
             )
+
+
+def test_sequential_optics_spherical_refraction_preserves_snell_invariant() -> None:
     prepared = _one_surface(
         "sphere", curvature=0.2, z=1.0, aperture=None, maximum_distance=20.0
     ).prepare()
@@ -102,6 +105,9 @@ def test_sequential_scenario_1() -> None:
     assert bool(result.successful)
     np.testing.assert_allclose(result.rays.origins, (0.0, 0.0, 1.0), atol=1.0e-11)
     np.testing.assert_allclose(result.rays.geometric_path_lengths, 2.0, atol=1.0e-11)
+
+
+def test_sequential_optics_rejects_invalid_total_internal_route() -> None:
     prepared = _one_surface(
         "sphere", curvature=1.0, z=1.0, aperture=None, maximum_distance=5.0
     ).prepare()
@@ -113,6 +119,9 @@ def test_sequential_scenario_1() -> None:
         result.status,
         (SequentialOpticsStatus.MISSED_SURFACE, SequentialOpticsStatus.TANGENT_SURFACE),
     )
+
+
+def test_sequential_optics_even_asphere_uses_declared_aperture() -> None:
     prepared = _one_surface(
         "even-asphere",
         curvature=0.0,
@@ -140,7 +149,7 @@ def test_sequential_scenario_1() -> None:
     assert float(result.rays.origins[0]) < 0.2
 
 
-def test_sequential_scenario_2() -> None:
+def test_circular_aperture_boundary_and_clipping_are_explicit() -> None:
     prepared = _one_surface("plane", aperture=0.5).prepare()
     origins = jnp.asarray(((0.5, 0.0, 0.0), (0.5001, 0.0, 0.0)))
     directions = jnp.broadcast_to(jnp.asarray((0.0, 0.0, 1.0)), origins.shape)
@@ -156,6 +165,9 @@ def test_sequential_scenario_2() -> None:
     )
     np.testing.assert_allclose(result.rays.origins[1], origins[1])
     assert int(result.traversed_surfaces[1]) == 0
+
+
+def test_plane_hit_failures_have_distinct_statuses() -> None:
     prepared = _one_surface("plane", aperture=None, maximum_distance=0.5).prepare()
     origins = jnp.asarray(
         (
@@ -191,6 +203,9 @@ def test_sequential_scenario_2() -> None:
         ),
     )
     assert not np.any(np.asarray(result.successful))
+
+
+def test_forward_hit_from_wrong_normal_side_is_rejected() -> None:
     prepared = _one_surface("plane", aperture=2.0).prepare()
     result = prepared.execute(jnp.asarray((0.0, 0.0, 2.0)), jnp.asarray((0.0, 0.0, -1.0)))
 
@@ -200,7 +215,7 @@ def test_sequential_scenario_2() -> None:
     np.testing.assert_allclose(result.rays.origins, (0.0, 0.0, 2.0))
 
 
-def test_sequential_scenario_3() -> None:
+def test_conic_tangent_is_detected_without_a_sign_change() -> None:
     prepared = _one_surface(
         "conic",
         curvature=1.0,
@@ -214,6 +229,9 @@ def test_sequential_scenario_3() -> None:
 
     assert not bool(result.successful)
     assert int(result.status) == int(SequentialOpticsStatus.TANGENT_SURFACE)
+
+
+def test_invalid_sag_domain_and_solver_exhaustion_are_distinct() -> None:
     invalid_domain = _one_surface(
         "conic", curvature=1.0, conic=0.0, aperture=0.9, maximum_distance=3.0
     ).prepare()
@@ -237,6 +255,9 @@ def test_sequential_scenario_3() -> None:
         jnp.asarray((0.7, 0.0, 0.0)), jnp.asarray((0.2, 0.0, 1.0))
     )
     assert int(exhausted_result.status) == int(SequentialOpticsStatus.ROOT_NONCONVERGENCE)
+
+
+def test_transmit_tir_fails_but_declared_reflection_succeeds() -> None:
     theta = np.deg2rad(60.0)
     direction = jnp.asarray((np.sin(theta), 0.0, np.cos(theta)))
     transmit = _one_surface(
@@ -262,7 +283,9 @@ def test_sequential_scenario_3() -> None:
     np.testing.assert_allclose(reflected.rays.refractive_indices, 1.5)
 
 
-def test_sequential_scenario_4() -> None:
+def test_multiple_surfaces_accumulate_geometric_and_optical_path_only_on_success() -> (
+    None
+):
     plan = SequentialOpticsPlan(
         (_frame(1.0), _frame(3.0)),
         ("plane", "plane"),
@@ -285,6 +308,9 @@ def test_sequential_scenario_4() -> None:
     np.testing.assert_allclose(result.rays.geometric_path_lengths, 3.0)
     np.testing.assert_allclose(result.rays.optical_path_lengths, 4.0)
     np.testing.assert_allclose(result.rays.refractive_indices, 1.0)
+
+
+def test_fixed_layout_validation_rejects_non_neutral_rows_and_index_crossing() -> None:
     with pytest.raises(ValueError, match="Plane rows"):
         _one_surface("plane", curvature=0.1)
     with pytest.raises(ValueError, match="Sphere rows"):
@@ -293,6 +319,9 @@ def test_sequential_scenario_4() -> None:
         _one_surface("plane", interaction="reflect", indices=(1.0, 1.5))
     with pytest.raises(ValueError, match="sag domain"):
         _one_surface("conic", curvature=1.0, conic=0.0, aperture=1.1)
+
+
+def test_prepared_work_bounds_are_static_and_exact() -> None:
     plan = SequentialOpticsPlan(
         (_frame(1.0), _frame(2.0), _frame(3.0), _frame(4.0)),
         ("plane", "sphere", "conic", "even-asphere"),

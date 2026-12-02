@@ -808,7 +808,7 @@ def test_cochain_routes_refuse_unknown_selectors_and_invalid_degrees() -> None:
         )
 
 
-def test_operator_cochain_scenario_1() -> None:
+def test_zero_update_topological_block_has_exact_semigroup_identity() -> None:
     complex_ir = _square_complex()
     block = phx.nn.operator.architectures.TopologicalCochainBlock(
         2,
@@ -839,6 +839,9 @@ def test_operator_cochain_scenario_1() -> None:
 
     assert jnp.array_equal(one_step, hidden)
     assert jnp.array_equal(three_steps, hidden)
+
+
+def test_targetless_operator_fit_requires_explicit_physics_and_scaling() -> None:
     dataset = _targetless_dataset(cases=2)
     model = _small_cochain_model(key=jr.key(32))
     common: dict[str, Any] = {

@@ -259,35 +259,21 @@ def run_benchmarks(*, repeats: int = 10) -> dict[str, Any]:
             repeats=repeats,
         ),
     }
+    _measure_bspline_campaign(records, repeats)
+    records["fourier_points_chunked_2d"]["relative_error"] = (
+        _fourier_chunking_relative_error(point_values, point_query)
+    )
+    return {
+        "jax_version": jax.__version__,
+        "backend": jax.default_backend(),
+        "repeats": repeats,
+        "records": records,
+    }
+
+
+def _measure_bspline_campaign(records: dict[str, dict[str, Any]], repeats: int) -> None:
     bspline_query = jnp.linspace(0.0, 1.0, 8192)
-    for degree in (1, 3, 5):
-        for control_count in (32, 257, 4096):
-            knots = _open_uniform_knots(control_count, degree)
-            values = jnp.linspace(
-                -1.0,
-                1.0,
-                control_count * 8,
-            ).reshape((control_count, 8))
-            key = f"bspline_dynamic_p{degree}_c{control_count}"
-            records[key] = _benchmark(
-                lambda query, knots=knots, values=values, degree=degree: (
-                    apply_gather_stencil(
-                        values,
-                        bspline_stencil(
-                            knots,
-                            query,
-                            degree=degree,
-                        ),
-                    ).values
-                ),
-                bspline_query,
-                repeats=repeats,
-            )
-            plan = bspline_stencil(knots, bspline_query, degree=degree)
-            records[key]["plan_bytes"] = _stencil_bytes(plan)
-            records[key]["dense_plan_bytes"] = int(
-                bspline_query.size * control_count * bspline_query.dtype.itemsize
-            )
+    _measure_dynamic_bspline_ladder(records, bspline_query, repeats)
 
     representative_knots = _open_uniform_knots(257, 3)
     representative_values = jnp.linspace(-1.0, 1.0, 257 * 8).reshape((257, 8))
@@ -435,6 +421,47 @@ def run_benchmarks(*, repeats: int = 10) -> dict[str, Any]:
     records["bspline_precomputed_cases_p3_c257"]["plan_bytes"] = _stencil_bytes(
         case_stencil
     )
+
+
+def _measure_dynamic_bspline_ladder(
+    records: dict[str, dict[str, Any]],
+    bspline_query: jax.Array,
+    repeats: int,
+) -> None:
+    for degree in (1, 3, 5):
+        for control_count in (32, 257, 4096):
+            knots = _open_uniform_knots(control_count, degree)
+            values = jnp.linspace(
+                -1.0,
+                1.0,
+                control_count * 8,
+            ).reshape((control_count, 8))
+            key = f"bspline_dynamic_p{degree}_c{control_count}"
+            records[key] = _benchmark(
+                lambda query, knots=knots, values=values, degree=degree: (
+                    apply_gather_stencil(
+                        values,
+                        bspline_stencil(
+                            knots,
+                            query,
+                            degree=degree,
+                        ),
+                    ).values
+                ),
+                bspline_query,
+                repeats=repeats,
+            )
+            plan = bspline_stencil(knots, bspline_query, degree=degree)
+            records[key]["plan_bytes"] = _stencil_bytes(plan)
+            records[key]["dense_plan_bytes"] = int(
+                bspline_query.size * control_count * bspline_query.dtype.itemsize
+            )
+
+
+def _fourier_chunking_relative_error(
+    point_values: jax.Array,
+    point_query: jax.Array,
+) -> float:
     direct_reference = fourier_interpolate(
         point_values,
         point_query,
@@ -447,15 +474,7 @@ def run_benchmarks(*, repeats: int = 10) -> dict[str, Any]:
         query_chunk_size=2048,
     ).values
     direct_norm = jnp.linalg.norm(direct_reference)
-    records["fourier_points_chunked_2d"]["relative_error"] = float(
-        jnp.linalg.norm(chunked_values - direct_reference) / direct_norm
-    )
-    return {
-        "jax_version": jax.__version__,
-        "backend": jax.default_backend(),
-        "repeats": repeats,
-        "records": records,
-    }
+    return float(jnp.linalg.norm(chunked_values - direct_reference) / direct_norm)
 
 
 def _parser() -> argparse.ArgumentParser:

@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from fractions import Fraction
 from typing import final
@@ -18,6 +18,7 @@ from ..._trainable import NonTrainableState
 from ...discretization import (
     _cell_geometry as cell_geometry_owner,
     CellGeometrySpec,
+    CellMesh,
 )
 from ...discretization._cell_geometry import (
     CellGeometryRestrictionSource,
@@ -25,16 +26,22 @@ from ...discretization._cell_geometry import (
 )
 from ...discretization._cell_geometry_validity import cell_geometry_id
 from ...discretization._coordinate_enclosure import compose_expression, RationalPolynomial
+from ...discretization._exact_algebraic_geometry import rational_coefficient
+from ...discretization._nested_reference import ExactReferenceChartControl
 from ...discretization._nested_reference_types import (
     ExactReferenceChartExpression,
     freeze_reference_chart_arguments,
     ReferenceCellMapWitnesses,
 )
-from ...discretization._reference_cell import reference_cell_topology
+from ...discretization._reference_cell import (
+    reference_cell_topology,
+    ReferenceCellTopology,
+)
 from ...discretization._topology import simplex_volume_entities, volume_cell_entity_rows
 from ...geometry._affine_plc_domain import AffinePlcDomain
 from ...geometry._domain_coverage import PiecewiseLinearDomain
 from ...geometry._mapped_reference_boundary import MappedReferenceBoundarySource
+from ...geometry._mapped_reference_domain import MappedReferenceDomain
 from ...geometry._piecewise_linear_boundary import PiecewiseLinearBoundarySource
 from ...geometry._planar_primitives import intersection as planar_intersection
 from ...geometry._source_boundary_records import (
@@ -369,6 +376,306 @@ def physical_plc_tetrahedra(
     return PhysicalPlcTetrahedra(geometry, points, cells)
 
 
+def _mapped_plc_target_incidence(
+    mesh: CellMesh,
+    cell_ids: tuple[int, ...],
+    dimension: int,
+    /,
+) -> tuple[dict[frozenset[int], int], np.ndarray, dict[int, list[tuple[int, int]]]]:
+    """Resolve recovered simplicial incidence to stable target IDs and local owners."""
+    vertices = simplex_volume_entities(mesh)[dimension - 1]
+    rows = {
+        frozenset(int(value) for value in entity): row
+        for row, entity in enumerate(vertices)
+    }
+    ids = np.asarray(mesh.entity_set(dimension).entity_ids, dtype=np.int64)
+    incidence = volume_cell_entity_rows(mesh, np.asarray(cell_ids, dtype=np.int64))[
+        dimension - 1
+    ]
+    owners: dict[int, list[tuple[int, int]]] = {}
+    for cell_row, cell_id in enumerate(cell_ids):
+        for local, entity_row in enumerate(incidence[cell_row].tolist()):
+            owners.setdefault(int(entity_row), []).append((cell_id, local))
+    return rows, ids, owners
+
+
+def _mapped_plc_local_root_face(
+    root_topology_by_kind: Mapping[str, ReferenceCellTopology],
+    cell_kind: str,
+    reference_points: tuple[tuple[Fraction, ...], ...],
+    /,
+) -> int:
+    topology = root_topology_by_kind[cell_kind]
+    candidates: list[int] = []
+    for local_face, local_vertices in enumerate(topology.entities[2]):
+        if cell_kind in {"tetrahedron", "simplex:3"}:
+            opposite = next(
+                index
+                for index in range(len(topology.vertices))
+                if index not in local_vertices
+            )
+            for point in reference_points:
+                barycentric = (Fraction(1) - sum(point), *point)
+                if barycentric[opposite] != 0:
+                    break
+            else:
+                candidates.append(local_face)
+        elif cell_kind == "hexahedron":
+            face = tuple(
+                tuple(
+                    Fraction.from_float(float(value))
+                    for value in topology.vertices[int(index)]
+                )
+                for index in local_vertices
+            )
+            constant_axes = tuple(
+                axis
+                for axis in range(3)
+                if all(point[axis] == face[0][axis] for point in face)
+            )
+            if len(constant_axes) != 1:
+                continue
+            axis = constant_axes[0]
+            if all(point[axis] == face[0][axis] for point in reference_points):
+                candidates.append(local_face)
+        else:
+            raise ValueError(
+                "Mapped PLC source chart witness encountered an unsupported root cell kind."
+            )
+    if len(candidates) != 1:
+        raise ValueError("A mapped PLC output face must lie on one exact root-cell face.")
+    return candidates[0]
+
+
+def _plc_chart_cross(
+    first: tuple[Fraction, Fraction], second: tuple[Fraction, Fraction], /
+) -> Fraction:
+    return first[0] * second[1] - first[1] * second[0]
+
+
+def _plc_chart_area2(points: tuple[tuple[Fraction, Fraction], ...], /) -> Fraction:
+    return sum(
+        (
+            _plc_chart_cross(points[row], points[(row + 1) % len(points)])
+            for row in range(len(points))
+        ),
+        Fraction(0),
+    )
+
+
+def _plc_triangle_parameters(
+    point: tuple[Fraction, Fraction],
+    triangle: tuple[tuple[Fraction, Fraction], ...],
+    /,
+) -> tuple[Fraction, Fraction]:
+    first = (triangle[1][0] - triangle[0][0], triangle[1][1] - triangle[0][1])
+    second = (triangle[2][0] - triangle[0][0], triangle[2][1] - triangle[0][1])
+    delta = (point[0] - triangle[0][0], point[1] - triangle[0][1])
+    determinant = _plc_chart_cross(first, second)
+    if determinant == 0:
+        raise ValueError("Mapped root-face triangle chart is singular.")
+    return _plc_chart_cross(delta, second) / determinant, _plc_chart_cross(
+        first, delta
+    ) / determinant
+
+
+def _mapped_plc_face_owner(
+    query: MappedReferenceBoundarySource,
+    face_row: int,
+    target_face_owners: dict[int, list[tuple[int, int]]],
+    charts_by_face_key: dict[tuple[int, tuple[str, tuple[str, ...]]], list[str]],
+    source_key: tuple[str, tuple[str, ...]],
+    controls_by_cell: dict[int, ExactReferenceChartControl],
+    /,
+) -> tuple[int, int]:
+    """Require a unique target owner on the source query’s selected root side."""
+    owners = target_face_owners.get(face_row, ())
+    if not 1 <= len(owners) <= 2:
+        raise ValueError(
+            "A mapped PLC boundary facet must have one or two target cell/local-face owners."
+        )
+    # The query retains one root-face side per material interface; witness
+    # the target owner whose exact root cell is that selected side.
+    selected_root_cells = {
+        int(query.polygon_root_cell_global_ids[query.chart_row(2, chart_id)])
+        for (_, key), chart_ids_for_face in charts_by_face_key.items()
+        if key == source_key
+        for chart_id in chart_ids_for_face
+    }
+    side_owners = tuple(
+        owner
+        for owner in owners
+        if owner[0] in controls_by_cell
+        and controls_by_cell[owner[0]].source_cell_id in selected_root_cells
+    )
+    if len(side_owners) != 1:
+        raise ValueError(
+            "A mapped PLC boundary facet must have one target owner on its selected root side."
+        )
+    return side_owners[0]
+
+
+def _mapped_plc_face_chart_pieces(
+    query: MappedReferenceBoundarySource,
+    candidates: list[str],
+    root_cell_id: int,
+    root_local_face: int,
+    target_uv: tuple[tuple[Fraction, Fraction], ...],
+    target_reference_corners: tuple[tuple[Fraction, ...], ...],
+    target_area: Fraction,
+    /,
+) -> Iterator[
+    tuple[
+        str,
+        str,
+        tuple[str, ...],
+        tuple[tuple[Fraction, ...], ...],
+        tuple[tuple[Fraction, Fraction], ...],
+        int,
+    ]
+]:
+    """Prove a complete exact triangle-chart partition on one selected recovered facet."""
+    covered_area = Fraction(0)
+    for chart_id in candidates:
+        chart_row = query.chart_row(2, chart_id)
+        if (
+            int(query.polygon_root_cell_global_ids[chart_row]) != root_cell_id
+            or int(query.polygon_root_local_face_indices[chart_row]) != root_local_face
+        ):
+            continue
+        source_uv = tuple(query.chart_face_uv(chart_id))
+        clipped = planar_intersection(target_uv, source_uv)
+        if len(clipped) < 3:
+            continue
+        area = abs(_plc_chart_area2(clipped))
+        if area == 0:
+            continue
+        covered_area += area
+        source_entity_id, occurrence = query.chart_source_key(2, chart_id)
+        for triangle_row in range(1, len(clipped) - 1):
+            uv_triangle = (
+                clipped[0],
+                clipped[triangle_row],
+                clipped[triangle_row + 1],
+            )
+            target_parameters = tuple(
+                _plc_triangle_parameters(point, target_uv) for point in uv_triangle
+            )
+            source_parameters = tuple(
+                _plc_triangle_parameters(point, source_uv) for point in uv_triangle
+            )
+            target_reference_triangle = tuple(
+                tuple(
+                    target_reference_corners[0][axis]
+                    + target_parameters[point_row][0]
+                    * (
+                        target_reference_corners[1][axis]
+                        - target_reference_corners[0][axis]
+                    )
+                    + target_parameters[point_row][1]
+                    * (
+                        target_reference_corners[2][axis]
+                        - target_reference_corners[0][axis]
+                    )
+                    for axis in range(3)
+                )
+                for point_row in range(3)
+            )
+            target_orientation = _plc_chart_cross(
+                (
+                    target_parameters[1][0] - target_parameters[0][0],
+                    target_parameters[1][1] - target_parameters[0][1],
+                ),
+                (
+                    target_parameters[2][0] - target_parameters[0][0],
+                    target_parameters[2][1] - target_parameters[0][1],
+                ),
+            )
+            source_orientation = _plc_chart_cross(
+                (
+                    source_parameters[1][0] - source_parameters[0][0],
+                    source_parameters[1][1] - source_parameters[0][1],
+                ),
+                (
+                    source_parameters[2][0] - source_parameters[0][0],
+                    source_parameters[2][1] - source_parameters[0][1],
+                ),
+            )
+            if target_orientation == 0 or source_orientation == 0:
+                raise ValueError(
+                    "Mapped PLC source/target chart intersection is degenerate."
+                )
+            yield (
+                chart_id,
+                source_entity_id,
+                occurrence,
+                target_reference_triangle,
+                source_parameters,
+                1 if target_orientation * source_orientation > 0 else -1,
+            )
+    if covered_area != target_area:
+        raise ValueError(
+            "Mapped PLC source charts do not exactly partition a recovered target facet."
+        )
+
+
+def _mapped_plc_face_source_bank(
+    source: NativePlcSource,
+    domain: MappedReferenceDomain,
+    construction: VolumeConstruction,
+    query: MappedReferenceBoundarySource,
+    /,
+) -> tuple[
+    set[tuple[str, tuple[str, ...]]],
+    set[tuple[str, tuple[str, ...]]],
+    dict[tuple[int, tuple[str, tuple[str, ...]]], list[str]],
+    dict[str, ReferenceCellTopology],
+    dict[int, int],
+    np.ndarray,
+    np.ndarray,
+]:
+    """Declare source chart scopes and bind them to the exact root facet incidence banks."""
+    source_keys = {
+        source.source_entity_key_for_scope(2, int(entity_id))
+        for entity_id in source.scope_entity_ids(2).tolist()
+    }
+    selected_keys = set(query.face_scope_keys)
+    charts_by_face_key: dict[tuple[int, tuple[str, tuple[str, ...]]], list[str]] = {}
+    for chart_id in query.face_chart_ids:
+        key = query.chart_source_key(2, chart_id)
+        if key not in source_keys:
+            raise ValueError(
+                "Mapped PLC query chart is not bound to its source entity bank."
+            )
+        chart_row = query.chart_row(2, chart_id)
+        root_face_id = int(query.polygon_root_face_global_ids[chart_row])
+        charts_by_face_key.setdefault((root_face_id, key), []).append(chart_id)
+
+    root_mesh = domain.reference_mesh
+    root_topology_by_kind = {
+        kind: reference_cell_topology(kind)
+        for kind in {
+            control.source_cell_kind for control in construction.reference_chart_controls
+        }
+    }
+    root_cell_rows = {
+        int(identifier): row for row, identifier in enumerate(domain.root_cell_ids)
+    }
+    _, root_cell_face_rows = volume_cell_entity_rows(
+        root_mesh, np.asarray(domain.root_cell_ids, dtype=np.int64)
+    )
+    root_face_ids = np.asarray(root_mesh.entity_set(2).entity_ids, dtype=np.int64)
+    return (
+        source_keys,
+        selected_keys,
+        charts_by_face_key,
+        root_topology_by_kind,
+        root_cell_rows,
+        root_cell_face_rows,
+        root_face_ids,
+    )
+
+
 @checked
 def mapped_plc_boundary_chart_witness(
     source: NativePlcSource,
@@ -408,33 +715,6 @@ def mapped_plc_boundary_chart_witness(
             "Every mapped PLC tetrahedron needs one exact target-to-root chart."
         )
 
-    def cross2(
-        first: tuple[Fraction, Fraction], second: tuple[Fraction, Fraction], /
-    ) -> Fraction:
-        return first[0] * second[1] - first[1] * second[0]
-
-    def signed_double_area(points: tuple[tuple[Fraction, Fraction], ...], /) -> Fraction:
-        return sum(
-            cross2(points[row], points[(row + 1) % len(points)])
-            for row in range(len(points))
-        )
-
-    def triangle_parameters(
-        point: tuple[Fraction, Fraction],
-        triangle: tuple[tuple[Fraction, Fraction], ...],
-        /,
-    ) -> tuple[Fraction, Fraction]:
-        first = (triangle[1][0] - triangle[0][0], triangle[1][1] - triangle[0][1])
-        second = (triangle[2][0] - triangle[0][0], triangle[2][1] - triangle[0][1])
-        delta = (point[0] - triangle[0][0], point[1] - triangle[0][1])
-        determinant = cross2(first, second)
-        if determinant == 0:
-            raise ValueError("Mapped root-face triangle chart is singular.")
-        return cross2(delta, second) / determinant, cross2(first, delta) / determinant
-
-    # Use the same exact convex restriction as the global-affine PLC charts.
-    clip_triangle = planar_intersection
-
     target_topology = reference_cell_topology(block.cell_kind)
     target_local_faces = tuple(
         tuple(int(value) for value in face) for face in target_topology.entities[2]
@@ -443,101 +723,19 @@ def mapped_plc_boundary_chart_witness(
         tuple(Fraction.from_float(float(value)) for value in point)
         for point in target_topology.vertices
     )
-    _, target_face_vertices = simplex_volume_entities(mesh)
-    target_face_rows = {
-        frozenset(int(value) for value in face): row
-        for row, face in enumerate(target_face_vertices)
-    }
-    target_face_ids = np.asarray(mesh.entity_set(2).entity_ids, dtype=np.int64)
-    _, target_cell_face_rows = volume_cell_entity_rows(
-        mesh, np.asarray(cell_ids, dtype=np.int64)
+    target_face_rows, target_face_ids, target_face_owners = _mapped_plc_target_incidence(
+        mesh, cell_ids, 2
     )
-    target_cell_row_by_id = {identifier: row for row, identifier in enumerate(cell_ids)}
-    target_face_owners: dict[int, list[tuple[int, int]]] = {}
-    for target_cell_id, target_row in target_cell_row_by_id.items():
-        for local_face, face_row in enumerate(target_cell_face_rows[target_row].tolist()):
-            target_face_owners.setdefault(int(face_row), []).append(
-                (target_cell_id, local_face)
-            )
 
-    source_keys = {
-        source.source_entity_key_for_scope(2, int(entity_id))
-        for entity_id in source.scope_entity_ids(2).tolist()
-    }
-    selected_keys = set(query.face_scope_keys)
-    charts_by_face_key: dict[tuple[int, tuple[str, tuple[str, ...]]], list[str]] = {}
-    for chart_id in query.face_chart_ids:
-        key = query.chart_source_key(2, chart_id)
-        if key not in source_keys:
-            raise ValueError(
-                "Mapped PLC query chart is not bound to its source entity bank."
-            )
-        chart_row = query.chart_row(2, chart_id)
-        root_face_id = int(query.polygon_root_face_global_ids[chart_row])
-        charts_by_face_key.setdefault((root_face_id, key), []).append(chart_id)
-
-    root_mesh = domain.reference_mesh
-    root_topology_by_kind = {
-        kind: reference_cell_topology(kind)
-        for kind in {
-            control.source_cell_kind for control in construction.reference_chart_controls
-        }
-    }
-    root_cell_rows = {
-        int(identifier): row for row, identifier in enumerate(domain.root_cell_ids)
-    }
-    _, root_cell_face_rows = volume_cell_entity_rows(
-        root_mesh, np.asarray(domain.root_cell_ids, dtype=np.int64)
-    )
-    root_face_ids = np.asarray(root_mesh.entity_set(2).entity_ids, dtype=np.int64)
-
-    def local_root_face(
-        cell_kind: str,
-        reference_points: tuple[tuple[Fraction, ...], ...],
-        /,
-    ) -> int:
-        topology = root_topology_by_kind[cell_kind]
-        candidates: list[int] = []
-        for local_face, local_vertices in enumerate(topology.entities[2]):
-            if cell_kind in {"tetrahedron", "simplex:3"}:
-                opposite = next(
-                    index
-                    for index in range(len(topology.vertices))
-                    if index not in local_vertices
-                )
-                for point in reference_points:
-                    barycentric = (Fraction(1) - sum(point), *point)
-                    if barycentric[opposite] != 0:
-                        break
-                else:
-                    candidates.append(local_face)
-            elif cell_kind == "hexahedron":
-                face = tuple(
-                    tuple(
-                        Fraction.from_float(float(value))
-                        for value in topology.vertices[int(index)]
-                    )
-                    for index in local_vertices
-                )
-                constant_axes = tuple(
-                    axis
-                    for axis in range(3)
-                    if all(point[axis] == face[0][axis] for point in face)
-                )
-                if len(constant_axes) != 1:
-                    continue
-                axis = constant_axes[0]
-                if all(point[axis] == face[0][axis] for point in reference_points):
-                    candidates.append(local_face)
-            else:
-                raise ValueError(
-                    "Mapped PLC source chart witness encountered an unsupported root cell kind."
-                )
-        if len(candidates) != 1:
-            raise ValueError(
-                "A mapped PLC output face must lie on one exact root-cell face."
-            )
-        return candidates[0]
+    (
+        source_keys,
+        selected_keys,
+        charts_by_face_key,
+        root_topology_by_kind,
+        root_cell_rows,
+        root_cell_face_rows,
+        root_face_ids,
+    ) = _mapped_plc_face_source_bank(source, domain, construction, query)
 
     chart_cell_ids: list[int] = []
     chart_face_ids: list[int] = []
@@ -571,30 +769,14 @@ def mapped_plc_boundary_chart_witness(
             raise ValueError(
                 "Recovered PLC boundary facet is absent from target connectivity."
             )
-        owners = target_face_owners.get(face_row, ())
-        if not 1 <= len(owners) <= 2:
-            raise ValueError(
-                "A mapped PLC boundary facet must have one or two target cell/local-face owners."
-            )
-        # The query retains one root-face side per material interface; witness
-        # the target owner whose exact root cell is that selected side.
-        selected_root_cells = {
-            int(query.polygon_root_cell_global_ids[query.chart_row(2, chart_id)])
-            for (_, key), chart_ids_for_face in charts_by_face_key.items()
-            if key == source_key
-            for chart_id in chart_ids_for_face
-        }
-        side_owners = tuple(
-            owner
-            for owner in owners
-            if owner[0] in controls_by_cell
-            and controls_by_cell[owner[0]].source_cell_id in selected_root_cells
+        target_cell_id, target_local_face = _mapped_plc_face_owner(
+            query,
+            face_row,
+            target_face_owners,
+            charts_by_face_key,
+            source_key,
+            controls_by_cell,
         )
-        if len(side_owners) != 1:
-            raise ValueError(
-                "A mapped PLC boundary facet must have one target owner on its selected root side."
-            )
-        target_cell_id, target_local_face = side_owners[0]
         control = controls_by_cell[target_cell_id]
         target_local_vertices = target_local_faces[target_local_face]
         target_reference_corners = tuple(
@@ -603,7 +785,8 @@ def mapped_plc_boundary_chart_witness(
         root_reference_corners = tuple(
             control.source_reference_vertices[index] for index in target_local_vertices
         )
-        root_local_face = local_root_face(
+        root_local_face = _mapped_plc_local_root_face(
+            root_topology_by_kind,
             control.source_cell_kind,
             root_reference_corners,
         )
@@ -620,7 +803,7 @@ def mapped_plc_boundary_chart_witness(
                 np.asarray(root_reference_corners, dtype=object),
             )
         )
-        target_area = abs(signed_double_area(target_uv))
+        target_area = abs(_plc_chart_area2(target_uv))
         if target_area == 0:
             raise ValueError(
                 "Mapped PLC target boundary facet is degenerate in its exact root-face chart."
@@ -630,93 +813,31 @@ def mapped_plc_boundary_chart_witness(
             raise ValueError(
                 "Mapped PLC target facet has no matching exact source chart."
             )
-        covered_area = Fraction(0)
-        for chart_id in candidates:
-            chart_row = query.chart_row(2, chart_id)
-            if (
-                int(query.polygon_root_cell_global_ids[chart_row])
-                != control.source_cell_id
-                or int(query.polygon_root_local_face_indices[chart_row])
-                != root_local_face
-            ):
-                continue
-            source_uv = tuple(query.chart_face_uv(chart_id))
-            clipped = clip_triangle(target_uv, source_uv)
-            if len(clipped) < 3:
-                continue
-            area = abs(signed_double_area(clipped))
-            if area == 0:
-                continue
-            covered_area += area
-            source_entity_id, occurrence = query.chart_source_key(2, chart_id)
-            for triangle_row in range(1, len(clipped) - 1):
-                uv_triangle = (
-                    clipped[0],
-                    clipped[triangle_row],
-                    clipped[triangle_row + 1],
-                )
-                target_parameters = tuple(
-                    triangle_parameters(point, target_uv) for point in uv_triangle
-                )
-                source_parameters = tuple(
-                    triangle_parameters(point, source_uv) for point in uv_triangle
-                )
-                target_reference_triangle = tuple(
-                    tuple(
-                        target_reference_corners[0][axis]
-                        + target_parameters[point_row][0]
-                        * (
-                            target_reference_corners[1][axis]
-                            - target_reference_corners[0][axis]
-                        )
-                        + target_parameters[point_row][1]
-                        * (
-                            target_reference_corners[2][axis]
-                            - target_reference_corners[0][axis]
-                        )
-                        for axis in range(3)
-                    )
-                    for point_row in range(3)
-                )
-                target_orientation = cross2(
-                    (
-                        target_parameters[1][0] - target_parameters[0][0],
-                        target_parameters[1][1] - target_parameters[0][1],
-                    ),
-                    (
-                        target_parameters[2][0] - target_parameters[0][0],
-                        target_parameters[2][1] - target_parameters[0][1],
-                    ),
-                )
-                source_orientation = cross2(
-                    (
-                        source_parameters[1][0] - source_parameters[0][0],
-                        source_parameters[1][1] - source_parameters[0][1],
-                    ),
-                    (
-                        source_parameters[2][0] - source_parameters[0][0],
-                        source_parameters[2][1] - source_parameters[0][1],
-                    ),
-                )
-                if target_orientation == 0 or source_orientation == 0:
-                    raise ValueError(
-                        "Mapped PLC source/target chart intersection is degenerate."
-                    )
-                chart_cell_ids.append(target_cell_id)
-                chart_face_ids.append(int(target_face_ids[face_row]))
-                chart_local_faces.append(target_local_face)
-                target_reference_rows.append(target_reference_triangle)
-                chart_ids.append(chart_id)
-                source_entity_ids.append(source_entity_id)
-                occurrence_paths.append(occurrence)
-                source_parameter_rows.append(source_parameters)
-                orientations.append(
-                    1 if target_orientation * source_orientation > 0 else -1
-                )
-        if covered_area != target_area:
-            raise ValueError(
-                "Mapped PLC source charts do not exactly partition a recovered target facet."
-            )
+        for (
+            chart_id,
+            source_entity_id,
+            occurrence,
+            target_triangle,
+            parameters,
+            orientation,
+        ) in _mapped_plc_face_chart_pieces(
+            query,
+            candidates,
+            control.source_cell_id,
+            root_local_face,
+            target_uv,
+            target_reference_corners,
+            target_area,
+        ):
+            chart_cell_ids.append(target_cell_id)
+            chart_face_ids.append(int(target_face_ids[face_row]))
+            chart_local_faces.append(target_local_face)
+            target_reference_rows.append(target_triangle)
+            chart_ids.append(chart_id)
+            source_entity_ids.append(source_entity_id)
+            occurrence_paths.append(occurrence)
+            source_parameter_rows.append(parameters)
+            orientations.append(orientation)
     if not chart_cell_ids:
         raise ValueError("Mapped PLC boundary query produced no target chart witnesses.")
     target_reference_values = np.asarray(
@@ -822,6 +943,201 @@ def mapped_plc_point_witness(
     )
 
 
+type _ExactPlcPoints = tuple[tuple[Fraction, ...], ...]
+
+
+def _mapped_plc_root_edge_strata(
+    domain: MappedReferenceDomain,
+    /,
+) -> tuple[
+    Callable[[int, _ExactPlcPoints], _ExactPlcPoints], Callable[[int, int, int], bool]
+]:
+    """Bind exact physical root points and original edge/face/cell stratum membership."""
+    root_mesh = domain.reference_mesh
+    root_reference_geometry = CellGeometrySpec.affine(root_mesh)
+    root_cell_rows = {
+        int(identifier): row for row, identifier in enumerate(domain.root_cell_ids)
+    }
+    root_entity_ids = {
+        dimension: np.asarray(root_mesh.entity_set(dimension).entity_ids, dtype=np.int64)
+        for dimension in (1, 2)
+    }
+    root_cell_edge_rows, root_cell_face_rows = volume_cell_entity_rows(
+        root_mesh, np.asarray(domain.root_cell_ids, dtype=np.int64)
+    )
+    root_cell_entity_rows = {1: root_cell_edge_rows, 2: root_cell_face_rows}
+
+    def root_global_points(
+        cell_id: int,
+        points: tuple[tuple[Fraction, ...], ...],
+        /,
+    ) -> tuple[tuple[Fraction, ...], ...]:
+        return tuple(
+            tuple(
+                rational_coefficient(value, role="Mapped PLC root reference point")
+                for value in point
+            )
+            for point in root_reference_geometry.evaluate_exact(
+                root_mesh,
+                np.asarray((cell_id,), dtype=np.int64),
+                (points,),
+            )[0]
+        )
+
+    def belongs_to_root_stratum(cell_id: int, dimension: int, entity_id: int, /) -> bool:
+        if dimension == 3:
+            return cell_id == entity_id
+        root_row = root_cell_rows.get(cell_id)
+        if root_row is None:
+            return False
+        entity_rows = root_cell_entity_rows[dimension][root_row]
+        actual_ids = root_entity_ids[dimension][entity_rows]
+        return entity_id in set(int(value) for value in actual_ids.tolist())
+
+    return root_global_points, belongs_to_root_stratum
+
+
+def _mapped_plc_line_parameters(
+    points: tuple[tuple[Fraction, ...], ...],
+    first: tuple[Fraction, ...],
+    last: tuple[Fraction, ...],
+    /,
+) -> tuple[Fraction, ...] | None:
+    delta = tuple(right - left for left, right in zip(first, last, strict=True))
+    varying = tuple(axis for axis, value in enumerate(delta) if value != 0)
+    if not varying:
+        raise ValueError("Mapped source segment has a degenerate exact root chart.")
+    axis = varying[0]
+    result = []
+    for point in points:
+        parameter = (point[axis] - first[axis]) / delta[axis]
+        if any(
+            first[other] + parameter * delta[other] != point[other]
+            for other in range(len(delta))
+        ):
+            return None
+        result.append(parameter)
+    return tuple(result)
+
+
+def _mapped_plc_edge_partition(
+    query: MappedReferenceBoundarySource,
+    owners: list[tuple[int, int]],
+    controls_by_cell: dict[int, ExactReferenceChartControl],
+    target_local_edges: tuple[tuple[int, ...], ...],
+    source_key: tuple[str, tuple[str, ...]],
+    charts_by_key: dict[tuple[str, tuple[str, ...]], list[str]],
+    root_global_points: Callable[[int, _ExactPlcPoints], _ExactPlcPoints],
+    belongs_to_root_stratum: Callable[[int, int, int], bool],
+    /,
+) -> list[
+    tuple[
+        int,
+        int,
+        str,
+        tuple[Fraction, Fraction],
+        _ExactPlcPoints,
+        tuple[Fraction, Fraction],
+    ]
+]:
+    """Select the ordered exact source intervals for one complete recovered target edge."""
+    candidates: list[
+        tuple[
+            int,
+            int,
+            str,
+            tuple[Fraction, Fraction],
+            tuple[tuple[Fraction, ...], ...],
+            tuple[Fraction, Fraction],
+        ]
+    ] = []
+    for target_cell_id, target_local_edge in owners:
+        control = controls_by_cell[target_cell_id]
+        target_local_vertices = target_local_edges[target_local_edge]
+        target_reference_points = tuple(
+            control.source_reference_vertices[index] for index in target_local_vertices
+        )
+        target_global_points = root_global_points(
+            control.source_cell_id, target_reference_points
+        )
+        for chart_id in charts_by_key.get(source_key, ()):
+            chart_row = query.chart_row(1, chart_id)
+            root_dimension = int(query.segment_root_dimensions[chart_row])
+            root_entity_id = int(query.segment_root_entity_global_ids[chart_row])
+            root_cell_id = int(query.segment_root_cell_global_ids[chart_row])
+            if root_dimension not in (1, 2, 3):
+                continue
+            if not belongs_to_root_stratum(
+                control.source_cell_id, root_dimension, root_entity_id
+            ):
+                continue
+            if not belongs_to_root_stratum(root_cell_id, root_dimension, root_entity_id):
+                continue
+            source_reference_points = tuple(
+                tuple(Fraction(*value) for value in point)
+                for point in query.segment_root_reference_rational_tokens[chart_row]
+            )
+            source_global_points = root_global_points(
+                root_cell_id, source_reference_points
+            )
+            parameters = _mapped_plc_line_parameters(
+                target_global_points,
+                source_global_points[0],
+                source_global_points[1],
+            )
+            if parameters is not None and parameters[0] != parameters[1]:
+                first = max(Fraction(0), min(parameters))
+                last = min(Fraction(1), max(parameters))
+                if first >= last:
+                    continue
+                source_parameters = (
+                    (first, last) if parameters[1] > parameters[0] else (last, first)
+                )
+                target_interval = (
+                    (source_parameters[0] - parameters[0])
+                    / (parameters[1] - parameters[0]),
+                    (source_parameters[1] - parameters[0])
+                    / (parameters[1] - parameters[0]),
+                )
+                references = tuple(
+                    tuple(
+                        target_reference_points[0][axis]
+                        + t
+                        * (
+                            target_reference_points[1][axis]
+                            - target_reference_points[0][axis]
+                        )
+                        for axis in range(3)
+                    )
+                    for t in target_interval
+                )
+                candidates.append(
+                    (
+                        target_cell_id,
+                        target_local_edge,
+                        chart_id,
+                        source_parameters,
+                        references,
+                        target_interval,
+                    )
+                )
+    if not candidates:
+        raise ValueError("Mapped PLC output edge has no exact authored root-curve chart.")
+    owner = min(candidate[0] for candidate in candidates)
+    selected = sorted(
+        (candidate for candidate in candidates if candidate[0] == owner),
+        key=lambda candidate: min(candidate[5]),
+    )
+    intervals = tuple((min(candidate[5]), max(candidate[5])) for candidate in selected)
+    if (
+        intervals[0][0] != 0
+        or intervals[-1][1] != 1
+        or any(left[1] != right[0] for left, right in zip(intervals, intervals[1:]))
+    ):
+        raise ValueError("Mapped source curve pieces do not partition the target edge.")
+    return selected
+
+
 @checked
 def mapped_plc_edge_chart_witness(
     source: NativePlcSource,
@@ -863,24 +1179,9 @@ def mapped_plc_edge_chart_witness(
     target_local_edges = tuple(
         tuple(int(value) for value in edge) for edge in target_topology.entities[1]
     )
-    target_edge_vertices, _ = simplex_volume_entities(mesh)
-    target_edge_rows = {
-        frozenset(int(value) for value in edge): row
-        for row, edge in enumerate(target_edge_vertices)
-    }
-    target_edge_ids = np.asarray(mesh.entity_set(1).entity_ids, dtype=np.int64)
-    target_cell_edge_rows, _ = volume_cell_entity_rows(
-        mesh, np.asarray(target_cell_ids, dtype=np.int64)
+    target_edge_rows, target_edge_ids, target_edge_owners = _mapped_plc_target_incidence(
+        mesh, target_cell_ids, 1
     )
-    target_cell_row_by_id = {
-        identifier: row for row, identifier in enumerate(target_cell_ids)
-    }
-    target_edge_owners: dict[int, list[tuple[int, int]]] = {}
-    for target_cell_id, target_row in target_cell_row_by_id.items():
-        for local_edge, edge_row in enumerate(target_cell_edge_rows[target_row].tolist()):
-            target_edge_owners.setdefault(int(edge_row), []).append(
-                (target_cell_id, local_edge)
-            )
 
     source_keys = {
         source.source_entity_key_for_scope(1, int(entity_id))
@@ -896,68 +1197,7 @@ def mapped_plc_edge_chart_witness(
             )
         charts_by_key.setdefault(key, []).append(chart_id)
 
-    root_mesh = domain.reference_mesh
-    root_reference_geometry = CellGeometrySpec.affine(root_mesh)
-    root_cell_rows = {
-        int(identifier): row for row, identifier in enumerate(domain.root_cell_ids)
-    }
-    root_entity_ids = {
-        dimension: np.asarray(root_mesh.entity_set(dimension).entity_ids, dtype=np.int64)
-        for dimension in (1, 2)
-    }
-    root_cell_edge_rows, root_cell_face_rows = volume_cell_entity_rows(
-        root_mesh, np.asarray(domain.root_cell_ids, dtype=np.int64)
-    )
-    root_cell_entity_rows = {1: root_cell_edge_rows, 2: root_cell_face_rows}
-
-    def root_global_points(
-        cell_id: int,
-        points: tuple[tuple[Fraction, ...], ...],
-        /,
-    ) -> tuple[tuple[Fraction, ...], ...]:
-        return tuple(
-            tuple(
-                value if isinstance(value, Fraction) else Fraction(value)
-                for value in point
-            )
-            for point in root_reference_geometry.evaluate_exact(
-                root_mesh,
-                np.asarray((cell_id,), dtype=np.int64),
-                (points,),
-            )[0]
-        )
-
-    def belongs_to_root_stratum(cell_id: int, dimension: int, entity_id: int, /) -> bool:
-        if dimension == 3:
-            return cell_id == entity_id
-        root_row = root_cell_rows.get(cell_id)
-        if root_row is None:
-            return False
-        entity_rows = root_cell_entity_rows[dimension][root_row]
-        actual_ids = root_entity_ids[dimension][entity_rows]
-        return entity_id in set(int(value) for value in actual_ids.tolist())
-
-    def line_parameters(
-        points: tuple[tuple[Fraction, ...], ...],
-        first: tuple[Fraction, ...],
-        last: tuple[Fraction, ...],
-        /,
-    ) -> tuple[Fraction, ...] | None:
-        delta = tuple(right - left for left, right in zip(first, last, strict=True))
-        varying = tuple(axis for axis, value in enumerate(delta) if value != 0)
-        if not varying:
-            raise ValueError("Mapped source segment has a degenerate exact root chart.")
-        axis = varying[0]
-        result = []
-        for point in points:
-            parameter = (point[axis] - first[axis]) / delta[axis]
-            if any(
-                first[other] + parameter * delta[other] != point[other]
-                for other in range(len(delta))
-            ):
-                return None
-            result.append(parameter)
-        return tuple(result)
+    root_global_points, belongs_to_root_stratum = _mapped_plc_root_edge_strata(domain)
 
     chart_cell_ids: list[int] = []
     chart_edge_ids: list[int] = []
@@ -1000,107 +1240,16 @@ def mapped_plc_edge_chart_witness(
             raise ValueError(
                 "Recovered PLC segment has no target cell/local-edge incidence."
             )
-        candidates: list[
-            tuple[
-                int,
-                int,
-                str,
-                tuple[Fraction, Fraction],
-                tuple[tuple[Fraction, ...], ...],
-                tuple[Fraction, Fraction],
-            ]
-        ] = []
-        for target_cell_id, target_local_edge in owners:
-            control = controls_by_cell[target_cell_id]
-            target_local_vertices = target_local_edges[target_local_edge]
-            target_reference_points = tuple(
-                control.source_reference_vertices[index]
-                for index in target_local_vertices
-            )
-            target_global_points = root_global_points(
-                control.source_cell_id, target_reference_points
-            )
-            for chart_id in charts_by_key.get(source_key, ()):
-                chart_row = query.chart_row(1, chart_id)
-                root_dimension = int(query.segment_root_dimensions[chart_row])
-                root_entity_id = int(query.segment_root_entity_global_ids[chart_row])
-                root_cell_id = int(query.segment_root_cell_global_ids[chart_row])
-                if root_dimension not in (1, 2, 3):
-                    continue
-                if not belongs_to_root_stratum(
-                    control.source_cell_id, root_dimension, root_entity_id
-                ):
-                    continue
-                if not belongs_to_root_stratum(
-                    root_cell_id, root_dimension, root_entity_id
-                ):
-                    continue
-                source_reference_points = tuple(
-                    tuple(Fraction(*value) for value in point)
-                    for point in query.segment_root_reference_rational_tokens[chart_row]
-                )
-                source_global_points = root_global_points(
-                    root_cell_id, source_reference_points
-                )
-                parameters = line_parameters(
-                    target_global_points,
-                    source_global_points[0],
-                    source_global_points[1],
-                )
-                if parameters is not None and parameters[0] != parameters[1]:
-                    first = max(Fraction(0), min(parameters))
-                    last = min(Fraction(1), max(parameters))
-                    if first >= last:
-                        continue
-                    source_parameters = (
-                        (first, last) if parameters[1] > parameters[0] else (last, first)
-                    )
-                    target_interval = tuple(
-                        (value - parameters[0]) / (parameters[1] - parameters[0])
-                        for value in source_parameters
-                    )
-                    references = tuple(
-                        tuple(
-                            target_reference_points[0][axis]
-                            + t
-                            * (
-                                target_reference_points[1][axis]
-                                - target_reference_points[0][axis]
-                            )
-                            for axis in range(3)
-                        )
-                        for t in target_interval
-                    )
-                    candidates.append(
-                        (
-                            target_cell_id,
-                            target_local_edge,
-                            chart_id,
-                            source_parameters,
-                            references,
-                            target_interval,
-                        )
-                    )
-        if not candidates:
-            raise ValueError(
-                "Mapped PLC output edge has no exact authored root-curve chart."
-            )
-        owner = min(candidate[0] for candidate in candidates)
-        selected = sorted(
-            (candidate for candidate in candidates if candidate[0] == owner),
-            key=lambda candidate: min(candidate[5]),
+        selected = _mapped_plc_edge_partition(
+            query,
+            owners,
+            controls_by_cell,
+            target_local_edges,
+            source_key,
+            charts_by_key,
+            root_global_points,
+            belongs_to_root_stratum,
         )
-        intervals = tuple(
-            (min(candidate[5]), max(candidate[5])) for candidate in selected
-        )
-        if (
-            intervals[0][0] != 0
-            or intervals[-1][1] != 1
-            or any(left[1] != right[0] for left, right in zip(intervals, intervals[1:]))
-        ):
-            raise ValueError(
-                "Mapped source curve pieces do not partition the target edge."
-            )
         for (
             target_cell_id,
             target_local_edge,

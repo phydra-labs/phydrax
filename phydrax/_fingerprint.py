@@ -84,13 +84,15 @@ def canonical_fingerprint(value: Any, /) -> str:
     return digest.hexdigest()
 
 
-def iter_array_bytes(value: np.ndarray, /) -> Iterator[memoryview]:
+def iter_array_bytes(
+    value: np.ndarray, /, *, byte_dtype: np.dtype | None = None
+) -> Iterator[memoryview]:
     """Yield bounded C-order byte views; consume each before advancing."""
     if value.dtype.hasobject:
         raise TypeError("Object arrays cannot be hashed as canonical bytes.")
     if value.nbytes == 0:
         return
-    if value.flags.c_contiguous:
+    if value.flags.c_contiguous and (byte_dtype is None or value.dtype == byte_dtype):
         payload = memoryview(value.reshape(-1).view(np.uint8))
         for start in range(0, len(payload), 65536):
             yield payload[start : start + 65536]
@@ -99,6 +101,8 @@ def iter_array_bytes(value: np.ndarray, /) -> Iterator[memoryview]:
         value,
         flags=["external_loop", "buffered", "zerosize_ok"],
         op_flags=["readonly"],
+        op_dtypes=[value.dtype if byte_dtype is None else byte_dtype],
+        casting="equiv",
         order="C",
         buffersize=max(1, 65536 // max(1, value.dtype.itemsize)),
     ) as chunks:
@@ -135,14 +139,13 @@ def numeric_array_fingerprint(value: np.ndarray, /) -> str:
             "Numeric array fingerprints require a fixed-format numeric dtype."
         )
     dtype = array.dtype.newbyteorder("<")
-    normalized = np.asarray(array, dtype=dtype)
     metadata = canonical_json({"dtype": dtype.str, "shape": list(array.shape)}).encode(
         "ascii"
     )
     digest = hashlib.sha256(b"numeric-array\0")
     digest.update(len(metadata).to_bytes(8, "big"))
     digest.update(metadata)
-    for chunk in iter_array_bytes(normalized):
+    for chunk in iter_array_bytes(array, byte_dtype=dtype):
         digest.update(chunk)
     return digest.hexdigest()
 
@@ -312,14 +315,13 @@ def compact_array_tree_fingerprint(tree: PyTree[Any], /) -> str:
             raise TypeError(
                 "Array tree fingerprints require fixed-format numeric dtypes."
             )
-        normalized = np.asarray(value, dtype=dtype)
         metadata = canonical_json(
             {"path": path, "shape": list(value.shape), "dtype": dtype.str}
         ).encode("ascii")
         digest.update(len(metadata).to_bytes(8, "big"))
         digest.update(metadata)
-        digest.update(normalized.nbytes.to_bytes(8, "big"))
-        for chunk in iter_array_bytes(normalized):
+        digest.update(value.nbytes.to_bytes(8, "big"))
+        for chunk in iter_array_bytes(value, byte_dtype=dtype):
             digest.update(chunk)
     return digest.hexdigest()
 

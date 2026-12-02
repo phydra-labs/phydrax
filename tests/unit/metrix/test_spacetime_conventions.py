@@ -3,7 +3,7 @@ import pytest
 from phydrax.metrix._spacetime_conventions import RelativityConvention
 
 
-def test_spacetime_conventions_scenario_1() -> None:
+def test_relativity_conventions_preserve_declared_units_and_signature() -> None:
     convention = RelativityConvention.canonical()
     restored = RelativityConvention.from_dict(convention.to_dict())
 
@@ -48,6 +48,8 @@ def test_spacetime_conventions_scenario_1() -> None:
         # ty: ignore[invalid-argument-type]
         RelativityConvention(metric_signature="euclidean")
 
+
+def test_relativity_convention_payload_refuses_tampered_identity() -> None:
     payload = RelativityConvention.canonical().to_dict()
     payload["fourier_sign"] = 1
     with pytest.raises(ValueError, match="fingerprint"):

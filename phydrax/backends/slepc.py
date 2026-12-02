@@ -640,6 +640,13 @@ def _prepare_numeric(
     numeric_version: int,
     prepared_id: str | None = None,
 ) -> PreparedSLEPcEigenSolve:
+    transform = plan.policy.transform
+    spectral_options = None
+    if not isinstance(transform, StandardTransform):
+        options = plan.policy.st_options
+        if options is None:
+            raise ValueError("A transformed SLEPc plan requires declared ST options.")
+        spectral_options = transform, options
     availability = slepc_availability()
     SLEPc = import_backend_module(availability, problem.kind, "slepc4py.SLEPc")
     PETSc = import_backend_module(availability, problem.kind, "petsc4py.PETSc")
@@ -693,10 +700,8 @@ def _prepare_numeric(
     else:
         eps.setWhichEigenpairs(SLEPc.EPS.Which.TARGET_MAGNITUDE)
         eps.setTarget(selection.target if scalar_is_complex else selection.target.real)
-    transform = plan.policy.transform
-    if not isinstance(transform, StandardTransform):
-        options = plan.policy.st_options
-        assert options is not None
+    if spectral_options is not None:
+        transform, options = spectral_options
         st = eps.getST()
         st.setType(
             SLEPc.ST.Type.SINVERT

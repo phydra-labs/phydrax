@@ -75,7 +75,7 @@ def _large_quad_mesh() -> Any:
     ).prepare()
 
 
-def test_fv_capability_closure_deep_scenario_1() -> None:
+def test_mapped_periodic_seam_certifies_translation_and_rejects_nonisometry() -> None:
     reference = phx.discretization.FiniteVolumePlan(
         _grid((4, 3), periodic=(True, False)),
         component_names=("density", "momentum_x", "momentum_y", "energy"),
@@ -101,6 +101,9 @@ def test_fv_capability_closure_deep_scenario_1() -> None:
             jnp.asarray(((2.0, 0.0), (0.0, 1.0))),
             jnp.zeros((2,)),
         )
+
+
+def test_multiblock_invalid_fallback_rolls_back_every_block_atomically() -> None:
     system = phx.equations.ShallowWaterSystem()
     left = phx.discretization.FiniteVolumePlan(
         _grid((2,)), component_names=system.component_names
@@ -135,6 +138,9 @@ def test_fv_capability_closure_deep_scenario_1() -> None:
     np.testing.assert_array_equal(result.states[1], base[1])
     np.testing.assert_array_equal(result.interface_integrals[0], jnp.zeros((2,)))
     np.testing.assert_array_equal(result.conservation_defect, jnp.zeros((2,)))
+
+
+def test_moving_degree_one_wlsq_refreshes_stage_geometry_and_remap_has_jvp() -> None:
     mesh = _quad_mesh()
     reconstruction = phx.discretization.CellPolynomialReconstructionPlan(
         1, oversampling=0
@@ -177,6 +183,9 @@ def test_fv_capability_closure_deep_scenario_1() -> None:
         remap.apply_fixed_combinatorics(
             primal, 0.5 * mesh.cell_volumes, mesh.cell_volumes, mesh.cell_volumes
         ).block_until_ready()
+
+
+def test_moving_degree_two_and_weno_accept_only_rigid_translation() -> None:
     mesh = _large_quad_mesh()
     polynomial = phx.discretization.CellPolynomialReconstructionPlan(
         2, oversampling=0
@@ -211,7 +220,7 @@ def test_fv_capability_closure_deep_scenario_1() -> None:
         polynomial.stage_coefficients(state, deformed)[0].block_until_ready()
 
 
-def test_fv_capability_closure_deep_scenario_2() -> None:
+def test_epoch_transition_rejects_incomplete_coverage_before_mutating_registers() -> None:
     mesh = _quad_mesh()
     offsets = jnp.arange(mesh.cell_count + 1, dtype=jnp.int32)
     indices = jnp.arange(mesh.cell_count, dtype=jnp.int32)
@@ -229,6 +238,9 @@ def test_fv_capability_closure_deep_scenario_2() -> None:
         FiniteVolumeStageEpochTransition(
             "source", object(), "target", incomplete, 1, "event"
         )
+
+
+def test_normal_entropy_flux_and_content_production_are_pair_bound() -> None:
     system = phx.equations.EulerSystem(2)
     pair = ideal_gas_euler_entropy_pair(system)
     central = EntropyConservativeEulerFluxPlan()

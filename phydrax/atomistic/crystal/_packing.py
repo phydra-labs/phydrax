@@ -880,7 +880,7 @@ class PreparedCrystalGroupPacker(AbstractPreparedAtomisticSampler):
             cell_bounds=bounds,
         )
         width = int(asu.conformer_table.shape[1])
-        site_atoms = np.zeros((asu.site_count, width), dtype=bool)
+        site_atoms = np.zeros((asu.site_count, width), dtype=np.bool_)
         for index, atoms in enumerate(asu.site_atom_count):
             site_atoms[index, : int(atoms)] = True
         moments = np.stack(

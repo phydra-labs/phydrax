@@ -589,7 +589,7 @@ def test_expired_criterion_is_historical_inconclusive_not_dropped(tmp_path: Any)
     assert sum(item["outcome"] == "passed" for item in result["evidence_records"]) == 2
 
 
-def test_battery_qualification_tools_scenario_1() -> None:
+def test_native_observations_encode_absent_samples_without_nonfinite_json() -> None:
     outputs = BatterySelectedOutputs(
         # ty: ignore[invalid-argument-type]
         (0.0, 1.0, float("inf")),
@@ -608,6 +608,9 @@ def test_battery_qualification_tools_scenario_1() -> None:
     assert decoded["outputs"] == [[0.0], [3.8], [None]]
     assert decoded["times_s"] == [0.0, 1.0, None]
     assert decoded["valid"] == [True, True, False]
+
+
+def test_no_dense_audit_checks_closed_constants_and_nested_computations() -> None:
     import jax
     import jax.numpy as jnp
 

@@ -14,7 +14,7 @@ SIGMA_X = jnp.asarray([[0.0, 1.0], [1.0, 0.0]], dtype="complex128")
 SIGMA_Z = jnp.asarray([[1.0, 0.0], [0.0, -1.0]], dtype="complex128")
 
 
-def test_quantum_composite_scenario_1() -> None:
+def test_tensor_product_constructs_vector_and_matrix_products() -> None:
     time = phx.domain.TimeInterval(0.0, 1.0)
     zero = time.Function()(jnp.asarray([1.0, 0.0], dtype="complex128"))
     one = time.Function()(jnp.asarray([0.0, 1.0], dtype="complex128"))
@@ -29,6 +29,9 @@ def test_quantum_composite_scenario_1() -> None:
         jnp.asarray([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
     )
     assert jnp.allclose(xz.func(), jnp.kron(SIGMA_X, SIGMA_Z))
+
+
+def test_embed_operator_places_local_operator_on_selected_subsystem() -> None:
     time = phx.domain.TimeInterval(0.0, 1.0)
     sigma_x = time.Function()(SIGMA_X)
 
@@ -45,6 +48,9 @@ def test_quantum_composite_scenario_1() -> None:
 
     assert jnp.allclose(first.func(), jnp.kron(SIGMA_X, jnp.eye(3)))
     assert jnp.allclose(second.func(), jnp.kron(jnp.eye(3), SIGMA_X))
+
+
+def test_partial_trace_recovers_product_density_factors() -> None:
     time = phx.domain.TimeInterval(0.0, 1.0)
     factor_a = time.Function()(jnp.asarray([[1.0, 0.2], [0.0, 0.7]], dtype="complex128"))
     factor_b = time.Function()(
@@ -82,6 +88,9 @@ def test_quantum_composite_scenario_1() -> None:
     assert jnp.allclose(reduced_b.func(), density_b.func(), atol=1e-12)
     assert jnp.allclose(unchanged.func(), product.func(), atol=1e-12)
     assert jnp.allclose(total_trace.func(), 1.0, atol=1e-12)
+
+
+def test_partial_trace_preserves_untraced_subsystem_order() -> None:
     time = phx.domain.TimeInterval(0.0, 1.0)
     densities = []
     for population in (0.2, 0.4, 0.7):

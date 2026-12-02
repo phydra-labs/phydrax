@@ -48,7 +48,7 @@ def _time(size: Any = 64, *, periodic: Any = True, half_width: Any = jnp.pi) -> 
     return PulseTimeSpace(grid, topology="periodic-cell" if periodic else "finite-window")
 
 
-def test_envelope_scenario_1() -> None:
+def test_pulse_time_topology_is_explicit_and_field_shapes_are_closed() -> None:
     finite_grid = TensorGridPlan((UniformAxisSpec(9),), axis_names=("time",)).prepare(
         jnp.asarray([[-1.0], [1.0]])
     )
@@ -65,6 +65,9 @@ def test_envelope_scenario_1() -> None:
     time = PulseTimeSpace(finite_grid, topology="finite-window")
     with pytest.raises(ValueError, match="shape"):
         PulseEnvelopeField(plane, time, jnp.ones((8, 10, 8)), 4.0, 0.0)
+
+
+def test_exact_grid_aligned_bridge_roundtrips_scalar_and_tangential_fields() -> None:
     plane = _plane()
     time_space = _time()
     time = time_space.coordinates
@@ -104,6 +107,9 @@ def test_envelope_scenario_1() -> None:
         assert recovered.successful
         assert jnp.allclose(recovered.field.values, values, rtol=2e-6, atol=2e-6)
         assert recovered.field.longitudinal_coordinate == -0.4
+
+
+def test_bridge_refuses_finite_time_off_grid_carriers_and_forbidden_bands() -> None:
     finite = _time(periodic=False)
     with pytest.raises(ValueError, match="periodic-cell"):
         PulseEnvelopeBridgePlan(finite, 8.0)

@@ -76,7 +76,7 @@ def test_multiplicative_exact_scale_target_uses_identical_merit_and_one_trial() 
     )
 
 
-def test_anchored_target_scenario_1() -> None:
+def test_anchor_interpolation_is_exact_even_across_large_physical_offsets() -> None:
     for correction in ["additive", "multiplicative"]:
         model = AnchoredResponseModel(
             _response,
@@ -88,6 +88,9 @@ def test_anchored_target_scenario_1() -> None:
         np.testing.assert_array_equal(
             model.correct(model_anchor, model_anchor, fine_anchor), fine_anchor
         )
+
+
+def test_bound_stationarity_is_not_unmet_target_success() -> None:
     result = solve_anchored_target(
         _problem(target=2.0, bounds=phx.optim.Bounds(0.0, 1.0)),
         jnp.asarray([0.0]),
@@ -97,6 +100,9 @@ def test_anchored_target_scenario_1() -> None:
     np.testing.assert_allclose(result.design, [1.0], atol=1e-8)
     np.testing.assert_allclose(result.target_error, 1.0, atol=1e-8)
     assert int(result.evaluations) == 2
+
+
+def test_budget_exhaustion_is_not_partial_target_success() -> None:
     result = solve_anchored_target(
         _problem(),
         jnp.asarray([0.0]),
@@ -199,7 +205,7 @@ def test_invalid_initial_physics_never_claims_target_success() -> None:
     assert int(result.iterations) == 0
 
 
-def test_anchored_target_scenario_2() -> None:
+def test_physical_constraints_share_canonical_order_and_block_infeasible_target() -> None:
     constraints = (
         phx.optim.NonlinearConstraint(
             lambda point, args: point[1],
@@ -229,6 +235,9 @@ def test_anchored_target_scenario_2() -> None:
     expected = 0.5 * ((x - 1.0) ** 2 + 10.0 * x**2)
     np.testing.assert_allclose(result.merit, expected, atol=1e-10)
     np.testing.assert_allclose(result.history["ratio"][0], 1.0, atol=1e-10)
+
+
+def test_named_physical_scales_and_frozen_realization_are_explicit() -> None:
     with pytest.raises(ValueError):
         AnchoredResponseModel(_response, correction="multiplicative")
     with pytest.raises(ValueError):

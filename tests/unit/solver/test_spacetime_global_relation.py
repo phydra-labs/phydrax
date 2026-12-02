@@ -46,6 +46,7 @@ from phydrax.enforcement import (
     GlobalRelationSolverConfig,
     PerStepRealizationSource,
     prepare_global_relation,
+    PreparedGlobalRelation,
     RealizationAdmission,
     RealizationLifecycleState,
     VolumeQuadrature,
@@ -179,9 +180,17 @@ def _eval_completed_spacetime(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.strict_jax
-def test_spacetime_2d_disk_heat_exact_audit_and_multiwindow_training() -> None:
-    """Analytic Bessel heat eigenmode across 2 causal windows with nested L=2 completion."""
+def _disk_heat_reference() -> tuple[
+    float,
+    Array,
+    Callable[[Array], Array],
+    Callable[[Array], Array],
+    Callable[[Array, Array], Array],
+    EllipticGreenIdentity,
+    BoundaryPartition,
+    HarmonicDiskLift,
+]:
+    """Bessel heat eigenmode and its spatial relation on the unit disk."""
     lam = 1.5
     lam_arr = jnp.asarray(lam, dtype=jnp.float64)
 
@@ -211,6 +220,14 @@ def test_spacetime_2d_disk_heat_exact_audit_and_multiwindow_training() -> None:
     )
     spatial_lift = HarmonicDiskLift(
         center=(0.0, 0.0), radius=1.0, max_mode=1, gate_order=1
+    )
+    return lam, lam_arr, u_exact, u0_exact, dn_exact, spatial_id, partition, spatial_lift
+
+
+@pytest.mark.strict_jax
+def test_spacetime_2d_disk_heat_exact_audit_improves_with_nested_windows() -> None:
+    lam, lam_arr, u_exact, u0_exact, dn_exact, spatial_id, partition, spatial_lift = (
+        _disk_heat_reference()
     )
     vol_q, bnd_q = _disk_spatial_quadrature(n_r=10, n_theta=20, n_bnd=28)
 
@@ -274,7 +291,12 @@ def test_spacetime_2d_disk_heat_exact_audit_and_multiwindow_training() -> None:
     assert float(audit.z_error) < 1e-9
     assert float(audit.solution.evidence.contraction_rate) < 1.0
 
-    # 2. Multi-window causal training across [0.0, 0.25] and [0.25, 0.50] with L=2.
+
+@pytest.mark.strict_jax
+def test_spacetime_2d_disk_heat_trains_across_two_causal_windows() -> None:
+    _, _, u_exact, u0_exact, dn_exact, spatial_id, partition, spatial_lift = (
+        _disk_heat_reference()
+    )
     disk_domain = GeometryDomain(
         Circle(center=(0.0, 0.0), radius=1.0).compile(), label="x"
     )
@@ -433,9 +455,17 @@ def test_spacetime_2d_disk_heat_exact_audit_and_multiwindow_training() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.strict_jax
-def test_spacetime_1d_kdv_soliton_audit_and_multiwindow_propagation() -> None:
-    """1D KdV soliton with FokasNets prescribed subset, T-annihilated u_xx, and F(u)=u^2/2."""
+def _kdv_soliton_reference() -> tuple[
+    Callable[[Array], Array],
+    Callable[[float, Array], Array],
+    Callable[[Array], Array],
+    Callable[[Array], dict[str, Array]],
+    OrderR1DGreenIdentity,
+    BoundaryPartition,
+    EndpointHermiteLift,
+    dict[str, BoundaryPatchQuadrature],
+]:
+    """KdV soliton with FokasNets prescribed traces and conservative flux."""
     k_sol = 0.35
     c_sol = 4.0 * k_sol * k_sol
     a_sol = 12.0 * k_sol * k_sol
@@ -493,8 +523,6 @@ def test_spacetime_1d_kdv_soliton_audit_and_multiwindow_propagation() -> None:
     kdv_lift = EndpointHermiteLift(
         -1.0, 1.0, order=3, left_order=2, right_order=2, unknown_jets=(("left", 1),)
     )
-    x_vol, w_vol = _gl_interval(-1.0, 1.0, 20)
-    vol_kdv = VolumeQuadrature(x_vol[:, None], w_vol)
     bnd_kdv = {
         "left": BoundaryPatchQuadrature(
             np.asarray([[-1.0]], dtype=np.float64),
@@ -509,6 +537,32 @@ def test_spacetime_1d_kdv_soliton_audit_and_multiwindow_propagation() -> None:
             aux_bases={"d2_u": np.ones((1, 1), dtype=np.float64)},
         ),
     }
+    return (
+        u_soliton,
+        ux_soliton,
+        u0_soliton,
+        kdv_boundary_data_fn,
+        kdv_spatial_id,
+        kdv_partition,
+        kdv_lift,
+        bnd_kdv,
+    )
+
+
+@pytest.mark.strict_jax
+def test_spacetime_1d_kdv_soliton_exact_audit_annihilates_auxiliary_traces() -> None:
+    (
+        u_soliton,
+        ux_soliton,
+        u0_soliton,
+        kdv_boundary_data_fn,
+        kdv_spatial_id,
+        kdv_partition,
+        kdv_lift,
+        bnd_kdv,
+    ) = _kdv_soliton_reference()
+    x_vol, w_vol = _gl_interval(-1.0, 1.0, 20)
+    vol_kdv = VolumeQuadrature(x_vol[:, None], w_vol)
     wavenumbers = (0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0)
 
     # 1. Exact Global Relation audit on [0.0, 0.1] with nested sub-windows L=2.
@@ -554,7 +608,20 @@ def test_spacetime_1d_kdv_soliton_audit_and_multiwindow_propagation() -> None:
     assert float(audit.z_error) < 1e-9
     assert 0.0 < float(audit.solution.evidence.contraction_rate) < 1.0
 
-    # 2. Multi-window causal propagation across [0.0, 0.1] and [0.1, 0.2].
+
+@pytest.mark.strict_jax
+def test_spacetime_1d_kdv_soliton_propagates_across_two_causal_windows() -> None:
+    (
+        u_soliton,
+        _,
+        u0_soliton,
+        kdv_boundary_data_fn,
+        kdv_spatial_id,
+        kdv_partition,
+        kdv_lift,
+        bnd_kdv,
+    ) = _kdv_soliton_reference()
+    wavenumbers = (0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0)
     iv_domain = Interval1d(-1.0, 1.0, label="x")
     probe_x = np.linspace(-1.0, 1.0, 17, dtype=np.float64)[:, None]
     col_x, _ = _gl_interval(-0.92, 0.92, 6)
@@ -1116,9 +1183,14 @@ def test_global_relation_window_validation_and_failure_refusals() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.strict_jax
-def test_spacetime_window_seam_probes_honored_and_default_probes_deduplicated() -> None:
-    iv_domain = Interval1d(0.0, 1.0, label="x")
+def _seam_probe_case() -> tuple[
+    np.ndarray,
+    VolumeQuadrature,
+    dict[str, BoundaryPatchQuadrature],
+    OrderR1DGreenIdentity,
+    BoundaryPartition,
+    EndpointHermiteLift,
+]:
     x_vol, w_vol = _gl_interval(0.0, 1.0, 8)
     vol_q = VolumeQuadrature(x_vol[:, None], w_vol)
     bnd_q = {
@@ -1147,6 +1219,11 @@ def test_spacetime_window_seam_probes_honored_and_default_probes_deduplicated() 
     sp_lift = EndpointHermiteLift(
         0.0, 1.0, order=2, left_order=1, right_order=1, unknown_jets=(("right", 0),)
     )
+    return x_vol, vol_q, bnd_q, spatial_id, partition, sp_lift
+
+
+def _prepare_seam_probe_reference() -> tuple[np.ndarray, PreparedGlobalRelation]:
+    x_vol, vol_q, bnd_q, spatial_id, partition, sp_lift = _seam_probe_case()
     st_plan = build_spacetime_window_plan(
         spatial_identity=spatial_id,
         partition=partition,
@@ -1165,7 +1242,12 @@ def test_spacetime_window_seam_probes_honored_and_default_probes_deduplicated() 
         rule="projected",
         is_linear=True,
     )
-    prepared = prepare_spacetime_global_relation(st_plan)
+    return x_vol, prepare_spacetime_global_relation(st_plan)
+
+
+@pytest.mark.strict_jax
+def test_spacetime_default_probes_deduplicate_nested_horizons() -> None:
+    x_vol, prepared = _prepare_seam_probe_reference()
     assert prepared.end_coords is not None
     # L=3 nested horizons -> end_coords has 3 * n_x rows, default probes deduplicate to n_x!
     assert prepared.end_coords.shape[0] == 3 * x_vol.shape[0]
@@ -1182,16 +1264,18 @@ def test_spacetime_window_seam_probes_honored_and_default_probes_deduplicated() 
     assert dedup_probes.shape == (x_vol.shape[0], 1)
     np.testing.assert_allclose(dedup_probes[:, 0], x_vol, rtol=1e-14, atol=1e-14)
 
-    # Verify adapter with seam_probe_coords=None honors GlobalRelationWindowProblem.seam_probe_coords!
-    custom_probe = np.asarray([[0.75]], dtype=np.float64)
-    recorded_ic_calls: list[tuple[int, tuple[int, ...]]] = []
 
-    def _u0_amp(x: Array) -> Array:
-        recorded_ic_calls.append((x.ndim, tuple(x.shape)))
-        return (
-            jnp.asarray(1.0, dtype=jnp.float64)
-            + jnp.asarray(0.25, dtype=jnp.float64) * x[..., 0]
-        )
+def _seam_initial_condition(x: Array) -> Array:
+    return (
+        jnp.asarray(1.0, dtype=jnp.float64)
+        + jnp.asarray(0.25, dtype=jnp.float64) * x[..., 0]
+    )
+
+
+def _seam_probe_adapter() -> GlobalRelationWindowAdapter:
+    _, vol_q, bnd_q, spatial_id, partition, sp_lift = _seam_probe_case()
+    iv_domain = Interval1d(0.0, 1.0, label="x")
+    custom_probe = np.asarray([[0.75]], dtype=np.float64)
 
     def _build(
         window_index: int,
@@ -1265,27 +1349,27 @@ def test_spacetime_window_seam_probes_honored_and_default_probes_deduplicated() 
             seam_probe_coords=custom_probe,
         )
 
-    adapter = GlobalRelationWindowAdapter(
+    return GlobalRelationWindowAdapter(
         field_name="u",
-        initial_condition=_u0_amp,
+        initial_condition=_seam_initial_condition,
         window_builder=_build,
         seam_probe_coords=None,
     )
+
+
+@pytest.mark.strict_jax
+def test_spacetime_terminal_field_uses_committed_enforcement_step() -> None:
+    adapter = _seam_probe_adapter()
     schedule = CausalTimeSlabSchedule((0.0, 0.2, 0.4))
-    w0 = adapter.build_solver(None, 0, schedule.bounds(0), None)
-    trained_w0 = w0.solve(
-        num_iter=2,
-        optim=optax.sgd(1e-2),
-        training=FunctionalTrainingPlan(),
-        log_every=0,
-    )
+    _, prepared = _prepare_seam_probe_reference()
+    iv_domain = Interval1d(0.0, 1.0, label="x")
     # Verify _realize_completed_window_field preserves committed accepted_step (NOT +1)
     # via a PerStepRealizationSource that would refresh if accepted_step incremented to 3!
     refreshed_steps: list[int] = []
 
     def _per_step_bd(ctx: Any) -> dict[str, Any]:
         refreshed_steps.append(ctx.accepted_step)
-        return {"initial_fn": _u0_amp, "right:d1_u": 0.25}
+        return {"initial_fn": _seam_initial_condition, "right:d1_u": 0.25}
 
     st_dom_step = iv_domain @ TimeInterval(0.0, 0.2, label="t")
     per_step_comp = GlobalRelationCompletion(
@@ -1334,6 +1418,18 @@ def test_spacetime_window_seam_probes_honored_and_default_probes_deduplicated() 
     # Zero spurious step-3 refresh because accepted_step stayed at committed step 2!
     assert refreshed_steps == []
 
+
+@pytest.mark.strict_jax
+def test_spacetime_seam_metrics_use_window_local_probe() -> None:
+    adapter = _seam_probe_adapter()
+    schedule = CausalTimeSlabSchedule((0.0, 0.2, 0.4))
+    w0 = adapter.build_solver(None, 0, schedule.bounds(0), None)
+    trained_w0 = w0.solve(
+        num_iter=2,
+        optim=optax.sgd(1e-2),
+        training=FunctionalTrainingPlan(),
+        log_every=0,
+    )
     # Verify build_window + seam_metrics_with_context honors problem.seam_probe_coords
     # (custom_probe=[[0.75]]) with zero global adapter cache!
     # Construct a mismatched previous_terminal whose error at x=0.75 is distinct (3.0)
@@ -1363,7 +1459,11 @@ def test_spacetime_window_seam_probes_honored_and_default_probes_deduplicated() 
     fallback_seam = adapter.seam_metrics({"u": perturbed_term}, w1, 1, schedule.bounds(1))
     assert float(fallback_seam["seam_max_error"]) > 3.0
 
-    # Verify closures capturing different IC amplitudes never collide on adapter_id!
+
+@pytest.mark.strict_jax
+def test_spacetime_adapter_id_tracks_closed_over_initial_amplitude() -> None:
+    builder = _seam_probe_adapter().window_builder
+
     def _make_ic(amp: float) -> Callable[[Array], Array]:
         def _ic(x: Array) -> Array:
             return jnp.asarray(amp, dtype=jnp.float64) * x[..., 0]
@@ -1371,18 +1471,21 @@ def test_spacetime_window_seam_probes_honored_and_default_probes_deduplicated() 
         return _ic
 
     ad_a = GlobalRelationWindowAdapter(
-        field_name="u", initial_condition=_make_ic(1.0), window_builder=_build
+        field_name="u", initial_condition=_make_ic(1.0), window_builder=builder
     )
     ad_b = GlobalRelationWindowAdapter(
-        field_name="u", initial_condition=_make_ic(2.0), window_builder=_build
+        field_name="u", initial_condition=_make_ic(2.0), window_builder=builder
     )
     ad_a2 = GlobalRelationWindowAdapter(
-        field_name="u", initial_condition=_make_ic(1.0), window_builder=_build
+        field_name="u", initial_condition=_make_ic(1.0), window_builder=builder
     )
     assert ad_a.adapter_id == ad_a2.adapter_id
     assert ad_a.adapter_id != ad_b.adapter_id
 
-    # Verify multi-horizon rhs_evaluator honors "initial_fn" directly (and ignores stale "u0")!
+
+@pytest.mark.strict_jax
+def test_spacetime_multi_horizon_rhs_prefers_initial_fn_to_stale_u0() -> None:
+    _, prepared = _prepare_seam_probe_reference()
     rhs_with_initial = prepared.rhs_evaluator(
         {
             "initial_fn": lambda x: jnp.full(x.shape[:-1], 2.0, dtype=jnp.float64),
@@ -1454,10 +1557,16 @@ class _ConstantOffsetRealization(AbstractFieldRealization):
         )
 
 
-@pytest.mark.strict_jax
-def test_multiwindow_transfer_optimizer_state_pytree_roundtrip_and_pipeline_respect() -> (
-    None
-):
+def _optimizer_window_initial_value(x: Array) -> Array:
+    return (
+        jnp.asarray(1.0, dtype=jnp.float64)
+        + jnp.asarray(0.2, dtype=jnp.float64) * x[..., 0]
+    )
+
+
+def _make_builder(
+    attach_suffix: bool, *, suffix_offset: float = 2.5
+) -> Callable[..., GlobalRelationWindowProblem]:
     spatial_id = OrderR1DGreenIdentity((0.0, 0.0, -0.5), shift=0.0)
     partition = BoundaryPartition(
         prescribed={
@@ -1488,118 +1597,111 @@ def test_multiwindow_transfer_optimizer_state_pytree_roundtrip_and_pipeline_resp
     }
     iv_domain = Interval1d(0.0, 1.0, label="x")
     custom_probe = np.asarray([[0.65]], dtype=np.float64)
-    suffix_offset = 2.5
 
-    def _u0_fn(x: Array) -> Array:
-        return (
-            jnp.asarray(1.0, dtype=jnp.float64)
-            + jnp.asarray(0.2, dtype=jnp.float64) * x[..., 0]
-        )
-
-    def _make_builder(attach_suffix: bool) -> Callable[..., GlobalRelationWindowProblem]:
-        def _build(
-            window_index: int,
-            bounds: tuple[Array, Array],
-            u0_fn: Callable[[Array], Array],
-            previous_terminal: Mapping[str, DomainFunction] | None,
-        ) -> GlobalRelationWindowProblem:
-            del previous_terminal
-            t0 = float(jax.device_get(bounds[0]))
-            t1 = float(jax.device_get(bounds[1]))
-            plan = build_spacetime_window_plan(
-                spatial_identity=spatial_id,
-                partition=partition,
-                test_basis=SpaceTimeDispersionBasis(
-                    (0.0, 1.0),
-                    (0.0, 0.0, -0.5),
-                    (1.0, 2.0, 3.0, 4.0),
-                    t_start=t0,
-                    t_end=t1,
-                ),
-                spatial_lift=sp_lift,
-                spatial_volume_quadrature=vol_q,
-                spatial_boundary_quadrature=bnd_q,
+    def _build(
+        window_index: int,
+        bounds: tuple[Array, Array],
+        u0_fn: Callable[[Array], Array],
+        previous_terminal: Mapping[str, DomainFunction] | None,
+    ) -> GlobalRelationWindowProblem:
+        del previous_terminal
+        t0 = float(jax.device_get(bounds[0]))
+        t1 = float(jax.device_get(bounds[1]))
+        plan = build_spacetime_window_plan(
+            spatial_identity=spatial_id,
+            partition=partition,
+            test_basis=SpaceTimeDispersionBasis(
+                (0.0, 1.0),
+                (0.0, 0.0, -0.5),
+                (1.0, 2.0, 3.0, 4.0),
                 t_start=t0,
                 t_end=t1,
-                num_nested_windows=2,
-                num_time_modes=2,
-                time_quadrature_order=5,
-                auxiliary_time_modes=3,
-                rule="projected",
-                is_linear=True,
+            ),
+            spatial_lift=sp_lift,
+            spatial_volume_quadrature=vol_q,
+            spatial_boundary_quadrature=bnd_q,
+            t_start=t0,
+            t_end=t1,
+            num_nested_windows=2,
+            num_time_modes=2,
+            time_quadrature_order=5,
+            auxiliary_time_modes=3,
+            rule="projected",
+            is_linear=True,
+        )
+        prep = prepare_spacetime_global_relation(plan)
+        comp = GlobalRelationCompletion(
+            prep,
+            source_field="u",
+            nonlinear_term=None,
+            boundary_data={"initial_fn": u0_fn, "left:u": 1.0, "right:d1_u": 0.2},
+        )
+        st_domain = iv_domain @ TimeInterval(t0, t1, label="t")
+        model = phx.nn.models.MLP(
+            in_size=2,
+            out_size="scalar",
+            hidden_sizes=(4,),
+            activation=jnp.tanh,
+            rwf=False,
+            key=jr.key(300 + window_index),
+        )
+        fns = {"u": st_domain.Model("x", "t")(model)}
+        cond, base_prog = build_global_relation_enforcement(fns, comp)
+        if attach_suffix:
+            zero_fn = st_domain.Function("x", "t")(
+                lambda _x, _t: jnp.asarray(0.0, dtype=jnp.float64)
             )
-            prep = prepare_spacetime_global_relation(plan)
-            comp = GlobalRelationCompletion(
-                prep,
-                source_field="u",
-                nonlinear_term=None,
-                boundary_data={"initial_fn": u0_fn, "left:u": 1.0, "right:d1_u": 0.2},
+            suffix_cond = Condition(
+                "suffix-offset",
+                ProductFieldSpec((FieldSpec("u", FieldCodomain(st_domain.component())),)),
+                CallableConditionOperator(lambda _vals, **_kw: zero_fn),
+                FieldCodomain(st_domain.component()),
+                Equality(zero_fn),
+                quantifier=ConditionQuantifier.deterministic,
             )
-            st_domain = iv_domain @ TimeInterval(t0, t1, label="t")
-            model = phx.nn.models.MLP(
-                in_size=2,
-                out_size="scalar",
-                hidden_sizes=(4,),
-                activation=jnp.tanh,
-                rwf=False,
-                key=jr.key(300 + window_index),
-            )
-            fns = {"u": st_domain.Model("x", "t")(model)}
-            cond, base_prog = build_global_relation_enforcement(fns, comp)
-            if attach_suffix:
-                zero_fn = st_domain.Function("x", "t")(
-                    lambda _x, _t: jnp.asarray(0.0, dtype=jnp.float64)
-                )
-                suffix_cond = Condition(
-                    "suffix-offset",
-                    ProductFieldSpec(
-                        (FieldSpec("u", FieldCodomain(st_domain.component())),)
+            program = EnforcementProgram.build(
+                functions=fns,
+                specs=(
+                    *base_prog.realization_specs,
+                    EnforcementSpec(
+                        suffix_cond,
+                        realization=_ConstantOffsetRealization(suffix_offset),
                     ),
-                    CallableConditionOperator(lambda _vals, **_kw: zero_fn),
-                    FieldCodomain(st_domain.component()),
-                    Equality(zero_fn),
-                    quantifier=ConditionQuantifier.deterministic,
-                )
-                program = EnforcementProgram.build(
-                    functions=fns,
-                    specs=(
-                        *base_prog.realization_specs,
-                        EnforcementSpec(
-                            suffix_cond,
-                            realization=_ConstantOffsetRealization(suffix_offset),
-                        ),
-                    ),
-                )
-            else:
-                program = base_prog
-            batch = st_domain.component().points(
-                {
-                    "x": jnp.asarray([[0.5]], dtype=jnp.float64),
-                    "t": jnp.asarray([0.5 * (t0 + t1)], dtype=jnp.float64),
-                }
-            )
-            term = phx.terms.ResidualPenalty(
-                phx.conditions.Residual(
-                    "u",
-                    st_domain.component(),
-                    lambda u: phx.operators.differential.dt(u),
                 ),
-                fixed(from_samples(mean_over(st_domain.component()), batch)),
             )
-            solver = FunctionalSolver(functions=fns, terms=(term,), enforcement=program)
-            return GlobalRelationWindowProblem(
-                solver=solver,
-                completion=comp,
-                condition=cond,
-                seam_probe_coords=custom_probe,
-            )
+        else:
+            program = base_prog
+        batch = st_domain.component().points(
+            {
+                "x": jnp.asarray([[0.5]], dtype=jnp.float64),
+                "t": jnp.asarray([0.5 * (t0 + t1)], dtype=jnp.float64),
+            }
+        )
+        term = phx.terms.ResidualPenalty(
+            phx.conditions.Residual(
+                "u",
+                st_domain.component(),
+                lambda u: phx.operators.differential.dt(u),
+            ),
+            fixed(from_samples(mean_over(st_domain.component()), batch)),
+        )
+        solver = FunctionalSolver(functions=fns, terms=(term,), enforcement=program)
+        return GlobalRelationWindowProblem(
+            solver=solver,
+            completion=comp,
+            condition=cond,
+            seam_probe_coords=custom_probe,
+        )
 
-        return _build
+    return _build
 
+
+@pytest.mark.strict_jax
+def test_multiwindow_optimizer_transfer_roundtrip_resets_enforcement_steps() -> None:
     schedule = CausalTimeSlabSchedule((0.0, 0.2, 0.4))
     adapter = GlobalRelationWindowAdapter(
         field_name="u",
-        initial_condition=_u0_fn,
+        initial_condition=_optimizer_window_initial_value,
         window_builder=_make_builder(attach_suffix=False),
         seam_probe_coords=None,
         transfer_parameters=True,
@@ -1630,17 +1732,20 @@ def test_multiwindow_transfer_optimizer_state_pytree_roundtrip_and_pipeline_resp
         assert s_win.training_state.enforcement_state is not None
         assert s_win.training_state.enforcement_state.accepted_step == 2
 
-    # 3. C11: terminal_fields routes through solver.enforcement.prepare_step so suffix
-    # realizations on solver.enforcement are NEVER bypassed!
+
+@pytest.mark.strict_jax
+def test_spacetime_terminal_field_includes_suffix_realization() -> None:
+    schedule = CausalTimeSlabSchedule((0.0, 0.2, 0.4))
+    suffix_offset = 2.5
     adapter_base = GlobalRelationWindowAdapter(
         field_name="u",
-        initial_condition=_u0_fn,
+        initial_condition=_optimizer_window_initial_value,
         window_builder=_make_builder(attach_suffix=False),
     )
     adapter_suffix = GlobalRelationWindowAdapter(
         field_name="u",
-        initial_condition=_u0_fn,
-        window_builder=_make_builder(attach_suffix=True),
+        initial_condition=_optimizer_window_initial_value,
+        window_builder=_make_builder(attach_suffix=True, suffix_offset=suffix_offset),
     )
     s_base, _ = adapter_base.build_window(None, 0, schedule.bounds(0), None)
     s_suffix, _ = adapter_suffix.build_window(None, 0, schedule.bounds(0), None)
@@ -1653,8 +1758,13 @@ def test_multiwindow_transfer_optimizer_state_pytree_roundtrip_and_pipeline_resp
         rtol=1e-12,
         atol=1e-12,
     )
+    assert isinstance(eqx.filter(s_base, eqx.is_array), FunctionalSolver)
 
-    # 4. C11: deterministic adapter_id for closures capturing frozensets & dataclasses.
+
+@pytest.mark.strict_jax
+def test_spacetime_adapter_id_canonicalizes_frozenset_closure_config() -> None:
+    builder = _make_builder(attach_suffix=False)
+
     def _make_cfg_ic(cfg: _WindowIcConfig) -> Callable[[Array], Array]:
         def _ic(x: Array) -> Array:
             scale = cfg.amplitude if 1 in cfg.active_modes else 0.0
@@ -1665,24 +1775,25 @@ def test_multiwindow_transfer_optimizer_state_pytree_roundtrip_and_pipeline_resp
     ad_dc_1 = GlobalRelationWindowAdapter(
         field_name="u",
         initial_condition=_make_cfg_ic(_WindowIcConfig(1.5, frozenset({0, 1}))),
-        window_builder=_make_builder(attach_suffix=False),
+        window_builder=builder,
     )
     ad_dc_2 = GlobalRelationWindowAdapter(
         field_name="u",
         initial_condition=_make_cfg_ic(_WindowIcConfig(1.5, frozenset({1, 0}))),
-        window_builder=_make_builder(attach_suffix=False),
+        window_builder=builder,
     )
     ad_dc_diff = GlobalRelationWindowAdapter(
         field_name="u",
         initial_condition=_make_cfg_ic(_WindowIcConfig(2.5, frozenset({0, 1}))),
-        window_builder=_make_builder(attach_suffix=False),
+        window_builder=builder,
     )
     assert ad_dc_1.adapter_id == ad_dc_2.adapter_id
     assert ad_dc_1.adapter_id != ad_dc_diff.adapter_id
 
-    # 5. C11: NaN in spacetime_coords fails closed with ValueError (no ZeroDivisionError).
+
+@pytest.mark.strict_jax
+def test_spacetime_probe_deduplication_rejects_nonfinite_coordinates() -> None:
     with pytest.raises(ValueError, match="finite"):
         _unique_first_spatial_block(
             jnp.asarray([[0.0, jnp.nan], [0.5, 0.2]], dtype=jnp.float64)
         )
-    assert isinstance(eqx.filter(s_base, eqx.is_array), FunctionalSolver)

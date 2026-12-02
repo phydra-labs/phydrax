@@ -40,6 +40,7 @@ from ._runtime import (
 
 
 PHX_MC_TET_MESH_SNAPSHOT_SIZES = 19
+DEFAULT_RING_WORKSPACE_BYTES = 64 * 1024 * 1024
 
 
 class _TetMeshImplicitFacetRefusal(ctypes.Structure):
@@ -375,6 +376,7 @@ class TetMeshEditStatus(IntEnum):
     STALE_GENERATION = 5
     ALLOCATION_FAILURE = 6
     INDEX_OVERFLOW = 7
+    WORKSPACE_REFUSED = 8
 
 
 class TetMeshSourceComplex(NamedTuple):
@@ -608,6 +610,15 @@ class TetMeshRun(NamedTuple):
     # Improvement scores are floored to multiples of this quantum (2^-20), the
     # acceptance grid that bounds accepted edits; None for refinement runs.
     score_quantum: float | None = None
+    required_ring_workspace_bytes: int = 0
+    max_ring_workspace_bytes: int | None = None
+
+    def require_ring_budget(self) -> None:
+        if self.edit_status is TetMeshEditStatus.WORKSPACE_REFUSED:
+            raise MeshcoreError(
+                self.status,
+                f"Edge-ring reconnection requires {self.required_ring_workspace_bytes} bytes; budget {self.max_ring_workspace_bytes}.",
+            )
 
 
 @dataclass(frozen=True, slots=True)

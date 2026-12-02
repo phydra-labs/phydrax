@@ -210,7 +210,7 @@ def _lbm_deployment(profile: Any, evidence: Any) -> Any:
     )
 
 
-def test_portfolio_qualification_tools_scenario_1() -> None:
+def test_immersed_and_lbm_profile_records_preserve_exact_route_distinctions() -> None:
     immersed = immersed_profile_record()
     body_methods = {
         value["regime"]: value["body_method"]
@@ -247,6 +247,9 @@ def test_portfolio_qualification_tools_scenario_1() -> None:
     assert all(value["method_class"] == "lattice-kinetic" for value in lbm)
     assert all(not value["signed"] and not value["released"] for value in lbm)
     assert lbm == lbm_profile_records(conjugate_thermal=thermal)
+
+
+def test_lbm_candidate_retains_gap_report_and_resource_refusal() -> None:
     hardware = LatticeBoltzmannHardwareTarget(
         "cpu",
         "qualification-test",
@@ -297,6 +300,9 @@ def test_portfolio_qualification_tools_scenario_1() -> None:
     assert "output-parity" in coverage["inconclusive_predicate_ids"]
     # ty: ignore[not-subscriptable]
     assert gap_candidate["gates"]["operational"]["outcome"] == "inconclusive"
+
+
+def test_closure_candidates_isolate_offline_deployment_and_fail_leakage_rights() -> None:
     pipeline = _closure_pipeline()
     prepared_filter, alignment, dag, dataset, partition, normalizer, binding, quality = (
         pipeline

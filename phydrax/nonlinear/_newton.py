@@ -1370,7 +1370,8 @@ def _run_root_iteration_loop(
             carry,
         )
         return state, dynamic_run, dynamic_jacobian, None
-    assert iteration_state is not None
+    if iteration_state is None:
+        raise RuntimeError("Observed root iteration requires initialized observer state.")
 
     def observed_condition(observed_carry: _ObservedRootCarry) -> Array:
         return condition(observed_carry[:3]) & ~observed_carry[3].stop_requested
@@ -1442,9 +1443,10 @@ def _finalize_root_iteration(
 ) -> NonlinearResult:
     if iteration is None:
         return result
-    assert scope is not None
-    assert capabilities is not None
-    assert iteration_state is not None
+    if scope is None or capabilities is None or iteration_state is None:
+        raise RuntimeError(
+            "Finalizing an observed root requires its bound observer state."
+        )
     diagnostics = result.diagnostics
     terminal = IterationRecord(
         IterationCoordinates(

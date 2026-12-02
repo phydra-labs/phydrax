@@ -244,6 +244,151 @@ def _resource_failures(
     return failed, missing, normalized
 
 
+def _bind_candidate_evidence(
+    reference_manifests: Sequence[ReferenceArtifactManifest],
+    evidence: Sequence[QualificationEvidence],
+    model: AbstractInteractionModel | StatisticalDynamicsPlan,
+    /,
+) -> tuple[
+    tuple[ReferenceArtifactManifest, ...],
+    dict[str, tuple[QualificationEvidence, ...]],
+    dict[str, tuple[str, ...]],
+]:
+    references = tuple(reference_manifests)
+    if any(not isinstance(value, ReferenceArtifactManifest) for value in references):
+        raise TypeError(
+            "reference_manifests must contain ReferenceArtifactManifest values."
+        )
+    for reference in references:
+        reference.require_uncertainty()
+    evidence_ = tuple(evidence)
+    if any(not isinstance(value, QualificationEvidence) for value in evidence_):
+        raise TypeError("evidence must contain QualificationEvidence values.")
+    if len({value.evidence_id for value in evidence_}) != len(evidence_):
+        raise ValueError("Qualification evidence IDs must be unique.")
+
+    grouped = {
+        name: tuple(value for value in evidence_ if value.evidence_kind in kinds)
+        for name, kinds in _GATE_KINDS.items()
+    }
+    categorized_ids = {
+        value.evidence_id for values in grouped.values() for value in values
+    }
+    if categorized_ids != {value.evidence_id for value in evidence_}:
+        raise ValueError(
+            "Statistical candidate evidence must use scientific/reference, performance, operational, or security kinds."
+        )
+    model_id = _model_id(model)
+    subject_failures = {
+        name: tuple(
+            f"model-subject-mismatch:{value.evidence_id}"
+            for value in values
+            if model_id not in value.subject_ids
+        )
+        for name, values in grouped.items()
+    }
+    return (
+        references,
+        grouped,
+        subject_failures,
+    )
+
+
+def _classify_operational_evidence(
+    distributed_layout: DistributedStatisticalLayout | None,
+    restart_relation: DistributedRestartRelation | None,
+    profile: CapabilityProfile,
+    expected_support: SupportTuple,
+    run_spec: ResolvedRunSpec,
+    /,
+) -> tuple[list[str], list[str], dict[str, object] | None, tuple[SupportDependency, ...]]:
+    operational_failures: list[str] = []
+    operational_gaps: list[str] = []
+    restart_record: dict[str, object] | None = None
+    if distributed_layout is not None:
+        if restart_relation is None:
+            operational_gaps.append("missing-distributed-restart-evidence")
+        else:
+            if restart_relation.target.topology_id != distributed_layout.topology_id:
+                operational_failures.append("restart-target-topology-mismatch")
+            if not restart_relation.accepted:
+                operational_failures.append("restart-changes-statistical-semantics")
+            restart_record = {
+                "kind": "distributed-statistical-restart-evidence",
+                "relation_id": restart_relation.relation_id,
+                "source_semantic_layout_id": restart_relation.source_semantic_layout_id,
+                "target_semantic_layout_id": restart_relation.target_semantic_layout_id,
+                "source_topology_id": restart_relation.source_topology_id,
+                "target_topology_id": restart_relation.target_topology_id,
+                "topology_changed": restart_relation.topology_changed,
+                "accepted": restart_relation.accepted,
+            }
+    exact_dependency = SupportDependency(
+        profile.profile_id, expected_support.support_tuple_id
+    )
+    run_dependencies = (
+        *run_spec.scientific_dependencies,
+        *run_spec.deployment_dependencies,
+    )
+    run_dependency_ids = frozenset(value.dependency_id for value in run_dependencies)
+    operational_failures.extend(
+        # ty: ignore[unresolved-attribute]
+        f"resolved-run-missing-profile-dependency:{value.dependency_id}"
+        for value in profile.dependencies
+        # ty: ignore[unresolved-attribute]
+        if value.dependency_id not in run_dependency_ids
+    )
+    if all(
+        value.dependency_id != exact_dependency.dependency_id
+        for value in run_dependencies
+    ):
+        operational_failures.append("resolved-run-missing-exact-statistical-support")
+    return (
+        operational_failures,
+        operational_gaps,
+        restart_record,
+        run_dependencies,
+    )
+
+
+def _candidate_model_records(
+    model: AbstractInteractionModel | StatisticalDynamicsPlan,
+    distributed_layout: DistributedStatisticalLayout | None,
+    /,
+) -> tuple[dict[str, object], dict[str, object] | None]:
+    model_record: dict[str, object]
+    if isinstance(model, StatisticalDynamicsPlan):
+        model_record = {
+            "plan_id": model.plan_id,
+            "closure": model.closure,
+            "interaction_model": model.interaction_model,
+            "closure_exact": model.closure_exact,
+            "exactness": model.exactness,
+            "layout_id": model.layout.layout_id,
+            "dynamics_id": model.dynamics.dynamics_id,
+            "forcing_covariance_id": model.forcing.covariance_id,
+        }
+    else:
+        model_record = {
+            "model_id": model.model_id,
+            "interaction_kind": model.kind,
+        }
+    topology_record = None
+    if distributed_layout is not None:
+        topology_record = {
+            "topology_id": distributed_layout.topology_id,
+            "semantic_layout_id": distributed_layout.semantic_layout_id,
+            "batch_topology_id": distributed_layout.batch.topology_id,
+            "covariance_topology_id": distributed_layout.covariance.topology_id,
+            "process_count": distributed_layout.batch.process_count,
+            "covariance_storage": distributed_layout.covariance.storage,
+        }
+    return (
+        model_record,
+        topology_record,
+    )
+
+
 def build_statistical_dynamics_candidate(
     profile: CapabilityProfile,
     model: AbstractInteractionModel | StatisticalDynamicsPlan,
@@ -288,83 +433,26 @@ def build_statistical_dynamics_candidate(
         raise ValueError(
             "A distributed restart relation requires a distributed target layout."
         )
-    references = tuple(reference_manifests)
-    if any(not isinstance(value, ReferenceArtifactManifest) for value in references):
-        raise TypeError(
-            "reference_manifests must contain ReferenceArtifactManifest values."
-        )
-    for reference in references:
-        reference.require_uncertainty()
-    evidence_ = tuple(evidence)
-    if any(not isinstance(value, QualificationEvidence) for value in evidence_):
-        raise TypeError("evidence must contain QualificationEvidence values.")
-    if len({value.evidence_id for value in evidence_}) != len(evidence_):
-        raise ValueError("Qualification evidence IDs must be unique.")
-
-    grouped = {
-        name: tuple(value for value in evidence_ if value.evidence_kind in kinds)
-        for name, kinds in _GATE_KINDS.items()
-    }
-    categorized_ids = {
-        value.evidence_id for values in grouped.values() for value in values
-    }
-    if categorized_ids != {value.evidence_id for value in evidence_}:
-        raise ValueError(
-            "Statistical candidate evidence must use scientific/reference, performance, operational, or security kinds."
-        )
-    model_id = _model_id(model)
-    subject_failures = {
-        name: tuple(
-            f"model-subject-mismatch:{value.evidence_id}"
-            for value in values
-            if model_id not in value.subject_ids
-        )
-        for name, values in grouped.items()
-    }
+    (
+        references,
+        grouped,
+        subject_failures,
+    ) = _bind_candidate_evidence(reference_manifests, evidence, model)
     resource_failed, resource_gaps, resource_values = _resource_failures(
         model, shadowing, resource_measurements
     )
-    operational_failures: list[str] = []
-    operational_gaps: list[str] = []
-    restart_record: dict[str, object] | None = None
-    if distributed_layout is not None:
-        if restart_relation is None:
-            operational_gaps.append("missing-distributed-restart-evidence")
-        else:
-            if restart_relation.target.topology_id != distributed_layout.topology_id:
-                operational_failures.append("restart-target-topology-mismatch")
-            if not restart_relation.accepted:
-                operational_failures.append("restart-changes-statistical-semantics")
-            restart_record = {
-                "kind": "distributed-statistical-restart-evidence",
-                "relation_id": restart_relation.relation_id,
-                "source_semantic_layout_id": restart_relation.source_semantic_layout_id,
-                "target_semantic_layout_id": restart_relation.target_semantic_layout_id,
-                "source_topology_id": restart_relation.source_topology_id,
-                "target_topology_id": restart_relation.target_topology_id,
-                "topology_changed": restart_relation.topology_changed,
-                "accepted": restart_relation.accepted,
-            }
-    exact_dependency = SupportDependency(
-        profile.profile_id, expected_support.support_tuple_id
+    (
+        operational_failures,
+        operational_gaps,
+        restart_record,
+        run_dependencies,
+    ) = _classify_operational_evidence(
+        distributed_layout,
+        restart_relation,
+        profile,
+        expected_support,
+        run_spec,
     )
-    run_dependencies = (
-        *run_spec.scientific_dependencies,
-        *run_spec.deployment_dependencies,
-    )
-    run_dependency_ids = frozenset(value.dependency_id for value in run_dependencies)
-    operational_failures.extend(
-        # ty: ignore[unresolved-attribute]
-        f"resolved-run-missing-profile-dependency:{value.dependency_id}"
-        for value in profile.dependencies
-        # ty: ignore[unresolved-attribute]
-        if value.dependency_id not in run_dependency_ids
-    )
-    if all(
-        value.dependency_id != exact_dependency.dependency_id
-        for value in run_dependencies
-    ):
-        operational_failures.append("resolved-run-missing-exact-statistical-support")
     security_failures = tuple(
         f"reference:{manifest.manifest_id}:{reason}"
         for manifest in references
@@ -406,33 +494,10 @@ def build_statistical_dynamics_candidate(
         if "inconclusive" in outcomes
         else "passed"
     )
-    model_record: dict[str, object]
-    if isinstance(model, StatisticalDynamicsPlan):
-        model_record = {
-            "plan_id": model.plan_id,
-            "closure": model.closure,
-            "interaction_model": model.interaction_model,
-            "closure_exact": model.closure_exact,
-            "exactness": model.exactness,
-            "layout_id": model.layout.layout_id,
-            "dynamics_id": model.dynamics.dynamics_id,
-            "forcing_covariance_id": model.forcing.covariance_id,
-        }
-    else:
-        model_record = {
-            "model_id": model.model_id,
-            "interaction_kind": model.kind,
-        }
-    topology_record = None
-    if distributed_layout is not None:
-        topology_record = {
-            "topology_id": distributed_layout.topology_id,
-            "semantic_layout_id": distributed_layout.semantic_layout_id,
-            "batch_topology_id": distributed_layout.batch.topology_id,
-            "covariance_topology_id": distributed_layout.covariance.topology_id,
-            "process_count": distributed_layout.batch.process_count,
-            "covariance_storage": distributed_layout.covariance.storage,
-        }
+    (
+        model_record,
+        topology_record,
+    ) = _candidate_model_records(model, distributed_layout)
     core = {
         "kind": "statistical-dynamics-qualification-candidate",
         "model_label": label,

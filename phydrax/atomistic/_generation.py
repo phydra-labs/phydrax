@@ -1707,7 +1707,7 @@ class AtomisticChargeBalanceQualifier(AbstractProposalFilter):
         )
         index = jnp.argmax(block.species[..., None] == elements, axis=-1)
         values = sorted({value for states in self.states for value in states})
-        allowed = np.zeros((len(self.elements), len(values)), dtype=bool)
+        allowed = np.zeros((len(self.elements), len(values)), dtype=np.bool_)
         for row, states in enumerate(self.states):
             for value in states:
                 allowed[row, values.index(value)] = True
@@ -2713,7 +2713,7 @@ class PreparedAtomisticGenerationStream(StrictModule, NonTrainableState):
             sampler = family.members[index]
             current = lanes[index]
             count = current.lanes
-            mask_host = np.zeros((count,), dtype=bool)
+            mask_host = np.zeros((count,), dtype=np.bool_)
             ordinal_host = np.asarray(current.ordinals).copy()
             for lane, ordinal in picks:
                 mask_host[lane] = True

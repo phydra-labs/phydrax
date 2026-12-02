@@ -349,11 +349,12 @@ def _construction_arrays(
             raise _TessellationUnresolved(
                 "native vertex association names an unknown source occurrence"
             )
-        parameters_row = np.nan_to_num(assoc_parameters[source_row], nan=0.0)
+        parameters_row = assoc_parameters[source_row]
         if (
             dimension not in (0, 1, 2)
             or index < 0
-            or not np.all(np.isfinite(parameters_row))
+            or parameters_row.shape != (2,)
+            or not np.all(np.isfinite(parameters_row[:dimension]))
         ):
             raise _TessellationUnresolved(
                 "native B-Rep vertex association has invalid source parameters"
@@ -362,7 +363,8 @@ def _construction_arrays(
         # edge curve gauge, not the meshing domain's normalized curve chart.
         dimensions[row] = dimension
         source_indices[row] = index
-        vertex_parameters[row] = parameters_row
+        vertex_parameters[row, :dimension] = parameters_row[:dimension]
+        vertex_parameters[row, dimension:] = 0.0
         vertex_occurrences[row] = occurrence_id
     return _TessellationRows(
         vertices,

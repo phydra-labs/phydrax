@@ -24,7 +24,7 @@ def _array(value: Any) -> Any:
     return value.data if isinstance(value, cx.AxisArray) else value
 
 
-def test_calibration_scenario_1() -> None:
+def test_named_calibration_preserves_mass_support_ancestry_and_provenance() -> None:
     axis = "sample"
     coordinates = jnp.linspace(0.0, 1.0, 21)
     samples = cx.AxisArray(coordinates, dims=(axis,))
@@ -76,6 +76,9 @@ def test_calibration_scenario_1() -> None:
         atol=1e-8,
     )
     assert diagnostics.source_provenance == "observed-ensemble"
+
+
+def test_raw_callable_features_calibrate_normalized_expectations() -> None:
     samples = jnp.linspace(-1.0, 1.0, 31)
     source = phx.integration.materialize(
         phx.integration.weighted(
@@ -97,6 +100,11 @@ def test_calibration_scenario_1() -> None:
     assert calibrated.target.target_mass is None
     assert jnp.allclose(_array(first.value), 0.2, atol=1e-8)
     assert jnp.allclose(_array(second.value), 0.5, atol=1e-8)
+
+
+def test_calibration_then_recombination_preserves_calibrated_moments_and_history() -> (
+    None
+):
     samples = jnp.linspace(-1.0, 1.0, 65)
     features = jnp.stack((samples, samples**2), axis=1)
     source = phx.integration.materialize(
@@ -136,6 +144,9 @@ def test_calibration_scenario_1() -> None:
         "calibration",
         "compression",
     )
+
+
+def test_calibration_rejects_unpreserved_grouping_and_failed_exact_targets() -> None:
     samples = jnp.linspace(0.0, 1.0, 12)
     identifiers = jnp.arange(12, dtype=jnp.int32) // 2
     for identifier in ("stratum_ids", "pair_ids", "replicate_ids"):
@@ -165,7 +176,7 @@ def test_calibration_scenario_1() -> None:
         )
 
 
-def test_calibration_scenario_2() -> None:
+def test_recombination_then_calibration_uses_the_compressed_prior_and_order() -> None:
     samples = jnp.linspace(0.0, 1.0, 41)
     source = phx.integration.materialize(
         phx.integration.weighted(samples, jnp.zeros_like(samples))
@@ -195,6 +206,9 @@ def test_calibration_scenario_2() -> None:
         "calibration",
     )
     assert estimate.provenance.method == "calibrated"
+
+
+def test_soft_calibration_returns_a_finite_measure_for_unreachable_targets() -> None:
     samples = jnp.array([0.0, 1.0, 2.0])
     source = phx.integration.materialize(
         phx.integration.weighted(samples, jnp.log(jnp.array([0.2, 0.5, 0.3])))

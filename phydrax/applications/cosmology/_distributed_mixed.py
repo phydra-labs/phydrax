@@ -961,8 +961,7 @@ class PreparedDistributedMixedExecution(StrictModule):
             jnp.asarray(state.wave.scale_factor, dtype=jnp.dtype(real_dtype)),
             jnp.asarray(state.particles.scale_factor, dtype=jnp.dtype(real_dtype)),
         ]
-        if include_gas:
-            assert isinstance(state, WaveParticleGasCosmologyState)
+        if isinstance(state, WaveParticleGasCosmologyState):
             if np.dtype(state.gas.cell_average.dtype) != real_dtype:
                 raise TypeError(
                     "Distributed gas dtype must exactly match the prepared real precision."
@@ -1006,9 +1005,11 @@ class PreparedDistributedMixedExecution(StrictModule):
             jax.device_put(expected_scale, self.replicated_sharding),
         )
         gas = None
-        if include_gas:
-            assert isinstance(state, WaveParticleGasCosmologyState)
-            assert self.gas_sharding is not None
+        if isinstance(state, WaveParticleGasCosmologyState):
+            if self.gas_sharding is None:
+                raise RuntimeError(
+                    "Gas execution did not prepare its component sharding."
+                )
             gas = ComovingEulerState(
                 jax.device_put(state.gas.cell_average, self.gas_sharding),
                 jax.device_put(expected_scale, self.replicated_sharding),
@@ -1273,6 +1274,19 @@ class PreparedDistributedMixedExecution(StrictModule):
             jax.device_put(end, self.replicated_sharding),
         )
 
+    def _gas_binding(
+        self, state: DistributedMixedState, /
+    ) -> (
+        tuple[PreparedWaveParticleGasCosmology, ComovingEulerState, NamedSharding] | None
+    ):
+        if not isinstance(self.plan.mixed, PreparedWaveParticleGasCosmology):
+            return None
+        if state.gas is None or self.gas_sharding is None:
+            raise ValueError(
+                "Distributed gas execution requires both accepted state and bound sharding."
+            )
+        return self.plan.mixed, state.gas, self.gas_sharding
+
     def advance(
         self,
         state: DistributedMixedState,
@@ -1320,19 +1334,19 @@ class PreparedDistributedMixedExecution(StrictModule):
         predicted_gas_success = jnp.asarray(True)
         corrected_gas_success = jnp.asarray(True)
         homogeneous_gas_success = jnp.asarray(True)
-        if isinstance(self.plan.mixed, PreparedWaveParticleGasCosmology):
-            assert state.gas is not None
-            predicted_gas, predicted_evidence = self.plan.mixed.plan.gas.advance(
+        gas_binding = self._gas_binding(state)
+        if gas_binding is not None:
+            owner, gas_state, gas_sharding = gas_binding
+            predicted_gas, predicted_evidence = owner.plan.gas.advance(
                 wave.background,
-                state.gas,
+                gas_state,
                 end,
                 gravity_0.cell_acceleration,
                 gravity_0.cell_acceleration,
                 args,
             )
-            assert self.gas_sharding is not None
             predicted_gas = ComovingEulerState(
-                jax.device_put(predicted_gas.cell_average, self.gas_sharding),
+                jax.device_put(predicted_gas.cell_average, gas_sharding),
                 jax.device_put(predicted_gas.scale_factor, self.replicated_sharding),
             )
             predicted_gas_success = predicted_evidence.successful
@@ -1341,26 +1355,25 @@ class PreparedDistributedMixedExecution(StrictModule):
         )
         predicted_gravity = self.solve_gravity(predicted)
         endpoint_gas = predicted_gas
-        if isinstance(self.plan.mixed, PreparedWaveParticleGasCosmology):
-            assert state.gas is not None
-            endpoint_gas, corrected_evidence = self.plan.mixed.plan.gas.advance(
+        if gas_binding is not None:
+            owner, gas_state, gas_sharding = gas_binding
+            endpoint_gas, corrected_evidence = owner.plan.gas.advance(
                 wave.background,
-                state.gas,
+                gas_state,
                 end,
                 gravity_0.cell_acceleration,
                 predicted_gravity.cell_acceleration,
                 args,
             )
-            assert self.gas_sharding is not None
             endpoint_gas = ComovingEulerState(
-                jax.device_put(endpoint_gas.cell_average, self.gas_sharding),
+                jax.device_put(endpoint_gas.cell_average, gas_sharding),
                 jax.device_put(endpoint_gas.scale_factor, self.replicated_sharding),
             )
             corrected_gas_success = corrected_evidence.successful
             zero_gravity = jnp.zeros_like(gravity_0.cell_acceleration)
-            _, homogeneous_evidence = self.plan.mixed.plan.gas.advance(
+            _, homogeneous_evidence = owner.plan.gas.advance(
                 wave.background,
-                state.gas,
+                gas_state,
                 end,
                 zero_gravity,
                 zero_gravity,
@@ -1485,7 +1498,10 @@ class PreparedDistributedMixedExecution(StrictModule):
 
         accepted_gas = None
         if state.gas is not None:
-            assert candidate.gas is not None
+            if candidate.gas is None:
+                raise RuntimeError(
+                    "Distributed evolution dropped the accepted gas component."
+                )
             accepted_gas = ComovingEulerState(
                 select(candidate.gas.cell_average, state.gas.cell_average),
                 select(candidate.gas.scale_factor, state.gas.scale_factor),
@@ -1533,28 +1549,34 @@ class PreparedDistributedMixedExecution(StrictModule):
 
         self._require_state(state)
         scale_factors = self.plan.mixed.plan.wave.scale_factors
-        current = state
-        active = jnp.asarray(True)
-        accepted = jnp.asarray(0, dtype=jnp.int32)
-        maximum_defect = jnp.asarray(0.0, dtype=state.wave.psi.real.dtype)
         initial_mass = self.solve_gravity(state).density.total_mass
-        final_mass = initial_mass
-        for index in range(1, scale_factors.size):
-            result = self.advance(current, scale_factors[index], args)
-            step_success = active & result.successful
-            current = jax.tree.map(
-                lambda new, old: (
-                    jnp.where(step_success, new, old) if eqx.is_array(new) else new
-                ),
-                result.state,
-                current,
-            )
-            active = step_success
-            accepted = accepted + step_success.astype(jnp.int32)
-            maximum_defect = jnp.maximum(
-                maximum_defect, jnp.abs(result.mass_balance_defect)
-            )
-            final_mass = jnp.where(step_success, result.final_mass, final_mass)
+        type Carry = tuple[DistributedMixedState, Array, Array, Array, Array]
+
+        def advance(carry: Carry, end: Array) -> tuple[Carry, None]:
+            def attempt() -> Carry:
+                current, _, accepted, maximum, mass = carry
+                result = self.advance(current, end, args)
+                return (
+                    result.state,
+                    result.successful,
+                    accepted + result.successful.astype(jnp.int32),
+                    jnp.maximum(maximum, jnp.abs(result.mass_balance_defect)),
+                    jnp.where(result.successful, result.final_mass, mass),
+                )
+
+            return jax.lax.cond(carry[1], attempt, lambda: carry), None
+
+        (current, active, accepted, maximum_defect, final_mass), _ = jax.lax.scan(
+            advance,
+            (
+                state,
+                jnp.asarray(True),
+                jnp.zeros((), dtype=jnp.int32),
+                jnp.zeros((), dtype=state.wave.psi.real.dtype),
+                initial_mass,
+            ),
+            scale_factors[1:],
+        )
         successful = active & (accepted == scale_factors.size - 1)
         return DistributedMixedEvolutionResult(
             current,

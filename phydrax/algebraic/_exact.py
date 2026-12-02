@@ -123,14 +123,15 @@ class ExactCoefficientDomain(StrictModule):
             return str(rational.numerator)
         if self.kind == "QQ":
             return _fraction_string(rational)
-        assert self.modulus is not None
-        denominator = rational.denominator % self.modulus
+        modulus = self.modulus
+        if modulus is None:
+            raise RuntimeError("A finite coefficient field must carry its prime modulus.")
+        denominator = rational.denominator % modulus
         if denominator == 0:
             raise ValueError("GF coefficient denominator is zero modulo the prime.")
         residue = (
-            (rational.numerator % self.modulus)
-            * pow(denominator, self.modulus - 2, self.modulus)
-        ) % self.modulus
+            (rational.numerator % modulus) * pow(denominator, modulus - 2, modulus)
+        ) % modulus
         return str(residue)
 
     def parse(self, value: object, /) -> int | Fraction:

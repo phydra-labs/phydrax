@@ -68,6 +68,7 @@ enum class TetEditStatus : std::uint8_t {
   kStaleGeneration,
   kAllocationFailure,
   kIndexOverflow,
+  kWorkspaceRefused,
 };
 
 struct TetImplicitFacetRefusal {

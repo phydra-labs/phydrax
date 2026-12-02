@@ -25,7 +25,7 @@ def _binary_pair(log_potentials: Any = None) -> Any:
     return phx.pgm.DiscreteFactorGraph((variables,), (factor,))
 
 
-def test_model_exact_scenario_1() -> None:
+def test_factor_graph_log_score_pack_and_topology_are_stable() -> None:
     graph = _binary_pair()
     assignments = phx.pgm.pack_assignments(
         graph,
@@ -53,6 +53,9 @@ def test_model_exact_scenario_1() -> None:
         jax.jit(lambda state: phx.pgm.factor_graph_log_score(graph, state))(assignments),
         phx.pgm.factor_graph_log_score(graph, assignments),
     )
+
+
+def test_factor_graph_rejects_duplicate_scope_and_numerical_contract_violations() -> None:
     variables = phx.pgm.DiscreteVariableGroup("x", shape=(2,), num_states=2)
     with pytest.raises(ValueError, match="repeat a variable"):
         phx.pgm.DiscreteFactorGraph(
@@ -72,6 +75,9 @@ def test_model_exact_scenario_1() -> None:
             (phx.pgm.VariableSelection.all(variables),),
             jnp.asarray([[0.0, jnp.inf], [0.0, 0.0]]),
         )
+
+
+def test_exact_enumeration_returns_normalizer_marginals_and_deterministic_map() -> None:
     graph = _binary_pair()
     result = phx.pgm.enumerate_factor_graph(graph)
     expected_log_normalizer = jnp.log(2.0 + 2.0 * jnp.exp(-1.0))
@@ -84,6 +90,9 @@ def test_model_exact_scenario_1() -> None:
     assert result.map_log_score == 0.0
     assert result.feasible_configurations == 4
     assert result.factor_probabilities[0].shape == (1, 2, 2)
+
+
+def test_exact_mixed_cardinality_and_hard_support_match_independent_reference() -> None:
     variables = phx.pgm.DiscreteVariableGroup(
         "x",
         shape=(2,),
@@ -107,6 +116,9 @@ def test_model_exact_scenario_1() -> None:
     assert result.feasible_configurations == 3
     assert jnp.array_equal(result.map_assignment, jnp.asarray([1, 1]))
     assert result.variable_probabilities.values.shape == (5,)
+
+
+def test_infeasible_graph_and_resource_cap_fail_closed() -> None:
     graph = _binary_pair(jnp.full((1, 2, 2), -jnp.inf))
     result = phx.pgm.enumerate_factor_graph(graph)
 
@@ -119,18 +131,24 @@ def test_model_exact_scenario_1() -> None:
         phx.pgm.enumerate_factor_graph(_binary_pair(), max_configurations=3)
 
 
-def test_model_exact_scenario_2() -> None:
+def test_normalized_law_rejects_nonintegral_states_before_indexing() -> None:
     graph = _binary_pair()
     plan = phx.pgm.plan_variable_elimination(graph)
     law = phx.pgm.NormalizedFactorGraphLaw(plan)
 
     assert jnp.isneginf(law.log_prob(jnp.asarray([0.9, 0.0])))
+
+
+def test_ising_weights_must_be_finite() -> None:
     variables = phx.pgm.DiscreteVariableGroup("x", shape=(1,), num_states=2)
     with pytest.raises(ValueError, match="finite"):
         phx.pgm.IsingFactorGroup(
             (phx.pgm.VariableSelection.all(variables),),
             jnp.asarray([-jnp.inf]),
         )
+
+
+def test_empty_factor_graph_has_a_valid_empty_junction_tree() -> None:
     graph = phx.pgm.DiscreteFactorGraph(())
     plan = phx.pgm.plan_variable_elimination(graph)
     junction = phx.pgm.plan_junction_tree(plan)

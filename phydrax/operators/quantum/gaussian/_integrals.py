@@ -11,6 +11,7 @@ from math import comb
 from typing import TypeAlias
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 from jax import Array
 from jax.typing import ArrayLike
@@ -417,16 +418,27 @@ def dipole_integrals(basis: PreparedGaussianBasis, positions: ArrayLike, /) -> A
     )
 
 
+def _coulomb_sites(
+    positions: ArrayLike, nuclear_charges: ArrayLike, /
+) -> tuple[Array, Array]:
+    coordinate = jnp.asarray(positions)
+    if coordinate.ndim != 2 or coordinate.shape[1] != 3:
+        raise ValueError("Nuclear positions must have shape (atom, 3).")
+    if not jnp.issubdtype(coordinate.dtype, jnp.inexact):
+        coordinate = coordinate.astype(jnp.result_type(coordinate.dtype, 0.0))
+    charges = jnp.asarray(nuclear_charges, dtype=coordinate.dtype)
+    if charges.shape != (coordinate.shape[0],):
+        raise ValueError("nuclear_charges must align with positions.")
+    return coordinate, charges
+
+
 def nuclear_attraction_matrix(
     basis: PreparedGaussianBasis,
     positions: ArrayLike,
     nuclear_charges: ArrayLike,
     /,
 ) -> Array:
-    coordinate = jnp.asarray(positions)
-    charges = jnp.asarray(nuclear_charges, dtype=coordinate.dtype)
-    if charges.shape != (coordinate.shape[0],):
-        raise ValueError("nuclear_charges must align with positions.")
+    coordinate, charges = _coulomb_sites(positions, nuclear_charges)
 
     def evaluator(
         a: Array,
@@ -436,20 +448,26 @@ def nuclear_attraction_matrix(
         la: tuple[int, int, int],
         lb: tuple[int, int, int],
     ) -> Array:
-        value = jnp.asarray(0.0, dtype=coordinate.dtype)
-        for index in range(charges.size):
+        value = jnp.zeros((), dtype=jnp.result_type(coordinate, a, b, left, right))
+
+        def accumulate(index: int, total: Array) -> Array:
             active = charges[index] != 0.0
             source = jnp.where(
                 active, coordinate[index], jnp.zeros((3,), dtype=coordinate.dtype)
             )
-            value = value + jnp.where(
+            return total + jnp.where(
                 active,
                 _primitive_nuclear_attraction(
                     a, b, left, right, la, lb, source, charges[index]
                 ),
                 0.0,
             )
-        return value
+
+        return (
+            jax.lax.fori_loop(0, charges.size, accumulate, value)
+            if charges.size
+            else value
+        )
 
     return _contracted_one_body(basis, coordinate, evaluator)
 
@@ -602,23 +620,27 @@ def range_separated_electron_repulsion_tensor(
 def nuclear_repulsion_energy(
     positions: ArrayLike, nuclear_charges: ArrayLike, /
 ) -> Array:
-    coordinate = jnp.asarray(positions)
-    charges = jnp.asarray(nuclear_charges, dtype=coordinate.dtype)
+    coordinate, charges = _coulomb_sites(positions, nuclear_charges)
     energy = jnp.asarray(0.0, dtype=coordinate.dtype)
-    for left in range(charges.size):
-        for right in range(left):
-            active = (charges[left] != 0.0) & (charges[right] != 0.0)
-            safe_left = jnp.where(
-                active, coordinate[left], jnp.zeros((3,), dtype=coordinate.dtype)
-            )
-            safe_right = jnp.where(
-                active, coordinate[right], jnp.ones((3,), dtype=coordinate.dtype)
-            )
-            distance = jnp.sqrt(jnp.sum((safe_left - safe_right) ** 2))
-            energy = energy + jnp.where(
-                active, charges[left] * charges[right] / distance, 0.0
-            )
-    return energy
+    if charges.size < 2:
+        return energy
+
+    # Keep the lexicographic pair sum and static reverse-mode trip count. The
+    # off-triangle arm neither indexes a second nucleus nor evaluates a norm.
+    def left_sum(left: int, total: Array) -> Array:
+        def pair(right: int, value: Array) -> Array:
+            def accumulate() -> Array:
+                difference = coordinate[left] - coordinate[right]
+                return value + charges[left] * charges[right] / jnp.linalg.norm(
+                    difference
+                )
+
+            active = (right < left) & (charges[left] != 0.0) & (charges[right] != 0.0)
+            return jax.lax.cond(active, accumulate, lambda: value)
+
+        return jax.lax.fori_loop(0, charges.size - 1, pair, total)
+
+    return jax.lax.fori_loop(1, charges.size, left_sum, energy)
 
 
 def nuclear_point_charge_energy(

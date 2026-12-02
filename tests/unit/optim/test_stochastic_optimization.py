@@ -75,7 +75,7 @@ def test_sampling_policies_have_reproducible_declared_refresh_semantics() -> Non
     np.testing.assert_allclose(integer_batch.weights, jnp.full(3, 1.0 / 3.0))
 
 
-def test_stochastic_optimization_scenario_1() -> None:
+def test_risk_measures_match_weighted_definitions_and_are_finite() -> None:
     losses = jnp.array([1.0, 2.0, 8.0])
     weights = jnp.full(3, 1.0 / 3.0)
 
@@ -92,6 +92,9 @@ def test_stochastic_optimization_scenario_1() -> None:
         6.0,
     )
     assert jnp.isfinite(phx.optim.EntropicRisk(0.2).evaluate(losses, weights))
+
+
+def test_stochastic_gradient_baseline_optimizes_fixed_expectation() -> None:
     for method in [phx.optim.StochasticAdam(0.05)]:
         result = phx.optim.minimize_stochastic(
             _scenario_problem(),
@@ -105,6 +108,9 @@ def test_stochastic_optimization_scenario_1() -> None:
         assert result.status == phx.optim.OptimizationStatus.SUCCESS
         np.testing.assert_allclose(result.objective, 4.0 / 3.0, atol=1e-7)
         assert result.provenance.backend == "optax"
+
+
+def test_stochastic_adam_evaluation_budget_gates_complete_iterations() -> None:
     result = phx.optim.minimize_stochastic(
         _scenario_problem(),
         jnp.array([0.0]),
@@ -124,6 +130,9 @@ def test_stochastic_optimization_scenario_1() -> None:
     # Final result packaging evaluates the accepted point outside the iteration gate.
     assert result.diagnostics.objective_evaluations == 3
     assert result.diagnostics.gradient_evaluations == 3
+
+
+def test_stochastic_adam_rejects_nonfinite_input_before_staged_iteration() -> None:
     problem = phx.optim.StochasticProblem(
         lambda _parameter, scenario, _: jnp.square(scenario),
         phx.optim.FixedSampling(jnp.array([-1.0, 1.0])),
@@ -142,6 +151,9 @@ def test_stochastic_optimization_scenario_1() -> None:
     assert result.diagnostics.accepted_steps == 0
     assert result.diagnostics.objective_evaluations == 1
     assert result.diagnostics.gradient_evaluations == 1
+
+
+def test_stochastic_adam_rejects_nonfinite_candidate_without_mutating_state() -> None:
     problem = phx.optim.StochasticProblem(
         lambda parameter, _scenario, _: parameter[0],
         phx.optim.FixedSampling(jnp.array([0.0])),
@@ -164,6 +176,9 @@ def test_stochastic_optimization_scenario_1() -> None:
     assert result.diagnostics.final_step_norm == 0.0
     assert result.diagnostics.objective_evaluations == 2
     assert result.diagnostics.gradient_evaluations == 2
+
+
+def test_scenario_consensus_methods_recover_expected_value_solution() -> None:
     for method in [
         phx.optim.ProgressiveHedging(inner_maximum_steps=20),
         phx.optim.ConsensusADMM(inner_maximum_steps=20),
@@ -182,6 +197,9 @@ def test_stochastic_optimization_scenario_1() -> None:
         assert result.scenario_parameters.shape == (3, 1)
         # ty: ignore[unresolved-attribute]
         assert result.duals.shape == (3, 1)
+
+
+def test_scenario_consensus_rejects_nonfinite_input_at_workflow_boundary() -> None:
     for method in [
         phx.optim.ProgressiveHedging(inner_maximum_steps=2),
         phx.optim.ConsensusADMM(inner_maximum_steps=2),
@@ -199,6 +217,9 @@ def test_stochastic_optimization_scenario_1() -> None:
         assert result.diagnostics.accepted_steps == 0
         assert result.diagnostics.objective_evaluations == 1
         assert jnp.isnan(result.parameters[0])
+
+
+def test_scenario_consensus_rejects_incomplete_inner_evaluation_counts() -> None:
     method = phx.optim.ConsensusADMM(
         maximum_outer_steps=2,
         inner_maximum_steps=4,
@@ -285,7 +306,7 @@ def test_stochastic_adam_reuses_iteration_batch_for_accepted_result() -> None:
     assert result.diagnostics.gradient_evaluations == 4
 
 
-def test_stochastic_optimization_scenario_2() -> None:
+def test_chance_constraint_separates_empirical_and_smooth_estimators() -> None:
     batch = phx.optim.SampleBatch(jnp.array([-1.0, 1.0]))
     constraint = phx.optim.ChanceConstraint(
         lambda parameter, scenario, _: parameter[0] + scenario,
@@ -311,6 +332,9 @@ def test_stochastic_optimization_scenario_2() -> None:
             jnp.array([0.0]),
             method=phx.optim.StochasticAdam(),
         )
+
+
+def test_consensus_does_not_promote_failed_local_solve_to_success() -> None:
     problem = phx.optim.StochasticProblem(
         lambda parameter, _scenario, _: (parameter[0] - 3.0) ** 4,
         phx.optim.FixedSampling(jnp.asarray([0.0])),
@@ -333,6 +357,9 @@ def test_stochastic_optimization_scenario_2() -> None:
 
     assert int(result.status) == int(phx.optim.OptimizationStatus.BACKEND_FAILED)
     assert not bool(result.successful)
+
+
+def test_consensus_global_budget_stops_before_another_scenario_subsolve() -> None:
     problem = phx.optim.StochasticProblem(
         lambda parameter, scenario, _: (parameter[0] - scenario) ** 4,
         phx.optim.FixedSampling(jnp.asarray([1.0, 2.0, 3.0])),
@@ -359,6 +386,9 @@ def test_stochastic_optimization_scenario_2() -> None:
     )
     assert jnp.isfinite(result.objective)
     assert int(result.diagnostics.objective_evaluations) == 1
+
+
+def test_consensus_reserves_final_objective_evaluation_before_success() -> None:
     problem = phx.optim.StochasticProblem(
         lambda parameter, scenario, _: (parameter[0] - scenario) ** 2,
         phx.optim.FixedSampling(jnp.asarray([1.0])),

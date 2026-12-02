@@ -64,18 +64,24 @@ def _trajectory_domain() -> phx.domain.GraphTrajectoryDatasetDomain:
     )
 
 
-def test_graph_process_scenario_1() -> None:
+def test_euler_graph_stepper_advances_node_state() -> None:
     stepper = phx.graph.EulerGraphStepper(ConstantNodeRate(2.0), dt=0.25)
     out = stepper(_graph())
     assert out.senders is not None
 
     assert jnp.allclose(out.nodes, jnp.array([[0.5], [1.5], [3.5]]))
     assert jnp.allclose(out.senders, jnp.array([0, 1], dtype=jnp.int32))
+
+
+def test_rk4_graph_stepper_matches_exponential_for_linear_rate() -> None:
     stepper = phx.graph.RK4GraphStepper(LinearNodeRate(), dt=0.1)
     out = stepper(_graph(nodes=jnp.ones((3, 1))))
     expected_scale = 1.0 + 0.1 + 0.1**2 / 2.0 + 0.1**3 / 6.0 + 0.1**4 / 24.0
 
     assert jnp.allclose(out.nodes, expected_scale * jnp.ones((3, 1)))
+
+
+def test_autoregressive_rollout_stacks_node_features() -> None:
     graph = _graph(nodes=jnp.zeros((3, 1)))
     stepper = phx.graph.EulerGraphStepper(ConstantNodeRate(1.0), dt=1.0)
 
@@ -85,12 +91,15 @@ def test_graph_process_scenario_1() -> None:
     assert jnp.allclose(nodes[:, 0, 0], jnp.array([0.0, 1.0, 2.0, 3.0]))
 
 
-def test_graph_process_scenario_2() -> None:
+def test_rollout_feature_loss_zero_for_matching_targets() -> None:
     graph = _graph(nodes=jnp.zeros((3, 1)))
     stepper = phx.graph.EulerGraphStepper(ConstantNodeRate(1.0), dt=1.0)
     target = phx.graph.rollout_features(stepper, graph, steps=3, feature="nodes")
 
     assert phx.graph.rollout_feature_loss(stepper, graph, target, feature="nodes") < 1e-12
+
+
+def test_graph_rollout_model_wraps_as_domain_function() -> None:
     domain = phx.domain.GraphDomain(_graph())
     batch = domain.sample_component(
         phx.domain.Nodes(),
@@ -105,6 +114,9 @@ def test_graph_process_scenario_2() -> None:
     assert out.data.shape == (3, 3, 1)
     assert jnp.allclose(out.data[0, :, 0], jnp.array([0.0, 1.0, 2.0]))
     assert jnp.allclose(out.data[2, :, 0], jnp.array([3.0, 4.0, 5.0]))
+
+
+def test_graph_rollout_model_respects_node_subsets() -> None:
     domain = phx.domain.GraphDomain(_graph())
     subset = domain.component(
         {"graph": phx.domain.NodeSet(jnp.array([0, 2], dtype=jnp.int32))}
@@ -119,6 +131,9 @@ def test_graph_process_scenario_2() -> None:
 
     assert out.data.shape == (2, 2, 1)
     assert jnp.allclose(out.data[:, :, 0], jnp.array([[0.0, 1.0], [3.0, 4.0]]))
+
+
+def test_process_stepper_preserves_padding_entries() -> None:
     graph0 = _graph(nodes=jnp.zeros((3, 1)))
     graph1 = phx.graph.GraphIR(
         nodes=jnp.array([[2.0], [4.0]]),

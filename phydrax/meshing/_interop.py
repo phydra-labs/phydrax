@@ -2129,30 +2129,11 @@ def _validate_scope(scope: MeshingScope, mesh: CellMesh) -> None:
         raise ValueError("Mesh interchange scope has a foreign entity set binding.")
 
 
-def import_cell_mesh(
-    path: str | Path | MeshArrayArtifact, policy: MeshInteropPolicy, /
-) -> CellMeshImportResult:
-    """Construct a CellMesh from either a native artifact or external numeric arrays."""
-    if not isinstance(policy, MeshInteropPolicy):
-        raise TypeError("policy must be MeshInteropPolicy.")
-    if isinstance(path, MeshArrayArtifact):
-        artifact = path
-        if (
-            artifact.coordinate_contract.spatial_id
-            != policy.coordinate_contract.spatial_id
-        ):
-            raise ValueError(
-                "Native artifact coordinate contract conflicts with import policy."
-            )
-        losses = []
-        source_format, source_id = "phydrax-mesh-arrays", artifact.artifact_id
-        assumptions = ()
-    else:
-        artifact, source_report = read_mesh_array_artifact(path, policy)
-        losses = list(source_report.losses)
-        source_format, source_id = source_report.source_format, source_report.source_id
-        assumptions = source_report.assumptions
-    _check_array_limits(artifact, policy)
+def _import_mesh_array_geometry(
+    artifact: MeshArrayArtifact,
+    /,
+) -> tuple[CellMesh, CellGeometrySpec, int, np.ndarray]:
+    """Resolve exact source node ordering, canonical corner rows and the coordinate element bank."""
     dimensions = set()
     corner_sets = []
     elements: dict[str, FiniteElementSpec] = {}
@@ -2224,6 +2205,34 @@ def import_cell_mesh(
         numeric_version=artifact.numeric_version,
     )
     geometry = CellGeometrySpec(elements, routes, artifact.points)
+    return mesh, geometry, dimension, corner_nodes
+
+
+def import_cell_mesh(
+    path: str | Path | MeshArrayArtifact, policy: MeshInteropPolicy, /
+) -> CellMeshImportResult:
+    """Construct a CellMesh from either a native artifact or external numeric arrays."""
+    if not isinstance(policy, MeshInteropPolicy):
+        raise TypeError("policy must be MeshInteropPolicy.")
+    if isinstance(path, MeshArrayArtifact):
+        artifact = path
+        if (
+            artifact.coordinate_contract.spatial_id
+            != policy.coordinate_contract.spatial_id
+        ):
+            raise ValueError(
+                "Native artifact coordinate contract conflicts with import policy."
+            )
+        losses = []
+        source_format, source_id = "phydrax-mesh-arrays", artifact.artifact_id
+        assumptions = ()
+    else:
+        artifact, source_report = read_mesh_array_artifact(path, policy)
+        losses = list(source_report.losses)
+        source_format, source_id = source_report.source_format, source_report.source_id
+        assumptions = source_report.assumptions
+    _check_array_limits(artifact, policy)
+    mesh, geometry, dimension, corner_nodes = _import_mesh_array_geometry(artifact)
     attributes = []
     projected_fields = set()
     block_by_name = {block.name: block for block in mesh.blocks}
@@ -2345,27 +2354,12 @@ def import_cell_mesh(
     )
 
 
-def export_mesh_array_artifact(
+def _export_mesh_array_geometry(
     mesh: CellMesh,
     geometry: CellGeometrySpec,
-    policy: MeshInteropPolicy,
     /,
-    *,
-    attributes: tuple[MeshAttribute, ...] = (),
-    zones: tuple[MeshZone, ...] = (),
-    labels: tuple[MeshLabel, ...] = (),
-    patches: tuple[MeshPatch, ...] = (),
-    point_global_ids: ArrayLike | None = None,
-) -> tuple[MeshArrayArtifact, AdapterReport]:
-    """Preserve native mesh semantics without imposing external-file limitations.
-
-    Supply point_global_ids from an imported artifact to retain identities of
-    non-vertex geometry nodes, which CellGeometrySpec itself does not own.
-    """
-    if not isinstance(mesh, CellMesh) or not isinstance(geometry, CellGeometrySpec):
-        raise TypeError("mesh and geometry must be CellMesh and CellGeometrySpec.")
-    if not isinstance(policy, MeshInteropPolicy):
-        raise TypeError("policy must be MeshInteropPolicy.")
+) -> tuple[np.ndarray, list[MeshArrayBlock], np.ndarray]:
+    """Map native FE geometry nodes back to each external cell order and prove corner bijection."""
     elements, routes, points = geometry.resolve(mesh)
     points = np.asarray(points)
     blocks, vertices, nodes = [], [], []
@@ -2408,6 +2402,31 @@ def export_mesh_array_artifact(
         ):
             raise ValueError("Geometry does not identify isolated mesh vertices.")
         vertex_nodes[missing] = missing
+    return points, blocks, vertex_nodes
+
+
+def export_mesh_array_artifact(
+    mesh: CellMesh,
+    geometry: CellGeometrySpec,
+    policy: MeshInteropPolicy,
+    /,
+    *,
+    attributes: tuple[MeshAttribute, ...] = (),
+    zones: tuple[MeshZone, ...] = (),
+    labels: tuple[MeshLabel, ...] = (),
+    patches: tuple[MeshPatch, ...] = (),
+    point_global_ids: ArrayLike | None = None,
+) -> tuple[MeshArrayArtifact, AdapterReport]:
+    """Preserve native mesh semantics without imposing external-file limitations.
+
+    Supply point_global_ids from an imported artifact to retain identities of
+    non-vertex geometry nodes, which CellGeometrySpec itself does not own.
+    """
+    if not isinstance(mesh, CellMesh) or not isinstance(geometry, CellGeometrySpec):
+        raise TypeError("mesh and geometry must be CellMesh and CellGeometrySpec.")
+    if not isinstance(policy, MeshInteropPolicy):
+        raise TypeError("policy must be MeshInteropPolicy.")
+    points, blocks, vertex_nodes = _export_mesh_array_geometry(mesh, geometry)
     losses = []
     if mesh.periodic_topology is not None:
         losses.append(

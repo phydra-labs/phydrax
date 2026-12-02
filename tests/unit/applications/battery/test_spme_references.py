@@ -14,7 +14,7 @@ from tools._battery_spme_references import (
 )
 
 
-def test_spme_references_scenario_1() -> None:
+def test_spme_reference_closes_species_inventory_and_current_history() -> None:
     times = (0.0, 0.1, 0.2, 0.3)
     result = paper_reference(
         times, times, (0.2, 0.0, -0.1), radial_cells=8, region_cells=(4, 3, 4)
@@ -37,6 +37,11 @@ def test_spme_references_scenario_1() -> None:
     )
     # Boundaries are observed from the left, while subsequent dynamics use right holds.
     np.testing.assert_array_equal(result["current_a"], (0.2, 0.2, 0.0, -0.1))
+
+
+def test_spme_zero_current_reference_and_conservative_projection_preserve_amounts() -> (
+    None
+):
     data = SyntheticSpmeData()
     result = paper_reference(
         (0.0, 0.5, 1.0),

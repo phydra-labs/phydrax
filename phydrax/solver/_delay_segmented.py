@@ -775,6 +775,78 @@ def _accumulated_stats(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _NativeSegmentBoundary:
+    time: Array
+    host_time: np.ndarray
+    state: Any
+    solver_state: _RollingRetardedSolverState
+    saved_offsets: np.ndarray
+    termination: SegmentedDelayResult | None
+
+
+def _read_native_segment_boundary(
+    native: dfx.Solution, /
+) -> _NativeSegmentBoundary | None:
+    """Read only host scheduling evidence; keep accepted states on device."""
+    saved_times = native.ts
+    saved_states = native.ys
+    if saved_times is None or saved_states is None:
+        raise RuntimeError("Diffrax did not return saved segment times and states.")
+    final_time = jnp.asarray(saved_times["final"])[0]
+    solver_state = native.solver_state
+    overflow = (
+        (solver_state.history.overflowed, solver_state.history.overflow_time)
+        if isinstance(solver_state, _RollingRetardedSolverState)
+        else None
+    )
+    final_host, requested_times, overflow_host, event, success, restart = jax.device_get(
+        (
+            final_time,
+            saved_times["requested"],
+            overflow,
+            native.result == dfx.RESULTS.event_occurred,
+            native.result == dfx.RESULTS.successful,
+            native.result == dfx.RESULTS.max_steps_reached,
+        )
+    )
+    if np.isfinite(final_host):
+        next_time = final_time
+        host_time = np.asarray(final_host)
+        next_state = jax.tree.map(lambda leaf: leaf[0], saved_states["final"])
+    else:
+        # The fallback consumes at most max_steps_per_segment + 1 time knots.
+        step_times = np.asarray(jax.device_get(saved_times["steps"]))
+        finite_indices = np.flatnonzero(np.isfinite(step_times))
+        if not finite_indices.size:
+            return None
+        last_index = finite_indices[-1].item()
+        next_time = jnp.asarray(saved_times["steps"][last_index])
+        host_time = np.asarray(step_times[last_index])
+        next_state = jax.tree.map(lambda leaf: leaf[last_index], saved_states["steps"])
+    if not isinstance(solver_state, _RollingRetardedSolverState) or overflow_host is None:
+        raise RuntimeError("Diffrax did not return rolling retarded solver state.")
+    overflowed, overflow_time = overflow_host
+    if overflowed:
+        next_time = solver_state.history.overflow_time
+        host_time = np.asarray(overflow_time)
+        termination = SegmentedDelayResult.history_capacity_exhausted
+    elif event:
+        termination = SegmentedDelayResult.event_occurred
+    elif success:
+        termination = SegmentedDelayResult.successful
+    elif restart:
+        termination = None
+    else:
+        termination = SegmentedDelayResult.solver_failure
+    saved_offsets = np.flatnonzero(
+        np.isfinite(requested_times) & (requested_times <= float(host_time))
+    )
+    return _NativeSegmentBoundary(
+        next_time, host_time, next_state, solver_state, saved_offsets, termination
+    )
+
+
 def _discontinuity_schedule(
     problem: DelayDifferentialProblem | NeutralDelayProblem,
     solver: dfx.AbstractSolver,
@@ -903,7 +975,6 @@ def _bounded_delay_segment_evidence(
 class _SegmentedDelayExecution:
     state_adapter: Any
     maximum_lag: Any
-    stochastic: bool
     realization: WienerRealization | None
     solve_start: Any
     solve_end: Any
@@ -1102,17 +1173,17 @@ def _prepare_segmented_delay_execution(
         raise ValueError(
             "Neutral delay solves propagate discontinuities through the full horizon; discontinuity_depth must be None."
         )
-    stochastic = problem.stochastic
-    validated_realization: WienerRealization | None = None
+    stochastic_execution: tuple[DelayDifferentialProblem, WienerRealization] | None = None
     solve_start = problem.t0
     solve_end = problem.t1
-    if stochastic:
-        assert isinstance(problem, DelayDifferentialProblem)
+    if problem.stochastic:
+        if not isinstance(problem, DelayDifferentialProblem):
+            raise ValueError("Stochastic neutral delay terms are not supported.")
         if realization is None:
             raise ValueError("Stochastic segmented delay requires a WienerRealization.")
         if not isinstance(realization, WienerRealization):
             raise TypeError("realization must be a WienerRealization or None.")
-        validated_realization = realization
+        stochastic_execution = (problem, realization)
         if realization.sample_shape:
             raise ValueError(
                 "Segmented stochastic delay currently requires a scalar realization."
@@ -1128,11 +1199,9 @@ def _prepare_segmented_delay_execution(
         selected_solver = resolve_delay_solver(problem, solver)
         heun = problem.interpretation == "stratonovich"
         solve_start, solve_end = _validated_realization_interval(
-            _validation_contract(problem), validated_realization
+            _validation_contract(problem), realization
         )
-        if _host_scalar(jnp.abs(jnp.asarray(dt0))) <= _host_scalar(
-            validated_realization.tolerance
-        ):
+        if _host_scalar(jnp.abs(jnp.asarray(dt0))) <= _host_scalar(realization.tolerance):
             raise ValueError(
                 "WienerRealization tolerance must be strictly smaller than dt0."
             )
@@ -1154,11 +1223,11 @@ def _prepare_segmented_delay_execution(
         execution="segmented",
         history_mode="rolling",
     )
-    if stochastic:
-        assert isinstance(problem, DelayDifferentialProblem)
-        assert validated_realization is not None
+    validated_realization = None
+    if stochastic_execution is not None:
+        stochastic_problem, validated_realization = stochastic_execution
         selected_solver, heun = _validated_stochastic_delay_solver(
-            problem, selected_solver, validated_realization
+            stochastic_problem, selected_solver, validated_realization
         )
     selected_adjoint = CheckpointedDelayAdjoint() if adjoint is None else adjoint
     if isinstance(selected_adjoint, dfx.BacksolveAdjoint):
@@ -1166,7 +1235,6 @@ def _prepare_segmented_delay_execution(
     return _SegmentedDelayExecution(
         state_adapter,
         maximum_lag,
-        stochastic,
         validated_realization,
         solve_start,
         solve_end,
@@ -1175,6 +1243,88 @@ def _prepare_segmented_delay_execution(
         execution_plan,
         selected_adjoint,
     )
+
+
+def _prepare_segmented_delay_controller(
+    selected_solver: dfx.AbstractSolver,
+    stepsize_controller: Any | None,
+    maximum_lag: Array,
+    maximum_step: Array,
+    discontinuities: Array,
+    initial_time: Array,
+    /,
+    *,
+    dt0: ArrayLike | None,
+    history_capacity: int | None,
+    history_margin: int,
+    rtol: float,
+    atol: float,
+) -> tuple[
+    _CausalAdaptiveStepSizeController | _CausalFixedStepSizeController,
+    Literal["adaptive", "fixed"],
+    int,
+]:
+    """Bind the causal controller and certify the rolling-history window."""
+    if stepsize_controller is None:
+        base_controller = (
+            dfx.PIDController(rtol=float(rtol), atol=float(atol))
+            if isinstance(selected_solver, dfx.AbstractAdaptiveSolver)
+            else dfx.ConstantStepSize()
+        )
+    else:
+        base_controller = stepsize_controller
+    if not isinstance(base_controller, dfx.AbstractStepSizeController):
+        raise TypeError("stepsize_controller must be a Diffrax controller.")
+    if isinstance(selected_solver, AbstractGeometricSolver):
+        if dt0 is None:
+            raise ValueError("Geometric segmented delay solvers require an explicit dt0.")
+        if not isinstance(base_controller, dfx.ConstantStepSize):
+            raise ValueError(
+                "Geometric segmented delay solvers require diffrax.ConstantStepSize."
+            )
+    if isinstance(base_controller, dfx.AbstractAdaptiveStepSizeController):
+        if not isinstance(selected_solver, dfx.AbstractAdaptiveSolver):
+            raise ValueError("Adaptive controllers require an adaptive Diffrax solver.")
+        if history_capacity is None:
+            raise ValueError(
+                "Adaptive segmented delay solves require an explicit history_capacity per window."
+            )
+        clipped = (
+            base_controller
+            if discontinuities.size == 0
+            else dfx.ClipStepSizeController(
+                base_controller, jump_ts=jax.lax.stop_gradient(discontinuities)
+            )
+        )
+        adaptive = _CausalAdaptiveStepSizeController(clipped, maximum_step)
+        controller, mode, capacity = adaptive, "adaptive", history_capacity
+    else:
+        if not isinstance(base_controller, dfx.ConstantStepSize):
+            raise ValueError("Fixed segmented delay solves require ConstantStepSize.")
+        if dt0 is None:
+            raise ValueError("Fixed segmented delay solves require dt0.")
+        required = fixed_delay_history_capacity(
+            maximum_lag,
+            dt0,
+            margin=history_margin,
+            breakpoints=discontinuities,
+            initial_time=initial_time,
+        )
+        if history_capacity is not None and history_capacity < required:
+            raise ValueError(
+                f"history_capacity is below the exact fixed-step lag-window bound ({required})."
+            )
+        fixed = _CausalFixedStepSizeController(
+            maximum_step=maximum_step, jump_ts=jax.lax.stop_gradient(discontinuities)
+        )
+        controller, mode, capacity = (
+            fixed,
+            "fixed",
+            required if history_capacity is None else history_capacity,
+        )
+    if not isinstance(capacity, int) or isinstance(capacity, bool) or capacity <= 0:
+        raise ValueError("history_capacity must be a positive integer.")
+    return controller, mode, capacity
 
 
 def solve_diffrax_delay_segmented(
@@ -1293,8 +1443,8 @@ def solve_diffrax_delay_segmented(
     )
     state_adapter = execution.state_adapter
     maximum_lag = execution.maximum_lag
-    stochastic = execution.stochastic
     validated_realization = execution.realization
+    stochastic = validated_realization is not None
     solve_start = execution.solve_start
     solve_end = execution.solve_end
     selected_solver = execution.solver
@@ -1342,8 +1492,7 @@ def solve_diffrax_delay_segmented(
             packed_derivative,
         ),
     )
-    if stochastic:
-        assert validated_realization is not None
+    if validated_realization is not None:
         brownian, path_sign = _realized_wiener_path(
             validated_realization,
             validated_realization.path_keys,
@@ -1383,70 +1532,19 @@ def solve_diffrax_delay_segmented(
     stage_time_extent = execution_plan.stage_time_extent
     maximum_step = execution_plan.minimum_delay / stage_time_extent
 
-    if stepsize_controller is None:
-        base_controller = (
-            dfx.PIDController(rtol=float(rtol), atol=float(atol))
-            if isinstance(selected_solver, dfx.AbstractAdaptiveSolver)
-            else dfx.ConstantStepSize()
-        )
-    else:
-        base_controller = stepsize_controller
-    if not isinstance(base_controller, dfx.AbstractStepSizeController):
-        raise TypeError("stepsize_controller must be a Diffrax controller.")
-    if isinstance(selected_solver, AbstractGeometricSolver):
-        if dt0 is None:
-            raise ValueError("Geometric segmented delay solvers require an explicit dt0.")
-        if not isinstance(base_controller, dfx.ConstantStepSize):
-            raise ValueError(
-                "Geometric segmented delay solvers require diffrax.ConstantStepSize."
-            )
-    if isinstance(base_controller, dfx.AbstractAdaptiveStepSizeController):
-        if not isinstance(selected_solver, dfx.AbstractAdaptiveSolver):
-            raise ValueError("Adaptive controllers require an adaptive Diffrax solver.")
-        if history_capacity is None:
-            raise ValueError(
-                "Adaptive segmented delay solves require an explicit history_capacity per window."
-            )
-        clipped = (
-            base_controller
-            if discontinuities.size == 0
-            else dfx.ClipStepSizeController(
-                base_controller, jump_ts=jax.lax.stop_gradient(discontinuities)
-            )
-        )
-        controller = _CausalAdaptiveStepSizeController(clipped, maximum_step)
-        controller_mode = "adaptive"
-        resolved_capacity = history_capacity
-    else:
-        if not isinstance(base_controller, dfx.ConstantStepSize):
-            raise ValueError("Fixed segmented delay solves require ConstantStepSize.")
-        if dt0 is None:
-            raise ValueError("Fixed segmented delay solves require dt0.")
-        required_capacity = fixed_delay_history_capacity(
-            maximum_lag,
-            dt0,
-            margin=history_margin,
-            breakpoints=discontinuities,
-            initial_time=problem.t0,
-        )
-        if history_capacity is not None and history_capacity < required_capacity:
-            raise ValueError(
-                f"history_capacity is below the exact fixed-step lag-window bound ({required_capacity})."
-            )
-        resolved_capacity = (
-            required_capacity if history_capacity is None else history_capacity
-        )
-        controller = _CausalFixedStepSizeController(
-            maximum_step=maximum_step,
-            jump_ts=jax.lax.stop_gradient(discontinuities),
-        )
-        controller_mode = "fixed"
-    if (
-        not isinstance(resolved_capacity, int)
-        or isinstance(resolved_capacity, bool)
-        or resolved_capacity <= 0
-    ):
-        raise ValueError("history_capacity must be a positive integer.")
+    controller, controller_mode, resolved_capacity = _prepare_segmented_delay_controller(
+        selected_solver,
+        stepsize_controller,
+        maximum_lag,
+        maximum_step,
+        discontinuities,
+        problem.t0,
+        dt0=dt0,
+        history_capacity=history_capacity,
+        history_margin=history_margin,
+        rtol=rtol,
+        atol=atol,
+    )
     dynamic_tracker = None
     tracking_mode = "constant-additive-fast-path"
     dynamic_delays = execution_plan.state_dependent_delays
@@ -1482,14 +1580,12 @@ def solve_diffrax_delay_segmented(
             )
         else:
             tracking_mode = "tracking-disabled-depth-zero"
-    if controller_mode == "adaptive":
-        assert isinstance(controller, dfx.AbstractAdaptiveStepSizeController)
+    if isinstance(controller, dfx.AbstractAdaptiveStepSizeController):
         controller = _RestartableAdaptiveController(controller)
     else:
         controller = _RestartableFixedController(controller)
 
-    if stochastic:
-        assert validated_realization is not None
+    if validated_realization is not None:
         stochastic_wrapper = (
             _ItoRollingStochasticRetardedSolver
             if problem.interpretation == "ito"
@@ -1547,7 +1643,7 @@ def solve_diffrax_delay_segmented(
         lambda leaf: jnp.zeros((times.size,) + leaf.shape, dtype=leaf.dtype),
         packed_initial,
     )
-    valid = jnp.zeros((times.size,), dtype=jnp.bool_)
+    pending = np.ones(times.shape, dtype=np.bool_)
     packed_args = state_adapter.pack_args(problem.args)
     packed_event = state_adapter.wrap_event(event)
 
@@ -1591,14 +1687,15 @@ def solve_diffrax_delay_segmented(
     segments_this_call = 0
     native_result: Any = dfx.RESULTS.successful
 
-    while _host_scalar(current_time) < _host_scalar(solve_end):
+    host_times, current_host, end_host = jax.device_get((times, current_time, solve_end))
+    current_host = np.asarray(current_host)
+    solve_end_host = float(end_host)
+    while float(current_host) < solve_end_host:
         if max_segments is not None and segments_this_call >= max_segments:
             final_result = SegmentedDelayResult.segment_limit_reached
             break
-        host_times = np.asarray(jax.device_get(times))
-        pending = np.asarray(jax.device_get(~valid), dtype=np.bool_)
         pending_requested_indices = np.flatnonzero(
-            pending & (host_times >= _host_scalar(current_time))
+            pending & (host_times >= float(current_host))
         )
         if solver_state is None:
             segment_dt0 = dt0
@@ -1636,31 +1733,14 @@ def solve_diffrax_delay_segmented(
             controller_state=controller_state,
             made_jump=made_jump,
         )
-        step_times = np.asarray(jax.device_get(native.ts["steps"]))
-        finite_indices = np.flatnonzero(np.isfinite(step_times))
-        final_time = jnp.asarray(native.ts["final"])[0]
-        if _host_bool(jnp.isfinite(final_time)):
-            next_time = final_time
-            next_state = jax.tree.map(lambda leaf: leaf[0], native.ys["final"])
-        elif finite_indices.size:
-            last_index = int(finite_indices[-1])
-            next_time = jnp.asarray(native.ts["steps"][last_index])
-            next_state = jax.tree.map(
-                lambda leaf: leaf[last_index],
-                native.ys["steps"],
-            )
-        else:
+        boundary = _read_native_segment_boundary(native)
+        if boundary is None:
             final_result = SegmentedDelayResult.solver_failure
             native_result = native.result
             break
-        solver_state = native.solver_state
-        if not isinstance(solver_state, _RollingRetardedSolverState):
-            raise RuntimeError("Diffrax did not return rolling retarded solver state.")
-        overflowed = _host_bool(solver_state.history.overflowed)
-        if overflowed:
-            next_time = solver_state.history.overflow_time
+        solver_state = boundary.solver_state
         accumulated = _accumulated_stats(accumulated, native.stats)
-        if overflowed:
+        if boundary.termination is SegmentedDelayResult.history_capacity_exhausted:
             accumulated = frozendict(
                 {
                     **accumulated,
@@ -1670,49 +1750,37 @@ def solve_diffrax_delay_segmented(
             )
         segments_this_call += 1
 
-        requested_times = np.asarray(jax.device_get(native.ts["requested"]))
-        saved_requested_offsets = np.flatnonzero(
-            np.isfinite(requested_times) & (requested_times <= _host_scalar(next_time))
-        )
+        saved_requested_offsets = boundary.saved_offsets
         if saved_requested_offsets.size:
             requested_indices = pending_requested_indices[saved_requested_offsets]
             indices = jnp.asarray(requested_indices)
+            saved_offsets = jnp.asarray(saved_requested_offsets)
             requested_states = jax.tree.map(
-                lambda leaf: leaf[jnp.asarray(saved_requested_offsets)],
-                native.ys["requested"],
+                lambda leaf: leaf[saved_offsets], native.ys["requested"]
             )
             states = jax.tree.map(
                 lambda storage, values: storage.at[indices].set(values),
                 states,
                 requested_states,
             )
-            valid = valid.at[indices].set(True)
+            pending[requested_indices] = False
 
-        if dense and _host_scalar(next_time) > _host_scalar(current_time):
-            archive_starts.append(np.asarray(jax.device_get(current_time)))
-            archive_ends.append(np.asarray(jax.device_get(next_time)))
+        if dense and float(boundary.host_time) > float(current_host):
+            archive_starts.append(current_host)
+            archive_ends.append(boundary.host_time)
             archive_interpolations.append(jax.device_get(native.interpolation))
 
         controller_state = native.controller_state
         made_jump = native.made_jump
         event_state = native.event_mask
         native_result = native.result
-        current_time = next_time
-        current_state = next_state
+        current_time = boundary.time
+        current_host = boundary.host_time
+        current_state = boundary.state
 
-        if overflowed:
-            final_result = SegmentedDelayResult.history_capacity_exhausted
+        if boundary.termination is not None:
+            final_result = boundary.termination
             break
-        if _host_bool(native.result == dfx.RESULTS.event_occurred):
-            final_result = SegmentedDelayResult.event_occurred
-            break
-        if _host_bool(native.result == dfx.RESULTS.successful):
-            final_result = SegmentedDelayResult.successful
-            break
-        if _host_bool(native.result == dfx.RESULTS.max_steps_reached):
-            continue
-        final_result = SegmentedDelayResult.solver_failure
-        break
 
     if solver_state is None:
         raise RuntimeError("Segmented delay solve produced no continuation state.")
@@ -1846,7 +1914,7 @@ def solve_diffrax_delay_segmented(
     return MemoryEquationSolution(
         times=times,
         states=state_adapter.unpack_values(states, 1),
-        valid=valid,
+        valid=jnp.asarray(~pending),
         interpolation=interpolation,
         backend_result=final_result,
         stats=stats,

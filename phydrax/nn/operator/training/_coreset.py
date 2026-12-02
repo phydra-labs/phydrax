@@ -96,7 +96,6 @@ def compress_operator_cases(
         case_log_weights=selection.log_weights,
         case_mask=selection.mask,
     )
-    assert dataset.provenance is not None
     source_case_ids = tuple(
         dataset.provenance[int(index)].case_id
         for index in np.asarray(jax.device_get(selection.indices))

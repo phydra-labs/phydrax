@@ -44,7 +44,7 @@ def test_triangle_areas_are_independent_of_local_batch_length() -> None:
     np.testing.assert_array_equal(short, long[:14])
 
 
-def test_unstructured_finite_volume_scenario_1() -> None:
+def test_mixed_triangle_quadrilateral_geometry_has_one_exact_cell_complex() -> None:
     vertices = np.asarray(
         (
             (0.0, 0.0),
@@ -85,6 +85,9 @@ def test_unstructured_finite_volume_scenario_1() -> None:
     assert jnp.all(jnp.sum(owner_vector * discretization.area_vectors, axis=-1) > 0.0)
     shared = discretization.neighbor_cells >= 0
     assert jnp.sum(shared) == 2
+
+
+def test_skewed_quadrilateral_uses_mapped_area_and_physical_centroid() -> None:
     vertices = np.asarray(((0.0, 0.0), (2.0, 0.0), (1.5, 1.0), (0.0, 1.0)))
     expected_area, expected_center = _polygon_centroid(vertices)
     discretization = phx.discretization.UnstructuredFiniteVolumePlan(
@@ -105,15 +108,21 @@ def test_unstructured_finite_volume_scenario_1() -> None:
         reversed_discretization.cell_centers, discretization.cell_centers
     )
     assert discretization.quality.maximum_closure_residual < 1e-12
-    for vertices in (
+
+
+@pytest.mark.parametrize(
+    "vertices",
+    (
         np.asarray(((0.0, 0.0), (1.0, 1.0), (0.0, 1.0), (1.0, 0.0))),
         np.asarray(((0.0, 0.0), (1.0, 0.0), (0.2, 0.2), (0.0, 1.0))),
-    ):
-        with pytest.raises(ValueError, match="Quadrilateral"):
-            phx.discretization.UnstructuredFiniteVolumePlan(
-                vertices,
-                quadrilaterals=np.asarray(((0, 1, 2, 3),)),
-            )
+    ),
+)
+def test_invalid_bilinear_quadrilaterals_are_rejected(vertices: Any) -> None:
+    with pytest.raises(ValueError, match="Quadrilateral"):
+        phx.discretization.UnstructuredFiniteVolumePlan(
+            vertices,
+            quadrilaterals=np.asarray(((0, 1, 2, 3),)),
+        )
 
 
 def test_tetrahedral_contracts() -> None:

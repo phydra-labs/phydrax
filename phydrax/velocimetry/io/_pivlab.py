@@ -129,25 +129,7 @@ def read_pivlab(
     for index, (x, y, u, v, typevector) in enumerate(
         zip(x_frames, y_frames, u_frames, v_frames, type_frames, strict=True)
     ):
-        x_, y_, u_, v_, type_ = (np.asarray(value) for value in (x, y, u, v, typevector))
-        if (
-            x_.ndim != 2
-            or any(value.shape != x_.shape for value in (y_, u_, v_, type_))
-            or np.iscomplexobj(x_)
-            or np.iscomplexobj(y_)
-            or np.iscomplexobj(u_)
-            or np.iscomplexobj(v_)
-        ):
-            raise AdapterError(
-                AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
-                "PIVlab frames must contain same-shaped real two-dimensional arrays.",
-            )
-        if not np.issubdtype(type_.dtype, np.number) or np.any(type_ != np.floor(type_)):
-            raise AdapterError(
-                AdapterStatus.INCONSISTENT_SOURCE,
-                "PIVlab typevector arrays must contain integer categories.",
-            )
-        valid = np.isin(type_.astype("int64"), (1, 3)) & np.isfinite(u_) & np.isfinite(v_)
+        x_, y_, u_, v_, valid = _decode_frame(x, y, u, v, typevector)
         frame_source_id = f"{source_id}:frame:{index}"
         if unit_mode == "pixel-displacement":
             if y_axis == "down":
@@ -168,55 +150,22 @@ def read_pivlab(
                 )
             )
         else:
-            if y_axis == "down":
-                physical_y = np.nanmin(y_) + np.nanmax(y_) - y_
-                physical_v = -v_
-            else:
-                physical_y = y_
-                physical_v = v_
-            positions, vectors, validity = _physical_grid(
-                x_,
-                physical_y,
-                u_,
-                physical_v,
-                valid,
-            )
-            assert coordinate_contract is not None
-            assert time_unit is not None
-            length_factor = float(
-                conversion_factor(METER, coordinate_contract.length_unit)
-            )
-            positions = positions * length_factor
-            if unit_mode == "physical-displacement":
-                displacement = vectors * length_factor
-                velocity = displacement / time
-            else:
-                source_speed_unit = derived_unit(
-                    "pivlab-meter-per-second",
-                    ((METER, 1), (SECOND, -1)),
-                )
-                target_speed_unit = derived_unit(
-                    "pivlab-target-length-per-time",
-                    (
-                        (coordinate_contract.length_unit, 1),
-                        (time_unit, -1),
-                    ),
-                )
-                velocity = vectors * float(
-                    conversion_factor(source_speed_unit, target_speed_unit)
-                )
-                displacement = velocity * time
+            if coordinate_contract is None or time_unit is None:
+                raise RuntimeError("Physical PIVlab conversion requires admitted units.")
             fields.append(
-                PhysicalPIVResult2D(
-                    positions,
-                    displacement,
-                    velocity,
-                    validity,
-                    frame_source_id,
-                    f"pivlab-physical:{source_id}",
-                    coordinate_contract.length_unit,
-                    time_unit,
-                    coordinate_contract.reference_frame,
+                _physical_frame(
+                    x_,
+                    y_,
+                    u_,
+                    v_,
+                    valid,
+                    y_axis=y_axis,
+                    displacement_input=unit_mode == "physical-displacement",
+                    coordinate_contract=coordinate_contract,
+                    time_unit=time_unit,
+                    delta_t=time,
+                    frame_source_id=frame_source_id,
+                    source_id=source_id,
                 )
             )
     losses = [
@@ -290,6 +239,87 @@ def read_pivlab(
         losses=losses,
     )
     return tuple(fields), report
+
+
+def _decode_frame(
+    x: np.ndarray,
+    y: np.ndarray,
+    u: np.ndarray,
+    v: np.ndarray,
+    typevector: np.ndarray,
+    /,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    x_, y_, u_, v_, type_ = (np.asarray(value) for value in (x, y, u, v, typevector))
+    if (
+        x_.ndim != 2
+        or any(value.shape != x_.shape for value in (y_, u_, v_, type_))
+        or np.iscomplexobj(x_)
+        or np.iscomplexobj(y_)
+        or np.iscomplexobj(u_)
+        or np.iscomplexobj(v_)
+    ):
+        raise AdapterError(
+            AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+            "PIVlab frames must contain same-shaped real two-dimensional arrays.",
+        )
+    if not np.issubdtype(type_.dtype, np.number) or np.any(type_ != np.floor(type_)):
+        raise AdapterError(
+            AdapterStatus.INCONSISTENT_SOURCE,
+            "PIVlab typevector arrays must contain integer categories.",
+        )
+    valid = np.isin(type_.astype("int64"), (1, 3)) & np.isfinite(u_) & np.isfinite(v_)
+    return x_, y_, u_, v_, valid
+
+
+def _physical_frame(
+    x: np.ndarray,
+    y: np.ndarray,
+    u: np.ndarray,
+    v: np.ndarray,
+    valid: np.ndarray,
+    /,
+    *,
+    y_axis: PIVlabYAxis,
+    displacement_input: bool,
+    coordinate_contract: SpatialCoordinateContract,
+    time_unit: UnitDefinition,
+    delta_t: float,
+    frame_source_id: str,
+    source_id: str,
+) -> PhysicalPIVResult2D:
+    if y_axis == "down":
+        y = np.nanmin(y) + np.nanmax(y) - y
+        v = -v
+    positions, vectors, validity = _physical_grid(x, y, u, v, valid)
+    length_factor = float(conversion_factor(METER, coordinate_contract.length_unit))
+    positions = positions * length_factor
+    if displacement_input:
+        displacement = vectors * length_factor
+        velocity = displacement / delta_t
+    else:
+        source_speed_unit = derived_unit(
+            "pivlab-meter-per-second",
+            ((METER, 1), (SECOND, -1)),
+        )
+        target_speed_unit = derived_unit(
+            "pivlab-target-length-per-time",
+            ((coordinate_contract.length_unit, 1), (time_unit, -1)),
+        )
+        velocity = vectors * float(
+            conversion_factor(source_speed_unit, target_speed_unit)
+        )
+        displacement = velocity * delta_t
+    return PhysicalPIVResult2D(
+        positions,
+        displacement,
+        velocity,
+        validity,
+        frame_source_id,
+        f"pivlab-physical:{source_id}",
+        coordinate_contract.length_unit,
+        time_unit,
+        coordinate_contract.reference_frame,
+    )
 
 
 def write_pivlab(

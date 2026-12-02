@@ -37,7 +37,7 @@ def _square_mesh() -> Any:
     return vertices, faces
 
 
-def test_graph_derived_scenario_1() -> None:
+def test_line_graph_builds_edge_as_node_path_graph() -> None:
     bundle = phx.graph.line_graph(_path_graph())
     graph = bundle.graph
     assert graph.senders is not None
@@ -55,6 +55,9 @@ def test_graph_derived_scenario_1() -> None:
         graph.nodes["original_receiver"], jnp.array([1, 2], dtype=jnp.int32)
     )
     assert jnp.allclose(graph.edges["shared_node"], jnp.array([1], dtype=jnp.int32))
+
+
+def test_line_graph_shared_node_connectivity_adds_undirected_edge_adjacency() -> None:
     graph = phx.graph.GraphIR(
         senders=jnp.array([0, 2], dtype=jnp.int32),
         receivers=jnp.array([1, 1], dtype=jnp.int32),
@@ -69,6 +72,9 @@ def test_graph_derived_scenario_1() -> None:
     assert line.num_edges == 2
     assert jnp.allclose(line.senders, jnp.array([0, 1], dtype=jnp.int32))
     assert jnp.allclose(line.receivers, jnp.array([1, 0], dtype=jnp.int32))
+
+
+def test_mesh_to_dual_graph_builds_face_centered_graph() -> None:
     vertices, faces = _square_mesh()
     bundle = phx.graph.mesh_to_dual_graph(vertices, faces)
     graph = bundle.graph
@@ -84,6 +90,9 @@ def test_graph_derived_scenario_1() -> None:
     assert jnp.allclose(graph.nodes["area"][:, 0], jnp.array([0.5, 0.5]))
     assert jnp.allclose(bundle.boundary_faces, jnp.array([0, 1], dtype=jnp.int32))
     assert bundle.interior_faces.shape == (0,)
+
+
+def test_mesh_dual_graph_boundary_component_samples_faces() -> None:
     vertices, faces = _square_mesh()
     bundle = phx.graph.mesh_to_dual_graph(vertices, faces)
     domain = phx.domain.GraphDomain(bundle.graph, measure="count")

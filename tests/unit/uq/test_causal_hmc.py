@@ -31,7 +31,7 @@ def _posterior_problem() -> Any:
     )
 
 
-def test_causal_hmc_scenario_1() -> None:
+def test_dense_causal_hmc_matches_blackjax_endpoint_energy_and_decision() -> None:
     for block_size in (3, 8):
         state = blackjax.hmc.init(jnp.asarray([0.3, -0.2]), _logdensity)
         key = jax.random.key(11)
@@ -87,6 +87,9 @@ def test_causal_hmc_scenario_1() -> None:
         )
         assert bool(causal_info.is_accepted) == bool(sequential_info.is_accepted)
         assert jnp.allclose(causal_state.position, sequential_state.position, atol=2e-11)
+
+
+def test_pair_hutchinson_causal_hmc_converges_to_sequential_trace() -> None:
     state = blackjax.hmc.init(jnp.asarray([0.3, -0.2]), _logdensity)
     key = jax.random.key(12)
     step_size = jnp.asarray(0.08)
@@ -127,6 +130,9 @@ def test_causal_hmc_scenario_1() -> None:
         rtol=2e-8,
     )
     assert bool(causal_info.is_accepted) == bool(sequential_info.is_accepted)
+
+
+def test_sample_hmc_causal_result_preserves_standard_contract() -> None:
     problem = _posterior_problem()
     settings = dict(
         key=jax.random.key(13),
@@ -165,7 +171,7 @@ def test_causal_hmc_scenario_1() -> None:
     assert jnp.array_equal(causal.divergent, sequential.divergent)
 
 
-def test_causal_hmc_scenario_2() -> None:
+def test_causal_hmc_configuration_rejects_unsupported_combinations() -> None:
     problem = _posterior_problem()
     settings = dict(
         key=jax.random.key(14),
@@ -189,6 +195,9 @@ def test_causal_hmc_scenario_2() -> None:
             **settings,
             causal_config=phx.uq.CausalHMCConfig(),
         )
+
+
+def test_causal_hmc_and_nuts_report_solver_fallback_records() -> None:
     recurrence = phx.uq.CausalHMCConfig(
         linearization="dense-exact",
         trajectory_block_size=4,
@@ -238,6 +247,9 @@ def test_causal_hmc_scenario_2() -> None:
             > 0
         )
         assert jnp.all(diagnostics.transition_evaluations > result.num_integration_steps)
+
+
+def test_causal_nuts_rejects_conflicting_execution_capacity_before_sampling() -> None:
     with pytest.raises(ValueError, match="must agree"):
         phx.uq.sample_nuts(
             _posterior_problem(),
@@ -250,6 +262,9 @@ def test_causal_hmc_scenario_2() -> None:
             trajectory="causal",
             causal_config=phx.uq.CausalNUTSConfig(max_num_doublings=2),
         )
+
+
+def test_default_pair_hutchinson_causal_hmc_produces_draws() -> None:
     result = phx.uq.sample_hmc(
         _posterior_problem(),
         key=jax.random.key(15),

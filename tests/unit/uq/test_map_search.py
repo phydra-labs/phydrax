@@ -26,7 +26,7 @@ def _multimodal_problem(initial: Any = -1.5) -> Any:
     return phx.uq.PosteriorProblem(space, log_likelihood)
 
 
-def test_map_search_scenario_1() -> None:
+def test_global_search_finds_better_mode_and_composes_with_local_map() -> None:
     problem = _multimodal_problem()
     search = phx.optim.DifferentialEvolutionSearch(
         32,
@@ -57,6 +57,9 @@ def test_map_search_scenario_1() -> None:
     assert global_mode.objective_evaluations == 32 * (global_mode.generations + 1)
     assert global_mode.best_objective_history.shape == (global_mode.generations + 1,)
     assert np.all(np.diff(np.asarray(global_mode.best_objective_history)) <= 0.0)
+
+
+def test_search_preserves_nested_positions_bijectors_and_population_axes() -> None:
     initial = {
         "positive": jnp.asarray(0.0, dtype=jnp.float32),
         "bounded": jnp.asarray(0.0),
@@ -110,6 +113,9 @@ def test_map_search_scenario_1() -> None:
     assert result.log_density == pytest.approx(-result.objective)
     # ty: ignore[unresolved-attribute]
     assert result.population_objectives.shape == (8,)
+
+
+def test_search_replays_from_the_same_root_key() -> None:
     problem = _multimodal_problem(initial=0.0)
     search = phx.optim.DifferentialEvolutionSearch(
         8,
@@ -145,6 +151,9 @@ def test_map_search_scenario_1() -> None:
         # ty: ignore[unresolved-attribute]
         np.asarray(different.population_positions),
     )
+
+
+def test_position_bounds_and_initial_position_are_strictly_validated() -> None:
     problem = _multimodal_problem(initial=0.0)
     search = phx.optim.DifferentialEvolutionSearch(4, 0)
 

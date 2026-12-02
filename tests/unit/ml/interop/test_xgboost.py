@@ -351,7 +351,9 @@ def test_scalar_regression_converts_all_json_containers_and_canonical_ubjson(
     assert len(array_checksums) == 1
 
 
-def test_xgboost_scenario_1() -> None:
+def test_binary_sigmoid_preserves_base_score_link_strict_tie_and_missing_direction() -> (
+    None
+):
     document = _saved_model(
         [
             _scalar_tree(
@@ -374,6 +376,9 @@ def test_xgboost_scenario_1() -> None:
     assert jnp.allclose(result.model(points), jax.nn.sigmoid(jnp.array([-2.0, 2.0, 2.0])))
     assert native.target_schema.kind == "binary"
     assert _configuration(result)["base_score_margin"] == (0.0,)
+
+
+def test_multiclass_tree_info_groups_margins_before_softprob() -> None:
     document = _saved_model(
         [
             _scalar_tree(0, leaf_value=1.0),
@@ -396,6 +401,11 @@ def test_xgboost_scenario_1() -> None:
     assert jnp.allclose(result.model(points), jax.nn.softmax(raw, axis=-1))
     assert native.target_schema.kind == "multiclass"
     assert _configuration(result)["tree_info"] == (0, 1, 2)
+
+
+def test_categorical_selected_set_routes_right_and_missing_uses_persisted_default() -> (
+    None
+):
     document = _saved_model(
         [
             _scalar_tree(
@@ -423,7 +433,7 @@ def test_xgboost_scenario_1() -> None:
     assert _configuration(result)["categorical_features"] == (0,)
 
 
-def test_xgboost_scenario_2() -> None:
+def test_vector_leaf_layout_maps_leaf_indices_to_complete_output_vectors() -> None:
     document = _saved_model(
         [_vector_tree()],
         num_target=2,
@@ -437,6 +447,9 @@ def test_xgboost_scenario_2() -> None:
     )
     assert result.model.model.out_size == 2
     assert _configuration(result)["vector_leaf"] is True
+
+
+def test_dart_weight_drop_scales_each_tree_before_sum() -> None:
     document = _saved_model(
         [_scalar_tree(0, leaf_value=2.0), _scalar_tree(1, leaf_value=4.0)],
         weight_drop=[0.25, 0.5],
@@ -448,6 +461,9 @@ def test_xgboost_scenario_2() -> None:
     configuration = _configuration(result)
     assert configuration["dart_weighted"] is True
     assert configuration["tree_weights"] == (0.25, 0.5)
+
+
+def test_malformed_and_unsupported_saved_models_fail_closed() -> None:
     for mutation, error in [
         ("missing-version", ConversionError),
         ("unknown-top-field", UnsupportedConversionError),
@@ -496,12 +512,15 @@ def test_xgboost_scenario_2() -> None:
             from_xgboost_artifact(document)
 
 
-def test_xgboost_scenario_3() -> None:
+def test_bad_ubjson_and_duplicate_json_keys_fail_as_conversion_errors() -> None:
     document = _saved_model([_scalar_tree(0, leaf_value=1.0)])
     with pytest.raises(ConversionError, match="trailing bytes"):
         from_xgboost_artifact(_ubjson(document) + b"x")
     with pytest.raises(ConversionError, match="Duplicate JSON object key"):
         from_xgboost_artifact('{"learner":{},"learner":{},"version":[3,0,0]}')
+
+
+def test_source_mapping_is_copied_and_not_mutated() -> None:
     document = _saved_model([_scalar_tree(0, leaf_value=1.0)])
     original = copy.deepcopy(document)
 

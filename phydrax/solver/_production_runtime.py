@@ -51,6 +51,7 @@ from .._iteration import (
     IterationPhase,
     IterationPlan,
     IterationRecord,
+    IterationScope,
     IterationSession,
     IterationSessionState,
 )
@@ -1837,6 +1838,75 @@ class ArtifactCheckpointStore:
             RuntimeCheckpointEncodingPlan(),
         )
 
+    def _restore_outbox_events(
+        self,
+        runtime_record: Mapping[str, Any],
+        payloads: Mapping[str, bytes],
+        state_template: Any,
+        /,
+    ) -> tuple[_RepositoryOutboxEvent, ...]:
+        outbox_records = runtime_record.get("outbox")
+        if not isinstance(outbox_records, list):
+            raise ValueError("Repository checkpoint outbox schema is invalid.")
+        if len(outbox_records) > self.checkpoint_resources.maximum_outbox_records:
+            raise ValueError("Repository checkpoint outbox record limit exceeded.")
+        if outbox_records:
+            if "outbox-manifest" not in payloads:
+                raise ValueError("Repository checkpoint outbox arrays are missing.")
+            outbox_payloads = {
+                name: payload
+                for name, payload in payloads.items()
+                if name.startswith("outbox-") and name != "outbox-manifest"
+            }
+            outbox_arrays = decode_logical_arrays(
+                payloads["outbox-manifest"], outbox_payloads
+            )
+            outbox_collection_record = self._json_object(
+                payloads["outbox-manifest"], "outbox collection manifest"
+            )
+            if outbox_collection_record.get("collection_id") != runtime_record.get(
+                "outbox_collection_id"
+            ):
+                raise ValueError("Runtime manifest does not bind its outbox chunks.")
+        else:
+            if (
+                runtime_record.get("outbox_collection_id") is not None
+                or "outbox-manifest" in payloads
+                or any(name.startswith("outbox-") for name in payloads)
+            ):
+                raise ValueError("Empty checkpoint outbox has unexpected logical chunks.")
+            outbox_arrays = {}
+        events = []
+        seen_ids = set()
+        for expected_cursor, record in enumerate(outbox_records):
+            if not isinstance(record, Mapping) or set(record) != {
+                "event_id",
+                "cursor",
+                "delivered",
+                "state",
+            }:
+                raise ValueError("Repository checkpoint outbox record is invalid.")
+            event_id = record["event_id"]
+            cursor = record["cursor"]
+            delivered = record["delivered"]
+            if (
+                not isinstance(event_id, str)
+                or not event_id
+                or event_id in seen_ids
+                or type(cursor) is not int
+                or cursor != expected_cursor
+                or type(delivered) is not bool
+            ):
+                raise ValueError("Repository output cursor ordering is invalid.")
+            event_state = self._restore_outbox_state(
+                record["state"], outbox_arrays, state_template
+            )
+            events.append(
+                _RepositoryOutboxEvent(event_id, cursor, event_state, delivered)
+            )
+            seen_ids.add(event_id)
+        return tuple(events)
+
     def latest(
         self,
         state_template: Any,
@@ -1969,71 +2039,12 @@ class ArtifactCheckpointStore:
             raise ValueError(
                 "Repository accepted step does not bind its checkpoint envelope."
             )
-        outbox_records = runtime_record.get("outbox")
-        if not isinstance(outbox_records, list):
-            raise ValueError("Repository checkpoint outbox schema is invalid.")
-        if len(outbox_records) > self.checkpoint_resources.maximum_outbox_records:
-            raise ValueError("Repository checkpoint outbox record limit exceeded.")
-        if outbox_records:
-            if "outbox-manifest" not in payloads:
-                raise ValueError("Repository checkpoint outbox arrays are missing.")
-            outbox_payloads = {
-                name: payload
-                for name, payload in payloads.items()
-                if name.startswith("outbox-") and name != "outbox-manifest"
-            }
-            outbox_arrays = decode_logical_arrays(
-                payloads["outbox-manifest"], outbox_payloads
-            )
-            outbox_collection_record = self._json_object(
-                payloads["outbox-manifest"], "outbox collection manifest"
-            )
-            if outbox_collection_record.get("collection_id") != runtime_record.get(
-                "outbox_collection_id"
-            ):
-                raise ValueError("Runtime manifest does not bind its outbox chunks.")
-        else:
-            if (
-                runtime_record.get("outbox_collection_id") is not None
-                or "outbox-manifest" in payloads
-                or any(name.startswith("outbox-") for name in payloads)
-            ):
-                raise ValueError("Empty checkpoint outbox has unexpected logical chunks.")
-            outbox_arrays = {}
-        events = []
-        seen_ids = set()
-        for expected_cursor, record in enumerate(outbox_records):
-            if not isinstance(record, Mapping) or set(record) != {
-                "event_id",
-                "cursor",
-                "delivered",
-                "state",
-            }:
-                raise ValueError("Repository checkpoint outbox record is invalid.")
-            event_id = record["event_id"]
-            cursor = record["cursor"]
-            delivered = record["delivered"]
-            if (
-                not isinstance(event_id, str)
-                or not event_id
-                or event_id in seen_ids
-                or type(cursor) is not int
-                or cursor != expected_cursor
-                or type(delivered) is not bool
-            ):
-                raise ValueError("Repository output cursor ordering is invalid.")
-            event_state = self._restore_outbox_state(
-                record["state"], outbox_arrays, state_template
-            )
-            events.append(
-                _RepositoryOutboxEvent(event_id, cursor, event_state, delivered)
-            )
-            seen_ids.add(event_id)
+        events = self._restore_outbox_events(runtime_record, payloads, state_template)
         lineage = self._decode_lineage(runtime_record, payloads)
         terminal = runtime_record.get("terminal")
         if terminal is not None and not isinstance(terminal, Mapping):
             raise ValueError("Repository checkpoint terminal record is invalid.")
-        view = _CheckpointSidecars(tuple(events), terminal, lineage)
+        view = _CheckpointSidecars(events, terminal, lineage)
         if envelope.checkpoint_id != source_checkpoint_id:
             migration = self._restart_relation.migration
             if migration is not None:
@@ -2525,6 +2536,37 @@ class ProductionRunPlan(StrictModule):
     validator_id: str = eqx.field(static=True)
     plan_id: str = eqx.field(static=True)
 
+    @staticmethod
+    def _validate_trigger_bindings(
+        moments_: tuple[StreamingMomentPlan, ...],
+        bindings: tuple[ProductionTriggerBinding, ...],
+        /,
+    ) -> None:
+        if any(
+            index >= len(moments_)
+            for binding in bindings
+            for index in binding.moment_indices
+        ):
+            raise ValueError(
+                "Trigger bindings reference an unavailable streaming moment."
+            )
+        for binding in bindings:
+            if binding.moment_components:
+                for index, component in zip(
+                    binding.moment_indices,
+                    binding.moment_components,
+                    strict=True,
+                ):
+                    value_size = int(np.prod(moments_[index].value_shape, dtype=np.int64))
+                    if component >= max(value_size, 1):
+                        raise ValueError(
+                            "Trigger component is outside its streaming moment."
+                        )
+            elif any(moments_[index].value_shape for index in binding.moment_indices):
+                raise ValueError(
+                    "Vector streaming moments require explicit trigger components."
+                )
+
     def __init__(
         self,
         method: AbstractFixedStepMethod,
@@ -2582,30 +2624,7 @@ class ProductionRunPlan(StrictModule):
             or any(not isinstance(value, ProductionTriggerBinding) for value in bindings)
         ):
             raise ValueError("Production run plan is invalid.")
-        if any(
-            index >= len(moments_)
-            for binding in bindings
-            for index in binding.moment_indices
-        ):
-            raise ValueError(
-                "Trigger bindings reference an unavailable streaming moment."
-            )
-        for binding in bindings:
-            if binding.moment_components:
-                for index, component in zip(
-                    binding.moment_indices,
-                    binding.moment_components,
-                    strict=True,
-                ):
-                    value_size = int(np.prod(moments_[index].value_shape, dtype=np.int64))
-                    if component >= max(value_size, 1):
-                        raise ValueError(
-                            "Trigger component is outside its streaming moment."
-                        )
-            elif any(moments_[index].value_shape for index in binding.moment_indices):
-                raise ValueError(
-                    "Vector streaming moments require explicit trigger components."
-                )
+        self._validate_trigger_bindings(moments_, bindings)
         if (
             output_schedule is not None
             and float(np.asarray(output_schedule.targets[-1]))
@@ -3569,13 +3588,19 @@ class PreparedProductionRun:
             return "PRODUCTION_OUTPUT_DRAIN_FAILED"
         return None
 
+    def _bound_iteration_scope(self, /) -> IterationScope:
+        scope = self.iteration_scope
+        if scope is None:
+            raise RuntimeError("Production iteration session has no bound scope.")
+        return scope
+
     def _emit_iteration_start(self, state: ProductionRunState, /) -> None:
         if self.iteration_session is None or self.iteration_session.cursor != 0:
             return
-        assert self.iteration_scope is not None
+        scope = self._bound_iteration_scope()
         zero = jnp.zeros((), dtype=state.time.dtype)
         self.iteration_session.emit(
-            self.iteration_scope,
+            scope,
             _production_iteration_record(
                 IterationPhase.START,
                 state.step_index,
@@ -3601,11 +3626,11 @@ class PreparedProductionRun:
             return
         if self.iteration_session is None:
             return
-        assert self.iteration_scope is not None
+        scope = self._bound_iteration_scope()
         zero = jnp.zeros((), dtype=state.time.dtype)
         status = 0 if state.status == "completed" and failure is None else 1
         self.iteration_session.emit(
-            self.iteration_scope,
+            scope,
             _production_iteration_record(
                 IterationPhase.TERMINAL,
                 state.step_index,
@@ -3718,9 +3743,8 @@ class PreparedProductionRun:
             previous_step = snapshot.step_index
             host_stop = False
             if self.iteration_session is not None:
-                assert self.iteration_scope is not None
                 host_stop = self.iteration_session.emit(
-                    self.iteration_scope,
+                    self._bound_iteration_scope(),
                     _production_iteration_record(
                         (
                             IterationPhase.COMMIT

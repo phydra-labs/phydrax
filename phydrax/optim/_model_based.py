@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import abc
+from collections.abc import Callable
 from math import isfinite
 from typing import Any, Literal, TYPE_CHECKING, TypeAlias
 
@@ -29,6 +30,7 @@ from ._constrained_model import prepare_constrained_model
 from ._interpolation_model import (
     coordinate_interpolation_points,
     fit_quadratic_scalar_model,
+    QuadraticScalarModel,
 )
 from ._iterative import (
     AbstractMinimizationMethod,
@@ -47,6 +49,178 @@ def _coordinate_norm(value: Array, precision: NonlinearPrecisionPolicy, /) -> Ar
 
 
 ModelBasedKind: TypeAlias = Literal["bobyqa", "cobyqa"]
+
+
+type _ModelValue = tuple[Array, Array, Array, Array, Any]
+
+
+def _certify_interpolation_endpoint(
+    evaluate: Callable[[Array], _ModelValue],
+    center: Array,
+    radius: float,
+    feasibility: Array,
+    precision: NonlinearPrecisionPolicy,
+    termination: OptimizationTermination,
+    initial_optimality: Array | None,
+    status: int,
+    /,
+) -> tuple[int, Array, Array]:
+    finite_difference_step = max(radius, 1e-6)
+    gradient_columns = []
+    for index in range(center.size):
+        direction = jnp.zeros_like(center).at[index].set(finite_difference_step)
+        plus = evaluate(center + direction)[3]
+        minus = evaluate(center - direction)[3]
+        gradient_columns.append((plus - minus) / (2.0 * finite_difference_step))
+    independent_gradient = jnp.stack(gradient_columns)
+    final_optimality = precision.decision(
+        jnp.linalg.norm(
+            precision.accumulation(independent_gradient),
+            ord=jnp.inf,
+        )
+    )
+    if (
+        float(final_optimality)
+        <= float(
+            termination.optimality_threshold(
+                final_optimality if initial_optimality is None else initial_optimality
+            )
+        )
+        and float(feasibility) <= termination.absolute_optimality
+    ):
+        status = int(OptimizationStatus.SUCCESS)
+    return status, independent_gradient, final_optimality
+
+
+def _rebuild_interpolation_region(
+    method: AbstractModelBasedTrustRegion,
+    points: Array,
+    values: Array,
+    center: Array,
+    candidate: _ModelValue,
+    step: Array,
+    ratio: Array,
+    finite: bool,
+    radius: float,
+    /,
+) -> tuple[Array, Array, float, QuadraticScalarModel]:
+    replace = int(
+        jnp.argmax(
+            jnp.linalg.norm(
+                method.precision.accumulation(points - center[None, :]),
+                axis=1,
+            )
+        )
+    )
+    points = points.at[replace].set(candidate[0])
+    values = values.at[replace].set(candidate[3])
+    if ratio < 0.25 or not finite:
+        radius = max(method.minimum_radius, 0.25 * radius)
+    elif (
+        ratio > 0.75
+        and _coordinate_norm(
+            step,
+            method.precision,
+        )
+        >= 0.9 * radius
+    ):
+        radius = min(method.maximum_radius, 2.0 * radius)
+    model = fit_quadratic_scalar_model(
+        points,
+        values,
+        center,
+        radius,
+        precision=method.precision,
+    )
+    return points, values, radius, model
+
+
+def _model_trust_trial(
+    method: AbstractModelBasedTrustRegion,
+    model: QuadraticScalarModel,
+    evaluate: Callable[[Array], _ModelValue],
+    center: Array,
+    gradient: Array,
+    hessian: Array,
+    radius: float,
+    merit: Array,
+    /,
+) -> tuple[_ModelValue, Array, Array, bool, bool | Array, int]:
+    poll_evaluations = 0
+    regularized = hessian + 1e-8 * jnp.eye(center.size, dtype=hessian.dtype)
+    linear_result = solve_linear(
+        LinearSystem(DenseLinearOperator(regularized)),
+        -gradient,
+        policy=method.precision.bind_linear(method.linear),
+    )
+    newton_step = method.precision.direction(linear_result.value)
+    newton_step = (
+        jnp.minimum(
+            1.0,
+            radius
+            / jnp.maximum(
+                _coordinate_norm(newton_step, method.precision),
+                1e-30,
+            ),
+        )
+        * newton_step
+    )
+    cauchy_step = (
+        -radius
+        * gradient
+        / jnp.maximum(
+            _coordinate_norm(gradient, method.precision),
+            1e-30,
+        )
+    )
+    step = jnp.where(
+        jnp.all(jnp.isfinite(newton_step))
+        & (
+            method.precision.decision(
+                jnp.real(
+                    jnp.sum(
+                        jnp.conj(method.precision.accumulation(gradient))
+                        * method.precision.accumulation(newton_step)
+                    )
+                )
+            )
+            < 0.0
+        )
+        & (model.condition_estimate < 1e12),
+        newton_step,
+        cauchy_step,
+    )
+    candidate = evaluate(center + step)
+    predicted = merit - model.value(candidate[0])
+    actual = merit - candidate[3]
+    ratio = actual / jnp.maximum(predicted, 1e-30)
+    finite = bool(jnp.isfinite(candidate[3]))
+    accept = finite and predicted > 0.0 and ratio >= 1e-4
+    if not accept:
+        identity = jnp.eye(center.size, dtype=center.dtype)
+        poll_directions = [
+            sign * radius * identity[index]
+            for index in range(center.size)
+            for sign in (-1.0, 1.0)
+        ]
+        poll_directions.extend(
+            sign * radius * (identity[left] - identity[right]) / jnp.sqrt(2.0)
+            for left in range(center.size)
+            for right in range(left + 1, center.size)
+            for sign in (-1.0, 1.0)
+        )
+        poll = [evaluate(center + direction) for direction in poll_directions]
+        poll_evaluations += len(poll)
+        best_poll = min(poll, key=lambda value: float(value[3]))
+        if float(best_poll[3]) < float(merit):
+            candidate = best_poll
+            step = candidate[0] - center
+            actual = merit - candidate[3]
+            predicted = jnp.maximum(actual, 1e-30)
+            ratio = jnp.asarray(1.0, dtype=merit.dtype)
+            finite = bool(jnp.isfinite(candidate[3]))
+            accept = finite
+    return candidate, step, ratio, finite, accept, poll_evaluations
 
 
 class AbstractModelBasedTrustRegion(AbstractMinimizationMethod):
@@ -208,79 +382,10 @@ class AbstractModelBasedTrustRegion(AbstractMinimizationMethod):
             ) and float(feasibility) <= float(termination.absolute_optimality):
                 status = int(OptimizationStatus.SUCCESS)
                 break
-            regularized = hessian + 1e-8 * jnp.eye(center.size, dtype=hessian.dtype)
-            linear_result = solve_linear(
-                LinearSystem(DenseLinearOperator(regularized)),
-                -gradient,
-                policy=self.precision.bind_linear(self.linear),
+            candidate, step, ratio, finite, accept, poll_evaluations = _model_trust_trial(
+                self, model, evaluate, center, gradient, hessian, radius, merit
             )
-            newton_step = self.precision.direction(linear_result.value)
-            newton_step = (
-                jnp.minimum(
-                    1.0,
-                    radius
-                    / jnp.maximum(
-                        _coordinate_norm(newton_step, self.precision),
-                        1e-30,
-                    ),
-                )
-                * newton_step
-            )
-            cauchy_step = (
-                -radius
-                * gradient
-                / jnp.maximum(
-                    _coordinate_norm(gradient, self.precision),
-                    1e-30,
-                )
-            )
-            step = jnp.where(
-                jnp.all(jnp.isfinite(newton_step))
-                & (
-                    self.precision.decision(
-                        jnp.real(
-                            jnp.sum(
-                                jnp.conj(self.precision.accumulation(gradient))
-                                * self.precision.accumulation(newton_step)
-                            )
-                        )
-                    )
-                    < 0.0
-                )
-                & (model.condition_estimate < 1e12),
-                newton_step,
-                cauchy_step,
-            )
-            candidate = evaluate(center + step)
-            predicted = merit - model.value(candidate[0])
-            actual = merit - candidate[3]
-            ratio = actual / jnp.maximum(predicted, 1e-30)
-            finite = bool(jnp.isfinite(candidate[3]))
-            accept = finite and predicted > 0.0 and ratio >= 1e-4
-            if not accept:
-                identity = jnp.eye(center.size, dtype=center.dtype)
-                poll_directions = [
-                    sign * radius * identity[index]
-                    for index in range(center.size)
-                    for sign in (-1.0, 1.0)
-                ]
-                poll_directions.extend(
-                    sign * radius * (identity[left] - identity[right]) / jnp.sqrt(2.0)
-                    for left in range(center.size)
-                    for right in range(left + 1, center.size)
-                    for sign in (-1.0, 1.0)
-                )
-                poll = [evaluate(center + direction) for direction in poll_directions]
-                evaluations += len(poll)
-                best_poll = min(poll, key=lambda value: float(value[3]))
-                if float(best_poll[3]) < float(merit):
-                    candidate = best_poll
-                    step = candidate[0] - center
-                    actual = merit - candidate[3]
-                    predicted = jnp.maximum(actual, 1e-30)
-                    ratio = jnp.asarray(1.0, dtype=merit.dtype)
-                    finite = bool(jnp.isfinite(candidate[3]))
-                    accept = finite
+            evaluations += poll_evaluations
             if accept:
                 center = candidate[0]
                 objective = candidate[1]
@@ -290,33 +395,8 @@ class AbstractModelBasedTrustRegion(AbstractMinimizationMethod):
                 accepted += 1
             else:
                 rejected += 1
-            replace = int(
-                jnp.argmax(
-                    jnp.linalg.norm(
-                        self.precision.accumulation(points - center[None, :]),
-                        axis=1,
-                    )
-                )
-            )
-            points = points.at[replace].set(candidate[0])
-            values = values.at[replace].set(candidate[3])
-            if ratio < 0.25 or not finite:
-                radius = max(self.minimum_radius, 0.25 * radius)
-            elif (
-                ratio > 0.75
-                and _coordinate_norm(
-                    step,
-                    self.precision,
-                )
-                >= 0.9 * radius
-            ):
-                radius = min(self.maximum_radius, 2.0 * radius)
-            model = fit_quadratic_scalar_model(
-                points,
-                values,
-                center,
-                radius,
-                precision=self.precision,
+            points, values, radius, model = _rebuild_interpolation_region(
+                self, points, values, center, candidate, step, ratio, finite, radius
             )
             evaluations += 1
             iterations += 1
@@ -334,30 +414,16 @@ class AbstractModelBasedTrustRegion(AbstractMinimizationMethod):
                 status = int(OptimizationStatus.MAXIMUM_EVALUATIONS_REACHED)
         if status == int(OptimizationStatus.ITERATING):
             status = int(OptimizationStatus.MAXIMUM_STEPS_REACHED)
-        finite_difference_step = max(radius, 1e-6)
-        gradient_columns = []
-        for index in range(center.size):
-            direction = jnp.zeros_like(center).at[index].set(finite_difference_step)
-            plus = evaluate(center + direction)[3]
-            minus = evaluate(center - direction)[3]
-            gradient_columns.append((plus - minus) / (2.0 * finite_difference_step))
-        independent_gradient = jnp.stack(gradient_columns)
-        final_optimality = self.precision.decision(
-            jnp.linalg.norm(
-                self.precision.accumulation(independent_gradient),
-                ord=jnp.inf,
-            )
+        status, independent_gradient, final_optimality = _certify_interpolation_endpoint(
+            evaluate,
+            center,
+            radius,
+            feasibility,
+            self.precision,
+            termination,
+            initial_optimality,
+            status,
         )
-        if (
-            float(final_optimality)
-            <= float(
-                termination.optimality_threshold(
-                    final_optimality if initial_optimality is None else initial_optimality
-                )
-            )
-            and float(feasibility) <= termination.absolute_optimality
-        ):
-            status = int(OptimizationStatus.SUCCESS)
         evaluations += 2 * center.size
         model_parameters = unflatten(center)
         output_parameters = jax.tree.map(

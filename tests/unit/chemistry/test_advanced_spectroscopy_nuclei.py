@@ -1,10 +1,35 @@
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 import phydrax as phx
 
 
-def test_advanced_spectroscopy_nuclei_scenario_1() -> None:
+def test_profile_tile_bound_is_independent_of_line_order_and_unused_width() -> None:
+    shape = phx.chemistry.SpectralLineShape.GAUSSIAN
+
+    def profile(budget: int) -> phx.chemistry.SpectralProfileResult:
+        plan = phx.chemistry.SpectralProfilePlan(
+            shape,
+            -3.0,
+            3.0,
+            grid_size=101,
+            fwhm=0.3,
+            lorentzian_fwhm=1e-5,
+            max_workspace_bytes=budget,
+        )
+        return plan.evaluate(np.array([-0.5, 0.2, 0.5]), np.array([0.0, 1.0, 2.0]))
+
+    one = (6 * 101 + 8) * 8
+    with pytest.raises(ValueError, match="workspace bytes"):
+        profile(one - 1)
+    single, tiled = profile(one), profile(2 * one)
+    assert single.successful and tiled.successful
+    np.testing.assert_array_equal(single.intensity_density, tiled.intensity_density)
+    np.testing.assert_allclose(single.integrated_intensity, 3.0, atol=1e-12)
+
+
+def test_shared_voigt_profile_preserves_line_area() -> None:
     profile = phx.chemistry.SpectralProfilePlan(
         phx.chemistry.SpectralLineShape.VOIGT,
         -20.0,
@@ -18,6 +43,11 @@ def test_advanced_spectroscopy_nuclei_scenario_1() -> None:
 
     assert bool(profile.successful)
     np.testing.assert_allclose(profile.integrated_intensity, 2.0, rtol=5.0e-3)
+
+
+def test_duschinsky_quadrature_and_herzberg_teller_emission_close_identical_modes() -> (
+    None
+):
     duschinsky = phx.chemistry.DuschinskyResult(
         # ty: ignore[invalid-argument-type]
         [[1.0]],
@@ -53,6 +83,9 @@ def test_advanced_spectroscopy_nuclei_scenario_1() -> None:
     assert float(result.emission_rates[0]) > 0.0
     # ty: ignore[not-subscriptable]
     np.testing.assert_allclose(result.emission_rates[1:], 0.0, atol=1.0e-10)
+
+
+def test_dynamic_resonance_raman_returns_finite_complex_response() -> None:
     result = phx.chemistry.ResonanceRamanPlan(
         # ty: ignore[invalid-argument-type]
         [0.4, 0.7],

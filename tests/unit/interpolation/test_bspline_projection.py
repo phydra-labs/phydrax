@@ -43,7 +43,7 @@ def _span_quadrature(*grids: Any, order: Any = 8) -> Any:
     return np.asarray(points), np.asarray(weights)
 
 
-def test_bspline_projection_scenario_1() -> None:
+def test_bspline_projection_matches_independent_quadrature_reference() -> None:
     old_grid = _open_grid(3, [-0.72, -0.1, -0.1, 0.63])
     new_grid = _open_grid(2, [-0.85, -0.25, 0.4, 0.78])
     points, weights = _span_quadrature(old_grid, new_grid)
@@ -107,6 +107,9 @@ def test_bspline_projection_scenario_1() -> None:
             np.asarray(transfer.matrix),
             np.asarray(bspline_projection_matrix(old_grid, new_grid, method="exact")),
         )
+
+
+def test_bspline_grid_transfer_preserves_prolongation_contract() -> None:
     old_grid = _open_grid(3, [-0.75, -0.22, 0.48])
     new_grid = _open_grid(3, [-0.88, -0.41, 0.05, 0.67])
     transfer = BSplineGridTransfer(old_grid, new_grid)
@@ -121,6 +124,9 @@ def test_bspline_projection_scenario_1() -> None:
     assert np.allclose(
         np.asarray(identity), np.asarray(new_grid.greville_abscissae), atol=2e-12
     )
+
+
+def test_bspline_grid_transfer_error_is_bounded_by_certificate() -> None:
     old_grid = _open_grid(3, [-0.76, -0.28, 0.46])
     new_grid = _open_grid(3, [-0.9, -0.52, 0.14, 0.72])
     transfer = BSplineGridTransfer(old_grid, new_grid)
@@ -139,7 +145,7 @@ def test_bspline_projection_scenario_1() -> None:
     assert float(observed_error) <= float(certified_error) + 2e-11
 
 
-def test_bspline_projection_scenario_2() -> None:
+def test_transfer_is_jittable_and_has_the_expected_linear_gradient() -> None:
     old_grid = BSplineGrid.open_uniform(3, 5)
     new_grid = _open_grid(3, [-0.81, -0.3, 0.19, 0.58])
     transfer = BSplineGridTransfer(old_grid, new_grid)
@@ -151,6 +157,9 @@ def test_bspline_projection_scenario_2() -> None:
 
     assert projected.shape == (new_grid.coefficient_count,)
     assert np.allclose(np.asarray(gradient), np.asarray(expected_gradient), atol=2e-12)
+
+
+def test_projection_failures_are_explicit() -> None:
     old_grid = BSplineGrid.open_uniform(3, 4)
     shifted_grid = BSplineGrid.open_uniform(3, 4, interval=(0.0, 2.0))
     nonnested_grid = _open_grid(3, [-0.8, -0.1, 0.55])

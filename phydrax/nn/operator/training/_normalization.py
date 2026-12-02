@@ -657,6 +657,280 @@ class OperatorNormalizationPolicy(NonTrainableState):
         )
 
 
+def _fit_nurbs_input(
+    batch_tuple: tuple[OperatorBatch, ...],
+    name: str,
+    /,
+    *,
+    normalize_coordinates: bool,
+    channel_axis: int | None,
+    quadrature: bool,
+    epsilon: float,
+) -> tuple[AffineNormalizer | None, AffineNormalizer | None]:
+    values = coordinates = None
+    nurbs_items: list[tuple[NURBSPatchSamples, tuple[int, ...]]] = []
+    for batch in batch_tuple:
+        sample = batch.input(name)
+        if not isinstance(sample, NURBSPatchSamples):
+            raise ValueError(
+                f"Input {name!r} sample kinds are inconsistent across batches."
+            )
+        nurbs_items.append((sample, batch.case_shape))
+    has_features = tuple(item.patch_features is not None for item, _ in nurbs_items)
+    if any(has_features) and not all(has_features):
+        raise ValueError(
+            f"NURBS input {name!r} patch_features must all be present or all be None."
+        )
+    if all(has_features):
+        nurbs_weights = (
+            None
+            if not quadrature
+            else [
+                _quadrature_fit_weights(item, case_shape)
+                for item, case_shape in nurbs_items
+            ]
+        )
+        values = _fit_arrays(
+            [
+                jnp.broadcast_to(
+                    item.patch_features,
+                    case_shape + item.sample_shape + (item.patch_features.shape[-1],),
+                )
+                for item, case_shape in nurbs_items
+                if item.patch_features is not None
+            ],
+            [item.mask_array(case_shape=case_shape) for item, case_shape in nurbs_items],
+            channel_axis=channel_axis,
+            epsilon=epsilon,
+            weights=nurbs_weights,
+        )
+    if normalize_coordinates:
+        coord_arrays = []
+        coord_masks = []
+        for item, case_shape in nurbs_items:
+            target_cases = item._target_case_shape(case_shape)
+            cp_shape = target_cases + item.control_points.shape[-3:]
+            cp = jnp.broadcast_to(item.control_points, cp_shape).reshape(
+                target_cases + (-1, item.coord_dim)
+            )
+            active_ctrl = item.control_mask & item.patch_mask[..., None]
+            cm = jnp.broadcast_to(active_ctrl, cp_shape[:-1]).reshape(
+                target_cases + (-1,)
+            )
+            coord_arrays.append(cp)
+            coord_masks.append(cm)
+        coordinates = _fit_arrays(
+            coord_arrays,
+            coord_masks,
+            channel_axis=-1,
+            epsilon=epsilon,
+        )
+    return values, coordinates
+
+
+def _centers_field(spec: OperatorFieldSpec | None, /) -> bool:
+    return not (
+        spec is not None
+        and spec.representation == "cochain"
+        and spec.form_type is not None
+        and (spec.form_type.degree > 0 or spec.form_type.twist == "twisted")
+    )
+
+
+def _fit_normalized_inputs(
+    batch_tuple: tuple[OperatorBatch, ...],
+    input_names: tuple[str, ...],
+    source_fields: Mapping[str, OperatorFieldSpec],
+    configured_input_axes: Mapping[str, int | None],
+    /,
+    *,
+    normalize_coordinates: bool,
+    quadrature: bool,
+    epsilon: float,
+) -> tuple[dict[str, AffineNormalizer], dict[str, AffineNormalizer]]:
+    input_values: dict[str, AffineNormalizer] = {}
+    input_coordinates: dict[str, AffineNormalizer] = {}
+    for name in input_names:
+        first_input = batch_tuple[0].input(name)
+        source_field = source_fields.get(name)
+        if isinstance(first_input, NURBSPatchSamples):
+            values, coordinates = _fit_nurbs_input(
+                batch_tuple,
+                name,
+                normalize_coordinates=normalize_coordinates,
+                channel_axis=configured_input_axes.get(name, -1),
+                quadrature=quadrature,
+                epsilon=epsilon,
+            )
+            if values is not None:
+                input_values[name] = values
+            if coordinates is not None:
+                input_coordinates[name] = coordinates
+            continue
+
+        if (
+            source_field is not None
+            and source_field.representation == "geometry"
+            and source_field.channel_count == 0
+        ):
+            if normalize_coordinates:
+                input_coordinates[name] = _fit_arrays(
+                    [
+                        _coordinate_samples(
+                            _require_function_input(batch.input(name), name),
+                            batch.case_shape,
+                        )
+                        for batch in batch_tuple
+                    ],
+                    [
+                        batch.input(name)
+                        .mask_array(case_shape=batch.case_shape)
+                        .reshape(batch.case_shape + (-1,))
+                        for batch in batch_tuple
+                    ],
+                    channel_axis=-1,
+                    epsilon=epsilon,
+                )
+            continue
+
+        arrays = []
+        masks = []
+        weights = []
+        channel_axes: list[int | None] = []
+        for batch in batch_tuple:
+            samples = _require_function_input(batch.input(name), name)
+            if samples.values is None:
+                raise ValueError(f"Input {name!r} has no values to normalize.")
+            array = samples.values
+            mask = samples.mask_array(case_shape=batch.case_shape)
+            channel_axes.append(
+                configured_input_axes.get(
+                    name,
+                    _infer_channel_axis(array, mask.ndim),
+                )
+            )
+            arrays.append(array)
+            masks.append(mask)
+            if quadrature:
+                weights.append(_quadrature_fit_weights(samples, batch.case_shape))
+        inferred_axis = channel_axes[0]
+        if any(axis != inferred_axis for axis in channel_axes[1:]):
+            raise ValueError(f"Input {name!r} channel layouts are inconsistent.")
+        input_values[name] = _fit_arrays(
+            arrays,
+            masks,
+            channel_axis=inferred_axis,
+            epsilon=epsilon,
+            weights=weights if quadrature else None,
+            center=_centers_field(source_field),
+        )
+        if normalize_coordinates:
+            input_coordinates[name] = _fit_arrays(
+                [
+                    _coordinate_samples(
+                        _require_function_input(batch.input(name), name),
+                        batch.case_shape,
+                    )
+                    for batch in batch_tuple
+                ],
+                [
+                    batch.input(name)
+                    .mask_array(case_shape=batch.case_shape)
+                    .reshape(batch.case_shape + (-1,))
+                    for batch in batch_tuple
+                ],
+                channel_axis=-1,
+                epsilon=epsilon,
+                weights=(
+                    None
+                    if not quadrature
+                    else [
+                        weight.reshape(batch.case_shape + (-1,))
+                        for weight, batch in zip(
+                            weights,
+                            batch_tuple,
+                            strict=True,
+                        )
+                    ]
+                ),
+            )
+    return input_values, input_coordinates
+
+
+def _fit_normalized_targets(
+    batch_tuple: tuple[OperatorBatch, ...],
+    target_tuple: tuple[OperatorTargetBatch, ...],
+    target_names: tuple[str, ...],
+    target_fields: Mapping[str, OperatorFieldSpec],
+    aliases: Mapping[str, str],
+    configured_target_axes: Mapping[str, int | None],
+    /,
+    *,
+    quadrature: bool,
+    epsilon: float,
+) -> dict[str, AffineNormalizer]:
+    canonical_target_names = tuple(
+        dict.fromkeys(aliases.get(name, name) for name in target_names)
+    )
+    target_normalizers: dict[str, AffineNormalizer] = {}
+    for canonical_name in canonical_target_names:
+        grouped_names = tuple(
+            name for name in target_names if aliases.get(name, name) == canonical_name
+        )
+        target_batches = tuple(
+            target.field(name) for target in target_tuple for name in grouped_names
+        )
+        first_target = target_batches[0]
+        if first_target.spec.classification is not None:
+            if any(
+                field.spec.to_dict() != first_target.spec.to_dict()
+                for field in target_batches[1:]
+            ):
+                raise ValueError(
+                    f"Classification target field {canonical_name!r} changed its output spec."
+                )
+            continue
+        query_name = first_target.query_name
+        if any(
+            field.query_name != query_name
+            or field.spec.to_dict() != first_target.spec.to_dict()
+            for field in target_batches[1:]
+        ):
+            raise ValueError(
+                f"Target aliases for {canonical_name!r} must share one query and spec."
+            )
+        masks = [
+            batch.query(query_name).mask_array(case_shape=batch.case_shape)
+            for batch in batch_tuple
+            for _ in grouped_names
+        ]
+        weights = (
+            None
+            if not quadrature
+            else [
+                _quadrature_fit_weights(
+                    batch.query(query_name),
+                    batch.case_shape,
+                )
+                for batch in batch_tuple
+                for _ in grouped_names
+            ]
+        )
+        target_field = target_fields.get(canonical_name)
+        target_normalizers[canonical_name] = _fit_arrays(
+            [field.values for field in target_batches],
+            masks,
+            channel_axis=configured_target_axes.get(
+                canonical_name,
+                _infer_channel_axis(first_target.values, masks[0].ndim),
+            ),
+            epsilon=epsilon,
+            weights=weights,
+            center=_centers_field(target_field),
+        )
+    return target_normalizers
+
+
 def fit_operator_normalization(
     batches: OperatorBatch | Sequence[OperatorBatch],
     targets: OperatorTargetBatch | Sequence[OperatorTargetBatch],
@@ -707,253 +981,39 @@ def fit_operator_normalization(
     target_fields: dict[str, OperatorFieldSpec] = {}
     for field in field_specs:
         if field.is_source:
-            assert field.source_name is not None
-            if field.source_name in source_fields:
+            name = field._source_binding()
+            if name in source_fields:
                 raise ValueError(
                     "Operator source names must map to unique field semantics."
                 )
-            source_fields[field.source_name] = field
+            source_fields[name] = field
         if field.is_target:
             target_fields[field.name] = field
 
     configured_input_axes = {} if input_channel_axes is None else dict(input_channel_axes)
-    input_values: dict[str, AffineNormalizer] = {}
-    input_coordinates: dict[str, AffineNormalizer] = {}
-    for name in input_names:
-        first_input = batch_tuple[0].input(name)
-        source_field = source_fields.get(name)
-        if isinstance(first_input, NURBSPatchSamples):
-            nurbs_items: list[tuple[NURBSPatchSamples, tuple[int, ...]]] = []
-            for batch in batch_tuple:
-                sample = batch.input(name)
-                if not isinstance(sample, NURBSPatchSamples):
-                    raise ValueError(
-                        f"Input {name!r} sample kinds are inconsistent across batches."
-                    )
-                nurbs_items.append((sample, batch.case_shape))
-            has_features = tuple(
-                item.patch_features is not None for item, _ in nurbs_items
-            )
-            if any(has_features) and not all(has_features):
-                raise ValueError(
-                    f"NURBS input {name!r} patch_features must all be present or all be None."
-                )
-            if all(has_features):
-                nurbs_weights = (
-                    None
-                    if weighting == "uniform"
-                    else [
-                        _quadrature_fit_weights(item, case_shape)
-                        for item, case_shape in nurbs_items
-                    ]
-                )
-                input_values[name] = _fit_arrays(
-                    [
-                        jnp.broadcast_to(
-                            item.patch_features,
-                            case_shape
-                            + item.sample_shape
-                            + (item.patch_features.shape[-1],),
-                        )
-                        for item, case_shape in nurbs_items
-                        if item.patch_features is not None
-                    ],
-                    [
-                        item.mask_array(case_shape=case_shape)
-                        for item, case_shape in nurbs_items
-                    ],
-                    channel_axis=configured_input_axes.get(name, -1),
-                    epsilon=epsilon,
-                    weights=nurbs_weights,
-                )
-            if normalize_coordinates:
-                coord_arrays = []
-                coord_masks = []
-                for item, case_shape in nurbs_items:
-                    target_cases = item._target_case_shape(case_shape)
-                    cp_shape = target_cases + item.control_points.shape[-3:]
-                    cp = jnp.broadcast_to(item.control_points, cp_shape).reshape(
-                        target_cases + (-1, item.coord_dim)
-                    )
-                    active_ctrl = item.control_mask & item.patch_mask[..., None]
-                    cm = jnp.broadcast_to(active_ctrl, cp_shape[:-1]).reshape(
-                        target_cases + (-1,)
-                    )
-                    coord_arrays.append(cp)
-                    coord_masks.append(cm)
-                input_coordinates[name] = _fit_arrays(
-                    coord_arrays,
-                    coord_masks,
-                    channel_axis=-1,
-                    epsilon=epsilon,
-                )
-            continue
-
-        if (
-            source_field is not None
-            and source_field.representation == "geometry"
-            and source_field.channel_count == 0
-        ):
-            if normalize_coordinates:
-                input_coordinates[name] = _fit_arrays(
-                    [
-                        _coordinate_samples(
-                            _require_function_input(batch.input(name), name),
-                            batch.case_shape,
-                        )
-                        for batch in batch_tuple
-                    ],
-                    [
-                        batch.input(name)
-                        .mask_array(case_shape=batch.case_shape)
-                        .reshape(batch.case_shape + (-1,))
-                        for batch in batch_tuple
-                    ],
-                    channel_axis=-1,
-                    epsilon=epsilon,
-                )
-            continue
-
-        arrays = []
-        masks = []
-        weights = []
-        channel_axes: list[int | None] = []
-        for batch in batch_tuple:
-            samples = _require_function_input(batch.input(name), name)
-            if samples.values is None:
-                raise ValueError(f"Input {name!r} has no values to normalize.")
-            array = samples.values
-            mask = samples.mask_array(case_shape=batch.case_shape)
-            channel_axes.append(
-                configured_input_axes.get(
-                    name,
-                    _infer_channel_axis(array, mask.ndim),
-                )
-            )
-            arrays.append(array)
-            masks.append(mask)
-            if weighting == "quadrature":
-                weights.append(_quadrature_fit_weights(samples, batch.case_shape))
-        inferred_axis = channel_axes[0]
-        if any(axis != inferred_axis for axis in channel_axes[1:]):
-            raise ValueError(f"Input {name!r} channel layouts are inconsistent.")
-        input_values[name] = _fit_arrays(
-            arrays,
-            masks,
-            channel_axis=inferred_axis,
-            epsilon=epsilon,
-            weights=None if weighting == "uniform" else weights,
-            center=not (
-                source_field is not None
-                and source_field.representation == "cochain"
-                and source_field.form_type is not None
-                and (
-                    source_field.form_type.degree > 0
-                    or source_field.form_type.twist == "twisted"
-                )
-            ),
-        )
-        if normalize_coordinates:
-            input_coordinates[name] = _fit_arrays(
-                [
-                    _coordinate_samples(
-                        _require_function_input(batch.input(name), name),
-                        batch.case_shape,
-                    )
-                    for batch in batch_tuple
-                ],
-                [
-                    batch.input(name)
-                    .mask_array(case_shape=batch.case_shape)
-                    .reshape(batch.case_shape + (-1,))
-                    for batch in batch_tuple
-                ],
-                channel_axis=-1,
-                epsilon=epsilon,
-                weights=(
-                    None
-                    if weighting == "uniform"
-                    else [
-                        weight.reshape(batch.case_shape + (-1,))
-                        for weight, batch in zip(
-                            weights,
-                            batch_tuple,
-                            strict=True,
-                        )
-                    ]
-                ),
-            )
+    input_values, input_coordinates = _fit_normalized_inputs(
+        batch_tuple,
+        input_names,
+        source_fields,
+        configured_input_axes,
+        normalize_coordinates=normalize_coordinates,
+        quadrature=weighting == "quadrature",
+        epsilon=epsilon,
+    )
 
     configured_target_axes = (
         {} if target_channel_axes is None else dict(target_channel_axes)
     )
-    canonical_target_names = tuple(
-        dict.fromkeys(aliases.get(name, name) for name in target_names)
+    target_normalizers = _fit_normalized_targets(
+        batch_tuple,
+        target_tuple,
+        target_names,
+        target_fields,
+        aliases,
+        configured_target_axes,
+        quadrature=weighting == "quadrature",
+        epsilon=epsilon,
     )
-    target_normalizers: dict[str, AffineNormalizer] = {}
-    for canonical_name in canonical_target_names:
-        grouped_names = tuple(
-            name for name in target_names if aliases.get(name, name) == canonical_name
-        )
-        target_batches = tuple(
-            target.field(name) for target in target_tuple for name in grouped_names
-        )
-        first_target = target_batches[0]
-        if first_target.spec.classification is not None:
-            if any(
-                field.spec.to_dict() != first_target.spec.to_dict()
-                for field in target_batches[1:]
-            ):
-                raise ValueError(
-                    f"Classification target field {canonical_name!r} changed its output spec."
-                )
-            continue
-        query_name = first_target.query_name
-        if any(
-            field.query_name != query_name
-            or field.spec.to_dict() != first_target.spec.to_dict()
-            for field in target_batches[1:]
-        ):
-            raise ValueError(
-                f"Target aliases for {canonical_name!r} must share one query and spec."
-            )
-        masks = [
-            batch.query(query_name).mask_array(case_shape=batch.case_shape)
-            for batch in batch_tuple
-            for _ in grouped_names
-        ]
-        weights = (
-            None
-            if weighting == "uniform"
-            else [
-                _quadrature_fit_weights(
-                    batch.query(query_name),
-                    batch.case_shape,
-                )
-                for batch in batch_tuple
-                for _ in grouped_names
-            ]
-        )
-        target_field = target_fields.get(canonical_name)
-        target_normalizers[canonical_name] = _fit_arrays(
-            [field.values for field in target_batches],
-            masks,
-            channel_axis=configured_target_axes.get(
-                canonical_name,
-                _infer_channel_axis(first_target.values, masks[0].ndim),
-            ),
-            epsilon=epsilon,
-            weights=weights,
-            center=not (
-                target_field is not None
-                and target_field.representation == "cochain"
-                and target_field.form_type is not None
-                and (
-                    target_field.form_type.degree > 0
-                    or target_field.form_type.twist == "twisted"
-                )
-            ),
-        )
 
     query_coordinates: dict[str, AffineNormalizer] = {}
     if normalize_coordinates:

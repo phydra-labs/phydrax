@@ -17,6 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 import numpy.typing as npt
 from jax import Array
+from scipy.linalg import lu_factor, lu_solve
 
 from ...._strict import StrictModule
 from ...._trainable import NonTrainableState
@@ -189,11 +190,14 @@ def prepare_geometry(
             (0, 1, 1),
         )
     )
-    vertices, cells, tissues, jacobians, faces = [], [], [], [], {}
+    vertices, cells, tissues, faces = [], [], [], {}
+    jacobians = []
+    cell_charts = []
     vertex_ids = {}
     for region, (origin, edge0, count0, tissue) in enumerate(regions):
         counts = np.array((count0, 2 * n, n))
         edges = np.stack((edge0, apo, width), axis=1)
+        jacobians.append(edges / counts[None, :])
         for cell_index in product(*(range(int(count)) for count in counts)):
             index = np.asarray(cell_index)
             points = origin + ((corners + index) / counts) @ edges.T
@@ -207,7 +211,7 @@ def prepare_geometry(
             cell = len(cells)
             cells.append(row)
             tissues.append(tissue)
-            jacobians.append(edges / counts[None, :])
+            cell_charts.append(region)
             for axis in range(3):
                 for side in range(2):
                     key = tuple(
@@ -228,13 +232,11 @@ def prepare_geometry(
                         elif region == 2 and side == 1:
                             boundary = 5
                     faces.setdefault(key, []).append((cell, axis, side, boundary))
+    vertex_points = np.asarray(vertices)
+    cell_nodes = np.asarray(cells, dtype=np.int32)
     mesh = CellMesh(
-        np.asarray(vertices),
-        (
-            CellBlock(
-                "muscle-aponeurosis", "hexahedron", np.asarray(cells, dtype=np.int32)
-            ),
-        ),
+        vertex_points,
+        (CellBlock("muscle-aponeurosis", "hexahedron", cell_nodes),),
     )
     q2, dgpm = lagrange_element("hexahedron", 2), _dgpm1()
     fe = FiniteElementPlan(
@@ -253,7 +255,19 @@ def prepare_geometry(
     scalar_basis = dgpm.tabulate(q)[0]
     dofs = np.asarray(fe.dof_maps[0].cell_dofs[0])
     jacobians = np.asarray(jacobians)
-    inverse = np.linalg.inv(jacobians)
+    # Cells within each anatomical region have the same affine Jacobian.
+    factors = tuple(lu_factor(jacobian) for jacobian in jacobians)
+    if any(
+        not np.all(np.isfinite(lu)) or np.any(np.diag(lu) == 0.0) for lu, _ in factors
+    ):
+        raise np.linalg.LinAlgError("Singular anatomical reference chart.")
+    volume_points = np.asarray(volume.physical_points)
+
+    def physical_gradients(values: np.ndarray, chart: int) -> np.ndarray:
+        return lu_solve(factors[chart], values.reshape(-1, 3).T, trans=1).T.reshape(
+            values.shape
+        )
+
     (
         face_basis,
         face_gradient,
@@ -289,15 +303,16 @@ def prepare_geometry(
         ref[:, tangent_axes] = np.asarray(tuple(product(x, repeat=2)))
         values, grad = q2.tabulate(ref)
         shape = np.asarray(values)
-        grad = np.asarray(grad) @ inverse[cell]
-        points = (
-            np.asarray(vertices)[np.asarray(cells[cell])[0]] + ref @ jacobians[cell].T
-        )
-        normal = inverse[cell][axis] * (2 * side - 1)
+        chart = cell_charts[cell]
+        grad = physical_gradients(np.asarray(grad), chart)
+        points = vertex_points[cell_nodes[cell, 0]] + ref @ jacobians[chart].T
+        outward = np.zeros(3, dtype=np.float64)
+        outward[axis] = 2 * side - 1
+        normal = lu_solve(factors[chart], outward, trans=1)
         normal /= np.linalg.norm(normal)
         area = np.linalg.norm(
             np.cross(
-                jacobians[cell][:, tangent_axes[0]], jacobians[cell][:, tangent_axes[1]]
+                jacobians[chart][:, tangent_axes[0]], jacobians[chart][:, tangent_axes[1]]
             )
         )
         face_basis.append(shape)
@@ -309,8 +324,7 @@ def prepare_geometry(
             area * np.prod(np.asarray(tuple(product(w, repeat=2))), axis=1)
         )
         distance = np.sum(
-            (points[:, None, :] - np.asarray(volume.physical_points)[cell][None, :, :])
-            ** 2,
+            (points[:, None, :] - volume_points[cell][None, :, :]) ** 2,
             axis=-1,
         )
         nearest.append(np.argmin(distance, axis=1))
@@ -323,12 +337,13 @@ def prepare_geometry(
             neighbor_scalar.append(face_scalar[-1])
         else:
             nc = neighbor[0]
-            nref = (points - np.asarray(vertices)[np.asarray(cells[nc])[0]]) @ inverse[
-                nc
-            ].T
+            neighbor_chart = cell_charts[nc]
+            nref = lu_solve(
+                factors[neighbor_chart], (points - vertex_points[cell_nodes[nc, 0]]).T
+            ).T
             nv, ng = q2.tabulate(nref)
             neighbor_basis.append(np.asarray(nv))
-            neighbor_gradient.append(np.asarray(ng) @ inverse[nc])
+            neighbor_gradient.append(physical_gradients(np.asarray(ng), neighbor_chart))
             neighbor_scalar.append(np.asarray(dgpm.tabulate(nref)[0]))
         boundary_nodes = dofs[cell, np.isclose(q2_nodes[:, axis], side)]
         if boundary == 0:

@@ -308,19 +308,15 @@ def _predict_codano(
     /,
 ) -> OperatorPrediction:
     state = model.encode_inputs(batch, key=key)
-    queries = {
-        name: batch.query(model._field(name).query_name) for name in model.target_names
-    }
+    bindings = {name: model._field(name)._target_binding() for name in model.target_names}
+    queries = {name: batch.query(binding[0]) for name, binding in bindings.items()}
     values = model.decode_fields(state, queries)
     fields = {}
-    for name in model.target_names:
-        field = model._field(name)
-        assert field.query_name is not None
-        assert field.output_spec is not None
+    for name, (query_name, output_spec) in bindings.items():
         fields[name] = OperatorFieldBatch(
             values[name],
-            query_name=field.query_name,
-            spec=field.output_spec,
+            query_name=query_name,
+            spec=output_spec,
         )
     return OperatorPrediction(
         fields,
@@ -400,8 +396,8 @@ class CoDANO(AbstractEncodedOperatorModel):
             raise ValueError("CoDA-NO requires source and target fields.")
         for field in self.fields:
             if field.is_target:
-                assert field.output_spec is not None
-                if _get_size(field.output_spec.channels) != field.channel_count:
+                _, output_spec = field._target_binding()
+                if _get_size(output_spec.channels) != field.channel_count:
                     raise ValueError(
                         "CoDA-NO target output channels must match field channels."
                     )
@@ -426,10 +422,7 @@ class CoDANO(AbstractEncodedOperatorModel):
             next(field.channel_count for field in self.fields if field.name == name)
             for name in self.source_names
         )
-        default_spec = next(
-            field.output_spec for field in self.fields if field.name == chosen_target
-        )
-        assert default_spec is not None
+        _, default_spec = self._field(chosen_target)._target_binding()
         self.out_size = default_spec.channels
         self.source_lifts = tuple(
             Linear(
@@ -590,11 +583,11 @@ class CoDANO(AbstractEncodedOperatorModel):
                 encoded_fields.append(query_features)
                 presence.append(jnp.ones((cases,), dtype=jnp.bool_))
                 continue
-            assert field.source_name is not None
-            if field.source_name not in batch.inputs:
+            source_name = field._source_binding()
+            if source_name not in batch.inputs:
                 if field.required:
                     raise KeyError(
-                        f"Missing required CoDA-NO field source {field.source_name!r}."
+                        f"Missing required CoDA-NO field source {source_name!r}."
                     )
                 target_presence = jnp.ones((cases,), dtype=jnp.bool_)
                 encoded_fields.append(
@@ -606,7 +599,7 @@ class CoDANO(AbstractEncodedOperatorModel):
                     else jnp.zeros((cases,), dtype=jnp.bool_)
                 )
                 continue
-            source = batch.function_input(field.source_name)
+            source = batch.function_input(source_name)
             values = _field_values(field, source, batch.case_shape)
             coordinates = source.coordinates_array(
                 case_shape=batch.case_shape, flatten=True

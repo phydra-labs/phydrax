@@ -534,8 +534,9 @@ def solve_stochastic_volterra(
     if not isinstance(problem, StochasticVolterraProblem):
         raise TypeError("problem must be a StochasticVolterraProblem.")
     grid = _time_grid(problem.t0, problem.t1, times)
+    diffusion_field = problem.diffusion
     increments, sample_shape = _wiener_increments(
-        stochastic=problem.stochastic,
+        stochastic=diffusion_field is not None,
         noise_shape=problem.noise_shape,
         noise_id=problem.noise_id,
         t0=problem.t0,
@@ -584,10 +585,9 @@ def solve_stochastic_volterra(
                         problem.state_shape,
                         0,
                     )
-                    if problem.stochastic:
-                        assert problem.diffusion is not None
+                    if diffusion_field is not None:
                         diffusion = jnp.asarray(
-                            problem.diffusion(source, state, problem.args)
+                            diffusion_field(source, state, problem.args)
                         )
                         expected = problem.state_shape + problem.noise_shape
                         if diffusion.shape != expected:

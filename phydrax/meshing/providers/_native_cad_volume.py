@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import final, Protocol, runtime_checkable
+from typing import final, NamedTuple, Protocol, runtime_checkable, TYPE_CHECKING
 
 import equinox as eqx
 import numpy as np
@@ -15,7 +16,7 @@ from ..._validation import finite_real_scalar
 from ...discretization._cell_complex import PolygonalConnectivity
 from ...discretization._cell_geometry import CellGeometrySpec
 from ...discretization._cell_geometry_validity import cell_geometry_id
-from ...discretization._cell_mesh import SimplicialConnectivity
+from ...discretization._cell_mesh import CellMesh, SimplicialConnectivity
 from ...discretization._coordinate_enclosure import ExactScalar
 from ...discretization._reference_cell import reference_cell_topology
 from ...discretization._topology import simplex_volume_entities, volume_cell_entity_rows
@@ -80,6 +81,10 @@ from ._native_volume import (
     source_organization,
     volume_support_issues,
 )
+
+
+if TYPE_CHECKING:
+    from ...geometry._curve_boundary import ParametricCurveBoundarySource
 
 
 def _readonly(value: np.ndarray, dtype: np.dtype, /) -> np.ndarray:
@@ -335,81 +340,24 @@ class _CadPlcData:
     source_triangle_parameter_exact: tuple[tuple[tuple[Fraction, Fraction], ...], ...]
 
 
-def _cad_plc_data(
+class _CadPlcVertices(NamedTuple):
+    mesh_row_to_plc: list[int]
+    plc_points: list[np.ndarray]
+    plc_vertex_ids: list[str]
+    plc_vertex_paths: list[tuple[str, ...]]
+    plc_vertex_dimensions: list[int]
+    plc_vertex_indices: list[int]
+    plc_vertex_parameters: list[np.ndarray]
+
+
+def _cad_plc_vertices(
     domain: MeshingDomain,
-    surface: CellMeshingResult,
-    surface_source: SurfaceSourceCharts,
-    boundary: PlcBoundaryPolicy,
-    deviation: float | None,
+    mesh: CellMesh,
+    vertex_association: GeometryAssociation,
+    exact_points: tuple[tuple[ExactScalar, ...], ...],
     /,
-    *,
-    computed_surface: _ComputedSurfaceAcceptance | None = None,
-) -> _CadPlcData:
-    """PLC of an accepted CAD surface mesh; facet rows are source patch rows.
-
-    Exact planar patches declare their facet plane. A vertex of an accepted
-    surface lies within the source ``deviation`` bound of its patch, which is
-    the declared plane tolerance (zero without a bound: rounding only).
-    """
-    domain.require_current(domain.source_id, domain.source_revision)
-    if domain.brep_authority is None or domain.source_kinds != ("vertex", "edge", "face"):
-        raise ValueError(
-            "CAD volume preparation requires a BRep-authoritative MeshingDomain."
-        )
-    active_curve_rows = {
-        row for row in range(len(domain.curves)) if domain.curve_uses(row)
-    }
-    vertex_association = _association_for(surface_source, 0, required=True)
-    edge_association = _association_for(
-        surface_source, 1, required=bool(active_curve_rows)
-    )
-    face_association = _association_for(surface_source, 2, required=True)
-    if vertex_association is None or face_association is None:
-        raise ValueError("CAD source charts require vertex and face associations.")
-    for dimension, chart_association in enumerate(
-        (vertex_association, edge_association, face_association)
-    ):
-        accepted = _association_for(
-            surface, dimension, required=chart_association is not None
-        )
-        if (accepted is None) != (chart_association is None) or (
-            accepted is not None
-            and chart_association is not None
-            and accepted.association_id != chart_association.association_id
-        ):
-            raise ValueError(
-                "Accepted CAD surface associations differ from their bound source charts."
-            )
-    for association in (vertex_association, edge_association, face_association):
-        if association is None:
-            continue
-        if (
-            association.source_id != domain.source_id
-            or association.source_revision != domain.source_revision
-        ):
-            raise ValueError(
-                "Accepted CAD surface associations must bind the same BRep revision."
-            )
-
-    _, exact_points = _exact_surface_points(surface)
-    if not isinstance(surface_source, SurfaceSourceCharts):
-        raise TypeError("CAD volume construction requires retained SurfaceSourceCharts.")
-    source_chart_cell_ids = np.asarray(surface_source.cell_global_ids, dtype=np.int64)
-    source_chart_patches = np.asarray(surface_source.root_patches, dtype=np.int64)
-    source_chart_parameters = np.asarray(surface_source.root_parameters, dtype=np.float64)
-    source_chart_parameter_exact = surface_source.root_parameter_exact
-    chart_row_by_cell_id = {
-        int(identifier): row
-        for row, identifier in enumerate(source_chart_cell_ids.tolist())
-    }
-    if (
-        source_chart_parameters.shape != (source_chart_cell_ids.size, 3, 2)
-        or source_chart_patches.shape != source_chart_cell_ids.shape
-        or len(source_chart_parameter_exact) != source_chart_cell_ids.size
-        or len(chart_row_by_cell_id) != source_chart_cell_ids.size
-    ):
-        raise ValueError("CAD source root charts lost their original triangle ancestry.")
-    mesh = surface.mesh
+) -> _CadPlcVertices:
+    """Unify only equal source-entity occurrences with exactly equal coordinates."""
     mesh_vertex_ids = np.asarray(mesh.vertex_global_ids, dtype=np.int64)
     vertex_association_rows = _association_row_map(vertex_association)
     vertex_dimensions = np.asarray(vertex_association.source_dimensions, dtype=np.int64)
@@ -497,7 +445,37 @@ def _cad_plc_data(
                 "One CAD source vertex identity maps to different exact points."
             )
         mesh_row_to_plc.append(existing)
+    return _CadPlcVertices(
+        mesh_row_to_plc,
+        plc_points,
+        plc_vertex_ids,
+        plc_vertex_paths,
+        plc_vertex_dimensions,
+        plc_vertex_indices,
+        plc_vertex_parameters,
+    )
 
+
+class _CadPlcTriangles(NamedTuple):
+    triangles: list[tuple[int, int, int]]
+    triangle_facets: list[int]
+    triangle_cell_ids: list[int]
+    triangle_parameters: list[np.ndarray]
+    triangle_parameter_exact: list[tuple[tuple[Fraction, Fraction], ...]]
+
+
+def _cad_plc_triangles(
+    domain: MeshingDomain,
+    mesh: CellMesh,
+    face_association: GeometryAssociation,
+    surface_source: SurfaceSourceCharts,
+    mesh_row_to_plc: list[int],
+    chart_row_by_cell_id: dict[int, int],
+    source_chart_patches: np.ndarray,
+    source_chart_parameters: np.ndarray,
+    /,
+) -> _CadPlcTriangles:
+    """Bind oriented PLC triangle rows and their original exact surface parameters together."""
     face_association_rows = _association_row_map(face_association)
     face_dimensions = np.asarray(face_association.source_dimensions, dtype=np.int64)
     face_indices = np.asarray(face_association.source_indices, dtype=np.int64)
@@ -581,9 +559,34 @@ def _cad_plc_data(
         raise ValueError(
             "Accepted surface boundary must cover every declared CAD source patch."
         )
+    return _CadPlcTriangles(
+        triangles,
+        triangle_facets,
+        triangle_cell_ids,
+        triangle_parameters,
+        triangle_parameter_exact,
+    )
 
-    facet_regions = cad_facet_regions(domain)
 
+class _CadPlcCurveSegments(NamedTuple):
+    segments: list[tuple[int, int]]
+    segment_ids: list[str]
+    segment_paths: list[tuple[str, ...]]
+    segment_curve_rows: list[int]
+    segment_edge_ids: list[int]
+    segment_brep_indices: list[int]
+
+
+def _cad_plc_curve_segments(
+    domain: MeshingDomain,
+    mesh: CellMesh,
+    edge_association: GeometryAssociation | None,
+    mesh_row_to_plc: list[int],
+    plc_vertex_ids: list[str],
+    active_curve_rows: set[int],
+    /,
+) -> _CadPlcCurveSegments:
+    """Collect canonical authored curve segments, preserving orientation and rejecting conflicting ancestry."""
     segments: list[tuple[int, int]] = []
     segment_ids: list[str] = []
     segment_paths: list[tuple[str, ...]] = []
@@ -669,6 +672,143 @@ def _cad_plc_data(
         raise ValueError(
             "Accepted surface mesh must retain every active source CAD curve stratum."
         )
+    return _CadPlcCurveSegments(
+        segments,
+        segment_ids,
+        segment_paths,
+        segment_curve_rows,
+        segment_edge_ids,
+        segment_brep_indices,
+    )
+
+
+def _accepted_surface_associations(
+    domain: MeshingDomain,
+    surface: CellMeshingResult,
+    surface_source: SurfaceSourceCharts,
+    active_curve_rows: set[int],
+    /,
+) -> tuple[GeometryAssociation, GeometryAssociation | None, GeometryAssociation]:
+    vertex_association = _association_for(surface_source, 0, required=True)
+    edge_association = _association_for(
+        surface_source, 1, required=bool(active_curve_rows)
+    )
+    face_association = _association_for(surface_source, 2, required=True)
+    if vertex_association is None or face_association is None:
+        raise ValueError("CAD source charts require vertex and face associations.")
+    for dimension, chart_association in enumerate(
+        (vertex_association, edge_association, face_association)
+    ):
+        accepted = _association_for(
+            surface, dimension, required=chart_association is not None
+        )
+        if (accepted is None) != (chart_association is None) or (
+            accepted is not None
+            and chart_association is not None
+            and accepted.association_id != chart_association.association_id
+        ):
+            raise ValueError(
+                "Accepted CAD surface associations differ from their bound source charts."
+            )
+    for association in (vertex_association, edge_association, face_association):
+        if association is None:
+            continue
+        if (
+            association.source_id != domain.source_id
+            or association.source_revision != domain.source_revision
+        ):
+            raise ValueError(
+                "Accepted CAD surface associations must bind the same BRep revision."
+            )
+    return vertex_association, edge_association, face_association
+
+
+def _cad_plc_data(
+    domain: MeshingDomain,
+    surface: CellMeshingResult,
+    surface_source: SurfaceSourceCharts,
+    boundary: PlcBoundaryPolicy,
+    deviation: float | None,
+    /,
+    *,
+    computed_surface: _ComputedSurfaceAcceptance | None = None,
+) -> _CadPlcData:
+    """PLC of an accepted CAD surface mesh; facet rows are source patch rows.
+
+    Exact planar patches declare their facet plane. A vertex of an accepted
+    surface lies within the source ``deviation`` bound of its patch, which is
+    the declared plane tolerance (zero without a bound: rounding only).
+    """
+    domain.require_current(domain.source_id, domain.source_revision)
+    if domain.brep_authority is None or domain.source_kinds != ("vertex", "edge", "face"):
+        raise ValueError(
+            "CAD volume preparation requires a BRep-authoritative MeshingDomain."
+        )
+    active_curve_rows = {
+        row for row in range(len(domain.curves)) if domain.curve_uses(row)
+    }
+    vertex_association, edge_association, face_association = (
+        _accepted_surface_associations(domain, surface, surface_source, active_curve_rows)
+    )
+
+    _, exact_points = _exact_surface_points(surface)
+    if not isinstance(surface_source, SurfaceSourceCharts):
+        raise TypeError("CAD volume construction requires retained SurfaceSourceCharts.")
+    source_chart_cell_ids = np.asarray(surface_source.cell_global_ids, dtype=np.int64)
+    source_chart_patches = np.asarray(surface_source.root_patches, dtype=np.int64)
+    source_chart_parameters = np.asarray(surface_source.root_parameters, dtype=np.float64)
+    source_chart_parameter_exact = surface_source.root_parameter_exact
+    chart_row_by_cell_id = {
+        int(identifier): row
+        for row, identifier in enumerate(source_chart_cell_ids.tolist())
+    }
+    if (
+        source_chart_parameters.shape != (source_chart_cell_ids.size, 3, 2)
+        or source_chart_patches.shape != source_chart_cell_ids.shape
+        or len(source_chart_parameter_exact) != source_chart_cell_ids.size
+        or len(chart_row_by_cell_id) != source_chart_cell_ids.size
+    ):
+        raise ValueError("CAD source root charts lost their original triangle ancestry.")
+    mesh = surface.mesh
+    (
+        mesh_row_to_plc,
+        plc_points,
+        plc_vertex_ids,
+        plc_vertex_paths,
+        plc_vertex_dimensions,
+        plc_vertex_indices,
+        plc_vertex_parameters,
+    ) = _cad_plc_vertices(domain, mesh, vertex_association, exact_points)
+
+    (
+        triangles,
+        triangle_facets,
+        triangle_cell_ids,
+        triangle_parameters,
+        triangle_parameter_exact,
+    ) = _cad_plc_triangles(
+        domain,
+        mesh,
+        face_association,
+        surface_source,
+        mesh_row_to_plc,
+        chart_row_by_cell_id,
+        source_chart_patches,
+        source_chart_parameters,
+    )
+
+    facet_regions = cad_facet_regions(domain)
+
+    (
+        segments,
+        segment_ids,
+        segment_paths,
+        segment_curve_rows,
+        segment_edge_ids,
+        segment_brep_indices,
+    ) = _cad_plc_curve_segments(
+        domain, mesh, edge_association, mesh_row_to_plc, plc_vertex_ids, active_curve_rows
+    )
 
     vertex_ids = tuple(plc_vertex_ids)
     vertex_occurrence_paths = tuple(plc_vertex_paths)
@@ -1619,6 +1759,93 @@ def _cad_plane_witness_uv(
     )
 
 
+def _authored_curve_rows(
+    complex_: PiecewiseLinearComplex,
+    construction: VolumeConstruction,
+    authored: np.ndarray,
+    segment_count: int,
+    /,
+) -> tuple[np.ndarray, dict[int, int]]:
+    edge_key_to_authored = {
+        (identifier, tuple(path)): row
+        for row, (identifier, path) in enumerate(
+            zip(complex_.segment_ids, complex_.segment_occurrence_paths, strict=True)
+        )
+    }
+    if len(edge_key_to_authored) != segment_count:
+        raise ValueError("CAD source curve segment identities are ambiguous.")
+    source_edges = np.asarray(construction.source_segment_vertices, dtype=np.int64)
+    complex_rows = np.asarray(construction.source_segment_complex_rows, dtype=np.int64)
+    if (
+        source_edges.shape != (complex_rows.size, 2)
+        or len(construction.segment_ids) != complex_rows.size
+        or len(construction.segment_occurrence_paths) != complex_rows.size
+    ):
+        raise ValueError("CAD source segment ancestry banks are misaligned.")
+    source_to_authored: dict[int, int] = {}
+    canonical_edges = np.asarray(complex_.plc_edge_vertices, dtype=np.int64)
+    for row, (identifier, path) in enumerate(
+        zip(construction.segment_ids, construction.segment_occurrence_paths, strict=True)
+    ):
+        authored_row = edge_key_to_authored.get((identifier, tuple(path)))
+        if authored_row is None:
+            continue
+        complex_row = int(complex_rows[row])
+        if (
+            not 0 <= complex_row < canonical_edges.shape[0]
+            or not np.array_equal(source_edges[row], authored[authored_row])
+            or not np.array_equal(canonical_edges[complex_row], authored[authored_row])
+            or complex_.plc_edge_ids[complex_row] != identifier
+            or tuple(complex_.plc_edge_occurrence_paths[complex_row]) != tuple(path)
+        ):
+            raise ValueError("CAD source curve segment changed its canonical endpoints.")
+        source_to_authored[row] = authored_row
+    if len(source_to_authored) != segment_count or set(
+        source_to_authored.values()
+    ) != set(range(segment_count)):
+        raise ValueError("CAD source curve segments lost their canonical PLC ancestry.")
+    return source_edges, source_to_authored
+
+
+def _cad_curve_child_endpoints(
+    target_edge: np.ndarray,
+    source_edge: np.ndarray,
+    parent: int,
+    interval: tuple[Fraction, Fraction],
+    input_vertices: np.ndarray,
+    strata: np.ndarray,
+    entities: np.ndarray,
+    parameters: np.ndarray,
+    /,
+) -> tuple[Fraction, ...]:
+    fractions: list[Fraction] = []
+    for raw_vertex in target_edge:
+        vertex = int(raw_vertex)
+        if not 0 <= vertex < input_vertices.size:
+            raise ValueError("CAD target edge names an absent vertex.")
+        input_vertex = int(input_vertices[vertex])
+        if input_vertex == int(source_edge[0]):
+            fraction = Fraction(0)
+        elif input_vertex == int(source_edge[1]):
+            fraction = Fraction(1)
+        elif input_vertex < 0 and strata[vertex] == 1 and entities[vertex] == parent:
+            value = float(parameters[vertex, 0])
+            if not np.isfinite(value):
+                raise ValueError("CAD edge witness has no finite source parameter.")
+            fraction = Fraction.from_float(value)
+        else:
+            raise ValueError("CAD curve endpoint lacks its source segment witness.")
+        if not 0 <= fraction <= 1:
+            raise ValueError("CAD curve endpoint lies outside its source segment.")
+        fractions.append(fraction)
+    if fractions[0] == fractions[1]:
+        raise ValueError("CAD target curve edge has a degenerate source interval.")
+    endpoints = tuple(
+        interval[0] + value * (interval[1] - interval[0]) for value in fractions
+    )
+    return endpoints
+
+
 def _cad_curve_association(
     source: NativeCadVolumeSource, construction: VolumeConstruction, /
 ) -> GeometryAssociation | None:
@@ -1652,44 +1879,9 @@ def _cad_curve_association(
     if original is None:
         raise ValueError("CAD source curve intervals are no longer available.")
     original_rows = _association_row_map(original)
-    edge_key_to_authored = {
-        (identifier, tuple(path)): row
-        for row, (identifier, path) in enumerate(
-            zip(complex_.segment_ids, complex_.segment_occurrence_paths, strict=True)
-        )
-    }
-    if len(edge_key_to_authored) != segment_ids.size:
-        raise ValueError("CAD source curve segment identities are ambiguous.")
-    source_edges = np.asarray(construction.source_segment_vertices, dtype=np.int64)
-    complex_rows = np.asarray(construction.source_segment_complex_rows, dtype=np.int64)
-    if (
-        source_edges.shape != (complex_rows.size, 2)
-        or len(construction.segment_ids) != complex_rows.size
-        or len(construction.segment_occurrence_paths) != complex_rows.size
-    ):
-        raise ValueError("CAD source segment ancestry banks are misaligned.")
-    source_to_authored: dict[int, int] = {}
-    canonical_edges = np.asarray(complex_.plc_edge_vertices, dtype=np.int64)
-    for row, (identifier, path) in enumerate(
-        zip(construction.segment_ids, construction.segment_occurrence_paths, strict=True)
-    ):
-        authored_row = edge_key_to_authored.get((identifier, tuple(path)))
-        if authored_row is None:
-            continue
-        complex_row = int(complex_rows[row])
-        if (
-            not 0 <= complex_row < canonical_edges.shape[0]
-            or not np.array_equal(source_edges[row], authored[authored_row])
-            or not np.array_equal(canonical_edges[complex_row], authored[authored_row])
-            or complex_.plc_edge_ids[complex_row] != identifier
-            or tuple(complex_.plc_edge_occurrence_paths[complex_row]) != tuple(path)
-        ):
-            raise ValueError("CAD source curve segment changed its canonical endpoints.")
-        source_to_authored[row] = authored_row
-    if len(source_to_authored) != segment_ids.size or set(
-        source_to_authored.values()
-    ) != set(range(segment_ids.size)):
-        raise ValueError("CAD source curve segments lost their canonical PLC ancestry.")
+    source_edges, source_to_authored = _authored_curve_rows(
+        complex_, construction, authored, segment_ids.size
+    )
     mesh = construction.mesh
     edges, _ = simplex_volume_entities(mesh)
     edge_ids = np.asarray(mesh.entity_set(1).entity_ids, dtype=np.int64)
@@ -1765,30 +1957,15 @@ def _cad_curve_association(
         interval = original.source_parameter_intervals[original_row]
         if interval is None:
             raise ValueError("CAD source segment lacks an exact curve interval.")
-        fractions: list[Fraction] = []
-        for raw_vertex in edges[edge_row]:
-            vertex = int(raw_vertex)
-            if not 0 <= vertex < input_vertices.size:
-                raise ValueError("CAD target edge names an absent vertex.")
-            input_vertex = int(input_vertices[vertex])
-            if input_vertex == int(source_edges[parent, 0]):
-                fraction = Fraction(0)
-            elif input_vertex == int(source_edges[parent, 1]):
-                fraction = Fraction(1)
-            elif input_vertex < 0 and strata[vertex] == 1 and entities[vertex] == parent:
-                value = float(parameters[vertex, 0])
-                if not np.isfinite(value):
-                    raise ValueError("CAD edge witness has no finite source parameter.")
-                fraction = Fraction.from_float(value)
-            else:
-                raise ValueError("CAD curve endpoint lacks its source segment witness.")
-            if not 0 <= fraction <= 1:
-                raise ValueError("CAD curve endpoint lies outside its source segment.")
-            fractions.append(fraction)
-        if fractions[0] == fractions[1]:
-            raise ValueError("CAD target curve edge has a degenerate source interval.")
-        endpoints = tuple(
-            interval[0] + value * (interval[1] - interval[0]) for value in fractions
+        endpoints = _cad_curve_child_endpoints(
+            edges[edge_row],
+            source_edges[parent],
+            parent,
+            interval,
+            input_vertices,
+            strata,
+            entities,
+            parameters,
         )
         child = (min(endpoints), max(endpoints))
         parts.setdefault(authored_row, []).append(child)
@@ -1845,24 +2022,17 @@ def _cad_curve_association(
     )
 
 
-def _cad_volume_chart_witness(
-    source: NativeCadVolumeSource,
-    construction: VolumeConstruction,
-    geometry: CellGeometrySpec,
-    curve_association: AbstractGeometryAssociation | None,
-    /,
-) -> SourceBoundaryChartWitness:
-    from ._native_volume import _boundary_face_entities
+class _AcceptedTriangleCharts(NamedTuple):
+    source_chart_by_face_id: dict[str, int]
+    source_triangle_cell_ids: np.ndarray
+    source_triangle_patches: np.ndarray
+    source_triangle_parameter_exact: tuple[tuple[tuple[Fraction, Fraction], ...], ...]
 
-    domain = source.domain
-    query = source.fidelity_source
-    surface_source = source.surface_source
-    if not isinstance(query, MeshingDomainBoundarySource):
-        raise TypeError("CAD chart witnesses require the original domain boundary query.")
-    query.require_current()
-    surface_source.require_root(source.surface.mesh, source.surface.geometry)
-    surface_source.require_bound(source.surface.mesh, source.surface.geometry, query)
 
+def _accepted_triangle_charts(
+    source: NativeCadVolumeSource, surface_source: SurfaceSourceCharts, /
+) -> _AcceptedTriangleCharts:
+    """Validate exact chart roots and their canonical PLC identities before considering output facets."""
     source_triangle_ids = source.source_triangle_ids
     source_triangle_cell_ids = np.asarray(source.source_triangle_cell_ids, dtype=np.int64)
     source_triangle_patches = np.asarray(source.source_triangle_patches, dtype=np.int64)
@@ -1949,8 +2119,72 @@ def _cad_volume_chart_witness(
     source_chart_by_face_id = {
         identifier: row for row, identifier in enumerate(source_triangle_ids)
     }
+    return _AcceptedTriangleCharts(
+        source_chart_by_face_id,
+        source_triangle_cell_ids,
+        source_triangle_patches,
+        source_triangle_parameter_exact,
+    )
 
-    mesh = construction.mesh
+
+def _region_signs_by_patch(domain: MeshingDomain, /) -> list[dict[int, int]]:
+    """Bind every exterior or interface patch to one or two distinct oriented region sides."""
+    region_signs_by_patch: list[dict[int, int]] = [{} for _ in range(len(domain.patches))]
+    for region_row, region in enumerate(domain.regions):
+        for patch, sign in region.boundary:
+            if sign not in (-1, 1) or patch < 0 or patch >= len(domain.patches):
+                raise ValueError(
+                    "CAD region boundary has invalid oriented patch incidence."
+                )
+            if region_row in region_signs_by_patch[patch]:
+                raise ValueError("CAD region repeats one oriented source patch.")
+            region_signs_by_patch[patch][region_row] = int(sign)
+    for patch, signs in enumerate(region_signs_by_patch):
+        patch_orientation = int(domain.patches[patch].orientation)
+        if (
+            patch_orientation not in (-1, 1)
+            or set(signs) != set(domain.patch_regions[patch])
+            or not signs
+            or len(signs) > 2
+        ):
+            raise ValueError("CAD patch material incidence is incomplete or ambiguous.")
+        if len(signs) == 2 and {patch_orientation * sign for sign in signs.values()} != {
+            -1,
+            1,
+        }:
+            raise ValueError(
+                "CAD material-interface sides do not have opposite orientation."
+            )
+    return region_signs_by_patch
+
+
+class _CadTargetFacets(NamedTuple):
+    cells: np.ndarray
+    boundary_mask: np.ndarray
+    reference_vertices: np.ndarray
+    boundary_faces: np.ndarray
+    target_face_ids: np.ndarray
+    face_source_facets: np.ndarray
+    face_sources: np.ndarray
+    face_orientations: np.ndarray
+    source_faces: np.ndarray
+    source_face_facets: np.ndarray
+    reference_faces: tuple[tuple[int, ...], ...]
+    face_row_by_id: dict[int, int]
+    owners_by_face: dict[int, list[tuple[int, int, int, int]]]
+    source_face_ids: tuple[str, ...]
+    source_face_paths: tuple[tuple[str, ...], ...]
+
+
+def _bind_cad_target_facets(
+    mesh: CellMesh,
+    construction: VolumeConstruction,
+    source_chart_by_face_id: dict[str, int],
+    /,
+) -> _CadTargetFacets:
+    """Validate cell, exterior-face and material-interface connectivity before binding a chart."""
+    from ._native_volume import _boundary_face_entities
+
     if (
         mesh.topological_dimension != 3
         or len(mesh.blocks) != 1
@@ -2032,7 +2266,36 @@ def _cad_volume_chart_witness(
         raise ValueError(
             "CAD source chart witness omits an output exterior or material-interface face."
         )
+    return _CadTargetFacets(
+        cells,
+        boundary_mask,
+        reference_vertices,
+        boundary_faces,
+        target_face_ids,
+        face_source_facets,
+        face_sources,
+        face_orientations,
+        source_faces,
+        source_face_facets,
+        reference_faces,
+        face_row_by_id,
+        owners_by_face,
+        source_face_ids,
+        source_face_paths,
+    )
 
+
+class _CadWitnessVertices(NamedTuple):
+    input_vertices: np.ndarray
+    witness_strata: np.ndarray
+    witness_entities: np.ndarray
+    witness_parameters: np.ndarray
+    source_segment_vertices: np.ndarray
+
+
+def _bind_cad_witness_vertices(
+    construction: VolumeConstruction, mesh: CellMesh, /
+) -> _CadWitnessVertices:
     input_vertices = np.asarray(construction.input_vertices, dtype=np.int64)
     witness_strata = np.asarray(construction.witness_strata, dtype=np.int64)
     witness_entities = np.asarray(construction.witness_entities, dtype=np.int64)
@@ -2049,7 +2312,27 @@ def _cad_volume_chart_witness(
         or source_segment_vertices.shape[1] != 2
     ):
         raise ValueError("CAD volume vertices lost their source witness parameters.")
+    return _CadWitnessVertices(
+        input_vertices,
+        witness_strata,
+        witness_entities,
+        witness_parameters,
+        source_segment_vertices,
+    )
 
+
+class _CadSourceIncidence(NamedTuple):
+    chart_parameters_by_source_face: list[tuple[tuple[Fraction, Fraction], ...]]
+    triangles_by_patch: dict[int, set[int]]
+    triangles_by_vertex: dict[int, set[int]]
+    triangles_by_edge: dict[tuple[int, int], set[int]]
+    patch_vertex_parameters: dict[int, dict[int, set[tuple[Fraction, Fraction]]]]
+    patch_root_orientations: dict[int, set[int]]
+
+
+def _bind_cad_source_incidence(
+    domain: MeshingDomain, facets: _CadTargetFacets, charts: _AcceptedTriangleCharts, /
+) -> _CadSourceIncidence:
     chart_parameters_by_source_face: list[tuple[tuple[Fraction, Fraction], ...]] = []
     triangles_by_patch: dict[int, set[int]] = {}
     triangles_by_vertex: dict[int, set[int]] = {}
@@ -2057,18 +2340,20 @@ def _cad_volume_chart_witness(
     patch_vertex_parameters: dict[int, dict[int, set[tuple[Fraction, Fraction]]]] = {}
     patch_root_orientations: dict[int, set[int]] = {}
     for row, (face_id, facet) in enumerate(
-        zip(source_face_ids, source_face_facets.tolist(), strict=True)
+        zip(facets.source_face_ids, facets.source_face_facets.tolist(), strict=True)
     ):
-        chart_row = source_chart_by_face_id[face_id]
-        if int(source_triangle_patches[chart_row]) != int(facet):
+        chart_row = charts.source_chart_by_face_id[face_id]
+        if int(charts.source_triangle_patches[chart_row]) != int(facet):
             raise ValueError("CAD source triangle ID changed its B-Rep patch.")
-        if source_face_paths[row] != domain.source_occurrences[2][int(facet)]:
+        if facets.source_face_paths[row] != domain.source_occurrences[2][int(facet)]:
             raise ValueError("CAD source triangle changed its patch occurrence path.")
-        chart_parameters_by_source_face.append(source_triangle_parameter_exact[chart_row])
+        chart_parameters_by_source_face.append(
+            charts.source_triangle_parameter_exact[chart_row]
+        )
         triangle = (
-            int(source_faces[row, 0]),
-            int(source_faces[row, 1]),
-            int(source_faces[row, 2]),
+            int(facets.source_faces[row, 0]),
+            int(facets.source_faces[row, 1]),
+            int(facets.source_faces[row, 2]),
         )
         if len(set(triangle)) != 3:
             raise ValueError("CAD source triangle ancestry is degenerate.")
@@ -2092,47 +2377,258 @@ def _cad_volume_chart_witness(
         ):
             edge_key = (min(first, second), max(first, second))
             triangles_by_edge.setdefault(edge_key, set()).add(row)
+    return _CadSourceIncidence(
+        chart_parameters_by_source_face,
+        triangles_by_patch,
+        triangles_by_vertex,
+        triangles_by_edge,
+        patch_vertex_parameters,
+        patch_root_orientations,
+    )
 
-    region_signs_by_patch: list[dict[int, int]] = [{} for _ in range(len(domain.patches))]
-    for region_row, region in enumerate(domain.regions):
-        for patch, sign in region.boundary:
-            if sign not in (-1, 1) or patch < 0 or patch >= len(domain.patches):
-                raise ValueError(
-                    "CAD region boundary has invalid oriented patch incidence."
-                )
-            if region_row in region_signs_by_patch[patch]:
-                raise ValueError("CAD region repeats one oriented source patch.")
-            region_signs_by_patch[patch][region_row] = int(sign)
-    for patch, signs in enumerate(region_signs_by_patch):
-        patch_orientation = int(domain.patches[patch].orientation)
-        if (
-            patch_orientation not in (-1, 1)
-            or set(signs) != set(domain.patch_regions[patch])
-            or not signs
-            or len(signs) > 2
-        ):
-            raise ValueError("CAD patch material incidence is incomplete or ambiguous.")
-        if len(signs) == 2 and {patch_orientation * sign for sign in signs.values()} != {
-            -1,
-            1,
-        }:
-            raise ValueError(
-                "CAD material-interface sides do not have opposite orientation."
+
+class _CadMaterialSide(NamedTuple):
+    face: tuple[int, int, int]
+    patch: int
+    entity_id: str
+    occurrence: tuple[str, ...]
+    face_orientation: int
+    parent_id: int
+    local_facet: int
+    local_positions: tuple[int, ...]
+    target_orientation: int
+    region_sign: int
+
+
+def _select_cad_material_side(
+    face_row: int,
+    facets: _CadTargetFacets,
+    source: NativeCadVolumeSource,
+    construction: VolumeConstruction,
+    region_signs_by_patch: list[dict[int, int]],
+    /,
+) -> _CadMaterialSide:
+    """Choose the unique positive material owner consistent with the authored face and its induced tetrahedral orientation."""
+    domain = source.domain
+    face = (
+        int(facets.boundary_faces[face_row, 0]),
+        int(facets.boundary_faces[face_row, 1]),
+        int(facets.boundary_faces[face_row, 2]),
+    )
+    target_face_id = int(facets.target_face_ids[face_row])
+    patch = int(facets.face_source_facets[face_row])
+    if not 0 <= patch < len(domain.patches):
+        raise ValueError("CAD output facet names an undeclared source patch.")
+    entity_id = domain.entity_id(2, patch)
+    occurrence = domain.source_occurrences[2][patch]
+    complex_ = source.plc_source.complex
+    if (
+        int(facets.face_sources[face_row]) != int(complex_.facet_entity_ids[patch])
+        or construction.face_source_ids[face_row] != entity_id
+        or tuple(construction.face_source_occurrence_paths[face_row]) != occurrence
+    ):
+        raise ValueError("CAD output face changed its source patch identity or path.")
+    face_orientation = int(facets.face_orientations[face_row])
+    if face_orientation not in (-1, 1):
+        raise ValueError("CAD output face has unresolved source-facet orientation.")
+    owners = facets.owners_by_face.get(int(target_face_id), [])
+    expected_region_signs = region_signs_by_patch[patch]
+    if (
+        len(owners) != len(expected_region_signs)
+        or {owner[3] for owner in owners} != set(expected_region_signs)
+        or len({owner[3] for owner in owners}) != len(owners)
+    ):
+        raise ValueError("CAD output face does not retain its material-side incidence.")
+    target_row = facets.face_row_by_id.get(int(target_face_id))
+    if target_row is None or bool(facets.boundary_mask[target_row]) != (
+        len(expected_region_signs) == 1
+    ):
+        raise ValueError("CAD source face is not an actual exterior or interface facet.")
+    if len(expected_region_signs) == 1:
+        selected_region = next(iter(expected_region_signs))
+    else:
+        positive_regions = tuple(
+            region
+            for region, sign in expected_region_signs.items()
+            if int(domain.patches[patch].orientation) * sign == 1
+        )
+        if len(positive_regions) != 1:
+            raise ValueError("CAD material interface has no unique positive source side.")
+        selected_region = positive_regions[0]
+    selected_owners = tuple(owner for owner in owners if owner[3] == selected_region)
+    if len(selected_owners) != 1:
+        raise ValueError("CAD source patch has no unique material-side volume owner.")
+    parent_id, cell_row, local_facet, region = selected_owners[0]
+    local_face_vertices = facets.reference_faces[local_facet]
+    cell_vertices = tuple(int(value) for value in facets.cells[cell_row])
+    positions_by_vertex = {
+        vertex: position for position, vertex in enumerate(cell_vertices)
+    }
+    if set(int(value) for value in face) != {
+        cell_vertices[position] for position in local_face_vertices
+    }:
+        raise ValueError("CAD target face and selected local volume facet disagree.")
+    local_positions = tuple(positions_by_vertex[int(value)] for value in face)
+    local_permutation = tuple(
+        local_face_vertices.index(position) for position in local_positions
+    )
+    inversions = sum(
+        local_permutation[first] > local_permutation[second]
+        for first in range(3)
+        for second in range(first + 1, 3)
+    )
+    target_orientation = -1 if inversions % 2 else 1
+    region_sign = expected_region_signs[region]
+    if target_orientation != face_orientation * region_sign:
+        raise ValueError(
+            "CAD target facet orientation contradicts its source patch and material side."
+        )
+    return _CadMaterialSide(
+        face,
+        patch,
+        entity_id,
+        occurrence,
+        face_orientation,
+        parent_id,
+        local_facet,
+        local_positions,
+        target_orientation,
+        region_sign,
+    )
+
+
+def _cad_triangle_candidates(
+    face_vertex_rows: tuple[int, ...],
+    patch: int,
+    vertices: _CadWitnessVertices,
+    roots: _CadSourceIncidence,
+    facets: _CadTargetFacets,
+    /,
+) -> set[int]:
+    vertex_candidate_sets: list[set[int]] = []
+    for vertex in face_vertex_rows:
+        input_vertex = int(vertices.input_vertices[vertex])
+        if input_vertex >= 0:
+            vertex_candidates = roots.triangles_by_vertex.get(input_vertex, set())
+        elif int(vertices.witness_strata[vertex]) == 2:
+            source_face_row = int(vertices.witness_entities[vertex])
+            if not 0 <= source_face_row < facets.source_faces.shape[0]:
+                raise ValueError("CAD facet witness names an absent source triangle.")
+            vertex_candidates = {source_face_row}
+        elif int(vertices.witness_strata[vertex]) == 1:
+            edge_row = int(vertices.witness_entities[vertex])
+            if not 0 <= edge_row < vertices.source_segment_vertices.shape[0]:
+                raise ValueError("CAD edge witness names an absent source edge.")
+            edge_vertices = tuple(
+                int(value) for value in vertices.source_segment_vertices[edge_row]
             )
+            edge_inputs = edge_vertices
+            if min(edge_inputs) < 0 or edge_inputs[0] == edge_inputs[1]:
+                raise ValueError("CAD source edge lost its original endpoint ancestry.")
+            vertex_candidates = roots.triangles_by_edge.get(
+                tuple(sorted(edge_inputs)), set()
+            )
+        elif int(vertices.witness_strata[vertex]) == 3:
+            # A point on its patch's declared plane is not bound to one
+            # source triangle: its face takes the patch's planar chart.
+            vertex_candidates = set()
+        else:
+            raise ValueError(
+                "CAD boundary vertex has no exact source vertex, edge, facet, or plane witness."
+            )
+        vertex_candidate_sets.append(vertex_candidates)
+    smallest_candidates = min(vertex_candidate_sets, key=len)
+    candidates = set(smallest_candidates)
+    for vertex_candidates in vertex_candidate_sets:
+        candidates.intersection_update(vertex_candidates)
+    candidates.intersection_update(roots.triangles_by_patch.get(patch, ()))
+    if len(candidates) > 1:
+        raise ValueError(
+            "CAD output face has ambiguous original surface triangle ancestry."
+        )
+    return candidates
 
-    reference_rows: list[np.ndarray] = []
-    reference_rational_rows: list[tuple[tuple[Fraction, ...], ...]] = []
-    source_rows: list[np.ndarray] = []
-    source_rational_rows: list[tuple[tuple[Fraction, ...], ...]] = []
-    parent_cells: list[int] = []
-    root_cells: list[int] = []
-    local_facets: list[int] = []
-    source_chart_ids: list[str] = []
-    source_entity_ids: list[str] = []
-    occurrence_paths: list[tuple[str, ...]] = []
-    orientations: list[int] = []
+
+def _restrict_cad_triangle_parameters(
+    face_vertex_rows: tuple[int, ...],
+    source_triangle: tuple[int, ...],
+    root_parameters: tuple[tuple[Fraction, Fraction], ...],
+    source_face_row: int,
+    vertices: _CadWitnessVertices,
+    /,
+) -> list[tuple[Fraction, Fraction]]:
+    source_corner_by_vertex = {
+        vertex: corner for corner, vertex in enumerate(source_triangle)
+    }
+    child_parameters: list[tuple[Fraction, Fraction]] = []
+    for vertex in face_vertex_rows:
+        input_vertex = int(vertices.input_vertices[vertex])
+        if input_vertex >= 0:
+            corner = source_corner_by_vertex.get(input_vertex)
+            if corner is None:
+                raise ValueError(
+                    "CAD target vertex is absent from its source triangle ancestry."
+                )
+            uv = root_parameters[corner]
+        elif int(vertices.witness_strata[vertex]) == 2:
+            if int(vertices.witness_entities[vertex]) != source_face_row:
+                raise ValueError("CAD facet witness changed its source triangle parent.")
+            u, v = (
+                Fraction.from_float(float(value))
+                for value in vertices.witness_parameters[vertex]
+            )
+            if u < 0 or v < 0 or u + v > 1:
+                raise ValueError("CAD facet witness lies outside its source triangle.")
+            uv = (
+                root_parameters[0][0]
+                + u * (root_parameters[1][0] - root_parameters[0][0])
+                + v * (root_parameters[2][0] - root_parameters[0][0]),
+                root_parameters[0][1]
+                + u * (root_parameters[1][1] - root_parameters[0][1])
+                + v * (root_parameters[2][1] - root_parameters[0][1]),
+            )
+        else:
+            edge_row = int(vertices.witness_entities[vertex])
+            if not 0 <= edge_row < vertices.source_segment_vertices.shape[0]:
+                raise ValueError("CAD edge witness names an absent source segment.")
+            edge_vertices = tuple(
+                int(value) for value in vertices.source_segment_vertices[edge_row]
+            )
+            edge_inputs = edge_vertices
+            first_corner = source_corner_by_vertex.get(edge_inputs[0])
+            second_corner = source_corner_by_vertex.get(edge_inputs[1])
+            parameter = Fraction.from_float(float(vertices.witness_parameters[vertex, 0]))
+            if first_corner is None or second_corner is None or not 0 <= parameter <= 1:
+                raise ValueError(
+                    "CAD edge witness cannot be restricted to its source triangle."
+                )
+            uv = (
+                root_parameters[first_corner][0]
+                + parameter
+                * (root_parameters[second_corner][0] - root_parameters[first_corner][0]),
+                root_parameters[first_corner][1]
+                + parameter
+                * (root_parameters[second_corner][1] - root_parameters[first_corner][1]),
+            )
+        child_parameters.append(uv)
+    return child_parameters
+
+
+def _planar_cad_vertex_locator(
+    source: NativeCadVolumeSource,
+    domain: MeshingDomain,
+    facets: _CadTargetFacets,
+    vertices: _CadWitnessVertices,
+    roots: _CadSourceIncidence,
+    /,
+) -> tuple[
+    Callable[[int], ExactPlaneChart | None],
+    Callable[
+        [int, int, _ExactPlaneChart, ExactPlaneChart | None], tuple[Fraction, Fraction]
+    ],
+]:
+    """Share seam-equivalent exact coordinates and the plane-chart cache across target facets."""
     declared_planes = source.plc_source.complex.facet_planes
-    exact_charts: dict[int, _ExactPlaneChart | None] = {}
     plane_charts: dict[int, ExactPlaneChart | None] = {}
 
     def revolution_plane(patch: int, /) -> ExactPlaneChart | None:
@@ -2141,17 +2637,17 @@ def _cad_volume_chart_witness(
         return plane_charts[patch]
 
     def patch_witness_row(vertex: int, patch: int, /) -> int:
-        row = int(witness_entities[vertex])
-        if not 0 <= row < source_faces.shape[0]:
+        row = int(vertices.witness_entities[vertex])
+        if not 0 <= row < facets.source_faces.shape[0]:
             raise ValueError("CAD facet witness names an absent source triangle.")
-        if int(source_face_facets[row]) != patch:
+        if int(facets.source_face_facets[row]) != patch:
             raise ValueError("CAD facet witness changed its source patch.")
         return row
 
     def patch_input_uv(
         input_vertex: int, patch: int, plane: ExactPlaneChart | None, /
     ) -> tuple[Fraction, Fraction]:
-        parameter_candidates = patch_vertex_parameters.get(patch, {}).get(
+        parameter_candidates = roots.patch_vertex_parameters.get(patch, {}).get(
             input_vertex, set()
         )
         if plane is not None:
@@ -2175,19 +2671,19 @@ def _cad_volume_chart_witness(
         The chart is the patch's own affine chart, or with ``plane`` its exact
         plane chart, where straight source segments and triangles stay affine.
         """
-        input_vertex = int(input_vertices[vertex])
-        stratum = int(witness_strata[vertex])
+        input_vertex = int(vertices.input_vertices[vertex])
+        stratum = int(vertices.witness_strata[vertex])
         if input_vertex >= 0:
             return patch_input_uv(input_vertex, patch, plane)
         if stratum == 1:
-            edge_row = int(witness_entities[vertex])
-            if not 0 <= edge_row < source_segment_vertices.shape[0]:
+            edge_row = int(vertices.witness_entities[vertex])
+            if not 0 <= edge_row < vertices.source_segment_vertices.shape[0]:
                 raise ValueError("CAD edge witness names an absent source segment.")
             first, second = (
                 patch_input_uv(int(value), patch, plane)
-                for value in source_segment_vertices[edge_row]
+                for value in vertices.source_segment_vertices[edge_row]
             )
-            parameter = Fraction.from_float(float(witness_parameters[vertex, 0]))
+            parameter = Fraction.from_float(float(vertices.witness_parameters[vertex, 0]))
             if not 0 <= parameter <= 1:
                 raise ValueError("CAD edge witness lies outside its source segment.")
             return (
@@ -2195,11 +2691,12 @@ def _cad_volume_chart_witness(
                 first[1] + parameter * (second[1] - first[1]),
             )
         if stratum == 2:
-            root = chart_parameters_by_source_face[patch_witness_row(vertex, patch)]
+            root = roots.chart_parameters_by_source_face[patch_witness_row(vertex, patch)]
             if plane is not None:
                 root = tuple(plane.chart_point(uv) for uv in root)
             u, v = (
-                Fraction.from_float(float(value)) for value in witness_parameters[vertex]
+                Fraction.from_float(float(value))
+                for value in vertices.witness_parameters[vertex]
             )
             if u < 0 or v < 0 or u + v > 1:
                 raise ValueError("CAD facet witness lies outside its source triangle.")
@@ -2218,164 +2715,99 @@ def _cad_volume_chart_witness(
             )
             if plane_rows is None or not np.all(np.isfinite(plane_rows)):
                 raise ValueError("CAD plane witness lies on an undeclared source patch.")
-            return _cad_plane_witness_uv(chart, plane_rows, witness_parameters[vertex])
+            return _cad_plane_witness_uv(
+                chart, plane_rows, vertices.witness_parameters[vertex]
+            )
         raise ValueError(
             "CAD boundary vertex has no exact source vertex, edge, facet, or plane witness."
         )
 
-    for face_row in range(boundary_faces.shape[0]):
-        face = (
-            int(boundary_faces[face_row, 0]),
-            int(boundary_faces[face_row, 1]),
-            int(boundary_faces[face_row, 2]),
-        )
-        target_face_id = int(target_face_ids[face_row])
-        patch = int(face_source_facets[face_row])
-        if not 0 <= patch < len(domain.patches):
-            raise ValueError("CAD output facet names an undeclared source patch.")
-        entity_id = domain.entity_id(2, patch)
-        occurrence = domain.source_occurrences[2][patch]
-        complex_ = source.plc_source.complex
-        if (
-            int(face_sources[face_row]) != int(complex_.facet_entity_ids[patch])
-            or construction.face_source_ids[face_row] != entity_id
-            or tuple(construction.face_source_occurrence_paths[face_row]) != occurrence
-        ):
-            raise ValueError("CAD output face changed its source patch identity or path.")
-        face_orientation = int(face_orientations[face_row])
-        if face_orientation not in (-1, 1):
-            raise ValueError("CAD output face has unresolved source-facet orientation.")
-        owners = owners_by_face.get(int(target_face_id), [])
-        expected_region_signs = region_signs_by_patch[patch]
-        if (
-            len(owners) != len(expected_region_signs)
-            or {owner[3] for owner in owners} != set(expected_region_signs)
-            or len({owner[3] for owner in owners}) != len(owners)
-        ):
-            raise ValueError(
-                "CAD output face does not retain its material-side incidence."
-            )
-        target_row = face_row_by_id.get(int(target_face_id))
-        if target_row is None or bool(boundary_mask[target_row]) != (
-            len(expected_region_signs) == 1
-        ):
-            raise ValueError(
-                "CAD source face is not an actual exterior or interface facet."
-            )
-        if len(expected_region_signs) == 1:
-            selected_region = next(iter(expected_region_signs))
-        else:
-            positive_regions = tuple(
-                region
-                for region, sign in expected_region_signs.items()
-                if int(domain.patches[patch].orientation) * sign == 1
-            )
-            if len(positive_regions) != 1:
-                raise ValueError(
-                    "CAD material interface has no unique positive source side."
-                )
-            selected_region = positive_regions[0]
-        selected_owners = tuple(owner for owner in owners if owner[3] == selected_region)
-        if len(selected_owners) != 1:
-            raise ValueError("CAD source patch has no unique material-side volume owner.")
-        parent_id, cell_row, local_facet, region = selected_owners[0]
-        local_face_vertices = reference_faces[local_facet]
-        cell_vertices = tuple(int(value) for value in cells[cell_row])
-        positions_by_vertex = {
-            vertex: position for position, vertex in enumerate(cell_vertices)
-        }
-        if set(int(value) for value in face) != {
-            cell_vertices[position] for position in local_face_vertices
-        }:
-            raise ValueError("CAD target face and selected local volume facet disagree.")
-        local_positions = tuple(positions_by_vertex[int(value)] for value in face)
-        local_permutation = tuple(
-            local_face_vertices.index(position) for position in local_positions
-        )
-        inversions = sum(
-            local_permutation[first] > local_permutation[second]
-            for first in range(3)
-            for second in range(first + 1, 3)
-        )
-        target_orientation = -1 if inversions % 2 else 1
-        region_sign = expected_region_signs[region]
-        if target_orientation != face_orientation * region_sign:
-            raise ValueError(
-                "CAD target facet orientation contradicts its source patch and material side."
-            )
+    return revolution_plane, planar_vertex_uv
 
-        face_vertex_rows = tuple(int(value) for value in face)
-        vertex_candidate_sets: list[set[int]] = []
-        for vertex in face_vertex_rows:
-            input_vertex = int(input_vertices[vertex])
-            if input_vertex >= 0:
-                vertex_candidates = triangles_by_vertex.get(input_vertex, set())
-            elif int(witness_strata[vertex]) == 2:
-                source_face_row = int(witness_entities[vertex])
-                if not 0 <= source_face_row < source_faces.shape[0]:
-                    raise ValueError("CAD facet witness names an absent source triangle.")
-                vertex_candidates = {source_face_row}
-            elif int(witness_strata[vertex]) == 1:
-                edge_row = int(witness_entities[vertex])
-                if not 0 <= edge_row < source_segment_vertices.shape[0]:
-                    raise ValueError("CAD edge witness names an absent source edge.")
-                edge_vertices = tuple(
-                    int(value) for value in source_segment_vertices[edge_row]
-                )
-                edge_inputs = edge_vertices
-                if min(edge_inputs) < 0 or edge_inputs[0] == edge_inputs[1]:
-                    raise ValueError(
-                        "CAD source edge lost its original endpoint ancestry."
-                    )
-                vertex_candidates = triangles_by_edge.get(
-                    tuple(sorted(edge_inputs)), set()
-                )
-            elif int(witness_strata[vertex]) == 3:
-                # A point on its patch's declared plane is not bound to one
-                # source triangle: its face takes the patch's planar chart.
-                vertex_candidates = set()
-            else:
-                raise ValueError(
-                    "CAD boundary vertex has no exact source vertex, edge, facet, or plane witness."
-                )
-            vertex_candidate_sets.append(vertex_candidates)
-        smallest_candidates = min(vertex_candidate_sets, key=len)
-        candidates = set(smallest_candidates)
-        for vertex_candidates in vertex_candidate_sets:
-            candidates.intersection_update(vertex_candidates)
-        candidates.intersection_update(triangles_by_patch.get(patch, ()))
-        if len(candidates) > 1:
-            raise ValueError(
-                "CAD output face has ambiguous original surface triangle ancestry."
-            )
-        patch_orientation = int(domain.patches[patch].orientation)
+
+def _cad_volume_chart_witness(
+    source: NativeCadVolumeSource,
+    construction: VolumeConstruction,
+    geometry: CellGeometrySpec,
+    curve_association: AbstractGeometryAssociation | None,
+    /,
+) -> SourceBoundaryChartWitness:
+
+    domain = source.domain
+    query = source.fidelity_source
+    surface_source = source.surface_source
+    if not isinstance(query, MeshingDomainBoundarySource):
+        raise TypeError("CAD chart witnesses require the original domain boundary query.")
+    query.require_current()
+    surface_source.require_root(source.surface.mesh, source.surface.geometry)
+    surface_source.require_bound(source.surface.mesh, source.surface.geometry, query)
+
+    charts = _accepted_triangle_charts(source, surface_source)
+
+    mesh = construction.mesh
+    facets = _bind_cad_target_facets(mesh, construction, charts.source_chart_by_face_id)
+
+    vertices = _bind_cad_witness_vertices(construction, mesh)
+
+    roots = _bind_cad_source_incidence(domain, facets, charts)
+
+    region_signs_by_patch = _region_signs_by_patch(domain)
+
+    reference_rows: list[np.ndarray] = []
+    reference_rational_rows: list[tuple[tuple[Fraction, ...], ...]] = []
+    source_rows: list[np.ndarray] = []
+    source_rational_rows: list[tuple[tuple[Fraction, ...], ...]] = []
+    parent_cells: list[int] = []
+    root_cells: list[int] = []
+    local_facets: list[int] = []
+    source_chart_ids: list[str] = []
+    source_entity_ids: list[str] = []
+    occurrence_paths: list[tuple[str, ...]] = []
+    orientations: list[int] = []
+    exact_charts: dict[int, _ExactPlaneChart | None] = {}
+    revolution_plane, planar_vertex_uv = _planar_cad_vertex_locator(
+        source, domain, facets, vertices, roots
+    )
+
+    for face_row in range(facets.boundary_faces.shape[0]):
+        side = _select_cad_material_side(
+            face_row, facets, source, construction, region_signs_by_patch
+        )
+
+        face_vertex_rows = side.face
+        candidates = _cad_triangle_candidates(
+            face_vertex_rows, side.patch, vertices, roots, facets
+        )
+        patch_orientation = int(domain.patches[side.patch].orientation)
         planar_parameters: list[tuple[Fraction, Fraction]] | None = None
         # Every face of a patch with an exact plane chart takes that chart, so
         # its target triangles partition one chart of the patch.
-        plane = revolution_plane(patch)
+        plane = revolution_plane(side.patch)
         if candidates and plane is None:
             source_face_row = next(iter(candidates))
-            root_parameters = chart_parameters_by_source_face[source_face_row]
+            root_parameters = roots.chart_parameters_by_source_face[source_face_row]
             root_orientation = _cad_uv_triangle_orientation(root_parameters)
-            source_triangle = tuple(int(value) for value in source_faces[source_face_row])
+            source_triangle = tuple(
+                int(value) for value in facets.source_faces[source_face_row]
+            )
         else:
             if plane is not None:
                 chart = (plane.origin, plane.first_axis, plane.second_axis)
             else:
-                if patch not in exact_charts:
-                    exact_charts[patch] = _exact_patch_chart(domain, patch)
-                exact_chart = exact_charts[patch]
+                if side.patch not in exact_charts:
+                    exact_charts[side.patch] = _exact_patch_chart(domain, side.patch)
+                exact_chart = exact_charts[side.patch]
                 if exact_chart is None:
                     raise ValueError(
                         "CAD output face spans source triangles without an exact planar patch chart."
                     )
                 chart = exact_chart
-            if patch_root_orientations.get(patch) != {patch_orientation}:
+            if roots.patch_root_orientations.get(side.patch) != {patch_orientation}:
                 raise ValueError(
                     "CAD planar patch source triangles do not share one exact oriented chart."
                 )
             planar_parameters = [
-                planar_vertex_uv(vertex, patch, chart, plane)
+                planar_vertex_uv(vertex, side.patch, chart, plane)
                 for vertex in face_vertex_rows
             ]
             source_triangle = ()
@@ -2385,92 +2817,36 @@ def _cad_volume_chart_witness(
             raise ValueError(
                 "CAD source UV roots do not retain their authored patch orientation."
             )
-        source_corner_by_vertex = {
-            vertex: corner for corner, vertex in enumerate(source_triangle)
-        }
-        # A face of a planar chart already carries its vertices' chart
-        # parameters; a face inside one source triangle restricts each vertex to
-        # that triangle's roots.
-        child_parameters = [] if planar_parameters is None else planar_parameters
-        triangle_vertex_rows = face_vertex_rows if planar_parameters is None else ()
-        for vertex in triangle_vertex_rows:
-            input_vertex = int(input_vertices[vertex])
-            if input_vertex >= 0:
-                corner = source_corner_by_vertex.get(input_vertex)
-                if corner is None:
-                    raise ValueError(
-                        "CAD target vertex is absent from its source triangle ancestry."
-                    )
-                uv = tuple(root_parameters[corner])
-            elif int(witness_strata[vertex]) == 2:
-                if int(witness_entities[vertex]) != source_face_row:
-                    raise ValueError(
-                        "CAD facet witness changed its source triangle parent."
-                    )
-                u, v = (
-                    Fraction.from_float(float(value))
-                    for value in witness_parameters[vertex]
-                )
-                if u < 0 or v < 0 or u + v > 1:
-                    raise ValueError(
-                        "CAD facet witness lies outside its source triangle."
-                    )
-                uv = (
-                    root_parameters[0][0]
-                    + u * (root_parameters[1][0] - root_parameters[0][0])
-                    + v * (root_parameters[2][0] - root_parameters[0][0]),
-                    root_parameters[0][1]
-                    + u * (root_parameters[1][1] - root_parameters[0][1])
-                    + v * (root_parameters[2][1] - root_parameters[0][1]),
-                )
-            else:
-                edge_row = int(witness_entities[vertex])
-                if not 0 <= edge_row < source_segment_vertices.shape[0]:
-                    raise ValueError("CAD edge witness names an absent source segment.")
-                edge_vertices = tuple(
-                    int(value) for value in source_segment_vertices[edge_row]
-                )
-                edge_inputs = edge_vertices
-                first_corner = source_corner_by_vertex.get(edge_inputs[0])
-                second_corner = source_corner_by_vertex.get(edge_inputs[1])
-                parameter = Fraction.from_float(float(witness_parameters[vertex, 0]))
-                if (
-                    first_corner is None
-                    or second_corner is None
-                    or not 0 <= parameter <= 1
-                ):
-                    raise ValueError(
-                        "CAD edge witness cannot be restricted to its source triangle."
-                    )
-                uv = (
-                    root_parameters[first_corner][0]
-                    + parameter
-                    * (
-                        root_parameters[second_corner][0]
-                        - root_parameters[first_corner][0]
-                    ),
-                    root_parameters[first_corner][1]
-                    + parameter
-                    * (
-                        root_parameters[second_corner][1]
-                        - root_parameters[first_corner][1]
-                    ),
-                )
-            child_parameters.append(uv)
+        child_parameters = (
+            planar_parameters
+            if planar_parameters is not None
+            else _restrict_cad_triangle_parameters(
+                face_vertex_rows,
+                source_triangle,
+                root_parameters,
+                next(iter(candidates)),
+                vertices,
+            )
+        )
         child_parameter_array = np.asarray(
             [tuple(float(value) for value in uv) for uv in child_parameters],
             dtype=np.float64,
         )
         source_orientation = _cad_uv_triangle_orientation(tuple(child_parameters))
-        if source_orientation != face_orientation * root_orientation:
+        if source_orientation != side.face_orientation * root_orientation:
             raise ValueError(
                 "CAD output UV triangle contradicts its retained source-facet witness."
             )
-        if source_orientation * target_orientation != patch_orientation * region_sign:
+        if (
+            source_orientation * side.target_orientation
+            != patch_orientation * side.region_sign
+        ):
             raise ValueError(
                 "CAD witness orientation contradicts source patch material incidence."
             )
-        reference_points = reference_vertices[np.asarray(local_positions, dtype=np.int64)]
+        reference_points = facets.reference_vertices[
+            np.asarray(side.local_positions, dtype=np.int64)
+        ]
         reference_rows.append(reference_points)
         if not np.all(reference_points == np.floor(reference_points)):
             raise ValueError("Tetrahedral reference vertices must be exactly integral.")
@@ -2482,16 +2858,18 @@ def _cad_volume_chart_witness(
         )
         source_rows.append(child_parameter_array)
         source_rational_rows.append(tuple(child_parameters))
-        parent_cells.append(parent_id)
-        local_facets.append(local_facet)
-        source_chart_ids.append(entity_id if plane is None else plane.chart_id)
-        source_entity_ids.append(entity_id)
-        occurrence_paths.append(occurrence)
-        orientations.append(source_orientation * target_orientation)
+        parent_cells.append(side.parent_id)
+        local_facets.append(side.local_facet)
+        source_chart_ids.append(side.entity_id if plane is None else plane.chart_id)
+        source_entity_ids.append(side.entity_id)
+        occurrence_paths.append(side.occurrence)
+        orientations.append(source_orientation * side.target_orientation)
         root_cells.append(
             int(
-                source_triangle_cell_ids[
-                    source_chart_by_face_id[source_face_ids[next(iter(candidates))]]
+                charts.source_triangle_cell_ids[
+                    charts.source_chart_by_face_id[
+                        facets.source_face_ids[next(iter(candidates))]
+                    ]
                 ]
             )
             if plane is None and len(candidates) == 1
@@ -2510,7 +2888,7 @@ def _cad_volume_chart_witness(
         chart_dimension=2,
         reference_dimension=3,
         cell_global_ids=np.asarray(parent_cells, dtype=np.int64),
-        entity_global_ids=target_face_ids,
+        entity_global_ids=facets.target_face_ids,
         local_entity_indices=np.asarray(local_facets, dtype=np.int32),
         target_reference_vertices=np.asarray(reference_rows, dtype=np.float64),
         target_reference_rational_tokens=rational_chart_tokens(reference_rational_rows),
@@ -2690,59 +3068,23 @@ def _cad_corner_feature_witness(
     )
 
 
-def _cad_curve_feature_witness(
+class _AuthoredCadCurveSegments(NamedTuple):
+    source_segment_vertices_all: np.ndarray
+    segment_source_rows: np.ndarray
+    segment_vertices: np.ndarray
+    segment_row_by_source_row: dict[int, int]
+    segment_curve_rows: np.ndarray
+    segment_brep_edge_rows: np.ndarray
+    segment_occurrence_path_rows: tuple[tuple[str, ...], ...]
+
+
+def _authored_curve_segments(
     source: NativeCadVolumeSource,
     construction: VolumeConstruction,
-    geometry: CellGeometrySpec,
-    feature: ProtectedFeature,
-    surface_witness: SourceBoundaryChartWitness,
+    complex_: PiecewiseLinearComplex,
     /,
-) -> tuple[SourceBoundaryQuery, SourceBoundaryChartWitness]:
-    from ._native_surface import _domain_curve_source_query
-    from ._native_volume import _boundary_face_entities
-
-    domain = source.domain
-    identifiers = np.asarray(feature.scope.entity_ids, dtype=np.int64)
-    if (
-        feature.scope.entity_dimension != 1
-        or identifiers.ndim != 1
-        or identifiers.size == 0
-    ):
-        raise ValueError("CAD curve features must name authored source-edge scopes.")
-    query = _domain_curve_source_query(domain, identifiers)
-    domain.validate_curve_boundary_query(query, identifiers)
-    from ...geometry._curve_boundary import ParametricCurveBoundarySource
-
-    if not isinstance(query, ParametricCurveBoundarySource):
-        raise TypeError(
-            "CAD curve feature preparation requires ParametricCurveBoundarySource."
-        )
-
-    scope_id_by_key = {
-        domain.source_entity_key_for_scope(1, int(scope_id)): int(scope_id)
-        for scope_id in domain.scope_entity_ids(1).tolist()
-    }
-    chart_rows: dict[str, tuple[int, int, PatchCurveUse, int]] = {}
-    query_rows = {chart_id: row for row, chart_id in enumerate(query.chart_ids)}
-    for chart_id, (entity_id, occurrence) in zip(
-        query.chart_ids,
-        zip(query.curve_entity_ids, query.occurrence_paths, strict=True),
-        strict=True,
-    ):
-        numeric_id = scope_id_by_key[(entity_id, occurrence)]
-        uses = tuple(
-            value
-            for value in domain.source_curve_chart_uses(numeric_id)
-            if value[0] == chart_id
-        )
-        if len(uses) != 1:
-            raise ValueError("CAD curve query chart has no unique authored trim use.")
-        _, patch_row, _, _, use = uses[0]
-        chart_rows[chart_id] = (patch_row, use.curve, use, query_rows[chart_id])
-    if set(chart_rows) != set(query.chart_ids):
-        raise ValueError("CAD curve query omitted an authored trim-use chart.")
-
-    complex_ = source.plc_source.complex
+) -> _AuthoredCadCurveSegments:
+    """Resolve original CAD segments against the PLC recovery bank; unoriented row equality is insufficient."""
     source_segment_vertices_all = np.asarray(
         construction.source_segment_vertices, dtype=np.int64
     )
@@ -2819,55 +3161,34 @@ def _cad_curve_feature_witness(
     segment_curve_rows = np.asarray(segment_curves, dtype=np.int64)
     segment_brep_edge_rows = np.asarray(segment_edges, dtype=np.int64)
     segment_occurrence_path_rows = tuple(segment_occurrence_paths)
-    input_vertices = np.asarray(construction.input_vertices, dtype=np.int64)
-    strata = np.asarray(construction.witness_strata, dtype=np.int64)
-    entities = np.asarray(construction.witness_entities, dtype=np.int64)
-    parameters = np.asarray(construction.witness_parameters, dtype=np.float64)
-    if (
-        segment_vertices.ndim != 2
-        or segment_vertices.shape[1] != 2
-        or segment_curve_rows.shape != (segment_vertices.shape[0],)
-        or segment_brep_edge_rows.shape != segment_curve_rows.shape
-        or input_vertices.shape != (construction.mesh.coordinates.shape[0],)
-        or strata.shape != input_vertices.shape
-        or entities.shape != input_vertices.shape
-        or parameters.shape != (input_vertices.size, 2)
-    ):
-        raise ValueError("CAD curve witness ancestry arrays are misaligned.")
-    authority = domain.brep_authority
-    if authority is None:
-        raise ValueError("CAD curve witnesses require the authoritative BRep source.")
-    brep = authority.geometry if isinstance(authority, BRepModel) else authority
-    edge_vertices = tuple(
-        tuple(int(value) for value in pair) for pair in brep.edge_vertices
+    return _AuthoredCadCurveSegments(
+        source_segment_vertices_all,
+        segment_source_rows,
+        segment_vertices,
+        segment_row_by_source_row,
+        segment_curve_rows,
+        segment_brep_edge_rows,
+        segment_occurrence_path_rows,
     )
 
-    def edge_parameter_range(
-        edge_index: int, occurrence_path: tuple[str, ...], /
-    ) -> tuple[float, float]:
-        if isinstance(authority, BRepModel):
-            bounds = authority.source_curve_parameter_domain(
-                edge_index, occurrence_path=occurrence_path
-            )
-        elif isinstance(authority, BRepGeometry):
-            if occurrence_path:
-                raise ValueError(
-                    "Placed BRep curve intervals require their BRepModel owner."
-                )
-            bounds = authority.source_curve_parameter_domain(edge_index)
-        else:
-            raise TypeError(
-                "MeshingDomain.brep_authority has no exact BRep curve interval."
-            )
-        first, last = bounds
-        return float(first), float(last)
 
-    query_key_rows = {
-        (entity_id, path): row
-        for row, (entity_id, path) in enumerate(
-            zip(query.curve_entity_ids, query.occurrence_paths, strict=True)
-        )
-    }
+class _CadCurveIntervals(NamedTuple):
+    segment_parameters: dict[int, tuple[Fraction, Fraction]]
+    segment_rows_by_curve: dict[int, list[int]]
+    vertex_segment_rows: list[set[int]]
+
+
+def _bind_cad_curve_intervals(
+    domain: MeshingDomain,
+    complex_: PiecewiseLinearComplex,
+    segments: _AuthoredCadCurveSegments,
+    edge_count: int,
+    query_key_rows: dict[tuple[str, tuple[str, ...]], int],
+    input_vertices: np.ndarray,
+    strata: np.ndarray,
+    entities: np.ndarray,
+    /,
+) -> _CadCurveIntervals:
     if complex_.cad_source_charts is None or complex_.cad_segment_edge_ids is None:
         raise ValueError("CAD curve witness lost its source chart and edge bindings.")
     original_curves = _association_for(complex_.cad_source_charts, 1, required=True)
@@ -2875,22 +3196,24 @@ def _cad_curve_feature_witness(
         raise ValueError("CAD source charts require a source-curve association.")
     original_curve_rows = _association_row_map(original_curves)
     source_edge_ids = np.asarray(complex_.cad_segment_edge_ids, dtype=np.int64)
-    if source_edge_ids.shape != segment_curve_rows.shape:
+    if source_edge_ids.shape != segments.segment_curve_rows.shape:
         raise ValueError("CAD curve source edge and segment rows are misaligned.")
     segment_parameters: dict[int, tuple[Fraction, Fraction]] = {}
     segment_rows_by_curve: dict[int, list[int]] = {}
     vertex_segments: dict[int, set[int]] = {}
     for segment_row, (curve_row, edge_index) in enumerate(
-        zip(segment_curve_rows.tolist(), segment_brep_edge_rows.tolist(), strict=True)
+        zip(
+            segments.segment_curve_rows.tolist(),
+            segments.segment_brep_edge_rows.tolist(),
+            strict=True,
+        )
     ):
-        if not 0 <= curve_row < len(domain.curves) or not 0 <= edge_index < len(
-            edge_vertices
-        ):
+        if not 0 <= curve_row < len(domain.curves) or not 0 <= edge_index < edge_count:
             raise ValueError("CAD PLC segment names an absent BRep edge definition.")
         source_occurrence = domain.source_occurrences[1][curve_row]
         if (
             int(domain.source_indices[1][curve_row]) != edge_index
-            or segment_occurrence_path_rows[segment_row] != source_occurrence
+            or segments.segment_occurrence_path_rows[segment_row] != source_occurrence
         ):
             raise ValueError("CAD PLC segment changed its source edge occurrence.")
         query_row = query_key_rows.get(
@@ -2912,7 +3235,7 @@ def _cad_curve_feature_witness(
         first_parameter, last_parameter = (first + value * width for value in interval)
         segment_parameters[segment_row] = (first_parameter, last_parameter)
         segment_rows_by_curve.setdefault(curve_row, []).append(segment_row)
-        for plc_vertex in segment_vertices[segment_row].tolist():
+        for plc_vertex in segments.segment_vertices[segment_row].tolist():
             vertex_segments.setdefault(int(plc_vertex), set()).add(segment_row)
 
     vertex_segment_rows: list[set[int]] = []
@@ -2921,41 +3244,45 @@ def _cad_curve_feature_witness(
             vertex_segment_rows.append(set(vertex_segments.get(int(input_vertex), ())))
         elif int(strata[vertex_row]) == 1:
             source_segment_row = int(entities[vertex_row])
-            if not 0 <= source_segment_row < source_segment_vertices_all.shape[0]:
+            if (
+                not 0
+                <= source_segment_row
+                < segments.source_segment_vertices_all.shape[0]
+            ):
                 raise ValueError(
                     "CAD edge witness names an absent canonical source segment."
                 )
-            actual_segment_row = segment_row_by_source_row.get(source_segment_row)
+            actual_segment_row = segments.segment_row_by_source_row.get(
+                source_segment_row
+            )
             vertex_segment_rows.append(
                 set() if actual_segment_row is None else {actual_segment_row}
             )
         else:
             vertex_segment_rows.append(set())
+    return _CadCurveIntervals(
+        segment_parameters, segment_rows_by_curve, vertex_segment_rows
+    )
 
-    def vertex_parameter_on_segment(vertex_row: int, segment_row: int, /) -> Fraction:
-        first_parameter, last_parameter = segment_parameters[segment_row]
-        input_vertex = int(input_vertices[vertex_row])
-        endpoints = tuple(int(value) for value in segment_vertices[segment_row])
-        if input_vertex >= 0:
-            if input_vertex == endpoints[0]:
-                return first_parameter
-            if input_vertex == endpoints[1]:
-                return last_parameter
-            raise ValueError("CAD target edge vertex is not a source segment endpoint.")
-        if int(strata[vertex_row]) != 1:
-            raise ValueError("CAD target curve vertex lacks source-edge ancestry.")
-        source_segment_row = int(entities[vertex_row])
-        if source_segment_row != int(segment_source_rows[segment_row]):
-            raise ValueError("CAD generated curve vertex changed its source segment.")
-        value = float(parameters[vertex_row, 0])
-        if not np.isfinite(value) or not 0.0 <= value <= 1.0:
-            raise ValueError(
-                "CAD generated curve vertex lies outside its source segment."
-            )
-        fraction = Fraction.from_float(value)
-        return first_parameter + fraction * (last_parameter - first_parameter)
 
-    mesh = construction.mesh
+class _CadEdgeIncidence(NamedTuple):
+    target_edges: np.ndarray
+    target_edge_ids: np.ndarray
+    edge_face_patches: dict[tuple[int, int], list[tuple[int, int]]]
+    surface_face_rows: dict[int, int]
+    cell_rows: dict[int, int]
+    reference_vertices: np.ndarray
+    local_edges: tuple[tuple[int, ...], ...]
+
+
+def _bind_cad_edge_incidence(
+    mesh: CellMesh,
+    construction: VolumeConstruction,
+    surface_witness: SourceBoundaryChartWitness,
+    /,
+) -> _CadEdgeIncidence:
+    from ._native_volume import _boundary_face_entities
+
     target_edges, _ = simplex_volume_entities(mesh)
     target_edge_ids = np.asarray(mesh.entity_set(1).entity_ids, dtype=np.int64)
     if target_edges.shape != (target_edge_ids.size, 2):
@@ -2996,6 +3323,228 @@ def _cad_curve_feature_witness(
     local_edges = tuple(
         tuple(int(value) for value in pair) for pair in tetrahedron.entities[1]
     )
+    return _CadEdgeIncidence(
+        target_edges,
+        target_edge_ids,
+        edge_face_patches,
+        surface_face_rows,
+        cell_rows,
+        reference_vertices,
+        local_edges,
+    )
+
+
+def _cad_trim_parameters(
+    edge_range: tuple[float, float],
+    query_range: tuple[float, ...],
+    sense: int,
+    cell_vertices: tuple[int, ...],
+    local_pair: tuple[int, ...],
+    segment_row: int,
+    vertex_parameter_on_segment: Callable[[int, int], Fraction],
+    /,
+) -> tuple[Fraction, ...]:
+    first_target, last_target = local_pair
+    edge_range_low = min(edge_range)
+    edge_range_high = max(edge_range)
+    edge_width = Fraction.from_float(edge_range_high) - Fraction.from_float(
+        edge_range_low
+    )
+    if edge_width <= 0:
+        raise ValueError("CAD source curve has a degenerate edge parameter range.")
+    query_first = Fraction.from_float(query_range[0])
+    query_last = Fraction.from_float(query_range[1])
+
+    def chart_parameter(native_parameter: Fraction, /) -> Fraction:
+        fraction = (native_parameter - Fraction.from_float(edge_range_low)) / edge_width
+        if sense < 0:
+            fraction = 1 - fraction
+        return query_first + fraction * (query_last - query_first)
+
+    edge_parameters = tuple(
+        chart_parameter(value)
+        for value in (
+            vertex_parameter_on_segment(cell_vertices[first_target], segment_row),
+            vertex_parameter_on_segment(cell_vertices[last_target], segment_row),
+        )
+    )
+    if any(not min(edge_range) <= value <= max(edge_range) for value in edge_parameters):
+        raise ValueError(
+            "CAD curve witness parameters leave the authored BRep edge interval."
+        )
+    return edge_parameters
+
+
+def _bind_trim_feature_query(
+    source: NativeCadVolumeSource, feature: ProtectedFeature, /
+) -> tuple[ParametricCurveBoundarySource, dict[str, tuple[int, int, PatchCurveUse, int]]]:
+    from ._native_surface import _domain_curve_source_query
+
+    domain = source.domain
+    identifiers = np.asarray(feature.scope.entity_ids, dtype=np.int64)
+    if (
+        feature.scope.entity_dimension != 1
+        or identifiers.ndim != 1
+        or identifiers.size == 0
+    ):
+        raise ValueError("CAD curve features must name authored source-edge scopes.")
+    query = _domain_curve_source_query(domain, identifiers)
+    domain.validate_curve_boundary_query(query, identifiers)
+    from ...geometry._curve_boundary import ParametricCurveBoundarySource
+
+    if not isinstance(query, ParametricCurveBoundarySource):
+        raise TypeError(
+            "CAD curve feature preparation requires ParametricCurveBoundarySource."
+        )
+
+    scope_id_by_key = {
+        domain.source_entity_key_for_scope(1, int(scope_id)): int(scope_id)
+        for scope_id in domain.scope_entity_ids(1).tolist()
+    }
+    chart_rows: dict[str, tuple[int, int, PatchCurveUse, int]] = {}
+    query_rows = {chart_id: row for row, chart_id in enumerate(query.chart_ids)}
+    for chart_id, (entity_id, occurrence) in zip(
+        query.chart_ids,
+        zip(query.curve_entity_ids, query.occurrence_paths, strict=True),
+        strict=True,
+    ):
+        numeric_id = scope_id_by_key[(entity_id, occurrence)]
+        uses = tuple(
+            value
+            for value in domain.source_curve_chart_uses(numeric_id)
+            if value[0] == chart_id
+        )
+        if len(uses) != 1:
+            raise ValueError("CAD curve query chart has no unique authored trim use.")
+        _, patch_row, _, _, use = uses[0]
+        chart_rows[chart_id] = (patch_row, use.curve, use, query_rows[chart_id])
+    if set(chart_rows) != set(query.chart_ids):
+        raise ValueError("CAD curve query omitted an authored trim-use chart.")
+    return query, chart_rows
+
+
+def _cad_edge_parameter_access(
+    domain: MeshingDomain, /
+) -> tuple[int, Callable[[int, tuple[str, ...]], tuple[float, float]]]:
+    authority = domain.brep_authority
+    if authority is None:
+        raise ValueError("CAD curve witnesses require the authoritative BRep source.")
+    brep = authority.geometry if isinstance(authority, BRepModel) else authority
+    edge_vertices = tuple(
+        tuple(int(value) for value in pair) for pair in brep.edge_vertices
+    )
+
+    def edge_parameter_range(
+        edge_index: int, occurrence_path: tuple[str, ...], /
+    ) -> tuple[float, float]:
+        if isinstance(authority, BRepModel):
+            bounds = authority.source_curve_parameter_domain(
+                edge_index, occurrence_path=occurrence_path
+            )
+        elif isinstance(authority, BRepGeometry):
+            if occurrence_path:
+                raise ValueError(
+                    "Placed BRep curve intervals require their BRepModel owner."
+                )
+            bounds = authority.source_curve_parameter_domain(edge_index)
+        else:
+            raise TypeError(
+                "MeshingDomain.brep_authority has no exact BRep curve interval."
+            )
+        first, last = bounds
+        return float(first), float(last)
+
+    return len(edge_vertices), edge_parameter_range
+
+
+def _cad_vertex_curve_parameter(
+    intervals: _CadCurveIntervals,
+    segments: _AuthoredCadCurveSegments,
+    input_vertices: np.ndarray,
+    strata: np.ndarray,
+    entities: np.ndarray,
+    parameters: np.ndarray,
+    /,
+) -> Callable[[int, int], Fraction]:
+    def vertex_parameter_on_segment(vertex_row: int, segment_row: int, /) -> Fraction:
+        first_parameter, last_parameter = intervals.segment_parameters[segment_row]
+        input_vertex = int(input_vertices[vertex_row])
+        endpoints = tuple(int(value) for value in segments.segment_vertices[segment_row])
+        if input_vertex >= 0:
+            if input_vertex == endpoints[0]:
+                return first_parameter
+            if input_vertex == endpoints[1]:
+                return last_parameter
+            raise ValueError("CAD target edge vertex is not a source segment endpoint.")
+        if int(strata[vertex_row]) != 1:
+            raise ValueError("CAD target curve vertex lacks source-edge ancestry.")
+        source_segment_row = int(entities[vertex_row])
+        if source_segment_row != int(segments.segment_source_rows[segment_row]):
+            raise ValueError("CAD generated curve vertex changed its source segment.")
+        value = float(parameters[vertex_row, 0])
+        if not np.isfinite(value) or not 0.0 <= value <= 1.0:
+            raise ValueError(
+                "CAD generated curve vertex lies outside its source segment."
+            )
+        fraction = Fraction.from_float(value)
+        return first_parameter + fraction * (last_parameter - first_parameter)
+
+    return vertex_parameter_on_segment
+
+
+def _cad_curve_feature_witness(
+    source: NativeCadVolumeSource,
+    construction: VolumeConstruction,
+    geometry: CellGeometrySpec,
+    feature: ProtectedFeature,
+    surface_witness: SourceBoundaryChartWitness,
+    /,
+) -> tuple[SourceBoundaryQuery, SourceBoundaryChartWitness]:
+    domain = source.domain
+    query, chart_rows = _bind_trim_feature_query(source, feature)
+
+    complex_ = source.plc_source.complex
+    segments = _authored_curve_segments(source, construction, complex_)
+    input_vertices = np.asarray(construction.input_vertices, dtype=np.int64)
+    strata = np.asarray(construction.witness_strata, dtype=np.int64)
+    entities = np.asarray(construction.witness_entities, dtype=np.int64)
+    parameters = np.asarray(construction.witness_parameters, dtype=np.float64)
+    if (
+        segments.segment_vertices.ndim != 2
+        or segments.segment_vertices.shape[1] != 2
+        or segments.segment_curve_rows.shape != (segments.segment_vertices.shape[0],)
+        or segments.segment_brep_edge_rows.shape != segments.segment_curve_rows.shape
+        or input_vertices.shape != (construction.mesh.coordinates.shape[0],)
+        or strata.shape != input_vertices.shape
+        or entities.shape != input_vertices.shape
+        or parameters.shape != (input_vertices.size, 2)
+    ):
+        raise ValueError("CAD curve witness ancestry arrays are misaligned.")
+    edge_count, edge_parameter_range = _cad_edge_parameter_access(domain)
+
+    query_key_rows = {
+        (entity_id, path): row
+        for row, (entity_id, path) in enumerate(
+            zip(query.curve_entity_ids, query.occurrence_paths, strict=True)
+        )
+    }
+    intervals = _bind_cad_curve_intervals(
+        domain,
+        complex_,
+        segments,
+        edge_count,
+        query_key_rows,
+        input_vertices,
+        strata,
+        entities,
+    )
+
+    vertex_parameter_on_segment = _cad_vertex_curve_parameter(
+        intervals, segments, input_vertices, strata, entities, parameters
+    )
+
+    mesh = construction.mesh
+    edge_incidence = _bind_cad_edge_incidence(mesh, construction, surface_witness)
     source_chart_ids = []
     source_entity_ids = []
     occurrences = []
@@ -3017,29 +3566,34 @@ def _cad_curve_feature_witness(
             raise ValueError(
                 "CAD p-curve and BRep edge parameter intervals lack a shared exact scale."
             )
-        if curve_row not in segment_rows_by_curve:
+        if curve_row not in intervals.segment_rows_by_curve:
             raise ValueError(
                 "CAD curve feature has no retained source PLC segment chain."
             )
         entity_id = query.curve_entity_ids[query_row]
         occurrence = query.occurrence_paths[query_row]
-        for target_edge_row, target_pair in enumerate(target_edges.tolist()):
+        for target_edge_row, target_pair in enumerate(
+            edge_incidence.target_edges.tolist()
+        ):
             first_vertex, second_vertex = (int(value) for value in target_pair)
             candidates = (
-                vertex_segment_rows[first_vertex] & vertex_segment_rows[second_vertex]
+                intervals.vertex_segment_rows[first_vertex]
+                & intervals.vertex_segment_rows[second_vertex]
             )
             candidates = {
                 segment_row
                 for segment_row in candidates
-                if segment_row in segment_parameters
-                and int(segment_curves[segment_row]) == curve_row
+                if segment_row in intervals.segment_parameters
+                and int(segments.segment_curve_rows[segment_row]) == curve_row
             }
             if not candidates:
                 continue
             edge_key = tuple(sorted((first_vertex, second_vertex)))
             adjacent = tuple(
                 face_id
-                for face_id, face_patch in edge_face_patches.get(edge_key, ())
+                for face_id, face_patch in edge_incidence.edge_face_patches.get(
+                    edge_key, ()
+                )
                 if face_patch == patch_row
             )
             if not adjacent:
@@ -3051,9 +3605,9 @@ def _cad_curve_feature_witness(
             segment_row = next(iter(candidates))
             face_id = min(adjacent)
             try:
-                face_witness_row = surface_face_rows[face_id]
+                face_witness_row = edge_incidence.surface_face_rows[face_id]
                 parent_id = int(surface_witness.cell_global_ids[face_witness_row])
-                parent_row = cell_rows[parent_id]
+                parent_row = edge_incidence.cell_rows[parent_id]
             except KeyError as error:
                 raise ValueError(
                     "CAD curve edge lacks a selected material-side volume cell."
@@ -3064,7 +3618,7 @@ def _cad_curve_feature_witness(
             )
             local_matches = tuple(
                 (local_edge, pair)
-                for local_edge, pair in enumerate(local_edges)
+                for local_edge, pair in enumerate(edge_incidence.local_edges)
                 if tuple(sorted((cell_vertices[pair[0]], cell_vertices[pair[1]])))
                 == edge_key
             )
@@ -3073,41 +3627,15 @@ def _cad_curve_feature_witness(
                     "CAD target curve edge has no unique local tetrahedron edge."
                 )
             local_edge, local_pair = local_matches[0]
-            first_target, last_target = local_pair
-            edge_range_low = min(edge_range)
-            edge_range_high = max(edge_range)
-            edge_width = Fraction.from_float(edge_range_high) - Fraction.from_float(
-                edge_range_low
+            edge_parameters = _cad_trim_parameters(
+                edge_range,
+                query_range,
+                use.sense,
+                cell_vertices,
+                local_pair,
+                segment_row,
+                vertex_parameter_on_segment,
             )
-            if edge_width <= 0:
-                raise ValueError(
-                    "CAD source curve has a degenerate edge parameter range."
-                )
-            query_first = Fraction.from_float(query_range[0])
-            query_last = Fraction.from_float(query_range[1])
-
-            def chart_parameter(native_parameter: Fraction, /) -> Fraction:
-                fraction = (
-                    native_parameter - Fraction.from_float(edge_range_low)
-                ) / edge_width
-                if use.sense < 0:
-                    fraction = 1 - fraction
-                return query_first + fraction * (query_last - query_first)
-
-            edge_parameters = tuple(
-                chart_parameter(value)
-                for value in (
-                    vertex_parameter_on_segment(cell_vertices[first_target], segment_row),
-                    vertex_parameter_on_segment(cell_vertices[last_target], segment_row),
-                )
-            )
-            if any(
-                not min(edge_range) <= value <= max(edge_range)
-                for value in edge_parameters
-            ):
-                raise ValueError(
-                    "CAD curve witness parameters leave the authored BRep edge interval."
-                )
             source_chart_ids.append(chart_id)
             source_entity_ids.append(entity_id)
             occurrences.append(tuple(occurrence))
@@ -3115,7 +3643,7 @@ def _cad_curve_feature_witness(
             source_parameter_rational_rows.append(
                 tuple((value,) for value in edge_parameters)
             )
-            target_reference_row = reference_vertices[
+            target_reference_row = edge_incidence.reference_vertices[
                 np.asarray(local_pair, dtype=np.int64)
             ]
             target_references.append(target_reference_row)
@@ -3125,7 +3653,7 @@ def _cad_curve_feature_witness(
                     for point in target_reference_row
                 )
             )
-            target_entity_ids.append(int(target_edge_ids[target_edge_row]))
+            target_entity_ids.append(int(edge_incidence.target_edge_ids[target_edge_row]))
             target_cell_ids.append(parent_id)
             local_edge_indices.append(local_edge)
             orientations.append(1 if edge_parameters[1] > edge_parameters[0] else -1)

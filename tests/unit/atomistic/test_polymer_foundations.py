@@ -86,7 +86,7 @@ def _polymer_runtime() -> Any:
     return dynamics, thermodynamic, layout, profile
 
 
-def test_polymer_foundations_scenario_1() -> None:
+def test_shifted_lennard_jones_is_continuous_wca_parameterization() -> None:
     cutoff = 2.0 ** (1.0 / 6.0)
     dynamics, thermodynamic, _, _ = _polymer_runtime()
     positions = jnp.asarray(
@@ -128,6 +128,9 @@ def test_polymer_foundations_scenario_1() -> None:
             switch_distance=1.0,
             shift_energy_at_cutoff=True,
         )
+
+
+def test_polymer_observables_retain_normalization_and_contour_semantics() -> None:
     _, _, layout, _ = _polymer_runtime()
     positions = jnp.asarray(
         [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]]]

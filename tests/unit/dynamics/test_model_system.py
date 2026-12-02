@@ -113,7 +113,7 @@ def _fitted_state_model(layout: Any, target_port: Any) -> Any:
     ).model
 
 
-def test_model_system_scenario_1() -> None:
+def test_fitted_model_binds_to_continuous_system_through_explicit_ports() -> None:
     layout = phx.dynamics.StateLayout((2,))
     point = layout.value_port(role="point")
     tangent = layout.value_port(role="tangent")
@@ -139,6 +139,9 @@ def test_model_system_scenario_1() -> None:
     assert not evidence.dimensions_verified
     assert ("input", point.port_id, "dimensions") in evidence.unverified
     assert ("output", tangent.port_id, "dimensions") in evidence.unverified
+
+
+def test_fitted_model_binding_rejects_a_mismatched_owner_port() -> None:
     layout = phx.dynamics.StateLayout((2,))
     point = layout.value_port(role="point")
     tangent = layout.value_port(role="tangent")
@@ -171,6 +174,9 @@ def test_model_system_scenario_1() -> None:
         system(phx.dynamics.DiscreteStepContext(0.0, 0.1, 0), state),
         next_state_model(state),
     )
+
+
+def test_discrete_interval_ports_bind_only_in_owner_order() -> None:
     layout = phx.dynamics.StateLayout((2,))
     point = layout.value_port(role="point")
     source = _step_time_port("source-time")
@@ -205,6 +211,9 @@ def test_model_system_scenario_1() -> None:
             input_mode="interval",
             port_mapping=_identity_mapping((point, target, source), (point,)),
         )
+
+
+def test_discrete_model_system_binds_complete_autonomous_next_state() -> None:
     model = _ScaledField(0.5)
     system = phx.dynamics.discrete_model_system(
         model,
@@ -219,6 +228,9 @@ def test_model_system_scenario_1() -> None:
     assert system.step_size == 0.25
     assert jnp.array_equal(system(context, state), model(state))
     assert jnp.array_equal(jax.jit(system)(context, state), model(state))
+
+
+def test_discrete_model_system_uses_structured_interval_control() -> None:
     model = _ControlledStep(2.0)
     system = phx.dynamics.discrete_model_system(
         model,
@@ -235,6 +247,9 @@ def test_model_system_scenario_1() -> None:
         system(context, state, inputs=control),
         model((state, control)),
     )
+
+
+def test_discrete_model_system_rejects_axis_models_and_invalid_step_contracts() -> None:
     layout = phx.dynamics.StateLayout((2,))
 
     with pytest.raises(ValueError, match="pointwise"):
@@ -251,6 +266,9 @@ def test_model_system_scenario_1() -> None:
             system_id="invalid-step",
             step_size=0.0,
         )
+
+
+def test_portless_model_takes_no_port_mapping() -> None:
     layout = phx.dynamics.StateLayout((2,))
     point = layout.value_port(role="point")
     tangent = layout.value_port(role="tangent")
@@ -270,7 +288,7 @@ def test_model_system_scenario_1() -> None:
         )
 
 
-def test_model_system_scenario_2() -> None:
+def test_continuous_model_system_preserves_trainable_model_leaves() -> None:
     system = phx.dynamics.continuous_model_system(
         _ScaledField(2.0),
         state_layout=phx.dynamics.StateLayout((2,)),
@@ -282,6 +300,9 @@ def test_model_system_scenario_2() -> None:
     assert jnp.array_equal(jax.jit(system)(0.5, state), 2.0 * state)
     gradient = eqx.filter_grad(lambda candidate: jnp.sum(candidate(0.5, state)))(system)
     assert jnp.allclose(gradient.vector_field.model.scale, -2.0)
+
+
+def test_controlled_port_hamiltonian_binds_to_continuous_system() -> None:
     model = phx.nn.models.PortHamiltonianVectorField(
         state_size=2,
         control_size=1,
@@ -304,6 +325,9 @@ def test_model_system_scenario_2() -> None:
         atol=1e-12,
         rtol=1e-12,
     )
+
+
+def test_controlled_model_system_rejects_flat_input_binding() -> None:
     model = phx.nn.models.MLP(
         in_size=3,
         out_size=2,

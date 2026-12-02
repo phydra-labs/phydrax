@@ -1073,8 +1073,8 @@ class _RandomizedPointCallable(StrictModule):
             stochastic_trace_samples,
         )
 
-        assert node.coordinate is not None
-        coordinate_position = self.labels.index(node.coordinate)
+        coordinate_name = node._require_operand(node.coordinate, "coordinate")
+        coordinate_position = self.labels.index(coordinate_name)
         state = jnp.asarray(args[coordinate_position])
         coordinates = _coordinate_functions(
             next(iter(self.fields.values())).domain, self.problem
@@ -1093,9 +1093,9 @@ class _RandomizedPointCallable(StrictModule):
             )
         operand_positions = {label: index for index, label in enumerate(self.labels)}
         local_args = [args[operand_positions[label]] for label in operand.deps]
-        if node.coordinate not in operand.deps:
+        if coordinate_name not in operand.deps:
             return jnp.zeros((self.plan.num_realizations,))
-        local_position = operand.deps.index(node.coordinate)
+        local_position = operand.deps.index(coordinate_name)
         node_key = self._node_key(key, path)
 
         def evaluate(local_state: Array) -> Array:
@@ -1185,8 +1185,8 @@ class _RandomizedPointCallable(StrictModule):
         if node.op == "negate":
             return -values[0], True
         if node.op == "component":
-            assert node.axis is not None
-            return values[0][..., node.axis], True
+            component_axis = node._require_operand(node.axis, "axis")
+            return values[0][..., component_axis], True
         if node.op == "dot":
             left, right = values
             return jnp.sum(left * right, axis=-1), True

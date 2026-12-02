@@ -164,7 +164,7 @@ def _runtime(controlled: Any, *, temperature: Any = 1.0) -> Any:
     return dynamics, PreparedThermodynamicStateTable(dynamics, plans)
 
 
-def test_controlled_free_energy_scenario_1() -> None:
+def test_controlled_alchemical_energy_and_control_gradient_match_oracles() -> None:
     controlled = _controlled()
     positions = jnp.asarray([[0.0, 0.0, 0.0], [1.1, 0.0, 0.0], [2.2, 0.2, 0.0]])
     relation = bundle_state(controlled, positions)
@@ -194,6 +194,9 @@ def test_controlled_free_energy_scenario_1() -> None:
         rtol=5.0e-5,
         atol=5.0e-6,
     )
+
+
+def test_controlled_periodic_energy_reports_stress_and_force_components() -> None:
     units = AtomisticUnitSystem.reduced()
     cell = PeriodicCell(jnp.eye(3) * 10.0, periodic_axes=(True, True, True))
     system = AtomisticSystemPlan(
@@ -243,6 +246,9 @@ def test_controlled_free_energy_scenario_1() -> None:
     assert result.control_derivatives.shape == (1,)
     assert bool(jnp.all(jnp.isfinite(result.stress)))
     assert bool(result.successful)
+
+
+def test_decoupled_alchemical_state_retains_finite_forces_and_admission() -> None:
     controlled = _controlled()
     positions = jnp.asarray([[0.0, 0.0, 0.0], [1.1, 0.0, 0.0], [0.0, 0.0, 0.0]])
     relation = bundle_state(controlled, positions)
@@ -282,6 +288,11 @@ def test_controlled_free_energy_scenario_1() -> None:
             negative_beta,
             state_indices=[0],
         )
+
+
+def test_alchemical_control_plan_rejects_undeclared_charge_mass_and_geometry_changes() -> (
+    None
+):
     force_field = _force_field()
     schedule = AlchemicalControlSchedulePlan(
         ("on", "off"),
@@ -365,7 +376,7 @@ def test_controlled_free_energy_scenario_1() -> None:
         ControlledHamiltonianPlan(force_field, schedule, partition).prepare()
 
 
-def test_controlled_free_energy_scenario_2() -> None:
+def test_standard_state_energy_matches_zero_and_reference_derivatives() -> None:
     units = AtomisticUnitSystem.reduced()
     system = AtomisticSystemPlan(
         # ty: ignore[invalid-argument-type]
@@ -408,6 +419,9 @@ def test_controlled_free_energy_scenario_2() -> None:
     np.testing.assert_allclose(evaluation.forces, 0.0, atol=0.0)
     assert bool(jnp.all(jnp.isfinite(evaluation.dU_dcontrols)))
     assert bool(evaluation.successful)
+
+
+def test_solvation_free_energy_reports_independent_correction_variance() -> None:
     controlled = _controlled()
     _, thermodynamic = _runtime(controlled)
     vacuum_plan = _leg(controlled, thermodynamic, "vacuum")
@@ -444,6 +458,9 @@ def test_controlled_free_energy_scenario_2() -> None:
         NeutralAbsoluteSolvationPlan(
             vacuum_plan, hot_solvent_plan, corrections=(correction_plan,)
         ).evaluate(vacuum, hot_solvent, (correction,), covariance)
+
+
+def test_mapped_relative_binding_applies_restraint_and_mapping_correction() -> None:
     controlled = _controlled()
     _, thermodynamic = _runtime(controlled)
     solvent_plan = _leg(controlled, thermodynamic, "solvent")

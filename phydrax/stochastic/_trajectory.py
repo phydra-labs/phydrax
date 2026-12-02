@@ -233,6 +233,112 @@ class _TrajectoryRecord:
         )
 
 
+def _prepare_trajectory_geometry(
+    times: ArrayLike,
+    states: ArrayLike,
+    valid: ArrayLike | None,
+    case_axes: Sequence[str],
+    case_shape: Sequence[int],
+    realization_axes: Sequence[str],
+    realization_shape: Sequence[int] | None,
+    time_axis: str,
+    state_axes: Sequence[str],
+    /,
+) -> tuple[
+    Array,
+    Array,
+    Array,
+    tuple[str, ...],
+    tuple[int, ...],
+    tuple[str, ...],
+    tuple[int, ...],
+    str,
+    tuple[str, ...],
+    tuple[int, ...],
+]:
+    cases = tuple(case_shape)
+    if any(size <= 0 for size in cases):
+        raise ValueError("case_shape dimensions must be positive.")
+    case_names = _names(case_axes, owner="case_axes")
+    if len(case_names) != len(cases):
+        raise ValueError("case_axes and case_shape must have equal rank.")
+
+    state_names = _names(state_axes, owner="state_axes")
+    if not state_names:
+        raise ValueError("state_axes must contain at least one axis.")
+    array = jnp.asarray(states)
+    fixed_rank = len(cases) + 1 + len(state_names)
+    if realization_shape is None:
+        realization_rank = array.ndim - fixed_rank
+        if realization_rank < 0:
+            raise ValueError("states has insufficient rank for its declared axes.")
+        inferred_realizations = tuple(
+            array.shape[len(cases) : len(cases) + realization_rank]
+        )
+    else:
+        inferred_realizations = tuple(realization_shape)
+    if any(size <= 0 for size in inferred_realizations):
+        raise ValueError("realization_shape dimensions must be positive.")
+    realization_names = _names(realization_axes, owner="realization_axes")
+    if len(realization_names) != len(inferred_realizations):
+        raise ValueError("realization_axes and realization_shape must have equal rank.")
+    if set(case_names) & set(realization_names):
+        raise ValueError("Case and realization axis names must be disjoint.")
+    time_name = str(time_axis)
+    if not time_name or time_name in set(case_names + realization_names + state_names):
+        raise ValueError("time_axis must be non-empty and unique among all axes.")
+    if set(state_names) & set(case_names + realization_names):
+        raise ValueError("State axis names must be disjoint from leading axes.")
+
+    leading = cases + inferred_realizations
+    prefix_rank = len(leading)
+    if array.ndim != prefix_rank + 1 + len(state_names):
+        raise ValueError(
+            f"states must have rank case + realization + time + state; got shape {array.shape}."
+        )
+    if tuple(array.shape[:prefix_rank]) != leading:
+        raise ValueError(
+            f"states must begin with leading shape {leading}; got {array.shape}."
+        )
+    num_times = array.shape[prefix_rank]
+    if num_times <= 0:
+        raise ValueError("Trajectories require at least one saved time.")
+    state_shape = tuple(array.shape[prefix_rank + 1 :])
+    time_values = _broadcast_time_array(
+        times,
+        leading_shape=leading,
+        num_times=num_times,
+        name="times",
+    )
+    if bool(jnp.any(~jnp.isfinite(time_values))):
+        raise ValueError("Trajectory times must be finite.")
+    if num_times > 1 and bool(jnp.any(jnp.diff(time_values, axis=-1) <= 0.0)):
+        raise ValueError("Trajectory times must be strictly increasing.")
+    valid_values = (
+        jnp.all(jnp.isfinite(array), axis=tuple(range(prefix_rank + 1, array.ndim)))
+        & jnp.isfinite(time_values)
+        if valid is None
+        else _broadcast_time_array(
+            jnp.asarray(valid, dtype=jnp.bool_),
+            leading_shape=leading,
+            num_times=num_times,
+            name="valid",
+        )
+    )
+    return (
+        time_values,
+        array,
+        valid_values,
+        case_names,
+        cases,
+        realization_names,
+        inferred_realizations,
+        time_name,
+        state_names,
+        state_shape,
+    )
+
+
 class StochasticTrajectory(StrictModule):
     """Axis-explicit stochastic trajectories with replay and coupling provenance.
 
@@ -281,78 +387,27 @@ class StochasticTrajectory(StrictModule):
         approximation_id: str | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> None:
-        cases = tuple(case_shape)
-        if any(size <= 0 for size in cases):
-            raise ValueError("case_shape dimensions must be positive.")
-        case_names = _names(case_axes, owner="case_axes")
-        if len(case_names) != len(cases):
-            raise ValueError("case_axes and case_shape must have equal rank.")
-
-        state_names = _names(state_axes, owner="state_axes")
-        if not state_names:
-            raise ValueError("state_axes must contain at least one axis.")
-        array = jnp.asarray(states)
-        fixed_rank = len(cases) + 1 + len(state_names)
-        if realization_shape is None:
-            realization_rank = array.ndim - fixed_rank
-            if realization_rank < 0:
-                raise ValueError("states has insufficient rank for its declared axes.")
-            inferred_realizations = tuple(
-                array.shape[len(cases) : len(cases) + realization_rank]
-            )
-        else:
-            inferred_realizations = tuple(realization_shape)
-        if any(size <= 0 for size in inferred_realizations):
-            raise ValueError("realization_shape dimensions must be positive.")
-        realization_names = _names(realization_axes, owner="realization_axes")
-        if len(realization_names) != len(inferred_realizations):
-            raise ValueError(
-                "realization_axes and realization_shape must have equal rank."
-            )
-        if set(case_names) & set(realization_names):
-            raise ValueError("Case and realization axis names must be disjoint.")
-        time_name = str(time_axis)
-        if not time_name or time_name in set(
-            case_names + realization_names + state_names
-        ):
-            raise ValueError("time_axis must be non-empty and unique among all axes.")
-        if set(state_names) & set(case_names + realization_names):
-            raise ValueError("State axis names must be disjoint from leading axes.")
-
-        leading = cases + inferred_realizations
-        prefix_rank = len(leading)
-        if array.ndim != prefix_rank + 1 + len(state_names):
-            raise ValueError(
-                f"states must have rank case + realization + time + state; got shape {array.shape}."
-            )
-        if tuple(array.shape[:prefix_rank]) != leading:
-            raise ValueError(
-                f"states must begin with leading shape {leading}; got {array.shape}."
-            )
-        num_times = array.shape[prefix_rank]
-        if num_times <= 0:
-            raise ValueError("Trajectories require at least one saved time.")
-        state_shape = tuple(array.shape[prefix_rank + 1 :])
-        time_values = _broadcast_time_array(
+        (
+            time_values,
+            array,
+            valid_values,
+            case_names,
+            cases,
+            realization_names,
+            inferred_realizations,
+            time_name,
+            state_names,
+            state_shape,
+        ) = _prepare_trajectory_geometry(
             times,
-            leading_shape=leading,
-            num_times=num_times,
-            name="times",
-        )
-        if bool(jnp.any(~jnp.isfinite(time_values))):
-            raise ValueError("Trajectory times must be finite.")
-        if num_times > 1 and bool(jnp.any(jnp.diff(time_values, axis=-1) <= 0.0)):
-            raise ValueError("Trajectory times must be strictly increasing.")
-        valid_values = (
-            jnp.all(jnp.isfinite(array), axis=tuple(range(prefix_rank + 1, array.ndim)))
-            & jnp.isfinite(time_values)
-            if valid is None
-            else _broadcast_time_array(
-                jnp.asarray(valid, dtype=jnp.bool_),
-                leading_shape=leading,
-                num_times=num_times,
-                name="valid",
-            )
+            states,
+            valid,
+            case_axes,
+            case_shape,
+            realization_axes,
+            realization_shape,
+            time_axis,
+            state_axes,
         )
 
         case_count = prod(cases) if cases else 1

@@ -28,7 +28,7 @@ def _mp_voigt(x: mp.mpf, sigma: mp.mpf, gamma: mp.mpf) -> mp.mpf:
     return mp.re(mp.exp(-(z**2)) * mp.erfc(-1j * z)) / (sigma * mp.sqrt(2 * mp.pi))
 
 
-def test_faddeeva_scenario_1() -> None:
+def test_faddeeva_values_match_scipy_and_mpmath() -> None:
     for dtype, rtol, atol in [
         (jnp.complex64, 8e-7, 2e-7),
         (jnp.complex128, 5e-13, 5e-14),
@@ -90,6 +90,9 @@ def test_faddeeva_scenario_1() -> None:
         np.testing.assert_allclose(
             np.asarray(second), expected_second, rtol=8e-13, atol=8e-14
         )
+
+
+def test_faddeeva_reflection_respects_analytic_symmetry() -> None:
     z = jnp.asarray([0.2 + 0.4j, 2.0 + 1.0j, -1.5 + 0.2j])
     reflected = phx.special.wofz(-z)
     expected_reflected = 2.0 * jnp.exp(-(z**2)) - phx.special.wofz(z)
@@ -105,6 +108,8 @@ def test_faddeeva_scenario_1() -> None:
         atol=6e-14,
     )
 
+
+def test_faddeeva_real_axis_and_dawson_match_analytic_identity() -> None:
     x = jnp.linspace(-5.0, 5.0, 101)
     real_axis = phx.special.wofz(x)
     np.testing.assert_allclose(

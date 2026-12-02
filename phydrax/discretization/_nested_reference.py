@@ -484,6 +484,104 @@ def _mesh_cell_kinds(mesh: CellMesh, /) -> dict[int, tuple[str, int, str]]:
     return result
 
 
+type _CoarsenedParentChart = tuple[str, int, str, int, str, tuple[Expression, ...]]
+
+
+def _index_fine_root_reference_maps(
+    mesh: CellMesh, fine_to_root_maps: Mapping[str, ReferenceCellMapWitnesses], /
+) -> dict[int, NestedCellReferenceMap]:
+    """Bind block-local root witnesses to unique fine cell identities."""
+    result: dict[int, NestedCellReferenceMap] = {}
+    for block in mesh.blocks:
+        witness = fine_to_root_maps[block.name]
+        validate_reference_cell_map_witnesses(witness)
+        local_target_ids = np.asarray(witness.target_cell_ids, dtype=np.int64)
+        if (
+            witness.target_cell_kind != block.cell_kind
+            or not np.array_equal(local_target_ids, np.arange(block.cell_count))
+            or np.asarray(witness.source_cell_ids).shape != (block.cell_count,)
+        ):
+            raise ValueError(
+                "Fine-to-root witness rows must align block-local fine cells."
+            )
+        global_ids = np.asarray(block.global_ids, dtype=np.int64)
+        for reference_map in nested_cell_reference_maps(witness):
+            fine_id = int(global_ids[reference_map.target_cell_id])
+            if fine_id in result:
+                raise ValueError("Fine-to-root maps assign a fine cell more than once.")
+            result[fine_id] = reference_map
+    return result
+
+
+def _coarsened_block_reference_maps(
+    mesh: CellMesh, parent_charts: Mapping[int, _CoarsenedParentChart], /
+) -> Mapping[str, ReferenceCellMapWitnesses]:
+    """Publish exact parent charts in the restored coarse block-local order."""
+    grouped: dict[str, list[tuple[int, int, str, tuple[Expression, ...]]]] = {}
+    root_kind_by_block: dict[str, str] = {}
+    for chart in parent_charts.values():
+        block_name, local_row, _, root_id, root_kind, arguments = chart
+        previous_kind = root_kind_by_block.setdefault(block_name, root_kind)
+        if previous_kind != root_kind:
+            raise ValueError(
+                f"Coarsened block {block_name} must be split by source root cell kind."
+            )
+        grouped.setdefault(block_name, []).append(
+            (local_row, root_id, root_kind, arguments)
+        )
+
+    result: dict[str, ReferenceCellMapWitnesses] = {}
+    for block_name, rows in grouped.items():
+        block = next(block for block in mesh.blocks if block.name == block_name)
+        rows.sort(key=lambda value: value[0])
+        target_ids = np.asarray([value[0] for value in rows], dtype=np.int64)
+        source_ids = np.asarray([value[1] for value in rows], dtype=np.int64)
+        target_corners = _fraction_corners(block.cell_kind)
+        chart_rows = tuple(value[3] for value in rows)
+        exact_cells = tuple(
+            tuple(
+                evaluate_reference_chart_arguments(block.cell_kind, cell_arguments, point)
+                for point in target_corners
+            )
+            for cell_arguments in chart_rows
+        )
+        if any(
+            not isinstance(value, Fraction)
+            for cell in exact_cells
+            for point in cell
+            for value in point
+        ):
+            raise ValueError("Coarsened root-chart corners must be exact rationals.")
+        exact_bank = tuple(
+            tuple(
+                tuple(value for value in point if isinstance(value, Fraction))
+                for point in cell
+            )
+            for cell in exact_cells
+        )
+        execution = np.asarray(
+            [
+                [[float(value) for value in point] for point in cell]
+                for cell in exact_bank
+            ],
+            dtype=np.float64,
+        )
+        for value in (execution, target_ids, source_ids):
+            value.setflags(write=False)
+        witness = ReferenceCellMapWitnesses(
+            target_ids,
+            source_ids,
+            block.cell_kind,
+            rows[0][2],
+            execution,
+            exact_bank,
+            freeze_reference_chart_arguments(chart_rows),
+        )
+        validate_reference_cell_map_witnesses(witness)
+        result[block_name] = witness
+    return MappingProxyType(result)
+
+
 def coarsen_reference_cell_maps(
     coarsening: NestedReferenceWitnesses,
     fine_to_root_maps: Mapping[str, ReferenceCellMapWitnesses],
@@ -518,30 +616,9 @@ def coarsen_reference_cell_maps(
 
     fine_kinds = _mesh_cell_kinds(fine_mesh)
     coarse_kinds = _mesh_cell_kinds(coarse_mesh)
-    fine_to_root: dict[int, NestedCellReferenceMap] = {}
-    for block in fine_mesh.blocks:
-        witness = fine_to_root_maps[block.name]
-        validate_reference_cell_map_witnesses(witness)
-        local_target_ids = np.asarray(witness.target_cell_ids, dtype=np.int64)
-        if (
-            witness.target_cell_kind != block.cell_kind
-            or not np.array_equal(local_target_ids, np.arange(block.cell_count))
-            or np.asarray(witness.source_cell_ids).shape != (block.cell_count,)
-        ):
-            raise ValueError(
-                "Fine-to-root witness rows must align block-local fine cells."
-            )
-        global_ids = np.asarray(block.global_ids, dtype=np.int64)
-        for reference_map in nested_cell_reference_maps(witness):
-            fine_id = int(global_ids[reference_map.target_cell_id])
-            if fine_id in fine_to_root:
-                raise ValueError("Fine-to-root maps assign a fine cell more than once.")
-            fine_to_root[fine_id] = reference_map
+    fine_to_root = _index_fine_root_reference_maps(fine_mesh, fine_to_root_maps)
 
-    parent_charts: dict[
-        int,
-        tuple[str, int, str, int, str, tuple[Expression, ...]],
-    ] = {}
+    parent_charts: dict[int, _CoarsenedParentChart] = {}
     identity = tuple(
         tuple(Fraction(int(row == column)) for column in range(dimension))
         for row in range(dimension)
@@ -627,69 +704,7 @@ def coarsen_reference_cell_maps(
                 f"Coarsened cell {parent_id} spans multiple root cells or exact root charts."
             )
 
-    grouped: dict[str, list[tuple[int, int, str, tuple[Expression, ...]]]] = {}
-    root_kind_by_block: dict[str, str] = {}
-    for chart in parent_charts.values():
-        block_name, local_row, target_kind, root_id, root_kind, arguments = chart
-        previous_kind = root_kind_by_block.setdefault(block_name, root_kind)
-        if previous_kind != root_kind:
-            raise ValueError(
-                f"Coarsened block {block_name} must be split by source root cell kind."
-            )
-        grouped.setdefault(block_name, []).append(
-            (local_row, root_id, root_kind, arguments)
-        )
-
-    result: dict[str, ReferenceCellMapWitnesses] = {}
-    for block_name, rows in grouped.items():
-        block = next(block for block in coarse_mesh.blocks if block.name == block_name)
-        rows.sort(key=lambda value: value[0])
-        target_ids = np.asarray([value[0] for value in rows], dtype=np.int64)
-        source_ids = np.asarray([value[1] for value in rows], dtype=np.int64)
-        target_corners = _fraction_corners(block.cell_kind)
-        chart_rows = tuple(value[3] for value in rows)
-        exact_cells = tuple(
-            tuple(
-                evaluate_reference_chart_arguments(block.cell_kind, cell_arguments, point)
-                for point in target_corners
-            )
-            for cell_arguments in chart_rows
-        )
-        if any(
-            not isinstance(value, Fraction)
-            for cell in exact_cells
-            for point in cell
-            for value in point
-        ):
-            raise ValueError("Coarsened root-chart corners must be exact rationals.")
-        exact_bank = tuple(
-            tuple(
-                tuple(value for value in point if isinstance(value, Fraction))
-                for point in cell
-            )
-            for cell in exact_cells
-        )
-        execution = np.asarray(
-            [
-                [[float(value) for value in point] for point in cell]
-                for cell in exact_bank
-            ],
-            dtype=np.float64,
-        )
-        for value in (execution, target_ids, source_ids):
-            value.setflags(write=False)
-        witness = ReferenceCellMapWitnesses(
-            target_ids,
-            source_ids,
-            block.cell_kind,
-            rows[0][2],
-            execution,
-            exact_bank,
-            freeze_reference_chart_arguments(chart_rows),
-        )
-        validate_reference_cell_map_witnesses(witness)
-        result[block_name] = witness
-    return MappingProxyType(result)
+    return _coarsened_block_reference_maps(coarse_mesh, parent_charts)
 
 
 @dataclass(frozen=True, slots=True)

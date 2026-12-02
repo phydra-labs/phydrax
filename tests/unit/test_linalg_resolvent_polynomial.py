@@ -7,7 +7,7 @@ import pytest
 import phydrax as phx
 
 
-def test_linalg_resolvent_polynomial_scenario_1() -> None:
+def test_resolvent_scan_matches_normal_distance_and_marks_singular_shift() -> None:
     operator = phx.linalg.DenseLinearOperator(jnp.diag(jnp.asarray([1.0, 3.0])))
     result = phx.linalg.eigen.resolvent_scan(
         phx.linalg.eigen.ResolventScanProblem(
@@ -21,6 +21,9 @@ def test_linalg_resolvent_polynomial_scenario_1() -> None:
     assert jnp.isinf(result.resolvent_norms[2])
     assert bool(result.diagnostics.singular_mask[2])
     assert bool(result.successful)
+
+
+def test_nonnormal_resolvent_exceeds_inverse_eigenvalue_distance() -> None:
     operator = phx.linalg.DenseLinearOperator(jnp.asarray([[0.0, 20.0], [0.0, 0.0]]))
     result = phx.linalg.eigen.resolvent_scan(
         phx.linalg.eigen.ResolventScanProblem(operator, jnp.asarray([1.0 + 0.0j]))
@@ -33,6 +36,9 @@ def test_linalg_resolvent_polynomial_scenario_1() -> None:
         phx.linalg.eigen.SchurSolveStatus.SUCCESS
     )
     assert result.resolvent_norms[0] > 10.0
+
+
+def test_quadratic_eigenproblem_returns_original_residual_certificates() -> None:
     constant = phx.linalg.DenseLinearOperator(jnp.asarray([[-1.0]]))
     linear = phx.linalg.DenseLinearOperator(jnp.asarray([[0.0]]))
     quadratic = phx.linalg.DenseLinearOperator(jnp.asarray([[1.0]]))
@@ -46,7 +52,7 @@ def test_linalg_resolvent_polynomial_scenario_1() -> None:
     assert bool(result.successful)
 
 
-def test_linalg_resolvent_polynomial_scenario_2() -> None:
+def test_singular_leading_polynomial_reports_infinite_mode() -> None:
     constant = phx.linalg.DenseLinearOperator(jnp.asarray([[-2.0]]))
     linear = phx.linalg.DenseLinearOperator(jnp.asarray([[1.0]]))
     quadratic = phx.linalg.DenseLinearOperator(jnp.asarray([[0.0]]))
@@ -67,6 +73,9 @@ def test_linalg_resolvent_polynomial_scenario_2() -> None:
         atol=1e-12,
     )
     assert result.diagnostics.right_extraction_norms[infinite_index] > 0.0
+
+
+def test_generalized_pencil_pseudospectrum_is_projective_and_handles_infinity() -> None:
     operator = phx.linalg.DenseLinearOperator(
         jnp.diag(jnp.asarray([2.0, 5.0], dtype=jnp.complex128))
     )
@@ -91,6 +100,9 @@ def test_linalg_resolvent_polynomial_scenario_2() -> None:
     )
     assert bool(result.successful)
     assert result.diagnostics.decomposition_count == 1
+
+
+def test_pencil_pseudospectrum_frozen_direction_and_invalid_norm_fail_closed() -> None:
     operator = phx.linalg.DenseLinearOperator(jnp.asarray([[2.0 + 0.0j]]))
     problem = phx.linalg.eigen.GeneralEigenproblem(operator)
     frozen = phx.linalg.eigen.PencilPseudospectrumProblem(

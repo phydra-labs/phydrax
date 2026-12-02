@@ -773,6 +773,131 @@ def _deformation_identity(
     )
 
 
+def _prepare_surface_material_occurrences(
+    source_bank: _WitnessBank,
+    target_bank: _WitnessBank,
+    source_witness: SurfaceChartWitness,
+    target_witness: SurfaceChartWitness,
+    root_witness: SurfaceChartWitness,
+    domain: MeshingDomain,
+    source_maps: tuple[tuple[algebra.Expression, ...], ...],
+    target_maps: tuple[tuple[algebra.Expression, ...], ...],
+    source_fidelity_bounds: np.ndarray,
+    displacement_limit: float,
+    /,
+) -> tuple[
+    tuple[PreparedSurfaceChartOccurrence, ...], np.ndarray, np.ndarray, np.ndarray, float
+]:
+    polynomial_chord_bounds = _polynomial_chord_bounds(source_maps)
+    continuous_chord_bounds = np.empty_like(polynomial_chord_bounds)
+    corner_bounds = source_fidelity_bounds.copy()
+    source_occurrences: list[PreparedSurfaceChartOccurrence] = []
+    source_patches = tuple(sorted(source_bank.physical_rows_by_patch))
+    if source_patches != tuple(sorted(target_bank.physical_rows_by_patch)):
+        raise ValueError("Surface chart endpoints cover different source patches.")
+    maximum_bound = 0.0
+    source_cursor = 0
+    for patch in source_patches:
+        source_rows = source_bank.physical_rows_by_patch[patch]
+        target_rows = target_bank.physical_rows_by_patch[patch]
+        source_charts = tuple(source_bank.charts_by_physical[row] for row in source_rows)
+        target_charts = tuple(target_bank.charts_by_physical[row] for row in target_rows)
+        source_ids = source_bank.physical_ids[list(source_rows)]
+        target_ids = target_bank.physical_ids[list(target_rows)]
+        source_witness_rows = source_bank.witness_rows_by_physical[list(source_rows)]
+        target_witness_rows = target_bank.witness_rows_by_physical[list(target_rows)]
+        source_root_ids = np.asarray(source_witness.source_root_cell_ids, dtype=np.int64)[
+            source_witness_rows
+        ]
+        target_root_ids = np.asarray(target_witness.source_root_cell_ids, dtype=np.int64)[
+            target_witness_rows
+        ]
+        root_rows, root_charts, root_root_ids = _chart_patch_rows(root_witness, patch)
+        root_ids = np.asarray(root_witness.cell_global_ids, dtype=np.int64)[
+            list(root_rows)
+        ]
+        if root_witness.witness_id == source_witness.witness_id:
+            source_charts_aligned = source_charts
+            root_pieces: tuple[PreparedSurfaceChartPiece, ...] = ()
+        else:
+            source_charts_aligned = _align_periodic_charts(
+                root_charts,
+                source_charts,
+                np.asarray(root_root_ids, dtype=np.int64),
+                source_root_ids,
+                domain.patches[patch].surface.periods,
+            )
+            root_pieces = _overlap_pieces(
+                root_charts,
+                source_charts_aligned,
+                root_ids,
+                source_ids,
+            ).pieces
+        target_charts_aligned = _align_periodic_charts(
+            source_charts_aligned,
+            target_charts,
+            source_root_ids,
+            target_root_ids,
+            domain.patches[patch].surface.periods,
+        )
+        overlap = _overlap_pieces(
+            source_charts_aligned,
+            target_charts_aligned,
+            source_ids,
+            target_ids,
+        )
+        target_charts = target_charts_aligned
+        displacement = _displacement_bounds(
+            source_maps,
+            target_maps,
+            overlap.pieces,
+            np.asarray(source_rows, dtype=np.int64),
+            np.asarray(target_rows, dtype=np.int64),
+        )
+        maximum_bound = max(maximum_bound, float(np.max(displacement, initial=0.0)))
+        if maximum_bound > displacement_limit:
+            raise ValueError(
+                "Surface material displacement exceeds maximum_displacement."
+            )
+        source_occurrences.append(
+            PreparedSurfaceChartOccurrence(
+                patch=patch,
+                geometry_entity_id=domain.entity_id(2, patch),
+                occurrence_path=domain.source_occurrences[2][patch],
+                source_rows=jnp.asarray(source_rows, dtype=jnp.int64),
+                target_rows=jnp.asarray(target_rows, dtype=jnp.int64),
+                exact_source_material_charts=source_charts_aligned,
+                exact_target_material_charts=target_charts,
+                pieces=overlap.pieces,
+                root_pieces=root_pieces,
+                material_root_witness_id=root_witness.witness_id,
+                displacement_bounds=jnp.asarray(displacement, dtype=jnp.float64),
+                source_domain_coverage="certified",
+                target_domain_coverage="certified",
+            )
+        )
+        for local_row, physical_row in enumerate(source_rows):
+            continuous = domain.interpolation_bounds(
+                patch,
+                np.asarray([source_charts_aligned[local_row]], dtype=np.float64),
+            )[0]
+            continuous_bound = float(continuous)
+            if not math.isfinite(continuous_bound) or continuous_bound < 0.0:
+                raise ValueError("Surface source lacks a finite continuous chord bound.")
+            continuous_chord_bounds[physical_row] = continuous_bound
+        source_cursor += len(source_rows)
+    if source_cursor != source_bank.physical_ids.size:
+        raise ValueError("Surface material occurrences omit source cells.")
+    occurrences = tuple(source_occurrences)
+    return (
+        occurrences,
+        polynomial_chord_bounds,
+        corner_bounds,
+        continuous_chord_bounds,
+        maximum_bound,
+    )
+
+
 @checked
 def prepare_surface_chart_deformation(
     source_mesh: CellMesh,
@@ -886,107 +1011,24 @@ def prepare_surface_chart_deformation(
     target_maps = _coordinate_map_bank(target_mesh, target_geometry)
     source_fidelity_bounds = _fidelity_upper_by_cell(source_proofs.fidelity, source_mesh)
     target_fidelity_bounds = _fidelity_upper_by_cell(target_proofs.fidelity, target_mesh)
-    polynomial_chord_bounds = _polynomial_chord_bounds(source_maps)
-    continuous_chord_bounds = np.empty_like(polynomial_chord_bounds)
-    corner_bounds = source_fidelity_bounds.copy()
-    source_occurrences: list[PreparedSurfaceChartOccurrence] = []
-    source_patches = tuple(sorted(source_bank.physical_rows_by_patch))
-    if source_patches != tuple(sorted(target_bank.physical_rows_by_patch)):
-        raise ValueError("Surface chart endpoints cover different source patches.")
-    maximum_bound = 0.0
-    source_cursor = 0
-    for patch in source_patches:
-        source_rows = source_bank.physical_rows_by_patch[patch]
-        target_rows = target_bank.physical_rows_by_patch[patch]
-        source_charts = tuple(source_bank.charts_by_physical[row] for row in source_rows)
-        target_charts = tuple(target_bank.charts_by_physical[row] for row in target_rows)
-        source_ids = source_bank.physical_ids[list(source_rows)]
-        target_ids = target_bank.physical_ids[list(target_rows)]
-        source_witness_rows = source_bank.witness_rows_by_physical[list(source_rows)]
-        target_witness_rows = target_bank.witness_rows_by_physical[list(target_rows)]
-        source_root_ids = np.asarray(source_witness.source_root_cell_ids, dtype=np.int64)[
-            source_witness_rows
-        ]
-        target_root_ids = np.asarray(target_witness.source_root_cell_ids, dtype=np.int64)[
-            target_witness_rows
-        ]
-        root_rows, root_charts, root_root_ids = _chart_patch_rows(root_witness, patch)
-        root_ids = np.asarray(root_witness.cell_global_ids, dtype=np.int64)[
-            list(root_rows)
-        ]
-        if root_witness.witness_id == source_witness.witness_id:
-            source_charts_aligned = source_charts
-            root_pieces: tuple[PreparedSurfaceChartPiece, ...] = ()
-        else:
-            source_charts_aligned = _align_periodic_charts(
-                root_charts,
-                source_charts,
-                np.asarray(root_root_ids, dtype=np.int64),
-                source_root_ids,
-                domain.patches[patch].surface.periods,
-            )
-            root_pieces = _overlap_pieces(
-                root_charts,
-                source_charts_aligned,
-                root_ids,
-                source_ids,
-            ).pieces
-        target_charts_aligned = _align_periodic_charts(
-            source_charts_aligned,
-            target_charts,
-            source_root_ids,
-            target_root_ids,
-            domain.patches[patch].surface.periods,
-        )
-        overlap = _overlap_pieces(
-            source_charts_aligned,
-            target_charts_aligned,
-            source_ids,
-            target_ids,
-        )
-        target_charts = target_charts_aligned
-        displacement = _displacement_bounds(
-            source_maps,
-            target_maps,
-            overlap.pieces,
-            np.asarray(source_rows, dtype=np.int64),
-            np.asarray(target_rows, dtype=np.int64),
-        )
-        maximum_bound = max(maximum_bound, float(np.max(displacement, initial=0.0)))
-        if maximum_bound > displacement_limit:
-            raise ValueError(
-                "Surface material displacement exceeds maximum_displacement."
-            )
-        source_occurrences.append(
-            PreparedSurfaceChartOccurrence(
-                patch=patch,
-                geometry_entity_id=domain.entity_id(2, patch),
-                occurrence_path=domain.source_occurrences[2][patch],
-                source_rows=jnp.asarray(source_rows, dtype=jnp.int64),
-                target_rows=jnp.asarray(target_rows, dtype=jnp.int64),
-                exact_source_material_charts=source_charts_aligned,
-                exact_target_material_charts=target_charts,
-                pieces=overlap.pieces,
-                root_pieces=root_pieces,
-                material_root_witness_id=root_witness.witness_id,
-                displacement_bounds=jnp.asarray(displacement, dtype=jnp.float64),
-                source_domain_coverage="certified",
-                target_domain_coverage="certified",
-            )
-        )
-        for local_row, physical_row in enumerate(source_rows):
-            continuous = domain.interpolation_bounds(
-                patch,
-                np.asarray([source_charts_aligned[local_row]], dtype=np.float64),
-            )[0]
-            continuous_bound = float(continuous)
-            if not math.isfinite(continuous_bound) or continuous_bound < 0.0:
-                raise ValueError("Surface source lacks a finite continuous chord bound.")
-            continuous_chord_bounds[physical_row] = continuous_bound
-        source_cursor += len(source_rows)
-    if source_cursor != source_bank.physical_ids.size:
-        raise ValueError("Surface material occurrences omit source cells.")
-    occurrences = tuple(source_occurrences)
+    (
+        occurrences,
+        polynomial_chord_bounds,
+        corner_bounds,
+        continuous_chord_bounds,
+        maximum_bound,
+    ) = _prepare_surface_material_occurrences(
+        source_bank,
+        target_bank,
+        source_witness,
+        target_witness,
+        root_witness,
+        domain,
+        source_maps,
+        target_maps,
+        source_fidelity_bounds,
+        displacement_limit,
+    )
     deformation_id = _deformation_identity(
         source_witness,
         target_witness,

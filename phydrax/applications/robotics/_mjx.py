@@ -1152,6 +1152,123 @@ def _contact_feature_name(
     return "-".join(sorted((first, second), key=order.__getitem__))
 
 
+def _mjx_integrator_features(
+    model: Any,
+    integrators: tuple[tuple[int, str], ...],
+    solvers: tuple[tuple[int, str], ...],
+    cones: tuple[tuple[int, str], ...],
+    jacobians: tuple[tuple[int, str], ...],
+    enabled: tuple[tuple[int, str], ...],
+    /,
+) -> tuple[str, str, str, str, tuple[str, ...]]:
+
+    integrator = _enum_feature(model.opt.integrator, integrators, "integrator")
+    solver = _enum_feature(model.opt.solver, solvers, "solver")
+    cone = _enum_feature(model.opt.cone, cones, "friction cone")
+    jacobian = _enum_feature(model.opt.jacobian, jacobians, "Jacobian mode")
+    if int(model.nflex):
+        raise _unsupported_model("flexible bodies are not supported by MJX-JAX")
+    if int(model.npluginstate):
+        raise _unsupported_model("plugin state is outside the closed feature manifest")
+    if integrator == "implicitfast" and (
+        float(model.opt.density) > 0.0
+        or float(model.opt.viscosity) > 0.0
+        or np.any(np.asarray(model.opt.wind) != 0.0)
+    ):
+        raise _unsupported_model("implicitfast with fluid drag is not supported")
+
+    enabled_features = tuple(
+        name for bit, name in enabled if int(model.opt.enableflags) & bit
+    )
+    allowed_enable_mask = sum(bit for bit, _ in enabled)
+    unknown_enable_mask = int(model.opt.enableflags) & ~allowed_enable_mask
+    if unknown_enable_mask:
+        raise _unsupported_model(
+            f"unsupported enabled-feature bitmask {unknown_enable_mask}"
+        )
+    return integrator, solver, cone, jacobian, enabled_features
+
+
+def _mjx_contact_features(
+    model: Any, geoms: tuple[tuple[int, str], ...], cone: str, /
+) -> tuple[tuple[str, ...], set[str]]:
+    geom_names = tuple(
+        _enum_feature(value, geoms, "geometry") for value in model.geom_type
+    )
+    geom_order = {name: code for code, name in geoms}
+    contact_features: set[str] = set()
+    for first in range(int(model.ngeom)):
+        for second in range(first + 1, int(model.ngeom)):
+            can_collide = (
+                int(model.geom_contype[first]) & int(model.geom_conaffinity[second])
+            ) or (int(model.geom_contype[second]) & int(model.geom_conaffinity[first]))
+            if can_collide:
+                contact_features.add(
+                    _contact_feature_name(
+                        geom_names[first], geom_names[second], geom_order
+                    )
+                )
+    for pair_index in range(int(model.npair)):
+        first = int(model.pair_geom1[pair_index])
+        second = int(model.pair_geom2[pair_index])
+        contact_features.add(
+            _contact_feature_name(geom_names[first], geom_names[second], geom_order)
+        )
+    unsupported_contacts = contact_features.difference(_MJX_JAX_CONTACT_FEATURES)
+    if unsupported_contacts:
+        raise _unsupported_model(
+            "unsupported collision pairs: " + ", ".join(sorted(unsupported_contacts))
+        )
+
+    no_margin = {"mesh", "hfield"}
+    for geom_index, geom_name in enumerate(geom_names):
+        if geom_name in no_margin and float(model.geom_margin[geom_index]) != 0.0:
+            raise _unsupported_model(
+                f"{geom_name} margin/gap is not supported by MJX-JAX"
+            )
+    for pair_index in range(int(model.npair)):
+        first_name = geom_names[int(model.pair_geom1[pair_index])]
+        second_name = geom_names[int(model.pair_geom2[pair_index])]
+        if (
+            no_margin.intersection((first_name, second_name))
+            and float(model.pair_margin[pair_index]) != 0.0
+        ):
+            raise _unsupported_model(
+                f"{first_name}-{second_name} margin/gap is not supported"
+            )
+    if cone == "elliptic" and np.any(np.asarray(model.geom_condim) == 1):
+        raise _unsupported_model("elliptic contacts with condim=1 are not supported")
+    return geom_names, contact_features
+
+
+def _validate_mjx_contact_sensors(mujoco: Any, model: Any, /) -> None:
+    contact_sensor = int(mujoco.mjtSensor.mjSENS_CONTACT)
+    contact_sensor_mask = np.asarray(model.sensor_type) == contact_sensor
+    if np.any(contact_sensor_mask):
+        object_types = set(
+            np.concatenate(
+                (
+                    np.asarray(model.sensor_objtype)[contact_sensor_mask],
+                    np.asarray(model.sensor_reftype)[contact_sensor_mask],
+                )
+            ).tolist()
+        )
+        if int(mujoco.mjtObj.mjOBJ_SITE) in set(
+            np.asarray(model.sensor_objtype)[contact_sensor_mask].tolist()
+        ):
+            raise _unsupported_model("contact sensors with site matching are unsupported")
+        if int(mujoco.mjtObj.mjOBJ_BODY) in object_types:
+            raise _unsupported_model("contact sensors with body matching are unsupported")
+        if int(mujoco.mjtObj.mjOBJ_XBODY) in object_types:
+            raise _unsupported_model(
+                "contact sensors with subtree matching are unsupported"
+            )
+        if np.any(np.asarray(model.sensor_intprm)[contact_sensor_mask, 1] == 3):
+            raise _unsupported_model(
+                "contact sensors with net-force reduction are unsupported"
+            )
+
+
 def _prepare_feature_manifest(mujoco: Any, model: Any, /) -> MJXPreparedModelManifest:
     integrators = (
         (int(mujoco.mjtIntegrator.mjINT_EULER), "euler"),
@@ -1264,103 +1381,11 @@ def _prepare_feature_manifest(mujoco: Any, model: Any, /) -> MJXPreparedModelMan
         (int(mujoco.mjtEnableBit.mjENBL_SLEEP), "sleep"),
     )
 
-    integrator = _enum_feature(model.opt.integrator, integrators, "integrator")
-    solver = _enum_feature(model.opt.solver, solvers, "solver")
-    cone = _enum_feature(model.opt.cone, cones, "friction cone")
-    jacobian = _enum_feature(model.opt.jacobian, jacobians, "Jacobian mode")
-    if int(model.nflex):
-        raise _unsupported_model("flexible bodies are not supported by MJX-JAX")
-    if int(model.npluginstate):
-        raise _unsupported_model("plugin state is outside the closed feature manifest")
-    if integrator == "implicitfast" and (
-        float(model.opt.density) > 0.0
-        or float(model.opt.viscosity) > 0.0
-        or np.any(np.asarray(model.opt.wind) != 0.0)
-    ):
-        raise _unsupported_model("implicitfast with fluid drag is not supported")
-
-    enabled_features = tuple(
-        name for bit, name in enabled if int(model.opt.enableflags) & bit
+    integrator, solver, cone, jacobian, enabled_features = _mjx_integrator_features(
+        model, integrators, solvers, cones, jacobians, enabled
     )
-    allowed_enable_mask = sum(bit for bit, _ in enabled)
-    unknown_enable_mask = int(model.opt.enableflags) & ~allowed_enable_mask
-    if unknown_enable_mask:
-        raise _unsupported_model(
-            f"unsupported enabled-feature bitmask {unknown_enable_mask}"
-        )
-
-    geom_names = tuple(
-        _enum_feature(value, geoms, "geometry") for value in model.geom_type
-    )
-    geom_order = {name: code for code, name in geoms}
-    contact_features: set[str] = set()
-    for first in range(int(model.ngeom)):
-        for second in range(first + 1, int(model.ngeom)):
-            can_collide = (
-                int(model.geom_contype[first]) & int(model.geom_conaffinity[second])
-            ) or (int(model.geom_contype[second]) & int(model.geom_conaffinity[first]))
-            if can_collide:
-                contact_features.add(
-                    _contact_feature_name(
-                        geom_names[first], geom_names[second], geom_order
-                    )
-                )
-    for pair_index in range(int(model.npair)):
-        first = int(model.pair_geom1[pair_index])
-        second = int(model.pair_geom2[pair_index])
-        contact_features.add(
-            _contact_feature_name(geom_names[first], geom_names[second], geom_order)
-        )
-    unsupported_contacts = contact_features.difference(_MJX_JAX_CONTACT_FEATURES)
-    if unsupported_contacts:
-        raise _unsupported_model(
-            "unsupported collision pairs: " + ", ".join(sorted(unsupported_contacts))
-        )
-
-    no_margin = {"mesh", "hfield"}
-    for geom_index, geom_name in enumerate(geom_names):
-        if geom_name in no_margin and float(model.geom_margin[geom_index]) != 0.0:
-            raise _unsupported_model(
-                f"{geom_name} margin/gap is not supported by MJX-JAX"
-            )
-    for pair_index in range(int(model.npair)):
-        first_name = geom_names[int(model.pair_geom1[pair_index])]
-        second_name = geom_names[int(model.pair_geom2[pair_index])]
-        if (
-            no_margin.intersection((first_name, second_name))
-            and float(model.pair_margin[pair_index]) != 0.0
-        ):
-            raise _unsupported_model(
-                f"{first_name}-{second_name} margin/gap is not supported"
-            )
-    if cone == "elliptic" and np.any(np.asarray(model.geom_condim) == 1):
-        raise _unsupported_model("elliptic contacts with condim=1 are not supported")
-
-    contact_sensor = int(mujoco.mjtSensor.mjSENS_CONTACT)
-    contact_sensor_mask = np.asarray(model.sensor_type) == contact_sensor
-    if np.any(contact_sensor_mask):
-        object_types = set(
-            np.concatenate(
-                (
-                    np.asarray(model.sensor_objtype)[contact_sensor_mask],
-                    np.asarray(model.sensor_reftype)[contact_sensor_mask],
-                )
-            ).tolist()
-        )
-        if int(mujoco.mjtObj.mjOBJ_SITE) in set(
-            np.asarray(model.sensor_objtype)[contact_sensor_mask].tolist()
-        ):
-            raise _unsupported_model("contact sensors with site matching are unsupported")
-        if int(mujoco.mjtObj.mjOBJ_BODY) in object_types:
-            raise _unsupported_model("contact sensors with body matching are unsupported")
-        if int(mujoco.mjtObj.mjOBJ_XBODY) in object_types:
-            raise _unsupported_model(
-                "contact sensors with subtree matching are unsupported"
-            )
-        if np.any(np.asarray(model.sensor_intprm)[contact_sensor_mask, 1] == 3):
-            raise _unsupported_model(
-                "contact sensors with net-force reduction are unsupported"
-            )
+    geom_names, contact_features = _mjx_contact_features(model, geoms, cone)
+    _validate_mjx_contact_sensors(mujoco, model)
 
     return MJXPreparedModelManifest(
         integrator=integrator,

@@ -17,7 +17,7 @@ from phydrax.stochastic._feynman_kac import (
 )
 
 
-def test_stochastic_feynman_kac_scenario_1() -> None:
+def test_sampling_plan_canonicalizes_quadrature_before_identity() -> None:
     common = {
         "initial_time": 0.0,
         "terminal_time": 1.0,
@@ -36,6 +36,9 @@ def test_stochastic_feynman_kac_scenario_1() -> None:
     with pytest.raises(TypeError):
         # ty: ignore[invalid-argument-type]
         FeynmanKacSamplingPlan(**common, quadrature=1)
+
+
+def test_trajectory_nodes_accumulate_constant_source_and_preserve_clusters() -> None:
     paths = _constant_paths()
     problem = _constant_problem(
         paths,
@@ -57,6 +60,9 @@ def test_stochastic_feynman_kac_scenario_1() -> None:
     assert jnp.array_equal(labels.cluster_ids, jnp.asarray([0, 0, 0, 1, 1, 1]))
     assert jnp.all(labels.valid)
     assert feynman_kac_label_diagnostics(labels).passed
+
+
+def test_trajectory_trapezoid_handles_nonuniform_time_grid_and_invalid_paths() -> None:
     paths = _constant_paths(invalid=True)
     problem = _constant_problem(
         paths,
@@ -76,6 +82,9 @@ def test_stochastic_feynman_kac_scenario_1() -> None:
         labels.valid, jnp.asarray([True, True, True, False, False, True])
     )
     assert jnp.allclose(labels.sample_weights[:3], jnp.asarray([0.125, 0.5, 0.375]))
+
+
+def test_query_conditioned_brownian_value_control_and_terminal_query() -> None:
     problem = _brownian_problem()
     # The martingale estimator Y_{t1} dW_0 / dt has per-antithetic-pair variance
     # 2 + (N - 1) = 9 for N = 8 steps here, so its standard error is 3 / sqrt(pairs):
@@ -113,6 +122,9 @@ def test_stochastic_feynman_kac_scenario_1() -> None:
     assert not labels.control_valid[2]
     assert labels.source_path_count == 32768
     assert labels.metadata["path_chunk_size"] == 8192
+
+
+def test_query_sampling_replays_and_rejects_out_of_interval_queries() -> None:
     problem = _brownian_problem()
     plan = FeynmanKacSamplingPlan(
         terminal_time=1.0,
@@ -219,7 +231,7 @@ def _brownian_problem(dimension: Any = 1) -> Any:
     )
 
 
-def test_stochastic_feynman_kac_scenario_2() -> None:
+def test_dimension_100_query_labels_preserve_shapes_without_hessian_contracts() -> None:
     dimension = 100
     problem = _brownian_problem(dimension)
     plan = FeynmanKacSamplingPlan(
@@ -243,6 +255,9 @@ def test_stochastic_feynman_kac_scenario_2() -> None:
     assert labels.value_targets.shape == (2, 1)
     assert labels.value_standard_errors.shape == (2, 1)
     assert jnp.all(jnp.isfinite(labels.value_targets))
+
+
+def test_stochastic_source_keys_replay_across_path_chunk_sizes() -> None:
     base = _brownian_problem()
     problem = BSDEProblem(
         base.forward_sampler,
@@ -291,6 +306,9 @@ def test_stochastic_feynman_kac_scenario_2() -> None:
     assert jnp.array_equal(first.value_targets, second.value_targets)
     # ty: ignore[unresolved-attribute]
     assert jnp.array_equal(first.value_standard_errors, second.value_standard_errors)
+
+
+def test_scalar_feynman_kac_labels_preserve_query_path_and_time_axes() -> None:
     placeholder = BSDEPathBatch(
         jnp.asarray([0.0, 1.0]),
         jnp.zeros((1, 2)),

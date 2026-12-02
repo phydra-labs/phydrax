@@ -288,6 +288,171 @@ def prepare_orthogonal_plc_grid(
     )
 
 
+def _bind_cut_grid_frame_layout(
+    axis_knots: tuple[tuple[Fraction, ...], ...],
+    source: PiecewiseLinearComplex,
+    source_mesh: CellMesh,
+    schedule: NativeHexGridSchedule,
+    frame_axes: ConvertibleToArray | None,
+    frame_origin: ConvertibleToArray | None,
+    frame_id: str | None,
+    frame_layout: _HexFrameIntegerLayout | None,
+    /,
+) -> tuple[
+    str | None,
+    tuple[int, ...],
+    tuple[tuple[tuple[Fraction, ...], ...], ...],
+    tuple[tuple[tuple[Fraction, Fraction, Fraction], ...], ...],
+    tuple[tuple[Fraction, Fraction, Fraction], ...],
+    tuple[
+        tuple[Fraction, Fraction, Fraction],
+        tuple[Fraction, Fraction, Fraction],
+        tuple[Fraction, Fraction, Fraction],
+    ]
+    | None,
+    tuple[Fraction, Fraction, Fraction] | None,
+    ConvertibleToArray | None,
+    ConvertibleToArray | None,
+    str | None,
+]:
+    """Require the optional typed field layout, exact authored cell order and representative chart."""
+    layout_id: str | None = None
+    layout_cell_blocks: tuple[int, ...] = ()
+    layout_knots: tuple[tuple[tuple[Fraction, ...], ...], ...] = ()
+    layout_axes: tuple[tuple[tuple[Fraction, Fraction, Fraction], ...], ...] = ()
+    layout_origins: tuple[tuple[Fraction, Fraction, Fraction], ...] = ()
+    exact_layout_axes: (
+        tuple[
+            tuple[Fraction, Fraction, Fraction],
+            tuple[Fraction, Fraction, Fraction],
+            tuple[Fraction, Fraction, Fraction],
+        ]
+        | None
+    ) = None
+    exact_layout_origin: tuple[Fraction, Fraction, Fraction] | None = None
+    if frame_layout is not None:
+        if schedule.route != "frame_grid":
+            raise ValueError(
+                "A field-block integer layout requires a frame_grid schedule."
+            )
+        if not isinstance(frame_layout, _HexFrameIntegerLayout):
+            raise TypeError("frame_layout must be an exact HexFrameIntegerLayout record.")
+        source_cell_ids = tuple(
+            int(value)
+            for block in source_mesh.blocks
+            for value in np.asarray(block.global_ids, dtype=np.int64).tolist()
+        )
+        layout_cell_ids = tuple(
+            int(value) for value in frame_layout.cell_global_ids.tolist()
+        )
+        raw_blocks = frame_layout.cell_block_indices
+        raw_axes = frame_layout.block_axes
+        raw_origins = frame_layout.block_origins
+        raw_knots = frame_layout.block_axis_knots
+        if (
+            frame_layout.source_complex_id != source.complex_id
+            or frame_layout.source_mesh_id != source_mesh.mesh_id
+            or frame_layout.source_topology_id != source_mesh.topology_id
+            or frame_layout.schedule_id != schedule.schedule_id
+            or not frame_layout.frame_id
+            or layout_cell_ids != source_cell_ids
+            or raw_blocks.shape != (len(source_cell_ids),)
+            or not raw_axes
+            or len(raw_origins) != len(raw_axes)
+            or len(raw_knots) != len(raw_axes)
+            or np.any((raw_blocks < 0) | (raw_blocks >= len(raw_axes)))
+        ):
+            raise ValueError(
+                "Frame layout must bind every source tetrahedron in exact mesh order."
+            )
+        layout_axes = raw_axes
+        layout_origins = raw_origins
+        layout_knots = raw_knots
+        if any(
+            len(axes) != 3
+            or any(len(row) != 3 for row in axes)
+            or len(origin) != 3
+            or len(chart) != 3
+            or any(
+                len(axis) < 2
+                or any(
+                    first >= second
+                    for first, second in zip(axis[:-1], axis[1:], strict=True)
+                )
+                for axis in chart
+            )
+            for axes, origin, chart in zip(
+                layout_axes, layout_origins, layout_knots, strict=True
+            )
+        ):
+            raise ValueError(
+                "Frame layout block charts and exact knot axes must be complete."
+            )
+        expected_frame_id = normalized_identifier(frame_layout.frame_id, "frame_id")
+        if frame_id is not None and frame_id != expected_frame_id:
+            raise ValueError(
+                "Balanced cut plan frame identity differs from its field layout."
+            )
+        frame_id = expected_frame_id
+        layout_id = normalized_identifier(frame_layout.layout_id, "layout_id")
+        layout_cell_blocks = tuple(int(value) for value in raw_blocks.tolist())
+        if axis_knots != raw_knots[0]:
+            raise ValueError(
+                "Balanced cut plan's representative knots differ from its first frame block."
+            )
+        if frame_axes is not None and not np.array_equal(
+            np.asarray(frame_axes, dtype=np.float64),
+            np.asarray(raw_axes[0], dtype=np.float64),
+        ):
+            raise ValueError(
+                "Balanced cut plan's representative frame differs from its first block."
+            )
+        if frame_origin is not None and not np.array_equal(
+            np.asarray(frame_origin, dtype=np.float64),
+            np.asarray(raw_origins[0], dtype=np.float64),
+        ):
+            raise ValueError(
+                "Balanced cut plan's representative origin differs from its first block."
+            )
+        raw_representative_axes = raw_axes[0]
+        if len(raw_representative_axes) != 3 or len(raw_origins[0]) != 3:
+            raise ValueError(
+                "Frame layout representative coordinates must be three-dimensional."
+            )
+        exact_layout_axes = (
+            raw_representative_axes[0],
+            raw_representative_axes[1],
+            raw_representative_axes[2],
+        )
+        exact_layout_origin = raw_origins[0]
+        frame_axes = np.asarray(raw_representative_axes, dtype=np.float64)
+        frame_origin = np.asarray(exact_layout_origin, dtype=np.float64)
+    elif schedule.route == "frame_grid" and (
+        frame_axes is None or frame_origin is None or not frame_id
+    ):
+        raise ValueError(
+            "A frame-grid plan requires its solved orthonormal frame and identity."
+        )
+    if schedule.route == "balanced_grid" and frame_id is not None:
+        raise ValueError(
+            "A balanced-grid plan cannot claim a solved frame-field identity."
+        )
+    if frame_layout is not None and schedule.route != "frame_grid":
+        raise ValueError("Field-block frame layouts are valid only for frame_grid.")
+    return (
+        layout_id,
+        layout_cell_blocks,
+        layout_knots,
+        layout_axes,
+        layout_origins,
+        exact_layout_axes,
+        exact_layout_origin,
+        frame_axes,
+        frame_origin,
+        frame_id,
+    )
+
+
 @final
 class BalancedCutGridPlan(StrictModule, NonTrainableState):
     """Exact lattice and solved affine frame for partial-cell PLC clipping."""
@@ -347,131 +512,27 @@ class BalancedCutGridPlan(StrictModule, NonTrainableState):
             raise ValueError(
                 "Partial PLC clipping requires a balanced or frame grid schedule."
             )
-        layout_id: str | None = None
-        layout_cell_blocks: tuple[int, ...] = ()
-        layout_knots: tuple[tuple[tuple[Fraction, ...], ...], ...] = ()
-        layout_axes: tuple[tuple[tuple[Fraction, Fraction, Fraction], ...], ...] = ()
-        layout_origins: tuple[tuple[Fraction, Fraction, Fraction], ...] = ()
-        exact_layout_axes: (
-            tuple[
-                tuple[Fraction, Fraction, Fraction],
-                tuple[Fraction, Fraction, Fraction],
-                tuple[Fraction, Fraction, Fraction],
-            ]
-            | None
-        ) = None
-        exact_layout_origin: tuple[Fraction, Fraction, Fraction] | None = None
-        if frame_layout is not None:
-            if schedule.route != "frame_grid":
-                raise ValueError(
-                    "A field-block integer layout requires a frame_grid schedule."
-                )
-            if not isinstance(frame_layout, _HexFrameIntegerLayout):
-                raise TypeError(
-                    "frame_layout must be an exact HexFrameIntegerLayout record."
-                )
-            source_cell_ids = tuple(
-                int(value)
-                for block in source_mesh.blocks
-                for value in np.asarray(block.global_ids, dtype=np.int64).tolist()
-            )
-            layout_cell_ids = tuple(
-                int(value) for value in frame_layout.cell_global_ids.tolist()
-            )
-            raw_blocks = frame_layout.cell_block_indices
-            raw_axes = frame_layout.block_axes
-            raw_origins = frame_layout.block_origins
-            raw_knots = frame_layout.block_axis_knots
-            if (
-                frame_layout.source_complex_id != source.complex_id
-                or frame_layout.source_mesh_id != source_mesh.mesh_id
-                or frame_layout.source_topology_id != source_mesh.topology_id
-                or frame_layout.schedule_id != schedule.schedule_id
-                or not frame_layout.frame_id
-                or layout_cell_ids != source_cell_ids
-                or raw_blocks.shape != (len(source_cell_ids),)
-                or not raw_axes
-                or len(raw_origins) != len(raw_axes)
-                or len(raw_knots) != len(raw_axes)
-                or np.any((raw_blocks < 0) | (raw_blocks >= len(raw_axes)))
-            ):
-                raise ValueError(
-                    "Frame layout must bind every source tetrahedron in exact mesh order."
-                )
-            layout_axes = raw_axes
-            layout_origins = raw_origins
-            layout_knots = raw_knots
-            if any(
-                len(axes) != 3
-                or any(len(row) != 3 for row in axes)
-                or len(origin) != 3
-                or len(chart) != 3
-                or any(
-                    len(axis) < 2
-                    or any(
-                        first >= second
-                        for first, second in zip(axis[:-1], axis[1:], strict=True)
-                    )
-                    for axis in chart
-                )
-                for axes, origin, chart in zip(
-                    layout_axes, layout_origins, layout_knots, strict=True
-                )
-            ):
-                raise ValueError(
-                    "Frame layout block charts and exact knot axes must be complete."
-                )
-            expected_frame_id = normalized_identifier(frame_layout.frame_id, "frame_id")
-            if frame_id is not None and frame_id != expected_frame_id:
-                raise ValueError(
-                    "Balanced cut plan frame identity differs from its field layout."
-                )
-            frame_id = expected_frame_id
-            layout_id = normalized_identifier(frame_layout.layout_id, "layout_id")
-            layout_cell_blocks = tuple(int(value) for value in raw_blocks.tolist())
-            if axis_knots != raw_knots[0]:
-                raise ValueError(
-                    "Balanced cut plan's representative knots differ from its first frame block."
-                )
-            if frame_axes is not None and not np.array_equal(
-                np.asarray(frame_axes, dtype=np.float64),
-                np.asarray(raw_axes[0], dtype=np.float64),
-            ):
-                raise ValueError(
-                    "Balanced cut plan's representative frame differs from its first block."
-                )
-            if frame_origin is not None and not np.array_equal(
-                np.asarray(frame_origin, dtype=np.float64),
-                np.asarray(raw_origins[0], dtype=np.float64),
-            ):
-                raise ValueError(
-                    "Balanced cut plan's representative origin differs from its first block."
-                )
-            raw_representative_axes = raw_axes[0]
-            if len(raw_representative_axes) != 3 or len(raw_origins[0]) != 3:
-                raise ValueError(
-                    "Frame layout representative coordinates must be three-dimensional."
-                )
-            exact_layout_axes = (
-                raw_representative_axes[0],
-                raw_representative_axes[1],
-                raw_representative_axes[2],
-            )
-            exact_layout_origin = raw_origins[0]
-            frame_axes = np.asarray(raw_representative_axes, dtype=np.float64)
-            frame_origin = np.asarray(exact_layout_origin, dtype=np.float64)
-        elif schedule.route == "frame_grid" and (
-            frame_axes is None or frame_origin is None or not frame_id
-        ):
-            raise ValueError(
-                "A frame-grid plan requires its solved orthonormal frame and identity."
-            )
-        if schedule.route == "balanced_grid" and frame_id is not None:
-            raise ValueError(
-                "A balanced-grid plan cannot claim a solved frame-field identity."
-            )
-        if frame_layout is not None and schedule.route != "frame_grid":
-            raise ValueError("Field-block frame layouts are valid only for frame_grid.")
+        (
+            layout_id,
+            layout_cell_blocks,
+            layout_knots,
+            layout_axes,
+            layout_origins,
+            exact_layout_axes,
+            exact_layout_origin,
+            frame_axes,
+            frame_origin,
+            frame_id,
+        ) = _bind_cut_grid_frame_layout(
+            axis_knots,
+            source,
+            source_mesh,
+            schedule,
+            frame_axes,
+            frame_origin,
+            frame_id,
+            frame_layout,
+        )
         target = finite_real_scalar(target_size, "target_size")
         if target <= 0.0:
             raise ValueError("target_size must be positive.")

@@ -147,7 +147,7 @@ def _enumerate_single_case(
     return initial, smoothed, pairwise, paths[map_index], masses[map_index]
 
 
-def test_finite_state_completion_scenario_1() -> None:
+def test_smoothing_viterbi_and_counts_match_complete_path_enumeration() -> None:
     problem = _problem(observation_mask=jnp.asarray([[True], [False], [True]]))
     likelihood = phx.uq.exact_state_space_log_likelihood(problem)
     filtered = likelihood.backend
@@ -169,6 +169,9 @@ def test_finite_state_completion_scenario_1() -> None:
     assert int(viterbi.initial_state_indices) == map_path[0]
     assert tuple(np.asarray(viterbi.state_indices)) == map_path[1:]
     assert viterbi.joint_log_probability == pytest.approx(np.log(map_mass))
+
+
+def test_viterbi_ties_and_zero_probability_transitions_are_exact() -> None:
     zero_generator = _generator(forward=0.0, backward=0.0)
     problem = _problem(
         generator=zero_generator,
@@ -195,6 +198,9 @@ def test_finite_state_completion_scenario_1() -> None:
         )
         == -jnp.inf
     )
+
+
+def test_masked_observation_value_has_no_effect_on_exact_posteriors() -> None:
     first = _problem(
         values=jnp.asarray([[0], [0], [1]]),
         observation_mask=jnp.asarray([[True], [False], [True]]),
@@ -352,7 +358,7 @@ def test_cases_padding_ids_and_sufficient_statistic_context_are_preserved() -> N
     assert jnp.all(statistics.per_step_statistics["context"][1, 2] == 0.0)
 
 
-def test_finite_state_completion_scenario_2() -> None:
+def test_generator_semigroup_and_exact_completion_are_jittable() -> None:
     generator = _generator()
     transition_matrix = eqx.filter_jit(generator.transition_matrix)
     first = transition_matrix(jnp.asarray(0.35))
@@ -389,6 +395,9 @@ def test_finite_state_completion_scenario_2() -> None:
     assert jnp.all(jnp.isfinite(counts.total_counts))
     assert jnp.all(jnp.isfinite(statistics.total_statistics))
     assert jnp.allclose(jnp.sum(smoother.smoothed_probabilities, axis=-1), 1.0)
+
+
+def test_factor_graph_chain_matches_exact_finite_state_completion() -> None:
     problem = _problem()
     likelihood = phx.uq.exact_state_space_log_likelihood(problem)
     filtered = likelihood.backend

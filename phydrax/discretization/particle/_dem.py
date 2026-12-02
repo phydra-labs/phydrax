@@ -89,6 +89,7 @@ from ._rigid_body import (
     RigidBodyLoad,
     RigidBodyStateGeometry,
 )
+from ._rigid_contact import RigidContactGeometry
 from ._rigid_shape import AbstractPreparedRigidContactShape, RigidContactGeometryBatch
 from ._rigid_sphere import PreparedRigidSphereSet, sphere_lever_torque
 from ._superquadric_wall import SuperquadricTriangleContactPlan
@@ -674,6 +675,66 @@ class DEMStateGeometry(AbstractStateGeometry):
     ) -> Array:
         _require_frozen_compatible(state, point)
         return self.rigid.cut_locus_margin(state.kinematics, point.kinematics)
+
+
+def _resolve_dem_evaluation_loads(
+    self: PreparedCompliantDEMDynamics,
+    geometry: RigidContactGeometry,
+    particle_contact: DEMContactResponse,
+    boundary_responses: tuple[DEMBoundaryResponse, ...],
+    properties: CompliantDEMBodyProperties,
+    time: Array,
+    kinematics: RigidBodyKinematics,
+    args: Any,
+    /,
+) -> tuple[DEMResolvedLoad, Array, Array]:
+    pair_load = reduce_rigid_contact(
+        geometry,
+        particle_contact,
+        particle_capacity=self.bodies.capacity,
+        ambient_dimension=self.bodies.ambient_dimension,
+        angular_dimension=self.bodies.angular_dimension,
+        execution=self.execution,
+        precision=self.precision,
+    )
+    pair_force = pair_load.force
+    pair_torque = pair_load.torque
+    particle_load = RigidBodyLoad(
+        self.precision.output(pair_force), self.precision.output(pair_torque)
+    )
+    boundary_loads = tuple(
+        RigidBodyLoad(response.particle_force, response.particle_torque)
+        for response in boundary_responses
+    )
+    boundary_force = jnp.zeros_like(pair_force)
+    boundary_torque = jnp.zeros_like(pair_torque)
+    for load in boundary_loads:
+        boundary_force = boundary_force + load.force
+        boundary_torque = boundary_torque + load.torque
+    gravity_force = properties.masses[:, None] * self.gravity[None, :]
+    gravity_force = jnp.where(properties.active[:, None], gravity_force, 0.0)
+    gravity_load = RigidBodyLoad(gravity_force, jnp.zeros_like(pair_torque))
+    external_value = self._external_load(time, kinematics, args)
+    external_load = RigidBodyLoad(
+        jnp.where(properties.active[:, None], external_value.force, 0.0),
+        jnp.where(properties.active[:, None], external_value.torque, 0.0),
+    )
+    total_load = RigidBodyLoad(
+        self.precision.output(
+            pair_force + boundary_force + gravity_load.force + external_load.force
+        ),
+        self.precision.output(
+            pair_torque + boundary_torque + gravity_load.torque + external_load.torque
+        ),
+    )
+    resolved_loads = DEMResolvedLoad(
+        particle_load,
+        boundary_loads,
+        gravity_load,
+        external_load,
+        total_load,
+    )
+    return resolved_loads, pair_force, pair_torque
 
 
 @final
@@ -1640,6 +1701,77 @@ class PreparedCompliantDEMDynamics(StrictModule, NonTrainableState):
         accepted = tree_where(successful, candidate, state)
         return DEMBodyPropertyUpdateResult(candidate, accepted, evaluation, successful)
 
+    def _evaluate_boundary_routes(
+        self,
+        histories: tuple[DEMContactHistory, ...],
+        kinematics: RigidBodyKinematics,
+        state: DEMRuntimeState,
+        step_size: Array,
+        time: Array,
+        args: Any,
+        /,
+    ) -> tuple[DEMBoundaryResponse, ...]:
+        capillary_plans = (
+            (None,) * len(self.barriers)
+            if self.method.liquid_process is None
+            else self.method.liquid_process.barrier_capillaries
+        )
+        if len(histories) != len(self.barriers) + len(self.walls):
+            raise ValueError("DEM boundary histories do not match prepared boundaries.")
+        shape = self.shapes
+        barrier_responses: tuple[DEMBoundaryResponse, ...] = ()
+        if self.barriers:
+            if not isinstance(shape, PreparedRigidSphereSet):
+                raise RuntimeError(
+                    "Prepared implicit DEM barriers require sphere shapes."
+                )
+            barrier_responses = tuple(
+                evaluate_dem_barrier(
+                    barrier,
+                    shape,
+                    kinematics,
+                    self.contact_model,
+                    history,
+                    step_size,
+                    time=time,
+                    args=args,
+                    body_properties=state.body_properties,
+                    normal_tolerance=self.method.distance_tolerance,
+                    capillary_plan=capillary_plan,
+                    frame_tolerance=self.method.frame_tolerance,
+                )
+                for barrier, history, capillary_plan in zip(
+                    self.barriers,
+                    histories[: len(self.barriers)],
+                    capillary_plans,
+                    strict=True,
+                )
+            )
+        wall_count = len(self.walls)
+        wall_responses = tuple(
+            evaluate_dem_triangle_wall(
+                shape,
+                self.bodies,
+                kinematics,
+                wall,
+                self.contact_model,
+                history,
+                state.body_properties,
+                step_size,
+                self.method.wall_geometry,
+                time=time,
+                motion_args=_resolve_wall_motion_args(args, wall_index, wall, wall_count),
+                wall_kinematics=_resolve_wall_kinematics(
+                    args, wall_index, wall, wall_count
+                ),
+                frame_tolerance=self.method.frame_tolerance,
+            )
+            for wall_index, (wall, history) in enumerate(
+                zip(self.walls, histories[len(self.barriers) :], strict=True)
+            )
+        )
+        return barrier_responses + wall_responses
+
     @checked
     def evaluate(
         self,
@@ -1949,75 +2081,9 @@ class PreparedCompliantDEMDynamics(StrictModule, NonTrainableState):
                 particle_contact.successful & correction_successful,
             )
 
-        def evaluate_boundaries(
-            histories: tuple[DEMContactHistory, ...],
-        ) -> tuple[DEMBoundaryResponse, ...]:
-            capillary_plans = (
-                (None,) * len(self.barriers)
-                if self.method.liquid_process is None
-                else self.method.liquid_process.barrier_capillaries
-            )
-            if len(histories) != len(self.barriers) + len(self.walls):
-                raise ValueError(
-                    "DEM boundary histories do not match prepared boundaries."
-                )
-            shape = self.shapes
-            barrier_responses: tuple[DEMBoundaryResponse, ...] = ()
-            if self.barriers:
-                if not isinstance(shape, PreparedRigidSphereSet):
-                    raise RuntimeError(
-                        "Prepared implicit DEM barriers require sphere shapes."
-                    )
-                barrier_responses = tuple(
-                    evaluate_dem_barrier(
-                        barrier,
-                        shape,
-                        kinematics,
-                        self.contact_model,
-                        history,
-                        step_size,
-                        time=time,
-                        args=args,
-                        body_properties=state.body_properties,
-                        normal_tolerance=self.method.distance_tolerance,
-                        capillary_plan=capillary_plan,
-                        frame_tolerance=self.method.frame_tolerance,
-                    )
-                    for barrier, history, capillary_plan in zip(
-                        self.barriers,
-                        histories[: len(self.barriers)],
-                        capillary_plans,
-                        strict=True,
-                    )
-                )
-            wall_count = len(self.walls)
-            wall_responses = tuple(
-                evaluate_dem_triangle_wall(
-                    shape,
-                    self.bodies,
-                    kinematics,
-                    wall,
-                    self.contact_model,
-                    history,
-                    state.body_properties,
-                    step_size,
-                    self.method.wall_geometry,
-                    time=time,
-                    motion_args=_resolve_wall_motion_args(
-                        args, wall_index, wall, wall_count
-                    ),
-                    wall_kinematics=_resolve_wall_kinematics(
-                        args, wall_index, wall, wall_count
-                    ),
-                    frame_tolerance=self.method.frame_tolerance,
-                )
-                for wall_index, (wall, history) in enumerate(
-                    zip(self.walls, histories[len(self.barriers) :], strict=True)
-                )
-            )
-            return barrier_responses + wall_responses
-
-        boundary_responses = evaluate_boundaries(state.boundary_histories)
+        boundary_responses = self._evaluate_boundary_routes(
+            state.boundary_histories, kinematics, state, step_size, time, args
+        )
         barrier_allocation = None
         barrier_particles = None
         barrier_indices = None
@@ -2108,7 +2174,9 @@ class PreparedCompliantDEMDynamics(StrictModule, NonTrainableState):
                         DEMCohesionHistory(tuple(components)),
                     )
                 )
-            boundary_responses = evaluate_boundaries(tuple(seeded_histories))
+            boundary_responses = self._evaluate_boundary_routes(
+                tuple(seeded_histories), kinematics, state, step_size, time, args
+            )
 
         liquid_evaluation = None
         if self.method.liquid_process is not None:
@@ -2298,51 +2366,15 @@ class PreparedCompliantDEMDynamics(StrictModule, NonTrainableState):
                         liquid_evaluation.successful & barrier_evaluation.successful,
                     ),
                 )
-        pair_load = reduce_rigid_contact(
+        resolved_loads, pair_force, pair_torque = _resolve_dem_evaluation_loads(
+            self,
             geometry,
             particle_contact,
-            particle_capacity=self.bodies.capacity,
-            ambient_dimension=self.bodies.ambient_dimension,
-            angular_dimension=self.bodies.angular_dimension,
-            execution=self.execution,
-            precision=self.precision,
-        )
-        pair_force = pair_load.force
-        pair_torque = pair_load.torque
-        particle_load = RigidBodyLoad(
-            self.precision.output(pair_force), self.precision.output(pair_torque)
-        )
-        boundary_loads = tuple(
-            RigidBodyLoad(response.particle_force, response.particle_torque)
-            for response in boundary_responses
-        )
-        boundary_force = jnp.zeros_like(pair_force)
-        boundary_torque = jnp.zeros_like(pair_torque)
-        for load in boundary_loads:
-            boundary_force = boundary_force + load.force
-            boundary_torque = boundary_torque + load.torque
-        gravity_force = properties.masses[:, None] * self.gravity[None, :]
-        gravity_force = jnp.where(properties.active[:, None], gravity_force, 0.0)
-        gravity_load = RigidBodyLoad(gravity_force, jnp.zeros_like(pair_torque))
-        external_value = self._external_load(time, kinematics, args)
-        external_load = RigidBodyLoad(
-            jnp.where(properties.active[:, None], external_value.force, 0.0),
-            jnp.where(properties.active[:, None], external_value.torque, 0.0),
-        )
-        total_load = RigidBodyLoad(
-            self.precision.output(
-                pair_force + boundary_force + gravity_load.force + external_load.force
-            ),
-            self.precision.output(
-                pair_torque + boundary_torque + gravity_load.torque + external_load.torque
-            ),
-        )
-        resolved_loads = DEMResolvedLoad(
-            particle_load,
-            boundary_loads,
-            gravity_load,
-            external_load,
-            total_load,
+            boundary_responses,
+            properties,
+            time,
+            kinematics,
+            args,
         )
         continued_active = remapped_history.active & particle_contact.active
         births = jnp.sum(

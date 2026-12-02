@@ -190,7 +190,7 @@ class FermiSurfacePatchRGPlan(StrictModule, NonTrainableState):
     def prepare(self, /) -> "PreparedFermiSurfacePatchRG":
         momenta = np.asarray(self.patch_momenta)
         reciprocal = np.asarray(self.reciprocal_vectors)
-        inverse = np.linalg.inv(reciprocal)
+        fractional = np.linalg.solve(reciprocal.T, momenta.T).T
         count = momenta.shape[0]
         outgoing = np.empty((count, count, count), dtype=np.int32)
         wraps = np.empty((count, count, count, 2), dtype=np.int32)
@@ -199,21 +199,28 @@ class FermiSurfacePatchRGPlan(StrictModule, NonTrainableState):
             for second in range(count):
                 for third in range(count):
                     target = momenta[first] + momenta[second] - momenta[third]
-                    best = None
-                    for fourth in range(count):
-                        wrap = np.rint((target - momenta[fourth]) @ inverse).astype(
-                            np.int32
+                    shifts = np.rint(
+                        (fractional[first] + fractional[second] - fractional[third])
+                        - fractional
+                    )
+                    defects = np.linalg.norm(
+                        (target - momenta) - shifts @ reciprocal, axis=1
+                    )
+                    if not np.all(np.isfinite(defects)):
+                        raise ValueError(
+                            "Reciprocal momentum routing produced a nonfinite residual."
                         )
-                        residual = float(
-                            np.linalg.norm(target - momenta[fourth] - wrap @ reciprocal)
+                    fourth = np.argmin(defects)
+                    wrap = shifts[fourth]
+                    if np.any(wrap < np.iinfo(np.int32).min) or np.any(
+                        wrap > np.iinfo(np.int32).max
+                    ):
+                        raise ValueError(
+                            "Reciprocal momentum winding exceeds int32 route capacity."
                         )
-                        candidate = (residual, fourth, wrap)
-                        if best is None or candidate[0] < best[0]:
-                            best = candidate
-                    assert best is not None
-                    residuals[first, second, third] = best[0]
-                    outgoing[first, second, third] = best[1]
-                    wraps[first, second, third] = best[2]
+                    residuals[first, second, third] = defects[fourth]
+                    outgoing[first, second, third] = fourth
+                    wraps[first, second, third] = wrap
         if np.max(residuals) > self.routing_tolerance:
             raise ValueError("Patch set is not closed under reciprocal momentum routing.")
         return PreparedFermiSurfacePatchRG(self, outgoing, wraps, residuals)

@@ -40,7 +40,7 @@ class _AddLatentOne:
         return graph.replace(nodes=nodes, validate=False)
 
 
-def test_graph_multigraph_scenario_1() -> None:
+def test_query_graph_with_source_features_installs_source_side_only() -> None:
     graph = phx.graph.query_graph_with_source_features(
         _query(),
         jnp.array([[1.0], [3.0]]),
@@ -48,6 +48,9 @@ def test_graph_multigraph_scenario_1() -> None:
     )
 
     assert jnp.allclose(graph.nodes["u"][:, 0], jnp.array([1.0, 3.0, 0.0]))
+
+
+def test_query_graph_operator_can_gather_source_node_subset() -> None:
     query = phx.graph.radius_query_graph(
         jnp.array([[0.0]]),
         jnp.array([[0.5]]),
@@ -70,6 +73,9 @@ def test_graph_multigraph_scenario_1() -> None:
     )(source)
 
     assert jnp.allclose(out.nodes["out"][:, 0], jnp.array([0.0, 3.0]))
+
+
+def test_query_graph_operator_transfers_source_graph_to_target_query_graph() -> None:
     query = _query()
     op = phx.graph.QueryGraphOperator(
         query,
@@ -88,6 +94,9 @@ def test_graph_multigraph_scenario_1() -> None:
         phx.graph.query_target_features(out, query, "out")[:, 0],
         jnp.array([4.0]),
     )
+
+
+def test_query_target_features_extracts_target_payload() -> None:
     query = _query()
     graph = query.graph.replace(
         nodes={**query.graph.nodes, "out": jnp.array([[0.0], [0.0], [4.0]])},
@@ -98,6 +107,9 @@ def test_graph_multigraph_scenario_1() -> None:
         phx.graph.query_target_features(graph, query, "out")[:, 0],
         jnp.array([4.0]),
     )
+
+
+def test_query_encode_process_decode_transfers_source_to_latent_to_target() -> None:
     encoder_query = _query()
     decoder_query = phx.graph.radius_query_graph(
         jnp.array([[0.5]]),
@@ -123,6 +135,9 @@ def test_graph_multigraph_scenario_1() -> None:
         phx.graph.query_target_features(out, decoder_query, "out")[:, 0],
         jnp.array([5.0]),
     )
+
+
+def test_batched_query_graph_installs_and_extracts_flattened_case_features() -> None:
     query = phx.graph.batched_knn_query_graph(
         jnp.array([[[0.0], [1.0]], [[10.0], [11.0]]]),
         jnp.array([[[0.5]], [[10.5]]]),

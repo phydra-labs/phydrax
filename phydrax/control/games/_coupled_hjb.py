@@ -649,6 +649,218 @@ def _branch_ids(value: Sequence[str] | None, branches: int, /) -> tuple[str, ...
     return identifiers
 
 
+def _update_hjb_policy(
+    problem: DiscreteCoupledHJBProblem,
+    plan: CoupledHJBPolicyIterationPlan,
+    coefficients: _CoefficientTable,
+    probabilities: tuple[np.ndarray, ...],
+    /,
+) -> tuple[tuple[np.ndarray, ...], float, float, float, int, bool]:
+    players = problem.num_players
+    steps = problem.time_grid.num_times - 1
+    interior = problem.spatial_grid.num_points - 2
+    old_probabilities = tuple(probability.copy() for probability in probabilities)
+    proposal_selectors = np.empty((players, steps, interior), dtype=np.int32)
+    iteration_gap = 0.0
+    if plan.update == "jacobi":
+        evaluated = _evaluate_policy(problem, coefficients, probabilities)
+        proposals: list[np.ndarray] = []
+        for player, actions in enumerate(problem.player_actions):
+            own = _own_hamiltonians(
+                problem,
+                coefficients,
+                probabilities,
+                player,
+                evaluated[player],
+            )
+            proposal, _ = _best_response(own)
+            proposal_selectors[player] = proposal
+            minimum = np.min(own, axis=-1)
+            current = np.sum(probabilities[player] * own, axis=-1)
+            iteration_gap = max(
+                iteration_gap,
+                float(np.max(np.maximum(current - minimum, 0.0))),
+            )
+            pure = _one_hot(proposal, actions.shape[0])
+            proposals.append(
+                (1.0 - plan.damping) * probabilities[player] + plan.damping * pure
+            )
+        probabilities = tuple(proposals)
+    else:
+        working = list(probabilities)
+        for player, actions in enumerate(problem.player_actions):
+            working_tuple = tuple(working)
+            player_values = _evaluate_player(problem, coefficients, working_tuple, player)
+            own = _own_hamiltonians(
+                problem,
+                coefficients,
+                working_tuple,
+                player,
+                player_values,
+            )
+            proposal, _ = _best_response(own)
+            proposal_selectors[player] = proposal
+            minimum = np.min(own, axis=-1)
+            current = np.sum(working[player] * own, axis=-1)
+            iteration_gap = max(
+                iteration_gap,
+                float(np.max(np.maximum(current - minimum, 0.0))),
+            )
+            pure = _one_hot(proposal, actions.shape[0])
+            working[player] = (1.0 - plan.damping) * working[player] + plan.damping * pure
+        probabilities = tuple(working)
+
+    map_residual = max(
+        float(
+            np.max(
+                np.abs(
+                    old_probabilities[player]
+                    - _one_hot(
+                        proposal_selectors[player],
+                        problem.player_actions[player].shape[0],
+                    )
+                )
+            )
+        )
+        for player in range(players)
+    )
+    update_residual = max(
+        float(np.max(np.abs(probabilities[player] - old_probabilities[player])))
+        for player in range(players)
+    )
+    selector_changes = int(
+        np.count_nonzero(
+            _modal_selectors(old_probabilities) != _modal_selectors(probabilities)
+        )
+    )
+    valid_iteration = all(
+        bool(np.all(np.isfinite(probability))) for probability in probabilities
+    )
+    return (
+        probabilities,
+        map_residual,
+        update_residual,
+        iteration_gap,
+        selector_changes,
+        valid_iteration,
+    )
+
+
+class _BranchPhysicalEvidence(NamedTuple):
+    final_values: np.ndarray
+    final_best_responses: np.ndarray
+    final_ties: np.ndarray
+    final_gap: float
+    final_gap_table: np.ndarray
+    final_fixed_point: float
+    policy_residual: float
+    player_policy_residual: np.ndarray
+    boundary_residual: float
+    terminal_residual: float
+    branch_finite: bool
+
+
+def _certify_hjb_branch(
+    problem: DiscreteCoupledHJBProblem,
+    coefficients: _CoefficientTable,
+    probabilities: tuple[np.ndarray, ...],
+    /,
+) -> _BranchPhysicalEvidence:
+    players = problem.num_players
+    steps = problem.time_grid.num_times - 1
+    interior = problem.spatial_grid.num_points - 2
+
+    final_values = _evaluate_policy(problem, coefficients, probabilities)
+    final_best_responses = np.empty((players, steps, interior), dtype=np.int32)
+    final_ties = np.empty_like(final_best_responses)
+    final_gap = 0.0
+    final_gap_table = np.empty((players, steps, interior), dtype=np.float64)
+    final_fixed_point = 0.0
+    for player, actions in enumerate(problem.player_actions):
+        own = _own_hamiltonians(
+            problem,
+            coefficients,
+            probabilities,
+            player,
+            final_values[player],
+        )
+        response, player_ties = _best_response(own)
+        final_best_responses[player] = response
+        final_ties[player] = player_ties
+        minimum = np.min(own, axis=-1)
+        current = np.sum(probabilities[player] * own, axis=-1)
+        player_gap = np.maximum(current - minimum, 0.0)
+        final_gap_table[player] = player_gap
+        final_gap = max(final_gap, float(np.max(player_gap)))
+        final_fixed_point = max(
+            final_fixed_point,
+            float(
+                np.max(
+                    np.abs(probabilities[player] - _one_hot(response, actions.shape[0]))
+                )
+            ),
+        )
+
+    times = np.asarray(problem.time_grid.times, dtype=np.float64)
+    policy_residual = 0.0
+    player_policy_residual = np.zeros((players,), dtype=np.float64)
+    for player in range(players):
+        for step, duration in enumerate(np.diff(times)):
+            profile_hamiltonian = _profile_hamiltonian(
+                final_values[player, step + 1],
+                coefficients.drift[player, step],
+                coefficients.variance[player, step],
+                coefficients.cost[player, step],
+                problem.spatial_grid.spacing,
+            )
+            weights = _joint_profile_weights(
+                probabilities, coefficients.profile_indices, step
+            )
+            expected = np.sum(weights * profile_hamiltonian, axis=-1)
+            step_residual = float(
+                np.max(
+                    np.abs(
+                        (
+                            final_values[player, step, 1:-1]
+                            - final_values[player, step + 1, 1:-1]
+                        )
+                        / duration
+                        - expected
+                    )
+                )
+            )
+            player_policy_residual[player] = max(
+                player_policy_residual[player], step_residual
+            )
+            policy_residual = max(policy_residual, step_residual)
+    boundary = np.asarray(problem.boundary_values, dtype=np.float64)
+    terminal = np.asarray(problem.terminal_values, dtype=np.float64)
+    boundary_residual = float(
+        np.max(np.abs(final_values[:, :, (0, final_values.shape[-1] - 1)] - boundary))
+    )
+    terminal_residual = float(np.max(np.abs(final_values[:, -1] - terminal)))
+    branch_finite = bool(
+        np.all(np.isfinite(final_values))
+        and all(np.all(np.isfinite(probability)) for probability in probabilities)
+        and np.isfinite(final_fixed_point)
+        and np.isfinite(final_gap)
+        and np.isfinite(policy_residual)
+    )
+    return _BranchPhysicalEvidence(
+        final_values,
+        final_best_responses,
+        final_ties,
+        final_gap,
+        final_gap_table,
+        final_fixed_point,
+        policy_residual,
+        player_policy_residual,
+        boundary_residual,
+        terminal_residual,
+        branch_finite,
+    )
+
+
 def _run_branches(
     problem: DiscreteCoupledHJBProblem,
     plan: CoupledHJBPolicyIterationPlan,
@@ -715,87 +927,14 @@ def _run_branches(
             for player in range(players):
                 probability_history[player][branch, iteration] = probabilities[player]
 
-            old_probabilities = tuple(probability.copy() for probability in probabilities)
-            proposal_selectors = np.empty((players, steps, interior), dtype=np.int32)
-            iteration_gap = 0.0
-            if plan.update == "jacobi":
-                evaluated = _evaluate_policy(problem, coefficients, probabilities)
-                proposals: list[np.ndarray] = []
-                for player, actions in enumerate(problem.player_actions):
-                    own = _own_hamiltonians(
-                        problem,
-                        coefficients,
-                        probabilities,
-                        player,
-                        evaluated[player],
-                    )
-                    proposal, _ = _best_response(own)
-                    proposal_selectors[player] = proposal
-                    minimum = np.min(own, axis=-1)
-                    current = np.sum(probabilities[player] * own, axis=-1)
-                    iteration_gap = max(
-                        iteration_gap,
-                        float(np.max(np.maximum(current - minimum, 0.0))),
-                    )
-                    pure = _one_hot(proposal, actions.shape[0])
-                    proposals.append(
-                        (1.0 - plan.damping) * probabilities[player] + plan.damping * pure
-                    )
-                probabilities = tuple(proposals)
-            else:
-                working = list(probabilities)
-                for player, actions in enumerate(problem.player_actions):
-                    working_tuple = tuple(working)
-                    player_values = _evaluate_player(
-                        problem, coefficients, working_tuple, player
-                    )
-                    own = _own_hamiltonians(
-                        problem,
-                        coefficients,
-                        working_tuple,
-                        player,
-                        player_values,
-                    )
-                    proposal, _ = _best_response(own)
-                    proposal_selectors[player] = proposal
-                    minimum = np.min(own, axis=-1)
-                    current = np.sum(working[player] * own, axis=-1)
-                    iteration_gap = max(
-                        iteration_gap,
-                        float(np.max(np.maximum(current - minimum, 0.0))),
-                    )
-                    pure = _one_hot(proposal, actions.shape[0])
-                    working[player] = (1.0 - plan.damping) * working[
-                        player
-                    ] + plan.damping * pure
-                probabilities = tuple(working)
-
-            map_residual = max(
-                float(
-                    np.max(
-                        np.abs(
-                            old_probabilities[player]
-                            - _one_hot(
-                                proposal_selectors[player],
-                                problem.player_actions[player].shape[0],
-                            )
-                        )
-                    )
-                )
-                for player in range(players)
-            )
-            update_residual = max(
-                float(np.max(np.abs(probabilities[player] - old_probabilities[player])))
-                for player in range(players)
-            )
-            selector_changes = int(
-                np.count_nonzero(
-                    _modal_selectors(old_probabilities) != _modal_selectors(probabilities)
-                )
-            )
-            valid_iteration = all(
-                bool(np.all(np.isfinite(probability))) for probability in probabilities
-            )
+            (
+                probabilities,
+                map_residual,
+                update_residual,
+                iteration_gap,
+                selector_changes,
+                valid_iteration,
+            ) = _update_hjb_policy(problem, plan, coefficients, probabilities)
             fixed_point_history[branch, iteration] = map_residual
             update_history[branch, iteration] = update_residual
             gap_history[branch, iteration] = iteration_gap
@@ -805,102 +944,23 @@ def _run_branches(
                 break
             if map_residual <= plan.fixed_point_tolerance:
                 break
-
-        final_values = _evaluate_policy(problem, coefficients, probabilities)
-        final_best_responses = np.empty((players, steps, interior), dtype=np.int32)
-        final_ties = np.empty_like(final_best_responses)
-        final_gap = 0.0
-        final_gap_table = np.empty((players, steps, interior), dtype=np.float64)
-        final_fixed_point = 0.0
-        for player, actions in enumerate(problem.player_actions):
-            own = _own_hamiltonians(
-                problem,
-                coefficients,
-                probabilities,
-                player,
-                final_values[player],
-            )
-            response, player_ties = _best_response(own)
-            final_best_responses[player] = response
-            final_ties[player] = player_ties
-            minimum = np.min(own, axis=-1)
-            current = np.sum(probabilities[player] * own, axis=-1)
-            player_gap = np.maximum(current - minimum, 0.0)
-            final_gap_table[player] = player_gap
-            final_gap = max(final_gap, float(np.max(player_gap)))
-            final_fixed_point = max(
-                final_fixed_point,
-                float(
-                    np.max(
-                        np.abs(
-                            probabilities[player] - _one_hot(response, actions.shape[0])
-                        )
-                    )
-                ),
-            )
-
-        times = np.asarray(problem.time_grid.times, dtype=np.float64)
-        policy_residual = 0.0
-        player_policy_residual = np.zeros((players,), dtype=np.float64)
-        for player in range(players):
-            for step, duration in enumerate(np.diff(times)):
-                profile_hamiltonian = _profile_hamiltonian(
-                    final_values[player, step + 1],
-                    coefficients.drift[player, step],
-                    coefficients.variance[player, step],
-                    coefficients.cost[player, step],
-                    problem.spatial_grid.spacing,
-                )
-                weights = _joint_profile_weights(
-                    probabilities, coefficients.profile_indices, step
-                )
-                expected = np.sum(weights * profile_hamiltonian, axis=-1)
-                step_residual = float(
-                    np.max(
-                        np.abs(
-                            (
-                                final_values[player, step, 1:-1]
-                                - final_values[player, step + 1, 1:-1]
-                            )
-                            / duration
-                            - expected
-                        )
-                    )
-                )
-                player_policy_residual[player] = max(
-                    player_policy_residual[player], step_residual
-                )
-                policy_residual = max(policy_residual, step_residual)
-        boundary = np.asarray(problem.boundary_values, dtype=np.float64)
-        terminal = np.asarray(problem.terminal_values, dtype=np.float64)
-        boundary_residual = float(
-            np.max(np.abs(final_values[:, :, (0, final_values.shape[-1] - 1)] - boundary))
-        )
-        terminal_residual = float(np.max(np.abs(final_values[:, -1] - terminal)))
-        branch_finite = bool(
-            np.all(np.isfinite(final_values))
-            and all(np.all(np.isfinite(probability)) for probability in probabilities)
-            and np.isfinite(final_fixed_point)
-            and np.isfinite(final_gap)
-            and np.isfinite(policy_residual)
-        )
-
-        values[branch] = final_values
+        evidence = _certify_hjb_branch(problem, coefficients, probabilities)
+        values[branch] = evidence.final_values
         for player in range(players):
             final_probabilities[player][branch] = probabilities[player]
         selectors[branch] = _modal_selectors(probabilities)
-        best_response_selectors[branch] = final_best_responses
-        tie_counts[branch] = final_ties
-        fixed_point_residuals[branch] = final_fixed_point
-        boundary_residuals[branch] = boundary_residual
-        terminal_residuals[branch] = terminal_residual
-        policy_evaluation_residuals[branch] = policy_residual
-        player_policy_evaluation_residuals[branch] = player_policy_residual
-        own_action_gaps[branch] = final_gap
-        own_action_gap_tables[branch] = final_gap_table
-        finite[branch] = branch_finite
-        converged[branch] = branch_finite and (
-            final_fixed_point <= plan.fixed_point_tolerance
+        best_response_selectors[branch] = evidence.final_best_responses
+        tie_counts[branch] = evidence.final_ties
+        fixed_point_residuals[branch] = evidence.final_fixed_point
+        boundary_residuals[branch] = evidence.boundary_residual
+        terminal_residuals[branch] = evidence.terminal_residual
+        policy_evaluation_residuals[branch] = evidence.policy_residual
+        player_policy_evaluation_residuals[branch] = evidence.player_policy_residual
+        own_action_gaps[branch] = evidence.final_gap
+        own_action_gap_tables[branch] = evidence.final_gap_table
+        finite[branch] = evidence.branch_finite
+        converged[branch] = evidence.branch_finite and (
+            evidence.final_fixed_point <= plan.fixed_point_tolerance
         )
 
     return _RawBranchSet(
@@ -1055,40 +1115,22 @@ def _selected_actions(
     return selected
 
 
-def solve_coupled_hjb_reference(
+def _run_hjb_refinement(
     problem: DiscreteCoupledHJBProblem,
     plan: CoupledHJBPolicyIterationPlan,
+    starts: np.ndarray,
+    raw: _RawBranchSet,
+    absolute_tolerance: float,
+    relative_tolerance: float,
     /,
-    *,
-    initial_policy_selectors: ArrayLike | None = None,
-    branch_ids: Sequence[str] | None = None,
-    residual_tolerance: float = 1.0e-8,
-    refinement_absolute_tolerance: float = 2.0e-2,
-    refinement_relative_tolerance: float = 5.0e-2,
-) -> DiscreteCoupledHJBResult:
-    """Evaluate local feedback fixed-point branches on a bounded discrete grid.
-
-    The result is only finite-grid policy-iteration evidence for the supplied
-    starts, update order, damping, selector, and nested refinement. It does not
-    establish a viscosity solution, uniqueness, or a global game claim.
-    """
-
-    if not isinstance(problem, DiscreteCoupledHJBProblem):
-        raise TypeError("problem must be a DiscreteCoupledHJBProblem.")
-    if not isinstance(plan, CoupledHJBPolicyIterationPlan):
-        raise TypeError("plan must be a CoupledHJBPolicyIterationPlan.")
-    residual_tolerance = _nonnegative_tolerance(residual_tolerance, "residual_tolerance")
-    absolute_tolerance = _nonnegative_tolerance(
-        refinement_absolute_tolerance, "refinement_absolute_tolerance"
-    )
-    relative_tolerance = _nonnegative_tolerance(
-        refinement_relative_tolerance, "refinement_relative_tolerance"
-    )
-    starts = _initial_selectors(problem, initial_policy_selectors)
-    identifiers = _branch_ids(branch_ids, starts.shape[0])
-
-    coefficients = _coefficient_table(problem)
-    raw = _run_branches(problem, plan, coefficients, starts)
+) -> tuple[
+    DiscreteCoupledHJBProblem,
+    _CoefficientTable,
+    _RawBranchSet,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
     refined_problem = _refined_problem(problem)
     refined_starts = _refined_initial_selectors(problem, starts)
     refined_coefficients = _coefficient_table(refined_problem)
@@ -1098,9 +1140,26 @@ def solve_coupled_hjb_reference(
     maximum_difference = np.max(common_difference, axis=(1, 2, 3))
     refinement_scale = np.max(np.abs(refined_common), axis=(1, 2, 3))
     refinement_thresholds = absolute_tolerance + relative_tolerance * refinement_scale
+    return (
+        refined_problem,
+        refined_coefficients,
+        refined,
+        common_difference,
+        maximum_difference,
+        refinement_thresholds,
+    )
 
-    branch_statuses = np.empty((starts.shape[0],), dtype=np.int32)
-    for branch in range(starts.shape[0]):
+
+def _select_hjb_branch(
+    raw: _RawBranchSet,
+    refined: _RawBranchSet,
+    maximum_difference: np.ndarray,
+    refinement_thresholds: np.ndarray,
+    residual_tolerance: float,
+    /,
+) -> tuple[np.ndarray, int, DiscreteCoupledHJBStatus]:
+    branch_statuses = np.empty((raw.values.shape[0],), dtype=np.int32)
+    for branch in range(raw.values.shape[0]):
         finite = bool(
             raw.finite[branch]
             and refined.finite[branch]
@@ -1149,43 +1208,21 @@ def solve_coupled_hjb_reference(
         )
         selected_branch = int(np.argmin(finite_residuals))
     status = DiscreteCoupledHJBStatus(int(branch_statuses[selected_branch]))
-    successful = status == DiscreteCoupledHJBStatus.SUCCESS_LOCAL_FEEDBACK_FIXED_POINT
+    return branch_statuses, selected_branch, status
 
-    maximum_boundary_residual = max(
-        raw.boundary_residuals[selected_branch],
-        refined.boundary_residuals[selected_branch],
-    )
-    maximum_terminal_residual = max(
-        raw.terminal_residuals[selected_branch],
-        refined.terminal_residuals[selected_branch],
-    )
-    maximum_policy_residual = max(
-        raw.policy_evaluation_residuals[selected_branch],
-        refined.policy_evaluation_residuals[selected_branch],
-    )
-    maximum_gap = max(
-        raw.own_action_gaps[selected_branch],
-        refined.own_action_gaps[selected_branch],
-    )
-    maximum_fixed_point_residual = max(
-        raw.fixed_point_residuals[selected_branch],
-        refined.fixed_point_residuals[selected_branch],
-    )
-    finite = bool(
-        raw.finite[selected_branch]
-        and refined.finite[selected_branch]
-        and np.isfinite(maximum_difference[selected_branch])
-    )
-    boundary_passed = maximum_boundary_residual <= residual_tolerance
-    terminal_passed = maximum_terminal_residual <= residual_tolerance
-    policy_passed = maximum_policy_residual <= residual_tolerance
-    gap_passed = maximum_gap <= residual_tolerance
-    fixed_point_passed = bool(
-        raw.converged[selected_branch] and refined.converged[selected_branch]
-    )
-    refinement_passed = bool(
-        maximum_difference[selected_branch] <= refinement_thresholds[selected_branch]
-    )
+
+def _hjb_branch_evidence(
+    raw: _RawBranchSet,
+    refined: _RawBranchSet,
+    plan: CoupledHJBPolicyIterationPlan,
+    problem: DiscreteCoupledHJBProblem,
+    starts: np.ndarray,
+    identifiers: tuple[str, ...],
+    branch_statuses: np.ndarray,
+    maximum_difference: np.ndarray,
+    refinement_thresholds: np.ndarray,
+    /,
+) -> CoupledHJBBranchEvidence:
     between_branch_difference = _maximum_between_branches(raw.values)
     selector_dependence = any(
         not np.array_equal(raw.selectors[0], raw.selectors[branch])
@@ -1209,7 +1246,7 @@ def solve_coupled_hjb_reference(
         or between_branch_difference > plan.fixed_point_tolerance
     )
 
-    branch_evidence = CoupledHJBBranchEvidence(
+    return CoupledHJBBranchEvidence(
         initial_action_selectors=jnp.asarray(starts),
         final_action_selectors=jnp.asarray(raw.selectors),
         final_best_response_selectors=jnp.asarray(raw.best_response_selectors),
@@ -1260,6 +1297,104 @@ def solve_coupled_hjb_reference(
         branch_ids=identifiers,
         history_capacity=plan.maximum_iterations,
         branch_selection_id=_BRANCH_SELECTION_ID,
+    )
+
+
+def solve_coupled_hjb_reference(
+    problem: DiscreteCoupledHJBProblem,
+    plan: CoupledHJBPolicyIterationPlan,
+    /,
+    *,
+    initial_policy_selectors: ArrayLike | None = None,
+    branch_ids: Sequence[str] | None = None,
+    residual_tolerance: float = 1.0e-8,
+    refinement_absolute_tolerance: float = 2.0e-2,
+    refinement_relative_tolerance: float = 5.0e-2,
+) -> DiscreteCoupledHJBResult:
+    """Evaluate local feedback fixed-point branches on a bounded discrete grid.
+
+    The result is only finite-grid policy-iteration evidence for the supplied
+    starts, update order, damping, selector, and nested refinement. It does not
+    establish a viscosity solution, uniqueness, or a global game claim.
+    """
+
+    if not isinstance(problem, DiscreteCoupledHJBProblem):
+        raise TypeError("problem must be a DiscreteCoupledHJBProblem.")
+    if not isinstance(plan, CoupledHJBPolicyIterationPlan):
+        raise TypeError("plan must be a CoupledHJBPolicyIterationPlan.")
+    residual_tolerance = _nonnegative_tolerance(residual_tolerance, "residual_tolerance")
+    absolute_tolerance = _nonnegative_tolerance(
+        refinement_absolute_tolerance, "refinement_absolute_tolerance"
+    )
+    relative_tolerance = _nonnegative_tolerance(
+        refinement_relative_tolerance, "refinement_relative_tolerance"
+    )
+    starts = _initial_selectors(problem, initial_policy_selectors)
+    identifiers = _branch_ids(branch_ids, starts.shape[0])
+
+    coefficients = _coefficient_table(problem)
+    raw = _run_branches(problem, plan, coefficients, starts)
+    (
+        refined_problem,
+        refined_coefficients,
+        refined,
+        common_difference,
+        maximum_difference,
+        refinement_thresholds,
+    ) = _run_hjb_refinement(
+        problem, plan, starts, raw, absolute_tolerance, relative_tolerance
+    )
+
+    branch_statuses, selected_branch, status = _select_hjb_branch(
+        raw, refined, maximum_difference, refinement_thresholds, residual_tolerance
+    )
+    successful = status == DiscreteCoupledHJBStatus.SUCCESS_LOCAL_FEEDBACK_FIXED_POINT
+
+    maximum_boundary_residual = max(
+        raw.boundary_residuals[selected_branch],
+        refined.boundary_residuals[selected_branch],
+    )
+    maximum_terminal_residual = max(
+        raw.terminal_residuals[selected_branch],
+        refined.terminal_residuals[selected_branch],
+    )
+    maximum_policy_residual = max(
+        raw.policy_evaluation_residuals[selected_branch],
+        refined.policy_evaluation_residuals[selected_branch],
+    )
+    maximum_gap = max(
+        raw.own_action_gaps[selected_branch],
+        refined.own_action_gaps[selected_branch],
+    )
+    maximum_fixed_point_residual = max(
+        raw.fixed_point_residuals[selected_branch],
+        refined.fixed_point_residuals[selected_branch],
+    )
+    finite = bool(
+        raw.finite[selected_branch]
+        and refined.finite[selected_branch]
+        and np.isfinite(maximum_difference[selected_branch])
+    )
+    boundary_passed = maximum_boundary_residual <= residual_tolerance
+    terminal_passed = maximum_terminal_residual <= residual_tolerance
+    policy_passed = maximum_policy_residual <= residual_tolerance
+    gap_passed = maximum_gap <= residual_tolerance
+    fixed_point_passed = bool(
+        raw.converged[selected_branch] and refined.converged[selected_branch]
+    )
+    refinement_passed = bool(
+        maximum_difference[selected_branch] <= refinement_thresholds[selected_branch]
+    )
+    branch_evidence = _hjb_branch_evidence(
+        raw,
+        refined,
+        plan,
+        problem,
+        starts,
+        identifiers,
+        branch_statuses,
+        maximum_difference,
+        refinement_thresholds,
     )
     method = f"{_REFERENCE_METHOD}-{plan.update}"
     evidence = DiscreteCoupledHJBEvidence(

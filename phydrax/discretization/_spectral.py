@@ -24,7 +24,7 @@ from jax.typing import ArrayLike
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
-from ..typing import checked, parse
+from ..typing import checked, ConvertibleToArray, parse
 
 
 if TYPE_CHECKING:
@@ -552,6 +552,131 @@ class TensorModalTransform(StrictModule, NonTrainableState):
         return result
 
 
+def _bind_spectral_basis_report(
+    report: LaplacianEigenbasisReport | None,
+    legacy: bool,
+    identifier: str,
+    modes: int,
+    active: np.ndarray,
+    eigenvalues_host: np.ndarray,
+    canonical_values: np.ndarray,
+    residual: float,
+    orthogonality_tolerance: float,
+    negative_tolerance: float,
+    /,
+) -> LaplacianEigenbasisReport | None:
+    zero_count = int(np.count_nonzero(canonical_values == 0.0))
+    report_ = report
+    if legacy and report_ is None:
+        report_ = LaplacianEigenbasisReport(
+            method_id="provided",
+            source_id=identifier,
+            requested_modes=modes,
+            retained_modes=modes,
+            active_dimension=int(np.count_nonzero(active)),
+            zero_mode_count=zero_count,
+            canonicalized_zero_count=int(
+                np.count_nonzero(eigenvalues_host != canonical_values)
+            ),
+            exact=modes == int(np.count_nonzero(active)),
+            tail_certified=modes == int(np.count_nonzero(active)),
+            next_eigenvalue=float("inf"),
+            boundary_gap=float("inf"),
+            orthonormality_residual=residual,
+        )
+    if report_ is not None:
+        if not isinstance(report_, LaplacianEigenbasisReport):
+            raise TypeError("report must be LaplacianEigenbasisReport or None.")
+        if report_.retained_modes != modes:
+            raise ValueError("report.retained_modes must match the basis rank.")
+        if report_.active_dimension != int(np.count_nonzero(active)):
+            raise ValueError("report.active_dimension must match active_mask.")
+        if report_.zero_mode_count != zero_count:
+            raise ValueError("report.zero_mode_count must match the spectrum.")
+        if not np.isclose(
+            report_.orthonormality_residual,
+            residual,
+            rtol=1e-6,
+            atol=orthogonality_tolerance,
+        ):
+            raise ValueError(
+                "report.orthonormality_residual must match the measured residual."
+            )
+        if np.isfinite(report_.next_eigenvalue):
+            expected_gap = report_.next_eigenvalue - float(canonical_values[-1])
+            if expected_gap < -negative_tolerance or not np.isclose(
+                report_.boundary_gap,
+                max(0.0, expected_gap),
+                rtol=1e-6,
+                atol=max(negative_tolerance, orthogonality_tolerance),
+            ):
+                raise ValueError(
+                    "Finite next-eigenvalue provenance must follow the spectrum."
+                )
+    return report_
+
+
+def _decode_spectral_basis_input(
+    legacy: bool,
+    eigenbasis: tuple[ConvertibleToArray, ...],
+    analysis: ConvertibleToArray | None,
+    synthesis: ConvertibleToArray | None,
+    eigenvalues: ConvertibleToArray | None,
+    group_ids: ConvertibleToArray | None,
+    quadrature_weights: ConvertibleToArray | None,
+    analysis_metric: AbstractLinearOperator | None,
+    /,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+    if legacy:
+        if len(eigenbasis) != 3:
+            raise TypeError(
+                "Positional SpectralDecomposition construction requires "
+                "(eigenvalues, eigenfunctions, probability_measure)."
+            )
+        if any(
+            value is not None
+            for value in (
+                analysis,
+                synthesis,
+                eigenvalues,
+                group_ids,
+                quadrature_weights,
+                analysis_metric,
+            )
+        ):
+            raise TypeError(
+                "Positional eigenbasis construction cannot mix transform keywords."
+            )
+        eigenvalues_host = np.asarray(eigenbasis[0], dtype=np.float64).reshape((-1,))
+        synthesis_host = np.asarray(eigenbasis[1], dtype=np.float64)
+        quadrature_host = np.asarray(eigenbasis[2], dtype=np.float64).reshape((-1,))
+        if synthesis_host.ndim != 2:
+            raise ValueError("eigenfunctions must have shape (entity, mode).")
+        groups_host = _eigenspace_groups(eigenvalues_host, 1e-8)
+        analysis_host = synthesis_host.T * quadrature_host[None, :]
+    else:
+        if (
+            analysis is None
+            or synthesis is None
+            or eigenvalues is None
+            or group_ids is None
+        ):
+            raise TypeError(
+                "Transform construction requires analysis, synthesis, eigenvalues, "
+                "group_ids, and quadrature_weights or analysis_metric."
+            )
+        analysis_host = np.asarray(analysis)
+        synthesis_host = np.asarray(synthesis)
+        eigenvalues_host = np.asarray(eigenvalues, dtype=np.float64).reshape((-1,))
+        groups_host = np.asarray(group_ids, dtype=np.int32).reshape((-1,))
+        quadrature_host = (
+            None
+            if quadrature_weights is None
+            else np.asarray(quadrature_weights, dtype=np.float64).reshape((-1,))
+        )
+    return analysis_host, synthesis_host, eigenvalues_host, groups_host, quadrature_host
+
+
 @final
 class SpectralDecomposition(StrictModule, NonTrainableState):
     """Convenience pairing of an independent modal transform and operator spectrum."""
@@ -599,56 +724,18 @@ class SpectralDecomposition(StrictModule, NonTrainableState):
             if not isinstance(eigen_solve, EigenSolveResult):
                 raise TypeError("eigen_solve must be an EigenSolveResult or None.")
         legacy = bool(eigenbasis)
-        if legacy:
-            if len(eigenbasis) != 3:
-                raise TypeError(
-                    "Positional SpectralDecomposition construction requires "
-                    "(eigenvalues, eigenfunctions, probability_measure)."
-                )
-            if any(
-                value is not None
-                for value in (
-                    analysis,
-                    synthesis,
-                    eigenvalues,
-                    group_ids,
-                    quadrature_weights,
-                    analysis_metric,
-                )
-            ):
-                raise TypeError(
-                    "Positional eigenbasis construction cannot mix transform keywords."
-                )
-            eigenvalues_host = np.asarray(eigenbasis[0], dtype=np.float64).reshape((-1,))
-            synthesis_host = np.asarray(eigenbasis[1], dtype=np.float64)
-            quadrature_host = np.asarray(eigenbasis[2], dtype=np.float64).reshape((-1,))
-            if synthesis_host.ndim != 2:
-                raise ValueError("eigenfunctions must have shape (entity, mode).")
-            groups_host = _eigenspace_groups(eigenvalues_host, 1e-8)
-            analysis_host = synthesis_host.T * quadrature_host[None, :]
-        else:
-            if any(
-                value is None
-                for value in (
-                    analysis,
-                    synthesis,
-                    eigenvalues,
-                    group_ids,
-                )
-            ):
-                raise TypeError(
-                    "Transform construction requires analysis, synthesis, eigenvalues, "
-                    "group_ids, and quadrature_weights or analysis_metric."
-                )
-            analysis_host = np.asarray(analysis)
-            synthesis_host = np.asarray(synthesis)
-            eigenvalues_host = np.asarray(eigenvalues, dtype=np.float64).reshape((-1,))
-            groups_host = np.asarray(group_ids, dtype=np.int32).reshape((-1,))
-            quadrature_host = (
-                None
-                if quadrature_weights is None
-                else np.asarray(quadrature_weights, dtype=np.float64).reshape((-1,))
+        analysis_host, synthesis_host, eigenvalues_host, groups_host, quadrature_host = (
+            _decode_spectral_basis_input(
+                legacy,
+                eigenbasis,
+                analysis,
+                synthesis,
+                eigenvalues,
+                group_ids,
+                quadrature_weights,
+                analysis_metric,
             )
+        )
         modes = eigenvalues_host.size
         if synthesis_host.ndim != 2:
             raise ValueError("Synthesis must have shape (coordinate, mode).")
@@ -767,54 +854,18 @@ class SpectralDecomposition(StrictModule, NonTrainableState):
         identifier = str(decomposition_id)
         if not identifier:
             raise ValueError("Spectral decomposition_id must not be empty.")
-        zero_count = int(np.count_nonzero(canonical_values == 0.0))
-        report_ = report
-        if legacy and report_ is None:
-            report_ = LaplacianEigenbasisReport(
-                method_id="provided",
-                source_id=identifier,
-                requested_modes=modes,
-                retained_modes=modes,
-                active_dimension=int(np.count_nonzero(active)),
-                zero_mode_count=zero_count,
-                canonicalized_zero_count=int(
-                    np.count_nonzero(eigenvalues_host != canonical_values)
-                ),
-                exact=modes == int(np.count_nonzero(active)),
-                tail_certified=modes == int(np.count_nonzero(active)),
-                next_eigenvalue=float("inf"),
-                boundary_gap=float("inf"),
-                orthonormality_residual=residual,
-            )
-        if report_ is not None:
-            if not isinstance(report_, LaplacianEigenbasisReport):
-                raise TypeError("report must be LaplacianEigenbasisReport or None.")
-            if report_.retained_modes != modes:
-                raise ValueError("report.retained_modes must match the basis rank.")
-            if report_.active_dimension != int(np.count_nonzero(active)):
-                raise ValueError("report.active_dimension must match active_mask.")
-            if report_.zero_mode_count != zero_count:
-                raise ValueError("report.zero_mode_count must match the spectrum.")
-            if not np.isclose(
-                report_.orthonormality_residual,
-                residual,
-                rtol=1e-6,
-                atol=orthogonality_tolerance,
-            ):
-                raise ValueError(
-                    "report.orthonormality_residual must match the measured residual."
-                )
-            if np.isfinite(report_.next_eigenvalue):
-                expected_gap = report_.next_eigenvalue - float(canonical_values[-1])
-                if expected_gap < -negative_tolerance or not np.isclose(
-                    report_.boundary_gap,
-                    max(0.0, expected_gap),
-                    rtol=1e-6,
-                    atol=max(negative_tolerance, orthogonality_tolerance),
-                ):
-                    raise ValueError(
-                        "Finite next-eigenvalue provenance must follow the spectrum."
-                    )
+        report_ = _bind_spectral_basis_report(
+            report,
+            legacy,
+            identifier,
+            modes,
+            active,
+            eigenvalues_host,
+            canonical_values,
+            residual,
+            orthogonality_tolerance,
+            negative_tolerance,
+        )
         spectrum = OperatorSpectrum(
             transform,
             "laplacian",

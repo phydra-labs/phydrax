@@ -103,7 +103,7 @@ def _zero_curves() -> Any:
     )
 
 
-def test_deterministic_products_scenario_1() -> None:
+def test_fixed_bond_clean_dirty_and_accrued_prices_are_distinct_and_reconcile() -> None:
     fixed_leg = ResolvedFixedLeg(
         contract_id="bond-leg",
         schedule=_resolved_schedule(),
@@ -125,6 +125,9 @@ def test_deterministic_products_scenario_1() -> None:
     np.testing.assert_allclose(accrued, 2.0, atol=1e-6)
     np.testing.assert_allclose(dirty, 108.0, atol=1e-6)
     np.testing.assert_allclose(clean + accrued, dirty, atol=1e-6)
+
+
+def test_fra_start_discounting_and_futures_price_quote_conventions_are_explicit() -> None:
     schedule = _resolved_schedule(periods=1)
     simple_rate = 0.05
     projection = _curve(
@@ -177,6 +180,9 @@ def test_deterministic_products_scenario_1() -> None:
     np.testing.assert_allclose(start_amount, end_amount / 1.05, rtol=2e-5)
     np.testing.assert_allclose(future.model_quote(curves), 95.0, rtol=2e-5)
     np.testing.assert_allclose(future.present_value(curves), 1_000.0, rtol=2e-5)
+
+
+def test_cross_currency_swap_retains_both_notional_exchange_streams() -> None:
     schedule = _resolved_schedule()
     usd_discount = _curve("usd-discount", USD, jnp.zeros((4,)))
     usd_projection = _curve("usd-projection", USD, jnp.zeros((4,)), role="projection")
@@ -272,7 +278,7 @@ def test_payer_receiver_swap_parity_is_exact_under_identical_curves() -> None:
     )
 
 
-def test_deterministic_products_scenario_2() -> None:
+def test_deliverable_fx_forward_retains_two_known_notional_exchange_legs() -> None:
     curves = CurveSet(
         (
             _curve("eur-discount", EUR, jnp.zeros((4,))),
@@ -299,6 +305,9 @@ def test_deterministic_products_scenario_2() -> None:
     np.testing.assert_allclose(replay.amounts, jnp.asarray((100.0, -110.0)))
     assert replay.slot_currency_ids == (EUR.currency_id, USD.currency_id)
     np.testing.assert_allclose(forward.present_value(curves, 1.1), 0.0)
+
+
+def test_inflation_leg_distinguishes_known_and_projected_lagged_fixings() -> None:
     schedule = _resolved_schedule()
     discount = _curve("discount", USD, jnp.zeros((4,)))
     index = _curve(

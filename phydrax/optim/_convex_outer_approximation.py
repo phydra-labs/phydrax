@@ -407,6 +407,33 @@ def _finalize(
     return result
 
 
+def _offer_convex_cut(
+    cuts: list[ConvexMINLPCut],
+    cut: ConvexMINLPCut,
+    selected: ConvexMINLPOuterApproximation,
+    /,
+) -> bool:
+    for existing in cuts:
+        if existing.equality != cut.equality:
+            continue
+        if np.allclose(
+            np.asarray(existing.row),
+            np.asarray(cut.row),
+            atol=selected.duplicate_tolerance,
+            rtol=selected.duplicate_tolerance,
+        ) and np.isclose(
+            float(np.asarray(existing.rhs)),
+            float(np.asarray(cut.rhs)),
+            atol=selected.duplicate_tolerance,
+            rtol=selected.duplicate_tolerance,
+        ):
+            return False
+    if len(cuts) >= selected.maximum_cuts:
+        return False
+    cuts.append(cut)
+    return True
+
+
 def solve_convex_minlp(
     program: ConvexMixedIntegerNonlinearProgram,
     policy: ConvexMINLPOuterApproximation | None = None,
@@ -434,33 +461,13 @@ def solve_convex_minlp(
     def accept(cut: ConvexMINLPCut) -> bool:
         nonlocal cuts_proposed, cuts_accepted
         cuts_proposed += 1
-        for existing in cuts:
-            if existing.equality != cut.equality:
-                continue
-            if np.allclose(
-                np.asarray(existing.row),
-                np.asarray(cut.row),
-                atol=selected.duplicate_tolerance,
-                rtol=selected.duplicate_tolerance,
-            ) and np.isclose(
-                float(np.asarray(existing.rhs)),
-                float(np.asarray(cut.rhs)),
-                atol=selected.duplicate_tolerance,
-                rtol=selected.duplicate_tolerance,
-            ):
-                return False
-        if len(cuts) >= selected.maximum_cuts:
+        if not _offer_convex_cut(cuts, cut, selected):
             return False
-        cuts.append(cut)
         cuts_accepted += 1
         return True
 
-    midpoint = 0.5 * (program.variable_lower + program.variable_upper)
-    evaluation = program.evaluate(midpoint)
-    function_evaluations += 1
-    derivative_evaluations += 1
-    if not bool(np.asarray(evaluation.finite)):
-        work = ConvexMINLPWork(
+    def measured_work() -> ConvexMINLPWork:
+        return ConvexMINLPWork(
             *(
                 jnp.asarray(value, dtype=jnp.int32)
                 for value in (
@@ -475,6 +482,13 @@ def solve_convex_minlp(
                 )
             )
         )
+
+    midpoint = 0.5 * (program.variable_lower + program.variable_upper)
+    evaluation = program.evaluate(midpoint)
+    function_evaluations += 1
+    derivative_evaluations += 1
+    if not bool(np.asarray(evaluation.finite)):
+        work = measured_work()
         return _finalize(
             program,
             selected,
@@ -509,21 +523,7 @@ def solve_convex_minlp(
             )
         master_status = MixedIntegerStatus(int(np.asarray(last_master.status)))
         if master_status == MixedIntegerStatus.INFEASIBLE:
-            work = ConvexMINLPWork(
-                *(
-                    jnp.asarray(value, dtype=jnp.int32)
-                    for value in (
-                        master_solves,
-                        explored_nodes,
-                        function_evaluations,
-                        derivative_evaluations,
-                        cuts_proposed,
-                        cuts_accepted,
-                        candidates_audited,
-                        candidates_accepted,
-                    )
-                )
-            )
+            work = measured_work()
             return _finalize(
                 program,
                 selected,
@@ -541,21 +541,7 @@ def solve_convex_minlp(
                 if master_status == MixedIntegerStatus.WORK_LIMIT
                 else ConvexMINLPStatus.MASTER_FAILURE
             )
-            work = ConvexMINLPWork(
-                *(
-                    jnp.asarray(value, dtype=jnp.int32)
-                    for value in (
-                        master_solves,
-                        explored_nodes,
-                        function_evaluations,
-                        derivative_evaluations,
-                        cuts_proposed,
-                        cuts_accepted,
-                        candidates_audited,
-                        candidates_accepted,
-                    )
-                )
-            )
+            work = measured_work()
             return _finalize(
                 program,
                 selected,
@@ -611,21 +597,7 @@ def solve_convex_minlp(
                     if master_status == MixedIntegerStatus.OPTIMAL
                     else ConvexMINLPStatus.GAP_REACHED
                 )
-                work = ConvexMINLPWork(
-                    *(
-                        jnp.asarray(value, dtype=jnp.int32)
-                        for value in (
-                            master_solves,
-                            explored_nodes,
-                            function_evaluations,
-                            derivative_evaluations,
-                            cuts_proposed,
-                            cuts_accepted,
-                            candidates_audited,
-                            candidates_accepted,
-                        )
-                    )
-                )
+                work = measured_work()
                 return _finalize(
                     program,
                     selected,
@@ -643,21 +615,7 @@ def solve_convex_minlp(
     else:
         status = ConvexMINLPStatus.WORK_LIMIT
 
-    work = ConvexMINLPWork(
-        *(
-            jnp.asarray(value, dtype=jnp.int32)
-            for value in (
-                master_solves,
-                explored_nodes,
-                function_evaluations,
-                derivative_evaluations,
-                cuts_proposed,
-                cuts_accepted,
-                candidates_audited,
-                candidates_accepted,
-            )
-        )
-    )
+    work = measured_work()
     return _finalize(
         program,
         selected,

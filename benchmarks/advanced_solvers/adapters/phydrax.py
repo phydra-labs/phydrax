@@ -73,6 +73,484 @@ class _PhydraxState:
     refresh_host_to_device_bytes: int = 0
 
 
+def _setup_sparse_linear(
+    spec: CaseSpec, problem: SparseLinearProblem, phx: Any, jnp: Any
+) -> _PhydraxState:
+    properties = phx.linalg.OperatorProperties(
+        self_adjoint=True,
+        positive_definite=True,
+        evidence={
+            "self_adjoint": "construction",
+            "positive_definite": "construction",
+            "positive_semidefinite": "construction",
+        },
+    )
+    relation = phx.sparse.EdgeRelation(
+        jnp.asarray(problem.columns),
+        jnp.asarray(problem.rows),
+        source_size=problem.dimension,
+        target_size=problem.dimension,
+    )
+    space = phx.linalg.ArraySpace((problem.dimension,), dtype=jnp.float64)
+    operator = phx.sparse.SparseCoordinateOperator(
+        relation,
+        jnp.asarray(problem.coefficients),
+        source=space,
+        target=space,
+        properties=properties,
+        operator_id=f"benchmark:{problem.identity()['fingerprint']}",
+    )
+    native_problem = phx.linalg.LinearSystem(
+        operator,
+        problem_id=f"benchmark-system:{problem.identity()['fingerprint']}",
+    )
+    method = (
+        phx.linalg.ConjugateGradient()
+        if problem.block_size == 1
+        else phx.linalg.BlockCG()
+    )
+    policy = phx.linalg.LinearSolvePolicy(
+        method,
+        tolerance=phx.linalg.TolerancePolicy(
+            relative=spec.tolerances.relative,
+            absolute=spec.tolerances.absolute,
+            max_steps=spec.tolerances.max_steps,
+        ),
+        preconditioning=phx.linalg.PreconditioningPolicy(
+            phx.linalg.JacobiPreconditionerBuilder(relaxation=1.0)
+        ),
+        differentiation=phx.linalg.DifferentiationPolicy("none"),
+        failure=phx.linalg.FailurePolicy("status"),
+    )
+    return _PhydraxState(
+        spec=spec,
+        phx=phx,
+        native_problem=native_problem,
+        policy=policy,
+        rhs=jnp.asarray(problem.rhs),
+        host_to_device_bytes=int(
+            problem.rows.nbytes
+            + problem.columns.nbytes
+            + problem.coefficients.nbytes
+            + problem.rhs.nbytes
+        ),
+    )
+
+
+def _setup_general_eigen(
+    spec: CaseSpec, problem: GeneralEigenProblem, phx: Any, jnp: Any
+) -> _PhydraxState:
+    operator = phx.linalg.DenseLinearOperator(
+        jnp.asarray(problem.matrix),
+        operator_id=f"benchmark:{problem.identity()['fingerprint']}",
+    )
+    native_problem = phx.linalg.eigen.GeneralEigenproblem(
+        operator,
+        problem_id=f"benchmark-general-eigen:{problem.identity()['fingerprint']}",
+    )
+    subspace_dimension = min(
+        problem.matrix.shape[0],
+        max(problem.eigenpairs + 2, 2 * problem.eigenpairs),
+    )
+    policy = phx.linalg.eigen.GeneralEigenSolvePolicy(
+        phx.linalg.eigen.RestartedArnoldi(
+            subspace_dimension=subspace_dimension,
+        ),
+        transform=phx.linalg.eigen.StandardTransform(),
+        selection=phx.linalg.eigen.GeneralEigenSelection(
+            "largest-magnitude",
+            count=problem.eigenpairs,
+        ),
+        max_steps=spec.tolerances.max_steps,
+        tolerance=phx.linalg.eigen.GeneralEigenTolerancePolicy(
+            relative=spec.tolerances.relative,
+            absolute=spec.tolerances.absolute,
+        ),
+        initial_vector=jnp.linspace(
+            1.0,
+            2.0,
+            problem.matrix.shape[0],
+            dtype=jnp.float64,
+        ),
+        failure=phx.linalg.FailurePolicy("status"),
+    )
+    return _PhydraxState(
+        spec=spec,
+        phx=phx,
+        native_problem=native_problem,
+        policy=policy,
+        host_to_device_bytes=problem.matrix.nbytes,
+    )
+
+
+def _setup_mathematical_program(
+    spec: CaseSpec, problem: MathematicalProgramProblem, phx: Any, jnp: Any
+) -> _PhydraxState:
+    optim = import_module("phydrax.optim")
+    bounds = optim.Bounds(
+        jnp.asarray(problem.lower),
+        jnp.asarray(problem.upper),
+    )
+    if problem.variant in ("milp", "micp"):
+        return _setup_discrete_program(spec, problem, phx, jnp, optim, bounds)
+    if problem.variant == "lp":
+        native_problem = optim.LinearProgram(
+            jnp.asarray(problem.linear),
+            equality_matrix=jnp.asarray(problem.equality_matrix),
+            equality_rhs=jnp.asarray(problem.equality_rhs),
+            inequality_matrix=jnp.asarray(problem.inequality_matrix),
+            inequality_rhs=jnp.asarray(problem.inequality_rhs),
+            bounds=bounds,
+            problem_id=f"benchmark-lp:{problem.name}:{problem.seed}",
+        )
+        method = optim.DensePrimalDualQP()
+    elif problem.variant == "qp":
+        native_problem = optim.QuadraticProgram(
+            jnp.asarray(problem.quadratic),
+            jnp.asarray(problem.linear),
+            equality_matrix=jnp.asarray(problem.equality_matrix),
+            equality_rhs=jnp.asarray(problem.equality_rhs),
+            inequality_matrix=jnp.asarray(problem.inequality_matrix),
+            inequality_rhs=jnp.asarray(problem.inequality_rhs),
+            bounds=bounds,
+            problem_id=f"benchmark-qp:{problem.name}:{problem.seed}",
+        )
+        method = optim.DensePrimalDualQP()
+    else:
+        if problem.conic_matrix is None or problem.conic_rhs is None:
+            raise ValueError("SOCP benchmark lacks conic data")
+        native_problem = optim.ConicProgram(
+            jnp.asarray(problem.quadratic),
+            jnp.asarray(problem.linear),
+            jnp.asarray(problem.conic_matrix),
+            jnp.asarray(problem.conic_rhs),
+            optim.SecondOrderCone(problem.conic_matrix.shape[0]),
+            bounds=bounds,
+            problem_id=f"benchmark-socp:{problem.name}:{problem.seed}",
+        )
+        method = optim.ClarabelInteriorPoint(presolve=False)
+    policy = optim.ConvexSolvePolicy(
+        method,
+        termination=optim.ConvexTermination(
+            absolute=spec.tolerances.absolute,
+            relative=spec.tolerances.relative,
+            maximum_steps=spec.tolerances.max_steps,
+        ),
+    )
+    arrays = [
+        problem.linear,
+        problem.equality_matrix,
+        problem.equality_rhs,
+        problem.inequality_matrix,
+        problem.inequality_rhs,
+        problem.lower,
+        problem.upper,
+    ]
+    if problem.quadratic is not None:
+        arrays.append(problem.quadratic)
+    if problem.conic_matrix is not None and problem.conic_rhs is not None:
+        arrays.extend((problem.conic_matrix, problem.conic_rhs))
+    transferred_bytes = int(sum(array.nbytes for array in arrays))
+    return _PhydraxState(
+        spec=spec,
+        phx=phx,
+        native_problem=native_problem,
+        policy=policy,
+        host_to_device_bytes=transferred_bytes,
+    )
+
+
+def _setup_discrete_program(
+    spec: CaseSpec,
+    problem: MathematicalProgramProblem,
+    phx: Any,
+    jnp: Any,
+    optim: Any,
+    bounds: Any,
+) -> _PhydraxState:
+    termination = optim.ConvexTermination(
+        absolute=spec.tolerances.absolute,
+        relative=spec.tolerances.relative,
+        maximum_steps=spec.tolerances.max_steps,
+    )
+    if problem.variant == "milp":
+        relaxation = optim.LinearProgram(
+            jnp.asarray(problem.linear),
+            equality_matrix=jnp.asarray(problem.equality_matrix),
+            equality_rhs=jnp.asarray(problem.equality_rhs),
+            inequality_matrix=jnp.asarray(problem.inequality_matrix),
+            inequality_rhs=jnp.asarray(problem.inequality_rhs),
+            bounds=bounds,
+            problem_id=f"benchmark-milp:{problem.name}:{problem.seed}",
+        )
+        method = optim.NativeMixedIntegerBranchAndBound(
+            optim.ConvexSolvePolicy(
+                optim.DensePrimalDualQP(),
+                termination=termination,
+            )
+        )
+    else:
+        if problem.conic_matrix is None or problem.conic_rhs is None:
+            raise ValueError("MICP benchmark lacks conic data")
+        relaxation = optim.ConicProgram(
+            None,
+            jnp.asarray(problem.linear),
+            jnp.asarray(problem.conic_matrix),
+            jnp.asarray(problem.conic_rhs),
+            optim.SecondOrderCone(problem.conic_matrix.shape[0]),
+            bounds=bounds,
+            problem_id=f"benchmark-micp:{problem.name}:{problem.seed}",
+        )
+        method = optim.ConicOuterApproximation(
+            conic=optim.ConvexSolvePolicy(
+                optim.ClarabelInteriorPoint(presolve=False),
+                termination=termination,
+            ),
+            maximum_rounds=spec.tolerances.max_steps,
+            absolute_gap=spec.tolerances.absolute,
+            relative_gap=spec.tolerances.relative,
+        )
+    native_problem = optim.MixedIntegerProgram(
+        relaxation,
+        integer_indices=problem.integer_indices,
+        binary_indices=problem.binary_indices,
+        program_id=f"benchmark-{problem.variant}:{problem.name}:{problem.seed}",
+    )
+    policy = optim.MixedIntegerSolvePolicy(
+        method,
+        certification=optim.MixedIntegerCertification(
+            feasibility=spec.tolerances.absolute,
+            integrality=max(spec.tolerances.absolute, 1e-9),
+            objective=spec.tolerances.absolute,
+        ),
+    )
+    transferred_bytes = int(
+        sum(
+            array.nbytes
+            for array in (
+                problem.linear,
+                problem.equality_matrix,
+                problem.equality_rhs,
+                problem.inequality_matrix,
+                problem.inequality_rhs,
+                problem.lower,
+                problem.upper,
+            )
+        )
+        + (
+            0
+            if problem.conic_matrix is None or problem.conic_rhs is None
+            else problem.conic_matrix.nbytes + problem.conic_rhs.nbytes
+        )
+    )
+    return _PhydraxState(
+        spec=spec,
+        phx=phx,
+        native_problem=native_problem,
+        policy=policy,
+        host_to_device_bytes=transferred_bytes,
+    )
+
+
+def _setup_root_newton(
+    spec: CaseSpec,
+    problem: NonlinearProblem,
+    phx: Any,
+    nonlinear: Any,
+    residual: Any,
+    initial: Any,
+    target: Any,
+) -> tuple[Any, int]:
+    pattern_bytes = 0
+    linear_max_steps = spec.tolerances.max_steps
+    linear_method = phx.linalg.DenseLU()
+    preconditioning = None
+    jacobian_policy = nonlinear.JacobianPolicy()
+    if spec.solver_mode == "matrix-free":
+        linear_method = phx.linalg.GMRES(restart=16)
+    elif spec.solver_mode == "sparse":
+        if problem.grid_spacing is None:
+            raise ValueError("sparse root benchmark requires grid spacing")
+        dimension = problem.initial.size
+        indices = np.arange(dimension, dtype=np.int64)
+        pattern = phx.sparse.SparsePattern.from_coo(
+            np.concatenate((indices, indices[:-1], indices[1:])),
+            np.concatenate((indices, indices[1:], indices[:-1])),
+            (dimension, dimension),
+            symmetric=True,
+        )
+        pattern_bytes = 2 * (3 * dimension - 2) * np.dtype(np.int64).itemsize
+        properties = phx.linalg.OperatorProperties(
+            self_adjoint=True,
+            positive_definite=True,
+            evidence={
+                "self_adjoint": "construction",
+                "positive_definite": "construction",
+                "positive_semidefinite": "construction",
+            },
+        )
+        space = phx.linalg.PyTreeSpace(initial)
+        sparse_plan = phx.sparse.compile_sparse_jacobian(
+            residual,
+            initial,
+            source=space,
+            target=space,
+            sample_args=target,
+            structure=pattern,
+            compiler="native",
+            symmetric=True,
+            properties=properties,
+            plan_id=(f"benchmark-sparse-root:{problem.identity()['fingerprint']}"),
+        )
+        jacobian_policy = nonlinear.JacobianPolicy("sparse", sparse_plan=sparse_plan)
+        linear_method = phx.linalg.PCG()
+        linear_max_steps = max(linear_max_steps, dimension)
+        preconditioning = phx.linalg.PreconditioningPolicy(
+            phx.linalg.JacobiPreconditionerBuilder(relaxation=1.0)
+        )
+    linear_policy = phx.linalg.LinearSolvePolicy(
+        linear_method,
+        tolerance=phx.linalg.TolerancePolicy(
+            relative=spec.tolerances.relative,
+            absolute=spec.tolerances.absolute,
+            max_steps=linear_max_steps,
+        ),
+        preconditioning=preconditioning,
+        failure=phx.linalg.FailurePolicy("status"),
+    )
+    forcing_value = min(
+        max(spec.tolerances.relative, 1e-12),
+        0.5,
+    )
+    forcing_policy = (
+        nonlinear.NewtonForcingPolicy()
+        if spec.solver_mode == "sparse"
+        else nonlinear.NewtonForcingPolicy(
+            "constant",
+            initial=forcing_value,
+            minimum=forcing_value,
+            maximum=forcing_value,
+        )
+    )
+    method = nonlinear.NewtonKrylov(
+        jacobian_policy=jacobian_policy,
+        linear_policy=linear_policy,
+        forcing_policy=forcing_policy,
+    )
+    return method, pattern_bytes
+
+
+def _solve_nonlinear(
+    prepared_state: _PhydraxState, problem: NonlinearProblem
+) -> SolveResult:
+    if problem.variant == "root":
+        (
+            state,
+            status,
+            successful,
+            iterations,
+            jvp_evaluations,
+            linear_solves,
+            residual_evaluations,
+            jacobian_preparations,
+        ) = prepared_state.executable(prepared_state.prepared)
+        return SolveResult(
+            solution=state,
+            auxiliary={"status_code": status},
+            converged=successful,
+            message=(
+                "Phydrax nonlinear solve completed; status is in auxiliary evidence"
+            ),
+            operations={
+                "iterations": iterations,
+                "matvecs": jvp_evaluations,
+                "preconditioner_applications": None,
+                "linear_solves": linear_solves,
+                "nonlinear_evaluations": residual_evaluations,
+                "jacobian_evaluations": jacobian_preparations,
+            },
+        )
+    method, termination = prepared_state.policy
+    result = method.solve(
+        prepared_state.native_problem,
+        prepared_state.rhs,
+        termination=termination,
+    )
+    diagnostics = result.diagnostics
+    return SolveResult(
+        solution=result.state,
+        auxiliary={"status_code": result.status},
+        converged=result.successful,
+        message=("Phydrax nonlinear solve completed; status is in auxiliary evidence"),
+        operations={
+            "iterations": diagnostics.iterations,
+            "matvecs": diagnostics.jvp_evaluations,
+            "preconditioner_applications": None,
+            "linear_solves": diagnostics.linear_solves,
+            "nonlinear_evaluations": diagnostics.residual_evaluations,
+            "jacobian_evaluations": diagnostics.jacobian_preparations,
+        },
+    )
+
+
+def _solve_mathematical_program(
+    prepared_state: _PhydraxState, problem: MathematicalProgramProblem, phx: Any
+) -> SolveResult:
+    if problem.variant in ("milp", "micp"):
+        execution = phx.optim.solve_prepared_mixed_integer_program(
+            prepared_state.prepared
+        )
+        result = execution.result
+        return SolveResult(
+            solution=result.primal,
+            auxiliary={
+                "status_code": result.status,
+                "objective": result.objective,
+                "global_lower_bound": result.global_lower_bound,
+                "absolute_gap": result.absolute_gap,
+                "certificate": result.certificate,
+            },
+            converged=result.successful,
+            message=(
+                "Phydrax mixed-integer program completed with explicit "
+                "primal and global-bound evidence"
+            ),
+            operations={
+                "iterations": result.explored_nodes,
+                "matvecs": None,
+                "preconditioner_applications": None,
+                "linear_solves": result.work.relaxation_solves,
+                "nonlinear_evaluations": None,
+                "jacobian_evaluations": None,
+            },
+        )
+    execution = phx.optim.solve_convex_program(prepared_state.prepared)
+    result = execution.result
+    return SolveResult(
+        solution=result.primal,
+        auxiliary={
+            "status_code": result.status,
+            "objective": result.objective,
+            "certificate": result.certificate,
+            "equality_dual": result.equality_dual,
+            "inequality_dual": result.inequality_dual,
+            "lower_bound_dual": result.lower_bound_dual,
+            "upper_bound_dual": result.upper_bound_dual,
+            "cone_dual": result.cone_dual,
+        },
+        converged=result.successful,
+        message="Phydrax mathematical program completed with audited evidence",
+        operations={
+            "iterations": result.iterations,
+            "matvecs": None,
+            "preconditioner_applications": None,
+            "linear_solves": None,
+            "nonlinear_evaluations": None,
+            "jacobian_evaluations": None,
+        },
+    )
+
+
 class PhydraxAdapter(BenchmarkAdapter):
     """Public Phydrax paths for every common advanced-solver problem family."""
 
@@ -209,107 +687,9 @@ class PhydraxAdapter(BenchmarkAdapter):
         jnp = import_module("jax.numpy")
         problem = spec.problem
         if isinstance(problem, SparseLinearProblem):
-            properties = phx.linalg.OperatorProperties(
-                self_adjoint=True,
-                positive_definite=True,
-                evidence={
-                    "self_adjoint": "construction",
-                    "positive_definite": "construction",
-                    "positive_semidefinite": "construction",
-                },
-            )
-            relation = phx.sparse.EdgeRelation(
-                jnp.asarray(problem.columns),
-                jnp.asarray(problem.rows),
-                source_size=problem.dimension,
-                target_size=problem.dimension,
-            )
-            space = phx.linalg.ArraySpace((problem.dimension,), dtype=jnp.float64)
-            operator = phx.sparse.SparseCoordinateOperator(
-                relation,
-                jnp.asarray(problem.coefficients),
-                source=space,
-                target=space,
-                properties=properties,
-                operator_id=f"benchmark:{problem.identity()['fingerprint']}",
-            )
-            native_problem = phx.linalg.LinearSystem(
-                operator,
-                problem_id=f"benchmark-system:{problem.identity()['fingerprint']}",
-            )
-            method = (
-                phx.linalg.ConjugateGradient()
-                if problem.block_size == 1
-                else phx.linalg.BlockCG()
-            )
-            policy = phx.linalg.LinearSolvePolicy(
-                method,
-                tolerance=phx.linalg.TolerancePolicy(
-                    relative=spec.tolerances.relative,
-                    absolute=spec.tolerances.absolute,
-                    max_steps=spec.tolerances.max_steps,
-                ),
-                preconditioning=phx.linalg.PreconditioningPolicy(
-                    phx.linalg.JacobiPreconditionerBuilder(relaxation=1.0)
-                ),
-                differentiation=phx.linalg.DifferentiationPolicy("none"),
-                failure=phx.linalg.FailurePolicy("status"),
-            )
-            return _PhydraxState(
-                spec=spec,
-                phx=phx,
-                native_problem=native_problem,
-                policy=policy,
-                rhs=jnp.asarray(problem.rhs),
-                host_to_device_bytes=int(
-                    problem.rows.nbytes
-                    + problem.columns.nbytes
-                    + problem.coefficients.nbytes
-                    + problem.rhs.nbytes
-                ),
-            )
+            return _setup_sparse_linear(spec, problem, phx, jnp)
         if isinstance(problem, GeneralEigenProblem):
-            operator = phx.linalg.DenseLinearOperator(
-                jnp.asarray(problem.matrix),
-                operator_id=f"benchmark:{problem.identity()['fingerprint']}",
-            )
-            native_problem = phx.linalg.eigen.GeneralEigenproblem(
-                operator,
-                problem_id=f"benchmark-general-eigen:{problem.identity()['fingerprint']}",
-            )
-            subspace_dimension = min(
-                problem.matrix.shape[0],
-                max(problem.eigenpairs + 2, 2 * problem.eigenpairs),
-            )
-            policy = phx.linalg.eigen.GeneralEigenSolvePolicy(
-                phx.linalg.eigen.RestartedArnoldi(
-                    subspace_dimension=subspace_dimension,
-                ),
-                transform=phx.linalg.eigen.StandardTransform(),
-                selection=phx.linalg.eigen.GeneralEigenSelection(
-                    "largest-magnitude",
-                    count=problem.eigenpairs,
-                ),
-                max_steps=spec.tolerances.max_steps,
-                tolerance=phx.linalg.eigen.GeneralEigenTolerancePolicy(
-                    relative=spec.tolerances.relative,
-                    absolute=spec.tolerances.absolute,
-                ),
-                initial_vector=jnp.linspace(
-                    1.0,
-                    2.0,
-                    problem.matrix.shape[0],
-                    dtype=jnp.float64,
-                ),
-                failure=phx.linalg.FailurePolicy("status"),
-            )
-            return _PhydraxState(
-                spec=spec,
-                phx=phx,
-                native_problem=native_problem,
-                policy=policy,
-                host_to_device_bytes=problem.matrix.nbytes,
-            )
+            return _setup_general_eigen(spec, problem, phx, jnp)
         if isinstance(problem, NonlinearProblem):
             nonlinear = import_module("phydrax.nonlinear")
             target = jnp.asarray(problem.target)
@@ -332,90 +712,10 @@ class PhydraxAdapter(BenchmarkAdapter):
                 )
                 policy = termination
                 if spec.solver_mode != "default":
-                    linear_max_steps = spec.tolerances.max_steps
-                    linear_method = phx.linalg.DenseLU()
-                    preconditioning = None
-                    jacobian_policy = nonlinear.JacobianPolicy()
-                    if spec.solver_mode == "matrix-free":
-                        linear_method = phx.linalg.GMRES(restart=16)
-                    elif spec.solver_mode == "sparse":
-                        if problem.grid_spacing is None:
-                            raise ValueError(
-                                "sparse root benchmark requires grid spacing"
-                            )
-                        dimension = problem.initial.size
-                        indices = np.arange(dimension, dtype=np.int64)
-                        pattern = phx.sparse.SparsePattern.from_coo(
-                            np.concatenate((indices, indices[:-1], indices[1:])),
-                            np.concatenate((indices, indices[1:], indices[:-1])),
-                            (dimension, dimension),
-                            symmetric=True,
-                        )
-                        transferred_bytes += (
-                            2 * (3 * dimension - 2) * np.dtype(np.int64).itemsize
-                        )
-                        properties = phx.linalg.OperatorProperties(
-                            self_adjoint=True,
-                            positive_definite=True,
-                            evidence={
-                                "self_adjoint": "construction",
-                                "positive_definite": "construction",
-                                "positive_semidefinite": "construction",
-                            },
-                        )
-                        space = phx.linalg.PyTreeSpace(initial)
-                        sparse_plan = phx.sparse.compile_sparse_jacobian(
-                            residual,
-                            initial,
-                            source=space,
-                            target=space,
-                            sample_args=target,
-                            structure=pattern,
-                            compiler="native",
-                            symmetric=True,
-                            properties=properties,
-                            plan_id=(
-                                "benchmark-sparse-root:"
-                                f"{problem.identity()['fingerprint']}"
-                            ),
-                        )
-                        jacobian_policy = nonlinear.JacobianPolicy(
-                            "sparse", sparse_plan=sparse_plan
-                        )
-                        linear_method = phx.linalg.PCG()
-                        linear_max_steps = max(linear_max_steps, dimension)
-                        preconditioning = phx.linalg.PreconditioningPolicy(
-                            phx.linalg.JacobiPreconditionerBuilder(relaxation=1.0)
-                        )
-                    linear_policy = phx.linalg.LinearSolvePolicy(
-                        linear_method,
-                        tolerance=phx.linalg.TolerancePolicy(
-                            relative=spec.tolerances.relative,
-                            absolute=spec.tolerances.absolute,
-                            max_steps=linear_max_steps,
-                        ),
-                        preconditioning=preconditioning,
-                        failure=phx.linalg.FailurePolicy("status"),
+                    method, pattern_bytes = _setup_root_newton(
+                        spec, problem, phx, nonlinear, residual, initial, target
                     )
-                    forcing_value = min(
-                        max(spec.tolerances.relative, 1e-12),
-                        0.5,
-                    )
-                    forcing_policy = (
-                        nonlinear.NewtonForcingPolicy()
-                        if spec.solver_mode == "sparse"
-                        else nonlinear.NewtonForcingPolicy(
-                            "constant",
-                            initial=forcing_value,
-                            minimum=forcing_value,
-                            maximum=forcing_value,
-                        )
-                    )
-                    method = nonlinear.NewtonKrylov(
-                        jacobian_policy=jacobian_policy,
-                        linear_policy=linear_policy,
-                        forcing_policy=forcing_policy,
-                    )
+                    transferred_bytes += pattern_bytes
             else:
                 if (
                     problem.lower is None
@@ -534,159 +834,7 @@ class PhydraxAdapter(BenchmarkAdapter):
                 host_to_device_bytes=transferred_bytes,
             )
         if isinstance(problem, MathematicalProgramProblem):
-            optim = import_module("phydrax.optim")
-            bounds = optim.Bounds(
-                jnp.asarray(problem.lower),
-                jnp.asarray(problem.upper),
-            )
-            if problem.variant in ("milp", "micp"):
-                termination = optim.ConvexTermination(
-                    absolute=spec.tolerances.absolute,
-                    relative=spec.tolerances.relative,
-                    maximum_steps=spec.tolerances.max_steps,
-                )
-                if problem.variant == "milp":
-                    relaxation = optim.LinearProgram(
-                        jnp.asarray(problem.linear),
-                        equality_matrix=jnp.asarray(problem.equality_matrix),
-                        equality_rhs=jnp.asarray(problem.equality_rhs),
-                        inequality_matrix=jnp.asarray(problem.inequality_matrix),
-                        inequality_rhs=jnp.asarray(problem.inequality_rhs),
-                        bounds=bounds,
-                        problem_id=f"benchmark-milp:{problem.name}:{problem.seed}",
-                    )
-                    method = optim.NativeMixedIntegerBranchAndBound(
-                        optim.ConvexSolvePolicy(
-                            optim.DensePrimalDualQP(),
-                            termination=termination,
-                        )
-                    )
-                else:
-                    if problem.conic_matrix is None or problem.conic_rhs is None:
-                        raise ValueError("MICP benchmark lacks conic data")
-                    relaxation = optim.ConicProgram(
-                        None,
-                        jnp.asarray(problem.linear),
-                        jnp.asarray(problem.conic_matrix),
-                        jnp.asarray(problem.conic_rhs),
-                        optim.SecondOrderCone(problem.conic_matrix.shape[0]),
-                        bounds=bounds,
-                        problem_id=f"benchmark-micp:{problem.name}:{problem.seed}",
-                    )
-                    method = optim.ConicOuterApproximation(
-                        conic=optim.ConvexSolvePolicy(
-                            optim.ClarabelInteriorPoint(presolve=False),
-                            termination=termination,
-                        ),
-                        maximum_rounds=spec.tolerances.max_steps,
-                        absolute_gap=spec.tolerances.absolute,
-                        relative_gap=spec.tolerances.relative,
-                    )
-                native_problem = optim.MixedIntegerProgram(
-                    relaxation,
-                    integer_indices=problem.integer_indices,
-                    binary_indices=problem.binary_indices,
-                    program_id=f"benchmark-{problem.variant}:{problem.name}:{problem.seed}",
-                )
-                policy = optim.MixedIntegerSolvePolicy(
-                    method,
-                    certification=optim.MixedIntegerCertification(
-                        feasibility=spec.tolerances.absolute,
-                        integrality=max(spec.tolerances.absolute, 1e-9),
-                        objective=spec.tolerances.absolute,
-                    ),
-                )
-                transferred_bytes = int(
-                    sum(
-                        array.nbytes
-                        for array in (
-                            problem.linear,
-                            problem.equality_matrix,
-                            problem.equality_rhs,
-                            problem.inequality_matrix,
-                            problem.inequality_rhs,
-                            problem.lower,
-                            problem.upper,
-                        )
-                    )
-                    + (
-                        0
-                        if problem.conic_matrix is None or problem.conic_rhs is None
-                        else problem.conic_matrix.nbytes + problem.conic_rhs.nbytes
-                    )
-                )
-                return _PhydraxState(
-                    spec=spec,
-                    phx=phx,
-                    native_problem=native_problem,
-                    policy=policy,
-                    host_to_device_bytes=transferred_bytes,
-                )
-            if problem.variant == "lp":
-                native_problem = optim.LinearProgram(
-                    jnp.asarray(problem.linear),
-                    equality_matrix=jnp.asarray(problem.equality_matrix),
-                    equality_rhs=jnp.asarray(problem.equality_rhs),
-                    inequality_matrix=jnp.asarray(problem.inequality_matrix),
-                    inequality_rhs=jnp.asarray(problem.inequality_rhs),
-                    bounds=bounds,
-                    problem_id=f"benchmark-lp:{problem.name}:{problem.seed}",
-                )
-                method = optim.DensePrimalDualQP()
-            elif problem.variant == "qp":
-                native_problem = optim.QuadraticProgram(
-                    jnp.asarray(problem.quadratic),
-                    jnp.asarray(problem.linear),
-                    equality_matrix=jnp.asarray(problem.equality_matrix),
-                    equality_rhs=jnp.asarray(problem.equality_rhs),
-                    inequality_matrix=jnp.asarray(problem.inequality_matrix),
-                    inequality_rhs=jnp.asarray(problem.inequality_rhs),
-                    bounds=bounds,
-                    problem_id=f"benchmark-qp:{problem.name}:{problem.seed}",
-                )
-                method = optim.DensePrimalDualQP()
-            else:
-                if problem.conic_matrix is None or problem.conic_rhs is None:
-                    raise ValueError("SOCP benchmark lacks conic data")
-                native_problem = optim.ConicProgram(
-                    jnp.asarray(problem.quadratic),
-                    jnp.asarray(problem.linear),
-                    jnp.asarray(problem.conic_matrix),
-                    jnp.asarray(problem.conic_rhs),
-                    optim.SecondOrderCone(problem.conic_matrix.shape[0]),
-                    bounds=bounds,
-                    problem_id=f"benchmark-socp:{problem.name}:{problem.seed}",
-                )
-                method = optim.ClarabelInteriorPoint(presolve=False)
-            policy = optim.ConvexSolvePolicy(
-                method,
-                termination=optim.ConvexTermination(
-                    absolute=spec.tolerances.absolute,
-                    relative=spec.tolerances.relative,
-                    maximum_steps=spec.tolerances.max_steps,
-                ),
-            )
-            arrays = [
-                problem.linear,
-                problem.equality_matrix,
-                problem.equality_rhs,
-                problem.inequality_matrix,
-                problem.inequality_rhs,
-                problem.lower,
-                problem.upper,
-            ]
-            if problem.quadratic is not None:
-                arrays.append(problem.quadratic)
-            if problem.conic_matrix is not None and problem.conic_rhs is not None:
-                arrays.extend((problem.conic_matrix, problem.conic_rhs))
-            transferred_bytes = int(sum(array.nbytes for array in arrays))
-            return _PhydraxState(
-                spec=spec,
-                phx=phx,
-                native_problem=native_problem,
-                policy=policy,
-                host_to_device_bytes=transferred_bytes,
-            )
+            return _setup_mathematical_program(spec, problem, phx, jnp)
         if isinstance(problem, ContinuationProblem):
             continuation = import_module("phydrax.continuation")
             nonlinear = import_module("phydrax.nonlinear")
@@ -951,111 +1099,9 @@ class PhydraxAdapter(BenchmarkAdapter):
                 },
             )
         if isinstance(problem, NonlinearProblem):
-            if problem.variant == "root":
-                (
-                    state,
-                    status,
-                    successful,
-                    iterations,
-                    jvp_evaluations,
-                    linear_solves,
-                    residual_evaluations,
-                    jacobian_preparations,
-                ) = prepared_state.executable(prepared_state.prepared)
-                return SolveResult(
-                    solution=state,
-                    auxiliary={"status_code": status},
-                    converged=successful,
-                    message=(
-                        "Phydrax nonlinear solve completed; status is in "
-                        "auxiliary evidence"
-                    ),
-                    operations={
-                        "iterations": iterations,
-                        "matvecs": jvp_evaluations,
-                        "preconditioner_applications": None,
-                        "linear_solves": linear_solves,
-                        "nonlinear_evaluations": residual_evaluations,
-                        "jacobian_evaluations": jacobian_preparations,
-                    },
-                )
-            method, termination = prepared_state.policy
-            result = method.solve(
-                prepared_state.native_problem,
-                prepared_state.rhs,
-                termination=termination,
-            )
-            diagnostics = result.diagnostics
-            return SolveResult(
-                solution=result.state,
-                auxiliary={"status_code": result.status},
-                converged=result.successful,
-                message=(
-                    "Phydrax nonlinear solve completed; status is in auxiliary evidence"
-                ),
-                operations={
-                    "iterations": diagnostics.iterations,
-                    "matvecs": diagnostics.jvp_evaluations,
-                    "preconditioner_applications": None,
-                    "linear_solves": diagnostics.linear_solves,
-                    "nonlinear_evaluations": diagnostics.residual_evaluations,
-                    "jacobian_evaluations": diagnostics.jacobian_preparations,
-                },
-            )
+            return _solve_nonlinear(prepared_state, problem)
         if isinstance(problem, MathematicalProgramProblem):
-            if problem.variant in ("milp", "micp"):
-                execution = phx.optim.solve_prepared_mixed_integer_program(
-                    prepared_state.prepared
-                )
-                result = execution.result
-                return SolveResult(
-                    solution=result.primal,
-                    auxiliary={
-                        "status_code": result.status,
-                        "objective": result.objective,
-                        "global_lower_bound": result.global_lower_bound,
-                        "absolute_gap": result.absolute_gap,
-                        "certificate": result.certificate,
-                    },
-                    converged=result.successful,
-                    message=(
-                        "Phydrax mixed-integer program completed with explicit "
-                        "primal and global-bound evidence"
-                    ),
-                    operations={
-                        "iterations": result.explored_nodes,
-                        "matvecs": None,
-                        "preconditioner_applications": None,
-                        "linear_solves": result.work.relaxation_solves,
-                        "nonlinear_evaluations": None,
-                        "jacobian_evaluations": None,
-                    },
-                )
-            execution = phx.optim.solve_convex_program(prepared_state.prepared)
-            result = execution.result
-            return SolveResult(
-                solution=result.primal,
-                auxiliary={
-                    "status_code": result.status,
-                    "objective": result.objective,
-                    "certificate": result.certificate,
-                    "equality_dual": result.equality_dual,
-                    "inequality_dual": result.inequality_dual,
-                    "lower_bound_dual": result.lower_bound_dual,
-                    "upper_bound_dual": result.upper_bound_dual,
-                    "cone_dual": result.cone_dual,
-                },
-                converged=result.successful,
-                message="Phydrax mathematical program completed with audited evidence",
-                operations={
-                    "iterations": result.iterations,
-                    "matvecs": None,
-                    "preconditioner_applications": None,
-                    "linear_solves": None,
-                    "nonlinear_evaluations": None,
-                    "jacobian_evaluations": None,
-                },
-            )
+            return _solve_mathematical_program(prepared_state, problem, phx)
         if isinstance(problem, OptimizationProblem):
             result = prepared_state.prepared(prepared_state.rhs)
             diagnostics = result.diagnostics

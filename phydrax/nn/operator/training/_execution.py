@@ -61,10 +61,10 @@ def nondimensionalize_batch(
     """Map physical source values into task execution units."""
     inputs = dict(batch.inputs)
     for field in task.source_fields:
-        assert field.source_name is not None
-        if field.source_name not in inputs:
+        source_name = field._source_binding()
+        if source_name not in inputs:
             continue
-        samples = inputs[field.source_name]
+        samples = inputs[source_name]
         if isinstance(samples, NURBSPatchSamples):
             if field.channel_count == 0 or samples.patch_features is None:
                 continue
@@ -75,7 +75,7 @@ def nondimensionalize_batch(
                 values,
                 jnp.zeros((), dtype=values.dtype),
             )
-            inputs[field.source_name] = NURBSPatchSamples(
+            inputs[source_name] = NURBSPatchSamples(
                 control_points=samples.control_points,
                 control_weights=samples.control_weights,
                 control_param_coords=samples.control_param_coords,
@@ -95,7 +95,7 @@ def nondimensionalize_batch(
         if field.representation == "geometry" and field.channel_count == 0:
             continue
         if samples.values is None:
-            raise ValueError(f"Source {field.source_name!r} has no values.")
+            raise ValueError(f"Source {source_name!r} has no values.")
         values = field.nondimensionalize(jnp.asarray(samples.values))
         mask = samples.mask_array(case_shape=batch.case_shape)
         trailing = (1,) * (values.ndim - mask.ndim)
@@ -104,7 +104,7 @@ def nondimensionalize_batch(
             values,
             jnp.zeros((), dtype=values.dtype),
         )
-        inputs[field.source_name] = function_samples_with_values(samples, values)
+        inputs[source_name] = function_samples_with_values(samples, values)
     return OperatorBatch(
         inputs=inputs,
         queries=batch.queries,
@@ -147,12 +147,8 @@ def nondimensionalize_targets(
                 f"Target alias {name!r} resolves to unknown task target {canonical_name!r}."
             )
         specification = by_name[canonical_name]
-        assert specification.query_name is not None
-        assert specification.output_spec is not None
-        if (
-            field.query_name != specification.query_name
-            or field.spec.to_dict() != specification.output_spec.to_dict()
-        ):
+        query_name, output = specification._target_binding()
+        if field.query_name != query_name or field.spec.to_dict() != output.to_dict():
             raise ValueError(
                 f"Target field {name!r} does not match routed task field {canonical_name!r}."
             )
@@ -224,8 +220,8 @@ def bind_operator_outputs(
         raise ValueError(f"port_mapping leaves task target fields {unbound} unbound.")
     ports = frozendict(output_ports)
     for name, target in _operator_output_routes(task, ports, evidence):
-        assert target.output_spec is not None
-        if declared[name].to_dict() != target.output_spec.to_dict():
+        _, output = target._target_binding()
+        if declared[name].to_dict() != output.to_dict():
             raise ValueError(
                 f"Model output {name!r} contract disagrees with task target "
                 f"{target.name!r}."
@@ -277,36 +273,35 @@ def physicalize_prediction(
         )
     fields: dict[str, OperatorFieldBatch] = {}
     for model_name, target in routes:
-        assert target.output_spec is not None
-        assert target.query_name is not None
+        query_name, output = target._target_binding()
         raw_field = prediction.field(model_name)
-        if raw_field.query_name != target.query_name:
+        if raw_field.query_name != query_name:
             raise ValueError(
                 f"Model output {target.name!r} is bound to query "
-                f"{raw_field.query_name!r}, expected {target.query_name!r}."
+                f"{raw_field.query_name!r}, expected {query_name!r}."
             )
         if (
-            target.output_spec.classification is not None
-            and raw_field.spec.to_dict() != target.output_spec.to_dict()
+            output.classification is not None
+            and raw_field.spec.to_dict() != output.to_dict()
         ):
             raise ValueError(
                 f"Model output {target.name!r} does not preserve classification semantics."
             )
         values = raw_field.values
-        if normalization is not None and target.output_spec.classification is None:
+        if normalization is not None and output.classification is None:
             if target.name not in normalization.targets:
                 raise KeyError(f"Missing normalizer for target field {target.name!r}.")
             values = normalization.targets[target.name].denormalize(values)
         values = target.dimensionalize(values)
-        values = target.output_spec.validate_prediction(
+        values = output.validate_prediction(
             values,
             physical_batch,
-            query_name=target.query_name,
+            query_name=query_name,
         )
         fields[target.name] = OperatorFieldBatch(
             values,
-            query_name=target.query_name,
-            spec=target.output_spec,
+            query_name=query_name,
+            spec=output,
         )
     physical = OperatorPrediction(
         fields,

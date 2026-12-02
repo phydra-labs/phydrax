@@ -365,10 +365,10 @@ def _coordinate_representation_exact(
     /,
 ) -> bool:
     if expression.op == "coordinate":
-        assert expression.symbol is not None
+        symbol_name = expression._require_operand(expression.symbol, "symbol")
         return all(
             discretization.axes[axis].family in ("chebyshev", "legendre")
-            for axis in coordinate_axes[expression.symbol]
+            for axis in coordinate_axes[symbol_name]
         )
     return all(
         _coordinate_representation_exact(argument, coordinate_axes, discretization)

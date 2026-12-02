@@ -37,31 +37,36 @@ def _values(topology: Any, seed: Any, *, components: Any = 2) -> Any:
     return jnp.where(topology.workset.leaf_valid[:, None], jnp.asarray(values), 0.0)
 
 
-def test_forest_amr_distributed_scenario_1() -> None:
-    for stencil in ["face", "corner"]:
-        _, topology = _topology()
-        weights = np.linspace(1.0, 3.0, topology.leaf_count)
-        partition = phx.discretization.ForestPartitionPlan(
-            4, ghost_stencil=phx.discretization.AMRBalanceStencil(stencil)
-        ).prepare(topology, weights=weights)
-        owners = np.asarray(partition.owners)[: topology.leaf_count]
-        assert np.all(np.diff(owners) >= 0)
-        assert partition.evidence.maximum_imbalance < 0.25
-        assert min(partition.evidence.ghost_counts) > 0
-        values = _values(topology, 1)
-        np.testing.assert_array_equal(partition.unpack(partition.pack(values)), values)
-        workset = topology.workset
-        face_valid = np.asarray(workset.face_valid)
-        face_minus = np.asarray(workset.face_minus)[face_valid]
-        face_plus = np.asarray(workset.face_plus)[face_valid]
-        for part in range(4):
-            touching = np.flatnonzero(
-                (owners[face_minus] == part) | (owners[face_plus] == part)
-            )
-            local = np.asarray(partition.local_face_ids[part])[
-                np.asarray(partition.local_face_valid[part])
-            ]
-            np.testing.assert_array_equal(np.sort(local), touching)
+@pytest.mark.parametrize("stencil", ["face", "corner"])
+def test_partition_owns_weighted_morton_ranges_with_closed_ghost_layers(
+    stencil: Any,
+) -> None:
+    _, topology = _topology()
+    weights = np.linspace(1.0, 3.0, topology.leaf_count)
+    partition = phx.discretization.ForestPartitionPlan(
+        4, ghost_stencil=phx.discretization.AMRBalanceStencil(stencil)
+    ).prepare(topology, weights=weights)
+    owners = np.asarray(partition.owners)[: topology.leaf_count]
+    assert np.all(np.diff(owners) >= 0)
+    assert partition.evidence.maximum_imbalance < 0.25
+    assert min(partition.evidence.ghost_counts) > 0
+    values = _values(topology, 1)
+    np.testing.assert_array_equal(partition.unpack(partition.pack(values)), values)
+    workset = topology.workset
+    face_valid = np.asarray(workset.face_valid)
+    face_minus = np.asarray(workset.face_minus)[face_valid]
+    face_plus = np.asarray(workset.face_plus)[face_valid]
+    for part in range(4):
+        touching = np.flatnonzero(
+            (owners[face_minus] == part) | (owners[face_plus] == part)
+        )
+        local = np.asarray(partition.local_face_ids[part])[
+            np.asarray(partition.local_face_valid[part])
+        ]
+        np.testing.assert_array_equal(np.sort(local), touching)
+
+
+def test_migration_after_adaptation_moves_and_transfers_conservatively() -> None:
     compiler, source = _topology()
     marks = np.zeros((source.signature.leaf_capacity,), dtype=np.int8)
     marks[[8, 9]] = 1

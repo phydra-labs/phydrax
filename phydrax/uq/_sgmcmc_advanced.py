@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import equinox as eqx
 import jax
@@ -247,6 +247,63 @@ class AdvancedSGMCMCResult(StrictModule):
     problem_fingerprint: str = eqx.field(static=True)
 
 
+class _SGHMCSettings(NamedTuple):
+    friction: Array
+    noise: GradientNoiseCovarianceConfig
+
+
+def _sghmc_step(
+    state: SGHMCState,
+    gradient: Array,
+    key: Array,
+    epsilon: Array,
+    friction: Array,
+    /,
+    *,
+    finish_pilot: bool,
+) -> SGHMCState:
+    friction_vector = jnp.broadcast_to(friction, state.position.shape)
+    noise_state = state.noise.update(gradient)
+    if noise_state.phase == "pilot" and finish_pilot:
+        noise_state = noise_state.freeze()
+    b_hat = 0.5 * epsilon * noise_state.diagonal
+    diffusion = friction_vector - b_hat
+    diffusion = eqx.error_if(
+        diffusion,
+        jnp.any(~jnp.isfinite(diffusion)) | jnp.any(diffusion < 0.0),
+        "SGHMC friction minus estimated gradient noise is not PSD.",
+    )
+    random = jr.normal(key, state.position.shape, dtype=state.position.dtype)
+    momentum = (
+        state.momentum
+        + epsilon * gradient
+        - epsilon * friction_vector * state.momentum
+        + jnp.sqrt(2.0 * epsilon * diffusion) * random
+    )
+    return SGHMCState(state.position + epsilon * momentum, momentum, noise_state)
+
+
+def _psgld_step(
+    state: PSGLDState,
+    gradient: Array,
+    key: Array,
+    epsilon: Array,
+    geometry: RMSPropGeometryConfig,
+    /,
+) -> PSGLDState:
+    square_average = (
+        geometry.decay * state.square_average + (1.0 - geometry.decay) * gradient**2
+    )
+    metric = 1.0 / (geometry.regularization + jnp.sqrt(square_average))
+    random = jr.normal(key, state.position.shape, dtype=state.position.dtype)
+    position = (
+        state.position
+        + 0.5 * epsilon * metric * gradient
+        + jnp.sqrt(epsilon * metric) * random
+    )
+    return PSGLDState(position, square_average)
+
+
 def sample_sghmc(
     problem: MinibatchPosteriorProblem,
     source: MinibatchSource,
@@ -269,15 +326,15 @@ def sample_sghmc(
         source,
         key=key,
         schedule=schedule,
-        algorithm="sghmc",
-        friction=jnp.asarray(friction, dtype=jnp.float64),
-        geometry=None,
+        settings=_SGHMCSettings(
+            jnp.asarray(friction, dtype=jnp.float64),
+            GradientNoiseCovarianceConfig() if noise is None else noise,
+        ),
         num_chains=num_chains,
         num_burnin=num_burnin,
         num_samples=num_samples,
         steps_per_sample=steps_per_sample,
         initial_position=initial_position,
-        noise_config=(GradientNoiseCovarianceConfig() if noise is None else noise),
         continuation=continuation,
     )
 
@@ -309,15 +366,12 @@ def sample_psgld(
         source,
         key=key,
         schedule=schedule,
-        algorithm="psgld",
-        friction=None,
-        geometry=geometry_,
+        settings=geometry_,
         num_chains=num_chains,
         num_burnin=num_burnin,
         num_samples=num_samples,
         steps_per_sample=steps_per_sample,
         initial_position=initial_position,
-        noise_config=None,
         continuation=continuation,
     )
 
@@ -329,15 +383,12 @@ def _sample_advanced(
     *,
     key: Array,
     schedule: SGMCMCStepSchedule,
-    algorithm: Literal["sghmc", "psgld"],
-    friction: Array | None,
-    geometry: RMSPropGeometryConfig | None,
+    settings: _SGHMCSettings | RMSPropGeometryConfig,
     num_chains: int,
     num_burnin: int,
     num_samples: int,
     steps_per_sample: int,
     initial_position: PyTree[Any] | None,
-    noise_config: GradientNoiseCovarianceConfig | None,
     continuation: AdvancedSGMCMCResult | None,
 ) -> AdvancedSGMCMCResult:
     if not isinstance(problem, MinibatchPosteriorProblem):
@@ -360,11 +411,12 @@ def _sample_advanced(
             "Chain/draw/thinning counts must be positive; burnin nonnegative."
         )
     if (
-        noise_config is not None
-        and noise_config.phase == "all"
+        isinstance(settings, _SGHMCSettings)
+        and settings.noise.phase == "all"
         and schedule.kind == "constant"
     ):
         raise ValueError("Online-all covariance requires a decreasing schedule.")
+    algorithm = "sghmc" if isinstance(settings, _SGHMCSettings) else "psgld"
     reference = problem.initial_position if initial_position is None else initial_position
     flat_reference, unravel = ravel_pytree(reference)
     dimension = flat_reference.size
@@ -382,18 +434,22 @@ def _sample_advanced(
         if not bool(jnp.array_equal(continuation.root_key, key)):
             raise ValueError("Continuation requires the original root key.")
         states = continuation.final_states
+        expected_state = (
+            SGHMCState if isinstance(settings, _SGHMCSettings) else PSGLDState
+        )
+        if any(not isinstance(state, expected_state) for state in states):
+            raise ValueError("Continuation chain state does not match the algorithm.")
         start_update = continuation.final_update
     else:
         starts = jnp.broadcast_to(flat_reference, (chains, dimension))
         start_update = 0
-        if algorithm == "sghmc":
-            assert noise_config is not None
+        if isinstance(settings, _SGHMCSettings):
             states = tuple(
                 SGHMCState(
                     starts[index],
                     jnp.zeros((dimension,), dtype=flat_reference.dtype),
                     SGMCMCNoiseCovarianceState.initialize(
-                        dimension, config=noise_config, dtype=flat_reference.dtype
+                        dimension, config=settings.noise, dtype=flat_reference.dtype
                     ),
                 )
                 for index in range(chains)
@@ -408,7 +464,7 @@ def _sample_advanced(
             )
     if len(states) != chains:
         raise ValueError("Continuation chain count changed.")
-    states = jax.tree.map(lambda *values: jnp.stack(values), *states)
+    batched_states = jax.tree.map(lambda *values: jnp.stack(values), *states)
     chain_indices = jnp.arange(chains, dtype=jnp.uint32)
     address = SampleAddress(
         "uq.sgmcmc", algorithm, target=source.fingerprint, role="transition"
@@ -442,57 +498,24 @@ def _sample_advanced(
                 jnp.any(~jnp.isfinite(gradient)),
                 "SG-MCMC gradient is nonfinite.",
             )
-            if algorithm == "sghmc":
-                assert isinstance(state, SGHMCState)
-                assert friction is not None
-                friction_vector = jnp.broadcast_to(friction, (dimension,))
-                noise_state = state.noise.update(gradient)
-                if noise_state.phase == "pilot" and local_update >= burnin:
-                    noise_state = noise_state.freeze()
-                b_hat = 0.5 * epsilon * noise_state.diagonal
-                diffusion = friction_vector - b_hat
-                diffusion = eqx.error_if(
-                    diffusion,
-                    jnp.any(~jnp.isfinite(diffusion)) | jnp.any(diffusion < 0.0),
-                    "SGHMC friction minus estimated gradient noise is not PSD.",
-                )
-                random = jr.normal(
+            if isinstance(settings, _SGHMCSettings):
+                if not isinstance(state, SGHMCState):
+                    raise RuntimeError(
+                        "SGHMC requires momentum and noise covariance state."
+                    )
+                next_state = _sghmc_step(
+                    state,
+                    gradient,
                     transition_key,
-                    (dimension,),
-                    dtype=state.position.dtype,
-                )
-                momentum = (
-                    state.momentum
-                    + epsilon * gradient
-                    - epsilon * friction_vector * state.momentum
-                    + jnp.sqrt(2.0 * epsilon * diffusion) * random
-                )
-                next_state = SGHMCState(
-                    position=state.position + epsilon * momentum,
-                    momentum=momentum,
-                    noise=noise_state,
+                    epsilon,
+                    settings.friction,
+                    finish_pilot=local_update >= burnin,
                 )
             else:
-                assert isinstance(state, PSGLDState)
-                assert geometry is not None
-                square_average = (
-                    geometry.decay * state.square_average
-                    + (1.0 - geometry.decay) * gradient**2
-                )
-                metric = 1.0 / (geometry.regularization + jnp.sqrt(square_average))
-                random = jr.normal(
-                    transition_key,
-                    (dimension,),
-                    dtype=state.position.dtype,
-                )
-                position = (
-                    state.position
-                    + 0.5 * epsilon * metric * gradient
-                    + jnp.sqrt(epsilon * metric) * random
-                )
-                next_state = PSGLDState(
-                    position=position,
-                    square_average=square_average,
+                if not isinstance(state, PSGLDState):
+                    raise RuntimeError("pSGLD requires RMSProp history state.")
+                next_state = _psgld_step(
+                    state, gradient, transition_key, epsilon, settings
                 )
             return eqx.tree_at(
                 lambda value: value.position,
@@ -504,12 +527,12 @@ def _sample_advanced(
                 ),
             )
 
-        states = eqx.filter_vmap(
+        batched_states = eqx.filter_vmap(
             advance_chain,
             in_axes=(eqx.if_array(0), 0),
-        )(states, transition_keys)
+        )(batched_states, transition_keys)
         if local_update >= burnin and (local_update - burnin + 1) % thinning == 0:
-            retained.append(states.position)
+            retained.append(batched_states.position)
     flat_samples = jnp.stack(retained, axis=1)
     unconstrained = jax.vmap(jax.vmap(unravel))(flat_samples)
     constrained = problem.parameter_space.constrain(unconstrained)
@@ -521,7 +544,7 @@ def _sample_advanced(
         else "rmsprop_psgld_frozen_geometry_correction"
     )
     final_states = tuple(
-        jax.tree.map(lambda value, index=index: value[index], states)
+        jax.tree.map(lambda value, index=index: value[index], batched_states)
         for index in range(chains)
     )
     return AdvancedSGMCMCResult(

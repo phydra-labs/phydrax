@@ -698,6 +698,126 @@ class OversetCoupling(MeshCoupling):
     conservative: bool = eqx.field(static=True)
     value_action: OversetValueAction = eqx.field(static=True)
 
+    def _init_field_query_coupling(
+        self,
+        source: MeshPart,
+        target: MeshPart,
+        source_scope: MeshingScope,
+        target_scope: MeshingScope,
+        field_query: PreparedFieldQuery,
+        hole_scope: MeshingScope | None,
+        tolerance: float,
+        rotation: ConvertibleToArray | None,
+        translation: ConvertibleToArray | None,
+        value_action: OversetValueAction,
+        /,
+    ) -> None:
+        """Bind the actual donor query and finite frame map before publishing the field route."""
+        if not isinstance(field_query, PreparedFieldQuery):
+            raise TypeError("field_query must be PreparedFieldQuery.")
+        source.require_scope(source_scope)
+        target.require_scope(target_scope)
+        if (
+            source.coordinate_contract.spatial_id != target.coordinate_contract.spatial_id
+            or source.ambient_dimension != target.ambient_dimension
+            or source_scope.entity_dimension != source.intrinsic_dimension
+            or target_scope.entity_dimension != 0
+            or source.name == target.name
+            and source.part_id != target.part_id
+        ):
+            raise ValueError(
+                "Field-query overset routes require compatible cell-to-point endpoint revisions."
+            )
+        if not field_query.complete:
+            raise ValueError(
+                "Field-query overset routes require complete point coverage."
+            )
+        if field_query.output_shape[0] != target_scope.entity_ids.size:
+            raise ValueError(
+                "Field-query output count must match the target receptor scope."
+            )
+        tol = _tolerance(tolerance)
+        action = parse(value_action, OversetValueAction, "value_action")
+        matrix = (
+            np.eye(source.ambient_dimension, dtype=np.float64)
+            if rotation is None
+            else np.asarray(rotation, dtype=np.float64)
+        )
+        offset = (
+            np.zeros(source.ambient_dimension, dtype=np.float64)
+            if translation is None
+            else np.asarray(translation, dtype=np.float64)
+        )
+        if (
+            matrix.shape != (source.ambient_dimension, source.ambient_dimension)
+            or offset.shape != (source.ambient_dimension,)
+            or not np.all(np.isfinite(matrix))
+            or not np.all(np.isfinite(offset))
+        ):
+            raise ValueError(
+                "Field-query frame maps must be finite and dimensionally valid."
+            )
+        match action:
+            case "invariant":
+                pass
+            case "polar-vector":
+                if not np.allclose(
+                    matrix.T @ matrix,
+                    np.eye(matrix.shape[0]),
+                    rtol=0.0,
+                    atol=1.0e-12,
+                ):
+                    raise ValueError(
+                        "Polar-vector actions require an orthogonal frame map."
+                    )
+            case other:
+                assert_never(other)
+        _require_field_query_binding(
+            source,
+            target,
+            source_scope,
+            target_scope,
+            field_query,
+            matrix,
+            offset,
+            tol,
+        )
+        if hole_scope is not None:
+            target.require_scope(hole_scope)
+            if (
+                hole_scope.entity_set_id != target_scope.entity_set_id
+                or hole_scope.entity_dimension != target_scope.entity_dimension
+                or np.intersect1d(
+                    np.asarray(hole_scope.entity_ids),
+                    np.asarray(target_scope.entity_ids),
+                ).size
+            ):
+                raise ValueError("Hole and receptor scopes must be disjoint.")
+        self.source_scope, self.target_scope = source_scope, target_scope
+        self.donor_ids = self.donor_weights = self.donor_rows = None
+        self.field_query = field_query
+        self.rotation = jnp.asarray(matrix)
+        self.translation = jnp.asarray(offset)
+        self.hole_scope = hole_scope
+        self.search_evidence = None
+        self.tolerance = tol
+        self.conservative = False
+        self.value_action = action
+        self.kind = MeshCouplingKind.OVERSET
+        self.coupling_id = canonical_fingerprint(
+            {
+                "kind": self.kind.value,
+                "source": source_scope.scope_id,
+                "target": target_scope.scope_id,
+                "query": field_query.query_id,
+                "rotation": array_tree_fingerprint(matrix),
+                "translation": array_tree_fingerprint(offset),
+                "value_action": action,
+                "holes": None if hole_scope is None else hole_scope.scope_id,
+                "tolerance": tol,
+            }
+        )
+
     def __init__(
         self,
         source: MeshPart,
@@ -725,110 +845,17 @@ class OversetCoupling(MeshCoupling):
                 raise ValueError(
                     "Overset coupling selects either a field query or an explicit vertex stencil."
                 )
-            if not isinstance(field_query, PreparedFieldQuery):
-                raise TypeError("field_query must be PreparedFieldQuery.")
-            source.require_scope(source_scope)
-            target.require_scope(target_scope)
-            if (
-                source.coordinate_contract.spatial_id
-                != target.coordinate_contract.spatial_id
-                or source.ambient_dimension != target.ambient_dimension
-                or source_scope.entity_dimension != source.intrinsic_dimension
-                or target_scope.entity_dimension != 0
-                or source.name == target.name
-                and source.part_id != target.part_id
-            ):
-                raise ValueError(
-                    "Field-query overset routes require compatible cell-to-point endpoint revisions."
-                )
-            if not field_query.complete:
-                raise ValueError(
-                    "Field-query overset routes require complete point coverage."
-                )
-            if field_query.output_shape[0] != target_scope.entity_ids.size:
-                raise ValueError(
-                    "Field-query output count must match the target receptor scope."
-                )
-            tol = _tolerance(tolerance)
-            action = parse(value_action, OversetValueAction, "value_action")
-            matrix = (
-                np.eye(source.ambient_dimension, dtype=np.float64)
-                if rotation is None
-                else np.asarray(rotation, dtype=np.float64)
-            )
-            offset = (
-                np.zeros(source.ambient_dimension, dtype=np.float64)
-                if translation is None
-                else np.asarray(translation, dtype=np.float64)
-            )
-            if (
-                matrix.shape != (source.ambient_dimension, source.ambient_dimension)
-                or offset.shape != (source.ambient_dimension,)
-                or not np.all(np.isfinite(matrix))
-                or not np.all(np.isfinite(offset))
-            ):
-                raise ValueError(
-                    "Field-query frame maps must be finite and dimensionally valid."
-                )
-            match action:
-                case "invariant":
-                    pass
-                case "polar-vector":
-                    if not np.allclose(
-                        matrix.T @ matrix,
-                        np.eye(matrix.shape[0]),
-                        rtol=0.0,
-                        atol=1.0e-12,
-                    ):
-                        raise ValueError(
-                            "Polar-vector actions require an orthogonal frame map."
-                        )
-                case other:
-                    assert_never(other)
-            _require_field_query_binding(
+            self._init_field_query_coupling(
                 source,
                 target,
                 source_scope,
                 target_scope,
                 field_query,
-                matrix,
-                offset,
-                tol,
-            )
-            if hole_scope is not None:
-                target.require_scope(hole_scope)
-                if (
-                    hole_scope.entity_set_id != target_scope.entity_set_id
-                    or hole_scope.entity_dimension != target_scope.entity_dimension
-                    or np.intersect1d(
-                        np.asarray(hole_scope.entity_ids),
-                        np.asarray(target_scope.entity_ids),
-                    ).size
-                ):
-                    raise ValueError("Hole and receptor scopes must be disjoint.")
-            self.source_scope, self.target_scope = source_scope, target_scope
-            self.donor_ids = self.donor_weights = self.donor_rows = None
-            self.field_query = field_query
-            self.rotation = jnp.asarray(matrix)
-            self.translation = jnp.asarray(offset)
-            self.hole_scope = hole_scope
-            self.search_evidence = None
-            self.tolerance = tol
-            self.conservative = False
-            self.value_action = action
-            self.kind = MeshCouplingKind.OVERSET
-            self.coupling_id = canonical_fingerprint(
-                {
-                    "kind": self.kind.value,
-                    "source": source_scope.scope_id,
-                    "target": target_scope.scope_id,
-                    "query": field_query.query_id,
-                    "rotation": array_tree_fingerprint(matrix),
-                    "translation": array_tree_fingerprint(offset),
-                    "value_action": action,
-                    "holes": None if hole_scope is None else hole_scope.scope_id,
-                    "tolerance": tol,
-                }
+                hole_scope,
+                tolerance,
+                rotation,
+                translation,
+                value_action,
             )
             return
         if rotation is not None or translation is not None:

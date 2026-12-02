@@ -856,234 +856,300 @@ class PrescribedTriangleWallMotion(StrictModule, NonTrainableState):
                     jnp.asarray(True),
                 )
             case "rigid":
-                lin_vel = self.linear_velocity.astype(target_dtype)
-                ang_vel = self.angular_velocity.astype(target_dtype)
-                translation = init_disp + lin_vel * t
-                q = _normalize_quaternion(
-                    _quaternion_multiply(_quaternion_increment(ang_vel * t), init_orient)
-                )
-                rotation = quaternion_rotation_matrix(q)
-                valid = (
-                    jnp.isfinite(t)
-                    & jnp.all(jnp.isfinite(translation))
-                    & jnp.all(jnp.isfinite(rotation))
-                )
-                return TriangleWallKinematics(
-                    translation,
-                    rotation,
-                    ref,
-                    lin_vel,
-                    ang_vel,
-                    zeros3,
-                    None,
-                    None,
-                    None,
-                    True,
-                    True,
-                    valid,
+                return self._evaluate_rigid_motion(
+                    target_dtype, init_disp, t, init_orient, ref, zeros3
                 )
             case "fourier":
-                freq = self.fourier_angular_frequencies.astype(target_dtype)
-                amp = self.fourier_amplitudes.astype(target_dtype)
-                phase = self.fourier_phases.astype(target_dtype)
-                arg = freq * t + phase
-                translation = init_disp + jnp.sum(amp * jnp.sin(arg)[:, None], axis=0)
-                lin_vel = jnp.sum((freq[:, None] * amp) * jnp.cos(arg)[:, None], axis=0)
-                ang_amp = self.fourier_angular_amplitudes.astype(target_dtype)
-                ang_phase = self.fourier_angular_phases.astype(target_dtype)
-                ang_arg = freq * t + ang_phase
-                angle = jnp.sum(ang_amp * jnp.sin(ang_arg))
-                omega_scalar = jnp.sum(freq * ang_amp * jnp.cos(ang_arg))
-                rot_axis = self.rotation_axis.astype(target_dtype)
-                ang_vel = omega_scalar * rot_axis
-                q = _normalize_quaternion(
-                    _quaternion_multiply(
-                        _quaternion_increment(angle * rot_axis), init_orient
-                    )
-                )
-                rotation = quaternion_rotation_matrix(q)
-                valid = (
-                    jnp.isfinite(t)
-                    & jnp.all(jnp.isfinite(translation))
-                    & jnp.all(jnp.isfinite(lin_vel))
-                    & jnp.all(jnp.isfinite(ang_vel))
-                )
-                return TriangleWallKinematics(
-                    translation,
-                    rotation,
-                    ref,
-                    lin_vel,
-                    ang_vel,
-                    zeros3,
-                    None,
-                    None,
-                    None,
-                    True,
-                    True,
-                    valid,
+                return self._evaluate_fourier_motion(
+                    target_dtype, t, init_disp, init_orient, ref, zeros3
                 )
             case "conveyor":
-                lin_vel = self.linear_velocity.astype(target_dtype)
-                ang_vel = self.angular_velocity.astype(target_dtype)
-                translation = init_disp + lin_vel * t
-                q = _normalize_quaternion(
-                    _quaternion_multiply(_quaternion_increment(ang_vel * t), init_orient)
-                )
-                rotation = quaternion_rotation_matrix(q)
-                conv_world = contract(
-                    "ij,j->i", rotation, self.conveyor_velocity.astype(target_dtype)
-                )
-                tri_lin = None
-                if self.triangle_linear_velocity is not None:
-                    if self.triangle_linear_velocity.shape[0] != wall.face_count:
-                        raise ValueError(
-                            "Per-triangle conveyor velocity does not match wall face count."
-                        )
-                    tri_lin = contract(
-                        "ij,fj->fi",
-                        rotation,
-                        self.triangle_linear_velocity.astype(target_dtype),
-                    )
-                valid = (
-                    jnp.isfinite(t)
-                    & jnp.all(jnp.isfinite(translation))
-                    & jnp.all(jnp.isfinite(conv_world))
-                )
-                return TriangleWallKinematics(
-                    translation,
-                    rotation,
-                    ref,
-                    lin_vel,
-                    ang_vel,
-                    conv_world,
-                    tri_lin,
-                    None,
-                    None,
-                    self.project_conveyor_tangential,
-                    True,
-                    valid,
+                return self._evaluate_conveyor_motion(
+                    wall, target_dtype, init_disp, t, init_orient, ref
                 )
             case "per_triangle":
-                faces = wall.face_count
-                tri_lin = (
-                    jnp.zeros((faces, 3), dtype=target_dtype)
-                    if self.triangle_linear_velocity is None
-                    else self.triangle_linear_velocity.astype(target_dtype)
-                )
-                tri_ang = (
-                    None
-                    if self.triangle_angular_velocity is None
-                    else self.triangle_angular_velocity.astype(target_dtype)
-                )
-                if tri_lin.shape != (faces, 3):
-                    raise ValueError(
-                        "triangle_linear_velocity shape does not match wall face count."
-                    )
-                if tri_ang is not None and tri_ang.shape != (faces, 3):
-                    raise ValueError(
-                        "triangle_angular_velocity shape does not match wall face count."
-                    )
-                tri_disp: Array | None = None
-                is_rigid = True
-                if self.triangle_initial_displacement is not None:
-                    if self.triangle_initial_displacement.shape != (faces, 3):
-                        raise ValueError(
-                            "triangle_initial_displacement does not match wall face count."
-                        )
-                    tri_disp = self.triangle_initial_displacement.astype(target_dtype)
-                    is_rigid = False
-                if self.move_vertices:
-                    base_disp = (
-                        jnp.zeros((faces, 3), dtype=target_dtype)
-                        if tri_disp is None
-                        else tri_disp
-                    )
-                    tri_disp = base_disp + tri_lin * t
-                    is_rigid = False
-                valid = jnp.isfinite(t) & jnp.all(jnp.isfinite(tri_lin))
-                if tri_ang is not None:
-                    valid = valid & jnp.all(jnp.isfinite(tri_ang))
-                if tri_disp is not None:
-                    valid = valid & jnp.all(jnp.isfinite(tri_disp))
-                return TriangleWallKinematics(
-                    zeros3,
-                    eye3,
-                    ref,
-                    zeros3,
-                    zeros3,
-                    zeros3,
-                    tri_lin,
-                    tri_ang,
-                    tri_disp,
-                    False,
-                    is_rigid,
-                    valid,
+                return self._evaluate_per_triangle_motion(
+                    wall, target_dtype, t, zeros3, eye3, ref
                 )
             case "servo":
-                if not isinstance(args, TriangleWallServoState):
-                    raise TypeError(
-                        "Servo triangle-wall motion requires TriangleWallServoState args."
-                    )
-                axis = self.servo_axis.astype(target_dtype)
-                disp = args.displacement.astype(target_dtype)
-                vel = args.velocity.astype(target_dtype)
-                match self.servo_mode:
-                    case "force":
-                        translation = init_disp + disp * axis
-                        lin_vel = vel * axis
-                        rotation = quaternion_rotation_matrix(init_orient)
-                        ang_vel = zeros3
-                    case "torque":
-                        translation = init_disp
-                        lin_vel = zeros3
-                        q = _normalize_quaternion(
-                            _quaternion_multiply(
-                                _quaternion_increment(disp * axis), init_orient
-                            )
-                        )
-                        rotation = quaternion_rotation_matrix(q)
-                        ang_vel = vel * axis
-                    case _ as unreachable_servo:
-                        assert_never(unreachable_servo)
-                skin_valid = (
-                    jnp.isfinite(args.skin_margin)
-                    if self.neighbor_skin is not None
-                    else ~jnp.isnan(args.skin_margin)
-                )
-                valid = (
-                    jnp.all(
-                        jnp.isfinite(
-                            jnp.stack(
-                                (
-                                    args.displacement,
-                                    args.velocity,
-                                    args.integral_error,
-                                    args.previous_error,
-                                    args.command,
-                                    args.effective_velocity_limit,
-                                    args.saturation_margin,
-                                )
-                            )
-                        )
-                    )
-                    & skin_valid
-                )
-                return TriangleWallKinematics(
-                    translation,
-                    rotation,
-                    ref,
-                    lin_vel,
-                    ang_vel,
-                    zeros3,
-                    None,
-                    None,
-                    None,
-                    True,
-                    True,
-                    valid,
+                return self._evaluate_servo_motion(
+                    args, target_dtype, init_disp, init_orient, zeros3, ref
                 )
             case _ as unreachable:
                 assert_never(unreachable)
+
+    def _evaluate_rigid_motion(
+        self,
+        target_dtype: DTypeLike,
+        init_disp: Array,
+        t: Array,
+        init_orient: Array,
+        ref: Array,
+        zeros3: Array,
+        /,
+    ) -> TriangleWallKinematics:
+        lin_vel = self.linear_velocity.astype(target_dtype)
+        ang_vel = self.angular_velocity.astype(target_dtype)
+        translation = init_disp + lin_vel * t
+        q = _normalize_quaternion(
+            _quaternion_multiply(_quaternion_increment(ang_vel * t), init_orient)
+        )
+        rotation = quaternion_rotation_matrix(q)
+        valid = (
+            jnp.isfinite(t)
+            & jnp.all(jnp.isfinite(translation))
+            & jnp.all(jnp.isfinite(rotation))
+        )
+        return TriangleWallKinematics(
+            translation,
+            rotation,
+            ref,
+            lin_vel,
+            ang_vel,
+            zeros3,
+            None,
+            None,
+            None,
+            True,
+            True,
+            valid,
+        )
+
+    def _evaluate_fourier_motion(
+        self,
+        target_dtype: DTypeLike,
+        t: Array,
+        init_disp: Array,
+        init_orient: Array,
+        ref: Array,
+        zeros3: Array,
+        /,
+    ) -> TriangleWallKinematics:
+        freq = self.fourier_angular_frequencies.astype(target_dtype)
+        amp = self.fourier_amplitudes.astype(target_dtype)
+        phase = self.fourier_phases.astype(target_dtype)
+        arg = freq * t + phase
+        translation = init_disp + jnp.sum(amp * jnp.sin(arg)[:, None], axis=0)
+        lin_vel = jnp.sum((freq[:, None] * amp) * jnp.cos(arg)[:, None], axis=0)
+        ang_amp = self.fourier_angular_amplitudes.astype(target_dtype)
+        ang_phase = self.fourier_angular_phases.astype(target_dtype)
+        ang_arg = freq * t + ang_phase
+        angle = jnp.sum(ang_amp * jnp.sin(ang_arg))
+        omega_scalar = jnp.sum(freq * ang_amp * jnp.cos(ang_arg))
+        rot_axis = self.rotation_axis.astype(target_dtype)
+        ang_vel = omega_scalar * rot_axis
+        q = _normalize_quaternion(
+            _quaternion_multiply(_quaternion_increment(angle * rot_axis), init_orient)
+        )
+        rotation = quaternion_rotation_matrix(q)
+        valid = (
+            jnp.isfinite(t)
+            & jnp.all(jnp.isfinite(translation))
+            & jnp.all(jnp.isfinite(lin_vel))
+            & jnp.all(jnp.isfinite(ang_vel))
+        )
+        return TriangleWallKinematics(
+            translation,
+            rotation,
+            ref,
+            lin_vel,
+            ang_vel,
+            zeros3,
+            None,
+            None,
+            None,
+            True,
+            True,
+            valid,
+        )
+
+    def _evaluate_conveyor_motion(
+        self,
+        wall: PreparedTriangleWall,
+        target_dtype: DTypeLike,
+        init_disp: Array,
+        t: Array,
+        init_orient: Array,
+        ref: Array,
+        /,
+    ) -> TriangleWallKinematics:
+        lin_vel = self.linear_velocity.astype(target_dtype)
+        ang_vel = self.angular_velocity.astype(target_dtype)
+        translation = init_disp + lin_vel * t
+        q = _normalize_quaternion(
+            _quaternion_multiply(_quaternion_increment(ang_vel * t), init_orient)
+        )
+        rotation = quaternion_rotation_matrix(q)
+        conv_world = contract(
+            "ij,j->i", rotation, self.conveyor_velocity.astype(target_dtype)
+        )
+        tri_lin = None
+        if self.triangle_linear_velocity is not None:
+            if self.triangle_linear_velocity.shape[0] != wall.face_count:
+                raise ValueError(
+                    "Per-triangle conveyor velocity does not match wall face count."
+                )
+            tri_lin = contract(
+                "ij,fj->fi",
+                rotation,
+                self.triangle_linear_velocity.astype(target_dtype),
+            )
+        valid = (
+            jnp.isfinite(t)
+            & jnp.all(jnp.isfinite(translation))
+            & jnp.all(jnp.isfinite(conv_world))
+        )
+        return TriangleWallKinematics(
+            translation,
+            rotation,
+            ref,
+            lin_vel,
+            ang_vel,
+            conv_world,
+            tri_lin,
+            None,
+            None,
+            self.project_conveyor_tangential,
+            True,
+            valid,
+        )
+
+    def _evaluate_per_triangle_motion(
+        self,
+        wall: PreparedTriangleWall,
+        target_dtype: DTypeLike,
+        t: Array,
+        zeros3: Array,
+        eye3: Array,
+        ref: Array,
+        /,
+    ) -> TriangleWallKinematics:
+        faces = wall.face_count
+        tri_lin = (
+            jnp.zeros((faces, 3), dtype=target_dtype)
+            if self.triangle_linear_velocity is None
+            else self.triangle_linear_velocity.astype(target_dtype)
+        )
+        tri_ang = (
+            None
+            if self.triangle_angular_velocity is None
+            else self.triangle_angular_velocity.astype(target_dtype)
+        )
+        if tri_lin.shape != (faces, 3):
+            raise ValueError(
+                "triangle_linear_velocity shape does not match wall face count."
+            )
+        if tri_ang is not None and tri_ang.shape != (faces, 3):
+            raise ValueError(
+                "triangle_angular_velocity shape does not match wall face count."
+            )
+        tri_disp: Array | None = None
+        is_rigid = True
+        if self.triangle_initial_displacement is not None:
+            if self.triangle_initial_displacement.shape != (faces, 3):
+                raise ValueError(
+                    "triangle_initial_displacement does not match wall face count."
+                )
+            tri_disp = self.triangle_initial_displacement.astype(target_dtype)
+            is_rigid = False
+        if self.move_vertices:
+            base_disp = (
+                jnp.zeros((faces, 3), dtype=target_dtype)
+                if tri_disp is None
+                else tri_disp
+            )
+            tri_disp = base_disp + tri_lin * t
+            is_rigid = False
+        valid = jnp.isfinite(t) & jnp.all(jnp.isfinite(tri_lin))
+        if tri_ang is not None:
+            valid = valid & jnp.all(jnp.isfinite(tri_ang))
+        if tri_disp is not None:
+            valid = valid & jnp.all(jnp.isfinite(tri_disp))
+        return TriangleWallKinematics(
+            zeros3,
+            eye3,
+            ref,
+            zeros3,
+            zeros3,
+            zeros3,
+            tri_lin,
+            tri_ang,
+            tri_disp,
+            False,
+            is_rigid,
+            valid,
+        )
+
+    def _evaluate_servo_motion(
+        self,
+        args: TriangleWallServoState | None,
+        target_dtype: DTypeLike,
+        init_disp: Array,
+        init_orient: Array,
+        zeros3: Array,
+        ref: Array,
+        /,
+    ) -> TriangleWallKinematics:
+        if not isinstance(args, TriangleWallServoState):
+            raise TypeError(
+                "Servo triangle-wall motion requires TriangleWallServoState args."
+            )
+        axis = self.servo_axis.astype(target_dtype)
+        disp = args.displacement.astype(target_dtype)
+        vel = args.velocity.astype(target_dtype)
+        match self.servo_mode:
+            case "force":
+                translation = init_disp + disp * axis
+                lin_vel = vel * axis
+                rotation = quaternion_rotation_matrix(init_orient)
+                ang_vel = zeros3
+            case "torque":
+                translation = init_disp
+                lin_vel = zeros3
+                q = _normalize_quaternion(
+                    _quaternion_multiply(_quaternion_increment(disp * axis), init_orient)
+                )
+                rotation = quaternion_rotation_matrix(q)
+                ang_vel = vel * axis
+            case _ as unreachable_servo:
+                assert_never(unreachable_servo)
+        skin_valid = (
+            jnp.isfinite(args.skin_margin)
+            if self.neighbor_skin is not None
+            else ~jnp.isnan(args.skin_margin)
+        )
+        valid = (
+            jnp.all(
+                jnp.isfinite(
+                    jnp.stack(
+                        (
+                            args.displacement,
+                            args.velocity,
+                            args.integral_error,
+                            args.previous_error,
+                            args.command,
+                            args.effective_velocity_limit,
+                            args.saturation_margin,
+                        )
+                    )
+                )
+            )
+            & skin_valid
+        )
+        return TriangleWallKinematics(
+            translation,
+            rotation,
+            ref,
+            lin_vel,
+            ang_vel,
+            zeros3,
+            None,
+            None,
+            None,
+            True,
+            True,
+            valid,
+        )
 
 
 def _outward_edge_tangent(

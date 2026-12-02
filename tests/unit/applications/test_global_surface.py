@@ -222,7 +222,7 @@ def test_native_restart_is_bitwise_and_rejects_changed_numeric_physics(
             read_global_atmosphere_checkpoint(path, changed, initial)
 
 
-def test_global_surface_scenario_1() -> None:
+def test_interactive_boundary_cannot_double_own_prescribed_fluxes() -> None:
     surface = boundary()
     for overlap in (
         {"evaporation_flux": 1e-5},
@@ -237,6 +237,9 @@ def test_global_surface_scenario_1() -> None:
                 # ty: ignore[invalid-argument-type]
                 **overlap,
             )
+
+
+def test_interventions_share_baseline_preconditioned_physical_initial_state() -> None:
     baseline_model, baseline, baseline_evidence = make_model(
         scenario="baseline",
         bandlimit=3,

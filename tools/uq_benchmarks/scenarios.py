@@ -7,7 +7,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, NamedTuple
 
 import equinox as eqx
 import jax
@@ -1101,6 +1101,412 @@ def _poisson_basis(x: Any) -> Any:
     return 0.5 * x * (1.0 - x)
 
 
+def _fit_pde_discrepancy_routes(
+    baseline_problem: phx.uq.PosteriorProblem,
+    fixed_problem: phx.uq.PosteriorProblem,
+    sparse_problem: phx.uq.PosteriorProblem,
+    joint_problem: phx.uq.PosteriorProblem,
+    /,
+) -> tuple[Any, ...]:
+    baseline_mode, baseline_map_seconds = _timed_call(
+        lambda: phx.uq.find_map(baseline_problem)
+    )
+    fixed_mode, fixed_map_seconds = _timed_call(lambda: phx.uq.find_map(fixed_problem))
+    sparse_mode, sparse_map_seconds = _timed_call(lambda: phx.uq.find_map(sparse_problem))
+    joint_mode, joint_map_seconds = _timed_call(
+        lambda: phx.uq.find_map(joint_problem, gradient_tolerance=1e-5)
+    )
+    joint_laplace, joint_laplace_seconds = _timed_call(
+        lambda: phx.uq.fit_laplace(
+            joint_problem,
+            joint_mode.position,
+            damping=1e-6,
+            stationarity_tolerance=1e-4,
+        )
+    )
+    return (
+        baseline_mode,
+        fixed_mode,
+        sparse_mode,
+        joint_mode,
+        joint_laplace,
+        baseline_map_seconds,
+        fixed_map_seconds,
+        sparse_map_seconds,
+        joint_map_seconds,
+        joint_laplace_seconds,
+    )
+
+
+def _pde_identifiability(
+    configuration: BenchmarkConfiguration,
+    true_parameter: float,
+    baseline_parameters_array: jax.Array,
+    fixed_parameters_array: jax.Array,
+    joint_parameters_array: jax.Array,
+    baseline_nll: list[jax.Array],
+    fixed_nll: list[jax.Array],
+    baseline_crps: list[jax.Array],
+    fixed_crps: list[jax.Array],
+    fixed_coverage: list[jax.Array],
+    joint_correlations: list[jax.Array],
+    /,
+) -> phx.uq.DiscrepancyIdentifiabilityReport:
+    identifiability = phx.uq.discrepancy_identifiability_report(
+        true_parameters=true_parameter,
+        baseline_parameter_estimates=baseline_parameters_array,
+        fixed_gp_parameter_estimates=fixed_parameters_array,
+        joint_gp_parameter_estimates=joint_parameters_array,
+        baseline_nll=jnp.stack(baseline_nll),
+        fixed_gp_nll=jnp.stack(fixed_nll),
+        baseline_crps=jnp.stack(baseline_crps),
+        fixed_gp_crps=jnp.stack(fixed_crps),
+        fixed_gp_coverage=jnp.stack(fixed_coverage),
+        joint_parameter_gp_correlations=jnp.stack(joint_correlations),
+        thresholds=phx.uq.DiscrepancyIdentifiabilityThresholds(
+            min_repeats=configuration.gp_repeats,
+        ),
+    )
+    return identifiability
+
+
+class _PDERepeatBank(NamedTuple):
+    baseline_parameters: list[jax.Array]
+    fixed_parameters: list[jax.Array]
+    joint_parameters: list[jax.Array]
+    baseline_rmse: list[jax.Array]
+    fixed_rmse: list[jax.Array]
+    sparse_rmse: list[jax.Array]
+    baseline_nll: list[jax.Array]
+    fixed_nll: list[jax.Array]
+    baseline_crps: list[jax.Array]
+    fixed_crps: list[jax.Array]
+    fixed_coverage: list[jax.Array]
+    joint_correlations: list[jax.Array]
+    sparse_exact_mean_delta: list[jax.Array]
+    sparse_exact_variance_delta: list[jax.Array]
+    exact_condition_stage_seconds: list[float]
+    fitc_condition_stage_seconds: list[float]
+
+
+def _record_pde_discrepancy_repeat(
+    repeat_bank: _PDERepeatBank,
+    baseline_mode: Any,
+    fixed_mode: Any,
+    sparse_mode: Any,
+    joint_mode: Any,
+    joint_laplace: phx.uq.LaplaceResult,
+    exact_conditioner: Any,
+    sparse_conditioner: Any,
+    exact_gp: Any,
+    sparse_gp: Any,
+    observation_x: jax.Array,
+    test_x: jax.Array,
+    physical: Callable[[Any, Any], Any],
+    truth: Callable[[Any], Any],
+    likelihood: phx.uq.GaussianLikelihood,
+    observation_scale: float,
+    /,
+) -> None:
+    baseline_parameter = baseline_mode.parameters["parameter"]
+    fixed_parameter = fixed_mode.parameters["parameter"]
+    sparse_parameter = sparse_mode.parameters["parameter"]
+    joint_parameter = joint_mode.parameters["parameter"]
+    exact_condition, exact_condition_seconds = _timed_call(
+        lambda: exact_conditioner.condition(
+            exact_gp.residual(physical(fixed_parameter, observation_x))
+        )
+    )
+    sparse_condition, sparse_condition_seconds = _timed_call(
+        lambda: sparse_conditioner.condition(
+            sparse_gp.residual(physical(sparse_parameter, observation_x))
+        )
+    )
+    repeat_bank.exact_condition_stage_seconds.append(exact_condition_seconds)
+    repeat_bank.fitc_condition_stage_seconds.append(sparse_condition_seconds)
+    target = truth(test_x)
+    baseline_mean = physical(baseline_parameter, test_x)
+    fixed_mean = physical(fixed_parameter, test_x) + exact_condition.mean
+    sparse_mean = physical(sparse_parameter, test_x) + sparse_condition.mean
+    fixed_scale = jnp.sqrt(exact_condition.variance + observation_scale**2)
+    interval_radius = 1.6448536269514722 * jnp.sqrt(exact_condition.variance)
+    repeat_bank.baseline_parameters.append(baseline_parameter)
+    repeat_bank.fixed_parameters.append(fixed_parameter)
+    repeat_bank.joint_parameters.append(joint_parameter)
+    repeat_bank.baseline_rmse.append(jnp.sqrt(jnp.mean((baseline_mean - target) ** 2)))
+    repeat_bank.fixed_rmse.append(jnp.sqrt(jnp.mean((fixed_mean - target) ** 2)))
+    repeat_bank.sparse_rmse.append(jnp.sqrt(jnp.mean((sparse_mean - target) ** 2)))
+    repeat_bank.baseline_nll.append(jnp.mean(-likelihood.log_prob(baseline_mean, target)))
+    repeat_bank.fixed_nll.append(
+        jnp.mean(-phx.uq.GaussianLikelihood(fixed_scale).log_prob(fixed_mean, target))
+    )
+    repeat_bank.baseline_crps.append(
+        jnp.mean(phx.uq.gaussian_crps(baseline_mean, observation_scale, target))
+    )
+    repeat_bank.fixed_crps.append(
+        jnp.mean(phx.uq.gaussian_crps(fixed_mean, fixed_scale, target))
+    )
+    repeat_bank.fixed_coverage.append(
+        jnp.mean(
+            (target >= fixed_mean - interval_radius)
+            & (target <= fixed_mean + interval_radius)
+        )
+    )
+    paths = phx.nn.parameters.ParameterSubspace.array_leaf_paths(joint_mode.parameters)
+    parameter_index = paths.index("['parameter']")
+    gp_indices = jnp.asarray(
+        [index for index, path in enumerate(paths) if path != "['parameter']"]
+    )
+    repeat_bank.joint_correlations.append(
+        joint_laplace.physical_correlation()[parameter_index, gp_indices]
+    )
+    repeat_bank.sparse_exact_mean_delta.append(
+        jnp.sqrt(jnp.mean((sparse_mean - fixed_mean) ** 2))
+    )
+    repeat_bank.sparse_exact_variance_delta.append(
+        jnp.sqrt(jnp.mean((sparse_condition.variance - exact_condition.variance) ** 2))
+    )
+
+
+def _pde_accuracy_metrics(
+    repeat_bank: _PDERepeatBank,
+    true_parameter: float,
+    baseline_parameters_array: jax.Array,
+    fixed_parameters_array: jax.Array,
+    joint_parameters_array: jax.Array,
+    identifiability: phx.uq.DiscrepancyIdentifiabilityReport,
+    /,
+) -> dict[str, Metric]:
+    baseline_bias = jnp.abs(jnp.mean(baseline_parameters_array) - true_parameter)
+    fixed_bias = jnp.abs(jnp.mean(fixed_parameters_array) - true_parameter)
+    joint_bias = jnp.abs(jnp.mean(joint_parameters_array) - true_parameter)
+    mean_baseline_rmse = jnp.mean(jnp.stack(repeat_bank.baseline_rmse))
+    mean_fixed_rmse = jnp.mean(jnp.stack(repeat_bank.fixed_rmse))
+    mean_sparse_rmse = jnp.mean(jnp.stack(repeat_bank.sparse_rmse))
+    return {
+        "baseline_parameter_bias": metric(baseline_bias, "accuracy"),
+        "fixed_gp_parameter_bias": metric(
+            fixed_bias, "accuracy", maximum=0.75 * float(baseline_bias)
+        ),
+        "joint_gp_parameter_bias": metric(
+            joint_bias, "accuracy", maximum=0.75 * float(baseline_bias)
+        ),
+        "baseline_field_rmse": metric(mean_baseline_rmse, "accuracy"),
+        "fixed_gp_field_rmse": metric(
+            mean_fixed_rmse, "accuracy", maximum=0.35 * float(mean_baseline_rmse)
+        ),
+        "sparse_gp_field_rmse": metric(
+            mean_sparse_rmse, "accuracy", maximum=0.45 * float(mean_baseline_rmse)
+        ),
+        "sparse_exact_mean_rmse": metric(
+            jnp.mean(jnp.stack(repeat_bank.sparse_exact_mean_delta)),
+            "accuracy",
+            maximum=0.02,
+        ),
+        "sparse_exact_variance_rmse": metric(
+            jnp.mean(jnp.stack(repeat_bank.sparse_exact_variance_delta)),
+            "accuracy",
+            maximum=0.004,
+        ),
+        "nll_improvement": metric(
+            identifiability.nll_improvement, "calibration", minimum=0.0
+        ),
+        "crps_improvement": metric(
+            identifiability.crps_improvement, "calibration", minimum=0.0
+        ),
+        "latent_coverage_90": metric(
+            identifiability.mean_coverage, "calibration", minimum=0.85
+        ),
+        "max_parameter_gp_correlation": metric(
+            identifiability.max_abs_parameter_gp_correlation,
+            "diagnostic",
+            maximum=0.95,
+        ),
+        "identifiability_passed": metric(
+            float(identifiability.passed),
+            "diagnostic",
+            minimum=1.0,
+            maximum=1.0,
+        ),
+    }
+
+
+class _PDETimingBank(NamedTuple):
+    baseline_map_stage_seconds: list[float]
+    fixed_exact_map_stage_seconds: list[float]
+    sparse_fitc_map_stage_seconds: list[float]
+    joint_hyperparameter_map_stage_seconds: list[float]
+    joint_map_compilation_seconds: list[float]
+    joint_map_execution_seconds: list[float]
+    joint_map_steps: list[int]
+    joint_map_objective_evaluations: list[int]
+    joint_laplace_stage_seconds: list[float]
+
+
+def _pde_runtime_metrics(
+    configuration: BenchmarkConfiguration,
+    timings: _PDETimingBank,
+    repeat_bank: _PDERepeatBank,
+    exact_storage: int,
+    sparse_storage: int,
+    exact_factor_build_seconds: float,
+    fitc_factor_build_seconds: float,
+    exact_conditioner_build_seconds: float,
+    fitc_conditioner_build_seconds: float,
+    cold: float,
+    compile_seconds: float,
+    execute: float,
+    started: float,
+    /,
+) -> dict[str, Metric]:
+    mean_reused_compilation_seconds = sum(timings.joint_map_compilation_seconds[1:]) / (
+        len(timings.joint_map_compilation_seconds) - 1
+    )
+    compilation_reuse_ratio = mean_reused_compilation_seconds / max(
+        timings.joint_map_compilation_seconds[0], 1e-12
+    )
+    return {
+        "sparse_storage_ratio": metric(
+            sparse_storage / exact_storage,
+            "performance",
+            maximum=0.75,
+        ),
+        "exact_factor_build_seconds": metric(exact_factor_build_seconds, "performance"),
+        "fitc_factor_build_seconds": metric(fitc_factor_build_seconds, "performance"),
+        "exact_conditioner_build_seconds": metric(
+            exact_conditioner_build_seconds, "performance"
+        ),
+        "fitc_conditioner_build_seconds": metric(
+            fitc_conditioner_build_seconds, "performance"
+        ),
+        "baseline_map_stage_seconds": metric(
+            sum(timings.baseline_map_stage_seconds), "performance"
+        ),
+        "fixed_exact_map_stage_seconds": metric(
+            sum(timings.fixed_exact_map_stage_seconds), "performance"
+        ),
+        "sparse_fitc_map_stage_seconds": metric(
+            sum(timings.sparse_fitc_map_stage_seconds), "performance"
+        ),
+        "joint_hyperparameter_map_stage_seconds": metric(
+            sum(timings.joint_hyperparameter_map_stage_seconds), "performance"
+        ),
+        "joint_map_first_compilation_seconds": metric(
+            timings.joint_map_compilation_seconds[0], "performance"
+        ),
+        "joint_map_reused_compilation_seconds": metric(
+            sum(timings.joint_map_compilation_seconds[1:]), "performance"
+        ),
+        "joint_map_mean_reused_compilation_seconds": metric(
+            mean_reused_compilation_seconds, "performance"
+        ),
+        "joint_map_compilation_reuse_ratio": metric(
+            compilation_reuse_ratio,
+            "performance",
+            maximum=0.1,
+        ),
+        "joint_map_execution_seconds": metric(
+            sum(timings.joint_map_execution_seconds), "performance"
+        ),
+        "joint_map_max_steps": metric(max(timings.joint_map_steps), "performance"),
+        "joint_map_total_objective_evaluations": metric(
+            sum(timings.joint_map_objective_evaluations), "performance"
+        ),
+        "joint_map_converged_count": metric(
+            len(timings.joint_map_steps),
+            "diagnostic",
+            minimum=configuration.gp_repeats,
+            maximum=configuration.gp_repeats,
+        ),
+        "joint_laplace_stage_seconds": metric(
+            sum(timings.joint_laplace_stage_seconds), "performance"
+        ),
+        "exact_condition_stage_seconds": metric(
+            sum(repeat_bank.exact_condition_stage_seconds), "performance"
+        ),
+        "fitc_condition_stage_seconds": metric(
+            sum(repeat_bank.fitc_condition_stage_seconds), "performance"
+        ),
+        **_performance_metrics(
+            wall_seconds=time.perf_counter() - started,
+            cold_seconds=cold,
+            compile_seconds=compile_seconds,
+            execution_seconds=execute,
+            sample_memory_bytes=8 * (exact_storage + sparse_storage),
+        ),
+    }
+
+
+def _prepare_pde_discrepancy_factors(
+    observation_x: jax.Array,
+    inducing_x: jax.Array,
+    test_x: jax.Array,
+    fixed_state: phx.uq.GaussianProcessLikelihoodState,
+    /,
+) -> tuple[Any, ...]:
+    exact_factor, exact_factor_build_seconds = _timed_call(
+        lambda: phx.uq.ExactGaussianProcessFactor(
+            observation_x,
+            state=fixed_state,
+        )
+    )
+    sparse_factor, fitc_factor_build_seconds = _timed_call(
+        lambda: phx.uq.SparseGaussianProcessFactor(
+            observation_x,
+            inducing_x,
+            state=fixed_state,
+        )
+    )
+    exact_conditioner, exact_conditioner_build_seconds = _timed_call(
+        lambda: exact_factor.conditioner(test_x)
+    )
+    sparse_conditioner, fitc_conditioner_build_seconds = _timed_call(
+        lambda: sparse_factor.conditioner(test_x)
+    )
+    exact_storage = exact_factor.factor_storage_elements
+    sparse_storage = sparse_factor.factor_storage_elements
+    return (
+        exact_factor,
+        exact_factor_build_seconds,
+        sparse_factor,
+        fitc_factor_build_seconds,
+        exact_conditioner,
+        exact_conditioner_build_seconds,
+        sparse_conditioner,
+        fitc_conditioner_build_seconds,
+        exact_storage,
+        sparse_storage,
+    )
+
+
+def _pde_hyperparameter_space(
+    fixed_amplitude: float,
+    fixed_length_scale: float,
+    observation_scale: float,
+    /,
+) -> phx.uq.ParameterSpace:
+    return phx.uq.ParameterSpace(
+        {
+            "parameter": jnp.asarray(1.0),
+            "amplitude": jnp.log(jnp.asarray(fixed_amplitude)),
+            "length_scale": jnp.log(jnp.asarray(fixed_length_scale)),
+            "noise_scale": jnp.log(jnp.asarray(observation_scale)),
+        },
+        priors={
+            "parameter": phx.uq.Normal(0.0, 3.0),
+            "amplitude": phx.uq.LogNormal(jnp.log(fixed_amplitude), 0.5),
+            "length_scale": phx.uq.LogNormal(jnp.log(fixed_length_scale), 0.5),
+            "noise_scale": phx.uq.LogNormal(jnp.log(observation_scale), 0.3),
+        },
+        bijectors={
+            "parameter": phx.uq.IdentityBijector(),
+            "amplitude": phx.uq.ExpBijector(),
+            "length_scale": phx.uq.ExpBijector(),
+            "noise_scale": phx.uq.ExpBijector(),
+        },
+    )
+
+
 def misspecified_pde_discrepancy(
     configuration: BenchmarkConfiguration,
     seed: int,
@@ -1145,62 +1551,62 @@ def misspecified_pde_discrepancy(
         test_x,
         repetitions=configuration.jit_warm_repetitions,
     )
-    baseline_parameters = []
-    fixed_parameters = []
-    joint_parameters = []
-    baseline_rmse = []
-    fixed_rmse = []
-    sparse_rmse = []
-    baseline_nll = []
-    fixed_nll = []
-    baseline_crps = []
-    fixed_crps = []
-    fixed_coverage = []
-    joint_correlations = []
-    sparse_exact_mean_delta = []
-    sparse_exact_variance_delta = []
+    repeat_bank = _PDERepeatBank(
+        baseline_parameters=[],
+        fixed_parameters=[],
+        joint_parameters=[],
+        baseline_rmse=[],
+        fixed_rmse=[],
+        sparse_rmse=[],
+        baseline_nll=[],
+        fixed_nll=[],
+        baseline_crps=[],
+        fixed_crps=[],
+        fixed_coverage=[],
+        joint_correlations=[],
+        sparse_exact_mean_delta=[],
+        sparse_exact_variance_delta=[],
+        exact_condition_stage_seconds=[],
+        fitc_condition_stage_seconds=[],
+    )
     inducing_indices = jnp.round(jnp.linspace(0, observation_x.size - 1, 9)).astype(
         jnp.int32
     )
     inducing_x = observation_x[inducing_indices]
-    baseline_map_stage_seconds = []
-    fixed_exact_map_stage_seconds = []
-    sparse_fitc_map_stage_seconds = []
-    joint_hyperparameter_map_stage_seconds = []
-    joint_map_compilation_seconds = []
-    joint_map_execution_seconds = []
-    joint_map_steps = []
-    joint_map_objective_evaluations = []
-    joint_laplace_stage_seconds = []
-    exact_condition_stage_seconds = []
-    fitc_condition_stage_seconds = []
+    timings = _PDETimingBank(
+        baseline_map_stage_seconds=[],
+        fixed_exact_map_stage_seconds=[],
+        sparse_fitc_map_stage_seconds=[],
+        joint_hyperparameter_map_stage_seconds=[],
+        joint_map_compilation_seconds=[],
+        joint_map_execution_seconds=[],
+        joint_map_steps=[],
+        joint_map_objective_evaluations=[],
+        joint_laplace_stage_seconds=[],
+    )
     likelihood = phx.uq.GaussianLikelihood(observation_scale)
     fixed_state = gp_state(
         fixed_amplitude,
         fixed_length_scale,
         observation_scale,
     )
-    exact_factor, exact_factor_build_seconds = _timed_call(
-        lambda: phx.uq.ExactGaussianProcessFactor(
-            observation_x,
-            state=fixed_state,
-        )
+    (
+        exact_factor,
+        exact_factor_build_seconds,
+        sparse_factor,
+        fitc_factor_build_seconds,
+        exact_conditioner,
+        exact_conditioner_build_seconds,
+        sparse_conditioner,
+        fitc_conditioner_build_seconds,
+        exact_storage,
+        sparse_storage,
+    ) = _prepare_pde_discrepancy_factors(
+        observation_x,
+        inducing_x,
+        test_x,
+        fixed_state,
     )
-    sparse_factor, fitc_factor_build_seconds = _timed_call(
-        lambda: phx.uq.SparseGaussianProcessFactor(
-            observation_x,
-            inducing_x,
-            state=fixed_state,
-        )
-    )
-    exact_conditioner, exact_conditioner_build_seconds = _timed_call(
-        lambda: exact_factor.conditioner(test_x)
-    )
-    sparse_conditioner, fitc_conditioner_build_seconds = _timed_call(
-        lambda: sparse_factor.conditioner(test_x)
-    )
-    exact_storage = exact_factor.factor_storage_elements
-    sparse_storage = sparse_factor.factor_storage_elements
 
     for repeat in range(configuration.gp_repeats):
         observations = truth(observation_x) + observation_scale * jr.normal(
@@ -1239,25 +1645,10 @@ def misspecified_pde_discrepancy(
                 sparse_gp.residual(physical(parameters["parameter"], observation_x))
             ),
         )
-        joint_space = phx.uq.ParameterSpace(
-            {
-                "parameter": jnp.asarray(1.0),
-                "amplitude": jnp.log(jnp.asarray(fixed_amplitude)),
-                "length_scale": jnp.log(jnp.asarray(fixed_length_scale)),
-                "noise_scale": jnp.log(jnp.asarray(observation_scale)),
-            },
-            priors={
-                "parameter": phx.uq.Normal(0.0, 3.0),
-                "amplitude": phx.uq.LogNormal(jnp.log(fixed_amplitude), 0.5),
-                "length_scale": phx.uq.LogNormal(jnp.log(fixed_length_scale), 0.5),
-                "noise_scale": phx.uq.LogNormal(jnp.log(observation_scale), 0.3),
-            },
-            bijectors={
-                "parameter": phx.uq.IdentityBijector(),
-                "amplitude": phx.uq.ExpBijector(),
-                "length_scale": phx.uq.ExpBijector(),
-                "noise_scale": phx.uq.ExpBijector(),
-            },
+        joint_space = _pde_hyperparameter_space(
+            fixed_amplitude,
+            fixed_length_scale,
+            observation_scale,
         )
         joint_problem = phx.uq.PosteriorProblem.from_terms(
             joint_space,
@@ -1270,240 +1661,92 @@ def misspecified_pde_discrepancy(
                 )
             ],
         )
-        baseline_mode, baseline_map_seconds = _timed_call(
-            lambda: phx.uq.find_map(baseline_problem)
+        (
+            baseline_mode,
+            fixed_mode,
+            sparse_mode,
+            joint_mode,
+            joint_laplace,
+            baseline_map_seconds,
+            fixed_map_seconds,
+            sparse_map_seconds,
+            joint_map_seconds,
+            joint_laplace_seconds,
+        ) = _fit_pde_discrepancy_routes(
+            baseline_problem,
+            fixed_problem,
+            sparse_problem,
+            joint_problem,
         )
-        fixed_mode, fixed_map_seconds = _timed_call(
-            lambda: phx.uq.find_map(fixed_problem)
-        )
-        sparse_mode, sparse_map_seconds = _timed_call(
-            lambda: phx.uq.find_map(sparse_problem)
-        )
-        joint_mode, joint_map_seconds = _timed_call(
-            lambda: phx.uq.find_map(joint_problem, gradient_tolerance=1e-5)
-        )
-        joint_laplace, joint_laplace_seconds = _timed_call(
-            lambda: phx.uq.fit_laplace(
-                joint_problem,
-                joint_mode.position,
-                damping=1e-6,
-                stationarity_tolerance=1e-4,
-            )
-        )
-        baseline_map_stage_seconds.append(baseline_map_seconds)
-        fixed_exact_map_stage_seconds.append(fixed_map_seconds)
-        sparse_fitc_map_stage_seconds.append(sparse_map_seconds)
-        joint_hyperparameter_map_stage_seconds.append(joint_map_seconds)
-        joint_laplace_stage_seconds.append(joint_laplace_seconds)
-        joint_map_compilation_seconds.append(joint_mode.compilation_seconds)
-        joint_map_execution_seconds.append(joint_mode.execution_seconds)
-        joint_map_steps.append(joint_mode.num_steps)
-        joint_map_objective_evaluations.append(joint_mode.objective_evaluations)
+        timings.baseline_map_stage_seconds.append(baseline_map_seconds)
+        timings.fixed_exact_map_stage_seconds.append(fixed_map_seconds)
+        timings.sparse_fitc_map_stage_seconds.append(sparse_map_seconds)
+        timings.joint_hyperparameter_map_stage_seconds.append(joint_map_seconds)
+        timings.joint_laplace_stage_seconds.append(joint_laplace_seconds)
+        timings.joint_map_compilation_seconds.append(joint_mode.compilation_seconds)
+        timings.joint_map_execution_seconds.append(joint_mode.execution_seconds)
+        timings.joint_map_steps.append(joint_mode.num_steps)
+        timings.joint_map_objective_evaluations.append(joint_mode.objective_evaluations)
         if not isinstance(joint_laplace, phx.uq.LaplaceResult):
             raise RuntimeError("Joint discrepancy benchmark requires dense Laplace.")
-        baseline_parameter = baseline_mode.parameters["parameter"]
-        fixed_parameter = fixed_mode.parameters["parameter"]
-        sparse_parameter = sparse_mode.parameters["parameter"]
-        joint_parameter = joint_mode.parameters["parameter"]
-        exact_condition, exact_condition_seconds = _timed_call(
-            lambda: exact_conditioner.condition(
-                exact_gp.residual(physical(fixed_parameter, observation_x))
-            )
-        )
-        sparse_condition, sparse_condition_seconds = _timed_call(
-            lambda: sparse_conditioner.condition(
-                sparse_gp.residual(physical(sparse_parameter, observation_x))
-            )
-        )
-        exact_condition_stage_seconds.append(exact_condition_seconds)
-        fitc_condition_stage_seconds.append(sparse_condition_seconds)
-        target = truth(test_x)
-        baseline_mean = physical(baseline_parameter, test_x)
-        fixed_mean = physical(fixed_parameter, test_x) + exact_condition.mean
-        sparse_mean = physical(sparse_parameter, test_x) + sparse_condition.mean
-        fixed_scale = jnp.sqrt(exact_condition.variance + observation_scale**2)
-        interval_radius = 1.6448536269514722 * jnp.sqrt(exact_condition.variance)
-        baseline_parameters.append(baseline_parameter)
-        fixed_parameters.append(fixed_parameter)
-        joint_parameters.append(joint_parameter)
-        baseline_rmse.append(jnp.sqrt(jnp.mean((baseline_mean - target) ** 2)))
-        fixed_rmse.append(jnp.sqrt(jnp.mean((fixed_mean - target) ** 2)))
-        sparse_rmse.append(jnp.sqrt(jnp.mean((sparse_mean - target) ** 2)))
-        baseline_nll.append(jnp.mean(-likelihood.log_prob(baseline_mean, target)))
-        fixed_nll.append(
-            jnp.mean(-phx.uq.GaussianLikelihood(fixed_scale).log_prob(fixed_mean, target))
-        )
-        baseline_crps.append(
-            jnp.mean(phx.uq.gaussian_crps(baseline_mean, observation_scale, target))
-        )
-        fixed_crps.append(jnp.mean(phx.uq.gaussian_crps(fixed_mean, fixed_scale, target)))
-        fixed_coverage.append(
-            jnp.mean(
-                (target >= fixed_mean - interval_radius)
-                & (target <= fixed_mean + interval_radius)
-            )
-        )
-        paths = phx.nn.parameters.ParameterSubspace.array_leaf_paths(
-            joint_mode.parameters
-        )
-        parameter_index = paths.index("['parameter']")
-        gp_indices = jnp.asarray(
-            [index for index, path in enumerate(paths) if path != "['parameter']"]
-        )
-        joint_correlations.append(
-            joint_laplace.physical_correlation()[parameter_index, gp_indices]
-        )
-        sparse_exact_mean_delta.append(
-            jnp.sqrt(jnp.mean((sparse_mean - fixed_mean) ** 2))
-        )
-        sparse_exact_variance_delta.append(
-            jnp.sqrt(
-                jnp.mean((sparse_condition.variance - exact_condition.variance) ** 2)
-            )
+        _record_pde_discrepancy_repeat(
+            repeat_bank,
+            baseline_mode,
+            fixed_mode,
+            sparse_mode,
+            joint_mode,
+            joint_laplace,
+            exact_conditioner,
+            sparse_conditioner,
+            exact_gp,
+            sparse_gp,
+            observation_x,
+            test_x,
+            physical,
+            truth,
+            likelihood,
+            observation_scale,
         )
 
-    baseline_parameters_array = jnp.stack(baseline_parameters)
-    fixed_parameters_array = jnp.stack(fixed_parameters)
-    joint_parameters_array = jnp.stack(joint_parameters)
-    identifiability = phx.uq.discrepancy_identifiability_report(
-        true_parameters=true_parameter,
-        baseline_parameter_estimates=baseline_parameters_array,
-        fixed_gp_parameter_estimates=fixed_parameters_array,
-        joint_gp_parameter_estimates=joint_parameters_array,
-        baseline_nll=jnp.stack(baseline_nll),
-        fixed_gp_nll=jnp.stack(fixed_nll),
-        baseline_crps=jnp.stack(baseline_crps),
-        fixed_gp_crps=jnp.stack(fixed_crps),
-        fixed_gp_coverage=jnp.stack(fixed_coverage),
-        joint_parameter_gp_correlations=jnp.stack(joint_correlations),
-        thresholds=phx.uq.DiscrepancyIdentifiabilityThresholds(
-            min_repeats=configuration.gp_repeats,
-        ),
-    )
-    baseline_bias = jnp.abs(jnp.mean(baseline_parameters_array) - true_parameter)
-    fixed_bias = jnp.abs(jnp.mean(fixed_parameters_array) - true_parameter)
-    joint_bias = jnp.abs(jnp.mean(joint_parameters_array) - true_parameter)
-    mean_baseline_rmse = jnp.mean(jnp.stack(baseline_rmse))
-    mean_fixed_rmse = jnp.mean(jnp.stack(fixed_rmse))
-    mean_sparse_rmse = jnp.mean(jnp.stack(sparse_rmse))
-    mean_reused_compilation_seconds = sum(joint_map_compilation_seconds[1:]) / (
-        len(joint_map_compilation_seconds) - 1
-    )
-    compilation_reuse_ratio = mean_reused_compilation_seconds / max(
-        joint_map_compilation_seconds[0], 1e-12
+    baseline_parameters_array = jnp.stack(repeat_bank.baseline_parameters)
+    fixed_parameters_array = jnp.stack(repeat_bank.fixed_parameters)
+    joint_parameters_array = jnp.stack(repeat_bank.joint_parameters)
+    identifiability = _pde_identifiability(
+        configuration,
+        true_parameter,
+        baseline_parameters_array,
+        fixed_parameters_array,
+        joint_parameters_array,
+        repeat_bank.baseline_nll,
+        repeat_bank.fixed_nll,
+        repeat_bank.baseline_crps,
+        repeat_bank.fixed_crps,
+        repeat_bank.fixed_coverage,
+        repeat_bank.joint_correlations,
     )
     metrics = {
-        "baseline_parameter_bias": metric(baseline_bias, "accuracy"),
-        "fixed_gp_parameter_bias": metric(
-            fixed_bias, "accuracy", maximum=0.75 * float(baseline_bias)
+        **_pde_accuracy_metrics(
+            repeat_bank,
+            true_parameter,
+            baseline_parameters_array,
+            fixed_parameters_array,
+            joint_parameters_array,
+            identifiability,
         ),
-        "joint_gp_parameter_bias": metric(
-            joint_bias, "accuracy", maximum=0.75 * float(baseline_bias)
-        ),
-        "baseline_field_rmse": metric(mean_baseline_rmse, "accuracy"),
-        "fixed_gp_field_rmse": metric(
-            mean_fixed_rmse, "accuracy", maximum=0.35 * float(mean_baseline_rmse)
-        ),
-        "sparse_gp_field_rmse": metric(
-            mean_sparse_rmse, "accuracy", maximum=0.45 * float(mean_baseline_rmse)
-        ),
-        "sparse_exact_mean_rmse": metric(
-            jnp.mean(jnp.stack(sparse_exact_mean_delta)),
-            "accuracy",
-            maximum=0.02,
-        ),
-        "sparse_exact_variance_rmse": metric(
-            jnp.mean(jnp.stack(sparse_exact_variance_delta)),
-            "accuracy",
-            maximum=0.004,
-        ),
-        "nll_improvement": metric(
-            identifiability.nll_improvement, "calibration", minimum=0.0
-        ),
-        "crps_improvement": metric(
-            identifiability.crps_improvement, "calibration", minimum=0.0
-        ),
-        "latent_coverage_90": metric(
-            identifiability.mean_coverage, "calibration", minimum=0.85
-        ),
-        "max_parameter_gp_correlation": metric(
-            identifiability.max_abs_parameter_gp_correlation,
-            "diagnostic",
-            maximum=0.95,
-        ),
-        "identifiability_passed": metric(
-            float(identifiability.passed),
-            "diagnostic",
-            minimum=1.0,
-            maximum=1.0,
-        ),
-        "sparse_storage_ratio": metric(
-            sparse_storage / exact_storage,
-            "performance",
-            maximum=0.75,
-        ),
-        "exact_factor_build_seconds": metric(exact_factor_build_seconds, "performance"),
-        "fitc_factor_build_seconds": metric(fitc_factor_build_seconds, "performance"),
-        "exact_conditioner_build_seconds": metric(
-            exact_conditioner_build_seconds, "performance"
-        ),
-        "fitc_conditioner_build_seconds": metric(
-            fitc_conditioner_build_seconds, "performance"
-        ),
-        "baseline_map_stage_seconds": metric(
-            sum(baseline_map_stage_seconds), "performance"
-        ),
-        "fixed_exact_map_stage_seconds": metric(
-            sum(fixed_exact_map_stage_seconds), "performance"
-        ),
-        "sparse_fitc_map_stage_seconds": metric(
-            sum(sparse_fitc_map_stage_seconds), "performance"
-        ),
-        "joint_hyperparameter_map_stage_seconds": metric(
-            sum(joint_hyperparameter_map_stage_seconds), "performance"
-        ),
-        "joint_map_first_compilation_seconds": metric(
-            joint_map_compilation_seconds[0], "performance"
-        ),
-        "joint_map_reused_compilation_seconds": metric(
-            sum(joint_map_compilation_seconds[1:]), "performance"
-        ),
-        "joint_map_mean_reused_compilation_seconds": metric(
-            mean_reused_compilation_seconds, "performance"
-        ),
-        "joint_map_compilation_reuse_ratio": metric(
-            compilation_reuse_ratio,
-            "performance",
-            maximum=0.1,
-        ),
-        "joint_map_execution_seconds": metric(
-            sum(joint_map_execution_seconds), "performance"
-        ),
-        "joint_map_max_steps": metric(max(joint_map_steps), "performance"),
-        "joint_map_total_objective_evaluations": metric(
-            sum(joint_map_objective_evaluations), "performance"
-        ),
-        "joint_map_converged_count": metric(
-            len(joint_map_steps),
-            "diagnostic",
-            minimum=configuration.gp_repeats,
-            maximum=configuration.gp_repeats,
-        ),
-        "joint_laplace_stage_seconds": metric(
-            sum(joint_laplace_stage_seconds), "performance"
-        ),
-        "exact_condition_stage_seconds": metric(
-            sum(exact_condition_stage_seconds), "performance"
-        ),
-        "fitc_condition_stage_seconds": metric(
-            sum(fitc_condition_stage_seconds), "performance"
-        ),
-        **_performance_metrics(
-            wall_seconds=time.perf_counter() - started,
-            cold_seconds=cold,
-            compile_seconds=compile_seconds,
-            execution_seconds=execute,
-            sample_memory_bytes=8 * (exact_storage + sparse_storage),
+        **_pde_runtime_metrics(
+            configuration,
+            timings,
+            repeat_bank,
+            exact_storage,
+            sparse_storage,
+            exact_factor_build_seconds,
+            fitc_factor_build_seconds,
+            exact_conditioner_build_seconds,
+            fitc_conditioner_build_seconds,
+            cold,
+            compile_seconds,
+            execute,
+            started,
         ),
     }
     return ScenarioResult(
@@ -2069,6 +2312,448 @@ def _small_deep_ensemble_predictions(
     return jnp.stack(predictions)
 
 
+class _RegressionSamplers(NamedTuple):
+    controlled: phx.uq.SGMCMCResult
+    controlled_seconds: float
+    laplace: phx.uq.LaplaceResult
+    laplace_seconds: float
+    nuts: phx.uq.MCMCResult
+    nuts_seconds: float
+    refined: phx.uq.SGMCMCResult
+    refined_seconds: float
+    sgld: phx.uq.SGMCMCResult
+    sgld_seconds: float
+    sgnht: phx.uq.SGMCMCResult
+    sgnht_seconds: float
+    step_size: float
+
+
+def _run_regression_samplers(
+    center: Any,
+    configuration: BenchmarkConfiguration,
+    control: Any,
+    exact_problem: phx.uq.PosteriorProblem,
+    problem: phx.uq.MinibatchPosteriorProblem,
+    root_key: jax.Array,
+    source: phx.uq.ArrayMinibatchSource,
+    /,
+) -> _RegressionSamplers:
+    step_size = 5.0e-4
+    sgld, sgld_seconds = _timed_call(
+        lambda: phx.uq.sample_sgld(
+            problem,
+            source,
+            key=jr.fold_in(root_key, 2),
+            step_size=step_size,
+            num_chains=configuration.num_chains,
+            num_burnin=configuration.sgmcmc_burnin,
+            num_samples=configuration.sgmcmc_draws,
+            steps_per_sample=configuration.sgmcmc_steps_per_sample,
+            chain_method="vectorized",
+        )
+    )
+    refined, refined_seconds = _timed_call(
+        lambda: phx.uq.sample_sgld(
+            problem,
+            source,
+            key=jr.fold_in(root_key, 3),
+            step_size=step_size / 2.0,
+            num_chains=configuration.num_chains,
+            num_burnin=configuration.sgmcmc_burnin,
+            num_samples=configuration.sgmcmc_draws,
+            steps_per_sample=configuration.sgmcmc_steps_per_sample,
+            chain_method="vectorized",
+        )
+    )
+    controlled, controlled_seconds = _timed_call(
+        lambda: phx.uq.sample_sgld(
+            problem,
+            source,
+            key=jr.fold_in(root_key, 4),
+            step_size=step_size / 2.0,
+            control_variate=control,
+            num_chains=configuration.num_chains,
+            num_burnin=configuration.sgmcmc_burnin,
+            num_samples=configuration.sgmcmc_draws,
+            steps_per_sample=configuration.sgmcmc_steps_per_sample,
+            chain_method="vectorized",
+        )
+    )
+    sgnht, sgnht_seconds = _timed_call(
+        lambda: phx.uq.sample_sgnht(
+            problem,
+            source,
+            key=jr.fold_in(root_key, 5),
+            step_size=5.0e-3,
+            diffusion=0.1,
+            control_variate=control,
+            num_chains=configuration.num_chains,
+            num_burnin=configuration.sgmcmc_burnin,
+            num_samples=configuration.sgmcmc_draws,
+            steps_per_sample=configuration.sgmcmc_steps_per_sample,
+            chain_method="vectorized",
+        )
+    )
+    nuts, nuts_seconds = _timed_call(
+        lambda: phx.uq.sample_nuts(
+            exact_problem,
+            key=jr.fold_in(root_key, 6),
+            num_chains=configuration.num_chains,
+            num_warmup=configuration.num_warmup,
+            num_samples=configuration.num_draws,
+            initial_step_size=0.05,
+            target_acceptance_rate=0.9,
+            max_num_doublings=7,
+            chain_method="vectorized",
+        )
+    )
+    laplace, laplace_seconds = _timed_call(
+        lambda: phx.uq.fit_laplace(
+            exact_problem,
+            center,
+            stationarity_tolerance=1.0e-6,
+        )
+    )
+    return _RegressionSamplers(
+        controlled,
+        controlled_seconds,
+        laplace,
+        laplace_seconds,
+        nuts,
+        nuts_seconds,
+        refined,
+        refined_seconds,
+        sgld,
+        sgld_seconds,
+        sgnht,
+        sgnht_seconds,
+        step_size,
+    )
+
+
+class _RegressionPredictions(NamedTuple):
+    analytic_prediction_mean: jax.Array
+    analytic_prediction_variance: jax.Array
+    ensemble_members: int
+    ensemble_predictions: jax.Array
+    ensemble_seconds: float
+    ensemble_steps: int
+    matrices: dict[str, jax.Array]
+    prediction_design: jax.Array
+    sample_covariances: dict[str, jax.Array]
+    sample_means: dict[str, jax.Array]
+
+
+def _regression_predictions(
+    analytic_covariance: jax.Array,
+    analytic_mean: jax.Array,
+    configuration: BenchmarkConfiguration,
+    inputs: jax.Array,
+    observations: jax.Array,
+    root_key: jax.Array,
+    samplers: _RegressionSamplers,
+    /,
+) -> _RegressionPredictions:
+    prediction_inputs = jnp.linspace(-1.75, 1.75, 81)
+    prediction_design = jnp.stack(
+        (jnp.ones_like(prediction_inputs), prediction_inputs),
+        axis=1,
+    )
+    analytic_prediction_mean = prediction_design @ analytic_mean
+    analytic_prediction_variance = ein.contract(
+        "ni,ij,nj->n",
+        prediction_design,
+        analytic_covariance,
+        prediction_design,
+    )
+    ensemble_members = 4 if configuration.profile == "smoke" else 8
+    ensemble_steps = 300 if configuration.profile == "smoke" else 800
+    ensemble_predictions, ensemble_seconds = _timed_call(
+        lambda: _small_deep_ensemble_predictions(
+            inputs,
+            observations,
+            prediction_inputs,
+            key=jr.fold_in(root_key, 7),
+            num_members=ensemble_members,
+            num_steps=ensemble_steps,
+        )
+    )
+
+    def sample_matrix(result: Any) -> Any:
+        return jnp.stack(
+            (
+                result.unconstrained_samples["offset"].reshape(-1),
+                result.unconstrained_samples["nested"]["positive_rate"].reshape(-1),
+            ),
+            axis=1,
+        )
+
+    matrices = {
+        "sgld": sample_matrix(samplers.sgld),
+        "sgld_refined": sample_matrix(samplers.refined),
+        "sgld_control_variate": sample_matrix(samplers.controlled),
+        "sgnht": sample_matrix(samplers.sgnht),
+        "nuts": sample_matrix(samplers.nuts),
+    }
+    sample_means = {name: jnp.mean(values, axis=0) for name, values in matrices.items()}
+    sample_covariances = {
+        name: jnp.cov(values, rowvar=False) for name, values in matrices.items()
+    }
+
+    return _RegressionPredictions(
+        analytic_prediction_mean,
+        analytic_prediction_variance,
+        ensemble_members,
+        ensemble_predictions,
+        ensemble_seconds,
+        ensemble_steps,
+        matrices,
+        prediction_design,
+        sample_covariances,
+        sample_means,
+    )
+
+
+def _regression_gradient_variance(
+    analytic_mean: jax.Array,
+    analytic_scale: jax.Array,
+    control: Any,
+    position_from_vector: Callable[[jax.Array], Any],
+    problem: phx.uq.MinibatchPosteriorProblem,
+    source: phx.uq.ArrayMinibatchSource,
+    /,
+) -> Metric:
+    ordinary_gradient = jax.grad(problem.log_density_estimate)
+    probe = position_from_vector(
+        analytic_mean + jnp.asarray([0.2, -0.2]) * analytic_scale
+    )
+    epoch_batches = tuple(source.epoch(0))
+
+    def gradient_vector(gradient: Any) -> Any:
+        return jnp.stack(
+            (
+                gradient["offset"],
+                gradient["nested"]["positive_rate"],
+            )
+        )
+
+    ordinary_gradients = jnp.stack(
+        [gradient_vector(ordinary_gradient(probe, batch)) for batch in epoch_batches]
+    )
+    controlled_gradients = jnp.stack(
+        [
+            gradient_vector(
+                jax.tree_util.tree_map(
+                    lambda full, current, at_center: full + current - at_center,
+                    control.full_gradient,
+                    ordinary_gradient(probe, batch),
+                    ordinary_gradient(control.center, batch),
+                )
+            )
+            for batch in epoch_batches
+        ]
+    )
+    ordinary_variance = jnp.sum(jnp.var(ordinary_gradients, axis=0))
+    controlled_variance = jnp.sum(jnp.var(controlled_gradients, axis=0))
+    return metric(
+        ordinary_variance / jnp.maximum(controlled_variance, jnp.finfo(jnp.float64).eps),
+        "diagnostic",
+        minimum=10.0,
+    )
+
+
+def _regression_sampler_metrics(
+    analytic_covariance: jax.Array,
+    analytic_mean: jax.Array,
+    analytic_scale: jax.Array,
+    configuration: BenchmarkConfiguration,
+    control: Any,
+    control_seconds: float,
+    diagnostics: Any,
+    first_batch: Any,
+    num_factors: int,
+    predictions: _RegressionPredictions,
+    samplers: _RegressionSamplers,
+    source: phx.uq.ArrayMinibatchSource,
+    /,
+) -> tuple[dict[str, Metric], jax.Array]:
+    max_rhat, min_ess = _convergence_limits(configuration)
+    metrics: dict[str, Metric] = {
+        "full_density_reconstruction": metric(
+            int(
+                diagnostics.full_log_density_matches is True
+                and diagnostics.full_gradient_matches is True
+            ),
+            "diagnostic",
+            minimum=1.0,
+        ),
+        "source_epoch_factor_fraction": metric(
+            diagnostics.epoch_active_factor_count / num_factors,
+            "diagnostic",
+            minimum=1.0,
+            maximum=1.0,
+        ),
+        "control_variate_construction_seconds": metric(
+            control_seconds,
+            "performance",
+            unit="s",
+        ),
+        "control_variate_gradient_evaluations": metric(
+            control.construction_gradient_evaluations,
+            "performance",
+        ),
+        "sgld_seconds": metric(samplers.sgld_seconds, "performance", unit="s"),
+        "sgld_refined_seconds": metric(
+            samplers.refined_seconds,
+            "performance",
+            unit="s",
+        ),
+        "sgld_control_variate_seconds": metric(
+            samplers.controlled_seconds,
+            "performance",
+            unit="s",
+        ),
+        "sgnht_seconds": metric(samplers.sgnht_seconds, "performance", unit="s"),
+        "nuts_seconds": metric(samplers.nuts_seconds, "performance", unit="s"),
+        "laplace_seconds": metric(samplers.laplace_seconds, "performance", unit="s"),
+        "deep_ensemble_seconds": metric(
+            predictions.ensemble_seconds,
+            "performance",
+            unit="s",
+        ),
+        "sgld_samples_per_second": metric(
+            samplers.sgld.samples_per_second,
+            "performance",
+            unit="sample/s",
+        ),
+        "sgld_updates_per_second": metric(
+            samplers.sgld.updates_per_second,
+            "performance",
+            unit="update/s",
+        ),
+        "sgnht_samples_per_second": metric(
+            samplers.sgnht.samples_per_second,
+            "performance",
+            unit="sample/s",
+        ),
+        "sgld_gradient_evaluations_per_second": metric(
+            samplers.sgld.gradient_evaluations_per_second,
+            "performance",
+            unit="gradient/s",
+        ),
+        "sgld_sample_memory_bytes": metric(
+            samplers.sgld.sample_memory_bytes,
+            "performance",
+            unit="byte",
+        ),
+        "sgnht_sample_memory_bytes": metric(
+            samplers.sgnht.sample_memory_bytes,
+            "performance",
+            unit="byte",
+        ),
+        "batch_memory_fraction": metric(
+            sum(
+                jnp.asarray(leaf).nbytes
+                for leaf in jax.tree_util.tree_leaves(first_batch.data)
+            )
+            / sum(
+                jnp.asarray(leaf).nbytes
+                for leaf in jax.tree_util.tree_leaves(source.data)
+            ),
+            "performance",
+        ),
+    }
+
+    accuracy_gates = {
+        "sgld": (0.75, 0.75),
+        "sgld_refined": (0.65, 0.65),
+        "sgld_control_variate": (0.65, 0.65),
+        "sgnht": (0.65, 0.75),
+        "nuts": (0.55, 0.55),
+    }
+    chain_results = {
+        "sgld": samplers.sgld,
+        "sgld_refined": samplers.refined,
+        "sgld_control_variate": samplers.controlled,
+        "sgnht": samplers.sgnht,
+    }
+    covariance_norm = jnp.linalg.norm(analytic_covariance)
+    for name, values in predictions.matrices.items():
+        mean_error = jnp.sqrt(
+            jnp.mean(
+                ((predictions.sample_means[name] - analytic_mean) / analytic_scale) ** 2
+            )
+        )
+        covariance_error = (
+            jnp.linalg.norm(predictions.sample_covariances[name] - analytic_covariance)
+            / covariance_norm
+        )
+        prediction_mean = predictions.prediction_design @ predictions.sample_means[name]
+        prediction_variance = ein.contract(
+            "ni,ij,nj->n",
+            predictions.prediction_design,
+            predictions.sample_covariances[name],
+            predictions.prediction_design,
+        )
+        mean_gate, covariance_gate = accuracy_gates[name]
+        metrics[f"{name}_posterior_mean_standardized_rmse"] = metric(
+            mean_error,
+            "accuracy",
+            maximum=mean_gate,
+        )
+        metrics[f"{name}_covariance_relative_error"] = metric(
+            covariance_error,
+            "accuracy",
+            maximum=covariance_gate,
+        )
+        metrics[f"{name}_predictive_mean_rmse"] = metric(
+            jnp.sqrt(
+                jnp.mean((prediction_mean - predictions.analytic_prediction_mean) ** 2)
+            ),
+            "accuracy",
+            maximum=0.08,
+        )
+        metrics[f"{name}_predictive_variance_relative_rmse"] = metric(
+            jnp.sqrt(
+                jnp.mean(
+                    (prediction_variance - predictions.analytic_prediction_variance) ** 2
+                )
+            )
+            / jnp.mean(predictions.analytic_prediction_variance),
+            "accuracy",
+            maximum=0.8,
+        )
+        if name in chain_results:
+            result = chain_results[name]
+            metrics[f"{name}_max_rhat"] = metric(
+                result.diagnostics.max_rhat,
+                "convergence",
+                maximum=(
+                    1.12
+                    if name == "sgnht" and configuration.profile == "smoke"
+                    else (1.05 if name == "sgnht" else max_rhat)
+                ),
+            )
+            metrics[f"{name}_min_ess"] = metric(
+                jnp.minimum(
+                    result.diagnostics.min_bulk_ess,
+                    result.diagnostics.min_tail_ess,
+                ),
+                "convergence",
+                minimum=min_ess,
+            )
+            metrics[f"{name}_ess_per_second"] = metric(
+                jnp.minimum(
+                    result.diagnostics.min_bulk_ess,
+                    result.diagnostics.min_tail_ess,
+                )
+                / max(result.sampling_duration_seconds, 1.0e-12),
+                "performance",
+                unit="ESS/s",
+            )
+    return metrics, covariance_norm
+
+
 def stochastic_gradient_regression(
     configuration: BenchmarkConfiguration,
     seed: int,
@@ -2160,340 +2845,62 @@ def stochastic_gradient_regression(
         repetitions=configuration.jit_warm_repetitions,
     )
 
-    step_size = 5.0e-4
-    sgld, sgld_seconds = _timed_call(
-        lambda: phx.uq.sample_sgld(
-            problem,
-            source,
-            key=jr.fold_in(root_key, 2),
-            step_size=step_size,
-            num_chains=configuration.num_chains,
-            num_burnin=configuration.sgmcmc_burnin,
-            num_samples=configuration.sgmcmc_draws,
-            steps_per_sample=configuration.sgmcmc_steps_per_sample,
-            chain_method="vectorized",
-        )
-    )
-    refined, refined_seconds = _timed_call(
-        lambda: phx.uq.sample_sgld(
-            problem,
-            source,
-            key=jr.fold_in(root_key, 3),
-            step_size=step_size / 2.0,
-            num_chains=configuration.num_chains,
-            num_burnin=configuration.sgmcmc_burnin,
-            num_samples=configuration.sgmcmc_draws,
-            steps_per_sample=configuration.sgmcmc_steps_per_sample,
-            chain_method="vectorized",
-        )
-    )
-    controlled, controlled_seconds = _timed_call(
-        lambda: phx.uq.sample_sgld(
-            problem,
-            source,
-            key=jr.fold_in(root_key, 4),
-            step_size=step_size / 2.0,
-            control_variate=control,
-            num_chains=configuration.num_chains,
-            num_burnin=configuration.sgmcmc_burnin,
-            num_samples=configuration.sgmcmc_draws,
-            steps_per_sample=configuration.sgmcmc_steps_per_sample,
-            chain_method="vectorized",
-        )
-    )
-    sgnht, sgnht_seconds = _timed_call(
-        lambda: phx.uq.sample_sgnht(
-            problem,
-            source,
-            key=jr.fold_in(root_key, 5),
-            step_size=5.0e-3,
-            diffusion=0.1,
-            control_variate=control,
-            num_chains=configuration.num_chains,
-            num_burnin=configuration.sgmcmc_burnin,
-            num_samples=configuration.sgmcmc_draws,
-            steps_per_sample=configuration.sgmcmc_steps_per_sample,
-            chain_method="vectorized",
-        )
-    )
-    nuts, nuts_seconds = _timed_call(
-        lambda: phx.uq.sample_nuts(
-            exact_problem,
-            key=jr.fold_in(root_key, 6),
-            num_chains=configuration.num_chains,
-            num_warmup=configuration.num_warmup,
-            num_samples=configuration.num_draws,
-            initial_step_size=0.05,
-            target_acceptance_rate=0.9,
-            max_num_doublings=7,
-            chain_method="vectorized",
-        )
-    )
-    laplace, laplace_seconds = _timed_call(
-        lambda: phx.uq.fit_laplace(
-            exact_problem,
-            center,
-            stationarity_tolerance=1.0e-6,
-        )
+    samplers = _run_regression_samplers(
+        center,
+        configuration,
+        control,
+        exact_problem,
+        problem,
+        root_key,
+        source,
     )
 
-    prediction_inputs = jnp.linspace(-1.75, 1.75, 81)
-    prediction_design = jnp.stack(
-        (jnp.ones_like(prediction_inputs), prediction_inputs),
-        axis=1,
-    )
-    analytic_prediction_mean = prediction_design @ analytic_mean
-    analytic_prediction_variance = ein.contract(
-        "ni,ij,nj->n",
-        prediction_design,
+    predictions = _regression_predictions(
         analytic_covariance,
-        prediction_design,
+        analytic_mean,
+        configuration,
+        inputs,
+        observations,
+        root_key,
+        samplers,
     )
-    ensemble_members = 4 if configuration.profile == "smoke" else 8
-    ensemble_steps = 300 if configuration.profile == "smoke" else 800
-    ensemble_predictions, ensemble_seconds = _timed_call(
-        lambda: _small_deep_ensemble_predictions(
-            inputs,
-            observations,
-            prediction_inputs,
-            key=jr.fold_in(root_key, 7),
-            num_members=ensemble_members,
-            num_steps=ensemble_steps,
-        )
+    metrics, covariance_norm = _regression_sampler_metrics(
+        analytic_covariance,
+        analytic_mean,
+        analytic_scale,
+        configuration,
+        control,
+        control_seconds,
+        diagnostics,
+        first_batch,
+        num_factors,
+        predictions,
+        samplers,
+        source,
     )
 
-    def sample_matrix(result: Any) -> Any:
-        return jnp.stack(
-            (
-                result.unconstrained_samples["offset"].reshape(-1),
-                result.unconstrained_samples["nested"]["positive_rate"].reshape(-1),
-            ),
-            axis=1,
+    metrics["control_variate_gradient_variance_reduction"] = (
+        _regression_gradient_variance(
+            analytic_mean,
+            analytic_scale,
+            control,
+            position_from_vector,
+            problem,
+            source,
         )
-
-    matrices = {
-        "sgld": sample_matrix(sgld),
-        "sgld_refined": sample_matrix(refined),
-        "sgld_control_variate": sample_matrix(controlled),
-        "sgnht": sample_matrix(sgnht),
-        "nuts": sample_matrix(nuts),
-    }
-    sample_means = {name: jnp.mean(values, axis=0) for name, values in matrices.items()}
-    sample_covariances = {
-        name: jnp.cov(values, rowvar=False) for name, values in matrices.items()
-    }
-
-    max_rhat, min_ess = _convergence_limits(configuration)
-    metrics: dict[str, Metric] = {
-        "full_density_reconstruction": metric(
-            int(
-                diagnostics.full_log_density_matches is True
-                and diagnostics.full_gradient_matches is True
-            ),
-            "diagnostic",
-            minimum=1.0,
-        ),
-        "source_epoch_factor_fraction": metric(
-            diagnostics.epoch_active_factor_count / num_factors,
-            "diagnostic",
-            minimum=1.0,
-            maximum=1.0,
-        ),
-        "control_variate_construction_seconds": metric(
-            control_seconds,
-            "performance",
-            unit="s",
-        ),
-        "control_variate_gradient_evaluations": metric(
-            control.construction_gradient_evaluations,
-            "performance",
-        ),
-        "sgld_seconds": metric(sgld_seconds, "performance", unit="s"),
-        "sgld_refined_seconds": metric(
-            refined_seconds,
-            "performance",
-            unit="s",
-        ),
-        "sgld_control_variate_seconds": metric(
-            controlled_seconds,
-            "performance",
-            unit="s",
-        ),
-        "sgnht_seconds": metric(sgnht_seconds, "performance", unit="s"),
-        "nuts_seconds": metric(nuts_seconds, "performance", unit="s"),
-        "laplace_seconds": metric(laplace_seconds, "performance", unit="s"),
-        "deep_ensemble_seconds": metric(
-            ensemble_seconds,
-            "performance",
-            unit="s",
-        ),
-        "sgld_samples_per_second": metric(
-            sgld.samples_per_second,
-            "performance",
-            unit="sample/s",
-        ),
-        "sgld_updates_per_second": metric(
-            sgld.updates_per_second,
-            "performance",
-            unit="update/s",
-        ),
-        "sgnht_samples_per_second": metric(
-            sgnht.samples_per_second,
-            "performance",
-            unit="sample/s",
-        ),
-        "sgld_gradient_evaluations_per_second": metric(
-            sgld.gradient_evaluations_per_second,
-            "performance",
-            unit="gradient/s",
-        ),
-        "sgld_sample_memory_bytes": metric(
-            sgld.sample_memory_bytes,
-            "performance",
-            unit="byte",
-        ),
-        "sgnht_sample_memory_bytes": metric(
-            sgnht.sample_memory_bytes,
-            "performance",
-            unit="byte",
-        ),
-        "batch_memory_fraction": metric(
-            sum(
-                jnp.asarray(leaf).nbytes
-                for leaf in jax.tree_util.tree_leaves(first_batch.data)
-            )
-            / sum(
-                jnp.asarray(leaf).nbytes
-                for leaf in jax.tree_util.tree_leaves(source.data)
-            ),
-            "performance",
-        ),
-    }
-
-    accuracy_gates = {
-        "sgld": (0.75, 0.75),
-        "sgld_refined": (0.65, 0.65),
-        "sgld_control_variate": (0.65, 0.65),
-        "sgnht": (0.65, 0.75),
-        "nuts": (0.55, 0.55),
-    }
-    chain_results = {
-        "sgld": sgld,
-        "sgld_refined": refined,
-        "sgld_control_variate": controlled,
-        "sgnht": sgnht,
-    }
-    covariance_norm = jnp.linalg.norm(analytic_covariance)
-    for name, values in matrices.items():
-        mean_error = jnp.sqrt(
-            jnp.mean(((sample_means[name] - analytic_mean) / analytic_scale) ** 2)
-        )
-        covariance_error = (
-            jnp.linalg.norm(sample_covariances[name] - analytic_covariance)
-            / covariance_norm
-        )
-        prediction_mean = prediction_design @ sample_means[name]
-        prediction_variance = ein.contract(
-            "ni,ij,nj->n",
-            prediction_design,
-            sample_covariances[name],
-            prediction_design,
-        )
-        mean_gate, covariance_gate = accuracy_gates[name]
-        metrics[f"{name}_posterior_mean_standardized_rmse"] = metric(
-            mean_error,
-            "accuracy",
-            maximum=mean_gate,
-        )
-        metrics[f"{name}_covariance_relative_error"] = metric(
-            covariance_error,
-            "accuracy",
-            maximum=covariance_gate,
-        )
-        metrics[f"{name}_predictive_mean_rmse"] = metric(
-            jnp.sqrt(jnp.mean((prediction_mean - analytic_prediction_mean) ** 2)),
-            "accuracy",
-            maximum=0.08,
-        )
-        metrics[f"{name}_predictive_variance_relative_rmse"] = metric(
-            jnp.sqrt(jnp.mean((prediction_variance - analytic_prediction_variance) ** 2))
-            / jnp.mean(analytic_prediction_variance),
-            "accuracy",
-            maximum=0.8,
-        )
-        if name in chain_results:
-            result = chain_results[name]
-            metrics[f"{name}_max_rhat"] = metric(
-                result.diagnostics.max_rhat,
-                "convergence",
-                maximum=(
-                    1.12
-                    if name == "sgnht" and configuration.profile == "smoke"
-                    else (1.05 if name == "sgnht" else max_rhat)
-                ),
-            )
-            metrics[f"{name}_min_ess"] = metric(
-                jnp.minimum(
-                    result.diagnostics.min_bulk_ess,
-                    result.diagnostics.min_tail_ess,
-                ),
-                "convergence",
-                minimum=min_ess,
-            )
-            metrics[f"{name}_ess_per_second"] = metric(
-                jnp.minimum(
-                    result.diagnostics.min_bulk_ess,
-                    result.diagnostics.min_tail_ess,
-                )
-                / max(result.sampling_duration_seconds, 1.0e-12),
-                "performance",
-                unit="ESS/s",
-            )
-
-    ordinary_gradient = jax.grad(problem.log_density_estimate)
-    probe = position_from_vector(
-        analytic_mean + jnp.asarray([0.2, -0.2]) * analytic_scale
-    )
-    epoch_batches = tuple(source.epoch(0))
-
-    def gradient_vector(gradient: Any) -> Any:
-        return jnp.stack(
-            (
-                gradient["offset"],
-                gradient["nested"]["positive_rate"],
-            )
-        )
-
-    ordinary_gradients = jnp.stack(
-        [gradient_vector(ordinary_gradient(probe, batch)) for batch in epoch_batches]
-    )
-    controlled_gradients = jnp.stack(
-        [
-            gradient_vector(
-                jax.tree_util.tree_map(
-                    lambda full, current, at_center: full + current - at_center,
-                    control.full_gradient,
-                    ordinary_gradient(probe, batch),
-                    ordinary_gradient(control.center, batch),
-                )
-            )
-            for batch in epoch_batches
-        ]
-    )
-    ordinary_variance = jnp.sum(jnp.var(ordinary_gradients, axis=0))
-    controlled_variance = jnp.sum(jnp.var(controlled_gradients, axis=0))
-    metrics["control_variate_gradient_variance_reduction"] = metric(
-        ordinary_variance / jnp.maximum(controlled_variance, jnp.finfo(jnp.float64).eps),
-        "diagnostic",
-        minimum=10.0,
     )
     metrics["step_halving_mean_discrepancy"] = metric(
-        jnp.linalg.norm(sample_means["sgld"] - sample_means["sgld_refined"])
+        jnp.linalg.norm(
+            predictions.sample_means["sgld"] - predictions.sample_means["sgld_refined"]
+        )
         / jnp.linalg.norm(analytic_scale),
         "diagnostic",
     )
     metrics["step_halving_covariance_discrepancy"] = metric(
-        jnp.linalg.norm(sample_covariances["sgld"] - sample_covariances["sgld_refined"])
+        jnp.linalg.norm(
+            predictions.sample_covariances["sgld"]
+            - predictions.sample_covariances["sgld_refined"]
+        )
         / covariance_norm,
         "diagnostic",
     )
@@ -2501,8 +2908,8 @@ def stochastic_gradient_regression(
         jnp.linalg.norm(
             jnp.asarray(
                 [
-                    laplace.map_position["offset"],
-                    laplace.map_position["nested"]["positive_rate"],
+                    samplers.laplace.map_position["offset"],
+                    samplers.laplace.map_position["nested"]["positive_rate"],
                 ]
             )
             - analytic_mean
@@ -2511,22 +2918,26 @@ def stochastic_gradient_regression(
         maximum=1.0e-8,
     )
     laplace_order = jnp.asarray([1, 0])
-    laplace_covariance = laplace.covariance[jnp.ix_(laplace_order, laplace_order)]
+    laplace_covariance = samplers.laplace.covariance[
+        jnp.ix_(laplace_order, laplace_order)
+    ]
     metrics["laplace_covariance_relative_error"] = metric(
         jnp.linalg.norm(laplace_covariance - analytic_covariance) / covariance_norm,
         "accuracy",
         maximum=1.0e-8,
     )
-    ensemble_mean = jnp.mean(ensemble_predictions, axis=0)
-    ensemble_variance = jnp.var(ensemble_predictions, axis=0)
+    ensemble_mean = jnp.mean(predictions.ensemble_predictions, axis=0)
+    ensemble_variance = jnp.var(predictions.ensemble_predictions, axis=0)
     metrics["deep_ensemble_predictive_mean_rmse"] = metric(
-        jnp.sqrt(jnp.mean((ensemble_mean - analytic_prediction_mean) ** 2)),
+        jnp.sqrt(jnp.mean((ensemble_mean - predictions.analytic_prediction_mean) ** 2)),
         "accuracy",
         maximum=0.2,
     )
     metrics["deep_ensemble_predictive_variance_relative_rmse"] = metric(
-        jnp.sqrt(jnp.mean((ensemble_variance - analytic_prediction_variance) ** 2))
-        / jnp.mean(analytic_prediction_variance),
+        jnp.sqrt(
+            jnp.mean((ensemble_variance - predictions.analytic_prediction_variance) ** 2)
+        )
+        / jnp.mean(predictions.analytic_prediction_variance),
         "accuracy",
     )
     metrics.update(
@@ -2537,7 +2948,12 @@ def stochastic_gradient_regression(
             execution_seconds=execute,
             sample_memory_bytes=sum(
                 result.sample_memory_bytes
-                for result in (sgld, refined, controlled, sgnht)
+                for result in (
+                    samplers.sgld,
+                    samplers.refined,
+                    samplers.controlled,
+                    samplers.sgnht,
+                )
             ),
         )
     )
@@ -2554,7 +2970,7 @@ def stochastic_gradient_regression(
             "num_burnin": configuration.sgmcmc_burnin,
             "num_draws": configuration.sgmcmc_draws,
             "steps_per_sample": configuration.sgmcmc_steps_per_sample,
-            "sgld_step_size": step_size,
+            "sgld_step_size": samplers.step_size,
             "sgnht_step_size": 5.0e-3,
             "sgnht_diffusion": 0.1,
             "approximation": "unadjusted_fixed_step",
@@ -2562,28 +2978,28 @@ def stochastic_gradient_regression(
             "analytic_mean": analytic_mean.tolist(),
             "analytic_covariance": analytic_covariance.tolist(),
             "parameter_structure": "nested_with_positive_log_coordinate",
-            "deep_ensemble_members": ensemble_members,
-            "deep_ensemble_steps": ensemble_steps,
+            "deep_ensemble_members": predictions.ensemble_members,
+            "deep_ensemble_steps": predictions.ensemble_steps,
         },
     )
 
 
-def linearized_uncertainty_propagation(
-    configuration: BenchmarkConfiguration,
-    seed: int,
-) -> ScenarioResult:
-    """Validate matrix-free local covariance propagation and normalized EIV inference."""
-    started = time.perf_counter()
-    root_key = jr.key(seed)
-    (
-        affine_key,
-        qmc_key,
-        data_key,
-        low_rank_key,
-        output_key,
-        probe_key,
-    ) = jr.split(root_key, 6)
+class _AffineNonlinearPropagation(NamedTuple):
+    affine_errors: tuple[float, ...]
+    affine_hutchinson_error: jax.Array
+    common_effect_error: jax.Array
+    nonlinear_covariance_errors: list[float]
+    nonlinear_mean_errors: list[float]
+    nonlinear_scales: tuple[float, ...]
 
+
+def _affine_nonlinear_propagation(
+    affine_key: jax.Array,
+    configuration: BenchmarkConfiguration,
+    qmc_key: jax.Array,
+    root_key: jax.Array,
+    /,
+) -> _AffineNonlinearPropagation:
     affine_input_dimension = 6
     affine_output_dimension = 4
     affine_matrix = jr.normal(
@@ -2674,7 +3090,30 @@ def linearized_uncertainty_propagation(
             )
         )
         nonlinear_mean_errors.append(float(jnp.linalg.norm(linearized.mean - qmc_mean)))
+    return _AffineNonlinearPropagation(
+        affine_errors,
+        affine_hutchinson_error,
+        common_effect_error,
+        nonlinear_covariance_errors,
+        nonlinear_mean_errors,
+        nonlinear_scales,
+    )
 
+
+class _LatentRegressionReference(NamedTuple):
+    eiv_log_likelihood: Any
+    eiv_mean: Any
+    eiv_variance: Any
+    latent_mean: Any
+    latent_reference_log_likelihood: Any
+    latent_variance: Any
+    ordinary_mean: Any
+
+
+def _latent_regression_reference(
+    data_key: jax.Array,
+    /,
+) -> _LatentRegressionReference:
     true_slope = 2.0
     input_scale = 0.5
     observation_scale = 0.12
@@ -2725,7 +3164,40 @@ def linearized_uncertainty_propagation(
     ordinary_mean = jnp.sum(ordinary_weights * slope_grid)
     eiv_variance = jnp.sum(eiv_weights * (slope_grid - eiv_mean) ** 2)
     latent_variance = jnp.sum(latent_weights * (slope_grid - latent_mean) ** 2)
+    return _LatentRegressionReference(
+        eiv_log_likelihood,
+        eiv_mean,
+        eiv_variance,
+        latent_mean,
+        latent_reference_log_likelihood,
+        latent_variance,
+        ordinary_mean,
+    )
 
+
+class _LowRankPropagation(NamedTuple):
+    cold: Any
+    compile_seconds: Any
+    dense_output_memory: Any
+    execute: Any
+    factor_rank: Any
+    input_dimension: Any
+    low_rank_action_error: Any
+    low_rank_hutchinson_error: Any
+    low_rank_hutchinson_normalized_error: Any
+    low_rank_variance_error: Any
+    output_dimension: Any
+    represented_memory: Any
+
+
+def _low_rank_propagation(
+    configuration: BenchmarkConfiguration,
+    low_rank_key: jax.Array,
+    output_key: jax.Array,
+    probe_key: jax.Array,
+    root_key: jax.Array,
+    /,
+) -> _LowRankPropagation:
     input_dimension = configuration.linearized_input_dimension
     output_dimension = configuration.linearized_output_dimension
     factor_rank = min(configuration.linearized_factor_rank, input_dimension)
@@ -2781,85 +3253,139 @@ def linearized_uncertainty_propagation(
     dense_output_memory = (
         output_dimension * output_dimension * jnp.dtype(jnp.float64).itemsize
     )
+    return _LowRankPropagation(
+        cold,
+        compile_seconds,
+        dense_output_memory,
+        execute,
+        factor_rank,
+        input_dimension,
+        low_rank_action_error,
+        low_rank_hutchinson_error,
+        low_rank_hutchinson_normalized_error,
+        low_rank_variance_error,
+        output_dimension,
+        represented_memory,
+    )
+
+
+def linearized_uncertainty_propagation(
+    configuration: BenchmarkConfiguration,
+    seed: int,
+) -> ScenarioResult:
+    """Validate matrix-free local covariance propagation and normalized EIV inference."""
+    started = time.perf_counter()
+    root_key = jr.key(seed)
+    (
+        affine_key,
+        qmc_key,
+        data_key,
+        low_rank_key,
+        output_key,
+        probe_key,
+    ) = jr.split(root_key, 6)
+
+    propagation = _affine_nonlinear_propagation(
+        affine_key,
+        configuration,
+        qmc_key,
+        root_key,
+    )
+
+    latent = _latent_regression_reference(data_key)
+
+    low_rank = _low_rank_propagation(
+        configuration,
+        low_rank_key,
+        output_key,
+        probe_key,
+        root_key,
+    )
 
     metrics = {
         "affine_representation_relative_error": metric(
-            max(float(value) for value in affine_errors),
+            max(float(value) for value in propagation.affine_errors),
             "accuracy",
             maximum=1.0e-11,
         ),
         "affine_hutchinson_relative_error": metric(
-            affine_hutchinson_error,
+            propagation.affine_hutchinson_error,
             "accuracy",
             maximum=0.15,
         ),
         "jcgm_common_effect_relative_error": metric(
-            common_effect_error,
+            propagation.common_effect_error,
             "accuracy",
             maximum=1.0e-12,
         ),
         "nonlinear_qmc_covariance_relative_error": metric(
-            nonlinear_covariance_errors[-1],
+            propagation.nonlinear_covariance_errors[-1],
             "accuracy",
             maximum=0.08,
         ),
         "nonlinear_qmc_error_contraction": metric(
-            nonlinear_covariance_errors[-1] / nonlinear_covariance_errors[0],
+            propagation.nonlinear_covariance_errors[-1]
+            / propagation.nonlinear_covariance_errors[0],
             "diagnostic",
         ),
         "eiv_latent_log_likelihood_max_error": metric(
-            jnp.max(jnp.abs(eiv_log_likelihood - latent_reference_log_likelihood)),
+            jnp.max(
+                jnp.abs(
+                    latent.eiv_log_likelihood - latent.latent_reference_log_likelihood
+                )
+            ),
             "accuracy",
             maximum=1.0e-8,
         ),
         "eiv_latent_posterior_mean_error": metric(
-            jnp.abs(eiv_mean - latent_mean),
+            jnp.abs(latent.eiv_mean - latent.latent_mean),
             "accuracy",
             maximum=1.0e-8,
         ),
         "eiv_latent_posterior_variance_relative_error": metric(
-            jnp.abs(eiv_variance - latent_variance) / latent_variance,
+            jnp.abs(latent.eiv_variance - latent.latent_variance)
+            / latent.latent_variance,
             "accuracy",
             maximum=1.0e-7,
         ),
         "ordinary_eiv_posterior_mean_discrepancy": metric(
-            jnp.abs(ordinary_mean - latent_mean),
+            jnp.abs(latent.ordinary_mean - latent.latent_mean),
             "diagnostic",
         ),
         "low_rank_variance_relative_error": metric(
-            low_rank_variance_error,
+            low_rank.low_rank_variance_error,
             "accuracy",
             maximum=1.0e-11,
         ),
         "low_rank_operator_relative_error": metric(
-            low_rank_action_error,
+            low_rank.low_rank_action_error,
             "accuracy",
             maximum=1.0e-11,
         ),
         "low_rank_hutchinson_relative_error": metric(
-            low_rank_hutchinson_error,
+            low_rank.low_rank_hutchinson_error,
             "diagnostic",
         ),
         "low_rank_hutchinson_normalized_error": metric(
-            low_rank_hutchinson_normalized_error,
+            low_rank.low_rank_hutchinson_normalized_error,
             "accuracy",
             maximum=3.0,
         ),
         "matrix_free_memory_reduction": metric(
-            dense_output_memory / represented_memory,
+            low_rank.dense_output_memory / low_rank.represented_memory,
             "diagnostic",
             minimum=100.0,
         ),
-        "input_dimension": metric(input_dimension, "diagnostic"),
-        "output_dimension": metric(output_dimension, "diagnostic"),
-        "factor_rank": metric(factor_rank, "diagnostic"),
+        "input_dimension": metric(low_rank.input_dimension, "diagnostic"),
+        "output_dimension": metric(low_rank.output_dimension, "diagnostic"),
+        "factor_rank": metric(low_rank.factor_rank, "diagnostic"),
         "represented_covariance_memory_bytes": metric(
-            represented_memory,
+            low_rank.represented_memory,
             "performance",
             unit="byte",
         ),
         "dense_output_covariance_memory_bytes": metric(
-            dense_output_memory,
+            low_rank.dense_output_memory,
             "diagnostic",
             unit="byte",
         ),
@@ -2867,10 +3393,10 @@ def linearized_uncertainty_propagation(
     metrics.update(
         _performance_metrics(
             wall_seconds=time.perf_counter() - started,
-            cold_seconds=cold,
-            compile_seconds=compile_seconds,
-            execution_seconds=execute,
-            sample_memory_bytes=represented_memory,
+            cold_seconds=low_rank.cold,
+            compile_seconds=low_rank.compile_seconds,
+            execution_seconds=low_rank.execute,
+            sample_memory_bytes=low_rank.represented_memory,
         )
     )
     return ScenarioResult(
@@ -2882,43 +3408,46 @@ def linearized_uncertainty_propagation(
             "profile": configuration.profile,
             "qmc_design": phx.sampling.design_signature("sobol_scrambled"),
             "qmc_samples": configuration.linearized_qmc_samples,
-            "nonlinear_scales": list(nonlinear_scales),
-            "nonlinear_covariance_relative_errors": nonlinear_covariance_errors,
-            "nonlinear_mean_errors": nonlinear_mean_errors,
-            "input_dimension": input_dimension,
-            "output_dimension": output_dimension,
-            "factor_rank": factor_rank,
+            "nonlinear_scales": list(propagation.nonlinear_scales),
+            "nonlinear_covariance_relative_errors": propagation.nonlinear_covariance_errors,
+            "nonlinear_mean_errors": propagation.nonlinear_mean_errors,
+            "input_dimension": low_rank.input_dimension,
+            "output_dimension": low_rank.output_dimension,
+            "factor_rank": low_rank.factor_rank,
             "hutchinson_probes": configuration.linearized_hutchinson_probes,
-            "represented_covariance_memory_bytes": represented_memory,
-            "dense_output_covariance_memory_bytes": dense_output_memory,
-            "eiv_posterior_mean": float(eiv_mean),
-            "latent_reference_posterior_mean": float(latent_mean),
-            "ordinary_posterior_mean": float(ordinary_mean),
+            "represented_covariance_memory_bytes": low_rank.represented_memory,
+            "dense_output_covariance_memory_bytes": low_rank.dense_output_memory,
+            "eiv_posterior_mean": float(latent.eiv_mean),
+            "latent_reference_posterior_mean": float(latent.latent_mean),
+            "ordinary_posterior_mean": float(latent.ordinary_mean),
         },
     )
 
 
-def dynamic_factor_stochastic_volatility(
-    configuration: BenchmarkConfiguration,
-    seed: int,
-) -> ScenarioResult:
-    """Compare generic Bellman, bootstrap, and conditionally linear DFSV inference."""
-    started = time.perf_counter()
-    root_key = jr.key(seed)
-    (
-        loading_key,
-        initial_key,
-        transition_key,
-        observation_key,
-        particle_key,
-        rb_key,
-        smoother_key,
-    ) = jr.split(root_key, 7)
-    assets = configuration.dfsv_assets
-    steps = configuration.dfsv_steps
-    factors = configuration.dfsv_factors
-    particles = configuration.dfsv_particles
-    smoother_paths = configuration.dfsv_smoother_paths
+class _VolatilityTrajectory(NamedTuple):
+    factor_persistence: jax.Array
+    idiosyncratic_variance: jax.Array
+    loadings: jax.Array
+    observation_array: jax.Array
+    stationary_factor_variance: jax.Array
+    stationary_volatility_variance: jax.Array
+    true_factors_array: jax.Array
+    true_volatilities_array: jax.Array
+    volatility_innovation_variance: jax.Array
+    volatility_mean: jax.Array
+    volatility_persistence: jax.Array
+
+
+def _simulate_volatility_trajectory(
+    assets: int,
+    factors: int,
+    initial_key: jax.Array,
+    loading_key: jax.Array,
+    observation_key: jax.Array,
+    steps: int,
+    transition_key: jax.Array,
+    /,
+) -> _VolatilityTrajectory:
     factor_persistence = jnp.linspace(0.65, 0.8, factors)
     volatility_persistence = jnp.linspace(0.88, 0.95, factors)
     volatility_mean = jnp.linspace(-2.2, -1.7, factors)
@@ -2962,6 +3491,382 @@ def dynamic_factor_stochastic_volatility(
     true_factors_array = jnp.stack(true_factors)
     true_volatilities_array = jnp.stack(true_volatilities)
     observation_array = jnp.stack(observations)
+    return _VolatilityTrajectory(
+        factor_persistence,
+        idiosyncratic_variance,
+        loadings,
+        observation_array,
+        stationary_factor_variance,
+        stationary_volatility_variance,
+        true_factors_array,
+        true_volatilities_array,
+        volatility_innovation_variance,
+        volatility_mean,
+        volatility_persistence,
+    )
+
+
+class _JointVolatilityEstimates(NamedTuple):
+    bellman: phx.uq.BellmanFilterResult
+    bellman_seconds: float
+    particle_filter: phx.uq.ParticleFilterResult
+    particle_seconds: float
+
+
+def _run_joint_volatility_filters(
+    factors: int,
+    joint_problem: phx.stochastic.StateSpaceProblem,
+    particle_key: jax.Array,
+    particles: int,
+    /,
+) -> _JointVolatilityEstimates:
+    bellman, bellman_seconds = _timed_call(
+        lambda: phx.uq.bellman_filter(
+            joint_problem,
+            method="optimization",
+            curvature_damping=1.0e-6,
+            optimizer_max_steps=64,
+            max_dimension=max(64, 2 * factors),
+        )
+    )
+    particle_filter, particle_seconds = _timed_call(
+        lambda: phx.uq.bootstrap_particle_filter(
+            particle_key,
+            joint_problem,
+            num_particles=particles,
+            resampling_policy="ess",
+        )
+    )
+    return _JointVolatilityEstimates(
+        bellman,
+        bellman_seconds,
+        particle_filter,
+        particle_seconds,
+    )
+
+
+class _MarginalizedVolatilityEstimates(NamedTuple):
+    rb_filter: phx.uq.RaoBlackwellizedFilterResult
+    rb_seconds: float
+    rb_smoother: phx.uq.RaoBlackwellizedSmootherResult
+    smoother_seconds: float
+
+
+def _run_marginalized_volatility_filters(
+    particles: int,
+    rb_key: jax.Array,
+    rb_problem: phx.uq.RaoBlackwellizedStateSpaceProblem,
+    smoother_key: jax.Array,
+    smoother_paths: int,
+    /,
+) -> _MarginalizedVolatilityEstimates:
+    rb_filter, rb_seconds = _timed_call(
+        lambda: phx.uq.rao_blackwellized_particle_filter(
+            rb_key,
+            rb_problem,
+            num_particles=particles,
+            resampling_policy="ess",
+        )
+    )
+    rb_smoother, smoother_seconds = _timed_call(
+        lambda: phx.uq.rao_blackwellized_particle_smoother(
+            smoother_key,
+            rb_filter,
+            sample_shape=(smoother_paths,),
+        )
+    )
+    return _MarginalizedVolatilityEstimates(
+        rb_filter,
+        rb_seconds,
+        rb_smoother,
+        smoother_seconds,
+    )
+
+
+def _compare_volatility_conditioners(
+    assets: int,
+    configuration: BenchmarkConfiguration,
+    factors: int,
+    idiosyncratic_variance: jax.Array,
+    loadings: jax.Array,
+    observation_array: jax.Array,
+    stationary_factor_variance: jax.Array,
+    /,
+) -> tuple[float, float, float]:
+    micro_mean = jnp.zeros(factors)
+    micro_covariance = jnp.diag(stationary_factor_variance)
+    micro_value = observation_array[0]
+    micro_mask = jnp.ones(assets, dtype="bool")
+
+    def diagonal_condition(mean: Any, covariance: Any, value: Any) -> Any:
+        return _condition_affine_gaussian_diagonal(
+            mean,
+            covariance,
+            loadings,
+            jnp.zeros(assets),
+            idiosyncratic_variance,
+            value,
+            micro_mask,
+        )[:3]
+
+    def dense_condition(mean: Any, covariance: Any, value: Any) -> Any:
+        innovation = value - loadings @ mean
+        innovation_covariance = loadings @ covariance @ loadings.T + jnp.diag(
+            idiosyncratic_variance
+        )
+        scale = jnp.linalg.cholesky(innovation_covariance)
+        gain = jnp.linalg.solve(innovation_covariance, loadings @ covariance).T
+        posterior_mean = mean + gain @ innovation
+        posterior_covariance = covariance - gain @ loadings @ covariance
+        solved = jax.scipy.linalg.solve_triangular(
+            scale, innovation[:, None], lower=True
+        )[:, 0]
+        log_likelihood = -0.5 * (
+            jnp.sum(solved**2)
+            + 2.0 * jnp.sum(jnp.log(jnp.diag(scale)))
+            + assets * jnp.log(2.0 * jnp.pi)
+        )
+        return posterior_mean, posterior_covariance, log_likelihood
+
+    diagonal_output = diagonal_condition(micro_mean, micro_covariance, micro_value)
+    dense_output = dense_condition(micro_mean, micro_covariance, micro_value)
+    _, _, diagonal_execute = _jit_timings(
+        diagonal_condition,
+        micro_mean,
+        micro_covariance,
+        micro_value,
+        repetitions=configuration.jit_warm_repetitions,
+    )
+    _, _, dense_execute = _jit_timings(
+        dense_condition,
+        micro_mean,
+        micro_covariance,
+        micro_value,
+        repetitions=configuration.jit_warm_repetitions,
+    )
+    conditional_error = max(
+        float(jnp.max(jnp.abs(left - right)))
+        for left, right in zip(diagonal_output, dense_output, strict=True)
+    )
+    return (
+        conditional_error,
+        dense_execute,
+        diagonal_execute,
+    )
+
+
+def _volatility_run_evidence(
+    trajectory: _VolatilityTrajectory,
+    joint: _JointVolatilityEstimates,
+    marginalized: _MarginalizedVolatilityEstimates,
+    configuration: BenchmarkConfiguration,
+    assets: int,
+    factors: int,
+    started: float,
+    /,
+) -> tuple[dict[str, Metric], float, float]:
+    particle_weights = jnp.exp(joint.particle_filter.log_weights)
+    particle_mean = jnp.sum(
+        particle_weights[..., None] * joint.particle_filter.particles, axis=-2
+    )
+    rb_weights = jnp.exp(marginalized.rb_filter.log_weights)
+    rb_factor_mean = jnp.sum(
+        rb_weights[..., None] * marginalized.rb_filter.linear_means, axis=-2
+    )
+    rb_volatility_mean = jnp.sum(
+        rb_weights[..., None] * marginalized.rb_filter.nonlinear_particles, axis=-2
+    )
+    smoothed_factor_mean = jnp.mean(marginalized.rb_smoother.linear_means, axis=0)
+    smoothed_volatility_mean = jnp.mean(
+        marginalized.rb_smoother.backward_simulation.nonlinear_paths, axis=0
+    )
+
+    def rmse(estimate: Any, truth: Any) -> Any:
+        return jnp.sqrt(jnp.mean((estimate - truth) ** 2))
+
+    (
+        conditional_error,
+        dense_execute,
+        diagonal_execute,
+    ) = _compare_volatility_conditioners(
+        assets,
+        configuration,
+        factors,
+        trajectory.idiosyncratic_variance,
+        trajectory.loadings,
+        trajectory.observation_array,
+        trajectory.stationary_factor_variance,
+    )
+
+    def array_bytes(value: Any) -> Any:
+        return sum(
+            leaf.size * leaf.dtype.itemsize
+            for leaf in jax.tree_util.tree_leaves(value)
+            if eqx.is_array(leaf)
+        )
+
+    metrics = {
+        "bellman_factor_rmse": metric(
+            rmse(
+                joint.bellman.filtered_modes[..., :factors], trajectory.true_factors_array
+            ),
+            "diagnostic",
+        ),
+        "bellman_log_volatility_rmse": metric(
+            rmse(
+                joint.bellman.filtered_modes[..., factors:],
+                trajectory.true_volatilities_array,
+            ),
+            "diagnostic",
+        ),
+        "particle_factor_rmse": metric(
+            rmse(particle_mean[..., :factors], trajectory.true_factors_array),
+            "diagnostic",
+        ),
+        "particle_log_volatility_rmse": metric(
+            rmse(particle_mean[..., factors:], trajectory.true_volatilities_array),
+            "diagnostic",
+        ),
+        "rb_factor_rmse": metric(
+            rmse(rb_factor_mean, trajectory.true_factors_array), "diagnostic"
+        ),
+        "rb_log_volatility_rmse": metric(
+            rmse(rb_volatility_mean, trajectory.true_volatilities_array), "diagnostic"
+        ),
+        "rb_smoothed_factor_rmse": metric(
+            rmse(smoothed_factor_mean, trajectory.true_factors_array), "diagnostic"
+        ),
+        "rb_smoothed_log_volatility_rmse": metric(
+            rmse(smoothed_volatility_mean, trajectory.true_volatilities_array),
+            "diagnostic",
+        ),
+        "bellman_pseudo_log_likelihood": metric(
+            joint.bellman.final_state.pseudo_log_likelihood, "diagnostic"
+        ),
+        "particle_log_likelihood": metric(
+            joint.particle_filter.final_state.log_likelihood, "diagnostic"
+        ),
+        "rb_log_likelihood": metric(
+            marginalized.rb_filter.final_state.log_likelihood, "diagnostic"
+        ),
+        "particle_mean_effective_sample_size": metric(
+            jnp.mean(joint.particle_filter.effective_sample_sizes), "diagnostic"
+        ),
+        "rb_mean_effective_sample_size": metric(
+            jnp.mean(marginalized.rb_filter.effective_sample_sizes), "diagnostic"
+        ),
+        "bellman_valid_fraction": metric(
+            jnp.mean(joint.bellman.valid), "convergence", minimum=1.0
+        ),
+        "particle_valid_fraction": metric(
+            jnp.mean(joint.particle_filter.valid), "convergence", minimum=1.0
+        ),
+        "rb_valid_fraction": metric(
+            jnp.mean(marginalized.rb_filter.valid), "convergence", minimum=1.0
+        ),
+        "rb_smoother_valid_fraction": metric(
+            jnp.mean(marginalized.rb_smoother.valid), "convergence", minimum=1.0
+        ),
+        "bellman_pseudo_likelihood_valid_fraction": metric(
+            jnp.mean(joint.bellman.pseudo_likelihood_valid),
+            "convergence",
+            minimum=1.0,
+        ),
+        "bellman_successful_step_count": metric(
+            jnp.sum(joint.bellman.valid), "diagnostic"
+        ),
+        "particle_successful_step_count": metric(
+            jnp.sum(joint.particle_filter.valid), "diagnostic"
+        ),
+        "rb_successful_step_count": metric(
+            jnp.sum(marginalized.rb_filter.valid), "diagnostic"
+        ),
+        "rb_smoother_successful_step_count": metric(
+            jnp.sum(marginalized.rb_smoother.valid), "diagnostic"
+        ),
+        "particle_resampling_count": metric(
+            jnp.sum(joint.particle_filter.resampled), "diagnostic"
+        ),
+        "rb_resampling_count": metric(
+            jnp.sum(marginalized.rb_filter.resampled), "diagnostic"
+        ),
+        "conditional_diagonal_dense_max_error": metric(
+            conditional_error, "accuracy", maximum=1.0e-10
+        ),
+        "conditional_diagonal_speedup": metric(
+            dense_execute / diagonal_execute, "diagnostic"
+        ),
+        "bellman_seconds": metric(joint.bellman_seconds, "performance", unit="s"),
+        "particle_seconds": metric(joint.particle_seconds, "performance", unit="s"),
+        "rb_filter_seconds": metric(marginalized.rb_seconds, "performance", unit="s"),
+        "rb_smoother_seconds": metric(
+            marginalized.smoother_seconds, "performance", unit="s"
+        ),
+        "bellman_result_memory_bytes": metric(
+            array_bytes(joint.bellman), "performance", unit="byte"
+        ),
+        "particle_result_memory_bytes": metric(
+            array_bytes(joint.particle_filter), "performance", unit="byte"
+        ),
+        "rb_filter_result_memory_bytes": metric(
+            array_bytes(marginalized.rb_filter), "performance", unit="byte"
+        ),
+        "rb_smoother_result_memory_bytes": metric(
+            array_bytes(marginalized.rb_smoother), "performance", unit="byte"
+        ),
+        "wall_seconds": metric(time.perf_counter() - started, "performance", unit="s"),
+    }
+    return metrics, dense_execute, diagonal_execute
+
+
+def _volatility_status_counts(values: jax.Array, /) -> dict[str, int]:
+    codes = tuple(jax.device_get(values).reshape(-1).tolist())
+    return {str(code): codes.count(code) for code in sorted(set(codes))}
+
+
+def dynamic_factor_stochastic_volatility(
+    configuration: BenchmarkConfiguration,
+    seed: int,
+) -> ScenarioResult:
+    """Compare generic Bellman, bootstrap, and conditionally linear DFSV inference."""
+    started = time.perf_counter()
+    root_key = jr.key(seed)
+    (
+        loading_key,
+        initial_key,
+        transition_key,
+        observation_key,
+        particle_key,
+        rb_key,
+        smoother_key,
+    ) = jr.split(root_key, 7)
+    assets = configuration.dfsv_assets
+    steps = configuration.dfsv_steps
+    factors = configuration.dfsv_factors
+    particles = configuration.dfsv_particles
+    smoother_paths = configuration.dfsv_smoother_paths
+    trajectory = _simulate_volatility_trajectory(
+        assets,
+        factors,
+        initial_key,
+        loading_key,
+        observation_key,
+        steps,
+        transition_key,
+    )
+    (
+        factor_persistence,
+        idiosyncratic_variance,
+        loadings,
+        observation_array,
+        stationary_factor_variance,
+        stationary_volatility_variance,
+        _,
+        _,
+        volatility_innovation_variance,
+        volatility_mean,
+        volatility_persistence,
+    ) = trajectory
     schedule = phx.stochastic.ObservationSequence(
         jnp.arange(1, steps + 1, dtype="float64"),
         observation_array,
@@ -3059,22 +3964,11 @@ def dynamic_factor_stochastic_volatility(
         problem_id="dfsv-joint-problem",
     )
 
-    bellman, bellman_seconds = _timed_call(
-        lambda: phx.uq.bellman_filter(
-            joint_problem,
-            method="optimization",
-            curvature_damping=1.0e-6,
-            optimizer_max_steps=64,
-            max_dimension=max(64, 2 * factors),
-        )
-    )
-    particle_filter, particle_seconds = _timed_call(
-        lambda: phx.uq.bootstrap_particle_filter(
-            particle_key,
-            joint_problem,
-            num_particles=particles,
-            resampling_policy="ess",
-        )
+    joint = _run_joint_volatility_filters(
+        factors,
+        joint_problem,
+        particle_key,
+        particles,
     )
 
     def volatility_sample(key: Any, state: Any, t0: Any, t1: Any, context: Any) -> Any:
@@ -3133,203 +4027,23 @@ def dynamic_factor_stochastic_volatility(
         initial_time=0.0,
         problem_id="dfsv-conditionally-linear-problem",
     )
-    rb_filter, rb_seconds = _timed_call(
-        lambda: phx.uq.rao_blackwellized_particle_filter(
-            rb_key,
-            rb_problem,
-            num_particles=particles,
-            resampling_policy="ess",
-        )
-    )
-    rb_smoother, smoother_seconds = _timed_call(
-        lambda: phx.uq.rao_blackwellized_particle_smoother(
-            smoother_key,
-            rb_filter,
-            sample_shape=(smoother_paths,),
-        )
+    marginalized = _run_marginalized_volatility_filters(
+        particles,
+        rb_key,
+        rb_problem,
+        smoother_key,
+        smoother_paths,
     )
 
-    particle_weights = jnp.exp(particle_filter.log_weights)
-    particle_mean = jnp.sum(
-        particle_weights[..., None] * particle_filter.particles, axis=-2
+    metrics, dense_execute, diagonal_execute = _volatility_run_evidence(
+        trajectory,
+        joint,
+        marginalized,
+        configuration,
+        assets,
+        factors,
+        started,
     )
-    rb_weights = jnp.exp(rb_filter.log_weights)
-    rb_factor_mean = jnp.sum(rb_weights[..., None] * rb_filter.linear_means, axis=-2)
-    rb_volatility_mean = jnp.sum(
-        rb_weights[..., None] * rb_filter.nonlinear_particles, axis=-2
-    )
-    smoothed_factor_mean = jnp.mean(rb_smoother.linear_means, axis=0)
-    smoothed_volatility_mean = jnp.mean(
-        rb_smoother.backward_simulation.nonlinear_paths, axis=0
-    )
-
-    def rmse(estimate: Any, truth: Any) -> Any:
-        return jnp.sqrt(jnp.mean((estimate - truth) ** 2))
-
-    micro_mean = jnp.zeros(factors)
-    micro_covariance = jnp.diag(stationary_factor_variance)
-    micro_value = observation_array[0]
-    micro_mask = jnp.ones(assets, dtype="bool")
-
-    def diagonal_condition(mean: Any, covariance: Any, value: Any) -> Any:
-        return _condition_affine_gaussian_diagonal(
-            mean,
-            covariance,
-            loadings,
-            jnp.zeros(assets),
-            idiosyncratic_variance,
-            value,
-            micro_mask,
-        )[:3]
-
-    def dense_condition(mean: Any, covariance: Any, value: Any) -> Any:
-        innovation = value - loadings @ mean
-        innovation_covariance = loadings @ covariance @ loadings.T + jnp.diag(
-            idiosyncratic_variance
-        )
-        scale = jnp.linalg.cholesky(innovation_covariance)
-        gain = jnp.linalg.solve(innovation_covariance, loadings @ covariance).T
-        posterior_mean = mean + gain @ innovation
-        posterior_covariance = covariance - gain @ loadings @ covariance
-        solved = jax.scipy.linalg.solve_triangular(
-            scale, innovation[:, None], lower=True
-        )[:, 0]
-        log_likelihood = -0.5 * (
-            jnp.sum(solved**2)
-            + 2.0 * jnp.sum(jnp.log(jnp.diag(scale)))
-            + assets * jnp.log(2.0 * jnp.pi)
-        )
-        return posterior_mean, posterior_covariance, log_likelihood
-
-    diagonal_output = diagonal_condition(micro_mean, micro_covariance, micro_value)
-    dense_output = dense_condition(micro_mean, micro_covariance, micro_value)
-    _, _, diagonal_execute = _jit_timings(
-        diagonal_condition,
-        micro_mean,
-        micro_covariance,
-        micro_value,
-        repetitions=configuration.jit_warm_repetitions,
-    )
-    _, _, dense_execute = _jit_timings(
-        dense_condition,
-        micro_mean,
-        micro_covariance,
-        micro_value,
-        repetitions=configuration.jit_warm_repetitions,
-    )
-    conditional_error = max(
-        float(jnp.max(jnp.abs(left - right)))
-        for left, right in zip(diagonal_output, dense_output, strict=True)
-    )
-
-    def array_bytes(value: Any) -> Any:
-        return sum(
-            leaf.size * leaf.dtype.itemsize
-            for leaf in jax.tree_util.tree_leaves(value)
-            if eqx.is_array(leaf)
-        )
-
-    def status_counts(values: Any) -> Any:
-        codes = tuple(jax.device_get(values).reshape(-1).tolist())
-        return {str(code): codes.count(code) for code in sorted(set(codes))}
-
-    metrics = {
-        "bellman_factor_rmse": metric(
-            rmse(bellman.filtered_modes[..., :factors], true_factors_array),
-            "diagnostic",
-        ),
-        "bellman_log_volatility_rmse": metric(
-            rmse(
-                bellman.filtered_modes[..., factors:],
-                true_volatilities_array,
-            ),
-            "diagnostic",
-        ),
-        "particle_factor_rmse": metric(
-            rmse(particle_mean[..., :factors], true_factors_array),
-            "diagnostic",
-        ),
-        "particle_log_volatility_rmse": metric(
-            rmse(particle_mean[..., factors:], true_volatilities_array),
-            "diagnostic",
-        ),
-        "rb_factor_rmse": metric(rmse(rb_factor_mean, true_factors_array), "diagnostic"),
-        "rb_log_volatility_rmse": metric(
-            rmse(rb_volatility_mean, true_volatilities_array), "diagnostic"
-        ),
-        "rb_smoothed_factor_rmse": metric(
-            rmse(smoothed_factor_mean, true_factors_array), "diagnostic"
-        ),
-        "rb_smoothed_log_volatility_rmse": metric(
-            rmse(smoothed_volatility_mean, true_volatilities_array),
-            "diagnostic",
-        ),
-        "bellman_pseudo_log_likelihood": metric(
-            bellman.final_state.pseudo_log_likelihood, "diagnostic"
-        ),
-        "particle_log_likelihood": metric(
-            particle_filter.final_state.log_likelihood, "diagnostic"
-        ),
-        "rb_log_likelihood": metric(rb_filter.final_state.log_likelihood, "diagnostic"),
-        "particle_mean_effective_sample_size": metric(
-            jnp.mean(particle_filter.effective_sample_sizes), "diagnostic"
-        ),
-        "rb_mean_effective_sample_size": metric(
-            jnp.mean(rb_filter.effective_sample_sizes), "diagnostic"
-        ),
-        "bellman_valid_fraction": metric(
-            jnp.mean(bellman.valid), "convergence", minimum=1.0
-        ),
-        "particle_valid_fraction": metric(
-            jnp.mean(particle_filter.valid), "convergence", minimum=1.0
-        ),
-        "rb_valid_fraction": metric(
-            jnp.mean(rb_filter.valid), "convergence", minimum=1.0
-        ),
-        "rb_smoother_valid_fraction": metric(
-            jnp.mean(rb_smoother.valid), "convergence", minimum=1.0
-        ),
-        "bellman_pseudo_likelihood_valid_fraction": metric(
-            jnp.mean(bellman.pseudo_likelihood_valid),
-            "convergence",
-            minimum=1.0,
-        ),
-        "bellman_successful_step_count": metric(jnp.sum(bellman.valid), "diagnostic"),
-        "particle_successful_step_count": metric(
-            jnp.sum(particle_filter.valid), "diagnostic"
-        ),
-        "rb_successful_step_count": metric(jnp.sum(rb_filter.valid), "diagnostic"),
-        "rb_smoother_successful_step_count": metric(
-            jnp.sum(rb_smoother.valid), "diagnostic"
-        ),
-        "particle_resampling_count": metric(
-            jnp.sum(particle_filter.resampled), "diagnostic"
-        ),
-        "rb_resampling_count": metric(jnp.sum(rb_filter.resampled), "diagnostic"),
-        "conditional_diagonal_dense_max_error": metric(
-            conditional_error, "accuracy", maximum=1.0e-10
-        ),
-        "conditional_diagonal_speedup": metric(
-            dense_execute / diagonal_execute, "diagnostic"
-        ),
-        "bellman_seconds": metric(bellman_seconds, "performance", unit="s"),
-        "particle_seconds": metric(particle_seconds, "performance", unit="s"),
-        "rb_filter_seconds": metric(rb_seconds, "performance", unit="s"),
-        "rb_smoother_seconds": metric(smoother_seconds, "performance", unit="s"),
-        "bellman_result_memory_bytes": metric(
-            array_bytes(bellman), "performance", unit="byte"
-        ),
-        "particle_result_memory_bytes": metric(
-            array_bytes(particle_filter), "performance", unit="byte"
-        ),
-        "rb_filter_result_memory_bytes": metric(
-            array_bytes(rb_filter), "performance", unit="byte"
-        ),
-        "rb_smoother_result_memory_bytes": metric(
-            array_bytes(rb_smoother), "performance", unit="byte"
-        ),
-        "wall_seconds": metric(time.perf_counter() - started, "performance", unit="s"),
-    }
     return ScenarioResult(
         name="dynamic_factor_stochastic_volatility",
         description=dynamic_factor_stochastic_volatility.__doc__ or "",
@@ -3342,11 +4056,17 @@ def dynamic_factor_stochastic_volatility(
             "factors": factors,
             "particles": particles,
             "smoother_paths": smoother_paths,
-            "bellman_curvature_damping": bellman.curvature_damping,
-            "bellman_status_counts": status_counts(bellman.status),
-            "particle_status_counts": status_counts(particle_filter.status),
-            "rb_filter_status_counts": status_counts(rb_filter.status),
-            "rb_smoother_status_counts": status_counts(rb_smoother.status),
+            "bellman_curvature_damping": joint.bellman.curvature_damping,
+            "bellman_status_counts": _volatility_status_counts(joint.bellman.status),
+            "particle_status_counts": _volatility_status_counts(
+                joint.particle_filter.status
+            ),
+            "rb_filter_status_counts": _volatility_status_counts(
+                marginalized.rb_filter.status
+            ),
+            "rb_smoother_status_counts": _volatility_status_counts(
+                marginalized.rb_smoother.status
+            ),
             "diagonal_observation_noise": True,
             "conditional_dense_execute_seconds": dense_execute,
             "conditional_diagonal_execute_seconds": diagonal_execute,
@@ -3354,15 +4074,39 @@ def dynamic_factor_stochastic_volatility(
     )
 
 
-def exponential_family_geometry(
-    configuration: BenchmarkConfiguration,
-    seed: int,
-) -> ScenarioResult:
-    """Benchmark scalar, structured, simplex, conjugate, and Fisher kernels."""
-    started = time.perf_counter()
-    sample_count = int(configuration.exponential_family_samples)
-    repetitions = int(configuration.exponential_family_repetitions)
-    keys = jr.split(jr.key(seed), 14)
+class _ScalarFamilyWitness(NamedTuple):
+    bernoulli_cold: Any
+    bernoulli_compile: Any
+    bernoulli_execute: Any
+    bernoulli_loss: Any
+    bernoulli_natural: Any
+    bernoulli_score: Any
+    bernoulli_targets: Any
+    bernoulli_values: Any
+    direct_bernoulli: Any
+    direct_poisson: Any
+    direct_projection_mean: Any
+    merged: Any
+    merged_seconds: Any
+    one_shot: Any
+    one_shot_seconds: Any
+    poisson_cold: Any
+    poisson_compile: Any
+    poisson_execute: Any
+    poisson_family: Any
+    poisson_loss: Any
+    poisson_natural: Any
+    poisson_score: Any
+    poisson_targets: Any
+    poisson_values: Any
+
+
+def _scalar_family_witness(
+    keys: jax.Array,
+    repetitions: int,
+    sample_count: int,
+    /,
+) -> _ScalarFamilyWitness:
     bernoulli_family = phx.uq.BernoulliFamily()
     poisson_family = phx.uq.PoissonFamily()
     bernoulli_natural = 0.6 * jr.normal(keys[0], (sample_count,))
@@ -3444,7 +4188,56 @@ def exponential_family_geometry(
     direct_projection_mean = jnp.sum(
         jax.nn.softmax(projection_log_weights) * bernoulli_targets
     )
+    return _ScalarFamilyWitness(
+        bernoulli_cold,
+        bernoulli_compile,
+        bernoulli_execute,
+        bernoulli_loss,
+        bernoulli_natural,
+        bernoulli_score,
+        bernoulli_targets,
+        bernoulli_values,
+        direct_bernoulli,
+        direct_poisson,
+        direct_projection_mean,
+        merged,
+        merged_seconds,
+        one_shot,
+        one_shot_seconds,
+        poisson_cold,
+        poisson_compile,
+        poisson_execute,
+        poisson_family,
+        poisson_loss,
+        poisson_natural,
+        poisson_score,
+        poisson_targets,
+        poisson_values,
+    )
 
+
+class _FisherWitness(NamedTuple):
+    dense_fisher_action: Any
+    direct_parameter_action: Any
+    fisher_action: Any
+    fisher_cold: Any
+    fisher_compile: Any
+    fisher_execute: Any
+    natural_dimension: Any
+    parameter_action: Any
+    parameter_cold: Any
+    parameter_compile: Any
+    parameter_dimension: Any
+    parameter_execute: Any
+
+
+def _fisher_witness(
+    configuration: BenchmarkConfiguration,
+    keys: jax.Array,
+    poisson_family: phx.uq.PoissonFamily,
+    repetitions: int,
+    /,
+) -> _FisherWitness:
     normal_family = phx.uq.NormalFamily()
     normal_natural = jnp.asarray([0.2, -0.7])
     normal_direction = jnp.asarray([0.4, -0.3])
@@ -3498,7 +4291,37 @@ def exponential_family_geometry(
     parameter_action = parameter_fisher(parameters, parameter_direction)
     rates = jnp.exp(design @ parameters - 0.2)
     direct_parameter_action = design.T @ (rates * (design @ parameter_direction))
+    return _FisherWitness(
+        dense_fisher_action,
+        direct_parameter_action,
+        fisher_action,
+        fisher_cold,
+        fisher_compile,
+        fisher_execute,
+        natural_dimension,
+        parameter_action,
+        parameter_cold,
+        parameter_compile,
+        parameter_dimension,
+        parameter_execute,
+    )
 
+
+class _CategoricalWitness(NamedTuple):
+    categorical_cold: Any
+    categorical_compile: Any
+    categorical_execute: Any
+    categorical_values: Any
+    direct_categorical: Any
+    structured_count: Any
+
+
+def _categorical_witness(
+    keys: jax.Array,
+    repetitions: int,
+    sample_count: int,
+    /,
+) -> _CategoricalWitness:
     structured_count = min(sample_count, 2_048)
     categorical_family = phx.uq.CategoricalFamily(5)
     categorical_logits = 0.7 * jr.normal(keys[8], (structured_count, 5))
@@ -3521,7 +4344,32 @@ def exponential_family_geometry(
         categorical_targets.astype(jnp.int32)[..., None],
         axis=-1,
     )[..., 0]
+    return _CategoricalWitness(
+        categorical_cold,
+        categorical_compile,
+        categorical_execute,
+        categorical_values,
+        direct_categorical,
+        structured_count,
+    )
 
+
+class _GammaWitness(NamedTuple):
+    direct_gamma_mean: Any
+    gamma_cold: Any
+    gamma_compile: Any
+    gamma_conversion: Any
+    gamma_execute: Any
+    gamma_mean: Any
+    gamma_natural: Any
+
+
+def _gamma_witness(
+    keys: jax.Array,
+    repetitions: int,
+    structured_count: int,
+    /,
+) -> _GammaWitness:
     gamma_family = phx.uq.GammaFamily()
     gamma_shapes = 0.2 + jnp.exp(0.6 * jr.normal(keys[10], (structured_count,)))
     gamma_rates = 0.2 + jnp.exp(0.5 * jr.normal(keys[11], (structured_count,)))
@@ -3546,7 +4394,29 @@ def exponential_family_geometry(
         repetitions=repetitions,
     )
     gamma_conversion = gamma_round_trip(gamma_natural.values)
+    return _GammaWitness(
+        direct_gamma_mean,
+        gamma_cold,
+        gamma_compile,
+        gamma_conversion,
+        gamma_execute,
+        gamma_mean,
+        gamma_natural,
+    )
 
+
+class _MultivariateNormalWitness(NamedTuple):
+    dense_multivariate_fisher: Any
+    factor_covariance: Any
+    factor_location: Any
+    multivariate_covariance: Any
+    multivariate_fisher: Any
+    multivariate_location: Any
+    reconstructed_covariance: Any
+    reconstructed_location: Any
+
+
+def _multivariate_normal_witness() -> _MultivariateNormalWitness:
     multivariate_family = phx.uq.MultivariateNormalFamily(4)
     multivariate_location = jnp.asarray([0.2, -0.4, 0.7, 0.1])
     covariance_root = jnp.asarray(
@@ -3587,7 +4457,41 @@ def exponential_family_geometry(
     factor_location, factor_covariance = (
         multivariate_family.location_covariance_from_natural(factor_conversion.natural)
     )
+    return _MultivariateNormalWitness(
+        dense_multivariate_fisher,
+        factor_covariance,
+        factor_location,
+        multivariate_covariance,
+        multivariate_fisher,
+        multivariate_location,
+        reconstructed_covariance,
+        reconstructed_location,
+    )
 
+
+class _SimplexConjugateWitness(NamedTuple):
+    direct_dirichlet_mean: Any
+    direct_simplex_log_volume: Any
+    dirichlet_categorical: Any
+    dirichlet_cold: Any
+    dirichlet_compile: Any
+    dirichlet_conversion: Any
+    dirichlet_execute: Any
+    dirichlet_mean: Any
+    dirichlet_natural: Any
+    gamma_poisson: Any
+    gamma_poisson_rate: Any
+    gamma_poisson_shape: Any
+    simplex_bijector: Any
+    simplex_raw: Any
+
+
+def _simplex_conjugate_witness(
+    keys: jax.Array,
+    repetitions: int,
+    structured_count: int,
+    /,
+) -> _SimplexConjugateWitness:
     dirichlet_family = phx.uq.DirichletFamily(5)
     dirichlet_concentration = 0.15 + jnp.exp(
         0.7 * jr.normal(keys[12], (structured_count, 5))
@@ -3626,37 +4530,72 @@ def exponential_family_geometry(
     dirichlet_categorical = phx.uq.DirichletCategoricalConjugacy(
         jnp.asarray([1.0, 2.0, 3.0])
     ).update(jnp.asarray([0, 2, 1, 2, 2]))
+    return _SimplexConjugateWitness(
+        direct_dirichlet_mean,
+        direct_simplex_log_volume,
+        dirichlet_categorical,
+        dirichlet_cold,
+        dirichlet_compile,
+        dirichlet_conversion,
+        dirichlet_execute,
+        dirichlet_mean,
+        dirichlet_natural,
+        gamma_poisson,
+        gamma_poisson_rate,
+        gamma_poisson_shape,
+        simplex_bijector,
+        simplex_raw,
+    )
 
+
+def _exponential_family_accuracy_metrics(
+    scalar: _ScalarFamilyWitness,
+    fisher: _FisherWitness,
+    categorical: _CategoricalWitness,
+    gamma: _GammaWitness,
+    multivariate: _MultivariateNormalWitness,
+    simplex: _SimplexConjugateWitness,
+    /,
+) -> dict[str, Metric]:
     maximum_kernel_error = jnp.maximum(
-        jnp.max(jnp.abs(bernoulli_values - direct_bernoulli)),
-        jnp.max(jnp.abs(poisson_values - direct_poisson)),
+        jnp.max(jnp.abs(scalar.bernoulli_values - scalar.direct_bernoulli)),
+        jnp.max(jnp.abs(scalar.poisson_values - scalar.direct_poisson)),
     )
     maximum_loss_error = jnp.maximum(
         jnp.max(
             jnp.abs(
-                bernoulli_loss
+                scalar.bernoulli_loss
                 - (
-                    jax.nn.softplus(bernoulli_natural)
-                    - bernoulli_targets * bernoulli_natural
+                    jax.nn.softplus(scalar.bernoulli_natural)
+                    - scalar.bernoulli_targets * scalar.bernoulli_natural
                 )
             )
         ),
         jnp.max(
             jnp.abs(
-                poisson_loss
-                - (jnp.exp(poisson_natural) - poisson_targets * poisson_natural)
+                scalar.poisson_loss
+                - (
+                    jnp.exp(scalar.poisson_natural)
+                    - scalar.poisson_targets * scalar.poisson_natural
+                )
             )
         ),
     )
     maximum_score_error = jnp.maximum(
         jnp.max(
             jnp.abs(
-                bernoulli_score - (jax.nn.sigmoid(bernoulli_natural) - bernoulli_targets)
+                scalar.bernoulli_score
+                - (jax.nn.sigmoid(scalar.bernoulli_natural) - scalar.bernoulli_targets)
             )
         ),
-        jnp.max(jnp.abs(poisson_score - (jnp.exp(poisson_natural) - poisson_targets))),
+        jnp.max(
+            jnp.abs(
+                scalar.poisson_score
+                - (jnp.exp(scalar.poisson_natural) - scalar.poisson_targets)
+            )
+        ),
     )
-    metrics = {
+    return {
         "canonical_log_probability_max_error": metric(
             maximum_kernel_error, "accuracy", maximum=2.0e-12
         ),
@@ -3667,75 +4606,108 @@ def exponential_family_geometry(
             maximum_score_error, "accuracy", maximum=2.0e-12
         ),
         "categorical_log_probability_max_error": metric(
-            jnp.max(jnp.abs(categorical_values - direct_categorical)),
+            jnp.max(
+                jnp.abs(categorical.categorical_values - categorical.direct_categorical)
+            ),
             "accuracy",
             maximum=2.0e-12,
         ),
         "gamma_mean_coordinates_max_error": metric(
-            jnp.max(jnp.abs(gamma_mean - direct_gamma_mean)),
+            jnp.max(jnp.abs(gamma.gamma_mean - gamma.direct_gamma_mean)),
             "accuracy",
             maximum=2.0e-12,
         ),
         "gamma_inverse_max_error": metric(
-            jnp.max(jnp.abs(gamma_conversion.natural.values - gamma_natural.values)),
+            jnp.max(
+                jnp.abs(
+                    gamma.gamma_conversion.natural.values - gamma.gamma_natural.values
+                )
+            ),
             "accuracy",
             maximum=2.0e-8,
         ),
         "gamma_inverse_valid_fraction": metric(
-            jnp.mean(gamma_conversion.valid.astype("float64")),
+            jnp.mean(gamma.gamma_conversion.valid.astype("float64")),
             "convergence",
             minimum=1.0,
         ),
         "multivariate_normal_round_trip_max_error": metric(
             jnp.maximum(
-                jnp.max(jnp.abs(reconstructed_location - multivariate_location)),
-                jnp.max(jnp.abs(reconstructed_covariance - multivariate_covariance)),
+                jnp.max(
+                    jnp.abs(
+                        multivariate.reconstructed_location
+                        - multivariate.multivariate_location
+                    )
+                ),
+                jnp.max(
+                    jnp.abs(
+                        multivariate.reconstructed_covariance
+                        - multivariate.multivariate_covariance
+                    )
+                ),
             ),
             "accuracy",
             maximum=2.0e-11,
         ),
         "multivariate_normal_fisher_max_error": metric(
-            jnp.max(jnp.abs(multivariate_fisher - dense_multivariate_fisher)),
+            jnp.max(
+                jnp.abs(
+                    multivariate.multivariate_fisher
+                    - multivariate.dense_multivariate_fisher
+                )
+            ),
             "accuracy",
             maximum=2.0e-10,
         ),
         "gaussian_factor_bridge_max_error": metric(
             jnp.maximum(
-                jnp.max(jnp.abs(factor_location - multivariate_location)),
-                jnp.max(jnp.abs(factor_covariance - multivariate_covariance)),
+                jnp.max(
+                    jnp.abs(
+                        multivariate.factor_location - multivariate.multivariate_location
+                    )
+                ),
+                jnp.max(
+                    jnp.abs(
+                        multivariate.factor_covariance
+                        - multivariate.multivariate_covariance
+                    )
+                ),
             ),
             "accuracy",
             maximum=2.0e-11,
         ),
         "dirichlet_mean_coordinates_max_error": metric(
-            jnp.max(jnp.abs(dirichlet_mean - direct_dirichlet_mean)),
+            jnp.max(jnp.abs(simplex.dirichlet_mean - simplex.direct_dirichlet_mean)),
             "accuracy",
             maximum=2.0e-12,
         ),
         "dirichlet_inverse_max_error": metric(
             jnp.max(
-                jnp.abs(dirichlet_conversion.natural.values - dirichlet_natural.values)
+                jnp.abs(
+                    simplex.dirichlet_conversion.natural.values
+                    - simplex.dirichlet_natural.values
+                )
             ),
             "accuracy",
             maximum=3.0e-8,
         ),
         "dirichlet_inverse_valid_fraction": metric(
-            jnp.mean(dirichlet_conversion.valid.astype("float64")),
+            jnp.mean(simplex.dirichlet_conversion.valid.astype("float64")),
             "convergence",
             minimum=1.0,
         ),
         "simplex_hausdorff_jacobian_error": metric(
             jnp.abs(
-                simplex_bijector.forward_log_det_jacobian(simplex_raw)
-                - direct_simplex_log_volume
+                simplex.simplex_bijector.forward_log_det_jacobian(simplex.simplex_raw)
+                - simplex.direct_simplex_log_volume
             ),
             "accuracy",
             maximum=2.0e-12,
         ),
         "gamma_poisson_posterior_max_error": metric(
             jnp.maximum(
-                jnp.abs(gamma_poisson_shape - 7.0),
-                jnp.abs(gamma_poisson_rate - 5.0),
+                jnp.abs(simplex.gamma_poisson_shape - 7.0),
+                jnp.abs(simplex.gamma_poisson_rate - 5.0),
             ),
             "accuracy",
             maximum=2.0e-12,
@@ -3743,7 +4715,7 @@ def exponential_family_geometry(
         "dirichlet_categorical_posterior_max_error": metric(
             jnp.max(
                 jnp.abs(
-                    dirichlet_categorical.posterior_concentration
+                    simplex.dirichlet_categorical.posterior_concentration
                     - jnp.asarray([2.0, 3.0, 6.0])
                 )
             ),
@@ -3753,99 +4725,164 @@ def exponential_family_geometry(
         "conjugate_update_valid_fraction": metric(
             0.5
             * (
-                gamma_poisson.valid.astype("float64")
-                + dirichlet_categorical.valid.astype("float64")
+                simplex.gamma_poisson.valid.astype("float64")
+                + simplex.dirichlet_categorical.valid.astype("float64")
             ),
             "convergence",
             minimum=1.0,
         ),
         "projection_mean_max_error": metric(
-            jnp.abs(one_shot.mean_coordinates.values[0] - direct_projection_mean),
+            jnp.abs(
+                scalar.one_shot.mean_coordinates.values[0] - scalar.direct_projection_mean
+            ),
             "accuracy",
             maximum=2.0e-12,
         ),
         "merged_projection_max_error": metric(
             jnp.max(
-                jnp.abs(merged.mean_coordinates.values - one_shot.mean_coordinates.values)
+                jnp.abs(
+                    scalar.merged.mean_coordinates.values
+                    - scalar.one_shot.mean_coordinates.values
+                )
             ),
             "accuracy",
             maximum=2.0e-12,
         ),
         "family_fisher_max_error": metric(
-            jnp.max(jnp.abs(fisher_action - dense_fisher_action)),
+            jnp.max(jnp.abs(fisher.fisher_action - fisher.dense_fisher_action)),
             "accuracy",
             maximum=2.0e-11,
         ),
         "parameter_fisher_max_error": metric(
-            jnp.max(jnp.abs(parameter_action - direct_parameter_action)),
+            jnp.max(jnp.abs(fisher.parameter_action - fisher.direct_parameter_action)),
             "accuracy",
             maximum=2.0e-11,
         ),
         "projection_valid_fraction": metric(
-            0.5 * (one_shot.valid.astype("float64") + merged.valid.astype("float64")),
+            0.5
+            * (
+                scalar.one_shot.valid.astype("float64")
+                + scalar.merged.valid.astype("float64")
+            ),
             "convergence",
             minimum=1.0,
         ),
-        "bernoulli_cold_seconds": metric(bernoulli_cold, "performance", unit="s"),
-        "bernoulli_compile_seconds": metric(bernoulli_compile, "performance", unit="s"),
-        "bernoulli_execute_seconds": metric(bernoulli_execute, "performance", unit="s"),
+    }
+
+
+def exponential_family_geometry(
+    configuration: BenchmarkConfiguration,
+    seed: int,
+) -> ScenarioResult:
+    """Benchmark scalar, structured, simplex, conjugate, and Fisher kernels."""
+    started = time.perf_counter()
+    sample_count = int(configuration.exponential_family_samples)
+    repetitions = int(configuration.exponential_family_repetitions)
+    keys = jr.split(jr.key(seed), 14)
+    scalar = _scalar_family_witness(keys, repetitions, sample_count)
+
+    fisher = _fisher_witness(configuration, keys, scalar.poisson_family, repetitions)
+
+    categorical = _categorical_witness(keys, repetitions, sample_count)
+
+    gamma = _gamma_witness(keys, repetitions, categorical.structured_count)
+
+    multivariate = _multivariate_normal_witness()
+
+    simplex = _simplex_conjugate_witness(keys, repetitions, categorical.structured_count)
+
+    metrics = {
+        **_exponential_family_accuracy_metrics(
+            scalar, fisher, categorical, gamma, multivariate, simplex
+        ),
+        "bernoulli_cold_seconds": metric(scalar.bernoulli_cold, "performance", unit="s"),
+        "bernoulli_compile_seconds": metric(
+            scalar.bernoulli_compile, "performance", unit="s"
+        ),
+        "bernoulli_execute_seconds": metric(
+            scalar.bernoulli_execute, "performance", unit="s"
+        ),
         "bernoulli_throughput": metric(
-            sample_count / bernoulli_execute,
+            sample_count / scalar.bernoulli_execute,
             "performance",
             unit="observation/s",
         ),
-        "poisson_cold_seconds": metric(poisson_cold, "performance", unit="s"),
-        "poisson_compile_seconds": metric(poisson_compile, "performance", unit="s"),
-        "poisson_execute_seconds": metric(poisson_execute, "performance", unit="s"),
+        "poisson_cold_seconds": metric(scalar.poisson_cold, "performance", unit="s"),
+        "poisson_compile_seconds": metric(
+            scalar.poisson_compile, "performance", unit="s"
+        ),
+        "poisson_execute_seconds": metric(
+            scalar.poisson_execute, "performance", unit="s"
+        ),
         "poisson_throughput": metric(
-            sample_count / poisson_execute,
+            sample_count / scalar.poisson_execute,
             "performance",
             unit="observation/s",
         ),
-        "categorical_cold_seconds": metric(categorical_cold, "performance", unit="s"),
+        "categorical_cold_seconds": metric(
+            categorical.categorical_cold, "performance", unit="s"
+        ),
         "categorical_compile_seconds": metric(
-            categorical_compile, "performance", unit="s"
+            categorical.categorical_compile, "performance", unit="s"
         ),
         "categorical_execute_seconds": metric(
-            categorical_execute, "performance", unit="s"
+            categorical.categorical_execute, "performance", unit="s"
         ),
         "categorical_throughput": metric(
-            structured_count / categorical_execute,
+            categorical.structured_count / categorical.categorical_execute,
             "performance",
             unit="observation/s",
         ),
-        "gamma_inverse_cold_seconds": metric(gamma_cold, "performance", unit="s"),
-        "gamma_inverse_compile_seconds": metric(gamma_compile, "performance", unit="s"),
-        "gamma_inverse_execute_seconds": metric(gamma_execute, "performance", unit="s"),
-        "dirichlet_inverse_cold_seconds": metric(dirichlet_cold, "performance", unit="s"),
+        "gamma_inverse_cold_seconds": metric(gamma.gamma_cold, "performance", unit="s"),
+        "gamma_inverse_compile_seconds": metric(
+            gamma.gamma_compile, "performance", unit="s"
+        ),
+        "gamma_inverse_execute_seconds": metric(
+            gamma.gamma_execute, "performance", unit="s"
+        ),
+        "dirichlet_inverse_cold_seconds": metric(
+            simplex.dirichlet_cold, "performance", unit="s"
+        ),
         "dirichlet_inverse_compile_seconds": metric(
-            dirichlet_compile, "performance", unit="s"
+            simplex.dirichlet_compile, "performance", unit="s"
         ),
         "dirichlet_inverse_execute_seconds": metric(
-            dirichlet_execute, "performance", unit="s"
+            simplex.dirichlet_execute, "performance", unit="s"
         ),
-        "one_shot_projection_seconds": metric(one_shot_seconds, "performance", unit="s"),
-        "merged_projection_seconds": metric(merged_seconds, "performance", unit="s"),
+        "one_shot_projection_seconds": metric(
+            scalar.one_shot_seconds, "performance", unit="s"
+        ),
+        "merged_projection_seconds": metric(
+            scalar.merged_seconds, "performance", unit="s"
+        ),
         "projection_merge_time_ratio": metric(
-            merged_seconds / one_shot_seconds, "diagnostic"
+            scalar.merged_seconds / scalar.one_shot_seconds, "diagnostic"
         ),
-        "family_fisher_cold_seconds": metric(fisher_cold, "performance", unit="s"),
-        "family_fisher_compile_seconds": metric(fisher_compile, "performance", unit="s"),
-        "family_fisher_execute_seconds": metric(fisher_execute, "performance", unit="s"),
-        "parameter_fisher_cold_seconds": metric(parameter_cold, "performance", unit="s"),
+        "family_fisher_cold_seconds": metric(fisher.fisher_cold, "performance", unit="s"),
+        "family_fisher_compile_seconds": metric(
+            fisher.fisher_compile, "performance", unit="s"
+        ),
+        "family_fisher_execute_seconds": metric(
+            fisher.fisher_execute, "performance", unit="s"
+        ),
+        "parameter_fisher_cold_seconds": metric(
+            fisher.parameter_cold, "performance", unit="s"
+        ),
         "parameter_fisher_compile_seconds": metric(
-            parameter_compile, "performance", unit="s"
+            fisher.parameter_compile, "performance", unit="s"
         ),
         "parameter_fisher_execute_seconds": metric(
-            parameter_execute, "performance", unit="s"
+            fisher.parameter_execute, "performance", unit="s"
         ),
         "dense_parameter_fisher_reference_bytes": metric(
-            parameter_dimension * parameter_dimension * jnp.dtype(jnp.float64).itemsize,
+            fisher.parameter_dimension
+            * fisher.parameter_dimension
+            * jnp.dtype(jnp.float64).itemsize,
             "performance",
             unit="byte",
         ),
         "matrix_free_action_bytes": metric(
-            parameter_action.nbytes, "performance", unit="byte"
+            fisher.parameter_action.nbytes, "performance", unit="byte"
         ),
         "wall_seconds": metric(time.perf_counter() - started, "performance", unit="s"),
     }
@@ -3858,11 +4895,11 @@ def exponential_family_geometry(
             "profile": configuration.profile,
             "sample_count": sample_count,
             "timing_repetitions": repetitions,
-            "structured_sample_count": structured_count,
+            "structured_sample_count": categorical.structured_count,
             "symmetric_coordinate_chart": "orthonormal-svec",
             "simplex_measure": "hausdorff",
-            "parameter_dimension": parameter_dimension,
-            "parameter_natural_dimension": natural_dimension,
+            "parameter_dimension": fisher.parameter_dimension,
+            "parameter_natural_dimension": fisher.natural_dimension,
             "fisher_materialization": "matrix_free",
         },
     )

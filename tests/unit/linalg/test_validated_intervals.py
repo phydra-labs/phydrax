@@ -131,3 +131,15 @@ def test_interval_psd_refuses_directed_overflow_even_without_ambient_trap() -> N
 def test_interval_psd_refuses_nonfinite_input(entry: str) -> None:
     with pytest.raises(ValueError, match="finite"):
         certify_interval_psd(((entry,),))
+
+
+def test_interval_exponentiation_does_not_overflow_an_unused_square() -> None:
+    with localcontext(Emax=2):
+        value = DecimalInterval.point(100)
+        assert value**1 == value
+        assert (value**0).contains(1)
+        assert (value**-1).contains("0.01")
+        with pytest.raises(Overflow):
+            value**2
+        with pytest.raises(TypeError):
+            value**1.5  # ty: ignore[unsupported-operator]

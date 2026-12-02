@@ -231,16 +231,89 @@ def test_schur_operator_preserves_explicit_budgeted_dense_pivot() -> None:
         optim.ResidualGraphProblem((x, retained), graph.residual_blocks),
         jnp.zeros((2,), dtype=jnp.float64),
     )
-    plan = optim.prepare_schur_plan(prepared)
+    plan = optim.prepare_schur_plan(
+        prepared, policy=optim.LeastSquaresRoutePolicy(dense_max_bytes=32)
+    )
     matrix = np.asarray([[2.0, 1.0], [1.0, 3.0]], dtype=np.float64)
     gradient = np.asarray([-1.0, -2.0], dtype=np.float64)
     result = optim.solve_schur_system(
         linalg.DenseLinearOperator(jnp.asarray(matrix)),
         jnp.asarray(gradient),
         plan,
-        linear=linalg.LinearSolvePolicy(
-            linalg.DenseLU(),
-            materialization=linalg.MaterializationPolicy(max_entries=4, max_bytes=32),
+    )
+    assert bool(result.successful)
+    assert int(result.pivot_solves) == int(result.back_substitutions) == 1
+    assert int(result.outer_iterations) > 0
+    assert int(result.nested_applications) >= int(result.outer_iterations)
+    np.testing.assert_allclose(
+        result.step, np.linalg.solve(matrix, -gradient), atol=1e-10
+    )
+    np.testing.assert_allclose(
+        result.residual_norm, np.linalg.norm(matrix @ result.step + gradient), atol=1e-14
+    )
+
+
+@pytest.mark.parametrize("n", [128, 256], ids=["wide", "twice-as-wide"])
+def test_wide_factor_needs_no_dense_jacobian(n: int) -> None:
+    graph = optim.ResidualGraphProblem(
+        (optim.ParameterBlock(lambda x: x, lambda x, new: new, block_id="state"),),
+        (
+            optim.ResidualBlock(
+                lambda values, args: values[0] - 1.0, ("state",), block_id="observations"
+            ),
         ),
     )
-    np.testing.assert_allclose(result, np.linalg.solve(matrix, -gradient), atol=1e-10)
+    policy = optim.LeastSquaresRoutePolicy(
+        dense_dimension=1, dense_max_bytes=8, workspace_max_bytes=768 * n
+    )
+    result = optim.solve_residual_graph(graph, jnp.zeros(n), route_policy=policy)
+    assert bool(result.successful)
+    assert result.method_evidence.route == "lsmr"
+    assert int(result.method_evidence.jacobian_support_upper_bound) == n * n
+    np.testing.assert_allclose(result.parameters, 1.0, atol=1e-6)
+
+
+def test_iterative_pivot_is_a_counted_flexible_preconditioner() -> None:
+    x = optim.ParameterBlock(
+        lambda z: z[:2],
+        lambda z, new: z.at[:2].set(new),
+        block_id="x",
+        elimination_group=0,
+    )
+    y = optim.ParameterBlock(
+        lambda z: z[2:],
+        lambda z, new: z.at[2:].set(new),
+        block_id="y",
+        elimination_group=1,
+    )
+    r = optim.ResidualBlock(
+        lambda values, args: jnp.concatenate(values), ("x", "y"), block_id="all"
+    )
+    graph = optim.prepare_residual_graph(
+        optim.ResidualGraphProblem((x, y), (r,)), jnp.zeros(3)
+    )
+    matrix = jnp.asarray([[2.0, 1.0, 0.0], [1.0, 3.0, 1.0], [0.0, 1.0, 4.0]])
+    g = jnp.asarray([-1.0, -2.0, -3.0])
+    operator = linalg.DenseLinearOperator(matrix)
+    ids = set()
+    for steps in (1, 20):
+        plan = optim.prepare_schur_plan(
+            graph,
+            policy=optim.LeastSquaresRoutePolicy(
+                dense_dimension=1, iterative_steps=steps
+            ),
+        )
+        ids.add(plan.plan_id)
+        assert plan.route == "block-fgmres"
+        result = optim.solve_schur_system(operator, g, plan)
+        assert int(result.nested_applications) == int(result.outer_iterations) > 0
+        assert int(result.nested_iterations) >= int(result.nested_applications)
+        if steps == 1:
+            assert not bool(result.successful)
+            assert int(result.nested_status) != int(linalg.LinearSolveStatus.SUCCESS)
+        else:
+            assert bool(result.successful)
+            np.testing.assert_allclose(
+                result.step, np.linalg.solve(matrix, -g), atol=1e-8
+            )
+    assert len(ids) == 2

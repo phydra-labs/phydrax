@@ -64,7 +64,9 @@ def _recipes_and_models() -> Any:
     ]
 
 
-def test_continuous_outliers_scenario_1() -> None:
+def test_continuous_outlier_models_have_score_prediction_membership_and_frozen_execution_contracts() -> (
+    None
+):
     for recipe, model_type, hyper_gradient in _recipes_and_models():
         features = _features()
         result = recipe.fit_batch(MLBatch(features))
@@ -96,6 +98,9 @@ def test_continuous_outliers_scenario_1() -> None:
         assert contract.level(DerivativeSurface.FIT_WEIGHTS) is GradientLevel.CONDITIONAL
         assert contract.level(DerivativeSurface.FIT_HYPERPARAMETERS) is hyper_gradient
         assert "predict" in contract.nondifferentiable_outputs
+
+
+def test_continuous_outlier_scores_are_jittable_and_vmappable() -> None:
     features = _features()
     points = jnp.array([[-0.2, 0.1], [0.8, -0.4], [3.0, 2.5]])
 
@@ -104,6 +109,9 @@ def test_continuous_outliers_scenario_1() -> None:
         assert jax.jit(model)(points).shape == (3,)
         assert jax.vmap(model)(points).shape == (3,)
         assert jnp.all(jnp.isfinite(jax.jit(model)(points)))
+
+
+def test_continuous_outlier_invalid_statuses_are_declared_values() -> None:
     features = _features()
     insufficient_mask = jnp.array([True, True, False, False, False, False, False, False])
     insufficient = CovarianceOutlierRecipe(contamination=0.25).fit_batch(
@@ -117,6 +125,9 @@ def test_continuous_outliers_scenario_1() -> None:
     assert insufficient.status == ML_INSUFFICIENT_DATA
     assert not nonconverged.valid
     assert nonconverged.status == ML_NONCONVERGED
+
+
+def test_continuous_outliers_support_complex_geometry_with_real_scores() -> None:
     base = _features()
     complex_features = base + 1j * jnp.flip(base, axis=-1) * 0.2
     point = jnp.array([0.2 + 0.1j, -0.3 + 0.05j])
@@ -127,6 +138,11 @@ def test_continuous_outliers_scenario_1() -> None:
         assert score.shape == ()
         assert jnp.isrealobj(score)
         assert jnp.isfinite(score)
+
+
+def test_outlier_case_sample_feature_target_axes_masks_and_statistical_weight_policy() -> (
+    None
+):
     base = _features()
     features = jnp.stack((base, base * jnp.array([1.1, 0.9])), axis=0)
     targets = jnp.stack(
@@ -170,6 +186,9 @@ def test_continuous_outliers_scenario_1() -> None:
     assert jnp.allclose(model.location, second.as_trainable().location)
     # ty: ignore[unresolved-attribute]
     assert jnp.allclose(model.precision, second.as_trainable().precision)
+
+
+def test_sparse_outlier_features_are_explicitly_rejected() -> None:
     dense = _features()
     sparse = SparseFeatures(
         dense,

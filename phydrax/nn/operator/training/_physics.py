@@ -414,7 +414,10 @@ class ConservationProjection(AbstractOperatorOutputTransform):
         field = prediction.field(self.field_name)
         query = prediction.query_geometry(field.query_name)
         if self.source_name is None:
-            assert self.target_total_fn is not None
+            if self.target_total_fn is None:
+                raise RuntimeError(
+                    "A conservation projection without a source requires a target total callback."
+                )
             target_total = self.target_total_fn(batch, key=fold_in_eval_key(key, 0))
         else:
             source = batch.function_input(self.source_name)

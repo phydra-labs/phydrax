@@ -132,6 +132,257 @@ def _route_digest(state: ParticleGridSplatState) -> Array:
     return jnp.sum(values * (slots + 17))
 
 
+def _predict_mpm_step_restriction(
+    self: PreparedMPMDynamics,
+    particle: MPMParticleState,
+    active: Array,
+    wave_speed: Array,
+    maximum_acceleration: Array,
+    material_steps: Array | None,
+    dtype: np.dtype,
+    /,
+) -> tuple[MPMStepRestriction, Array]:
+    """Compute the pre-contact acoustic, advective, force and material limits."""
+    maximum_wave = jnp.max(jnp.where(active, wave_speed, 0.0), initial=0.0)
+    maximum_velocity = jnp.max(
+        jnp.where(
+            active,
+            jnp.sqrt(jnp.sum(particle.velocity * particle.velocity, axis=-1)),
+            0.0,
+        ),
+        initial=0.0,
+    )
+    tiny = jnp.finfo(dtype).tiny
+    acoustic = (
+        self.method.acoustic_cfl * self.minimum_spacing / jnp.maximum(maximum_wave, tiny)
+    )
+    advective = jnp.where(
+        maximum_velocity > 0.0,
+        self.method.advective_cfl
+        * self.minimum_spacing
+        / jnp.maximum(maximum_velocity, tiny),
+        jnp.asarray(jnp.inf, dtype=dtype),
+    )
+    force_limit = jnp.where(
+        maximum_acceleration > 0.0,
+        self.method.force_cfl
+        * jnp.sqrt(self.minimum_spacing / jnp.maximum(maximum_acceleration, tiny)),
+        jnp.asarray(jnp.inf, dtype=dtype),
+    )
+    infinite = jnp.asarray(jnp.inf, dtype=dtype)
+    material_limit = (
+        jnp.min(
+            jnp.where(
+                active,
+                material_steps,
+                jnp.asarray(jnp.inf, dtype=dtype),
+            )
+        )
+        if material_steps is not None
+        else infinite
+    )
+    limits = jnp.stack(
+        (
+            acoustic,
+            advective,
+            force_limit,
+            infinite,
+            material_limit,
+            infinite,
+            infinite,
+        )
+    )
+    selected = jnp.min(limits)
+    limiting_process = jnp.argmin(limits).astype(jnp.int32) + 1
+    restriction = MPMStepRestriction(
+        acoustic,
+        advective,
+        force_limit,
+        infinite,
+        material_limit,
+        infinite,
+        infinite,
+        selected,
+        limiting_process,
+        selected,
+    )
+    return restriction, selected
+
+
+def _qualify_mpm_candidate_step_restriction(
+    restriction: MPMStepRestriction,
+    active: Array,
+    material_steps: Array,
+    first_contact_limit: Array,
+    second_contact_limit: Array,
+    dtype: np.dtype,
+    /,
+) -> tuple[MPMStepRestriction, Array, Array]:
+    """Combine post-constraint limits without changing limiting-process ties."""
+    candidate_material_limit = jnp.min(
+        jnp.where(
+            active,
+            material_steps,
+            jnp.asarray(jnp.inf, dtype=dtype),
+        )
+    )
+    candidate_material_limit = jnp.where(
+        jnp.isfinite(candidate_material_limit) & (candidate_material_limit > 0.0),
+        candidate_material_limit,
+        jnp.asarray(jnp.inf, dtype=dtype),
+    )
+    candidate_contact_limit = jnp.minimum(first_contact_limit, second_contact_limit)
+    final_selected = jnp.minimum(
+        restriction.selected,
+        jnp.minimum(candidate_material_limit, candidate_contact_limit),
+    )
+    final_limiting = jnp.where(
+        candidate_contact_limit
+        < jnp.minimum(restriction.selected, candidate_material_limit),
+        int(MPMLimitingProcess.CONTACT),
+        jnp.where(
+            candidate_material_limit < restriction.selected,
+            int(MPMLimitingProcess.MATERIAL),
+            restriction.limiting_process,
+        ),
+    ).astype(jnp.int32)
+    final_restriction = MPMStepRestriction(
+        restriction.acoustic,
+        restriction.advective,
+        restriction.force,
+        candidate_contact_limit,
+        candidate_material_limit,
+        restriction.source_domain_motion,
+        restriction.nonlinear,
+        final_selected,
+        final_limiting,
+        final_selected,
+    )
+    return final_restriction, candidate_material_limit, candidate_contact_limit
+
+
+def _prepare_mpm_resources(
+    resource_policy: MPMResourcePolicy | None,
+    splat: PreparedParticleGridSplat,
+    particles: ParticleDiscretization,
+    storage: AbstractMPMNodalStoragePlan,
+    dimension: int,
+    method: ExplicitMPMMethodPlan,
+    geometry: MPMGeometryPlan,
+    material: Any,
+    fields: MPMNodalFieldPlan,
+    boundary_loads: tuple[PreparedMPMBoundaryLoad, ...],
+    dashpots: tuple[LysmerKuhlemeyerDashpot, ...],
+    /,
+) -> tuple[
+    MPMResourcePolicy,
+    PreparedMPMCellAverage | PreparedAxisymmetricCellAverage | None,
+    int,
+    int,
+    PreparationReport,
+    MPMPreparationEvidence,
+]:
+    """Admit fixed-capacity workspace and publish its prepared footprint."""
+    resource = MPMResourcePolicy() if resource_policy is None else resource_policy
+    if not isinstance(resource, MPMResourcePolicy):
+        raise TypeError("resource_policy must be MPMResourcePolicy or None.")
+    itemsize = np.dtype(splat.plan.precision.evaluation_dtype).itemsize
+    particle_count = particles.capacity
+    grid_count = storage.storage_capacity
+    route_payload_width = 3 * dimension
+    cell_average = (
+        (
+            PreparedAxisymmetricCellAverage(splat)
+            if geometry.kind == "axisymmetric"
+            else prepare_cell_average(splat)
+        )
+        if method.volumetric_stabilization.kind == "b_bar"
+        else None
+    )
+    route_count = (
+        splat.route_count
+        if cell_average is None
+        else particle_count * cell_average.route_width
+    )
+    step_values = (
+        route_count * route_payload_width
+        + grid_count * (1 + 6 * dimension)
+        + particle_count * (3 * dimension * dimension + 5 * dimension + 8)
+    )
+    state_values = particle_count * (
+        3 * dimension * dimension + 2 * dimension + 3 + int(np.prod(material.state_shape))
+    )
+    if method.volumetric_stabilization.kind == "b_bar":
+        step_values += route_count * (3 * dimension + 3)
+        if isinstance(cell_average, PreparedAxisymmetricCellAverage):
+            step_values += (
+                splat.route_count * cell_average.quadrature_count * 16 + route_count * 4
+            )
+        elif cell_average is not None and not cell_average.axes:
+            step_values += splat.route_count * (1 + 4**dimension) * (4 * dimension + 4)
+    elif method.volumetric_stabilization.kind == "f_bar":
+        step_values += particle_count * (4 * dimension * dimension + 6)
+        step_values += grid_count * 3 * fields.field_count
+        state_values += particle_count * dimension * dimension
+    if geometry.kind == "axisymmetric":
+        tensor_extra = geometry.constitutive_dimension**2 - dimension**2
+        state_values += particle_count * 2 * tensor_extra
+        step_values += particle_count * 3 * tensor_extra + route_count
+        if method.volumetric_stabilization.kind == "f_bar":
+            state_values += particle_count * tensor_extra
+            step_values += particle_count * 4 * tensor_extra
+    for load in boundary_loads:
+        boundary_count = load.reference_coordinates.shape[0]
+        boundary_tensor = geometry.constitutive_dimension**2
+        state_values += boundary_count * (dimension + boundary_tensor)
+        step_values += boundary_count * (5 * dimension + 4 * boundary_tensor + 8)
+        step_values += load.splat.route_count * (3 * dimension + 2)
+        step_values += grid_count * 2 * dimension
+    if dashpots:
+        step_values += (
+            grid_count * fields.field_count * (3 * dimension**2 + 4 * dimension)
+        )
+    workspace_bytes = step_values * itemsize
+    state_bytes = state_values * itemsize
+    resource.admit(
+        step_workspace_bytes=workspace_bytes,
+        state_bytes=state_bytes,
+    )
+    preparation = PreparationReport(
+        capabilities=(
+            DiscretizationCapability.FIELD_TRANSFER,
+            DiscretizationCapability.MATRIX_FREE,
+            DiscretizationCapability.DIFFERENTIABLE_GEOMETRY,
+        ),
+        diagnostics=(
+            "explicit updated-Lagrangian USL",
+            "quadratic nodal B-spline assignment",
+            "matched APIC momentum and affine reconstruction",
+            "first-Piola reference-volume internal force",
+            "fixed material population and temporal topology",
+        ),
+        resource_counts={
+            "particle_capacity": particle_count,
+            "logical_grid_node_count": splat.target_size,
+            "storage_node_count": grid_count,
+            "route_count": route_count,
+            "route_payload_width": route_payload_width,
+            "step_workspace_bytes": workspace_bytes,
+            "state_bytes": state_bytes,
+        },
+    )
+    resource_evidence = MPMPreparationEvidence(
+        particle_count,
+        grid_count,
+        route_count,
+        route_payload_width,
+        workspace_bytes,
+        state_bytes,
+        preparation.report_id,
+    )
+    return resource, cell_average, grid_count, route_count, preparation, resource_evidence
+
+
 class PreparedMPMDynamics(StrictModule, NonTrainableState):
     """Prepared fixed-capacity explicit USL/APIC material-point dynamics."""
 
@@ -460,108 +711,25 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
                     raise ValueError(
                         "Prescribed velocity and rigid contact regions must be disjoint."
                     )
-        resource = MPMResourcePolicy() if resource_policy is None else resource_policy
-        if not isinstance(resource, MPMResourcePolicy):
-            raise TypeError("resource_policy must be MPMResourcePolicy or None.")
-        itemsize = np.dtype(splat.plan.precision.evaluation_dtype).itemsize
-        particle_count = particles.capacity
-        grid_count = storage.storage_capacity
-        route_payload_width = 3 * dimension
-        cell_average = (
-            (
-                PreparedAxisymmetricCellAverage(splat)
-                if geometry.kind == "axisymmetric"
-                else prepare_cell_average(splat)
-            )
-            if method.volumetric_stabilization.kind == "b_bar"
-            else None
-        )
-        route_count = (
-            splat.route_count
-            if cell_average is None
-            else particle_count * cell_average.route_width
-        )
-        step_values = (
-            route_count * route_payload_width
-            + grid_count * (1 + 6 * dimension)
-            + particle_count * (3 * dimension * dimension + 5 * dimension + 8)
-        )
-        state_values = particle_count * (
-            3 * dimension * dimension
-            + 2 * dimension
-            + 3
-            + int(np.prod(material.state_shape))
-        )
-        if method.volumetric_stabilization.kind == "b_bar":
-            step_values += route_count * (3 * dimension + 3)
-            if isinstance(cell_average, PreparedAxisymmetricCellAverage):
-                step_values += (
-                    splat.route_count * cell_average.quadrature_count * 16
-                    + route_count * 4
-                )
-            elif cell_average is not None and not cell_average.axes:
-                step_values += (
-                    splat.route_count * (1 + 4**dimension) * (4 * dimension + 4)
-                )
-        elif method.volumetric_stabilization.kind == "f_bar":
-            step_values += particle_count * (4 * dimension * dimension + 6)
-            step_values += grid_count * 3 * fields.field_count
-            state_values += particle_count * dimension * dimension
-        if geometry.kind == "axisymmetric":
-            tensor_extra = geometry.constitutive_dimension**2 - dimension**2
-            state_values += particle_count * 2 * tensor_extra
-            step_values += particle_count * 3 * tensor_extra + route_count
-            if method.volumetric_stabilization.kind == "f_bar":
-                state_values += particle_count * tensor_extra
-                step_values += particle_count * 4 * tensor_extra
-        for load in boundary_loads:
-            boundary_count = load.reference_coordinates.shape[0]
-            boundary_tensor = geometry.constitutive_dimension**2
-            state_values += boundary_count * (dimension + boundary_tensor)
-            step_values += boundary_count * (5 * dimension + 4 * boundary_tensor + 8)
-            step_values += load.splat.route_count * (3 * dimension + 2)
-            step_values += grid_count * 2 * dimension
-        if dashpots:
-            step_values += (
-                grid_count * fields.field_count * (3 * dimension**2 + 4 * dimension)
-            )
-        workspace_bytes = step_values * itemsize
-        state_bytes = state_values * itemsize
-        resource.admit(
-            step_workspace_bytes=workspace_bytes,
-            state_bytes=state_bytes,
-        )
-        preparation = PreparationReport(
-            capabilities=(
-                DiscretizationCapability.FIELD_TRANSFER,
-                DiscretizationCapability.MATRIX_FREE,
-                DiscretizationCapability.DIFFERENTIABLE_GEOMETRY,
-            ),
-            diagnostics=(
-                "explicit updated-Lagrangian USL",
-                "quadratic nodal B-spline assignment",
-                "matched APIC momentum and affine reconstruction",
-                "first-Piola reference-volume internal force",
-                "fixed material population and temporal topology",
-            ),
-            resource_counts={
-                "particle_capacity": particle_count,
-                "logical_grid_node_count": splat.target_size,
-                "storage_node_count": grid_count,
-                "route_count": route_count,
-                "route_payload_width": route_payload_width,
-                "step_workspace_bytes": workspace_bytes,
-                "state_bytes": state_bytes,
-            },
-        )
-        resource_evidence = MPMPreparationEvidence(
-            particle_count,
+        (
+            resource,
+            cell_average,
             grid_count,
             route_count,
-            route_payload_width,
-            workspace_bytes,
-            state_bytes,
-            preparation.report_id,
+            preparation,
+            resource_evidence,
+        ) = _prepare_mpm_resources(
+            resource_policy,
+            splat,
+            particles,
+            storage,
+            dimension,
+            method,
+            geometry,
+            material,
+            fields,
+            boundary_loads,
+            dashpots,
         )
         key = DiscretizationKey(
             "mpm",
@@ -2078,71 +2246,14 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
             if scheduled_material is not None
             else particle.maximum_wave_speed
         )
-        maximum_wave = jnp.max(jnp.where(active, wave_speed, 0.0), initial=0.0)
-        maximum_velocity = jnp.max(
-            jnp.where(
-                active,
-                jnp.sqrt(jnp.sum(particle.velocity * particle.velocity, axis=-1)),
-                0.0,
-            ),
-            initial=0.0,
-        )
-        maximum_acceleration = grid_update.maximum_acceleration
-        tiny = jnp.finfo(grid_mass.dtype).tiny
-        acoustic = (
-            self.method.acoustic_cfl
-            * self.minimum_spacing
-            / jnp.maximum(maximum_wave, tiny)
-        )
-        advective = jnp.where(
-            maximum_velocity > 0.0,
-            self.method.advective_cfl
-            * self.minimum_spacing
-            / jnp.maximum(maximum_velocity, tiny),
-            jnp.asarray(jnp.inf, dtype=grid_mass.dtype),
-        )
-        force_limit = jnp.where(
-            maximum_acceleration > 0.0,
-            self.method.force_cfl
-            * jnp.sqrt(self.minimum_spacing / jnp.maximum(maximum_acceleration, tiny)),
-            jnp.asarray(jnp.inf, dtype=grid_mass.dtype),
-        )
-        infinite = jnp.asarray(jnp.inf, dtype=grid_mass.dtype)
-        material_limit = (
-            jnp.min(
-                jnp.where(
-                    active,
-                    scheduled_material.suggested_step,
-                    jnp.asarray(jnp.inf, dtype=grid_mass.dtype),
-                )
-            )
-            if scheduled_material is not None
-            else infinite
-        )
-        limits = jnp.stack(
-            (
-                acoustic,
-                advective,
-                force_limit,
-                infinite,
-                material_limit,
-                infinite,
-                infinite,
-            )
-        )
-        selected = jnp.min(limits)
-        limiting_process = jnp.argmin(limits).astype(jnp.int32) + 1
-        restriction = MPMStepRestriction(
-            acoustic,
-            advective,
-            force_limit,
-            infinite,
-            material_limit,
-            infinite,
-            infinite,
-            selected,
-            limiting_process,
-            selected,
+        restriction, selected = _predict_mpm_step_restriction(
+            self,
+            particle,
+            active,
+            wave_speed,
+            grid_update.maximum_acceleration,
+            None if scheduled_material is None else scheduled_material.suggested_step,
+            grid_mass.dtype,
         )
         stable = (
             external_ok & load_ok & damping_ok & jnp.isfinite(selected) & (dt <= selected)
@@ -2458,47 +2569,17 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
                 ~active | (candidate_position[:, 0] > 0.0)
             )
         material_ok = jnp.all((~active) | (material.successful & material.admissible))
-        candidate_material_limit = jnp.min(
-            jnp.where(
+        final_restriction, candidate_material_limit, candidate_contact_limit = (
+            _qualify_mpm_candidate_step_restriction(
+                restriction,
                 active,
                 material.suggested_step,
-                jnp.asarray(jnp.inf, dtype=grid_mass.dtype),
+                contact_result.contact_step_limit,
+                second_contact_limit,
+                grid_mass.dtype,
             )
         )
-        candidate_material_limit = jnp.where(
-            jnp.isfinite(candidate_material_limit) & (candidate_material_limit > 0.0),
-            candidate_material_limit,
-            jnp.asarray(jnp.inf, dtype=grid_mass.dtype),
-        )
-        candidate_contact_limit = jnp.minimum(
-            contact_result.contact_step_limit, second_contact_limit
-        )
-        final_selected = jnp.minimum(
-            restriction.selected,
-            jnp.minimum(candidate_material_limit, candidate_contact_limit),
-        )
-        final_limiting = jnp.where(
-            candidate_contact_limit
-            < jnp.minimum(restriction.selected, candidate_material_limit),
-            int(MPMLimitingProcess.CONTACT),
-            jnp.where(
-                candidate_material_limit < restriction.selected,
-                int(MPMLimitingProcess.MATERIAL),
-                restriction.limiting_process,
-            ),
-        ).astype(jnp.int32)
-        final_restriction = MPMStepRestriction(
-            restriction.acoustic,
-            restriction.advective,
-            restriction.force,
-            candidate_contact_limit,
-            candidate_material_limit,
-            restriction.source_domain_motion,
-            restriction.nonlinear,
-            final_selected,
-            final_limiting,
-            final_selected,
-        )
+        final_selected = final_restriction.selected
         material_step_ok = dt <= candidate_material_limit
         contact_step_ok = dt <= candidate_contact_limit
         candidate_particle = MPMParticleState(

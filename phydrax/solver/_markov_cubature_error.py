@@ -144,7 +144,7 @@ def markov_cubature_error_evidence(
                 embedded,
             )
         )
-        dtype = jnp.result_type(float, *maxima)
+        dtype = jnp.result_type(0.0, *maxima)
         derivative, stability, *errors = (value.astype(dtype) for value in maxima)
         tiny = jnp.finfo(dtype).tiny
         coefficient = _up(jnp.maximum(derivative, tiny) * jnp.maximum(stability, tiny), 1)

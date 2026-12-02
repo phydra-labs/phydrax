@@ -1541,10 +1541,102 @@ def _custom_extension_equation(
     return result
 
 
+def _integer_power_interval(value: Interval, exponent: int, /) -> Interval:
+    """Enclose an integer power using outward interval operations."""
+    if exponent <= 0:
+        one = np.ones_like(value[0], dtype=np.float64)
+        if exponent == 0:
+            return one, one
+        return interval_divide((one, one), _integer_power_interval(value, -exponent))
+    if exponent % 2 == 0:
+        return interval_square(_integer_power_interval(value, exponent // 2))
+    return interval_multiply(_integer_power_interval(value, exponent - 1), value)
+
+
+def _real_power_interval(base: Interval, exponent: Interval, /) -> Interval:
+    """Use the integer extension only in lanes with a fixed integral exponent."""
+    base_lower, base_upper, exponent_lower, exponent_upper = np.broadcast_arrays(
+        np.asarray(base[0], dtype=np.float64),
+        np.asarray(base[1], dtype=np.float64),
+        np.asarray(exponent[0], dtype=np.float64),
+        np.asarray(exponent[1], dtype=np.float64),
+    )
+    integer = (
+        (exponent_lower == exponent_upper)
+        & np.isfinite(exponent_lower)
+        & (exponent_lower == np.floor(exponent_lower))
+    )
+    if np.any((~integer) & (base_lower < 0.0)):
+        raise IntervalExtensionError(
+            "noninteger power requires a nonnegative base interval."
+        )
+    low = np.empty(base_lower.shape, dtype=np.float64)
+    high = np.empty_like(low)
+    for power_value in np.unique(exponent_lower[integer]):
+        selected = integer & (exponent_lower == power_value)
+        low[selected], high[selected] = _integer_power_interval(
+            (base_lower[selected], base_upper[selected]), int(power_value)
+        )
+    other = ~integer
+    if np.any(other):
+        power = interval_exp(
+            interval_multiply(
+                (exponent_lower[other], exponent_upper[other]),
+                interval_log((base_lower[other], base_upper[other])),
+            )
+        )
+        low[other] = _ieee_maximum(power[0], 0.0)
+        high[other] = power[1]
+    return low, high
+
+
+def _select_interval(
+    condition: Interval, when_true: Interval, when_false: Interval, /
+) -> Interval:
+    """Join both branches only where the Boolean interval is undecided."""
+    predicate = np.asarray(condition[0], dtype=np.bool_)
+    uncertain = np.asarray(condition[0]) != np.asarray(condition[1])
+    shape = np.broadcast_shapes(
+        predicate.shape, np.shape(when_true[0]), np.shape(when_false[0])
+    )
+    while predicate.ndim < len(shape):
+        predicate = predicate[..., None]
+        uncertain = uncertain[..., None]
+    predicate = np.broadcast_to(predicate, shape)
+    uncertain = np.broadcast_to(uncertain, shape)
+    selected = (
+        np.where(predicate, when_true[0], when_false[0]),
+        np.where(predicate, when_true[1], when_false[1]),
+    )
+    hull = _hull((when_true, when_false))
+    return (
+        np.where(uncertain, hull[0], selected[0]),
+        np.where(uncertain, hull[1], selected[1]),
+    )
+
+
+def _unstack_interval(value: Interval, axis: int, /) -> tuple[Interval, ...]:
+    lower, upper = np.asarray(value[0]), np.asarray(value[1])
+    if lower.shape != upper.shape or lower.ndim == 0:
+        raise IntervalExtensionError("unstack requires aligned non-scalar intervals.")
+    if axis < 0:
+        axis += lower.ndim
+    if axis < 0 or axis >= lower.ndim:
+        raise IntervalExtensionError("unstack axis is outside the operand rank.")
+    return tuple(
+        (
+            np.asarray(np.take(lower, index, axis=axis)),
+            np.asarray(np.take(upper, index, axis=axis)),
+        )
+        for index in range(lower.shape[axis])
+    )
+
+
 def _primitive(
     name: str, values: tuple[Interval, ...], params: Mapping[str, Any], /
 ) -> tuple[Interval, ...]:
-    # JAX owns the heterogeneous parameter schemas at this IR interchange boundary.
+    # Keep the closed JAX name/parameter dispatch and its refusal visible here;
+    # the nontrivial enclosure algorithms own their own domain decisions.
     match name:
         case "add" | "add_any":
             return (interval_add(values[0], values[1]),)
@@ -1584,59 +1676,9 @@ def _primitive(
         case "tanh":
             return (_elementary("tanh", values[0]),)
         case "integer_pow":
-            exponent = int(params["y"])
-            if exponent == 0:
-                one = np.ones_like(values[0][0], dtype=np.float64)
-                return ((one, one),)
-            if exponent < 0:
-                one = np.ones_like(values[0][0], dtype=np.float64)
-                return (
-                    interval_divide(
-                        (one, one), _primitive("integer_pow", values, {"y": -exponent})[0]
-                    ),
-                )
-            if exponent % 2 == 0:
-                half = _primitive("integer_pow", values, {"y": exponent // 2})[0]
-                return (interval_square(half),)
-            previous = _primitive("integer_pow", values, {"y": exponent - 1})[0]
-            return (interval_multiply(previous, values[0]),)
+            return (_integer_power_interval(values[0], int(params["y"])),)
         case "pow":
-            base_lower, base_upper, exponent_lower, exponent_upper = np.broadcast_arrays(
-                np.asarray(values[0][0], dtype=np.float64),
-                np.asarray(values[0][1], dtype=np.float64),
-                np.asarray(values[1][0], dtype=np.float64),
-                np.asarray(values[1][1], dtype=np.float64),
-            )
-            integer = (
-                (exponent_lower == exponent_upper)
-                & np.isfinite(exponent_lower)
-                & (exponent_lower == np.floor(exponent_lower))
-            )
-            if np.any((~integer) & (base_lower < 0.0)):
-                raise IntervalExtensionError(
-                    "noninteger power requires a nonnegative base interval."
-                )
-            low = np.empty(base_lower.shape, dtype=np.float64)
-            high = np.empty_like(low)
-            for power_value in np.unique(exponent_lower[integer]):
-                selected = integer & (exponent_lower == power_value)
-                result = _primitive(
-                    "integer_pow",
-                    ((base_lower[selected], base_upper[selected]),),
-                    {"y": int(power_value)},
-                )[0]
-                low[selected], high[selected] = result
-            other = ~integer
-            if np.any(other):
-                power = interval_exp(
-                    interval_multiply(
-                        (exponent_lower[other], exponent_upper[other]),
-                        interval_log((base_lower[other], base_upper[other])),
-                    )
-                )
-                low[other] = _ieee_maximum(power[0], 0.0)
-                high[other] = power[1]
-            return ((low, high),)
+            return (_real_power_interval(values[0], values[1]),)
         case "maximum" | "max":
             return (interval_maximum(values[0], values[1]),)
         case "minimum" | "min":
@@ -1662,27 +1704,7 @@ def _primitive(
                 ),
             )
         case "select":
-            predicate = np.asarray(values[0][0], dtype=np.bool_)
-            uncertain = np.asarray(values[0][0]) != np.asarray(values[0][1])
-            shape = np.broadcast_shapes(
-                predicate.shape, np.shape(values[1][0]), np.shape(values[2][0])
-            )
-            while predicate.ndim < len(shape):
-                predicate = predicate[..., None]
-                uncertain = uncertain[..., None]
-            predicate = np.broadcast_to(predicate, shape)
-            uncertain = np.broadcast_to(uncertain, shape)
-            selected = (
-                np.where(predicate, values[1][0], values[2][0]),
-                np.where(predicate, values[1][1], values[2][1]),
-            )
-            hull = _hull((values[1], values[2]))
-            return (
-                (
-                    np.where(uncertain, hull[0], selected[0]),
-                    np.where(uncertain, hull[1], selected[1]),
-                ),
-            )
+            return (_select_interval(values[0], values[1], values[2]),)
         case "broadcast_in_dim":
             return (
                 _broadcast_in_dim(
@@ -1734,23 +1756,7 @@ def _primitive(
                 ),
             )
         case "unstack":
-            lower, upper = np.asarray(values[0][0]), np.asarray(values[0][1])
-            axis = int(params["axis"])
-            if lower.shape != upper.shape or lower.ndim == 0:
-                raise IntervalExtensionError(
-                    "unstack requires aligned non-scalar intervals."
-                )
-            if axis < 0:
-                axis += lower.ndim
-            if axis < 0 or axis >= lower.ndim:
-                raise IntervalExtensionError("unstack axis is outside the operand rank.")
-            return tuple(
-                (
-                    np.asarray(np.take(lower, index, axis=axis)),
-                    np.asarray(np.take(upper, index, axis=axis)),
-                )
-                for index in range(lower.shape[axis])
-            )
+            return _unstack_interval(values[0], int(params["axis"]))
         case "split":
             axis = params["axis"]
             sizes = params["sizes"]

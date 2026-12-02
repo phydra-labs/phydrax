@@ -656,7 +656,8 @@ class ClosedSurfacePressure(AbstractMechanicalLoad):
         /,
     ) -> MechanicalLoadEvaluation:
         del reference, reference_normal, args
-        assert current_normal is not None
+        if current_normal is None:
+            raise RuntimeError("Closed-surface pressure requires a current normal.")
         pressure = self.pressure_at_state(state, current.dtype)
         volume_density = (
             ein.contract("...i,...i->...", current, current_normal) / current.shape[-1]
@@ -783,7 +784,8 @@ class PneumaticPressure(AbstractMechanicalLoad):
         /,
     ) -> MechanicalLoadEvaluation:
         del reference, reference_normal, args
-        assert current_normal is not None
+        if current_normal is None:
+            raise RuntimeError("Pneumatic pressure requires a current normal.")
         volume_density = (
             ein.contract("...i,...i->...", current, current_normal) / current.shape[-1]
         )

@@ -186,7 +186,7 @@ def _prepared(
     return mixed, state, preparation.executable
 
 
-def test_cosmology_distributed_mixed_scenario_1() -> None:
+def test_distributed_mixed_cosmology_density_matches_serial() -> None:
     mixed, state, distributed = _prepared()
     local_density = mixed.density.assemble(state)
     local_gravity = mixed.gravity.solve(local_density)
@@ -211,11 +211,18 @@ def test_cosmology_distributed_mixed_scenario_1() -> None:
     )
     np.testing.assert_allclose(gravity.total_force, local_gravity.total_force, atol=2e-11)
     assert bool(gravity.successful)
+
+
+def test_distributed_mixed_cosmology_rollout_matches_serial_accepted_state() -> None:
     mixed, state, distributed = _prepared(maximum_phase_radians=1.0e-20)
     local = mixed.rollout(state)
     sharded = distributed.initialize(state)
     step = distributed.advance(sharded, mixed.plan.wave.scale_factors[1])
 
+    evolution = distributed.rollout(sharded)
+    assert not bool(evolution.successful) and int(evolution.accepted_steps) == 0
+    np.testing.assert_array_equal(evolution.state.wave.psi, sharded.wave.psi)
+    np.testing.assert_array_equal(evolution.final_mass, evolution.initial_mass)
     assert not bool(local.successful)
     assert not bool(step.successful)
     assert not bool(step.phase_resolved)
@@ -242,6 +249,9 @@ def test_cosmology_distributed_mixed_scenario_1() -> None:
         with pytest.raises(Exception, match="finite, positive, aligned|first scheduled"):
             initialized = distributed.initialize(invalid)
             jax.block_until_ready(initialized.wave.scale_factor)
+
+
+def test_distributed_mixed_cosmology_rejects_incompatible_state() -> None:
     _, state, distributed = _prepared()
     particles = type(state.particles)(
         state.particles.positions.astype(jnp.float32),
@@ -254,7 +264,9 @@ def test_cosmology_distributed_mixed_scenario_1() -> None:
         distributed.initialize(substituted)
 
 
-def test_cosmology_distributed_mixed_scenario_2() -> None:
+def test_distributed_mixed_cosmology_rejects_spectral_state_and_precision_abi_mismatch() -> (
+    None
+):
     _, _, distributed = _prepared()
     admitted = distributed.plan
     wave = admitted.mixed.plan.wave
@@ -309,6 +321,11 @@ def test_cosmology_distributed_mixed_scenario_2() -> None:
         assert not bool(result.successful)
         assert result.executable is None
         assert "spectral-abi" in result.evidence.collective.missing_primitives
+
+
+def test_distributed_particle_migration_preserves_stable_ids_at_periodic_boundary() -> (
+    None
+):
     _, state, distributed = _prepared(parts=2)
     sharded = distributed.initialize(state, rng_counters=jnp.arange(16, dtype=jnp.uint64))
     logical = distributed.particle_runtime.logical_arrays(sharded.particles)
@@ -331,6 +348,9 @@ def test_cosmology_distributed_mixed_scenario_2() -> None:
     np.testing.assert_array_equal(restored["stable_ids"], jnp.arange(16))
     np.testing.assert_array_equal(restored["rng_counters"], jnp.arange(16) + 1)
     np.testing.assert_allclose(restored["positions"], proposed)
+
+
+def test_distributed_particle_migration_detects_duplicate_stable_ids() -> None:
     _, state, distributed = _prepared(parts=2)
     sharded = distributed.initialize(state)
     particles = sharded.particles
@@ -352,6 +372,9 @@ def test_cosmology_distributed_mixed_scenario_2() -> None:
 
     assert not bool(attempted.evidence.successful)
     assert not bool(attempted.evidence.ids_unique)
+
+
+def test_periodic_particle_ghost_exchange_preserves_owner_identity_and_bound() -> None:
     _, state, distributed = _prepared(parts=2)
     sharded = distributed.initialize(state)
     ghosts = distributed.particle_runtime.exchange_ghosts(sharded.particles)
@@ -369,7 +392,7 @@ def test_cosmology_distributed_mixed_scenario_2() -> None:
     np.testing.assert_array_equal(ghosts.right_count, jnp.sum(valid[:, 1], axis=1))
 
 
-def test_cosmology_distributed_mixed_scenario_3() -> None:
+def test_receive_capacity_failure_rolls_back_every_particle_field() -> None:
     _, state, distributed = _prepared(parts=2)
     sharded = distributed.initialize(state, rng_counters=jnp.arange(16, dtype=jnp.uint64))
     proposed = jnp.full_like(sharded.particles.positions, 0.25)
@@ -388,6 +411,9 @@ def test_cosmology_distributed_mixed_scenario_3() -> None:
     ):
         if isinstance(incoming, jax.Array):
             np.testing.assert_array_equal(incoming, retained)
+
+
+def test_multi_part_deposit_has_unique_ownership_and_additive_mass() -> None:
     mixed, state, distributed = _prepared(parts=2)
     sharded = distributed.initialize(state)
     density = distributed.assemble_density(sharded)
@@ -416,6 +442,11 @@ def test_cosmology_distributed_mixed_scenario_3() -> None:
     )
     logical = distributed.particle_runtime.logical_arrays(sharded.particles)
     np.testing.assert_array_equal(jnp.sort(logical["stable_ids"]), jnp.arange(16))
+
+
+def test_checkpoint_evidence_binds_complete_coverage_and_changed_sharding_restore() -> (
+    None
+):
     _, _, distributed = _prepared()
     checkpoint = distributed.evidence.checkpoint
 
@@ -440,6 +471,9 @@ def test_cosmology_distributed_mixed_scenario_3() -> None:
     assert collective.particle_ghost_capacity == 16
     assert collective.particle_exchange_bytes_per_device > 0
     assert not collective.host_gather_fallback
+
+
+def test_checkpoint_resource_preflight_refuses_before_execution() -> None:
     _, _, distributed = _prepared()
     admitted = distributed.plan
     exact = DistributedMixedExecutionPlan(
@@ -477,6 +511,9 @@ def test_cosmology_distributed_mixed_scenario_3() -> None:
     assert refused.executable is None
     assert refused.evidence.status == "checkpoint-incomplete"
     assert not refused.evidence.checkpoint.capacity_sufficient
+
+
+def test_checkpoint_payload_padding_is_mesh_divisible_and_schema_unpadded() -> None:
     _, state, distributed = _prepared(parts=3, count=6)
     initialized = distributed.initialize(state)
     payload = distributed.checkpoint_tree(initialized)["payload"]

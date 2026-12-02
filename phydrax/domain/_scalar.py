@@ -6,17 +6,17 @@ import abc
 from collections.abc import Callable, Iterator, Mapping
 
 import equinox as eqx
-import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
 from .._doc import DOC_KEY0
-from .._sampling import host_design_factory, seed_from_key
+from ..geometry._sampling import RejectionSamplingPlan, require_complete, SamplingResult
 from ..typing import Bool, PRNGKey
 from ._base import _PointDim
 from ._coordinate import CoordinateSpec
+from ._design_sampling import DesignSupport, sample_design
 from ._domain import JointFactor
 from ._factor_component import FactorComponent
 from ._measure import BaseMeasure, ExactMass
@@ -170,70 +170,43 @@ class ScalarInterval(AbstractScalarDomain):
         self._require_concrete_support(
             other, self.start, self.end, other.start, other.end
         )
-        start_eq = np.isclose(
-            np.asarray(self.start),
-            np.asarray(other.start),
-            rtol=1e-6,
-            atol=1e-8,
+        return np.array_equal(self.start, other.start) and np.array_equal(
+            self.end, other.end
         )
-        end_eq = np.isclose(
-            np.asarray(self.end),
-            np.asarray(other.end),
-            rtol=1e-6,
-            atol=1e-8,
+
+    def sample_result(
+        self,
+        num_points: int,
+        *,
+        sampler: str = "latin_hypercube",
+        where: Callable[[Array], ArrayLike] | None = None,
+        key: PRNGKey = DOC_KEY0,
+        plan: RejectionSamplingPlan | None = None,
+    ) -> SamplingResult:
+        return sample_design(
+            self.start[None],
+            self.end[None],
+            num_points,
+            DesignSupport.INTERIOR,
+            sampler=sampler,
+            where=where,
+            key=key,
+            plan=plan,
         )
-        return bool(start_eq) and bool(end_eq)
 
     def sample(
         self,
         num_points: int,
         *,
         sampler: str = "latin_hypercube",
-        where: Callable | None = None,
+        where: Callable[[Array], ArrayLike] | None = None,
         key: PRNGKey = DOC_KEY0,
+        plan: RejectionSamplingPlan | None = None,
     ) -> Array:
-        def _sample_host(
-            num_points: int,
-            sampler: str,
-            where: Callable[..., object] | None,
-            key: ArrayLike,
-        ) -> np.ndarray:
-            rng = np.random.default_rng(seed_from_key(key))
-            sampler_fn = host_design_factory(sampler, dimension=1, seed=rng)
-            samples = np.empty((0, 1), dtype=np.float64)
-
-            while samples.shape[0] < num_points:
-                remaining_points = num_points - samples.shape[0]
-                samples_ = sampler_fn(int(remaining_points))
-
-                if where:
-                    samples_scaled = self.start + jnp.asarray(
-                        samples_, dtype=jnp.float64
-                    ) * (self.end - self.start)
-                    mask = np.asarray(
-                        jax.vmap(where)(samples_scaled), dtype=np.bool_
-                    ).reshape((-1,))
-                    samples_ = samples_[mask]
-                    samples = np.vstack((samples, samples_))
-                else:
-                    samples = np.vstack((samples, samples_))
-
-            return samples[:num_points].reshape((-1,))
-
-        zeros = jnp.zeros((num_points,), dtype=jnp.float64)
-        shape_dtype = jax.ShapeDtypeStruct(zeros.shape, zeros.dtype)
-
-        sampled = eqx.filter_pure_callback(
-            _sample_host,
-            num_points,
-            sampler,
-            where,
-            key,
-            result_shape_dtypes=shape_dtype,
+        result = self.sample_result(
+            num_points, sampler=sampler, where=where, key=key, plan=plan
         )
-
-        sampled = sampled * (self.end - self.start) + self.start
-        return sampled
+        return require_complete(result, context="sample")[:, 0]
 
     def _contains(self, points: Array) -> Bool[_PointDim]:
         return (self.start <= points) & (points <= self.end)

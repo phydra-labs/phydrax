@@ -129,7 +129,7 @@ def _packed_affine_batch() -> Any:
     return RecurrentBatch((transitions, additions), valid, reset=reset)
 
 
-def test_recurrent_scenario_1() -> None:
+def test_recurrent_batch_rejects_ambiguous_padding_and_resets() -> None:
     with pytest.raises((ValueError, eqx.EquinoxRuntimeError), match="after padding"):
         batch = RecurrentBatch(
             jnp.ones((4, 2)),
@@ -144,6 +144,9 @@ def test_recurrent_scenario_1() -> None:
             reset=jnp.asarray([False, True, False]),
         )
         jax.block_until_ready(batch.valid)
+
+
+def test_affine_serial_and_associative_execution_match_with_resets_and_padding() -> None:
     recurrence = AffineRecurrence(jnp.asarray([1.0, -0.5]))
     batch = _packed_affine_batch()
 
@@ -166,6 +169,9 @@ def test_recurrent_scenario_1() -> None:
     transition, addition = batch.inputs
     reset_step = transition[1, 2] * recurrence.initial + addition[1, 2]
     assert jnp.allclose(serial.states[1, 2], reset_step)
+
+
+def test_affine_chunking_preserves_canonical_reset_state() -> None:
     recurrence = AffineRecurrence(jnp.asarray([1.0, -0.5]))
     transitions = jnp.asarray(
         [
@@ -209,6 +215,9 @@ def test_recurrent_scenario_1() -> None:
             jnp.concatenate((first.states, second.states)),
             whole.states,
         )
+
+
+def test_affine_composition_order_matches_dense_matrix_serial_execution() -> None:
     recurrence = AffineRecurrence(jnp.asarray([0.3, -0.2]), mode="matrix")
     transitions = jnp.asarray(
         [
@@ -223,6 +232,11 @@ def test_recurrent_scenario_1() -> None:
     serial = run_affine_recurrence(recurrence, batch, execution="serial")
     associative = run_affine_recurrence(recurrence, batch, execution="associative")
     assert jnp.allclose(serial.states, associative.states, atol=1e-6, rtol=1e-6)
+
+
+def test_generic_recurrent_cell_masks_outputs_and_propagates_keys_deterministically() -> (
+    None
+):
     cell = _RandomAccumulator(3)
     inputs = jnp.ones((4, 3))
     valid = jnp.asarray([True, True, False, False])

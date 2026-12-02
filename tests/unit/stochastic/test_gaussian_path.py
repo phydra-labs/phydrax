@@ -18,7 +18,7 @@ def _expected_covariance(times: Any) -> Any:
     return np.minimum(elapsed[:, None], elapsed[None, :])
 
 
-def test_gaussian_path_scenario_1() -> None:
+def test_gaussian_path_plan_rejects_invalid_grids() -> None:
     for times in [
         jnp.asarray(1.0),
         jnp.asarray([0.0]),
@@ -30,6 +30,9 @@ def test_gaussian_path_scenario_1() -> None:
     ]:
         with pytest.raises(ValueError):
             GaussianPathConstructionPlan(times)
+
+
+def test_gaussian_path_plan_rejects_invalid_methods_and_ranks() -> None:
     times = jnp.asarray([0.0, 0.2, 0.6, 1.0])
     with pytest.raises(ValueError, match="method"):
         # ty: ignore[invalid-argument-type]
@@ -43,6 +46,9 @@ def test_gaussian_path_scenario_1() -> None:
         GaussianPathConstructionPlan(times, "pca", 4)
     with pytest.raises(ValueError, match="Only the PCA"):
         GaussianPathConstructionPlan(times, "bridge", 2)
+
+
+def test_gaussian_path_validates_factor_shapes_and_active_values() -> None:
     prepared = prepare_gaussian_path_construction(
         GaussianPathConstructionPlan(jnp.asarray([0.0, 0.5, 1.0]), "bridge")
     )
@@ -60,6 +66,11 @@ def test_gaussian_path_scenario_1() -> None:
     ):
         with pytest.raises(ValueError, match="finite and lie in"):
             gaussian_path_from_unit_design(prepared, invalid)
+
+
+def test_chronological_construction_preserves_leading_axes_and_increment_identity() -> (
+    None
+):
     times = jnp.asarray([2.0, 2.1, 2.5, 3.4])
     prepared = prepare_gaussian_path_construction(
         GaussianPathConstructionPlan(times, "chronological")
@@ -87,6 +98,9 @@ def test_gaussian_path_scenario_1() -> None:
     )
     assert np.asarray(result.valid).all()
     assert np.asarray(result.evidence.finite).all()
+
+
+def test_bridge_orders_conditional_nodes_and_preserves_endpoint_factor() -> None:
     times = jnp.asarray([0.0, 0.25, 0.5, 0.75, 1.0])
     prepared = prepare_gaussian_path_construction(
         GaussianPathConstructionPlan(times, "bridge")
@@ -113,7 +127,7 @@ def test_gaussian_path_scenario_1() -> None:
     assert np.asarray(result.valid).all()
 
 
-def test_gaussian_path_scenario_2() -> None:
+def test_full_rank_constructions_preserve_finite_grid_brownian_covariance() -> None:
     for method in ["chronological", "bridge", "pca"]:
         times = jnp.asarray([1.3, 1.35, 1.7, 2.4, 3.0])
         prepared = prepare_gaussian_path_construction(
@@ -134,6 +148,9 @@ def test_gaussian_path_scenario_2() -> None:
             atol=2e-14,
         )
         assert float(prepared.relative_covariance_residual) < 2e-14
+
+
+def test_rank_truncated_pca_exposes_exact_covariance_residual() -> None:
     times = jnp.asarray([0.0, 0.05, 0.2, 0.6, 1.1, 2.0])
     plan = GaussianPathConstructionPlan(times, "pca", 2)
     prepared = prepare_gaussian_path_construction(plan)
@@ -157,6 +174,9 @@ def test_gaussian_path_scenario_2() -> None:
         np.asarray(result.covariance_residual), np.asarray(prepared.covariance_residual)
     )
     assert np.asarray(result.valid).all()
+
+
+def test_construction_and_realization_identities_bind_order_and_unit_design() -> None:
     times = jnp.asarray([0.0, 0.25, 0.8, 1.0])
     first = prepare_gaussian_path_construction(
         GaussianPathConstructionPlan(times, "bridge")

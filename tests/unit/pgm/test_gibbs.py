@@ -17,7 +17,7 @@ def _ising_chain(length: Any = 4, coupling: Any = 0.35) -> Any:
     )
 
 
-def test_gibbs_scenario_1() -> None:
+def test_gibbs_coloring_is_deterministic_and_rejects_invalid_parallel_stage() -> None:
     graph = _ising_chain()
     first = phx.pgm.prepare_chromatic_gibbs(graph)
     second = phx.pgm.prepare_chromatic_gibbs(graph)
@@ -30,6 +30,9 @@ def test_gibbs_scenario_1() -> None:
             graph,
             phx.pgm.ChromaticGibbs(jnp.zeros((4,), dtype=jnp.int32)),
         )
+
+
+def test_gibbs_clamping_preserves_sites_and_chain_measure_preserves_correlation() -> None:
     graph = _ising_chain(3)
     prepared = phx.pgm.prepare_chromatic_gibbs(graph)
     initial = jnp.asarray([[1, 0, 0], [1, 1, 1]])
@@ -50,6 +53,9 @@ def test_gibbs_scenario_1() -> None:
         "__phydrax_markov_draw",
     )
     assert target.provenance.startswith("markov:chromatic-gibbs")
+
+
+def test_gibbs_empirical_distribution_matches_exact_two_spin_law() -> None:
     graph = _ising_chain(2, coupling=0.4)
     exact = phx.pgm.enumerate_factor_graph(graph)
     prepared = phx.pgm.prepare_chromatic_gibbs(graph)
@@ -89,6 +95,9 @@ def test_gibbs_scenario_1() -> None:
     )
 
     assert jnp.allclose(empirical, expected, atol=0.04)
+
+
+def test_impossible_conditional_preserves_state_and_reports_failure() -> None:
     variables = phx.pgm.DiscreteVariableGroup("x", shape=(1,), num_states=2)
     factor = phx.pgm.DenseTableFactorGroup(
         (phx.pgm.VariableSelection.all(variables),),

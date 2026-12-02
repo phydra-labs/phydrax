@@ -2,6 +2,8 @@
 
 Domains can be combined into product domains (e.g. space-time) and then used to define
 domain-aware functions and constraints.
+Same-labeled interval and box factors are deduplicated only when their represented
+endpoints match exactly. Nearby endpoints do not define the same measure support.
 
 ## Dataset factors (\(\Omega_{\text{data}}\)) {: data-toc-label="Dataset factors (Ω_data)"}
 

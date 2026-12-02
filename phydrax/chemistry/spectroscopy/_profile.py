@@ -128,6 +128,7 @@ class SpectralProfilePlan(StrictModule, NonTrainableState):
     gaussian_fwhm: float = eqx.field(static=True)
     lorentzian_fwhm: float = eqx.field(static=True)
     area_tolerance: float = eqx.field(static=True)
+    max_workspace_bytes: int = eqx.field(static=True)
     plan_id: str = eqx.field(static=True)
 
     def __init__(
@@ -141,6 +142,7 @@ class SpectralProfilePlan(StrictModule, NonTrainableState):
         fwhm: float,
         lorentzian_fwhm: float | None = None,
         area_tolerance: float = 5.0e-3,
+        max_workspace_bytes: int = 1024 * 1024,
     ) -> None:
         if not isinstance(line_shape, SpectralLineShape):
             raise TypeError("line_shape must be SpectralLineShape.")
@@ -164,6 +166,9 @@ class SpectralProfilePlan(StrictModule, NonTrainableState):
             raise ValueError(
                 "Spectral support, widths, tolerance, or grid size is invalid."
             )
+        if type(max_workspace_bytes) is not int or max_workspace_bytes < 1:
+            raise ValueError("max_workspace_bytes must be a positive integer.")
+        self.max_workspace_bytes = max_workspace_bytes
         self.line_shape = line_shape
         self.minimum = lower
         self.maximum = upper
@@ -180,6 +185,7 @@ class SpectralProfilePlan(StrictModule, NonTrainableState):
                 "gaussian_fwhm": gaussian,
                 "lorentzian_fwhm": lorentzian,
                 "area_tolerance": tolerance,
+                "max_workspace_bytes": max_workspace_bytes,
             }
         )
 
@@ -193,49 +199,80 @@ class SpectralProfilePlan(StrictModule, NonTrainableState):
         strengths = np.asarray(line_intensities, dtype=np.float64).reshape((-1,))
         if positions.shape != strengths.shape or np.any(strengths < 0.0):
             raise ValueError("Spectral lines and non-negative intensities must align.")
+        # Covers offsets, shape-function scratch and trapezoid temporaries. The
+        # public grid and accumulator are outputs, not scratch. Tile in source order.
+        bytes_per_line = (6 * self.grid_size + 8) * np.dtype(np.float64).itemsize
+        capacity = self.max_workspace_bytes // bytes_per_line
+        if positions.size and capacity == 0:
+            raise ValueError(f"One spectral line needs {bytes_per_line} workspace bytes.")
         grid = np.linspace(self.minimum, self.maximum, self.grid_size)
-        offsets = grid[:, None] - positions[None, :]
-        gaussian_sigma = self.gaussian_fwhm / (2.0 * np.sqrt(2.0 * np.log(2.0)))
-        if self.line_shape is SpectralLineShape.GAUSSIAN:
-            profiles = np.exp(-0.5 * (offsets / gaussian_sigma) ** 2) / (
-                gaussian_sigma * np.sqrt(2.0 * np.pi)
+        intensity = np.zeros_like(grid)
+        sigma = self.gaussian_fwhm / (2.0 * np.sqrt(2.0 * np.log(2.0)))
+        gamma = 0.5 * self.lorentzian_fwhm
+        support_residual = 0.0
+        areas_valid = True
+        lines_inside = True
+        for start in range(0, positions.size, max(1, capacity)):
+            lines = positions[start : start + capacity]
+            strength = strengths[start : start + capacity]
+            offsets = grid[None, :] - lines[:, None]
+            match self.line_shape:
+                case SpectralLineShape.GAUSSIAN:
+                    profiles = np.exp(-0.5 * (offsets / sigma) ** 2) / (
+                        sigma * np.sqrt(2.0 * np.pi)
+                    )
+                    captured = ndtr((self.maximum - lines) / sigma) - ndtr(
+                        (self.minimum - lines) / sigma
+                    )
+                case SpectralLineShape.LORENTZIAN:
+                    profiles = gamma / (np.pi * (offsets**2 + gamma**2))
+                    captured = (
+                        np.arctan((self.maximum - lines) / gamma)
+                        - np.arctan((self.minimum - lines) / gamma)
+                    ) / np.pi
+                case SpectralLineShape.VOIGT:
+                    profiles = voigt_profile(offsets, sigma, gamma)
+                    captured = None
+                case _:
+                    raise ValueError("Unsupported spectral line shape.")
+            areas = np.trapezoid(profiles, grid, axis=1)
+            if captured is None:
+                captured = areas
+            valid = areas > np.finfo(np.float64).tiny
+            active = strength > 0.0
+            areas_valid &= bool(np.all(~active | valid))
+            lines_inside &= bool(
+                np.all(~active | ((lines > self.minimum) & (lines < self.maximum)))
             )
-            captured = ndtr((self.maximum - positions) / gaussian_sigma) - ndtr(
-                (self.minimum - positions) / gaussian_sigma
+            support_residual = max(
+                support_residual,
+                float(np.max(np.where(active, np.abs(1.0 - captured), 0.0), initial=0.0)),
             )
-        elif self.line_shape is SpectralLineShape.LORENTZIAN:
-            gamma = 0.5 * self.lorentzian_fwhm
-            profiles = gamma / (np.pi * (offsets**2 + gamma**2))
-            captured = (
-                np.arctan((self.maximum - positions) / gamma)
-                - np.arctan((self.minimum - positions) / gamma)
-            ) / np.pi
-        else:
-            gamma = 0.5 * self.lorentzian_fwhm
-            profiles = voigt_profile(offsets, gaussian_sigma, gamma)
-            captured = np.asarray(np.trapezoid(profiles, grid, axis=0), dtype=np.float64)
-        raw_areas = np.trapezoid(profiles, grid, axis=0)
-        valid_areas = raw_areas > np.finfo(np.float64).tiny
-        profiles = profiles / np.where(valid_areas, raw_areas, 1.0)[None, :]
-        intensity = profiles @ strengths
+            profiles /= np.where(valid, areas, 1.0)[:, None]
+            profiles *= strength[:, None]
+            profiles[0] += intensity
+            np.add.accumulate(profiles, axis=0, out=profiles)
+            intensity[:] = profiles[-1]
         integrated = np.trapezoid(intensity, grid)
         expected = float(np.sum(strengths))
         integration_residual = abs(integrated - expected) / max(
             expected, np.finfo(np.float64).tiny
         )
-        active = strengths > 0.0
-        support_residual = np.max(
-            np.where(active, np.abs(1.0 - captured), 0.0), initial=0.0
-        )
         residual = max(integration_residual, float(support_residual))
-        lines_inside = np.all(
-            ~active | ((positions > self.minimum) & (positions < self.maximum))
-        )
         grid_spacing = (self.maximum - self.minimum) / (self.grid_size - 1)
-        resolved = grid_spacing <= min(self.gaussian_fwhm, self.lorentzian_fwhm)
+        match self.line_shape:
+            case SpectralLineShape.GAUSSIAN:
+                width = self.gaussian_fwhm
+            case SpectralLineShape.LORENTZIAN:
+                width = self.lorentzian_fwhm
+            case SpectralLineShape.VOIGT:
+                width = min(self.gaussian_fwhm, self.lorentzian_fwhm)
+            case _:
+                raise ValueError("Unsupported spectral line shape.")
+        resolved = grid_spacing <= width
         successful = (
             lines_inside
-            and np.all(~active | valid_areas)
+            and areas_valid
             and resolved
             and np.all(np.isfinite(intensity))
             and residual <= self.area_tolerance

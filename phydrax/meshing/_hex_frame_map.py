@@ -438,53 +438,18 @@ def _solve_frame_field(
     )
 
 
-@checked
-def prepare_frame_hex_grid(
+def _solve_source_guided_frame_rows(
     source: PiecewiseLinearComplex,
     source_mesh: CellMesh,
-    schedule: NativeHexGridSchedule,
-    target_size: float,
+    root_cells: np.ndarray,
+    root_cell_ids: np.ndarray,
+    components: tuple[tuple[int, ...], ...],
+    component_rows: np.ndarray,
+    face_connections: np.ndarray,
+    target: float,
     /,
-    *,
-    source_id: str,
-    source_revision: str,
-) -> PreparedFrameHexGrid:
-    """Solve per-tetrahedron cross frames and extract exact block chart transitions."""
-    if schedule.route != "frame_grid":
-        raise ValueError("Frame-field preparation requires a frame_grid schedule.")
-    if (
-        source.geometry is not None
-        or source.boundary != "conforming"
-        or source_mesh.topological_dimension != 3
-        or source_mesh.ambient_dimension != 3
-        or not source_mesh.blocks
-        or any(
-            reference_cell_topology(block.cell_kind).family != "tetrahedron"
-            for block in source_mesh.blocks
-        )
-    ):
-        raise ValueError(
-            "Frame-field PLC layouts require a conforming piecewise-linear tetrahedral-family fill."
-        )
-    target = float(target_size)
-    if not math.isfinite(target) or target <= 0.0:
-        raise ValueError("Frame-field target_size must be positive and finite.")
-    root_cells = np.concatenate(
-        [np.asarray(block.vertices, dtype=np.int64) for block in source_mesh.blocks],
-        axis=0,
-    )
-    root_cell_ids = np.concatenate(
-        [np.asarray(block.global_ids, dtype=np.int64) for block in source_mesh.blocks],
-    )
-    components, component_rows, face_connections, boundary_faces, component_parity = (
-        _mesh_cell_components(source_mesh, root_cells, root_cell_ids)
-    )
-    if boundary_faces.shape[0] == 0:
-        raise FrameFieldRefusal(
-            "missing-boundary-parity",
-            "Frame-field roots require explicit oriented source boundary faces.",
-            tuple(int(value) for value in root_cell_ids.tolist()),
-        )
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, MinimizationResult]:
+    """Solve source-guided cross frames and deterministically project them to proper rotations."""
     points = np.asarray(source_mesh.coordinates, dtype=np.float64)
     cell_centers = np.mean(points[root_cells], axis=1)
     component_origins = np.asarray(
@@ -545,6 +510,26 @@ def prepare_frame_hex_grid(
             left[:, -1] *= -1.0
             rotation = left @ right
         cell_frames[row] = rotation.T
+    return points, cell_origins, cell_frames, result
+
+
+def _exact_frame_integer_coordinates(
+    points: np.ndarray,
+    root_cells: np.ndarray,
+    components: tuple[tuple[int, ...], ...],
+    component_rows: np.ndarray,
+    cell_frames: np.ndarray,
+    cell_origins: np.ndarray,
+    target: float,
+    /,
+) -> tuple[
+    np.ndarray,
+    tuple[_ExactFrame3, ...],
+    tuple[_ExactAxis3, ...],
+    list[_ExactKnots3],
+    np.ndarray,
+]:
+    """Bind exact binary64 frame/origin shadows, root-covered knots and lattice indices."""
     integer_block_rows = np.arange(root_cells.shape[0], dtype=np.int64)
     spacing = Fraction.from_float(target)
     exact_axes: tuple[_ExactFrame3, ...] = tuple(
@@ -634,6 +619,141 @@ def prepare_frame_hex_grid(
             int((value - block_knots[row][axis][0]) // spacing)
             for axis, value in enumerate(local)
         )
+    return integer_block_rows, exact_axes, exact_origins, block_knots, integer_coordinates
+
+
+def _require_source_hex_frame_face_traces(
+    reference_mesh: CellMesh,
+    root_cells: np.ndarray,
+    expressions_by_root: list[tuple[Expression, ...]],
+    /,
+) -> tuple[list[tuple[int, int, int, int]], list[tuple[int, ...]], list[tuple[int, int]]]:
+    """Check actual oriented shared root faces have identical composed coordinate maps."""
+    topology = reference_cell_topology("hexahedron")
+    faces = topology.entities[2]
+    vertex_ids = np.asarray(reference_mesh.vertex_global_ids, dtype=np.int64)
+    occurrences: dict[tuple[int, ...], list[tuple[int, int, tuple[int, ...]]]] = {}
+    for root_row, cell in enumerate(root_cells):
+        for face_index, local in enumerate(faces):
+            cycle = tuple(int(vertex_ids[int(cell[index])]) for index in local)
+            occurrences.setdefault(tuple(sorted(cycle)), []).append(
+                (root_row, face_index, cycle)
+            )
+    connections = []
+    permutations = []
+    boundary = []
+    for rows in occurrences.values():
+        if len(rows) == 1:
+            boundary.append(rows[0][:2])
+        elif len(rows) == 2:
+            left_row, left_face, left_cycle = rows[0]
+            right_row, right_face, right_cycle = rows[1]
+            connections.append((left_row, left_face, right_row, right_face))
+            permutations.append(_source_face_permutation(left_cycle, right_cycle))
+        else:
+            raise ValueError(
+                "Mapped root faces must have one boundary or two conforming incidences."
+            )
+    local_vertices = tuple(
+        tuple(
+            tuple(Fraction(int(value)) for value in topology.vertices[int(index)])
+            for index in face
+        )
+        for face in faces
+    )
+    for connection_row, (left, left_face, right, right_face) in enumerate(connections):
+        left_arguments = _hex_face_chart_arguments(local_vertices[left_face])
+        right_corners = tuple(
+            local_vertices[right_face][int(index)]
+            for index in permutations[connection_row]
+        )
+        right_arguments = _hex_face_chart_arguments(right_corners)
+        left_map = tuple(
+            compose_expression(value, left_arguments)
+            for value in expressions_by_root[left]
+        )
+        right_map = tuple(
+            compose_expression(value, right_arguments)
+            for value in expressions_by_root[right]
+        )
+        if any(
+            not expression_equal(left_value, right_value)
+            for left_value, right_value in zip(left_map, right_map, strict=True)
+        ):
+            raise ValueError(
+                "Adjacent mapped root charts must agree exactly across shared faces."
+            )
+    return connections, permutations, boundary
+
+
+@checked
+def prepare_frame_hex_grid(
+    source: PiecewiseLinearComplex,
+    source_mesh: CellMesh,
+    schedule: NativeHexGridSchedule,
+    target_size: float,
+    /,
+    *,
+    source_id: str,
+    source_revision: str,
+) -> PreparedFrameHexGrid:
+    """Solve per-tetrahedron cross frames and extract exact block chart transitions."""
+    if schedule.route != "frame_grid":
+        raise ValueError("Frame-field preparation requires a frame_grid schedule.")
+    if (
+        source.geometry is not None
+        or source.boundary != "conforming"
+        or source_mesh.topological_dimension != 3
+        or source_mesh.ambient_dimension != 3
+        or not source_mesh.blocks
+        or any(
+            reference_cell_topology(block.cell_kind).family != "tetrahedron"
+            for block in source_mesh.blocks
+        )
+    ):
+        raise ValueError(
+            "Frame-field PLC layouts require a conforming piecewise-linear tetrahedral-family fill."
+        )
+    target = float(target_size)
+    if not math.isfinite(target) or target <= 0.0:
+        raise ValueError("Frame-field target_size must be positive and finite.")
+    root_cells = np.concatenate(
+        [np.asarray(block.vertices, dtype=np.int64) for block in source_mesh.blocks],
+        axis=0,
+    )
+    root_cell_ids = np.concatenate(
+        [np.asarray(block.global_ids, dtype=np.int64) for block in source_mesh.blocks],
+    )
+    components, component_rows, face_connections, boundary_faces, component_parity = (
+        _mesh_cell_components(source_mesh, root_cells, root_cell_ids)
+    )
+    if boundary_faces.shape[0] == 0:
+        raise FrameFieldRefusal(
+            "missing-boundary-parity",
+            "Frame-field roots require explicit oriented source boundary faces.",
+            tuple(int(value) for value in root_cell_ids.tolist()),
+        )
+    points, cell_origins, cell_frames, result = _solve_source_guided_frame_rows(
+        source,
+        source_mesh,
+        root_cells,
+        root_cell_ids,
+        components,
+        component_rows,
+        face_connections,
+        target,
+    )
+    integer_block_rows, exact_axes, exact_origins, block_knots, integer_coordinates = (
+        _exact_frame_integer_coordinates(
+            points,
+            root_cells,
+            components,
+            component_rows,
+            cell_frames,
+            cell_origins,
+            target,
+        )
+    )
     cell_parity = component_parity[component_rows]
     field = HexFrameFieldSolution(
         cell_frames,
@@ -940,60 +1060,9 @@ def prepare_source_hex_frame(
                     "Mapped source physical Jacobian bounds must be positive and finite."
                 )
             root += 1
-    topology = reference_cell_topology("hexahedron")
-    faces = topology.entities[2]
-    vertex_ids = np.asarray(reference_mesh.vertex_global_ids, dtype=np.int64)
-    occurrences: dict[tuple[int, ...], list[tuple[int, int, tuple[int, ...]]]] = {}
-    for root_row, cell in enumerate(root_cells):
-        for face_index, local in enumerate(faces):
-            cycle = tuple(int(vertex_ids[int(cell[index])]) for index in local)
-            occurrences.setdefault(tuple(sorted(cycle)), []).append(
-                (root_row, face_index, cycle)
-            )
-    connections = []
-    permutations = []
-    boundary = []
-    for rows in occurrences.values():
-        if len(rows) == 1:
-            boundary.append(rows[0][:2])
-        elif len(rows) == 2:
-            left_row, left_face, left_cycle = rows[0]
-            right_row, right_face, right_cycle = rows[1]
-            connections.append((left_row, left_face, right_row, right_face))
-            permutations.append(_source_face_permutation(left_cycle, right_cycle))
-        else:
-            raise ValueError(
-                "Mapped root faces must have one boundary or two conforming incidences."
-            )
-    local_vertices = tuple(
-        tuple(
-            tuple(Fraction(int(value)) for value in topology.vertices[int(index)])
-            for index in face
-        )
-        for face in faces
+    connections, permutations, boundary = _require_source_hex_frame_face_traces(
+        reference_mesh, root_cells, expressions_by_root
     )
-    for connection_row, (left, left_face, right, right_face) in enumerate(connections):
-        left_arguments = _hex_face_chart_arguments(local_vertices[left_face])
-        right_corners = tuple(
-            local_vertices[right_face][int(index)]
-            for index in permutations[connection_row]
-        )
-        right_arguments = _hex_face_chart_arguments(right_corners)
-        left_map = tuple(
-            compose_expression(value, left_arguments)
-            for value in expressions_by_root[left]
-        )
-        right_map = tuple(
-            compose_expression(value, right_arguments)
-            for value in expressions_by_root[right]
-        )
-        if any(
-            not expression_equal(left_value, right_value)
-            for left_value, right_value in zip(left_map, right_map, strict=True)
-        ):
-            raise ValueError(
-                "Adjacent mapped root charts must agree exactly across shared faces."
-            )
 
     return PreparedSourceHexFrame(
         reference_mesh,

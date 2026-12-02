@@ -3,7 +3,7 @@
 #
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from fractions import Fraction
 from typing import cast, final, NoReturn
@@ -798,8 +798,14 @@ def test_nonfinite_piece_residual_never_creates_reusable_face(
     )
     certify = source_charts._certify_face_injectivity
 
-    def inject_nonfinite(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
-        pieces, margin, detail = yield from certify(*args, **kwargs)
+    def inject_nonfinite(
+        prove: source_charts._PieceProver,
+        transversal: source_charts._TransversalCertificate,
+        pieces: tuple[source_charts._PieceProof, ...],
+    ) -> source_charts._FaceSteps[
+        tuple[tuple[source_charts._PieceProof, ...], float, str]
+    ]:
+        pieces, margin, detail = yield from certify(prove, transversal, pieces)
         assert pieces and not detail
         finite = pieces[0]
         nonfinite = replace(finite, field_residual=(float("nan"), float("nan")))
@@ -1752,9 +1758,26 @@ def _counting_build_face(monkeypatch: pytest.MonkeyPatch, /) -> list[int]:
     proved: list[int] = []
     build_face = source_charts._build_face
 
-    def counting(setup, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+    def counting(
+        setup: source_charts._FaceSetup,
+        witness: SourceBoundaryChartWitness,
+        surface: AdaptiveImplicitSurface,
+        root_rows: source_charts._SourceRootRows,
+        root_by_point: source_charts._RootRowsByPoint,
+        *,
+        tolerance: float | None,
+        maximum_normal_deviation: float | None,
+    ) -> source_charts._FaceSteps[source_charts._PreparedFace]:
         proved.append(setup.row)
-        return build_face(setup, *args, **kwargs)
+        return build_face(
+            setup,
+            witness,
+            surface,
+            root_rows,
+            root_by_point,
+            tolerance=tolerance,
+            maximum_normal_deviation=maximum_normal_deviation,
+        )
 
     monkeypatch.setattr(source_charts, "_build_face", counting)
     return proved
@@ -1809,11 +1832,16 @@ def test_scoped_fidelity_reuses_only_full_identity_row_proof(
     certify = certification_owner.certify_source_fidelity
     proved = _counting_build_face(monkeypatch)
 
-    def counted(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
-        calls.append(1)
-        return certify(*args, **kwargs)
+    def record_calls[**P, R](operation: Callable[P, R]) -> Callable[P, R]:
+        def counted(*args: P.args, **kwargs: P.kwargs) -> R:
+            calls.append(1)
+            return operation(*args, **kwargs)
 
-    monkeypatch.setattr(certification_owner, "certify_source_fidelity", counted)
+        return counted
+
+    monkeypatch.setattr(
+        certification_owner, "certify_source_fidelity", record_calls(certify)
+    )
     reused = certification_owner.MeshCertificationReport(
         inputs, fidelity_premise=premise, validated_chart_parent=validated_parent
     )

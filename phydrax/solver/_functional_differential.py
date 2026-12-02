@@ -744,7 +744,10 @@ def _residual_blocks(
     if observation_times is None:
         observations = _empty(dtype)
     else:
-        assert observation_values is not None
+        if observation_values is None:
+            raise ValueError(
+                "observation_times and observation_values must be supplied together."
+            )
         observations = trajectory.evaluate(observation_times) - observation_values
         if problem.observation_weights is not None:
             weights = problem.observation_weights

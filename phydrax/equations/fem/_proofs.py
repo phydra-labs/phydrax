@@ -7,6 +7,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import cast
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -578,7 +579,9 @@ def _solve_hdg_local_system(
     count = plan.trace_space.trace_dof_count
     matrix = jnp.zeros((count, count), dtype=condensed.schur.dtype)
     right_hand_side = jnp.zeros((count,), dtype=condensed.right_hand_side.dtype)
-    for cell in range(routes.shape[0]):
+
+    def assemble(cell: int, carry: tuple[Array, Array]) -> tuple[Array, Array]:
+        matrix, right_hand_side = carry
         safe = jnp.where(valid[cell], routes[cell], 0)
         pair_valid = valid[cell][:, None] & valid[cell][None, :]
         matrix = matrix.at[safe[:, None], safe[None, :]].add(
@@ -587,6 +590,11 @@ def _solve_hdg_local_system(
         right_hand_side = right_hand_side.at[safe].add(
             jnp.where(valid[cell], condensed.right_hand_side[cell], 0.0)
         )
+        return matrix, right_hand_side
+
+    matrix, right_hand_side = jax.lax.fori_loop(
+        0, routes.shape[0], assemble, (matrix, right_hand_side)
+    )
     boundary = jnp.asarray(boundary_mask, dtype=jnp.bool_)
     prescribed = jnp.asarray(boundary_values)
     if boundary.shape != (count,) or prescribed.shape != (count,):
@@ -597,7 +605,9 @@ def _solve_hdg_local_system(
         raise ValueError("HDG trace solve requires free coordinates.")
     free = free[:free_count]
     reduced_matrix = matrix[free[:, None], free[None, :]]
-    reduced_rhs = right_hand_side[free] - matrix[free] @ prescribed
+    reduced_rhs = right_hand_side[free] - matrix[free] @ jnp.where(
+        boundary, prescribed, jnp.zeros((), dtype=prescribed.dtype)
+    )
     space = ArraySpace((free_count,), dtype=reduced_matrix.dtype)
     operator = DenseLinearOperator(
         reduced_matrix,
@@ -607,12 +617,14 @@ def _solve_hdg_local_system(
     )
     result = solve(LinearSystem(operator), reduced_rhs)
     trace = prescribed.at[free].set(result.value, unique_indices=True)
-    local_trace = trace[routes]
+    local_trace = jnp.where(valid, trace[routes], jnp.zeros((), dtype=trace.dtype))
     local_solution = plan.reconstruct(local_trace, condensed)
     return HDGPoissonSolution(
         trace=trace,
         local=local_solution,
-        successful=result.successful,
+        successful=result.successful
+        & ~jnp.any(condensed.failed)
+        & jnp.all(jnp.isfinite(local_solution)),
     )
 
 

@@ -86,11 +86,13 @@ from ._scope import MeshingEntityKind
 
 
 if TYPE_CHECKING:
+    from ..geometry._domain_boundary import MeshingDomainBoundarySource
     from ..geometry._global_embedding import GlobalEmbeddingCertificate
     from ._association import _LayerImageSupportPreparation
     from ._certification_inputs import MeshCertificationInputs
     from ._layer_core_root_geometry import ComputedLayerCoreRoot, LayerCoreRootGeometry
     from ._layer_source_association_replay import _ComputedLayerAssociationReplay
+    from .providers._native_sources import NativeLayerCoreSource
 
 
 class CellMeshAuditDisposition(StrEnum):
@@ -838,24 +840,14 @@ def _patch_zone_adjacency_issues(
     return ()
 
 
-def _mesh_evidence_issues(
-    mesh: Any,
-    boundary: Any,
-    patches: Any,
-    zones: Any,
-    labels: Any,
-    attributes: Any,
-    associations: Any,
+def _append_organization_scope_issues(
+    issues: list[str],
+    meshes: tuple[CellMesh, ...],
+    bindings: dict[str, tuple[Any, Any]],
+    organization: tuple[MeshPatch | MeshZone | MeshLabel | MeshAttribute, ...],
     /,
-) -> Any:
-    issues = list(_boundary_issues(mesh, boundary))
-    issues.extend(_patch_zone_adjacency_issues(mesh, patches, zones))
-    meshes = (mesh,) if boundary is None else (mesh, boundary.mesh)
-    bindings = {
-        entities.entity_set_id: (owner, entities)
-        for owner in meshes
-        for entities in owner.topology.entity_sets
-    }
+) -> None:
+    """Resolve bound organization scopes by stable ID and emit in declaration order."""
     # Each value's binding verdict is a function of its scope's binding fields
     # (decided once per distinct tuple); its entity IDs are searched together
     # with every other value's on the same entity set, one sorted identity
@@ -863,7 +855,7 @@ def _mesh_evidence_issues(
     binding_verdicts: dict[tuple[object, ...], bool] = {}
     verdicts: list[tuple[str | None, bool]] = []
     requested_by_set: dict[str, list[np.ndarray]] = {}
-    for value in (*patches, *zones, *labels, *attributes):
+    for value in organization:
         scope = value.scope
         set_id = scope.entity_set_id
         binding = bindings.get(set_id)
@@ -929,6 +921,14 @@ def _mesh_evidence_issues(
         if absent_by_set[set_id][cursors[set_id]]:
             issues.append("organization_entity_ids")
         cursors[set_id] += 1
+
+
+def _recurring_association_targets(
+    associations: tuple[GeometryAssociation, ...],
+    bindings: dict[str, tuple[Any, Any]],
+    /,
+) -> dict[tuple[object, ...], np.ndarray]:
+    """Find resolved target rows that need conflict replay across tables."""
     # Rows can conflict only with earlier rows sharing (kind, source, revision, target
     # set, target id); only resolved rows whose key recurs need the pairwise replay.
     group_targets: dict[tuple[object, ...], list[np.ndarray]] = {}
@@ -956,7 +956,123 @@ def _mesh_evidence_issues(
             continue
         values, counts = np.unique(np.concatenate(parts), return_counts=True)
         recurring_targets[group] = values[counts > 1]
-    resolved_sources = {}
+    return recurring_targets
+
+
+type _AssociationConflictRow = tuple[
+    tuple[str, tuple[str, ...]],
+    str | None,
+    tuple[Fraction, Fraction] | None,
+    bool,
+    GeometrySourceEntityRole | None,
+    bool,
+    bool,
+    tuple[Fraction, Fraction] | None,
+]
+
+
+def _association_conflict_issue(
+    current: _AssociationConflictRow, previous: _AssociationConflictRow, /
+) -> str | None:
+    """Decide one duplicate-row conflict using exact support and source occurrence."""
+    (
+        identity,
+        piece_witness,
+        interval,
+        facet_edge,
+        role,
+        curve_vertex,
+        edge_face,
+        source_interval,
+    ) = current
+    (
+        previous_identity,
+        previous_witness,
+        previous_interval,
+        previous_facet_edge,
+        previous_role,
+        previous_curve_vertex,
+        previous_edge_face,
+        previous_source_interval,
+    ) = previous
+    if edge_face or previous_edge_face:
+        if (
+            (
+                edge_face
+                and previous_edge_face
+                and previous_identity == identity
+                and (
+                    source_interval is None
+                    or previous_source_interval is None
+                    or max(source_interval[0], previous_source_interval[0])
+                    < min(source_interval[1], previous_source_interval[1])
+                )
+            )
+            or (
+                not edge_face
+                and (role is not GeometrySourceEntityRole.FACET or piece_witness is None)
+            )
+            or (
+                not previous_edge_face
+                and (
+                    previous_role is not GeometrySourceEntityRole.FACET
+                    or previous_witness is None
+                )
+            )
+        ):
+            return "conflicting_geometry_association"
+        return None
+    if facet_edge or previous_facet_edge:
+        if (
+            (facet_edge and previous_facet_edge and previous_identity == identity)
+            or role
+            not in (
+                GeometrySourceEntityRole.EDGE,
+                GeometrySourceEntityRole.FACET,
+            )
+            or previous_role
+            not in (
+                GeometrySourceEntityRole.EDGE,
+                GeometrySourceEntityRole.FACET,
+            )
+            or (role is GeometrySourceEntityRole.FACET and not facet_edge)
+            or (
+                previous_role is GeometrySourceEntityRole.FACET
+                and not previous_facet_edge
+            )
+        ):
+            return "overlapping_geometry_association"
+        return None
+    if interval is not None and previous_interval is not None:
+        if max(interval[0], previous_interval[0]) < min(
+            interval[1], previous_interval[1]
+        ):
+            return "overlapping_geometry_association"
+    elif piece_witness is not None and previous_witness == piece_witness:
+        if previous_identity == identity:
+            return "overlapping_geometry_association"
+    elif (
+        interval is not None
+        or previous_interval is not None
+        or piece_witness is not None
+        or previous_witness is not None
+    ):
+        return "overlapping_geometry_association"
+    elif previous_identity != identity and not (curve_vertex and previous_curve_vertex):
+        return "conflicting_geometry_association"
+    return None
+
+
+def _append_geometry_association_issues(
+    issues: list[str],
+    mesh: CellMesh,
+    associations: tuple[GeometryAssociation, ...],
+    bindings: dict[str, tuple[Any, Any]],
+    /,
+) -> None:
+    """Verify association targets and replay only conflicts that can actually occur."""
+    recurring_targets = _recurring_association_targets(associations, bindings)
+    resolved_sources: dict[tuple[object, ...], list[_AssociationConflictRow]] = {}
     for association in associations:
         binding = bindings.get(association.target_entity_set_id)
         if binding is None:
@@ -1027,102 +1143,45 @@ def _mesh_evidence_issues(
             previous_rows = resolved_sources.setdefault(key, [])
             role = source_roles[row]
             curve_vertex = is_curve_vertex_closure(mesh, association, row)
-            for (
-                previous_identity,
-                previous_witness,
-                previous_interval,
-                previous_facet_edge,
-                previous_role,
-                previous_curve_vertex,
-                previous_edge_face,
-                previous_source_interval,
-            ) in previous_rows:
-                if edge_face or previous_edge_face:
-                    if (
-                        (
-                            edge_face
-                            and previous_edge_face
-                            and previous_identity == identity
-                            and (
-                                source_interval is None
-                                or previous_source_interval is None
-                                or max(source_interval[0], previous_source_interval[0])
-                                < min(source_interval[1], previous_source_interval[1])
-                            )
-                        )
-                        or (
-                            not edge_face
-                            and (
-                                role is not GeometrySourceEntityRole.FACET
-                                or piece_witness is None
-                            )
-                        )
-                        or (
-                            not previous_edge_face
-                            and (
-                                previous_role is not GeometrySourceEntityRole.FACET
-                                or previous_witness is None
-                            )
-                        )
-                    ):
-                        issues.append("conflicting_geometry_association")
-                    continue
-                if facet_edge or previous_facet_edge:
-                    if (
-                        (
-                            facet_edge
-                            and previous_facet_edge
-                            and previous_identity == identity
-                        )
-                        or role
-                        not in (
-                            GeometrySourceEntityRole.EDGE,
-                            GeometrySourceEntityRole.FACET,
-                        )
-                        or previous_role
-                        not in (
-                            GeometrySourceEntityRole.EDGE,
-                            GeometrySourceEntityRole.FACET,
-                        )
-                        or (role is GeometrySourceEntityRole.FACET and not facet_edge)
-                        or (
-                            previous_role is GeometrySourceEntityRole.FACET
-                            and not previous_facet_edge
-                        )
-                    ):
-                        issues.append("overlapping_geometry_association")
-                    continue
-                if interval is not None and previous_interval is not None:
-                    if max(interval[0], previous_interval[0]) < min(
-                        interval[1], previous_interval[1]
-                    ):
-                        issues.append("overlapping_geometry_association")
-                elif piece_witness is not None and previous_witness == piece_witness:
-                    if previous_identity == identity:
-                        issues.append("overlapping_geometry_association")
-                elif (
-                    interval is not None
-                    or previous_interval is not None
-                    or piece_witness is not None
-                    or previous_witness is not None
-                ):
-                    issues.append("overlapping_geometry_association")
-                elif previous_identity != identity and not (
-                    curve_vertex and previous_curve_vertex
-                ):
-                    issues.append("conflicting_geometry_association")
-            previous_rows.append(
-                (
-                    identity,
-                    piece_witness,
-                    interval,
-                    facet_edge,
-                    role,
-                    curve_vertex,
-                    edge_face,
-                    source_interval,
-                )
+            current = (
+                identity,
+                piece_witness,
+                interval,
+                facet_edge,
+                role,
+                curve_vertex,
+                edge_face,
+                source_interval,
             )
+            for previous in previous_rows:
+                issue = _association_conflict_issue(current, previous)
+                if issue is not None:
+                    issues.append(issue)
+            previous_rows.append(current)
+
+
+def _mesh_evidence_issues(
+    mesh: Any,
+    boundary: Any,
+    patches: Any,
+    zones: Any,
+    labels: Any,
+    attributes: Any,
+    associations: Any,
+    /,
+) -> Any:
+    issues = list(_boundary_issues(mesh, boundary))
+    issues.extend(_patch_zone_adjacency_issues(mesh, patches, zones))
+    meshes = (mesh,) if boundary is None else (mesh, boundary.mesh)
+    bindings = {
+        entities.entity_set_id: (owner, entities)
+        for owner in meshes
+        for entities in owner.topology.entity_sets
+    }
+    _append_organization_scope_issues(
+        issues, meshes, bindings, (*patches, *zones, *labels, *attributes)
+    )
+    _append_geometry_association_issues(issues, mesh, associations, bindings)
     return tuple(dict.fromkeys(issues))
 
 
@@ -1309,6 +1368,269 @@ def _validated_layer_wall_association_ids(
     return covered
 
 
+def _admit_partial_face_token(
+    mesh: CellMesh,
+    geometry: CellGeometrySpec,
+    validated: tuple[ValidatedSourceFidelityWitness, ...],
+    issues: list[str],
+    witness_id: str,
+    group: list[GeometryAssociation],
+    association_source: Any,
+    certification_inputs: MeshCertificationInputs | None,
+    selected_wall_query: MeshingDomainBoundarySource | None,
+    /,
+) -> tuple[ValidatedSourceFidelityWitness, bool] | None:
+    """Select the unique actual witness and its source/target association kind."""
+    matches = [
+        token
+        for token in validated
+        if type(token) is ValidatedSourceFidelityWitness
+        and token.binds(mesh, geometry, token.source)
+        and isinstance(
+            token.witness,
+            (SourceBoundaryChartWitness, SourceBoundaryFaceImageWitness),
+        )
+        and token.witness.witness_id == witness_id
+    ]
+    matches = [
+        token
+        for index, token in enumerate(matches)
+        if not any(
+            prior.source is token.source and prior.witness is token.witness
+            for prior in matches[:index]
+        )
+    ]
+    if len(matches) != 1:
+        _record_source_witness_issue(
+            issues,
+            "face_token",
+            group,
+            witness_id,
+            f"ValueError: expected one bound token, found {len(matches)}",
+        )
+        return None
+    token = matches[0]
+    from .providers._native_sources import (
+        NativeLayerCoreSource,
+        NativeStructuredSource,
+        NativeSweepSource,
+    )
+
+    authored_wall: GeometryAssociation | None = None
+    if type(association_source) is NativeLayerCoreSource:
+        authored_layer_source = (
+            association_source
+            if association_source.reference_source is None
+            else association_source.reference_source
+        )
+        authored = authored_layer_source
+        authored_wall = authored_layer_source.layers.wall_association
+    elif type(association_source) in (NativeStructuredSource, NativeSweepSource):
+        authored = association_source
+        if (
+            not isinstance(token.witness, SourceBoundaryChartWitness)
+            or token.source is not association_source.fidelity_source
+            or certification_inputs is None
+            or certification_inputs.mesh is not mesh
+            or certification_inputs.geometry is not geometry
+            or certification_inputs.feature_source is not association_source
+            or certification_inputs.domain is not association_source.domain
+        ):
+            _record_source_witness_issue(
+                issues,
+                "face_binding",
+                group,
+                witness_id,
+                "ValueError: source, query, domain or current operands do not match",
+            )
+            return None
+    else:
+        _record_source_witness_issue(
+            issues,
+            "face_source",
+            group,
+            witness_id,
+            f"TypeError: unsupported source type {type(association_source).__name__}",
+        )
+        return None
+    from ..geometry._domain_boundary import MeshingDomainBoundarySource
+    from ..geometry._mapped_reference_boundary import MappedReferenceBoundarySource
+    from ..geometry._mesh_certificates import _same_tree_content
+
+    # Wall faces carry the authored wall association's own kind: BRep for a
+    # BRep wall, surface for a non-BRep surface-domain wall.
+    wall_kind = (
+        authored_wall.association_kind
+        if authored_wall is not None
+        and authored_wall.association_kind
+        in (GeometryAssociationKind.BREP, GeometryAssociationKind.SURFACE)
+        else None
+    )
+    is_wall = (
+        wall_kind is not None
+        and isinstance(selected_wall_query, MeshingDomainBoundarySource)
+        and isinstance(token.source, MeshingDomainBoundarySource)
+        and isinstance(token.witness, SourceBoundaryChartWitness)
+        and token.witness.source_query_id == selected_wall_query.source_scope_id
+        and token.source.source_scope_id == selected_wall_query.source_scope_id
+        and _same_tree_content(token.source, selected_wall_query)
+        and bool(group)
+        and all(item.association_kind is wall_kind for item in group)
+    )
+
+    expected_kind = (
+        wall_kind
+        if is_wall and wall_kind is not None
+        else GeometryAssociationKind.MAPPED_REFERENCE
+        if type(association_source) is NativeSweepSource
+        and isinstance(token.source, MappedReferenceBoundarySource)
+        else GeometryAssociationKind.PIECEWISE_LINEAR
+    )
+    if any(
+        association.association_kind is not expected_kind
+        or association.target_entity_set_id != mesh.entity_set(2).entity_set_id
+        or (association.source_id, association.source_revision)
+        != (authored.source_id, authored.source_revision)
+        for association in group
+    ):
+        _record_source_witness_issue(
+            issues,
+            "face_kind",
+            group,
+            witness_id,
+            f"ValueError: expected {expected_kind.value} association bound to the source and target",
+        )
+        return None
+    return token, is_wall
+
+
+def _require_partial_face_authoritative_replay(
+    mesh: CellMesh,
+    geometry: CellGeometrySpec,
+    associations: tuple[GeometryAssociation, ...],
+    group: list[GeometryAssociation],
+    association_source: Any,
+    token: ValidatedSourceFidelityWitness,
+    witness: SourceBoundaryChartWitness | SourceBoundaryFaceImageWitness,
+    is_wall: bool,
+    certification_inputs: MeshCertificationInputs | None,
+    layer_core_root_geometry: LayerCoreRootGeometry | None,
+    computed_root: ComputedLayerCoreRoot | None,
+    computed_replay: _ComputedLayerAssociationReplay | None,
+    wall_association_ids: set[str],
+    /,
+) -> None:
+    """Replay authored wall, exact image, or chart-facet support against its owner."""
+    from .providers._native_sources import NativeStructuredSource, NativeSweepSource
+
+    if is_wall:
+        if not isinstance(witness, SourceBoundaryChartWitness):
+            raise TypeError("Authored wall replay requires its exact chart witness.")
+        checked_wall = _validated_layer_wall_association_ids(
+            mesh,
+            geometry,
+            associations,
+            association_source,
+            witness,
+            certification_inputs,
+            layer_core_root_geometry,
+            computed_root,
+            computed_replay,
+        )
+        if any(item.association_id not in checked_wall for item in group):
+            raise ValueError(
+                "Wall source face table differs from the independently replayed wall."
+            )
+        wall_association_ids.update(checked_wall)
+    elif isinstance(witness, SourceBoundaryFaceImageWitness):
+        from ._certification_inputs import MeshCertificationInputs
+        from ._layer_core_boundary_replay import (
+            _validate_partial_image_association_rows,
+        )
+
+        if (
+            type(certification_inputs) is not MeshCertificationInputs
+            or certification_inputs.mesh is not mesh
+            or certification_inputs.geometry is not geometry
+            or certification_inputs.feature_source is not association_source
+            or certification_inputs.layer_core_root_geometry
+            is not layer_core_root_geometry
+            or certification_inputs.domain is None
+            or certification_inputs.cell_regions is None
+        ):
+            raise ValueError("Image support requires its current material assignments.")
+        _validate_partial_image_association_rows(
+            mesh,
+            geometry,
+            token,
+            associations,
+            association_source,
+            layer_core_root_geometry,
+            certification_inputs,
+            computed_root=computed_root,
+            computed_replay=computed_replay,
+        )
+    elif any(
+        role is GeometrySourceEntityRole.FACET
+        for association in group
+        for role in association.source_roles
+    ):
+        if type(association_source) in (
+            NativeStructuredSource,
+            NativeSweepSource,
+        ):
+            from ._layer_core_association_transfer import _semantic_rows
+            from .providers._native_structured import _source_face_associations
+
+            expected_associations = _source_face_associations(
+                association_source, mesh, witness
+            )
+            if _semantic_rows(mesh, tuple(group)) != _semantic_rows(
+                mesh, expected_associations
+            ):
+                raise ValueError(
+                    "Sweep source face support, sides or orientation changed."
+                )
+        else:
+            from ._layer_core_boundary_replay import (
+                validate_partial_association_rows,
+            )
+
+            validate_partial_association_rows(
+                mesh, geometry, token, associations, association_source
+            )
+
+
+def _observed_partial_face_pieces(
+    group: list[GeometryAssociation],
+    expected: dict[tuple[int, str, tuple[str, ...]], Any],
+    /,
+) -> tuple[dict[int, set[tuple[int, str, tuple[str, ...]]]], bool]:
+    """Match each facet piece to its exact witness and detect duplicate occurrence keys."""
+    observed: dict[int, set[tuple[int, str, tuple[str, ...]]]] = {}
+    duplicate = False
+    for association in group:
+        for identifier, source, path, pieces, role in zip(
+            association.target_global_ids,
+            association.source_entity_ids,
+            association.source_occurrence_paths,
+            association.target_reference_pieces,
+            association.source_roles,
+            strict=True,
+        ):
+            if role is not GeometrySourceEntityRole.FACET:
+                continue
+            face = int(identifier)
+            key = (face, source, tuple(path))
+            if expected.get(key) != pieces:
+                raise ValueError("Association changes its validated chart pieces.")
+            keys = observed.setdefault(face, set())
+            if key in keys:
+                duplicate = True
+            keys.add(key)
+    return observed, duplicate
+
+
 def _validated_partial_face_coverage(
     mesh: CellMesh,
     geometry: CellGeometrySpec,
@@ -1375,126 +1697,20 @@ def _validated_partial_face_coverage(
                 wall_authority.layers, wall_authority.source_wall_charts
             )
     for witness_id, group in tables.items():
-        matches = [
-            token
-            for token in validated
-            if type(token) is ValidatedSourceFidelityWitness
-            and token.binds(mesh, geometry, token.source)
-            and isinstance(
-                token.witness,
-                (SourceBoundaryChartWitness, SourceBoundaryFaceImageWitness),
-            )
-            and token.witness.witness_id == witness_id
-        ]
-        matches = [
-            token
-            for index, token in enumerate(matches)
-            if not any(
-                prior.source is token.source and prior.witness is token.witness
-                for prior in matches[:index]
-            )
-        ]
-        if len(matches) != 1:
-            _record_source_witness_issue(
-                issues,
-                "face_token",
-                group,
-                witness_id,
-                f"ValueError: expected one bound token, found {len(matches)}",
-            )
+        admitted = _admit_partial_face_token(
+            mesh,
+            geometry,
+            validated,
+            issues,
+            witness_id,
+            group,
+            association_source,
+            certification_inputs,
+            selected_wall_query,
+        )
+        if admitted is None:
             continue
-        token = matches[0]
-        from .providers._native_sources import (
-            NativeLayerCoreSource,
-            NativeStructuredSource,
-            NativeSweepSource,
-        )
-
-        authored_wall: GeometryAssociation | None = None
-        if type(association_source) is NativeLayerCoreSource:
-            authored_layer_source = (
-                association_source
-                if association_source.reference_source is None
-                else association_source.reference_source
-            )
-            authored = authored_layer_source
-            authored_wall = authored_layer_source.layers.wall_association
-        elif type(association_source) in (NativeStructuredSource, NativeSweepSource):
-            authored = association_source
-            if (
-                not isinstance(token.witness, SourceBoundaryChartWitness)
-                or token.source is not association_source.fidelity_source
-                or certification_inputs is None
-                or certification_inputs.mesh is not mesh
-                or certification_inputs.geometry is not geometry
-                or certification_inputs.feature_source is not association_source
-                or certification_inputs.domain is not association_source.domain
-            ):
-                _record_source_witness_issue(
-                    issues,
-                    "face_binding",
-                    group,
-                    witness_id,
-                    "ValueError: source, query, domain or current operands do not match",
-                )
-                continue
-        else:
-            _record_source_witness_issue(
-                issues,
-                "face_source",
-                group,
-                witness_id,
-                f"TypeError: unsupported source type {type(association_source).__name__}",
-            )
-            continue
-        from ..geometry._domain_boundary import MeshingDomainBoundarySource
-        from ..geometry._mapped_reference_boundary import MappedReferenceBoundarySource
-        from ..geometry._mesh_certificates import _same_tree_content
-
-        # Wall faces carry the authored wall association's own kind: BRep for a
-        # BRep wall, surface for a non-BRep surface-domain wall.
-        wall_kind = (
-            authored_wall.association_kind
-            if authored_wall is not None
-            and authored_wall.association_kind
-            in (GeometryAssociationKind.BREP, GeometryAssociationKind.SURFACE)
-            else None
-        )
-        is_wall = (
-            wall_kind is not None
-            and isinstance(selected_wall_query, MeshingDomainBoundarySource)
-            and isinstance(token.source, MeshingDomainBoundarySource)
-            and isinstance(token.witness, SourceBoundaryChartWitness)
-            and token.witness.source_query_id == selected_wall_query.source_scope_id
-            and token.source.source_scope_id == selected_wall_query.source_scope_id
-            and _same_tree_content(token.source, selected_wall_query)
-            and bool(group)
-            and all(item.association_kind is wall_kind for item in group)
-        )
-
-        expected_kind = (
-            wall_kind
-            if is_wall and wall_kind is not None
-            else GeometryAssociationKind.MAPPED_REFERENCE
-            if type(association_source) is NativeSweepSource
-            and isinstance(token.source, MappedReferenceBoundarySource)
-            else GeometryAssociationKind.PIECEWISE_LINEAR
-        )
-        if any(
-            association.association_kind is not expected_kind
-            or association.target_entity_set_id != mesh.entity_set(2).entity_set_id
-            or (association.source_id, association.source_revision)
-            != (authored.source_id, authored.source_revision)
-            for association in group
-        ):
-            _record_source_witness_issue(
-                issues,
-                "face_kind",
-                group,
-                witness_id,
-                f"ValueError: expected {expected_kind.value} association bound to the source and target",
-            )
-            continue
+        token, is_wall = admitted
         witness = token.witness
         if isinstance(witness, SourceBoundaryChartWitness):
             expected = source_boundary_association_piece_rows(witness)
@@ -1505,110 +1721,23 @@ def _validated_partial_face_coverage(
         expected_by_face: dict[int, set[tuple[int, str, tuple[str, ...]]]] = {}
         for key in expected:
             expected_by_face.setdefault(key[0], set()).add(key)
-        observed: dict[int, set[tuple[int, str, tuple[str, ...]]]] = {}
-        duplicate = False
         try:
-            if is_wall:
-                if not isinstance(witness, SourceBoundaryChartWitness):
-                    raise TypeError(
-                        "Authored wall replay requires its exact chart witness."
-                    )
-                checked_wall = _validated_layer_wall_association_ids(
-                    mesh,
-                    geometry,
-                    associations,
-                    association_source,
-                    witness,
-                    certification_inputs,
-                    layer_core_root_geometry,
-                    computed_root,
-                    computed_replay,
-                )
-                if any(item.association_id not in checked_wall for item in group):
-                    raise ValueError(
-                        "Wall source face table differs from the independently replayed wall."
-                    )
-                wall_association_ids.update(checked_wall)
-            elif isinstance(witness, SourceBoundaryFaceImageWitness):
-                from ._certification_inputs import MeshCertificationInputs
-                from ._layer_core_boundary_replay import (
-                    _validate_partial_image_association_rows,
-                )
-
-                if (
-                    type(certification_inputs) is not MeshCertificationInputs
-                    or certification_inputs.mesh is not mesh
-                    or certification_inputs.geometry is not geometry
-                    or certification_inputs.feature_source is not association_source
-                    or certification_inputs.layer_core_root_geometry
-                    is not layer_core_root_geometry
-                    or certification_inputs.domain is None
-                    or certification_inputs.cell_regions is None
-                ):
-                    raise ValueError(
-                        "Image support requires its current material assignments."
-                    )
-                _validate_partial_image_association_rows(
-                    mesh,
-                    geometry,
-                    token,
-                    associations,
-                    association_source,
-                    layer_core_root_geometry,
-                    certification_inputs,
-                    computed_root=computed_root,
-                    computed_replay=computed_replay,
-                )
-            elif any(
-                role is GeometrySourceEntityRole.FACET
-                for association in group
-                for role in association.source_roles
-            ):
-                if type(association_source) in (
-                    NativeStructuredSource,
-                    NativeSweepSource,
-                ):
-                    from ._layer_core_association_transfer import _semantic_rows
-                    from .providers._native_structured import _source_face_associations
-
-                    expected_associations = _source_face_associations(
-                        association_source, mesh, witness
-                    )
-                    if _semantic_rows(mesh, tuple(group)) != _semantic_rows(
-                        mesh, expected_associations
-                    ):
-                        raise ValueError(
-                            "Sweep source face support, sides or orientation changed."
-                        )
-                else:
-                    from ._layer_core_boundary_replay import (
-                        validate_partial_association_rows,
-                    )
-
-                    validate_partial_association_rows(
-                        mesh, geometry, token, associations, association_source
-                    )
-            for association in group:
-                for identifier, source, path, pieces, role in zip(
-                    association.target_global_ids,
-                    association.source_entity_ids,
-                    association.source_occurrence_paths,
-                    association.target_reference_pieces,
-                    association.source_roles,
-                    strict=True,
-                ):
-                    if role is not GeometrySourceEntityRole.FACET:
-                        continue
-                    face = int(identifier)
-                    key = (face, source, tuple(path))
-                    if expected.get(key) != pieces:
-                        raise ValueError(
-                            "Association changes its validated chart pieces."
-                        )
-                    keys = observed.setdefault(face, set())
-                    if key in keys:
-                        duplicate = True
-                    keys.add(key)
+            _require_partial_face_authoritative_replay(
+                mesh,
+                geometry,
+                associations,
+                group,
+                association_source,
+                token,
+                witness,
+                is_wall,
+                certification_inputs,
+                layer_core_root_geometry,
+                computed_root,
+                computed_replay,
+                wall_association_ids,
+            )
+            observed, duplicate = _observed_partial_face_pieces(group, expected)
         except (TypeError, ValueError) as error:
             _record_source_witness_issue(
                 issues,
@@ -2164,91 +2293,109 @@ def _topology_findings(
     return findings, tuple(dict.fromkeys(unresolved))
 
 
-def audit_cell_mesh(
+def _append_audit_source_overlay_issues(
+    issues: list[str],
     mesh: CellMesh,
     geometry: CellGeometrySpec,
-    quality: CellQualityEvaluation | None = None,
+    associations: tuple[GeometryAssociation, ...],
+    validated_fidelity: tuple[ValidatedSourceFidelityWitness, ...],
+    association_source: NativeLayerCoreSource,
+    layer_core_root_geometry: LayerCoreRootGeometry | None,
+    computed_root: ComputedLayerCoreRoot | None,
+    computed_replay: _ComputedLayerAssociationReplay | None,
+    image_preparations: list[_LayerImageSupportPreparation],
     /,
-    *,
-    policy: CellMeshAuditPolicy | None = None,
-    boundary: SurfaceModel | None = None,
-    patches: tuple[MeshPatch, ...] = (),
-    associations: tuple[GeometryAssociation, ...] = (),
-    attributes: tuple[MeshAttribute, ...] = (),
-    zones: tuple[MeshZone, ...] = (),
-    labels: tuple[MeshLabel, ...] = (),
-    validity: CellValidityCertificate | None = None,
-    global_embedding: GlobalEmbeddingCertificate | None = None,
-    manifold_scope: CellMeshManifoldScope | None = None,
-    validated_fidelity: tuple[ValidatedSourceFidelityWitness, ...] = (),
-    association_source: Any = None,
-    layer_core_root_geometry: LayerCoreRootGeometry | None = None,
-    certification_inputs: MeshCertificationInputs | None = None,
-    computed_root: ComputedLayerCoreRoot | None = None,
-    tetrahedral_degree: bool = False,
-) -> CellMeshAuditReport:
-    """Audit bindings, welded topology, sampled quality, and certified validity.
+) -> None:
+    """Use the preferred chart token to independently verify edge/face overlays."""
+    from ._layer_core_boundary_replay import _validate_source_edge_face_overlays
 
-    Geometric validity of every mapped cell (including high-order geometry) is
-    decided by the Bernstein validity certificate; sampled corner quality only
-    feeds the quality thresholds. When ``quality`` is omitted it is evaluated
-    once here; a supplied evaluation is verified against the mesh. Association
-    residuals are structurally validated by GeometryAssociation; source-specific
-    residual tolerances remain the generating provider's responsibility. A supplied
-    global embedding proof is reused for periodic quotient self-intersection and
-    must bind the exact same geometry and periodic topology. A ``manifold_scope``
-    restricts the vertex and edge star checks of a resident patch to the declared
-    vertex stars; the report records it.
-    ``tetrahedral_degree`` is the certifying route's selection of the native
-    tetrahedral degree theorem (``phx_mc_verify_tetrahedra``) as the authority
-    for the topology checks and quality thresholds it implies; it requires
-    ``global_embedding``. When that certificate decided the theorem certified,
-    the implied topology checks are taken from it unless vertices weld
-    (``audit_welded_topology``), and so are zero measure and mean-ratio
-    thresholds with an aspect threshold of at least 2^294; anything else is
-    evaluated here. The report records the selection.
-    Partial layer/core source associations additionally require the current
-    validated fidelity witness and original ``association_source``; exact
-    occurrence, side, orientation and target support are independently replayed.
-    Physical face-image support additionally requires the actual
-    ``certification_inputs`` and root owner so incident cell materials and
-    exact source-side orientation are checked independently of the claims.
-    Partial intervals contribute whole-edge coverage only when they form an exact
-    partition. Other partial-source authorities are not inferred from identifiers.
-    """
-
-    if not isinstance(mesh, CellMesh):
-        raise TypeError("mesh must be CellMesh.")
-    if not isinstance(geometry, CellGeometrySpec):
-        raise TypeError("geometry must be CellGeometrySpec.")
-    if type(tetrahedral_degree) is not bool:
-        raise TypeError("tetrahedral_degree must be a bool.")
-    if tetrahedral_degree and global_embedding is None:
-        raise ValueError(
-            "The tetrahedral degree theorem is taken from a global embedding certificate."
+    chart_tokens = [
+        token
+        for token in validated_fidelity
+        if type(token) is ValidatedSourceFidelityWitness
+        and token.binds(mesh, geometry, token.source)
+        and (
+            isinstance(token.witness, SourceBoundaryFaceImageWitness)
+            or (
+                isinstance(token.witness, SourceBoundaryChartWitness)
+                and token.witness.chart_dimension == 2
+            )
         )
-    audit_policy = CellMeshAuditPolicy() if policy is None else policy
-    if not isinstance(audit_policy, CellMeshAuditPolicy):
-        raise TypeError("policy must be CellMeshAuditPolicy or None.")
-    if manifold_scope is not None and (
-        not isinstance(manifold_scope, CellMeshManifoldScope)
-        or audit_policy.nonmanifold == CellMeshAuditDisposition.SKIP
-    ):
-        raise ValueError(
-            "manifold_scope must be CellMeshManifoldScope of an evaluated manifold check."
+        and (token.witness.source_id, token.witness.source_revision)
+        == (association_source.source_id, association_source.source_revision)
+    ]
+    if chart_tokens:
+        token = next(
+            (
+                value
+                for value in chart_tokens
+                if value.source is association_source.fidelity_source
+            ),
+            chart_tokens[0],
         )
-    quality_evaluation, quality_bound = _quality_binding(mesh, quality)
-    quality_scope, geometry_issues = _geometry_binding(mesh, geometry)
-    validate_mesh_zones(tuple(zones))
-    validate_mesh_labels(tuple(labels))
-    if not all(isinstance(value, MeshPatch) for value in patches):
-        raise TypeError("patches must contain MeshPatch values.")
-    if not all(isinstance(value, GeometryAssociation) for value in associations):
-        raise TypeError("associations must contain GeometryAssociation values.")
-    if not all(isinstance(value, MeshAttribute) for value in attributes):
-        raise TypeError("attributes must contain MeshAttribute values.")
+        if any(block.cell_kind == "polyhedron" for block in mesh.blocks):
+            # Overlay replay resolves core edges through reference-cell
+            # charts, which polyhedral cores lack; their constructions emit
+            # no source-edge face overlay, so any such row is unproved.
+            authored = (
+                association_source
+                if association_source.reference_source is None
+                else association_source.reference_source
+            )
+            face_set = mesh.entity_set(2).entity_set_id
+            overlays = tuple(
+                value
+                for value in associations
+                if value.target_entity_set_id == face_set
+                and (value.source_id, value.source_revision)
+                == (authored.source_id, authored.source_revision)
+                and GeometrySourceEntityRole.EDGE in value.source_roles
+            )
+            if overlays:
+                _record_source_witness_issue(
+                    issues,
+                    "edge_face_overlay",
+                    overlays,
+                    token.witness.witness_id,
+                    "ValueError: A polyhedral core admits no source-edge face overlay.",
+                )
+        else:
+            try:
+                _validate_source_edge_face_overlays(
+                    mesh,
+                    geometry,
+                    token,
+                    associations,
+                    association_source,
+                    validated_fidelity,
+                    layer_core_root_geometry,
+                    computed_root=computed_root,
+                    computed_replay=computed_replay,
+                    image_preparations=image_preparations,
+                )
+            except (TypeError, ValueError) as error:
+                _record_source_witness_issue(
+                    issues,
+                    "edge_face_overlay",
+                    associations,
+                    token.witness.witness_id,
+                    f"{type(error).__name__}: {error}",
+                )
 
-    issues = list(geometry_issues)
+
+def _replay_audit_layer_support(
+    issues: list[str],
+    mesh: CellMesh,
+    geometry: CellGeometrySpec,
+    associations: tuple[GeometryAssociation, ...],
+    validated_fidelity: tuple[ValidatedSourceFidelityWitness, ...],
+    association_source: Any,
+    layer_core_root_geometry: LayerCoreRootGeometry | None,
+    certification_inputs: MeshCertificationInputs | None,
+    computed_root: ComputedLayerCoreRoot | None,
+    /,
+) -> dict[str, set[int]]:
+    """Replay exact curve closures, layer roots and partial boundary support in order."""
     issues.extend(
         curve_vertex_closure_issues(mesh, geometry, associations, validated_fidelity)
     )
@@ -2340,80 +2487,18 @@ def audit_cell_mesh(
             except (TypeError, ValueError):
                 issues.append("association_cap_source_coverage")
     if type(association_source) is NativeLayerCoreSource:
-        from ._layer_core_boundary_replay import _validate_source_edge_face_overlays
-
-        chart_tokens = [
-            token
-            for token in validated_fidelity
-            if type(token) is ValidatedSourceFidelityWitness
-            and token.binds(mesh, geometry, token.source)
-            and (
-                isinstance(token.witness, SourceBoundaryFaceImageWitness)
-                or (
-                    isinstance(token.witness, SourceBoundaryChartWitness)
-                    and token.witness.chart_dimension == 2
-                )
-            )
-            and (token.witness.source_id, token.witness.source_revision)
-            == (association_source.source_id, association_source.source_revision)
-        ]
-        if chart_tokens:
-            token = next(
-                (
-                    value
-                    for value in chart_tokens
-                    if value.source is association_source.fidelity_source
-                ),
-                chart_tokens[0],
-            )
-            if any(block.cell_kind == "polyhedron" for block in mesh.blocks):
-                # Overlay replay resolves core edges through reference-cell
-                # charts, which polyhedral cores lack; their constructions emit
-                # no source-edge face overlay, so any such row is unproved.
-                authored = (
-                    association_source
-                    if association_source.reference_source is None
-                    else association_source.reference_source
-                )
-                face_set = mesh.entity_set(2).entity_set_id
-                overlays = tuple(
-                    value
-                    for value in associations
-                    if value.target_entity_set_id == face_set
-                    and (value.source_id, value.source_revision)
-                    == (authored.source_id, authored.source_revision)
-                    and GeometrySourceEntityRole.EDGE in value.source_roles
-                )
-                if overlays:
-                    _record_source_witness_issue(
-                        issues,
-                        "edge_face_overlay",
-                        overlays,
-                        token.witness.witness_id,
-                        "ValueError: A polyhedral core admits no source-edge face overlay.",
-                    )
-            else:
-                try:
-                    _validate_source_edge_face_overlays(
-                        mesh,
-                        geometry,
-                        token,
-                        associations,
-                        association_source,
-                        validated_fidelity,
-                        layer_core_root_geometry,
-                        computed_root=computed_root,
-                        computed_replay=computed_replay,
-                        image_preparations=image_preparations,
-                    )
-                except (TypeError, ValueError) as error:
-                    _record_source_witness_issue(
-                        issues,
-                        "edge_face_overlay",
-                        associations,
-                        token.witness.witness_id,
-                        f"{type(error).__name__}: {error}",
-                    )
+        _append_audit_source_overlay_issues(
+            issues,
+            mesh,
+            geometry,
+            associations,
+            validated_fidelity,
+            association_source,
+            layer_core_root_geometry,
+            computed_root,
+            computed_replay,
+            image_preparations,
+        )
     support_coverage, face_issues, wall_association_ids = (
         _validated_partial_face_coverage(
             mesh,
@@ -2444,20 +2529,32 @@ def audit_cell_mesh(
     issues.extend(edge_issues)
     for entity_set_id, identifiers in edge_coverage.items():
         support_coverage.setdefault(entity_set_id, set()).update(identifiers)
-    issues.extend(
-        _mesh_evidence_issues(
-            mesh,
-            boundary,
-            patches,
-            zones,
-            labels,
-            attributes,
-            associations,
-        )
-    )
-    if not quality_bound:
-        issues.append("quality_binding")
-    entries = _connectivity_entries(mesh)
+    return support_coverage
+
+
+def _audit_certified_topology_and_quality(
+    issues: list[str],
+    mesh: CellMesh,
+    geometry: CellGeometrySpec,
+    audit_policy: CellMeshAuditPolicy,
+    quality_scope: str,
+    quality_evaluation: CellQualityEvaluation,
+    validity: CellValidityCertificate | None,
+    global_embedding: GlobalEmbeddingCertificate | None,
+    manifold_scope: CellMeshManifoldScope | None,
+    tetrahedral_degree: bool,
+    /,
+) -> tuple[
+    CellValidityCertificate,
+    CellQualityReport,
+    list[str],
+    list[str],
+    tuple[str, ...],
+    tuple[str, ...],
+    tuple[tuple[str, int], ...],
+    int,
+]:
+    """Check bound geometry, welded topology and quality against the same policy."""
     unused, unused_nodes = _unused_counts(mesh, geometry)
     validity_ = (
         certify_cell_geometry_validity(
@@ -2535,6 +2632,149 @@ def audit_cell_mesh(
         degree_certified=degree_certified,
     )
     issues.extend(quality_report.failed_gates)
+    return (
+        validity_,
+        quality_report,
+        recorded,
+        unresolved,
+        evaluated_checks,
+        skipped_checks,
+        check_counts,
+        unused,
+    )
+
+
+def audit_cell_mesh(
+    mesh: CellMesh,
+    geometry: CellGeometrySpec,
+    quality: CellQualityEvaluation | None = None,
+    /,
+    *,
+    policy: CellMeshAuditPolicy | None = None,
+    boundary: SurfaceModel | None = None,
+    patches: tuple[MeshPatch, ...] = (),
+    associations: tuple[GeometryAssociation, ...] = (),
+    attributes: tuple[MeshAttribute, ...] = (),
+    zones: tuple[MeshZone, ...] = (),
+    labels: tuple[MeshLabel, ...] = (),
+    validity: CellValidityCertificate | None = None,
+    global_embedding: GlobalEmbeddingCertificate | None = None,
+    manifold_scope: CellMeshManifoldScope | None = None,
+    validated_fidelity: tuple[ValidatedSourceFidelityWitness, ...] = (),
+    association_source: Any = None,
+    layer_core_root_geometry: LayerCoreRootGeometry | None = None,
+    certification_inputs: MeshCertificationInputs | None = None,
+    computed_root: ComputedLayerCoreRoot | None = None,
+    tetrahedral_degree: bool = False,
+) -> CellMeshAuditReport:
+    """Audit bindings, welded topology, sampled quality, and certified validity.
+
+    Geometric validity of every mapped cell (including high-order geometry) is
+    decided by the Bernstein validity certificate; sampled corner quality only
+    feeds the quality thresholds. When ``quality`` is omitted it is evaluated
+    once here; a supplied evaluation is verified against the mesh. Association
+    residuals are structurally validated by GeometryAssociation; source-specific
+    residual tolerances remain the generating provider's responsibility. A supplied
+    global embedding proof is reused for periodic quotient self-intersection and
+    must bind the exact same geometry and periodic topology. A ``manifold_scope``
+    restricts the vertex and edge star checks of a resident patch to the declared
+    vertex stars; the report records it.
+    ``tetrahedral_degree`` is the certifying route's selection of the native
+    tetrahedral degree theorem (``phx_mc_verify_tetrahedra``) as the authority
+    for the topology checks and quality thresholds it implies; it requires
+    ``global_embedding``. When that certificate decided the theorem certified,
+    the implied topology checks are taken from it unless vertices weld
+    (``audit_welded_topology``), and so are zero measure and mean-ratio
+    thresholds with an aspect threshold of at least 2^294; anything else is
+    evaluated here. The report records the selection.
+    Partial layer/core source associations additionally require the current
+    validated fidelity witness and original ``association_source``; exact
+    occurrence, side, orientation and target support are independently replayed.
+    Physical face-image support additionally requires the actual
+    ``certification_inputs`` and root owner so incident cell materials and
+    exact source-side orientation are checked independently of the claims.
+    Partial intervals contribute whole-edge coverage only when they form an exact
+    partition. Other partial-source authorities are not inferred from identifiers.
+    """
+
+    if not isinstance(mesh, CellMesh):
+        raise TypeError("mesh must be CellMesh.")
+    if not isinstance(geometry, CellGeometrySpec):
+        raise TypeError("geometry must be CellGeometrySpec.")
+    if type(tetrahedral_degree) is not bool:
+        raise TypeError("tetrahedral_degree must be a bool.")
+    if tetrahedral_degree and global_embedding is None:
+        raise ValueError(
+            "The tetrahedral degree theorem is taken from a global embedding certificate."
+        )
+    audit_policy = CellMeshAuditPolicy() if policy is None else policy
+    if not isinstance(audit_policy, CellMeshAuditPolicy):
+        raise TypeError("policy must be CellMeshAuditPolicy or None.")
+    if manifold_scope is not None and (
+        not isinstance(manifold_scope, CellMeshManifoldScope)
+        or audit_policy.nonmanifold == CellMeshAuditDisposition.SKIP
+    ):
+        raise ValueError(
+            "manifold_scope must be CellMeshManifoldScope of an evaluated manifold check."
+        )
+    quality_evaluation, quality_bound = _quality_binding(mesh, quality)
+    quality_scope, geometry_issues = _geometry_binding(mesh, geometry)
+    validate_mesh_zones(tuple(zones))
+    validate_mesh_labels(tuple(labels))
+    if not all(isinstance(value, MeshPatch) for value in patches):
+        raise TypeError("patches must contain MeshPatch values.")
+    if not all(isinstance(value, GeometryAssociation) for value in associations):
+        raise TypeError("associations must contain GeometryAssociation values.")
+    if not all(isinstance(value, MeshAttribute) for value in attributes):
+        raise TypeError("attributes must contain MeshAttribute values.")
+
+    issues = list(geometry_issues)
+    support_coverage = _replay_audit_layer_support(
+        issues,
+        mesh,
+        geometry,
+        associations,
+        validated_fidelity,
+        association_source,
+        layer_core_root_geometry,
+        certification_inputs,
+        computed_root,
+    )
+    issues.extend(
+        _mesh_evidence_issues(
+            mesh,
+            boundary,
+            patches,
+            zones,
+            labels,
+            attributes,
+            associations,
+        )
+    )
+    if not quality_bound:
+        issues.append("quality_binding")
+    entries = _connectivity_entries(mesh)
+    (
+        validity_,
+        quality_report,
+        recorded,
+        unresolved,
+        evaluated_checks,
+        skipped_checks,
+        check_counts,
+        unused,
+    ) = _audit_certified_topology_and_quality(
+        issues,
+        mesh,
+        geometry,
+        audit_policy,
+        quality_scope,
+        quality_evaluation,
+        validity,
+        global_embedding,
+        manifold_scope,
+        tetrahedral_degree,
+    )
     if audit_policy.require_complete_association and not _complete_association_coverage(
         mesh, boundary, patches, associations, support_coverage
     ):

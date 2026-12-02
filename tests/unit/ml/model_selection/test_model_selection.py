@@ -254,7 +254,9 @@ def _split(batch: Any, pairs: Any, *, sample_indices: Any = None) -> Any:
     )
 
 
-def test_model_selection_scenario_1() -> None:
+def test_cross_validation_refits_on_training_only_and_aggregates_structured_scores() -> (
+    None
+):
     batch = _batch(jnp.arange(9.0))
     splits = KFoldPlan(3, shuffle=False).split(batch, key=jr.key(1))
     result = cross_validate(
@@ -294,6 +296,9 @@ def test_model_selection_scenario_1() -> None:
             == evaluation.fold.fold_id
         )
     assert bool(result.valid)
+
+
+def test_cross_validation_dispatches_explicit_classifier_responses() -> None:
     batch = MLBatch(
         jnp.asarray([[-2.0], [-1.0], [1.0], [2.0]]),
         jnp.asarray([0, 0, 1, 1], dtype=jnp.int32),
@@ -336,6 +341,9 @@ def test_model_selection_scenario_1() -> None:
     assert jnp.allclose(accuracy.aggregate_score.value, 1.0)
     assert all(fold.predictions.ndim == 2 for fold in probability.folds)
     assert all(fold.predictions.ndim == 1 for fold in decision.folds)
+
+
+def test_cross_validation_rejects_implicit_scorers_and_learned_recipe_state() -> None:
     batch = _batch(jnp.linspace(-1.0, 1.0, 6))
     splits = KFoldPlan(2, shuffle=False).split(batch, key=jr.key(34))
     with pytest.raises(TypeError, match="FunctionScorer"):
@@ -369,6 +377,9 @@ def test_model_selection_scenario_1() -> None:
             _structured_scorer,
             key=jr.key(37),
         )
+
+
+def test_grid_random_and_successive_halving_are_deterministic_and_exact() -> None:
     batch = _batch(jnp.zeros(12))
     splits = KFoldPlan(4, shuffle=True).split(batch, key=jr.key(3))
     parameters = {"offset": (-2.0, 0.0, 2.0)}
@@ -406,6 +417,9 @@ def test_model_selection_scenario_1() -> None:
         halving.derivative_contract.level(DerivativeSurface.FIT_HYPERPARAMETERS)
         is GradientLevel.NONE
     )
+
+
+def test_nested_search_never_exposes_outer_holdouts_to_inner_fits() -> None:
     batch = _batch(jnp.zeros(12))
     nested_plan = NestedSplitPlan(KFoldPlan(3, shuffle=True), KFoldPlan(2, shuffle=True))
     result = nested_cross_validate(

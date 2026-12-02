@@ -25,7 +25,7 @@ def _signed_coordinates(
     )
 
 
-def test_signed_spectral_coordinates_scenario_1() -> None:
+def test_signed_projection_round_trip_and_isometry_respect_the_involution() -> None:
     coordinates = _signed_coordinates()
     state = jnp.asarray(
         (1.0 + 2.0j, 2.0 + 3.0j, -4.0 + 5.0j, 6.0 + 7.0j, 8.0 - 9.0j, -1.0j),
@@ -61,6 +61,9 @@ def test_signed_spectral_coordinates_scenario_1() -> None:
     assert np.asarray(real)[1] == pytest.approx(projected_host[3].imag)
     assert coordinates.evidence.norm_relation == "isometry"
     assert float(coordinates.defect(projected)) == pytest.approx(0.0)
+
+
+def test_signed_coordinates_preserve_real_and_complex_precision() -> None:
     for coefficient_dtype, coordinate_dtype in (
         (jnp.complex64, jnp.float32),
         (jnp.complex128, jnp.float64),
@@ -88,6 +91,9 @@ def test_signed_spectral_coordinates_scenario_1() -> None:
         np.testing.assert_allclose(
             np.asarray(state[2]), -np.conj(np.asarray(state[1])), atol=1e-6
         )
+
+
+def test_signed_coordinates_reject_invalid_involution_maps() -> None:
     for partners, signs, valid_mask, message in (
         ((0, 1, 3), (1, 1, 1), None, "out-of-range"),
         ((0, 0, 2), (1, 1, 1), None, "involution"),
@@ -105,6 +111,9 @@ def test_signed_spectral_coordinates_scenario_1() -> None:
                 coefficient_dtype=jnp.complex128,
                 layout_id="invalid-map",
             )
+
+
+def test_signed_coordinates_reject_real_coefficient_storage() -> None:
     with pytest.raises(TypeError, match="complex dtype"):
         SignedHermitianSpectralCoordinates(
             (1,),
@@ -113,6 +122,9 @@ def test_signed_spectral_coordinates_scenario_1() -> None:
             coefficient_dtype=jnp.float64,
             layout_id="real-coefficients",
         )
+
+
+def test_tensor_spectral_real_coordinates_follow_prepared_precision() -> None:
     for physical_dtype, coefficient_dtype, coordinate_dtype in (
         (jnp.float32, jnp.complex64, jnp.float32),
         (jnp.float64, jnp.complex128, jnp.float64),
@@ -137,6 +149,9 @@ def test_signed_spectral_coordinates_scenario_1() -> None:
             rtol=2.0 * np.finfo(np.dtype(coordinate_dtype)).eps,
             atol=0.0,
         )
+
+
+def test_spherical_real_coordinates_apply_signed_phases_and_mask_padding() -> None:
     space = phx.discretization.SphericalSpectralPlan(4).prepare()
     coordinates = space.real_coordinates(component_shape=(2,))
     raw = jnp.arange(np.prod(coordinates.state_shape), dtype=jnp.float64).reshape(
@@ -172,7 +187,7 @@ def test_signed_spectral_coordinates_scenario_1() -> None:
     )
 
 
-def test_signed_spectral_coordinates_scenario_2() -> None:
+def test_complex_spherical_space_rejects_real_field_coordinates() -> None:
     precision = phx.discretization.SpectralPrecisionPolicy(jnp.complex128)
     space = phx.discretization.SphericalSpectralPlan(
         3, reality=False, precision=precision
@@ -180,6 +195,9 @@ def test_signed_spectral_coordinates_scenario_2() -> None:
 
     with pytest.raises(ValueError, match="do not have a real-field involution"):
         space.real_coordinates()
+
+
+def test_lattice_real_coordinates_pair_each_harmonic_with_its_conjugate() -> None:
     lattice = LatticeHarmonicPlan.parallelogramic((5,), (9,)).prepare(
         jnp.asarray(((2.0, 0.0),), dtype=jnp.float64)
     )

@@ -9,7 +9,7 @@ from typing import Literal, TypeAlias
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
-from jax import Array
+from jax import Array, lax
 from jax.typing import ArrayLike
 
 from phydrax.ein import contract
@@ -407,26 +407,34 @@ class PreparedKadanoffBaym2PI(StrictModule, NonTrainableState):
         spectral = two_point.spectral
         dt = self.plan.time_step
         diagonal = jnp.diagonal(statistical, axis1=0, axis2=1).T
-        adjacent = jnp.stack(
-            [statistical[index + 1, index] for index in range(diagonal.shape[0] - 1)]
-        )
+        adjacent = jnp.diagonal(statistical, offset=-1, axis1=0, axis2=1).T
         kinetic = (diagonal[1:] + diagonal[:-1] - 2.0 * adjacent) / dt**2
         quadratic = self.frequencies**2 * adjacent
         midpoint_variance = 0.5 * (diagonal[1:] + diagonal[:-1])
         interaction = jnp.zeros_like(midpoint_variance)
         if self.plan.truncation != "free":
             interaction = self.plan.coupling / 8.0 * midpoint_variance**2
-        memory_energy_rows = []
-        for index in range(1, diagonal.shape[0]):
-            start = max(0, index - self.plan.memory_steps)
+
+        def memory_row(index: Array | int, columns: Array | slice) -> Array:
             memory_density = (
-                self_energy.retarded[index, start : index + 1]
-                * statistical[index, start : index + 1]
-                - self_energy.statistical[index, start : index + 1]
-                * spectral[index, start : index + 1]
+                self_energy.retarded[index, columns] * statistical[index, columns]
+                - self_energy.statistical[index, columns] * spectral[index, columns]
             )
-            memory_energy_rows.append(-0.5 * dt * jnp.sum(memory_density, axis=0))
-        memory_energy = jnp.stack(memory_energy_rows)
+            return -0.5 * dt * jnp.sum(memory_density, axis=0)
+
+        # Keep the exact, growing reduction widths during startup. After that
+        # each row has the same static-width memory window and can be mapped.
+        memory_steps = self.plan.memory_steps
+        offsets = jnp.arange(memory_steps + 1)
+        memory_energy = lax.map(
+            lambda index: memory_row(index, index - memory_steps + offsets),
+            jnp.arange(memory_steps, diagonal.shape[0]),
+        )
+        if memory_steps > 1:
+            startup = jnp.stack(
+                [memory_row(index, slice(index + 1)) for index in range(1, memory_steps)]
+            )
+            memory_energy = jnp.concatenate((startup, memory_energy), axis=0)
         energy = jnp.sum(
             0.5 * (kinetic + quadratic) + interaction + memory_energy,
             axis=-1,

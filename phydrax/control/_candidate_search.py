@@ -121,8 +121,12 @@ class ControlCandidateSearchResult(StrictModule):
         candidate_signature: str,
     ) -> None:
         valid_ = bool(valid)
-        complete_winner = evaluation is not None and coefficients is not None
-        if valid_ != complete_winner:
+        winner = (
+            (coefficients, evaluation)
+            if coefficients is not None and evaluation is not None
+            else None
+        )
+        if valid_ != (winner is not None):
             raise ValueError(
                 "A valid control candidate result requires coefficients and evaluation."
             )
@@ -138,14 +142,14 @@ class ControlCandidateSearchResult(StrictModule):
         if winner_count != int(valid_):
             raise ValueError("winner_evaluations must be one exactly when valid.")
 
-        if valid_:
+        if winner is not None:
             if flat_index < 0 or any(index < 0 for index in product_index):
                 raise ValueError("Valid control candidate indices must be nonnegative.")
-            coefficients_ = jnp.asarray(coefficients)
+            winner_coefficients, winner_evaluation = winner
+            coefficients_ = jnp.asarray(winner_coefficients)
             objective_ = jnp.asarray(objective, dtype=jnp.float64).reshape(())
             termination_reason = "finite_minimum"
-            assert evaluation is not None
-            control_id = evaluation.trajectory.control_id
+            control_id = winner_evaluation.trajectory.control_id
         else:
             if flat_index != -1 or any(index != -1 for index in product_index):
                 raise ValueError(

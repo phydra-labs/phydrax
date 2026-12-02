@@ -84,7 +84,7 @@ def _quadratic_problem(
     )
 
 
-def test_games_stochastic_saa_scenario_1() -> None:
+def test_weighted_stochastic_quadratic_game_solves_owned_saa_root_and_holds_out() -> None:
     problem = _quadratic_problem()
     training = _noise([-2.0, 0.5, 3.0], "train")
     holdout = _noise(
@@ -118,6 +118,9 @@ def test_games_stochastic_saa_scenario_1() -> None:
     assert result.training_realization_ids == training.realization_ids
     assert result.holdout_realization_ids == holdout.realization_ids
     assert result.training_bundle_id != result.holdout_bundle_id
+
+
+def test_complete_player_gradients_are_formed_before_owned_rows_are_selected() -> None:
     problem = _quadratic_problem()
     training = _noise([-1.0, 2.0], "ownership-train")
     holdout = _noise([4.0, 6.0], "ownership-holdout")
@@ -143,6 +146,9 @@ def test_games_stochastic_saa_scenario_1() -> None:
     np.testing.assert_allclose(
         result.training_owned_path_gradients[:, 1], complete[:, 1, 1]
     )
+
+
+def test_prepared_training_bundle_is_frozen_common_randomness_across_solves() -> None:
     problem = _quadratic_problem()
     training = _noise([-3.0, 0.0, 4.0], "frozen-train")
     holdout = _noise([6.0, 8.0, 10.0], "frozen-holdout")
@@ -198,7 +204,7 @@ def test_pathwise_gradient_is_not_the_gradient_of_a_mutated_mean_trajectory() ->
     np.testing.assert_allclose(residual_at_path_mean, [-2.0], atol=1e-6)
 
 
-def test_games_stochastic_saa_scenario_2() -> None:
+def test_training_and_holdout_realization_identity_must_be_disjoint() -> None:
     problem = _quadratic_problem()
     training = _noise([0.0, 1.0], "shared")
     holdout = PreparedControlledNoise(
@@ -219,6 +225,9 @@ def test_games_stochastic_saa_scenario_2() -> None:
             training,
             holdout,
         )
+
+
+def test_training_and_holdout_coupling_id_must_identify_independence() -> None:
     problem = _quadratic_problem()
     training = _noise([0.0, 1.0], "coupled-train", coupling_id="same-coupling")
     holdout = _noise([2.0, 3.0], "coupled-holdout", coupling_id="same-coupling")
@@ -231,6 +240,9 @@ def test_games_stochastic_saa_scenario_2() -> None:
             training,
             holdout,
         )
+
+
+def test_refresh_requires_same_topology_and_entirely_new_realization_ids() -> None:
     problem = _quadratic_problem()
     initial_training = _noise([0.0, 1.0], "refresh-old-train")
     initial_holdout = _noise([2.0, 3.0], "refresh-old-holdout")
@@ -268,6 +280,9 @@ def test_games_stochastic_saa_scenario_2() -> None:
             problem,
             training_noise=_noise([1.0, 2.0, 3.0], "wrong-count"),
         )
+
+
+def test_filtered_jit_preserves_frozen_bundle_solution_and_evidence() -> None:
     problem = _quadratic_problem(suffix="jit")
     prepared = prepare_stochastic_policy_game(
         plan_stochastic_policy_game(problem),

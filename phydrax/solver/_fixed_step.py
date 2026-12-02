@@ -1778,7 +1778,8 @@ class FixedStepRolloutPlan(StrictModule):
         iteration_scope = None
         iteration_capabilities = None
 
-        if self.iteration is None:
+        iteration = self.iteration
+        if iteration is None:
             initial_carry = numerical_initial
 
             def step(
@@ -1789,8 +1790,6 @@ class FixedStepRolloutPlan(StrictModule):
                 return _fixed_step_advance(problem, state_dtype, numerical, step_index)
 
         else:
-            iteration = self.iteration
-            assert iteration is not None
             iteration_capabilities = IterationCapabilities(
                 ("terminal", "step"),
                 device_stop=True,
@@ -2039,9 +2038,11 @@ class FixedStepRolloutPlan(StrictModule):
         final_state, final_success, final_evidence = numerical_carry(result_carry)
         iteration_evidence = None
         result_success = final_success
-        if self.iteration is not None:
-            assert iteration_scope is not None
-            assert iteration_capabilities is not None
+        if iteration is not None:
+            if iteration_scope is None or iteration_capabilities is None:
+                raise RuntimeError(
+                    "Fixed-step iteration must be bound before finalization."
+                )
             iteration_state = result_carry[1]
             last = iteration_state.last
             completed = last.coordinates.ordinal >= problem.step_count
@@ -2071,7 +2072,7 @@ class FixedStepRolloutPlan(StrictModule):
                 last.metrics,
             )
             iteration_evidence = finalize_iteration(
-                self.iteration,
+                iteration,
                 iteration_scope,
                 iteration_capabilities,
                 iteration_state,

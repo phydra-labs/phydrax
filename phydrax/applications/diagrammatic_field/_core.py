@@ -583,7 +583,117 @@ class DiagramGraph(StrictModule, NonTrainableState):
                 raise ValueError(
                     f"Incident fields do not match vertex rule at {vertex.label!r}."
                 )
+        (
+            representation,
+            canonical_vertices,
+            canonical_lines,
+            canonical_external,
+        ) = self._canonical_relabeling(vertices_, lines_, external_)
 
+        residual = np.zeros((len(canonical_vertices), dimension + 1), dtype=np.float64)
+        for line in canonical_lines:
+            route = np.concatenate(
+                (np.asarray(line.route.momentum), np.asarray(line.route.frequency)[None])
+            )
+            source = int(line.source[1:])
+            target = int(line.target[1:])
+            residual[source] += route
+            residual[target] -= route
+        for leg in canonical_external:
+            route = np.concatenate(
+                (np.asarray(leg.route.momentum), np.asarray(leg.route.frequency)[None])
+            )
+            residual[int(leg.vertex[1:])] += route if not leg.incoming else -route
+        maximum_residual = float(np.max(np.abs(residual)))
+        connected = _is_connected(
+            tuple(vertex.label for vertex in canonical_vertices), canonical_lines
+        )
+        fermion_loops = _fermion_cycles(
+            tuple(vertex.label for vertex in canonical_vertices), canonical_lines
+        )
+        finite = bool(np.all(np.isfinite(residual)))
+        successful = finite and connected and maximum_residual <= tolerance
+
+        topology_reference = _canonical_representation(
+            vertices_,
+            lines_,
+            external_,
+            tuple(range(len(vertices_))),
+            include_internal_routes=False,
+        )
+        vertex_automorphisms = sum(
+            _canonical_representation(
+                vertices_,
+                lines_,
+                external_,
+                permutation,
+                include_internal_routes=False,
+            )
+            == topology_reference
+            for permutation in permutations(range(len(vertices_)))
+        )
+        automorphisms = vertex_automorphisms * _line_symmetry_multiplier(canonical_lines)
+        order = sum(vertex.rule.perturbative_order for vertex in canonical_vertices)
+        loop_order = max(0, len(canonical_lines) - len(canonical_vertices) + 1)
+        graph_id = canonical_fingerprint(
+            {
+                "kind": "canonical-diagram-graph",
+                "vertices": representation[0],
+                "lines": representation[1],
+                "external_legs": representation[2],
+                "order": order,
+            }
+        )
+        self.vertices = canonical_vertices
+        self.lines = canonical_lines
+        self.external_legs = canonical_external
+        self.evidence = DiagramEvidence(
+            jnp.asarray(residual),
+            jnp.asarray(maximum_residual),
+            jnp.asarray(connected),
+            jnp.asarray(finite),
+            jnp.asarray(successful),
+            jnp.asarray(fermion_loops, dtype=jnp.int32),
+            jnp.asarray(-1 if fermion_loops % 2 else 1, dtype=jnp.int32),
+            jnp.asarray(
+                int(
+                    DiagramStatus.SUCCESS
+                    if successful
+                    else (
+                        DiagramStatus.NONFINITE
+                        if not finite
+                        else (
+                            DiagramStatus.DISCONNECTED
+                            if not connected
+                            else DiagramStatus.CONSERVATION_FAILURE
+                        )
+                    )
+                ),
+                dtype=jnp.int32,
+            ),
+        )
+        self.order = order
+        self.loop_order = loop_order
+        self.automorphism_count = automorphisms
+        self.symmetry_factor = 1.0 / automorphisms
+        self.graph_id = graph_id
+
+    @staticmethod
+    def _canonical_relabeling(
+        vertices_: tuple[VertexInsertion, ...],
+        lines_: tuple[PropagatorLine, ...],
+        external_: tuple[ExternalLeg, ...],
+    ) -> tuple[
+        tuple[
+            tuple[str, ...],
+            tuple[tuple[object, ...], ...],
+            tuple[tuple[object, ...], ...],
+        ],
+        tuple[VertexInsertion, ...],
+        tuple[PropagatorLine, ...],
+        tuple[ExternalLeg, ...],
+    ]:
+        """Choose the minimum routed representation and materialize its labels."""
         candidates = (
             (
                 _canonical_representation(
@@ -674,94 +784,7 @@ class DiagramGraph(StrictModule, NonTrainableState):
             )
             for index, leg in enumerate(canonical_external_unsorted)
         )
-
-        residual = np.zeros((len(canonical_vertices), dimension + 1), dtype=np.float64)
-        for line in canonical_lines:
-            route = np.concatenate(
-                (np.asarray(line.route.momentum), np.asarray(line.route.frequency)[None])
-            )
-            source = int(line.source[1:])
-            target = int(line.target[1:])
-            residual[source] += route
-            residual[target] -= route
-        for leg in canonical_external:
-            route = np.concatenate(
-                (np.asarray(leg.route.momentum), np.asarray(leg.route.frequency)[None])
-            )
-            residual[int(leg.vertex[1:])] += route if not leg.incoming else -route
-        maximum_residual = float(np.max(np.abs(residual)))
-        connected = _is_connected(
-            tuple(vertex.label for vertex in canonical_vertices), canonical_lines
-        )
-        fermion_loops = _fermion_cycles(
-            tuple(vertex.label for vertex in canonical_vertices), canonical_lines
-        )
-        finite = bool(np.all(np.isfinite(residual)))
-        successful = finite and connected and maximum_residual <= tolerance
-
-        topology_reference = _canonical_representation(
-            vertices_,
-            lines_,
-            external_,
-            tuple(range(len(vertices_))),
-            include_internal_routes=False,
-        )
-        vertex_automorphisms = sum(
-            _canonical_representation(
-                vertices_,
-                lines_,
-                external_,
-                permutation,
-                include_internal_routes=False,
-            )
-            == topology_reference
-            for permutation in permutations(range(len(vertices_)))
-        )
-        automorphisms = vertex_automorphisms * _line_symmetry_multiplier(canonical_lines)
-        order = sum(vertex.rule.perturbative_order for vertex in canonical_vertices)
-        loop_order = max(0, len(canonical_lines) - len(canonical_vertices) + 1)
-        graph_id = canonical_fingerprint(
-            {
-                "kind": "canonical-diagram-graph",
-                "vertices": representation[0],
-                "lines": representation[1],
-                "external_legs": representation[2],
-                "order": order,
-            }
-        )
-        self.vertices = canonical_vertices
-        self.lines = canonical_lines
-        self.external_legs = canonical_external
-        self.evidence = DiagramEvidence(
-            jnp.asarray(residual),
-            jnp.asarray(maximum_residual),
-            jnp.asarray(connected),
-            jnp.asarray(finite),
-            jnp.asarray(successful),
-            jnp.asarray(fermion_loops, dtype=jnp.int32),
-            jnp.asarray(-1 if fermion_loops % 2 else 1, dtype=jnp.int32),
-            jnp.asarray(
-                int(
-                    DiagramStatus.SUCCESS
-                    if successful
-                    else (
-                        DiagramStatus.NONFINITE
-                        if not finite
-                        else (
-                            DiagramStatus.DISCONNECTED
-                            if not connected
-                            else DiagramStatus.CONSERVATION_FAILURE
-                        )
-                    )
-                ),
-                dtype=jnp.int32,
-            ),
-        )
-        self.order = order
-        self.loop_order = loop_order
-        self.automorphism_count = automorphisms
-        self.symmetry_factor = 1.0 / automorphisms
-        self.graph_id = graph_id
+        return representation, canonical_vertices, canonical_lines, canonical_external
 
 
 __all__ = [

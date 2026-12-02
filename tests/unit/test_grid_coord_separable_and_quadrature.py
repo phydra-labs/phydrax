@@ -19,7 +19,7 @@ from phydrax.integration import from_samples, over
 from phydrax.operators.integral import integral
 
 
-def test_grid_coord_separable_and_quadrature_scenario_1() -> None:
+def test_coord_separable_fourier_axis_spec_interval_discretization_attached() -> None:
     geom = Interval1d(0.0, 1.0)
     component = geom.component()
 
@@ -43,6 +43,9 @@ def test_grid_coord_separable_and_quadrature_scenario_1() -> None:
     assert jnp.sum(disc.quad_weights) == pytest.approx(1.0, abs=1e-12)
     assert disc.nodes.shape == x_field.data.shape
     assert jnp.allclose(disc.nodes, jnp.asarray(x_field.data, dtype="float64"))
+
+
+def test_legendre_axis_endpoint_rules_and_validation() -> None:
     lower = jnp.asarray(-2.0)
     upper = jnp.asarray(3.0)
     radau = LegendreAxisSpec(5, kind="radau").materialize(lower, upper)
@@ -60,6 +63,9 @@ def test_grid_coord_separable_and_quadrature_scenario_1() -> None:
         LegendreAxisSpec(4, kind="typo")
     with pytest.raises(ValueError, match="at least two"):
         LegendreAxisSpec(1, kind="lobatto")
+
+
+def test_sdf_domain_function_preserves_interval_sign_and_boundary_distance() -> None:
     geom = Interval1d(0.0, 1.0)
     component = geom.component()
     epsilon = 1e-4

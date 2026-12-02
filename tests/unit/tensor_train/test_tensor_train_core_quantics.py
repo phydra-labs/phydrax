@@ -6,7 +6,7 @@ import pytest
 import phydrax.tensor_train as tt
 
 
-def test_tensor_train_core_quantics_scenario_1() -> None:
+def test_tt_svd_exact_algebra_operator_and_bounded_dense_reconstruction() -> None:
     dense = jnp.arange(24, dtype=jnp.float32).reshape((2, 3, 4))
     decomposition = tt.tt_svd(dense, max_ranks=(2, 4), relative_tolerance=0.0)
     train = decomposition.tensor
@@ -49,6 +49,9 @@ def test_tensor_train_core_quantics_scenario_1() -> None:
     rounded_operator = operator.round(max_ranks=1, relative_tolerance=0.0)
     assert rounded_operator.evidence.exact
     assert jnp.allclose(rounded_operator.operator.to_matrix(max_entries=24 * 24), matrix)
+
+
+def test_tt_svd_and_rounding_execute_under_jit_with_array_evidence() -> None:
     dense = jnp.arange(24, dtype=jnp.float32).reshape((2, 3, 4))
     compressed = jax.jit(
         lambda value: tt.tt_svd(
@@ -66,6 +69,9 @@ def test_tensor_train_core_quantics_scenario_1() -> None:
     )(compressed.tensor)
     assert jnp.allclose(rounded.tensor.to_dense(max_entries=24), dense, atol=2e-5)
     assert rounded.evidence.tolerance_met
+
+
+def test_rounding_reports_rss_bound_including_every_discarded_mode() -> None:
     dense = jnp.asarray(
         np.random.default_rng(4).normal(size=(4, 5, 3)), dtype=jnp.float32
     )
@@ -82,6 +88,11 @@ def test_tensor_train_core_quantics_scenario_1() -> None:
     assert int(rounded.evidence.status) == int(
         tt.TTRoundingStatus.RANK_CAP_REACHED_BEFORE_TOLERANCE
     )
+
+
+def test_relative_tolerance_masks_negligible_singular_directions_at_static_capacity() -> (
+    None
+):
     dense = jnp.diag(jnp.asarray([1.0, 1e-8], dtype=jnp.float32))
     compressed = tt.tt_svd(
         dense,
@@ -108,7 +119,7 @@ def test_tensor_train_core_quantics_scenario_1() -> None:
     assert rounded.evidence.tolerance_met
 
 
-def test_tensor_train_core_quantics_scenario_2() -> None:
+def test_qtt_ordering_round_trip_evaluation_and_analytic_linear_quadrature() -> None:
     grid = tt.TensorizedGrid.uniform(((0.0, 1.0), (0.0, 1.0)), (4, 4), rule="trapezoid")
     blocked = tt.QuanticsLayout.binary((4, 4), ordering="blocked")
     interleaved = tt.QuanticsLayout.binary((4, 4), ordering="interleaved")
@@ -139,6 +150,9 @@ def test_tensor_train_core_quantics_scenario_2() -> None:
         name="linear-sum",
     )
     assert jnp.allclose(function.quadrature(max_evaluations=16), 1.0, atol=2e-6)
+
+
+def test_tensor_indices_reject_fractional_and_out_of_range_values() -> None:
     train = tt.TensorTrain((jnp.ones((1, 4, 1), dtype=jnp.float32),))
     with pytest.raises(TypeError, match="integer dtype"):
         train.evaluate(jnp.asarray([[1.5]], dtype=jnp.float32))

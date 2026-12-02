@@ -2571,9 +2571,7 @@ def solve_quadratic_program_primal(
             derivative.active_tolerance,
             derivative.strict_complementarity_tolerance,
         )
-    else:
-        assert derivative.mode == "barrier-kkt"
-        assert derivative.barrier is not None
+    elif derivative.mode == "barrier-kkt" and derivative.barrier is not None:
         primal = _barrier_primal_implicit(
             *arrays,
             maximum_steps,
@@ -2584,6 +2582,10 @@ def solve_quadratic_program_primal(
             derivative.barrier,
             derivative.centering_tolerance,
             derivative.maximum_centering_steps,
+        )
+    else:
+        raise ValueError(
+            "Implicit quadratic differentiation requires an active-set or a fully specified barrier policy."
         )
     return primal.reshape(problem.batch_shape + (problem.num_variables,))
 

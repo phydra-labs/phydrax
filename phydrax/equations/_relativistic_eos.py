@@ -1086,6 +1086,144 @@ class HybridColdThermalEOS(AbstractRelativisticEOS):
         return self.evaluate(density, energy, composition)
 
 
+def _certify_tabulated_thermodynamics(
+    density: np.ndarray,
+    temperature: np.ndarray,
+    composition: np.ndarray,
+    pressure_values: np.ndarray,
+    energy_values: np.ndarray,
+    light_speed_squared: float,
+    /,
+) -> tuple[float, float, float]:
+    """Bound heat capacity, adiabatic derivative, and causality in each cell."""
+    minimum_heat_capacity = np.inf
+    minimum_adiabatic = np.inf
+    minimum_causality_margin = np.inf
+    for density_index in range(density.size - 1):
+        density_lower = density[density_index]
+        density_upper = density[density_index + 1]
+        density_width = density_upper - density_lower
+        for temperature_index in range(temperature.size - 1):
+            temperature_width = (
+                temperature[temperature_index + 1] - temperature[temperature_index]
+            )
+            for composition_index in range(composition.size - 1):
+                density_slice = slice(density_index, density_index + 2)
+                temperature_slice = slice(temperature_index, temperature_index + 2)
+                composition_slice = slice(composition_index, composition_index + 2)
+                pressure_cell = pressure_values[
+                    density_slice, temperature_slice, composition_slice
+                ]
+                energy_cell = energy_values[
+                    density_slice, temperature_slice, composition_slice
+                ]
+                pressure_density_slopes = (
+                    pressure_values[
+                        density_index + 1,
+                        temperature_slice,
+                        composition_slice,
+                    ]
+                    - pressure_values[
+                        density_index,
+                        temperature_slice,
+                        composition_slice,
+                    ]
+                ) / density_width
+                pressure_temperature_slopes = (
+                    pressure_values[
+                        density_slice,
+                        temperature_index + 1,
+                        composition_slice,
+                    ]
+                    - pressure_values[
+                        density_slice,
+                        temperature_index,
+                        composition_slice,
+                    ]
+                ) / temperature_width
+                energy_density_slopes = (
+                    energy_values[
+                        density_index + 1,
+                        temperature_slice,
+                        composition_slice,
+                    ]
+                    - energy_values[
+                        density_index,
+                        temperature_slice,
+                        composition_slice,
+                    ]
+                ) / density_width
+                heat_capacity_slopes = (
+                    energy_values[
+                        density_slice,
+                        temperature_index + 1,
+                        composition_slice,
+                    ]
+                    - energy_values[
+                        density_slice,
+                        temperature_index,
+                        composition_slice,
+                    ]
+                ) / temperature_width
+                heat_capacity_lower = float(np.min(heat_capacity_slopes))
+                heat_capacity_upper = float(np.max(heat_capacity_slopes))
+                pressure_temperature_lower = float(np.min(pressure_temperature_slopes))
+                pressure_temperature_upper = float(np.max(pressure_temperature_slopes))
+                kappa_lower = pressure_temperature_lower / heat_capacity_upper
+                kappa_upper = pressure_temperature_upper / heat_capacity_lower
+                energy_density_lower = float(np.min(energy_density_slopes))
+                energy_density_upper = float(np.max(energy_density_slopes))
+                product_candidates = (
+                    kappa_lower * energy_density_lower,
+                    kappa_lower * energy_density_upper,
+                    kappa_upper * energy_density_lower,
+                    kappa_upper * energy_density_upper,
+                )
+                chi_lower = float(np.min(pressure_density_slopes)) - max(
+                    product_candidates
+                )
+                chi_upper = float(np.max(pressure_density_slopes)) - min(
+                    product_candidates
+                )
+                pressure_lower = float(np.min(pressure_cell))
+                pressure_upper = float(np.max(pressure_cell))
+                thermal_term_lower = pressure_lower * kappa_lower / density_upper**2
+                thermal_term_upper = pressure_upper * kappa_upper / density_lower**2
+                adiabatic_lower = chi_lower + thermal_term_lower
+                adiabatic_upper = chi_upper + thermal_term_upper
+                enthalpy_lower = (
+                    light_speed_squared
+                    + float(np.min(energy_cell))
+                    + pressure_lower / density_upper
+                )
+                sound_speed_upper = light_speed_squared * adiabatic_upper / enthalpy_lower
+                if not np.isfinite(heat_capacity_lower) or heat_capacity_lower <= 0.0:
+                    raise ValueError(
+                        "Tabulated specific energy must have finite positive heat capacity."
+                    )
+                if (
+                    not np.isfinite(adiabatic_lower)
+                    or adiabatic_lower < 0.0
+                    or not np.isfinite(enthalpy_lower)
+                    or enthalpy_lower <= 0.0
+                    or not np.isfinite(sound_speed_upper)
+                    or sound_speed_upper > light_speed_squared
+                ):
+                    raise ValueError(
+                        "Tabulated EOS must be mechanically stable and causal."
+                    )
+                minimum_heat_capacity = min(minimum_heat_capacity, heat_capacity_lower)
+                minimum_adiabatic = min(minimum_adiabatic, adiabatic_lower)
+                minimum_causality_margin = min(
+                    minimum_causality_margin,
+                    light_speed_squared - sound_speed_upper,
+                )
+    minimum_heat_capacity = float(minimum_heat_capacity)
+    minimum_adiabatic = float(minimum_adiabatic)
+    minimum_causality_margin = float(minimum_causality_margin)
+    return minimum_heat_capacity, minimum_adiabatic, minimum_causality_margin
+
+
 class TabulatedFiniteTemperatureEOS(AbstractRelativisticEOS):
     """Bounded trilinear EOS over density, temperature, and composition.
 
@@ -1168,140 +1306,16 @@ class TabulatedFiniteTemperatureEOS(AbstractRelativisticEOS):
             raise ValueError(
                 "Tabulated specific energy must increase strictly with temperature."
             )
-        light_speed_squared = float(scale.speed_of_light**2)
-        minimum_heat_capacity = np.inf
-        minimum_adiabatic = np.inf
-        minimum_causality_margin = np.inf
-        for density_index in range(density.size - 1):
-            density_lower = density[density_index]
-            density_upper = density[density_index + 1]
-            density_width = density_upper - density_lower
-            for temperature_index in range(temperature.size - 1):
-                temperature_width = (
-                    temperature[temperature_index + 1] - temperature[temperature_index]
-                )
-                for composition_index in range(composition.size - 1):
-                    density_slice = slice(density_index, density_index + 2)
-                    temperature_slice = slice(temperature_index, temperature_index + 2)
-                    composition_slice = slice(composition_index, composition_index + 2)
-                    pressure_cell = pressure_values[
-                        density_slice, temperature_slice, composition_slice
-                    ]
-                    energy_cell = energy_values[
-                        density_slice, temperature_slice, composition_slice
-                    ]
-                    pressure_density_slopes = (
-                        pressure_values[
-                            density_index + 1,
-                            temperature_slice,
-                            composition_slice,
-                        ]
-                        - pressure_values[
-                            density_index,
-                            temperature_slice,
-                            composition_slice,
-                        ]
-                    ) / density_width
-                    pressure_temperature_slopes = (
-                        pressure_values[
-                            density_slice,
-                            temperature_index + 1,
-                            composition_slice,
-                        ]
-                        - pressure_values[
-                            density_slice,
-                            temperature_index,
-                            composition_slice,
-                        ]
-                    ) / temperature_width
-                    energy_density_slopes = (
-                        energy_values[
-                            density_index + 1,
-                            temperature_slice,
-                            composition_slice,
-                        ]
-                        - energy_values[
-                            density_index,
-                            temperature_slice,
-                            composition_slice,
-                        ]
-                    ) / density_width
-                    heat_capacity_slopes = (
-                        energy_values[
-                            density_slice,
-                            temperature_index + 1,
-                            composition_slice,
-                        ]
-                        - energy_values[
-                            density_slice,
-                            temperature_index,
-                            composition_slice,
-                        ]
-                    ) / temperature_width
-                    heat_capacity_lower = float(np.min(heat_capacity_slopes))
-                    heat_capacity_upper = float(np.max(heat_capacity_slopes))
-                    pressure_temperature_lower = float(
-                        np.min(pressure_temperature_slopes)
-                    )
-                    pressure_temperature_upper = float(
-                        np.max(pressure_temperature_slopes)
-                    )
-                    kappa_lower = pressure_temperature_lower / heat_capacity_upper
-                    kappa_upper = pressure_temperature_upper / heat_capacity_lower
-                    energy_density_lower = float(np.min(energy_density_slopes))
-                    energy_density_upper = float(np.max(energy_density_slopes))
-                    product_candidates = (
-                        kappa_lower * energy_density_lower,
-                        kappa_lower * energy_density_upper,
-                        kappa_upper * energy_density_lower,
-                        kappa_upper * energy_density_upper,
-                    )
-                    chi_lower = float(np.min(pressure_density_slopes)) - max(
-                        product_candidates
-                    )
-                    chi_upper = float(np.max(pressure_density_slopes)) - min(
-                        product_candidates
-                    )
-                    pressure_lower = float(np.min(pressure_cell))
-                    pressure_upper = float(np.max(pressure_cell))
-                    thermal_term_lower = pressure_lower * kappa_lower / density_upper**2
-                    thermal_term_upper = pressure_upper * kappa_upper / density_lower**2
-                    adiabatic_lower = chi_lower + thermal_term_lower
-                    adiabatic_upper = chi_upper + thermal_term_upper
-                    enthalpy_lower = (
-                        light_speed_squared
-                        + float(np.min(energy_cell))
-                        + pressure_lower / density_upper
-                    )
-                    sound_speed_upper = (
-                        light_speed_squared * adiabatic_upper / enthalpy_lower
-                    )
-                    if not np.isfinite(heat_capacity_lower) or heat_capacity_lower <= 0.0:
-                        raise ValueError(
-                            "Tabulated specific energy must have finite positive heat capacity."
-                        )
-                    if (
-                        not np.isfinite(adiabatic_lower)
-                        or adiabatic_lower < 0.0
-                        or not np.isfinite(enthalpy_lower)
-                        or enthalpy_lower <= 0.0
-                        or not np.isfinite(sound_speed_upper)
-                        or sound_speed_upper > light_speed_squared
-                    ):
-                        raise ValueError(
-                            "Tabulated EOS must be mechanically stable and causal."
-                        )
-                    minimum_heat_capacity = min(
-                        minimum_heat_capacity, heat_capacity_lower
-                    )
-                    minimum_adiabatic = min(minimum_adiabatic, adiabatic_lower)
-                    minimum_causality_margin = min(
-                        minimum_causality_margin,
-                        light_speed_squared - sound_speed_upper,
-                    )
-        minimum_heat_capacity = float(minimum_heat_capacity)
-        minimum_adiabatic = float(minimum_adiabatic)
-        minimum_causality_margin = float(minimum_causality_margin)
+        minimum_heat_capacity, minimum_adiabatic, minimum_causality_margin = (
+            _certify_tabulated_thermodynamics(
+                density,
+                temperature,
+                composition,
+                pressure_values,
+                energy_values,
+                float(scale.speed_of_light**2),
+            )
+        )
         source = _declared_text(provenance, "provenance")
         checksum = _declared_text(source_checksum, "source_checksum")
         if len(checksum) != 64 or any(

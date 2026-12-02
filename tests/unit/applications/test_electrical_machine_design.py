@@ -68,7 +68,7 @@ def test_planar_curl_maps_circulation_gradient_to_physical_flux() -> None:
     np.testing.assert_allclose(magnetic, expected, rtol=1e-12, atol=1e-12)
 
 
-def test_electrical_machine_design_scenario_1() -> None:
+def test_field_residual_gauge_and_constitutive_energy() -> None:
     machine = _small_machine()
     currents = jnp.asarray((-5.0, 2.0))
     result = solve_planar_machine(machine, currents)
@@ -98,6 +98,9 @@ def test_electrical_machine_design_scenario_1() -> None:
         atol=1e-11,
     )
     assert float(result.energy) > 0.0
+
+
+def test_virtual_work_matches_resolved_energy_and_air_maxwell_stress() -> None:
     machine = _small_machine(salient=True)
     currents = jnp.asarray((-6.0, 1.0))
     step = 2e-6
@@ -109,6 +112,9 @@ def test_electrical_machine_design_scenario_1() -> None:
     np.testing.assert_allclose(result.torque, finite_difference, rtol=2e-5, atol=1e-7)
     np.testing.assert_allclose(result.stress_torque, result.torque, rtol=1e-7, atol=1e-9)
     assert bool(result.accepted)
+
+
+def test_reluctance_torque_is_even_in_current_not_forced_odd() -> None:
     machine = _small_machine(salient=True, remanence=0.0)
     # ty: ignore[invalid-argument-type]
     positive = solve_planar_machine(machine, (-8.0, 0.0))
@@ -128,7 +134,7 @@ def test_electrical_machine_design_scenario_1() -> None:
     assert float(zero.energy) == 0.0 and float(zero.torque) == 0.0
 
 
-def test_electrical_machine_design_scenario_2() -> None:
+def test_pm_current_odd_torque_matches_circular_magnet_reference() -> None:
     # For mu=mu0 everywhere, a uniformly magnetized disk sees a uniform coil
     # field. This independently predicts the PM-current interaction torque;
     # taking its current-odd part cancels finite-mesh magnet self torque.
@@ -169,6 +175,9 @@ def test_electrical_machine_design_scenario_2() -> None:
     assert float(odd_torque) > 0.0
     np.testing.assert_allclose(odd_torque, expected, rtol=0.035)
     np.testing.assert_allclose(odd_contour, expected, rtol=0.07)
+
+
+def test_angle_topology_survives_full_revolutions_and_radius_bounds() -> None:
     angle = 0.19
     first = _small_machine(angle)
     revolved = _small_machine(angle + 4 * np.pi)
@@ -226,6 +235,9 @@ def test_electrical_machine_design_scenario_2() -> None:
         atol=1e-12,
     )
     assert bool(scan.accepted)
+
+
+def test_native_design_improves_physical_torque_with_fresh_final_fields() -> None:
     study = polar_machine_study(
         # ty: ignore[invalid-argument-type]
         (0.2,),

@@ -8,7 +8,7 @@ import pytest
 import phydrax as phx
 
 
-def test_units_scenario_1() -> None:
+def test_unit_dimension_signatures_round_trip_exact_rational_exponents() -> None:
     left = phx.units.DimensionSignature(
         (("time", -1), ("length", Fraction(1, 2)), ("time", 1))
     )
@@ -33,6 +33,9 @@ def test_units_scenario_1() -> None:
     with pytest.raises(ValueError, match="canonical fields"):
         phx.units.DimensionSignature.from_dict(ambiguous)
     assert phx.units.conversion_factor(phx.units.KILOMETER, phx.units.METER) == 1000
+
+
+def test_unit_conversion_preserves_numeric_dtype_and_physical_scale() -> None:
     converted = phx.units.convert_value(
         jnp.asarray([1.0, 2.0]),
         source=phx.units.KILOMETER,
@@ -57,6 +60,9 @@ def test_units_scenario_1() -> None:
     assert float(jax.grad(compiled)(jnp.asarray(2.0))) == 1000.0
     with pytest.raises(ValueError, match="matching dimensions"):
         phx.units.conversion_factor(phx.units.METER, phx.units.SECOND)
+
+
+def test_unit_definition_payload_round_trip_rejects_tampered_identity() -> None:
     code_meter = phx.units.UnitDefinition(
         "code_length",
         phx.units.LENGTH,
@@ -77,6 +83,8 @@ def test_units_scenario_1() -> None:
     with pytest.raises(ValueError, match="canonical fields"):
         phx.units.UnitDefinition.from_dict(ambiguous)
 
+
+def test_derived_units_preserve_dimension_and_exact_scale() -> None:
     velocity = phx.units.derived_unit(
         "km/s",
         ((phx.units.KILOMETER, 1), (phx.units.SECOND, -1)),

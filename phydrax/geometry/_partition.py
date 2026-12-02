@@ -3,13 +3,16 @@
 #
 
 from functools import partial
+from operator import index
 from typing import final, Literal
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
 from jax import Array
+from jax.core import Tracer
 
 from .._numerics._quadrature_rules import gauss_legendre_data
 from .._strict import StrictModule
@@ -109,6 +112,49 @@ def _integrate_atlas_quadrature(
     return chart_results[0], chart_results[1]
 
 
+def _allocate_strata(
+    measures: Array, weights: Array | None, points: int, minimum: int, /
+) -> tuple[Array, Array, Array]:
+    log_measure = jnp.log(measures)
+    mass = jax.nn.softmax(log_measure)
+    allocation = mass
+    if weights is not None:
+        weights = jnp.asarray(weights, dtype=measures.dtype)
+        if weights.shape != measures.shape:
+            raise ValueError("stratum_weights must have shape (num_strata,).")
+        invalid = jnp.any(~jnp.isfinite(weights) | (weights < 0.0))
+        message = "stratum_weights must be finite and nonnegative."
+        if isinstance(weights, Tracer):
+            weights = eqx.error_if(weights, invalid, message)
+        elif bool(invalid):
+            raise ValueError(message)
+        support = weights > 0.0
+        # Preserve proportional allocation for an all-zero priority signal.
+        logits = jnp.where(
+            support,
+            log_measure + jnp.log(jnp.where(support, weights, 1.0)),
+            -jnp.inf,
+        )
+        active = jnp.any(support)
+        allocation = jnp.where(
+            active, jax.nn.softmax(jnp.where(active, logits, 0.0)), mass
+        )
+    quotas = allocation * (points - minimum * measures.size)
+    floor = jnp.floor(quotas).astype(jnp.int32)
+    order = jnp.argsort(quotas - floor)[::-1]
+    leftover = points - minimum * measures.size - jnp.sum(floor)
+    counts = (
+        floor.at[order].add(
+            (jnp.arange(measures.size, dtype=jnp.int32) < leftover).astype(jnp.int32)
+        )
+        + minimum
+    )
+    strata = jnp.repeat(
+        jnp.arange(measures.size, dtype=jnp.int32), counts, total_repeat_length=points
+    )
+    return mass, counts, strata
+
+
 @final
 class GeometryMeasurePartition(StrictModule):
     """A finite simplex partition of a geometric measure.
@@ -172,8 +218,8 @@ class GeometryMeasurePartition(StrictModule):
         to one. Allocation uses largest remainders, so calls are fixed-shape and
         deterministic apart from point locations and final row order.
         """
-        n = int(num_points)
-        minimum = int(minimum_per_stratum)
+        n = index(num_points)
+        minimum = index(minimum_per_stratum)
         if n <= 0:
             raise ValueError("num_points must be positive.")
         if minimum < 0:
@@ -183,32 +229,8 @@ class GeometryMeasurePartition(StrictModule):
                 f"num_points={n} cannot allocate minimum_per_stratum={minimum} across {self.num_strata} strata."
             )
 
-        target_mass = self.measures / self.total_measure
-        if stratum_weights is None:
-            allocation_mass = target_mass
-        else:
-            weights = jnp.asarray(stratum_weights, dtype=jnp.float64).reshape((-1,))
-            if weights.shape != self.measures.shape:
-                raise ValueError("stratum_weights must have shape (num_strata,).")
-            weights = jnp.maximum(jnp.nan_to_num(weights, nan=0.0), 0.0)
-            allocation_mass = target_mass * weights
-            allocation_mass = jnp.where(
-                jnp.sum(allocation_mass) > 0.0,
-                allocation_mass / jnp.sum(allocation_mass),
-                target_mass,
-            )
-
-        remaining = n - minimum * self.num_strata
-        quotas = allocation_mass * remaining
-        extras = jnp.floor(quotas).astype(jnp.int32)
-        leftover = remaining - int(jnp.sum(extras))
-        order = jnp.argsort(quotas - extras)[::-1]
-        extras = extras.at[order[:leftover]].add(1)
-        counts = extras + minimum
-        strata = jnp.repeat(
-            jnp.arange(self.num_strata, dtype=jnp.int32),
-            counts,
-            total_repeat_length=n,
+        target_mass, counts, strata = _allocate_strata(
+            self.measures, stratum_weights, n, minimum
         )
 
         vertices = self.vertices[strata]
@@ -294,35 +316,14 @@ class BoundaryAtlasPartition(StrictModule):
         stratum_weights: Array | None = None,
         minimum_per_stratum: int = 0,
     ) -> tuple[Array, Array, Array]:
-        n = int(num_points)
-        minimum = int(minimum_per_stratum)
+        n = index(num_points)
+        minimum = index(minimum_per_stratum)
         if n <= 0:
             raise ValueError("num_points must be positive.")
         if minimum < 0 or n < minimum * self.num_strata:
             raise ValueError("Requested points cannot satisfy minimum_per_stratum.")
-        target_mass = self.measures / self.total_measure
-        if stratum_weights is None:
-            allocation_mass = target_mass
-        else:
-            weights = jnp.asarray(stratum_weights, dtype=jnp.float64).reshape((-1,))
-            if weights.shape != self.measures.shape:
-                raise ValueError("stratum_weights must have shape (num_strata,).")
-            weighted = target_mass * jnp.maximum(jnp.nan_to_num(weights, nan=0.0), 0.0)
-            allocation_mass = jnp.where(
-                jnp.sum(weighted) > 0.0,
-                weighted / jnp.sum(weighted),
-                target_mass,
-            )
-        remaining = n - minimum * self.num_strata
-        quotas = allocation_mass * remaining
-        extras = jnp.floor(quotas).astype(jnp.int32)
-        leftover = remaining - int(jnp.sum(extras))
-        order = jnp.argsort(quotas - extras)[::-1]
-        counts = extras.at[order[:leftover]].add(1) + minimum
-        strata = jnp.repeat(
-            jnp.arange(self.num_strata, dtype=jnp.int32),
-            counts,
-            total_repeat_length=n,
+        target_mass, counts, strata = _allocate_strata(
+            self.measures, stratum_weights, n, minimum
         )
         reference_key, selection_key, permutation_key = jr.split(key, 3)
         random_reference = jr.uniform(
@@ -347,7 +348,9 @@ class BoundaryAtlasPartition(StrictModule):
         )
         selection = jr.categorical(
             selection_key,
-            jnp.log(jnp.maximum(density, jnp.finfo(density.dtype).tiny)),
+            jnp.where(
+                density > 0.0, jnp.log(jnp.where(density > 0.0, density, 1.0)), -jnp.inf
+            ),
             axis=1,
         )
         selected_reference = candidates[jnp.arange(n), selection]

@@ -409,6 +409,115 @@ def _validation_queries(
     )
 
 
+def _audit_deep_picard_candidate(
+    problem: BSDEProblem,
+    sampling_plan: FeynmanKacSamplingPlan,
+    temporary: FunctionalSolver,
+    current: FunctionalSolver,
+    validation_labels: FeynmanKacLabelBatch,
+    value_name: str,
+    control_name: str | None,
+    root_key: PRNGKey,
+    outer: int,
+    previous_target_error: Array | None,
+    /,
+) -> tuple[Array, Array, Array, Array, Array, Array, Array, Array]:
+    """Measure one updated field on shared frozen labels and a terminal probe."""
+    old_values, _ = _model_predictions(
+        problem,
+        temporary,
+        validation_labels,
+        value_name=value_name,
+        control_name=control_name,
+        key=jr.fold_in(root_key, 300 + outer),
+    )
+    new_values, new_controls = _model_predictions(
+        problem,
+        current,
+        validation_labels,
+        value_name=value_name,
+        control_name=control_name,
+        key=jr.fold_in(root_key, 400 + outer),
+    )
+    iterate_rmse = _masked_rmse(
+        new_values - old_values,
+        validation_labels.valid,
+        problem.output_shape,
+    )
+    target_rmse = _masked_rmse(
+        new_values - validation_labels.value_targets,
+        validation_labels.valid,
+        problem.output_shape,
+    )
+    target_norm = _masked_rmse(
+        validation_labels.value_targets,
+        validation_labels.valid,
+        problem.output_shape,
+    )
+    relative_rmse = target_rmse / jnp.maximum(target_norm, 1e-12)
+    if validation_labels.control_targets is None or new_controls is None:
+        control_rmse = jnp.asarray(jnp.nan)
+    else:
+        control_rmse = _masked_rmse(
+            new_controls - validation_labels.control_targets,
+            validation_labels.control_valid,
+            problem.output_shape + problem.noise_shape,
+        )
+    terminal_times = jnp.full_like(
+        validation_labels.query_times,
+        sampling_plan.terminal_time,
+    )
+    terminal_targets = _terminal_values(problem, validation_labels.query_states)
+    terminal_labels = eqx.tree_at(
+        lambda batch: (batch.query_times, batch.value_targets),
+        validation_labels,
+        (terminal_times, terminal_targets),
+    )
+    terminal_predictions, _ = _model_predictions(
+        problem,
+        current,
+        terminal_labels,
+        value_name=value_name,
+        control_name=control_name,
+        key=jr.fold_in(root_key, 500 + outer),
+    )
+    terminal_rmse = _masked_rmse(
+        terminal_predictions - terminal_targets,
+        validation_labels.valid,
+        problem.output_shape,
+    )
+    finite_standard_errors = jnp.where(
+        jnp.isfinite(validation_labels.value_standard_errors),
+        validation_labels.value_standard_errors,
+        0.0,
+    )
+    target_variance = jnp.mean(
+        finite_standard_errors**2 * float(validation_labels.source_path_count)
+    )
+    contraction = (
+        jnp.asarray(jnp.nan)
+        if previous_target_error is None
+        else target_rmse / jnp.maximum(previous_target_error, 1e-12)
+    )
+    finite = (
+        jnp.isfinite(iterate_rmse)
+        & jnp.isfinite(target_rmse)
+        & jnp.isfinite(relative_rmse)
+        & jnp.isfinite(terminal_rmse)
+        & (jnp.isnan(control_rmse) | jnp.isfinite(control_rmse))
+    )
+    return (
+        iterate_rmse,
+        target_rmse,
+        relative_rmse,
+        control_rmse,
+        terminal_rmse,
+        target_variance,
+        contraction,
+        finite,
+    )
+
+
 def solve_deep_picard(
     solver: FunctionalSolver,
     problem: BSDEProblem,
@@ -603,88 +712,26 @@ def solve_deep_picard(
             paths=validation_paths,
             key=jr.fold_in(root_key, 8000),
         )
-        old_values, _ = _model_predictions(
+        (
+            iterate_rmse,
+            target_rmse,
+            relative_rmse,
+            control_rmse,
+            terminal_rmse,
+            target_variance,
+            contraction,
+            finite,
+        ) = _audit_deep_picard_candidate(
             problem,
+            sampling_plan,
             temporary,
-            validation_labels,
-            value_name=value_name,
-            control_name=control_name,
-            key=jr.fold_in(root_key, 300 + outer),
-        )
-        new_values, new_controls = _model_predictions(
-            problem,
             current,
             validation_labels,
-            value_name=value_name,
-            control_name=control_name,
-            key=jr.fold_in(root_key, 400 + outer),
-        )
-        iterate_rmse = _masked_rmse(
-            new_values - old_values,
-            validation_labels.valid,
-            problem.output_shape,
-        )
-        target_rmse = _masked_rmse(
-            new_values - validation_labels.value_targets,
-            validation_labels.valid,
-            problem.output_shape,
-        )
-        target_norm = _masked_rmse(
-            validation_labels.value_targets,
-            validation_labels.valid,
-            problem.output_shape,
-        )
-        relative_rmse = target_rmse / jnp.maximum(target_norm, 1e-12)
-        if validation_labels.control_targets is None or new_controls is None:
-            control_rmse = jnp.asarray(jnp.nan)
-        else:
-            control_rmse = _masked_rmse(
-                new_controls - validation_labels.control_targets,
-                validation_labels.control_valid,
-                problem.output_shape + problem.noise_shape,
-            )
-        terminal_times = jnp.full_like(
-            validation_labels.query_times,
-            sampling_plan.terminal_time,
-        )
-        terminal_targets = _terminal_values(problem, validation_labels.query_states)
-        terminal_labels = eqx.tree_at(
-            lambda batch: (batch.query_times, batch.value_targets),
-            validation_labels,
-            (terminal_times, terminal_targets),
-        )
-        terminal_predictions, _ = _model_predictions(
-            problem,
-            current,
-            terminal_labels,
-            value_name=value_name,
-            control_name=control_name,
-            key=jr.fold_in(root_key, 500 + outer),
-        )
-        terminal_rmse = _masked_rmse(
-            terminal_predictions - terminal_targets,
-            validation_labels.valid,
-            problem.output_shape,
-        )
-        finite_standard_errors = jnp.where(
-            jnp.isfinite(validation_labels.value_standard_errors),
-            validation_labels.value_standard_errors,
-            0.0,
-        )
-        target_variance = jnp.mean(
-            finite_standard_errors**2 * float(validation_labels.source_path_count)
-        )
-        contraction = (
-            jnp.asarray(jnp.nan)
-            if previous_target_error is None
-            else target_rmse / jnp.maximum(previous_target_error, 1e-12)
-        )
-        finite = (
-            jnp.isfinite(iterate_rmse)
-            & jnp.isfinite(target_rmse)
-            & jnp.isfinite(relative_rmse)
-            & jnp.isfinite(terminal_rmse)
-            & (jnp.isnan(control_rmse) | jnp.isfinite(control_rmse))
+            value_name,
+            control_name,
+            root_key,
+            outer,
+            previous_target_error,
         )
         step_values.append(jnp.asarray(outer + 1))
         iterate_errors.append(iterate_rmse)

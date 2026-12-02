@@ -69,12 +69,9 @@ def test_stochastic_transition_view_preserves_paths_masks_and_split_provenance()
     assert trajectory_groups[1].isdisjoint(trajectory_groups[2])
     assert set.union(*trajectory_groups) == set(trajectory.trajectory_ids)
     assert all(
-        record.identities["physical_case"] == "heat-case"
-        # ty: ignore[not-iterable]
-        for record in dataset.provenance
+        record.identities["physical_case"] == "heat-case" for record in dataset.provenance
     )
     assert all(
         record.identities["parameters"] == "diffusivity:0.1"
-        # ty: ignore[not-iterable]
         for record in dataset.provenance
     )

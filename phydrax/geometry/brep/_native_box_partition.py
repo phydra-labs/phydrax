@@ -32,7 +32,9 @@ from ._patches import ExactLineCurve, ExtrusionSurface, LineCurve, PlanePatch
 if TYPE_CHECKING:
     from ._partition import (
         BRepPartitionOperand,
+        BRepPartitionPatch,
         BRepPartitionPlan,
+        BRepPartitionRegion,
         BRepPartitionResult,
     )
 
@@ -1658,6 +1660,50 @@ def _build_box_operand_graphs(
     return tuple(operand_graphs)
 
 
+def _box_partition_regions_and_interfaces(
+    model: BRepModel,
+    solid_owner: tuple[str, ...],
+    precedence: tuple[str, ...],
+) -> tuple[tuple[BRepPartitionRegion, ...], tuple[BRepPartitionPatch, ...]]:
+    from ._partition import BRepPartitionPatch, BRepPartitionRegion
+
+    rank = {name: index for index, name in enumerate(precedence)}
+    regions = tuple(
+        BRepPartitionRegion(
+            name,
+            tuple(
+                model.solid_ids[index]
+                for index, owner in enumerate(solid_owner)
+                if owner == name
+            ),
+        )
+        for name in precedence
+    )
+    region_for_solid = dict(enumerate(solid_owner))
+    grouped_faces: dict[tuple[str, ...], list[BRepEntityId]] = {}
+    for face_index, solids in enumerate(model.topology.face_solids):
+        adjacent = tuple(
+            sorted((region_for_solid[index] for index in solids), key=rank.__getitem__)
+        )
+        if len(adjacent) not in (1, 2):
+            raise RuntimeError(
+                "Native box arrangement produced a nonmanifold partition face."
+            )
+        grouped_faces.setdefault(adjacent, []).append(model.face_ids[face_index])
+    patches = tuple(
+        BRepPartitionPatch(
+            "interface:" + ":".join(adjacent),
+            tuple(face_ids),
+            adjacent,
+        )
+        for adjacent, face_ids in sorted(
+            grouped_faces.items(),
+            key=lambda item: tuple(rank[value] for value in item[0]),
+        )
+    )
+    return regions, patches
+
+
 def partition_native_boxes(
     plan: BRepPartitionPlan,
     /,
@@ -1667,8 +1713,6 @@ def partition_native_boxes(
     """Partition exact native ``brep_box`` operands without external CAD engines."""
     from ._partition import (
         _entity_occurrence_id,
-        BRepPartitionPatch,
-        BRepPartitionRegion,
         BRepPartitionReport,
         BRepPartitionResult,
         cad_revision_from_brep_model,
@@ -1678,8 +1722,6 @@ def partition_native_boxes(
     model, layout = _build_model(atoms, plan, tessellation)
     source_revision, source_occurrence_ids = _composite_revision(plan, plan.operands)
     target_revision = cad_revision_from_brep_model(model)
-    rank = {name: index for index, name in enumerate(plan.policy.region_precedence)}
-    solid_owner = layout.solid_owners
     sources = _collect_box_source_entities(plan, source_occurrence_ids)
     target_solid_occurrences: dict[int, tuple[str, tuple[str, ...]]] = {}
     target_face_occurrences: dict[tuple[int, int], str] = {}
@@ -1796,38 +1838,8 @@ def partition_native_boxes(
         coverage,
     )
     graph = AssociationGraph(source_revision, target_revision, transaction)
-    regions = tuple(
-        BRepPartitionRegion(
-            name,
-            tuple(
-                model.solid_ids[index]
-                for index, owner in enumerate(solid_owner)
-                if owner == name
-            ),
-        )
-        for name in plan.policy.region_precedence
-    )
-    region_for_solid = dict(enumerate(solid_owner))
-    grouped_faces: dict[tuple[str, ...], list[BRepEntityId]] = {}
-    for face_index, solids in enumerate(model.topology.face_solids):
-        adjacent = tuple(
-            sorted((region_for_solid[index] for index in solids), key=rank.__getitem__)
-        )
-        if len(adjacent) not in (1, 2):
-            raise RuntimeError(
-                "Native box arrangement produced a nonmanifold partition face."
-            )
-        grouped_faces.setdefault(adjacent, []).append(model.face_ids[face_index])
-    patches = tuple(
-        BRepPartitionPatch(
-            "interface:" + ":".join(adjacent),
-            tuple(face_ids),
-            adjacent,
-        )
-        for adjacent, face_ids in sorted(
-            grouped_faces.items(),
-            key=lambda item: tuple(rank[value] for value in item[0]),
-        )
+    regions, patches = _box_partition_regions_and_interfaces(
+        model, layout.solid_owners, plan.policy.region_precedence
     )
     source_edge_ids = {edge.source_occurrence_id for edge in correspondences}
     target_edge_ids = {edge.target_occurrence_id for edge in correspondences}

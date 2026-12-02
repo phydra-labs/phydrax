@@ -23,7 +23,7 @@ from tests._control_systems import (
 )
 
 
-def test_ilqr_scenario_1() -> None:
+def test_ilqr_policy_feedback_uses_quaternion_pose_local_error() -> None:
     geometry = phx.metrix.QuaternionPoseStateGeometry()
     local_space = phx.linalg.ArraySpace((6,), dtype=jnp.float32)
     state_layout = phx.dynamics.StateLayout(
@@ -57,6 +57,9 @@ def test_ilqr_scenario_1() -> None:
     np.testing.assert_allclose(nominal, jnp.asarray([0.3]))
     np.testing.assert_allclose(equivalent, nominal)
     assert policy.feedback.shape == (1, 1, 6)
+
+
+def test_ilqr_improves_nonlinear_pendulum_and_cartpole() -> None:
     for kind in ["pendulum", "cartpole"]:
         problem = _nonlinear_problem(kind)
         result = solve_ilqr(
@@ -73,6 +76,9 @@ def test_ilqr_scenario_1() -> None:
         assert np.all(np.diff(history) < 0.0)
         assert np.all(np.isfinite(result.trajectory.states))
         assert np.all(np.isfinite(result.trajectory.controls))
+
+
+def test_ilqr_rejects_non_positive_definite_backward_pass_without_fallback() -> None:
     problem = _problem(
         lambda time, state, control, args: state,
         jnp.array([0.0, 1.0, 2.0]),
@@ -89,6 +95,9 @@ def test_ilqr_scenario_1() -> None:
     assert int(result.diagnostics.failed_step) == 1
     assert result.diagnostics.regularized_minimum_curvature_history[0] < 0.0
     assert not bool(result.successful)
+
+
+def test_ilqr_reports_line_search_rejection_without_changing_nominal_controls() -> None:
     problem = _problem(
         lambda time, state, control, args: state,
         jnp.array([0.0, 1.0, 2.0]),
@@ -112,6 +121,11 @@ def test_ilqr_scenario_1() -> None:
     assert int(result.diagnostics.line_search_evaluations_history[-1]) == 1
     np.testing.assert_array_equal(result.trajectory.controls, initial)
     assert not bool(result.successful)
+
+
+def test_ilqr_is_deterministic_and_policy_rolls_out_through_public_control_problem() -> (
+    None
+):
     problem = _nonlinear_problem("pendulum")
     initial = jnp.zeros((problem.time_grid.num_steps, 1))
     first = solve_ilqr(problem, initial, max_iterations=8, regularization=1e-4)
@@ -130,6 +144,11 @@ def test_ilqr_scenario_1() -> None:
     np.testing.assert_allclose(
         replay.controls, first.trajectory.controls, rtol=2e-6, atol=2e-6
     )
+
+
+def test_differential_ilqr_requires_selected_flow_and_propagates_failed_integration() -> (
+    None
+):
     grid = phx.dynamics.TimeGrid(
         jnp.array([0.0, 0.5, 1.0, 1.5]), time_id="failed-flow-time"
     )

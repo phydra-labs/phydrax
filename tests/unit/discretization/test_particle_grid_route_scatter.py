@@ -44,7 +44,7 @@ def _manual(state: Any, payload: Any, target_size: Any) -> Any:
     )
 
 
-def test_particle_grid_route_scatter_scenario_1() -> None:
+def test_route_payload_scatter_matches_manual_sum() -> None:
     for accumulation in ["fast", "deterministic", "compensated"]:
         prepared = _prepared(accumulation=accumulation)
         position = jnp.asarray([[0.13], [0.52], [0.88]])
@@ -63,6 +63,9 @@ def test_particle_grid_route_scatter_scenario_1() -> None:
         assert bool(result.successful)
         assert int(result.valid_route_count) == int(jnp.sum(state.stencil.valid))
         np.testing.assert_allclose(result.values, expected, rtol=2e-13, atol=2e-13)
+
+
+def test_route_scatter_rejects_wrong_layout_and_foreign_state() -> None:
     prepared = _prepared()
     state = prepared.build(jnp.asarray([[0.13], [0.52], [0.88]]))
     with pytest.raises(ValueError, match="Route payload must begin"):
@@ -74,6 +77,9 @@ def test_particle_grid_route_scatter_scenario_1() -> None:
             state,
             jnp.ones((3, prepared.route_width, 1)),
         )
+
+
+def test_deterministic_route_scatter_is_particle_id_order_invariant() -> None:
     position = jnp.asarray([[0.13], [0.52], [0.88]])
     payload = jnp.arange(18, dtype=jnp.float64).reshape((3, 3, 2))
     first = _prepared(particle_ids=(7, 2, 11))

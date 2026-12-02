@@ -171,7 +171,7 @@ class _Executor:
         return self.results.pop(0)
 
 
-def test_commercial_service_scenario_1() -> None:
+def test_transaction_rollback_outbox_idempotency_audit_and_quota_recovery() -> None:
     store = SQLiteServiceStore()
     quota = TenantQuota(2, 2, 4096, 0, 1024)
     resources = ResourceRequest(1, 1024)
@@ -225,6 +225,9 @@ def test_commercial_service_scenario_1() -> None:
     assert store.quota_usage("tenant").active_jobs == 1
     store.verify_audit_chain()
     assert store.reconcile_quota("tenant", ()).active_jobs == 0
+
+
+def test_outbox_dispatcher_releases_failures_for_durable_retry() -> None:
     store = SQLiteServiceStore()
     with store.transaction() as transaction:
         transaction.enqueue(
@@ -263,6 +266,9 @@ def test_commercial_service_scenario_1() -> None:
     assert dispatcher.dispatch_once("worker", 40).delivered_message_ids == ("message",)
     effects = store.claim_outbox("effect-worker", 41)
     assert tuple(message.message_id for message in effects) == ("effect",)
+
+
+def test_durable_request_id_rejects_conflicting_payload() -> None:
     store = SQLiteServiceStore()
     first = DurableJobRecord(
         "one", "tenant", "request", "0" * 64, JobState.QUEUED, 1, {}, 1, 1
@@ -491,7 +497,7 @@ def test_scheduler_timeout_kills_descendants_that_ignore_sigterm(tmp_path: Any) 
         pytest.fail("Scheduler timeout left a descendant process running.")
 
 
-def test_commercial_service_scenario_2() -> None:
+def test_subprocess_executor_preserves_command_and_result() -> None:
     executor = SubprocessCommandExecutor(
         timeout_seconds=5.0,
         maximum_response_bytes=16,
@@ -507,6 +513,9 @@ def test_commercial_service_scenario_2() -> None:
                 "import sys; sys.stdout.buffer.write(b'x' * 17)",
             )
         )
+
+
+def test_slurm_scheduler_reads_submission_and_normalizes_state() -> None:
     executor = _Executor(
         [
             CommandResult(0, "42;cluster\n", ""),
@@ -572,6 +581,9 @@ def test_commercial_service_scenario_2() -> None:
     assert decoded.startswith("#!/bin/sh\nset -eu\nexec srun ")
     assert "--ntasks=2" in decoded
     assert "'; rm -rf /'" in decoded
+
+
+def test_slurm_retry_refuses_different_request_for_same_identity() -> None:
     executor = _Executor([CommandResult(0, "42\n", "")])
     ledger = SQLiteServiceStore()
     # ty: ignore[invalid-argument-type]
@@ -587,6 +599,9 @@ def test_commercial_service_scenario_2() -> None:
     with pytest.raises(IntegrityError, match="different request"):
         scheduler.submit(replace(original, job_name="different-name"))
     assert len(executor.argv) == 1
+
+
+def test_kubernetes_scheduler_rejects_response_over_byte_limit() -> None:
     transport = _KubernetesTransport()
     transport.responses.append(HTTPResponse(200, {}, b"x" * 9))
     scheduler = KubernetesScheduler(
@@ -766,7 +781,7 @@ def test_jwks_ed25519_claims_and_key_rotation() -> None:
         validator.validate(issue(new, "new", aud="other"))
 
 
-def test_commercial_service_scenario_3() -> None:
+def test_mtls_san_expiry_and_issuer_policy() -> None:
     policy = MTLSCertificatePolicy("cluster.example", frozenset({"1" * 64}), 100, 0)
     certificate = WorkloadCertificate(
         ("spiffe://cluster.example/ns/tenant/sa/worker",), 10, 50, "0" * 64, "1" * 64
@@ -777,10 +792,16 @@ def test_commercial_service_scenario_3() -> None:
     wrong_san = replace(certificate, san_uris=("spiffe://other.example/worker",))
     with pytest.raises(AuthenticationError, match="SPIFFE"):
         policy.validate(wrong_san, 20)
+
+
+def test_hmac_signing_key_repr_does_not_disclose_secret() -> None:
     secret = b"not-for-logs-" + b"x" * 32
     rendered = repr(HMACSigningKey("key", secret))
     assert secret.hex() not in rendered
     assert repr(secret) not in rendered
+
+
+def test_short_lived_scoped_secrets_and_redaction() -> None:
     clock = _Clock(10)
     broker = LocalSecretHandleBroker(clock=clock, maximum_lifetime_seconds=60)
     handle = broker.issue(
@@ -846,7 +867,7 @@ def test_injected_kms_sign_and_verify() -> None:
         )
 
 
-def test_commercial_service_scenario_4() -> None:
+def test_support_bundle_is_allowlisted_redacted_and_privacy_bounded() -> None:
     telemetry = HostTelemetrySnapshot.create(
         (
             TelemetryDatum("safe", 1, "count", PrivacyClassification.INTERNAL, 10),
@@ -875,6 +896,9 @@ def test_commercial_service_scenario_4() -> None:
     assert (
         "unknown" not in bundle.sections and "unlisted" not in bundle.sections["runtime"]
     )
+
+
+def test_provider_construction_has_no_network_or_telemetry_effects() -> None:
     transport = _KubernetesTransport()
     KubernetesScheduler("https://cluster.example", "credential", transport)
     HTTPSJWKSProvider(
@@ -884,6 +908,9 @@ def test_commercial_service_scenario_4() -> None:
         clock=_Clock(10),
     )
     assert transport.requests == []
+
+
+def test_provider_failure_preserves_exact_exception_status_and_message() -> None:
     service = InProcessReferenceService(
         _ServiceValidator(),
         ScopeTenantAuthorizer(),
@@ -910,6 +937,8 @@ def test_commercial_service_scenario_4() -> None:
     )
     assert failed.failure.message == "provider refused exact problem identity"
 
+
+def test_bearer_token_resource_limits_precede_validators_and_crypto() -> None:
     class IngressValidator:
         called = False
 
