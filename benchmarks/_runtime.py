@@ -19,6 +19,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, fields, is_dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from types import MappingProxyType
 from typing import Any, Literal, Protocol, TypeVar
 
 import jax
@@ -194,6 +195,79 @@ class DurationDistribution:
 
     def to_milliseconds_dict(self) -> dict[str, Any]:
         return self.to_dict(unit="milliseconds")
+
+
+@dataclass(frozen=True, slots=True)
+class PairedBenchmarkResult:
+    """Alternating-order paired benchmark timings and validation evidence."""
+
+    order_schedule: tuple[tuple[str, ...], ...]
+    distributions: Mapping[str, DurationDistribution]
+    settle_seconds: float
+    validated_samples: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.distributions, Mapping):
+            raise TypeError(
+                "distributions must be a mapping of entry names to DurationDistribution."
+            )
+        normalized_distributions: dict[str, DurationDistribution] = {}
+        for name, distribution in self.distributions.items():
+            _validate_entry_name(name)
+            if not isinstance(distribution, DurationDistribution):
+                raise TypeError(
+                    f"Distribution for {name!r} must be a DurationDistribution."
+                )
+            normalized_distributions[name] = distribution
+        if len(normalized_distributions) < 2:
+            raise ValueError("PairedBenchmarkResult requires at least two distributions.")
+        expected_names = set(normalized_distributions)
+        if isinstance(self.order_schedule, (str, bytes)) or not isinstance(
+            self.order_schedule, Sequence
+        ):
+            raise TypeError(
+                "order_schedule must be a sequence of per-trial entry-name tuples."
+            )
+        schedule_items: list[tuple[str, ...]] = []
+        for trial_order in self.order_schedule:
+            if isinstance(trial_order, (str, bytes)) or not isinstance(
+                trial_order, Sequence
+            ):
+                raise TypeError(
+                    "Each trial in order_schedule must be a sequence of entry names."
+                )
+            trial_tuple = tuple(trial_order)
+            if (
+                len(trial_tuple) != len(normalized_distributions)
+                or any(not isinstance(name, str) for name in trial_tuple)
+                or set(trial_tuple) != expected_names
+            ):
+                raise ValueError(
+                    "Each trial in order_schedule must be a permutation of the entry names."
+                )
+            schedule_items.append(trial_tuple)
+        schedule = tuple(schedule_items)
+        settle = _validate_settle_seconds(self.settle_seconds)
+        _validate_nonnegative_exact_int(self.validated_samples, "validated_samples")
+        object.__setattr__(self, "order_schedule", schedule)
+        object.__setattr__(
+            self, "distributions", MappingProxyType(normalized_distributions)
+        )
+        object.__setattr__(self, "settle_seconds", settle)
+
+    def to_dict(self, *, unit: _DurationUnit = "seconds") -> dict[str, Any]:
+        """Serialize schedule, distributions in one explicit unit, settle time, and count."""
+        if unit not in ("seconds", "milliseconds"):
+            raise ValueError("Duration unit must be 'seconds' or 'milliseconds'.")
+        return {
+            "order_schedule": [list(order) for order in self.order_schedule],
+            "distributions": {
+                name: distribution.to_dict(unit=unit)
+                for name, distribution in self.distributions.items()
+            },
+            "settle_seconds": self.settle_seconds,
+            "validated_samples": self.validated_samples,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -435,6 +509,130 @@ def measure_repeated(
         result, elapsed = measure_synchronized(operation, synchronizer=synchronizer)
         samples.append(elapsed)
     return result, DurationDistribution(tuple(samples))
+
+
+def _validate_entry_name(name: object) -> str:
+    if not isinstance(name, str):
+        raise TypeError("Entry name must be a string.")
+    if not name or name.strip() != name:
+        raise ValueError(f"Entry name must be a non-empty stripped string; got {name!r}.")
+    return name
+
+
+def _validate_nonnegative_exact_int(value: object, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{field} must be an integer.")
+    if value < 0:
+        raise ValueError(f"{field} must be nonnegative.")
+    return value
+
+
+def _validate_positive_exact_int(value: object, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{field} must be an integer.")
+    if value < 1:
+        raise ValueError(f"{field} must be positive.")
+    return value
+
+
+def _validate_settle_seconds(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError("settle_seconds must be a finite nonnegative real number.")
+    settle = float(value)
+    if not math.isfinite(settle) or settle < 0.0:
+        raise ValueError("settle_seconds must be finite and nonnegative.")
+    return settle
+
+
+def _validate_paired_entries[T](
+    entries: Sequence[tuple[str, Callable[[], T]]],
+) -> tuple[tuple[str, Callable[[], T]], ...]:
+    if isinstance(entries, (str, bytes)) or not isinstance(entries, Sequence):
+        raise TypeError("entries must be a sequence of (name, operation) pairs.")
+    if len(entries) < 2:
+        raise ValueError("entries must contain at least two named operations.")
+    normalized: list[tuple[str, Callable[[], T]]] = []
+    seen: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, tuple) or len(entry) != 2:
+            raise TypeError("Each entry must be a (name, operation) pair.")
+        raw_name, operation = entry
+        name = _validate_entry_name(raw_name)
+        if name in seen:
+            raise ValueError(f"Duplicate entry name: {name!r}.")
+        if not callable(operation):
+            raise TypeError(f"Operation for entry {name!r} must be callable.")
+        seen.add(name)
+        normalized.append((name, operation))
+    return tuple(normalized)
+
+
+def measure_paired_alternating[T](
+    entries: Sequence[tuple[str, Callable[[], T]]],
+    *,
+    warmup: int = 1,
+    repeats: int = 5,
+    settle_seconds: float = 0.0,
+    synchronizer: Callable[[T], object] = synchronize,
+    validator: Callable[[str, T], None] | None = None,
+) -> tuple[dict[str, T], PairedBenchmarkResult]:
+    """Run synchronized paired trials rotating entry order on each repeat.
+
+    Warmup rounds execute entries in input order before measured trials and are
+    excluded from the returned timing distributions. When ``validator`` is
+    provided, it runs outside the timed interval on every warmup and measured
+    output and fails fast on the first error.
+    """
+    normalized = _validate_paired_entries(entries)
+    warmup_rounds = _validate_nonnegative_exact_int(warmup, "warmup")
+    repeat_count = _validate_positive_exact_int(repeats, "repeats")
+    settle = _validate_settle_seconds(settle_seconds)
+    if not callable(synchronizer):
+        raise TypeError("synchronizer must be callable.")
+    if validator is not None and not callable(validator):
+        raise TypeError("validator must be callable or None.")
+
+    for _ in range(warmup_rounds):
+        for name, operation in normalized:
+            output = operation()
+            synchronizer(output)
+            if validator is not None:
+                validator(name, output)
+
+    entry_count = len(normalized)
+    samples: dict[str, list[float]] = {name: [] for name, _ in normalized}
+    latest_by_name: dict[str, T] = {}
+    order_schedule: list[tuple[str, ...]] = []
+    validated_samples = 0
+
+    for trial in range(repeat_count):
+        order = tuple(
+            normalized[(trial + slot) % entry_count] for slot in range(entry_count)
+        )
+        order_schedule.append(tuple(name for name, _ in order))
+        for name, operation in order:
+            if settle > 0.0:
+                time.sleep(settle)
+            started = time.perf_counter()
+            output = operation()
+            synchronizer(output)
+            elapsed = time.perf_counter() - started
+            if validator is not None:
+                validator(name, output)
+                validated_samples += 1
+            samples[name].append(elapsed)
+            latest_by_name[name] = output
+
+    last_outputs = {name: latest_by_name[name] for name, _ in normalized}
+    distributions = {
+        name: DurationDistribution(tuple(samples[name])) for name, _ in normalized
+    }
+    return last_outputs, PairedBenchmarkResult(
+        order_schedule=tuple(order_schedule),
+        distributions=distributions,
+        settle_seconds=settle,
+        validated_samples=validated_samples,
+    )
 
 
 def measure_lower_and_compile(
@@ -1062,6 +1260,7 @@ __all__ = [
     "CompilerEvidence",
     "DeviceEnvironment",
     "DurationDistribution",
+    "PairedBenchmarkResult",
     "RuntimeEnvironment",
     "benchmark_driver_fingerprint",
     "capture_benchmark_identity",
@@ -1072,6 +1271,7 @@ __all__ = [
     "logical_array_bytes",
     "measure_host",
     "measure_lower_and_compile",
+    "measure_paired_alternating",
     "measure_repeated",
     "measure_synchronized",
     "source_build_fingerprint",

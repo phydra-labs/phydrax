@@ -748,3 +748,224 @@ def test_array_tree_lineage_uint64_matches_independent_host_mix(
         if name != "base":
             assert lineage != observed["base"], name
     record_metal_execution(record_property, *results)
+
+
+def _ieee754_float32_extrema(
+    values: np.ndarray, initial: np.float32, kind: str, axis: int
+) -> np.ndarray:
+    # Independent host IEEE-754 oracle for StableHLO maximum/minimum:
+    # NaN propagates from any lane; +0.0 > -0.0 for signed-zero tie-breaking.
+    moved = np.moveaxis(np.asarray(values, dtype=np.float32), axis, -1)
+    flat = moved.reshape(-1, moved.shape[-1])
+    out = np.empty(flat.shape[0], dtype=np.float32)
+    init_is_nan = bool(np.isnan(initial))
+    init_arr = np.asarray([initial], dtype=np.float32)
+    for idx in range(flat.shape[0]):
+        row = flat[idx]
+        if init_is_nan or bool(np.any(np.isnan(row))):
+            out[idx] = np.float32(np.nan)
+            continue
+        combined = np.concatenate((init_arr, row))
+        extreme = np.max(combined) if kind == "max" else np.min(combined)
+        if extreme == np.float32(0.0):
+            zero_bits = combined[combined == np.float32(0.0)].view(np.uint32)
+            bits = (
+                np.bitwise_and.reduce(zero_bits)
+                if kind == "max"
+                else np.bitwise_or.reduce(zero_bits)
+            )
+            out[idx] = np.asarray(bits, dtype=np.uint32).view(np.float32)
+        else:
+            out[idx] = np.float32(extreme)
+    return out.reshape(moved.shape[:-1])
+
+
+@pytest.mark.parametrize("kind", ["max", "min"])
+def test_parallel_float32_extrema_large_nan_signed_zero_and_init(
+    device: jax.Device, record_property: RecordProperty, kind: str
+) -> None:
+    count = 1_048_576
+    reducer = lax.max if kind == "max" else lax.min
+    identity = np.float32(-np.inf if kind == "max" else np.inf)
+    program = jax.jit(lambda x, init: lax.reduce(x, init, reducer, (0,)))
+    init_dev = _put(np.asarray(identity, dtype=np.float32), device)
+    results: list[jax.Array] = []
+
+    ordinary = ((np.arange(count, dtype=np.int64) * 37) % 10_000 - 5_000).astype(
+        np.float32
+    ) / np.float32(1000.0)
+    ordinary[333_333] = np.float32(7.5)
+    ordinary[777_777] = np.float32(-7.5)
+    res_ordinary = program(_put(ordinary, device), init_dev)
+    expected_ordinary = np.asarray(7.5 if kind == "max" else -7.5, dtype=np.float32)
+    _assert_float_bits(np.asarray(res_ordinary), expected_ordinary)
+    results.append(res_ordinary)
+
+    for nan_index in (0, 257, count // 2, count - 1):
+        with_nan = ordinary.copy()
+        with_nan[nan_index] = np.float32(np.nan)
+        res_nan = program(_put(with_nan, device), init_dev)
+        _assert_float_bits(np.asarray(res_nan), np.asarray(np.nan, dtype=np.float32))
+        results.append(res_nan)
+
+    all_neg_zero = np.full(count, np.float32(-0.0), dtype=np.float32)
+    res_all_neg = program(_put(all_neg_zero, device), init_dev)
+    actual_all_neg = np.asarray(res_all_neg)
+    assert actual_all_neg.dtype == np.float32
+    assert actual_all_neg.view(np.uint32) == np.uint32(0x80000000)
+    results.append(res_all_neg)
+
+    single_pos_zero = all_neg_zero.copy()
+    single_pos_zero[524_289] = np.float32(0.0)
+    res_single_pos = program(_put(single_pos_zero, device), init_dev)
+    actual_single_pos = np.asarray(res_single_pos)
+    assert actual_single_pos.dtype == np.float32
+    expected_bits = np.uint32(0x00000000 if kind == "max" else 0x80000000)
+    assert actual_single_pos.view(np.uint32) == expected_bits
+    results.append(res_single_pos)
+
+    dominating_init = np.float32(10.0 if kind == "max" else -10.0)
+    res_dom_init = program(
+        _put(ordinary, device),
+        _put(np.asarray(dominating_init, dtype=np.float32), device),
+    )
+    _assert_float_bits(
+        np.asarray(res_dom_init), np.asarray(dominating_init, dtype=np.float32)
+    )
+    results.append(res_dom_init)
+
+    dominated_init = np.float32(-10.0 if kind == "max" else 10.0)
+    res_sub_init = program(
+        _put(ordinary, device), _put(np.asarray(dominated_init, dtype=np.float32), device)
+    )
+    _assert_float_bits(np.asarray(res_sub_init), expected_ordinary)
+    results.append(res_sub_init)
+
+    record_metal_execution(record_property, *results)
+
+
+@pytest.mark.parametrize("kind", ["max", "min"])
+def test_parallel_float32_extrema_multi_output_and_strided(
+    device: jax.Device, record_property: RecordProperty, kind: str
+) -> None:
+    reducer = lax.max if kind == "max" else lax.min
+    identity = np.float32(-np.inf if kind == "max" else np.inf)
+    init_dev = _put(np.asarray(identity, dtype=np.float32), device)
+
+    rows, cols = 64, 1024
+    host = ((np.arange(rows * cols, dtype=np.int64) * 19 + 7) % 4099 - 2049).astype(
+        np.float32
+    ).reshape(rows, cols) / np.float32(256.0)
+    # Row 0: all -0.0; row 1: -0.0 with one +0.0; row 2: +0.0 with one -0.0.
+    host[0, :] = np.float32(-0.0)
+    host[1, :] = np.float32(-0.0)
+    host[1, 777] = np.float32(0.0)
+    host[2, :] = np.float32(0.0)
+    host[2, 513] = np.float32(-0.0)
+    # Per-row NaN lanes at leading, trailing, and interior positions.
+    host[3, 0] = np.float32(np.nan)
+    host[4, cols - 1] = np.float32(np.nan)
+    host[5, 511] = np.float32(np.nan)
+    # Signed-zero columns for column-reduce verification.
+    host[:, 10] = np.float32(-0.0)
+    host[:, 11] = np.float32(-0.0)
+    host[37, 11] = np.float32(0.0)
+
+    host_dev = _put(host, device)
+    row_reduce = jax.jit(lambda x, init: lax.reduce(x, init, reducer, (1,)))
+    col_reduce = jax.jit(lambda x, init: lax.reduce(x, init, reducer, (0,)))
+    transpose_op = jax.jit(lambda x: x.T)
+
+    res_row = row_reduce(host_dev, init_dev)
+    expected_row = _ieee754_float32_extrema(host, identity, kind, axis=1)
+    _assert_float_bits(np.asarray(res_row), expected_row)
+
+    res_col = col_reduce(host_dev, init_dev)
+    expected_col = _ieee754_float32_extrema(host, identity, kind, axis=0)
+    _assert_float_bits(np.asarray(res_col), expected_col)
+
+    # Pre-materialized non-contiguous x.T views (length-1024 reduced axes).
+    transposed_dev = transpose_op(host_dev)
+    res_t_col = col_reduce(transposed_dev, init_dev)
+    _assert_float_bits(np.asarray(res_t_col), expected_row)
+
+    host_t_dev = _put(np.ascontiguousarray(host.T), device)
+    transposed_rows_dev = transpose_op(host_t_dev)
+    res_t_row = row_reduce(transposed_rows_dev, init_dev)
+    _assert_float_bits(np.asarray(res_t_row), expected_row)
+
+    # Transposed view created directly inside the compiled reduction.
+    res_inline_t = jax.jit(lambda x, init: lax.reduce(x.T, init, reducer, (0,)))(
+        host_dev, init_dev
+    )
+    _assert_float_bits(np.asarray(res_inline_t), expected_row)
+
+    record_metal_execution(
+        record_property, res_row, res_col, res_t_col, res_t_row, res_inline_t
+    )
+
+
+@pytest.mark.parametrize(
+    "dtype_name", ["int8", "uint8", "int32", "uint32", "int64", "uint64"]
+)
+@pytest.mark.parametrize("kind", ["max", "min"])
+def test_parallel_integer_extrema_full_width_boundaries(
+    device: jax.Device,
+    record_property: RecordProperty,
+    dtype_name: str,
+    kind: str,
+) -> None:
+    dtype = np.dtype(dtype_name)
+    info = np.iinfo(dtype)
+    reducer = lax.max if kind == "max" else lax.min
+    reference = np.maximum if kind == "max" else np.minimum
+    identity = np.asarray(info.min if kind == "max" else info.max, dtype=dtype)
+    program = jax.jit(lambda x, init: lax.reduce(x, init, reducer, (0,)))
+    init_dev = _put(identity, device)
+    results: list[jax.Array] = []
+
+    count = 4096
+    interior = ((np.arange(count, dtype=np.int64) % 17) + 10).astype(dtype)
+
+    # Full-width boundary values including INT64_MIN, INT64_MAX, UINT64_MAX, and 0.
+    extremes = interior.copy()
+    extremes[137] = dtype.type(info.min)
+    extremes[1025] = dtype.type(info.min + 1)
+    extremes[2049] = dtype.type(info.max)
+    extremes[3073] = dtype.type(info.max - 1)
+    extremes[3999] = dtype.type(0)
+    res_extremes = program(_put(extremes, device), init_dev)
+    expected_extremes = reference.reduce(extremes, axis=(0,), initial=identity)
+    assert res_extremes.dtype == dtype
+    np.testing.assert_array_equal(np.asarray(res_extremes), expected_extremes)
+    results.append(res_extremes)
+
+    # Distinguish max-1 from max (and min+1 from min) at full 64-bit integer width.
+    near_target = info.max - 1 if kind == "max" else info.min + 1
+    near_fill = info.max - 2 if kind == "max" else info.min + 2
+    near_boundary = np.full(count, dtype.type(near_fill), dtype=dtype)
+    near_boundary[257] = dtype.type(near_target)
+    res_near = program(_put(near_boundary, device), init_dev)
+    assert res_near.dtype == dtype
+    np.testing.assert_array_equal(
+        np.asarray(res_near), np.asarray(near_target, dtype=dtype)
+    )
+    results.append(res_near)
+
+    # Non-identity init dominating and dominated by interior values in [10, 26].
+    dominating_init = np.asarray(
+        info.max - 1 if kind == "max" else info.min + 1, dtype=dtype
+    )
+    res_dom = program(_put(interior, device), _put(dominating_init, device))
+    assert res_dom.dtype == dtype
+    np.testing.assert_array_equal(np.asarray(res_dom), dominating_init)
+    results.append(res_dom)
+
+    dominated_init = np.asarray(15, dtype=dtype)
+    res_sub = program(_put(interior, device), _put(dominated_init, device))
+    expected_sub = reference.reduce(interior, axis=(0,), initial=dominated_init)
+    assert res_sub.dtype == dtype
+    np.testing.assert_array_equal(np.asarray(res_sub), expected_sub)
+    results.append(res_sub)
+
+    record_metal_execution(record_property, *results)
