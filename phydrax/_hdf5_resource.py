@@ -110,7 +110,7 @@ def inspect_hdf5_resource(
             pending: list[tuple[str, Any]] = [("", handle)]
             while pending:
                 prefix, group = pending.pop()
-                for name in sorted(group.keys()):
+                for name in group:
                     link = group.get(name, getlink=True)
                     path = f"{prefix}/{name}"
                     if isinstance(link, h5py.ExternalLink):
@@ -186,6 +186,10 @@ def inspect_hdf5_resource(
                         )
                     total_dataset_bytes += logical_bytes
                     properties = item.id.get_create_plist()
+                    if properties.get_external_count():
+                        raise ResourceReadError(
+                            "policy", "HDF5 external dataset storage is disabled."
+                        )
                     filter_ids = tuple(
                         int(properties.get_filter(index)[0])
                         for index in range(properties.get_nfilters())
@@ -253,8 +257,8 @@ def _attribute_counts(
         attributes += 1
         if attributes > limits.max_attributes:
             raise ResourceReadError("limit", "HDF5 exceeds its attribute limit.")
-        value = np.asarray(item.attrs[name])
-        attribute_bytes += int(value.nbytes)
+        attr = item.attrs.get_id(name)
+        attribute_bytes += int(attr.get_storage_size())
         if attribute_bytes > limits.max_attribute_bytes:
             raise ResourceReadError("limit", "HDF5 exceeds its attribute byte limit.")
     return attributes, attribute_bytes

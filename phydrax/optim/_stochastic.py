@@ -14,9 +14,9 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 from jax import Array, core as jax_core
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._strict import StrictModule
 from .._tree_math import (
@@ -39,6 +39,7 @@ from ._iterative._types import (
     OptimizationTermination,
 )
 from ._newton_krylov import NewtonKrylov
+from ._transformation import apply_updates, OptState
 
 
 class SampleBatch(StrictModule):
@@ -103,7 +104,12 @@ class AbstractSamplingPolicy(StrictModule):
     """Explicit scenario sampling and refresh semantics."""
 
     policy_id: eqx.AbstractVar[str]
-    refresh: eqx.AbstractVar[str]
+    if TYPE_CHECKING:
+
+        @property
+        def refresh(self) -> str: ...
+    else:
+        refresh: eqx.AbstractVar[str]
 
     @abc.abstractmethod
     def sample(self, key: PRNGKey, iteration: int, /) -> SampleBatch:
@@ -119,7 +125,7 @@ class FixedSampling(AbstractSamplingPolicy):
         self.batch = SampleBatch(scenarios, weights)
 
     @property
-    def policy_id(self) -> str:
+    def policy_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return "fixed-sampling"
 
     @property
@@ -158,7 +164,7 @@ class MonteCarloSampling(AbstractSamplingPolicy):
         self.refresh = refresh
 
     @property
-    def policy_id(self) -> str:
+    def policy_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return "monte-carlo"
 
     def sample(self, key: PRNGKey, iteration: int, /) -> SampleBatch:
@@ -183,7 +189,7 @@ class ExpectationRisk(AbstractRiskMeasure):
         pass
 
     @property
-    def risk_id(self) -> str:
+    def risk_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return "expectation"
 
     def evaluate(self, losses: Array, weights: Array, /) -> Array:
@@ -202,7 +208,7 @@ class MeanVarianceRisk(AbstractRiskMeasure):
         self.coefficient = value
 
     @property
-    def risk_id(self) -> str:
+    def risk_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return "mean-variance"
 
     def evaluate(self, losses: Array, weights: Array, /) -> Array:
@@ -223,7 +229,7 @@ class CVaRRisk(AbstractRiskMeasure):
         self.alpha = value
 
     @property
-    def risk_id(self) -> str:
+    def risk_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return "cvar"
 
     def evaluate(self, losses: Array, weights: Array, /) -> Array:
@@ -253,7 +259,7 @@ class EntropicRisk(AbstractRiskMeasure):
         self.aversion = value
 
     @property
-    def risk_id(self) -> str:
+    def risk_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return "entropic"
 
     def evaluate(self, losses: Array, weights: Array, /) -> Array:
@@ -647,7 +653,7 @@ class AbstractStochasticMethod(StrictModule):
 #  status, accepted steps, rejected steps, evaluations, last batch)
 _AdamCarry: TypeAlias = tuple[
     PyTree[Array],
-    optax.OptState,
+    OptState,
     Array,
     Array,
     Array,
@@ -686,7 +692,7 @@ class StochasticAdam(AbstractStochasticMethod):
         self.learning_rate, self.beta1, self.beta2, self.epsilon = values
 
     @property
-    def method_id(self) -> str:
+    def method_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return "stochastic-adam"
 
     def solve(
@@ -809,15 +815,15 @@ class StochasticAdam(AbstractStochasticMethod):
             ).astype(jnp.int32)
 
             def perform_update(
-                operand: tuple[PyTree[Array], optax.OptState],
-            ) -> tuple[PyTree[Array], optax.OptState, Array]:
+                operand: tuple[PyTree[Array], OptState],
+            ) -> tuple[PyTree[Array], OptState, Array]:
                 values, state = operand
                 updates, next_optimizer_state = optimizer.update(
                     gradient,
                     state,
                     values,
                 )
-                candidate = optax.apply_updates(values, updates)
+                candidate = apply_updates(values, updates)
                 if problem.bounds is not None:
                     candidate = problem.bounds.project(candidate)
                 step_norm = _tree_norm(
@@ -830,8 +836,8 @@ class StochasticAdam(AbstractStochasticMethod):
                 return candidate, next_optimizer_state, step_norm
 
             def retain_parameters(
-                operand: tuple[PyTree[Array], optax.OptState],
-            ) -> tuple[PyTree[Array], optax.OptState, Array]:
+                operand: tuple[PyTree[Array], OptState],
+            ) -> tuple[PyTree[Array], OptState, Array]:
                 values, state = operand
                 return values, state, current_step_norm
 
@@ -973,7 +979,7 @@ class StochasticAdam(AbstractStochasticMethod):
         provenance = OptimizationProvenance(
             problem_id=problem.problem_id,
             method=self.method_id,
-            backend="optax",
+            backend="phydrax",
             backend_method="adam",
             globalization=problem.sampling.refresh,
             matrix_free=True,
@@ -1054,7 +1060,7 @@ class ProgressiveHedging(_AbstractConsensusMethod):
         __init__ = _AbstractConsensusMethod.__init__
 
     @property
-    def method_id(self) -> str:
+    def method_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return "progressive-hedging"
 
     @property
@@ -1069,7 +1075,7 @@ class ConsensusADMM(_AbstractConsensusMethod):
         __init__ = _AbstractConsensusMethod.__init__
 
     @property
-    def method_id(self) -> str:
+    def method_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return "consensus-admm"
 
     @property

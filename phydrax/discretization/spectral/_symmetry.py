@@ -193,7 +193,7 @@ class TensorSpectralSymmetry(StrictModule, NonTrainableState):
         return TensorSpectralSymmetry(
             self.discretization,
             axis_signs=signs,
-            translations=translations,
+            translations=tuple(float(value) for value in translations),
             component_matrix=matrix,
             component_count=self.component_count,
         )
@@ -205,7 +205,7 @@ class TensorSpectralSymmetry(StrictModule, NonTrainableState):
         return TensorSpectralSymmetry(
             self.discretization,
             axis_signs=self.axis_signs,
-            translations=translations,
+            translations=tuple(float(value) for value in translations),
             component_matrix=np.asarray(self.component_matrix).T,
             component_count=self.component_count,
         )

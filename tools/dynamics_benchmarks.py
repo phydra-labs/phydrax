@@ -1329,7 +1329,7 @@ def _comma_values(value: str, /) -> tuple[str, ...]:
 
 
 def _comma_integers(value: str, /) -> tuple[int, ...]:
-    # ty: ignore[invalid-return-type]
+    # ty: ignore[invalid-explicit-return]
     return tuple(_comma_values(value))
 
 

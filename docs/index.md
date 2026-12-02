@@ -78,7 +78,6 @@ $$
 ```python
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import phydrax as phx
 
 geom = phx.domain.GeometryDomain(
@@ -129,7 +128,7 @@ boundary_source = phx.integration.per_step(
 boundary_term = phx.terms.ResidualPenalty(boundary_condition, boundary_source, scale=10.0)
 
 solver = phx.solver.FunctionalSolver(functions={"u": u}, terms=[pde_term, boundary_term])
-solver = solver.solve(num_iter=20, optim=optax.adam(1e-3), seed=0)
+solver = solver.solve(num_iter=20, optim=phx.optim.adam(1e-3), seed=0)
 ```
 
 ## Installation

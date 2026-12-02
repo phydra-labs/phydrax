@@ -179,7 +179,7 @@ def test_shifted_contracts() -> None:
     assert refreshed.prepared_id == prepared.prepared_id
     assert refreshed.numeric_version == 1
     assert refreshed.refresh_count == 1
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert refreshed.projection.numeric_version == 1
     assert jnp.allclose(result.value, expected, rtol=1e-11, atol=1e-11)
 

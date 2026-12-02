@@ -106,7 +106,7 @@ def _measure(case: Case, preparation: float | None, repeats: int) -> dict[str, A
     arguments, upload = measure_synchronized(lambda: jax.device_put(host))
     compiled, timing = measure_lower_and_compile(
         # Equinox preserves the callable annotation but returns its lowering wrapper.
-        lambda: eqx.filter_jit(case.function).lower(*arguments),  # ty: ignore[unresolved-attribute]
+        lambda: eqx.filter_jit(case.function).lower(*arguments),  # ty: ignore[missing-attribute]
         lambda lowered: lowered.compile(),
     )
     first, first_seconds = measure_synchronized(lambda: compiled(*arguments))
@@ -167,7 +167,7 @@ def _measure(case: Case, preparation: float | None, repeats: int) -> dict[str, A
     derivative_function = case.derivative
     if derivative_function is not None:
         derivative, derivative_timing = measure_lower_and_compile(
-            lambda: eqx.filter_jit(derivative_function).lower(*arguments),  # ty: ignore[unresolved-attribute]
+            lambda: eqx.filter_jit(derivative_function).lower(*arguments),  # ty: ignore[missing-attribute]
             lambda lowered: lowered.compile(),
         )
         value, elapsed = measure_synchronized(lambda: derivative(*arguments))

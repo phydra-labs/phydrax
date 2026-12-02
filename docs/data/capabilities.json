@@ -1,5 +1,5 @@
 {
-  "catalog_id": "7a79187a64d5fd69f57abae9f7b5f4bcd65d36423945b6e823fb35ff5910003f",
+  "catalog_id": "6c9de80de021f073e24d6af5e0b215cd34f337fb2e0192624b4b80d247eb1793",
   "declarations": [
     {
       "capability": "accelerator.csr-1d",
@@ -40258,7 +40258,7 @@
     },
     {
       "capability": "core.sparse-ein",
-      "declaration_id": "05ad8bddec3bce481bcd598425020f0d578ffbb9abc1f63e549a202947fff164",
+      "declaration_id": "0bf5d071d695e4259fa70f2150485f7509e60affffb1d4875c8a580efae3e53e",
       "dependencies": [],
       "disposition": "candidate",
       "documentation": [],
@@ -40278,7 +40278,7 @@
           "dependencies": [],
           "kind": "capability-profile",
           "name": "core.sparse-ein.profile",
-          "profile_id": "3bf53c43a33c7afdd99b5241a581f5a7919d1458516643afd70c8a51c28da508",
+          "profile_id": "e2f867d07c65547d7070bca3711428b1fa23f474207ed2ef208e8e9fbda26e2e",
           "provider": "phydrax",
           "release_evidence": [],
           "released": false,
@@ -40291,13 +40291,13 @@
           "support_tuples": [
             {
               "attributes": {
-                "contraction": "opt-einsum-jax",
+                "contraction": "native-ein-jax",
                 "precision": "float64",
                 "sparse_routes": "masked-fixed-capacity"
               },
               "capability": "core.sparse-ein",
               "kind": "capability-support-tuple",
-              "support_tuple_id": "42daf52b4eb449bf211899e5b3414960ef4173ffc1faafeaa26452b55436402b"
+              "support_tuple_id": "8c57d1bc59ebbac49ee3a393b7b09c29c9a6e7676b38954b1f43a44e1d6a8bb2"
             }
           ],
           "version": "candidate"
@@ -55657,7 +55657,7 @@
     },
     {
       "capability": "privacy.control-plane",
-      "declaration_id": "c8d1c70da9f80a443bb9e4f27dc3420cc9a7cc50da6445b2d7476f0560428d33",
+      "declaration_id": "77cf3de42eaa06c99cd91e6ddb392c33d55c730563482975aa7775274792abb0",
       "dependencies": [],
       "disposition": "research",
       "documentation": [
@@ -55680,8 +55680,8 @@
           "dependencies": [],
           "kind": "capability-profile",
           "name": "privacy.operator-case-dpsgd.research",
-          "profile_id": "de0a057585fc38670821648e249e55e16c42f8b16979052ab9ff670e087fd919",
-          "provider": "jax-privacy",
+          "profile_id": "c55ab835ea568dc13e924a05414dffa7e7903e0d999269712a8657b1c979af79",
+          "provider": "phydrax-native",
           "release_evidence": [],
           "released": false,
           "required_gates": [
@@ -55695,78 +55695,6 @@
           "support_tuples": [
             {
               "attributes": {
-                "accountant": "pld",
-                "accountant-configuration": "pld-discretization-1e-4",
-                "accounting-provider-version": "0.6.0",
-                "adjacency": "add-or-remove-one",
-                "data-source": "in-memory-case-source",
-                "device-count": 1,
-                "dtype": "float64",
-                "mechanism": "gaussian-dp-sgd",
-                "microbatch-size": "none",
-                "prng-implementation": "threefry2x32",
-                "process-count": 1,
-                "provider-version": "2.0.0",
-                "randomness": "research-prng",
-                "sampling": "poisson",
-                "static-case-schema": "fixed",
-                "trust-model": "central",
-                "unit": "operator-case"
-              },
-              "capability": "privacy.control-plane",
-              "kind": "capability-support-tuple",
-              "support_tuple_id": "0bdc91ec2accf35b1e7fc8d4ca7ff43638111885ef92525e0a73c9aadd04197f"
-            },
-            {
-              "attributes": {
-                "accountant": "rdp",
-                "accountant-configuration": "rdp-default-orders",
-                "accounting-provider-version": "0.6.0",
-                "adjacency": "add-or-remove-one",
-                "data-source": "in-memory-case-source",
-                "device-count": 1,
-                "dtype": "float64",
-                "mechanism": "gaussian-dp-sgd",
-                "microbatch-size": 1,
-                "prng-implementation": "threefry2x32",
-                "process-count": 1,
-                "provider-version": "2.0.0",
-                "randomness": "research-prng",
-                "sampling": "poisson",
-                "static-case-schema": "fixed",
-                "trust-model": "central",
-                "unit": "operator-case"
-              },
-              "capability": "privacy.control-plane",
-              "kind": "capability-support-tuple",
-              "support_tuple_id": "378cae9c27ae17a28367ccf1877c34ab6046517bc5efe728b79003c47d805b68"
-            },
-            {
-              "attributes": {
-                "accountant": "pld",
-                "accountant-configuration": "pld-discretization-1e-4",
-                "accounting-provider-version": "0.6.0",
-                "adjacency": "add-or-remove-one",
-                "data-source": "in-memory-case-source",
-                "device-count": 1,
-                "dtype": "float32",
-                "mechanism": "gaussian-dp-sgd",
-                "microbatch-size": 1,
-                "prng-implementation": "threefry2x32",
-                "process-count": 1,
-                "provider-version": "2.0.0",
-                "randomness": "research-prng",
-                "sampling": "poisson",
-                "static-case-schema": "fixed",
-                "trust-model": "central",
-                "unit": "operator-case"
-              },
-              "capability": "privacy.control-plane",
-              "kind": "capability-support-tuple",
-              "support_tuple_id": "4c0fa1783a73b536012c2dd245badb207ecd4dc201b2c9182398a2458f5225ae"
-            },
-            {
-              "attributes": {
                 "accountant": "rdp",
                 "accountant-configuration": "rdp-default-orders",
                 "accounting-provider-version": "0.6.0",
@@ -55778,7 +55706,7 @@
                 "microbatch-size": "none",
                 "prng-implementation": "threefry2x32",
                 "process-count": 1,
-                "provider-version": "2.0.0",
+                "provider-version": "0.2.2",
                 "randomness": "research-prng",
                 "sampling": "poisson",
                 "static-case-schema": "fixed",
@@ -55787,12 +55715,36 @@
               },
               "capability": "privacy.control-plane",
               "kind": "capability-support-tuple",
-              "support_tuple_id": "7e9c827625364252398cd906bf8d839de36fa96d0aa89793e707f2f5e3f45893"
+              "support_tuple_id": "215ab6cf064fdf5d712ff71dd49329dca77e15b9bfd0002747d087e81327b336"
             },
             {
               "attributes": {
-                "accountant": "rdp",
-                "accountant-configuration": "rdp-default-orders",
+                "accountant": "pld",
+                "accountant-configuration": "pld-discretization-1e-4",
+                "accounting-provider-version": "0.6.0",
+                "adjacency": "add-or-remove-one",
+                "data-source": "in-memory-case-source",
+                "device-count": 1,
+                "dtype": "float64",
+                "mechanism": "gaussian-dp-sgd",
+                "microbatch-size": "none",
+                "prng-implementation": "threefry2x32",
+                "process-count": 1,
+                "provider-version": "0.2.2",
+                "randomness": "research-prng",
+                "sampling": "poisson",
+                "static-case-schema": "fixed",
+                "trust-model": "central",
+                "unit": "operator-case"
+              },
+              "capability": "privacy.control-plane",
+              "kind": "capability-support-tuple",
+              "support_tuple_id": "4f4d6a24f1a833f97a09332ac5148d377219dab8e6e0b60193b8e5552c64762a"
+            },
+            {
+              "attributes": {
+                "accountant": "pld",
+                "accountant-configuration": "pld-discretization-1e-4",
                 "accounting-provider-version": "0.6.0",
                 "adjacency": "add-or-remove-one",
                 "data-source": "in-memory-case-source",
@@ -55802,7 +55754,7 @@
                 "microbatch-size": 1,
                 "prng-implementation": "threefry2x32",
                 "process-count": 1,
-                "provider-version": "2.0.0",
+                "provider-version": "0.2.2",
                 "randomness": "research-prng",
                 "sampling": "poisson",
                 "static-case-schema": "fixed",
@@ -55811,7 +55763,7 @@
               },
               "capability": "privacy.control-plane",
               "kind": "capability-support-tuple",
-              "support_tuple_id": "82c3a4995ebdbcb6fe9d9247f4fe756ff11f13d103bfb57c92c783628644ac11"
+              "support_tuple_id": "680403276497e50ba89abccd0abe76577f4da1f8523ab36a5dbb9c6451d06d0f"
             },
             {
               "attributes": {
@@ -55826,7 +55778,7 @@
                 "microbatch-size": 1,
                 "prng-implementation": "threefry2x32",
                 "process-count": 1,
-                "provider-version": "2.0.0",
+                "provider-version": "0.2.2",
                 "randomness": "research-prng",
                 "sampling": "poisson",
                 "static-case-schema": "fixed",
@@ -55835,7 +55787,7 @@
               },
               "capability": "privacy.control-plane",
               "kind": "capability-support-tuple",
-              "support_tuple_id": "8cbd1ea96eff8fa6851aafb70a9d0e01a2691f793fa342d286e93bcb267ad73c"
+              "support_tuple_id": "68d4fbdf14541faa01cf7233e1e44ba205dbcbc4846f64dcce57ce7698b05bf7"
             },
             {
               "attributes": {
@@ -55845,12 +55797,12 @@
                 "adjacency": "add-or-remove-one",
                 "data-source": "in-memory-case-source",
                 "device-count": 1,
-                "dtype": "float64",
+                "dtype": "float32",
                 "mechanism": "gaussian-dp-sgd",
-                "microbatch-size": "none",
+                "microbatch-size": 1,
                 "prng-implementation": "threefry2x32",
                 "process-count": 1,
-                "provider-version": "2.0.0",
+                "provider-version": "0.2.2",
                 "randomness": "research-prng",
                 "sampling": "poisson",
                 "static-case-schema": "fixed",
@@ -55859,7 +55811,7 @@
               },
               "capability": "privacy.control-plane",
               "kind": "capability-support-tuple",
-              "support_tuple_id": "ad7a5d6a59138f996cb43fa2e570012c894c901c30df57c32df8ccc4d4167cff"
+              "support_tuple_id": "96692ac8f830c8a293736b3600604abd3e15c6025a2c25d0987896174b4703a0"
             },
             {
               "attributes": {
@@ -55874,7 +55826,7 @@
                 "microbatch-size": "none",
                 "prng-implementation": "threefry2x32",
                 "process-count": 1,
-                "provider-version": "2.0.0",
+                "provider-version": "0.2.2",
                 "randomness": "research-prng",
                 "sampling": "poisson",
                 "static-case-schema": "fixed",
@@ -55883,10 +55835,58 @@
               },
               "capability": "privacy.control-plane",
               "kind": "capability-support-tuple",
-              "support_tuple_id": "b71d1fd72ad3acca74782587859a0cc9f511d43a40d243435b9b3fad088fcdd1"
+              "support_tuple_id": "a330501bcdb1385920a79571ba5a27fc2cde3485b6aee80cfce2c6a8b18a1020"
+            },
+            {
+              "attributes": {
+                "accountant": "rdp",
+                "accountant-configuration": "rdp-default-orders",
+                "accounting-provider-version": "0.6.0",
+                "adjacency": "add-or-remove-one",
+                "data-source": "in-memory-case-source",
+                "device-count": 1,
+                "dtype": "float64",
+                "mechanism": "gaussian-dp-sgd",
+                "microbatch-size": "none",
+                "prng-implementation": "threefry2x32",
+                "process-count": 1,
+                "provider-version": "0.2.2",
+                "randomness": "research-prng",
+                "sampling": "poisson",
+                "static-case-schema": "fixed",
+                "trust-model": "central",
+                "unit": "operator-case"
+              },
+              "capability": "privacy.control-plane",
+              "kind": "capability-support-tuple",
+              "support_tuple_id": "a982b1dc13f11acc7a03a250f7ed884e71a035a6ab5adce947e3416bfbbeb157"
+            },
+            {
+              "attributes": {
+                "accountant": "rdp",
+                "accountant-configuration": "rdp-default-orders",
+                "accounting-provider-version": "0.6.0",
+                "adjacency": "add-or-remove-one",
+                "data-source": "in-memory-case-source",
+                "device-count": 1,
+                "dtype": "float64",
+                "mechanism": "gaussian-dp-sgd",
+                "microbatch-size": 1,
+                "prng-implementation": "threefry2x32",
+                "process-count": 1,
+                "provider-version": "0.2.2",
+                "randomness": "research-prng",
+                "sampling": "poisson",
+                "static-case-schema": "fixed",
+                "trust-model": "central",
+                "unit": "operator-case"
+              },
+              "capability": "privacy.control-plane",
+              "kind": "capability-support-tuple",
+              "support_tuple_id": "cff09cd3871263a7e085ae6fda564be62361e490f58a843bb4767a22be6ad5cf"
             }
           ],
-          "version": "2.0.0"
+          "version": "0.2.2"
         }
       ],
       "public_symbols": [

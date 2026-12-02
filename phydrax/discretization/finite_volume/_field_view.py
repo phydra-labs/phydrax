@@ -70,6 +70,7 @@ from .._views import (
     FieldQueryEvidence,
     FieldQueryStatus,
     FieldSideBinding,
+    FieldSupportCoverage,
     FieldTracePolicy,
     FieldTraceSide,
     PreparedFieldReconstruction,
@@ -217,7 +218,7 @@ class StructuredFiniteVolumeFieldReconstructionKernel(
         return prod(self.cell_shape)
 
     @property
-    def support_coverage(self) -> str:
+    def support_coverage(self) -> FieldSupportCoverage:
         return "complete"
 
     def _candidates(self, points: Array, /) -> tuple[Array, Array, Array]:
@@ -507,7 +508,7 @@ class UnstructuredFiniteVolumeFieldReconstructionKernel(
         return self._cell_count
 
     @property
-    def support_coverage(self) -> str:
+    def support_coverage(self) -> FieldSupportCoverage:
         return "complete"
 
     def locate(

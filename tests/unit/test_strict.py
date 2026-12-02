@@ -33,7 +33,7 @@ class Value(AbstractValue):
 
 def test_abstract_var_and_method_resolve_in_one_final_class() -> None:
     with pytest.raises(TypeError, match="abstract"):
-        # ty: ignore[call-non-callable, missing-argument]
+        # ty: ignore[abstract-class-instantiation, missing-argument]
         AbstractValue()
 
     value = Value(3)

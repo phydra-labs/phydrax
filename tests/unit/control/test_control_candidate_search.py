@@ -65,9 +65,9 @@ def test_control_candidate_contracts() -> None:
     assert result.case_shape == ()
     assert result.parameter_shape == (2, 1)
     assert result.coefficient_shape == (2, 1)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.trajectory is result.evaluation.trajectory
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_array_equal(result.controls, result.evaluation.trajectory.controls)
     base, parameterization = _quadratic_problem()
     problem = phx.control.ControlProblem(

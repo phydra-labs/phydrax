@@ -6,11 +6,11 @@
 
 from __future__ import annotations
 
+import struct
 from dataclasses import dataclass, field
-from importlib import import_module, util
 from numbers import Integral
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from typing import Any, BinaryIO
 
 import equinox as eqx
 import jax
@@ -193,6 +193,237 @@ class DelayAndSumBeamformingPlan(StrictModule, NonTrainableState):
         return BeamformingResult(image, self.delays, finite, finite)
 
 
+_XTF_FILE_FORMAT = 123
+_XTF_FILE_HEADER_BYTES = 1024
+_XTF_CHANINFO_OFFSET = 256
+_XTF_CHANINFO_BYTES = 128
+_XTF_INLINE_CHANNELS = 6
+_XTF_OVERFLOW_CHANNELS_PER_BLOCK = 8
+_XTF_PACKET_MAGIC = 0xFACE
+_XTF_PACKET_PREFIX_BYTES = 14
+_XTF_PING_HEADER_BYTES = 256
+_XTF_PING_CHAN_HEADER_BYTES = 64
+_XTF_SONAR_PING = 0
+_XTF_FORMAT_SAMPLE_BYTES = {2: 4, 3: 2, 5: 4, 8: 1}
+
+
+def _read_exact(stream: BinaryIO, size: int, /) -> bytes:
+    data = stream.read(size)
+    if len(data) != size:
+        raise ValueError("Unexpected end of XTF stream.")
+    return data
+
+
+def _xtf_channel_dtype(
+    sample_format: int,
+    bytes_per_sample: int,
+    unipolar: int,
+    /,
+) -> np.dtype[Any]:
+    if sample_format == 1:
+        raise ValueError("XTF SampleFormat=1 (IBM 32-bit float) is not supported.")
+    if sample_format == 0:
+        if bytes_per_sample not in (1, 2, 4):
+            raise ValueError(f"Unsupported legacy XTF BytesPerSample={bytes_per_sample}.")
+    else:
+        size = _XTF_FORMAT_SAMPLE_BYTES.get(sample_format)
+        if size is None:
+            raise ValueError(f"Unsupported XTF SampleFormat={sample_format}.")
+        if bytes_per_sample != size:
+            raise ValueError(
+                f"XTF SampleFormat={sample_format} requires BytesPerSample={size}, got {bytes_per_sample}."
+            )
+    if sample_format == 5:
+        return np.dtype("<f4")
+    kind = "u" if unipolar else "i"
+    return np.dtype(f"<{kind}{bytes_per_sample}")
+
+
+@dataclass(frozen=True, slots=True)
+class _XtfChannelInfo:
+    channel_type: int
+    unipolar: int
+    bytes_per_sample: int
+    sample_format: int
+    legacy_samples: int
+
+
+def _parse_chaninfo_entries(
+    block: bytes,
+    start_offset: int,
+    entry_count: int,
+    /,
+) -> list[_XtfChannelInfo]:
+    entries: list[_XtfChannelInfo] = []
+    for index in range(entry_count):
+        base = start_offset + index * _XTF_CHANINFO_BYTES
+        unipolar, bytes_per_sample, legacy_samples = struct.unpack_from(
+            "<HHI", block, base + 4
+        )
+        entries.append(
+            _XtfChannelInfo(
+                block[base], unipolar, bytes_per_sample, block[base + 74], legacy_samples
+            )
+        )
+    return entries
+
+
+def _read_xtf_file_header(
+    stream: BinaryIO,
+    file_size: int,
+    /,
+) -> tuple[list[_XtfChannelInfo], int]:
+    if file_size < _XTF_FILE_HEADER_BYTES:
+        raise ValueError("XTF source is smaller than the 1024-byte file header.")
+    stream.seek(0)
+    header = _read_exact(stream, _XTF_FILE_HEADER_BYTES)
+    if header[0] != _XTF_FILE_FORMAT:
+        raise ValueError(
+            f"Invalid XTF FileFormat byte {header[0]}; expected {_XTF_FILE_FORMAT}."
+        )
+    (
+        sonar_chans,
+        bathy_chans,
+        snippet_chans,
+        fwd_chans,
+        echo_chans,
+        interf_chans,
+    ) = struct.unpack_from("<HHBBHB", header, 166)
+    total_chans = (
+        sonar_chans + bathy_chans + snippet_chans + fwd_chans + echo_chans + interf_chans
+    )
+    if total_chans < 1:
+        raise ValueError("XTF file header declares no channels.")
+    chan_infos = _parse_chaninfo_entries(
+        header, _XTF_CHANINFO_OFFSET, _XTF_INLINE_CHANNELS
+    )
+    header_end = _XTF_FILE_HEADER_BYTES
+    if total_chans > _XTF_INLINE_CHANNELS:
+        extra_blocks = (
+            total_chans - _XTF_INLINE_CHANNELS + _XTF_OVERFLOW_CHANNELS_PER_BLOCK - 1
+        ) // _XTF_OVERFLOW_CHANNELS_PER_BLOCK
+        extra_bytes = extra_blocks * _XTF_FILE_HEADER_BYTES
+        if header_end + extra_bytes > file_size:
+            raise ValueError("XTF channel-info overflow blocks are truncated.")
+        overflow = _read_exact(stream, extra_bytes)
+        chan_infos.extend(
+            _parse_chaninfo_entries(
+                overflow, 0, extra_blocks * _XTF_OVERFLOW_CHANNELS_PER_BLOCK
+            )
+        )
+        header_end += extra_bytes
+    return chan_infos[:total_chans], header_end
+
+
+def _read_xtf_ping_packet(
+    stream: BinaryIO,
+    packet_offset: int,
+    num_bytes: int,
+    num_chans: int,
+    chan_infos: list[_XtfChannelInfo],
+    channels: list[np.ndarray],
+    max_width: int,
+    maximum_channels: int,
+    maximum_samples: int,
+    /,
+) -> int:
+    if num_bytes < _XTF_PING_HEADER_BYTES:
+        raise ValueError("XTF ping packet is smaller than the 256-byte ping header.")
+    if not 1 <= num_chans <= len(chan_infos):
+        raise ValueError("XTF sonar ping has an invalid channel count.")
+    next_count = len(channels) + num_chans
+    if next_count > maximum_channels:
+        raise MemoryError("XTF source exceeds maximum_channels.")
+    inner = _XTF_PING_HEADER_BYTES
+    if inner + num_chans * _XTF_PING_CHAN_HEADER_BYTES > num_bytes:
+        raise ValueError("XTF ping channel headers exceed the packet boundary.")
+    seen: set[int] = set()
+    stream.seek(packet_offset + inner)
+    for _ in range(num_chans):
+        if inner + _XTF_PING_CHAN_HEADER_BYTES > num_bytes:
+            raise ValueError("XTF ping channel header exceeds packet boundary.")
+        chan_header = _read_exact(stream, _XTF_PING_CHAN_HEADER_BYTES)
+        channel_number = struct.unpack_from("<H", chan_header, 0)[0]
+        num_samples = struct.unpack_from("<I", chan_header, 42)[0]
+        if channel_number >= len(chan_infos):
+            raise ValueError(
+                f"XTF ping references channel {channel_number}, outside declared {len(chan_infos)}."
+            )
+        if channel_number in seen:
+            raise ValueError("XTF sonar ping lists a channel more than once.")
+        seen.add(channel_number)
+        info = chan_infos[channel_number]
+        if info.channel_type not in (0, 1, 2):
+            raise ValueError("XTF sonar ping references a non-sonar channel.")
+        dtype = _xtf_channel_dtype(
+            info.sample_format, info.bytes_per_sample, info.unipolar
+        )
+        if num_samples == 0:
+            num_samples = info.legacy_samples
+        if num_samples < 1:
+            raise ValueError("XTF sonar channels must be nonempty rank-one arrays.")
+        next_width = max(max_width, num_samples)
+        if next_count * next_width > maximum_samples:
+            raise MemoryError("XTF padded output exceeds maximum_samples.")
+        data_bytes = num_samples * dtype.itemsize
+        if inner + _XTF_PING_CHAN_HEADER_BYTES + data_bytes > num_bytes:
+            raise ValueError("XTF channel sample payload exceeds packet boundary.")
+        raw_samples = _read_exact(stream, data_bytes)
+        channels.append(np.frombuffer(raw_samples, dtype=dtype, count=num_samples))
+        max_width = next_width
+        inner += _XTF_PING_CHAN_HEADER_BYTES + data_bytes
+    padding = num_bytes - inner
+    if padding and (padding > 63 or num_bytes % 64 or any(_read_exact(stream, padding))):
+        raise ValueError("XTF sonar ping has invalid record padding.")
+    return max_width
+
+
+def _read_xtf_channels(
+    stream: BinaryIO,
+    file_size: int,
+    maximum_channels: int,
+    maximum_samples: int,
+    /,
+) -> tuple[list[np.ndarray], int]:
+    chan_infos, offset = _read_xtf_file_header(stream, file_size)
+    channels: list[np.ndarray] = []
+    max_width = 0
+    while offset < file_size:
+        if offset + _XTF_PACKET_PREFIX_BYTES > file_size:
+            raise ValueError("XTF trailing packet header is truncated.")
+        stream.seek(offset)
+        prefix = _read_exact(stream, _XTF_PACKET_PREFIX_BYTES)
+        (
+            magic,
+            header_type,
+            _sub_channel,
+            num_chans,
+            _reserved0,
+            _reserved1,
+            num_bytes,
+        ) = struct.unpack("<HBBHHHI", prefix)
+        if magic != _XTF_PACKET_MAGIC:
+            raise ValueError(f"Invalid XTF packet magic {magic:#06x} at offset {offset}.")
+        if num_bytes < _XTF_PACKET_PREFIX_BYTES or offset + num_bytes > file_size:
+            raise ValueError(
+                f"Invalid XTF NumBytesThisRecord={num_bytes} at offset {offset}."
+            )
+        if header_type == _XTF_SONAR_PING:
+            max_width = _read_xtf_ping_packet(
+                stream,
+                offset,
+                num_bytes,
+                num_chans,
+                chan_infos,
+                channels,
+                max_width,
+                maximum_channels,
+                maximum_samples,
+            )
+        offset += num_bytes
+    return channels, max_width
+
+
 class XtfSideScanProvider:
     def read(
         self,
@@ -216,10 +447,6 @@ class XtfSideScanProvider:
                 raise TypeError(f"{name} must be an integer.")
             if value < 1:
                 raise ValueError(f"{name} must be positive.")
-        if util.find_spec("pyxtf") is None:
-            raise ImportError(
-                "XTF side-scan admission requires the optional sonar-xtf extra."
-            )
         scale = float(pressure_scale_pascals_per_count)
         if not np.isfinite(scale) or scale <= 0.0:
             raise ValueError(
@@ -229,37 +456,27 @@ class XtfSideScanProvider:
         if reference.size_bytes > maximum_source_bytes:
             raise MemoryError("XTF source exceeds maximum_source_bytes.")
         source = Path(path).expanduser().absolute()
-        backend = import_module("pyxtf")
-        with (
-            open_reference_artifact(source, reference) as resource,
-            TemporaryDirectory(prefix="phydrax-xtf-read-") as temporary,
-        ):
-            staged = Path(temporary) / source.name
-            with staged.open("wb") as output:
-                while chunk := resource.stream.read(1024 * 1024):
-                    output.write(chunk)
-            _, packets = backend.xtf_read(str(staged))
-        channels = []
-        for packet_group in packets.values():
-            for packet in packet_group:
-                if packet.__class__.__name__ == "XTFPingHeader":
-                    channels.extend(
-                        np.asarray(channel, dtype=np.float64) for channel in packet.data
-                    )
+        with open_reference_artifact(source, reference) as resource:
+            channels, width = _read_xtf_channels(
+                resource.stream,
+                resource.manifest.size_bytes,
+                int(maximum_channels),
+                int(maximum_samples),
+            )
         if not channels:
             raise ValueError("XTF source contains no supported sonar channels.")
-        if any(channel.ndim != 1 or channel.size < 1 for channel in channels):
-            raise ValueError("XTF sonar channels must be nonempty rank-one arrays.")
-        if len(channels) > maximum_channels:
-            raise MemoryError("XTF source exceeds maximum_channels.")
-        width = max(value.size for value in channels)
-        padded_sample_count = len(channels) * width
-        if padded_sample_count > maximum_samples:
-            raise MemoryError("XTF padded output exceeds maximum_samples.")
+        expected = (
+            acquisition.receiver_positions.shape[0],
+            acquisition.sample_axis.sample_count,
+        )
+        if (len(channels), width) != expected:
+            raise ValueError(f"XTF sonar waveform values must have shape {expected}.")
         values = np.zeros((len(channels), width), dtype=np.float64)
         valid = np.zeros_like(values, dtype=np.bool_)
         for index, channel in enumerate(channels):
-            values[index, : channel.size] = scale * channel
+            np.multiply(
+                channel, scale, dtype=np.float64, out=values[index, : channel.size]
+            )
             valid[index, : channel.size] = True
         support = IndexSampleSupport(
             values.shape,

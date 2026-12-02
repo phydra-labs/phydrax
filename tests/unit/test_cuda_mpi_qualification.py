@@ -256,31 +256,32 @@ def test_benchmark_refuses_unspecified_or_single_rank(ranks: list[str]) -> None:
 def test_numerical_reference_includes_requested_ranks(
     rank_count: int, precision: Any, operation: Operation, delta: int
 ) -> None:
-    device = object()
+    import jax
+    import jax.numpy as jnp
 
-    class Result(np.ndarray):
-        def devices(self) -> set[object]:
-            return {device}
+    from phydrax import config as pxconfig
 
-    base = np.asarray([0, 1, 256], dtype=precision)
-    for rank in range(rank_count):
-        if operation is Operation.SUM:
-            values = (
-                rank_count * base
-                + rank_count * (rank_count - 1) // 2
-                + rank_count * delta
-            )
-        else:
-            values = base + (rank - 1) % rank_count + delta
-        result = np.asarray(values, dtype=precision).view(Result)
-        _check_result(result, base, operation, rank, rank_count, delta, device)
-        with pytest.raises(AssertionError):
-            _check_result(
-                result + np.asarray(1, dtype=precision),
-                base,
-                operation,
-                rank,
-                rank_count,
-                delta,
-                device,
-            )
+    device = jax.devices()[0]
+    with pxconfig.context(pxconfig.NumericsConfig(enable_x64=True)):
+        base = np.asarray([0, 1, 256], dtype=precision)
+        for rank in range(rank_count):
+            if operation is Operation.SUM:
+                values = (
+                    rank_count * base
+                    + rank_count * (rank_count - 1) // 2
+                    + rank_count * delta
+                )
+            else:
+                values = base + (rank - 1) % rank_count + delta
+            result = jax.device_put(jnp.asarray(values, dtype=precision), device)
+            _check_result(result, base, operation, rank, rank_count, delta, device)
+            with pytest.raises(AssertionError):
+                _check_result(
+                    result + jnp.asarray(1, dtype=precision),
+                    base,
+                    operation,
+                    rank,
+                    rank_count,
+                    delta,
+                    device,
+                )

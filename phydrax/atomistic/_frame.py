@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import abc
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from enum import IntFlag
 from types import TracebackType
 from typing import Self
@@ -174,7 +174,7 @@ class AtomisticFrame(StrictModule):
         cell_vectors: ArrayLike | None = None,
         image_counts: ArrayLike | None = None,
         energy: ArrayLike | None = None,
-        auxiliary: dict[str, ArrayLike] | None = None,
+        auxiliary: Mapping[str, ArrayLike] | None = None,
         valid: ArrayLike = True,
         coordinate_domain: AtomisticSiteDomain = AtomisticSiteDomain.DOF_ATOMS,
         system_id: str,

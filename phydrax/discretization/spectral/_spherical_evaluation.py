@@ -13,16 +13,16 @@ import jax
 import jax.numpy as jnp
 from jax import Array, lax
 from jax.typing import ArrayLike
-from s2fft.recursions.price_mcewen import compute_all_slices_jax
-from s2fft.recursions.risbo_jax import compute_full as _wigner_small_d
 
 import phydrax.ein as ein
 
+from ..._spectral._spherical_kernels import (
+    fold_price_mcewen_slices,
+    MAX_RECURSIVE_SPIN,
+    risbo_wigner_d_full as _wigner_small_d,
+)
 from ...special._dtype import _exact_zero, promote_real
 from ...special._spherical_harmonic import _normalize_directions, _seed, _step
-
-
-_RISBO_SPIN_THRESHOLD = 8
 
 
 def _invalid_like(result: Array, /) -> Array:
@@ -122,28 +122,22 @@ def _price_mcewen_synthesis(
     bandlimit: int,
     spin: int,
 ) -> Array:
-    width = 2 * bandlimit - 1
-    payload_count = modal.shape[-1]
-    orders = jnp.arange(-(bandlimit - 1), bandlimit, dtype=theta.dtype)
+    orders = jnp.arange(1 - bandlimit, bandlimit, dtype=theta.dtype)
     azimuth_phase = jnp.exp(1j * phi[:, None] * orders[None, :])
-    slices = compute_all_slices_jax(theta, bandlimit, -spin)
-    result = jnp.zeros(
-        (theta.size, payload_count),
+    degrees = jnp.arange(bandlimit, dtype=theta.dtype)
+    spin_phase = -1.0 if spin & 1 else 1.0
+    normalization = spin_phase * jnp.sqrt((2.0 * degrees + 1.0) / (4.0 * math.pi))
+    weighted = modal * normalization[:, None, None]
+    initial = jnp.zeros(
+        (theta.size, modal.shape[-1]),
         dtype=jnp.result_type(modal.dtype, azimuth_phase.dtype),
     )
-    for degree in range(abs(spin), bandlimit):
-        # Price--McEwen stores the m axis in descending order.
-        wigner_slice = jnp.flip(slices[:, :, degree], axis=0).T
-        result = _accumulate_degree(
-            result,
-            modal,
-            wigner_slice.reshape((theta.size, width)),
-            azimuth_phase,
-            degree,
-            spin,
-        )
-    convention_phase = -1.0 if abs(spin) % 2 == 0 else 1.0
-    return convention_phase * result
+
+    def accumulate(result: Array, column: Array, wigner_slice: Array) -> Array:
+        contribution = wigner_slice @ weighted[:, column, :]
+        return result + azimuth_phase[:, column, None] * contribution
+
+    return fold_price_mcewen_slices(theta, bandlimit, spin, initial, accumulate)
 
 
 def _risbo_synthesis(
@@ -184,33 +178,6 @@ def _risbo_synthesis(
     return result
 
 
-def _polar_synthesis(
-    modal: Array,
-    phi: Array,
-    /,
-    *,
-    bandlimit: int,
-    spin: int,
-) -> tuple[Array, Array]:
-    center = bandlimit - 1
-    north_coefficient = jnp.zeros((modal.shape[-1],), dtype=modal.dtype)
-    south_coefficient = jnp.zeros_like(north_coefficient)
-    spin_phase = -1.0 if spin % 2 else 1.0
-    for degree in range(abs(spin), bandlimit):
-        normalization = math.sqrt((2 * degree + 1) / (4 * math.pi))
-        north_coefficient = (
-            north_coefficient + spin_phase * normalization * modal[degree, center - spin]
-        )
-        degree_phase = -1.0 if degree % 2 else 1.0
-        south_coefficient = (
-            south_coefficient
-            + degree_phase * normalization * modal[degree, center + spin]
-        )
-    north = jnp.exp(-1j * spin * phi)[:, None] * north_coefficient[None, :]
-    south = jnp.exp(1j * spin * phi)[:, None] * south_coefficient[None, :]
-    return north, south
-
-
 def _spin_synthesis_angles(
     coefficients: Array,
     theta: Array,
@@ -233,22 +200,45 @@ def _spin_synthesis_angles(
     safe_polar = jnp.where(valid, polar, jnp.asarray(math.pi / 2, dtype=polar.dtype))
     safe_azimuth = jnp.where(valid, azimuth, jnp.zeros_like(azimuth))
     safe_frame = jnp.where(valid, frame, jnp.zeros_like(frame))
-    north_pole = valid & (polar == jnp.asarray(0.0, dtype=polar.dtype))
-    south_pole = valid & (polar == jnp.asarray(math.pi, dtype=polar.dtype))
-    recursion_polar = jnp.where(
-        north_pole | south_pole,
-        jnp.asarray(math.pi / 2, dtype=polar.dtype),
-        safe_polar,
+    # Price–McEwen's edge seeds assume both half-angle factors are positive.
+    use_risbo = valid & (
+        (polar <= 0) | (polar >= jnp.asarray(math.pi, dtype=polar.dtype))
     )
     modal = coefficients.reshape((bandlimit, 2 * bandlimit - 1, payload_count))
 
-    if abs(spin) < _RISBO_SPIN_THRESHOLD:
+    if abs(spin) <= MAX_RECURSIVE_SPIN:
+        recursion_polar = jnp.where(
+            use_risbo, jnp.asarray(math.pi / 2, dtype=polar.dtype), safe_polar
+        )
         result = _price_mcewen_synthesis(
             modal,
             recursion_polar,
             safe_azimuth,
             bandlimit=bandlimit,
             spin=spin,
+        )
+
+        def replace_lanes(values: Array) -> Array:
+            def evaluate_lane(inputs: tuple[Array, Array, Array, Array]) -> Array:
+                use_risbo_lane, angle, longitude, value = inputs
+
+                def evaluate_risbo() -> Array:
+                    return _risbo_synthesis(
+                        modal,
+                        angle[None],
+                        longitude[None],
+                        bandlimit=bandlimit,
+                        spin=spin,
+                    )[0]
+
+                return jax.lax.cond(use_risbo_lane, evaluate_risbo, lambda: value)
+
+            return jax.lax.map(
+                evaluate_lane, (use_risbo, safe_polar, safe_azimuth, values)
+            )
+
+        result = jax.lax.cond(
+            jnp.any(use_risbo), replace_lanes, lambda values: values, result
         )
     else:
         result = _risbo_synthesis(
@@ -259,14 +249,6 @@ def _spin_synthesis_angles(
             spin=spin,
         )
 
-    north, south = _polar_synthesis(
-        modal,
-        safe_azimuth,
-        bandlimit=bandlimit,
-        spin=spin,
-    )
-    result = jnp.where(north_pole[:, None], north, result)
-    result = jnp.where(south_pole[:, None], south, result)
     result = result * jnp.exp(-1j * spin * safe_frame)[:, None]
     result = jnp.where(valid[:, None], result, _invalid_like(result))
     return result.reshape(point_shape + payload_shape)

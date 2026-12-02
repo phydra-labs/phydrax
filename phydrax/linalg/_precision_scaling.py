@@ -21,7 +21,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike, DTypeLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._dtype_names import (
     canonical_dtype,

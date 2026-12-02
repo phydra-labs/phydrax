@@ -1,7 +1,6 @@
 from typing import Any
 
 import jax.numpy as jnp
-import optax
 import pytest
 
 import phydrax as phx
@@ -91,7 +90,7 @@ def test_fixed_regression_objective_trains_a_global_value_parameter() -> None:
     initial = objective.loss(solver.functions, batch=labels)
     trained = solver.solve(
         num_iter=40,
-        optim=optax.sgd(0.1),
+        optim=phx.optim.sgd(0.1),
         jit=True,
         keep_best=False,
         log_every=0,
@@ -172,7 +171,7 @@ def test_resampled_provider_is_called_once_per_optimizer_update() -> None:
         terms=(objective,),
     ).solve(
         num_iter=5,
-        optim=optax.sgd(0.1),
+        optim=phx.optim.sgd(0.1),
         jit=True,
         keep_best=False,
         log_every=0,

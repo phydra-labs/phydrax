@@ -16,13 +16,13 @@ import numpy as np
 import pytest
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
 import phydrax as phx
 import phydrax.linalg as la
 from phydrax._linear_refresh import LinearRefreshState, prepare_refresh_state
 from phydrax._model import model_from_structure_recipe, model_structure_recipe
 from phydrax.sparse import EdgeRelation, SparseCoordinateOperator, SparseLinearMap
+from phydrax.typing import PyTree
 
 
 pytestmark = pytest.mark.strict_jax

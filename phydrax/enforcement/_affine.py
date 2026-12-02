@@ -12,9 +12,9 @@ import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
-from jaxtyping import PyTree
 
 import phydrax.axes as cx
+from phydrax.typing import PyTree
 
 from .._fingerprint import canonical_fingerprint
 from .._frozendict import frozendict

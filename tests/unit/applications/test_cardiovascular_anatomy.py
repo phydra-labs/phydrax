@@ -76,7 +76,7 @@ def _affine_lv_slab(subdivisions: int = 2) -> Any:
         np.asarray(tetrahedra, dtype=np.int32),
         vertex_global_ids=np.arange(coordinates.shape[0], dtype=np.int64) + 1000,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     faces = np.asarray(mesh.connectivity.faces)
     face_points = coordinates[faces]
     role_faces = {

@@ -423,9 +423,9 @@ def test_reduced_contracts() -> None:
     )
     assert not rejected.successful
     for restored, saved in zip(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         rolled_back.pml_memory.electric_memory + rolled_back.pml_memory.magnetic_memory,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         checkpoint.pml_memory.electric_memory + checkpoint.pml_memory.magnetic_memory,
         strict=True,
     ):
@@ -438,7 +438,7 @@ def test_reduced_contracts() -> None:
         np.testing.assert_array_equal(restored, saved)
 
     reset = plan.reset_pml(checkpoint)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     for value in reset.pml_memory.electric_memory + reset.pml_memory.magnetic_memory:
         np.testing.assert_array_equal(value, jnp.zeros_like(value))
     for reset_value, saved in zip(

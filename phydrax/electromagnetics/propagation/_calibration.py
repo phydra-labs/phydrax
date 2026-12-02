@@ -22,7 +22,6 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._likelihoods import CircularComplexGaussianLikelihood, GaussianLikelihood
@@ -38,7 +37,7 @@ from ...geometry._path_discovery import (
     RefinedWavePaths,
 )
 from ...geometry._surface_hash import coarsen_surface_hash, SpatialSurfaceHashConfig
-from ...typing import checked, Dim, Float64, Int32, parse, Size, UInt64
+from ...typing import checked, Dim, Float64, Int32, parse, PyTree, Size, UInt64
 from ...uq._posterior import (
     ExpBijector,
     ParameterSpace,

@@ -43,20 +43,20 @@ def test_standard_scaler_preserves_case_axes_masks_weights_schema_and_gradients(
 
     assert result.valid.shape == (2,)
     assert jnp.all(result.valid)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.input_schema is batch.feature_schema
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.output_schema is batch.feature_schema
     assert result.diagnostics.input_shape == (2, 4, 2)
     assert result.diagnostics.output_shape == (2, 4, 2)
     assert jnp.allclose(
         result.diagnostics.observed_weight, jnp.array([[4.0, 2.0], [4.0, 2.0]])
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(model.center, jnp.array([[3.0, 5.0], [4.5, 4.0]]))
 
     transformed = jax.jit(model)(batch.features)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     restored = model.inverse_transform(transformed)
     assert transformed.shape == batch.features.shape
     assert jnp.allclose(restored, batch.features)
@@ -101,14 +101,14 @@ def test_minmax_clip_and_norm_scaling_explicitly_reject_nonbijective_inverse() -
 
     assert jnp.allclose(clipped(jnp.array([8.0, -6.0])), jnp.array([1.0, 0.0]))
     with pytest.raises(NotImplementedError, match="not bijective"):
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         clipped.inverse_transform(jnp.array([0.5, 0.5]))
     assert jnp.allclose(normalized(jnp.array([3.0, 4.0])), jnp.array([0.6, 0.8]))
     assert jnp.allclose(normalized(jnp.zeros(2)), jnp.zeros(2))
     with pytest.raises(NotImplementedError, match="not bijective"):
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         normalized.inverse_transform(jnp.ones(2))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert normalized.input_schema.names == normalized.output_schema.names
 
 
@@ -127,11 +127,11 @@ def test_scaler_constant_empty_and_invalid_weight_diagnostics_are_finite_and_exa
     )
 
     assert jnp.all(constant.diagnostics.constant_features)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.all(jnp.isfinite(constant.as_trainable().scale))
     assert not bool(empty.valid)
     assert int(empty.status) == phx.ml.ML_INSUFFICIENT_DATA
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.all(jnp.isfinite(empty.as_trainable().center))
     assert int(negative.status) == phx.ml.ML_INFEASIBLE
     assert int(nonfinite.status) == phx.ml.ML_NONFINITE
@@ -153,14 +153,14 @@ def test_simple_imputer_weighted_masked_strategies_indicators_and_inverse_reject
     assert jnp.allclose(
         transformed, jnp.array([[2.5, 2.0, 1.0, 0.0], [5.0, 4.0, 0.0, 1.0]])
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.output_schema.names == (
         "feature_0",
         "feature_1",
         "feature_0_missing",
         "feature_1_missing",
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.output_schema.kinds[-2:] == ("boolean", "boolean")
     assert (
         result.derivative_contract.level(phx.DerivativeSurface.FIT_FEATURES)
@@ -171,7 +171,7 @@ def test_simple_imputer_weighted_masked_strategies_indicators_and_inverse_reject
         is phx.GradientLevel.NONE
     )
     with pytest.raises(NotImplementedError, match="not bijective"):
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         model.inverse_transform(transformed)
 
     median = SimpleImputer(strategy="median").fit_batch(batch).as_trainable()
@@ -192,5 +192,5 @@ def test_simple_imputer_weighted_masked_strategies_indicators_and_inverse_reject
     assert jnp.allclose(mode(jnp.array([jnp.nan])), jnp.array([1.0]))
     assert bool(constant.valid)
     assert jnp.allclose(constant.as_trainable()(jnp.array([jnp.nan])), jnp.array([-7.0]))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert median.input_schema.names == median.output_schema.names

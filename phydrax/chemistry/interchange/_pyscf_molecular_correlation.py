@@ -36,7 +36,8 @@ def is_pyscf_molecular_correlation_available() -> bool:
 def require_pyscf_molecular_correlation() -> tuple[Any, Any, Any]:
     if not is_pyscf_molecular_correlation_available():
         raise ImportError(
-            "Molecular coupled-cluster gradients require optional dependency 'pyscf'."
+            "Molecular coupled-cluster gradients require optional dependency 'pyscf'; "
+            "install phydrax[chemistry]."
         )
     return (
         importlib.import_module("pyscf.gto"),

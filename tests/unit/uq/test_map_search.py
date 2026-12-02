@@ -97,11 +97,11 @@ def test_search_preserves_nested_positions_bijectors_and_population_axes() -> No
 
     assert result.position["positive"].dtype == initial["positive"].dtype
     assert result.position["vector"].shape == (2,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.population_positions["positive"].shape == (8,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.population_positions["bounded"].shape == (8,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.population_positions["vector"].shape == (8, 2)
     assert result.lower_bounds["vector"].shape == (2,)
     assert result.upper_bounds["vector"].shape == (2,)
@@ -111,7 +111,7 @@ def test_search_preserves_nested_positions_bijectors_and_population_axes() -> No
         problem.negative_log_density(result.position),
     )
     assert result.log_density == pytest.approx(-result.objective)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.population_objectives.shape == (8,)
 
 
@@ -134,21 +134,21 @@ def test_search_replays_from_the_same_root_key() -> None:
 
     np.testing.assert_array_equal(result.position, replay.position)
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         result.population_positions,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         replay.population_positions,
     )
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         result.population_objectives,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         replay.population_objectives,
     )
     assert not np.array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         np.asarray(result.population_positions),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         np.asarray(different.population_positions),
     )
 
@@ -231,7 +231,7 @@ def test_invalid_posterior_evaluations_are_counted_without_rejecting_search() ->
         position_bounds=(jnp.asarray(-2.0), jnp.asarray(2.0)),
     )
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.invalid_evaluations >= 1
     assert result.termination_reason != "no_valid_candidates"
     assert jnp.isfinite(result.objective)
@@ -246,11 +246,11 @@ def test_invalid_posterior_evaluations_are_counted_without_rejecting_search() ->
         key=jr.key(22),
         position_bounds=(jnp.asarray(-2.0), jnp.asarray(2.0)),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert not invalid_result.population_converged
     assert invalid_result.termination_reason == "no_valid_candidates"
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert invalid_result.invalid_evaluations == 8
     assert jnp.isnan(invalid_result.objective)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.all(jnp.isinf(invalid_result.population_objectives))

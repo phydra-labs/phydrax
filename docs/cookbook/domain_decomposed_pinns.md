@@ -8,7 +8,6 @@ with two overlapping local networks and one globally assembled residual.
 ```python
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import phydrax as phx
 
 space = phx.domain.Interval1d(0.0, 1.0)
@@ -78,7 +77,7 @@ prepared = phx.solver.prepare_functional_decomposition(
 )
 result = phx.solver.solve_functional_decomposition(
     prepared,
-    optax.adam(1.0e-3),
+    phx.optim.adam(1.0e-3),
 )
 u = result.global_field
 ```
@@ -162,7 +161,7 @@ plan = phx.solver.FunctionalDecompositionPlan(
 prepared = phx.solver.prepare_functional_decomposition(problem, plan)
 result = phx.solver.solve_functional_decomposition(
     prepared,
-    optax.adam(1.0e-3),
+    phx.optim.adam(1.0e-3),
 )
 ```
 
@@ -186,7 +185,7 @@ prepared = phx.solver.prepare_functional_decomposition(
 )
 result = phx.solver.solve_functional_decomposition(
     prepared,
-    optax.adam(1.0e-3),
+    phx.optim.adam(1.0e-3),
 )
 interface_defect = result.state.trace_state.maximum_defect
 ```

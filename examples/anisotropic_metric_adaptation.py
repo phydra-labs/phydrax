@@ -270,16 +270,16 @@ for cycle in range(CYCLES):
             "vertices": current.mesh.coordinates.shape[0],
             "cells": current.mesh.entity_set(2).count,
             "status": adapted.status.value,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             "passes": evidence.passes,
             "operations": {
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-union-attribute]
                 "splits": evidence.splits,
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-union-attribute]
                 "collapses": evidence.collapses,
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-union-attribute]
                 "flips": evidence.flips,
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-union-attribute]
                 "relocations": evidence.relocations,
             },
             "metric_complexity": normalization.final_complexity,

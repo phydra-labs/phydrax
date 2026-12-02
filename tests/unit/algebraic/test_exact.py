@@ -96,14 +96,14 @@ def test_operation_plans_reject_mismatched_or_nonunivariate_inventory() -> None:
         ExactSymbolicOperation.NORMAL_FORM,
         NormalFormArguments(dividend),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert normal.arguments.polynomial.system_id == dividend.system_id
     eliminate = plan_exact_symbolic(
         system,
         ExactSymbolicOperation.ELIMINATE,
         EliminateArguments((0,)),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert eliminate.arguments.variable_indices == (0,)
     with pytest.raises(ValueError, match="exactly one system variable"):
         plan_exact_symbolic(

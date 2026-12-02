@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-# ty: ignore[unresolved-import]
+# ty: ignore[import-not-found]
 import cyipopt
 import jax.numpy as jnp
 

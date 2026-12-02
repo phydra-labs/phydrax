@@ -115,7 +115,7 @@ def test_flow_nuts_contracts() -> None:
     assert len(result.flow_training_duration_seconds) == 1
     assert result.flow_parameter_memory_bytes > 0
     assert result.history_memory_bytes > 0
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert prediction.samples.shape == (2, 8, 2)
     result = phx.uq.sample_flow_nuts(
         _nested_constrained_problem(),

@@ -94,7 +94,7 @@ def test_every_lle_variant_has_declared_schema_and_exact_transform_support() -> 
                 result.derivative_contract.level(DerivativeSurface.MODEL_PARAMETER)
                 is GradientLevel.ALMOST_EVERYWHERE
             )
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             assert result.derivative_contract.regularity.continuity == -1
         else:
             assert (
@@ -135,22 +135,22 @@ def test_lle_preserves_case_sample_feature_and_target_axes_and_statistical_weigh
     model = first.as_trainable()
     queries = features[:, :3] + 0.05
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.case_shape == (2,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.training_embedding.shape == (2, 8, 1)
     assert model(queries).shape == (2, 3, 1)
     assert model(jnp.array([0.1, 0.2, -0.3])).shape == (2, 1)
     assert first.diagnostics.effective_samples.shape == (2,)
     assert jnp.array_equal(first.diagnostics.effective_samples, jnp.array([6, 6]))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.all(model.training_embedding[:, 3] == 0.0)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.all(model.training_embedding[:, 7] == 0.0)
     assert jnp.allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         jnp.abs(model.training_embedding),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         jnp.abs(second.as_trainable().training_embedding),
     )
 
@@ -191,7 +191,7 @@ def test_spectral_embedding_is_jittable_vmappable_and_conditionally_differentiab
     assert contract.level(DerivativeSurface.MODEL_PARAMETER) is (
         GradientLevel.ALMOST_EVERYWHERE
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert contract.regularity.continuity == -1
     assert model.model_execution_contract().regularity == contract.regularity
     assert contract.level(DerivativeSurface.FIT_FEATURES) is GradientLevel.CONDITIONAL
@@ -209,7 +209,7 @@ def test_classical_mds_preserves_planar_distances_and_smacof_rejects_transform()
         MLBatch(planar)
     )
     classical_model = classical.as_trainable()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     embedded = classical_model.training_embedding
     original_distances = jnp.linalg.norm(planar[:, None] - planar[None, :], axis=-1)
     embedded_distances = jnp.linalg.norm(embedded[:, None] - embedded[None, :], axis=-1)
@@ -233,7 +233,7 @@ def test_classical_mds_preserves_planar_distances_and_smacof_rejects_transform()
         2, method="smacof", iterations=3, tolerance=1e6
     ).fit_batch(MLBatch(planar))
     smacof_model = smacof.as_trainable()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert smacof_model.training_embedding.shape == (8, 2)
     assert smacof.derivative_contract.level(DerivativeSurface.INPUT) is GradientLevel.NONE
     assert (
@@ -273,7 +273,7 @@ def test_isomap_exposes_geodesic_invariants_capacity_and_connectivity_status() -
         result.derivative_contract.level(DerivativeSurface.MODEL_PARAMETER)
         is GradientLevel.ALMOST_EVERYWHERE
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.derivative_contract.regularity.continuity == -1
     assert (
         result.derivative_contract.level(DerivativeSurface.FIT_FEATURES)

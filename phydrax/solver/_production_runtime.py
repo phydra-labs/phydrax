@@ -23,7 +23,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._array_archive import (
     DEFAULT_ARRAY_ARCHIVE_LIMITS,

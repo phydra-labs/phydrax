@@ -21,8 +21,10 @@ revision is admitted from its commit metadata alone (retained records, exact
 shard entries, decoded chunk and record-index bytes, int64 cardinalities)
 before any member is enumerated, decoded or published, and every read charges
 the decoded chunks it touches separately from its output. Retraction and
-compaction publish new lineage revisions. Storage is host-only NumPy and
-the optional ``zarr`` dependency is imported only by store operations.
+compaction publish new lineage revisions. Storage is host-only NumPy emitting
+standard Zarr v3 regular-chunk hierarchies with zero optional dependencies for
+uncompressed stores; optional Zstandard compression uses Python 3.14+
+``compression.zstd`` or ``backports.zstd``.
 """
 
 from __future__ import annotations
@@ -31,6 +33,7 @@ import abc
 import functools
 import hashlib
 import importlib
+import importlib.util
 import json
 import math
 import os
@@ -2155,30 +2158,140 @@ def _commit_from_payload(payload: object, /) -> AtomisticStoreCommit:
 # ------------------------------------------------------------- Zarr encoding
 
 
-@dataclass(frozen=True, slots=True)
-class _ZarrRuntime:
-    zarr: ModuleType
-    storage: ModuleType
-    codecs: ModuleType
-    buffer: ModuleType
-
-
 @functools.cache
-def _zarr_runtime() -> _ZarrRuntime:
+def _zstd_module() -> ModuleType:
+    for name in ("compression.zstd", "backports.zstd"):
+        parent = name.split(".", 1)[0]
+        if importlib.util.find_spec(parent) is None:
+            continue
+        if importlib.util.find_spec(name) is not None:
+            return importlib.import_module(name)
+    raise ImportError(
+        "Zstandard atomistic store compression requires Python 3.14+ "
+        "(compression.zstd) or backports.zstd; install phydrax[atomistic]."
+    )
+
+
+def _zstd_compress(data: bytes, level: int | None, /) -> bytes:
+    zstd: Any = _zstd_module()
+    options: dict[Any, int] = {
+        zstd.CompressionParameter.checksum_flag: 0,
+        zstd.CompressionParameter.content_size_flag: 1,
+    }
+    if level is not None:
+        options[zstd.CompressionParameter.compression_level] = level
+    return bytes(zstd.compress(data, options=options))
+
+
+def _zstd_decompress(data: bytes, size: int, /) -> bytes:
+    zstd: Any = _zstd_module()
     try:
-        return _ZarrRuntime(
-            importlib.import_module("zarr"),
-            importlib.import_module("zarr.storage"),
-            importlib.import_module("zarr.codecs"),
-            importlib.import_module("zarr.buffer.cpu"),
+        decoder = zstd.ZstdDecompressor(
+            options={
+                zstd.DecompressionParameter.window_log_max: max(
+                    10, (size - 1).bit_length()
+                )
+            }
         )
-    except ModuleNotFoundError as error:
-        if error.name is None or error.name.split(".")[0] != "zarr":
-            raise
-        raise ModuleNotFoundError(
-            "Atomistic structure stores require the optional 'zarr' dependency.",
-            name="zarr",
+        raw: bytes = decoder.decompress(data, max_length=size + 1)
+        if not decoder.eof or decoder.unused_data or len(raw) != size:
+            raise AtomisticStoreError(
+                "malformed",
+                "A Zstandard shard chunk is not one complete frame of the expected size.",
+            )
+        return raw
+    except zstd.ZstdError as error:
+        raise AtomisticStoreError(
+            "malformed", "A Zstandard shard chunk could not be decompressed."
         ) from error
+
+
+def _zarr_fill_value(dtype: np.dtype[Any], /) -> bool | int | float | list[float]:
+    if dtype.kind == "b":
+        return False
+    if dtype.kind in ("i", "u"):
+        return 0
+    if dtype.kind == "f":
+        return 0.0
+    if dtype.kind == "c":
+        return [0.0, 0.0]
+    raise ValueError(f"Unsupported Zarr fill value dtype {dtype!r}.")
+
+
+def _array_metadata(
+    spec: _ArraySpec,
+    compression: AtomisticStoreCompression,
+    compression_level: int | None,
+    /,
+) -> dict[str, Any]:
+    bytes_codec: dict[str, Any] = (
+        {"name": "bytes", "configuration": {}}
+        if spec.dtype.itemsize == 1
+        else {"name": "bytes", "configuration": {"endian": "little"}}
+    )
+    codecs: list[dict[str, Any]] = [bytes_codec]
+    match compression:
+        case "none":
+            pass
+        case "zstd":
+            codecs.append(
+                {
+                    "name": "zstd",
+                    "configuration": {
+                        "level": compression_level,
+                        "checksum": False,
+                    },
+                }
+            )
+        case _:
+            assert_never(compression)
+    return {
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": list(spec.shape),
+        "data_type": spec.dtype.name,
+        "chunk_grid": {
+            "name": "regular",
+            "configuration": {"chunk_shape": [spec.rows_per_chunk, *spec.trailing]},
+        },
+        "chunk_key_encoding": {
+            "name": "default",
+            "configuration": {"separator": "/"},
+        },
+        "fill_value": _zarr_fill_value(spec.dtype),
+        "codecs": codecs,
+        "attributes": {},
+    }
+
+
+def _encode_chunk_bytes(
+    chunk_bytes: bytes,
+    compression: AtomisticStoreCompression,
+    compression_level: int | None,
+    /,
+) -> bytes:
+    match compression:
+        case "none":
+            return chunk_bytes
+        case "zstd":
+            return _zstd_compress(chunk_bytes, compression_level)
+        case _:
+            assert_never(compression)
+
+
+def _decode_chunk_bytes(
+    data: bytes,
+    spec: _ArraySpec,
+    shard: AtomisticStoreShard,
+    /,
+) -> bytes:
+    match shard.compression:
+        case "none":
+            return data
+        case "zstd":
+            return _zstd_decompress(data, spec.chunk_bytes)
+        case _:
+            assert_never(shard.compression)
 
 
 @dataclass(frozen=True, slots=True)
@@ -2345,39 +2458,48 @@ def _encode_shard(
 ) -> dict[str, bytes]:
     """Encode one shard as an in-memory Zarr v3 hierarchy and return its members."""
 
-    runtime = _zarr_runtime()
-    store_members: dict[str, Any] = {}
-    group = runtime.zarr.create_group(
-        store=runtime.storage.MemoryStore(store_members),
-        zarr_format=3,
-        attributes={"phydrax_atomistic_structure_shard": {"schema_id": schema_id}},
-    )
-    match compression:
-        case "none":
-            compressors = None
-        case "zstd":
-            compressors = (
-                runtime.codecs.ZstdCodec(level=compression_level, checksum=False),
-            )
-        case _:
-            assert_never(compression)
+    if compression == "zstd":
+        _zstd_module()
+    members: dict[str, bytes] = {
+        "zarr.json": canonical_json(
+            {
+                "zarr_format": 3,
+                "node_type": "group",
+                "attributes": {
+                    "phydrax_atomistic_structure_shard": {"schema_id": schema_id}
+                },
+            }
+        ).encode("utf-8")
+    }
     for name, values in arrays.items():
         spec = specs[name]
         if values.shape != spec.shape or values.dtype != spec.dtype:
             raise RuntimeError(f"Shard array {name!r} differs from its canonical spec.")
-        array = group.create_array(
-            name=name,
-            shape=spec.shape,
-            dtype=spec.dtype,
-            chunks=(spec.rows_per_chunk, *spec.trailing),
-            filters=None,
-            compressors=compressors,
-            fill_value=spec.dtype.type(0),
-            config={"write_empty_chunks": True},
+        members[f"{name}/zarr.json"] = canonical_json(
+            _array_metadata(spec, compression, compression_level)
+        ).encode("utf-8")
+        if spec.chunk_count == 0:
+            continue
+        le_dtype = (
+            spec.dtype if spec.dtype.itemsize == 1 else spec.dtype.newbyteorder("<")
         )
-        if values.size:
-            array[...] = values
-    return {key: buffer.to_bytes() for key, buffer in store_members.items()}
+        chunk_shape = (spec.rows_per_chunk, *spec.trailing)
+        trailing_rank = len(spec.trailing)
+        for chunk_index in range(spec.chunk_count):
+            start = chunk_index * spec.rows_per_chunk
+            stop = min(start + spec.rows_per_chunk, spec.shape[0])
+            chunk_rows = values[start:stop]
+            if chunk_rows.shape[0] == spec.rows_per_chunk:
+                raw = np.ascontiguousarray(chunk_rows, dtype=le_dtype).tobytes(order="C")
+            else:
+                padded = np.zeros(chunk_shape, dtype=le_dtype)
+                padded[: chunk_rows.shape[0]] = chunk_rows
+                raw = padded.tobytes(order="C")
+            key = _chunk_key(chunk_index, trailing_rank)
+            members[f"{name}/{key}"] = _encode_chunk_bytes(
+                raw, compression, compression_level
+            )
+    return members
 
 
 def _json_object(data: bytes, label: str, /) -> dict[str, Any]:
@@ -2602,28 +2724,30 @@ def _read_rows(
     begin, end = runs
     if begin.size == 0:
         return _frozen(np.zeros((0, *spec.trailing), dtype=spec.dtype))
-    runtime = _zarr_runtime()
     metadata = _read_member(root, files, f"{name}/zarr.json")
     _validate_array_metadata(metadata, spec, files.shard, name)
-    first, last = _chunk_bounds(runs, spec.rows_per_chunk)
-    members = {"zarr.json": runtime.buffer.Buffer.from_bytes(metadata)}
-    for chunk in np.unique(_ranges(first, last - first + 1)).tolist():
-        key = _chunk_key(chunk, len(spec.trailing))
-        data = _read_member(root, files, f"{name}/{key}")
-        _validate_chunk(data, spec, files.shard)
-        members[key] = runtime.buffer.Buffer.from_bytes(data)
-    array = runtime.zarr.open_array(
-        runtime.storage.MemoryStore(members, read_only=True), mode="r", zarr_format=3
-    )
-    pieces = []
+    le_dtype = spec.dtype if spec.dtype.itemsize == 1 else spec.dtype.newbyteorder("<")
+    chunk_shape = (spec.rows_per_chunk, *spec.trailing)
+    output = np.empty((int(np.sum(end - begin)), *spec.trailing), dtype=spec.dtype)
+    cached: tuple[int, npt.NDArray[Any]] | None = None
+    offset = 0
     for start, stop in zip(begin.tolist(), end.tolist(), strict=True):
-        piece = np.asarray(array[start:stop])
-        if piece.dtype != spec.dtype or piece.shape != (stop - start, *spec.trailing):
-            raise AtomisticStoreError(
-                "inconsistent", f"Decoded rows of {name!r} differ from their spec."
-            )
-        pieces.append(piece)
-    return _frozen(pieces[0] if len(pieces) == 1 else np.concatenate(pieces))
+        for chunk in range(
+            start // spec.rows_per_chunk, (stop - 1) // spec.rows_per_chunk + 1
+        ):
+            if cached is None or cached[0] != chunk:
+                key = _chunk_key(chunk, len(spec.trailing))
+                data = _read_member(root, files, f"{name}/{key}")
+                _validate_chunk(data, spec, files.shard)
+                raw = _decode_chunk_bytes(data, spec, files.shard)
+                cached = (chunk, np.frombuffer(raw, dtype=le_dtype).reshape(chunk_shape))
+            chunk_start = chunk * spec.rows_per_chunk
+            first = max(0, start - chunk_start)
+            last = min(spec.rows_per_chunk, stop - chunk_start)
+            count = last - first
+            output[offset : offset + count] = cached[1][first:last]
+            offset += count
+    return _frozen(output)
 
 
 def _whole(spec: _ArraySpec, /) -> _Runs:

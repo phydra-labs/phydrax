@@ -25,7 +25,6 @@ from .._trainable import fixed_field
 from ..dynamics import TimeGrid
 from ..linalg import prepare_linearization, PreparedLinearization
 from ..optim._programming import (
-    ClarabelInteriorPoint,
     ConvexDifferentiationPolicy,
     ConvexProgramResult,
     ConvexProgramStatus,
@@ -33,6 +32,7 @@ from ..optim._programming import (
     ConvexWarmStart,
     DensePrimalDualQP,
     MPAXraPDHG,
+    NativeHomogeneousConic,
     prepare_qp_sensitivity,
     PreparedQPSensitivity,
     QuadraticProgram,
@@ -167,7 +167,7 @@ class RecedingHorizonMPC(StrictModule):
                 "compilation_policy must be a LinearControlCompilationPolicy or None."
             )
         selected_policy = (
-            ConvexSolvePolicy(ClarabelInteriorPoint())
+            ConvexSolvePolicy(NativeHomogeneousConic(newton="factorized"))
             if policy is None and selected_compilation.representation == "sparse"
             else ConvexSolvePolicy()
             if policy is None

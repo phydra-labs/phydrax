@@ -120,7 +120,6 @@ def _artifact(*, external: Any = False, commercial_use: Any = False) -> Any:
     if not external:
         return ThermalKernelArtifact(
             *tables,
-            # ty: ignore[too-many-positional-arguments]
             units,
             frame,
             species_plan_ids=species_ids,
@@ -162,7 +161,6 @@ def _artifact(*, external: Any = False, commercial_use: Any = False) -> Any:
     )
     return ThermalKernelArtifact(
         *tables,
-        # ty: ignore[too-many-positional-arguments]
         units,
         frame,
         species_plan_ids=species_ids,
@@ -287,7 +285,6 @@ def test_zero_eos_covariance_keeps_canonical_qualification_evidence() -> None:
     tables = _tables()
     zero_covariance = ThermalKernelArtifact(
         *tables[:-1],
-        # ty: ignore[too-many-positional-arguments]
         np.zeros_like(tables[-1]),
         units,
         frame,

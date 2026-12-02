@@ -11,7 +11,7 @@ import hashlib
 import io
 import os
 import zlib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib import import_module
@@ -104,7 +104,7 @@ def _read_confined_resource(
     *,
     maximum_depth: int = _MAX_CAD_RESOURCE_DEPTH,
     maximum_bytes: int = _MAX_CAD_RESOURCE_BYTES,
-) -> Iterator[CadResource]:
+) -> Generator[CadResource, None, None]:
     if maximum_depth <= 0:
         raise ValueError("maximum_depth must be positive.")
     if maximum_bytes <= 0:

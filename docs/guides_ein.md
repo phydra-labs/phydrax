@@ -5,8 +5,12 @@ small named-axis language for unary JAX transformations.
 
 ## Contractions
 
-`ein.contract` is the exact `opt_einsum.contract` function. Existing compact
-equations and optimization controls work unchanged:
+`ein.contract` evaluates Einstein contractions with JAX or NumPy and chooses
+optimized paths natively. Both compact equations and interleaved forms support
+broadcasting across operands, ellipses, and diagonals. Repeated axes of a
+diagonal must have equal lengths within that operand. An empty summed axis
+contributes the additive identity, even when other operands contain nonfinite
+values.
 
 ```python
 import jax.numpy as jnp
@@ -31,15 +35,21 @@ result = phx.ein.contract(
 )
 ```
 
-Backend inference, explicit contraction paths, `PathOptimizer` instances,
-`memory_limit`, `use_blas`, and backend-specific keyword behavior belong to
-opt-einsum. The convenience boundary does not add a hidden plan cache or change
-contraction order.
+Backend selection defaults to JAX when any operand is a JAX array or tracer,
+and to NumPy otherwise. Explicit paths index the evolving live operand list.
+Greedy and optimal planning use a shape-based FLOP model; its counts are
+estimates, not measurements of backend kernels. `use_blas=False` disables
+NumPy's BLAS lowering without changing an explicit or planned path; JAX
+controls its own kernel lowering.
 
-Package code imports contractions through `phydrax.ein`; direct
-`opt_einsum` imports are reserved for this boundary and tensor-network schedule
-owners. Tests and benchmarks may import upstream directly when it is the
-reference implementation under comparison.
+`memory_limit` optionally caps each nonfinal path result in elements.
+`"max_input"` uses the largest input size; `None` and `-1` leave the path
+uncapped. An oversized path is rejected rather than replanned. The limit
+does not bound resident inputs, the final result, or backend workspace.
+Use `contract_path_shapes(equation, shapes)` to inspect a plan without arrays.
+
+Package code imports contractions through `phydrax.ein` rather than calling
+`jax.numpy.einsum` directly.
 
 Use `phydrax.tensor_network` when a contraction requires admitted resource
 policies, immutable schedules, execution evidence, reverse replay, or

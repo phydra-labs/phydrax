@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from abc import abstractmethod
 from enum import StrEnum
-from typing import Any, Protocol
+from typing import Any, Protocol, TYPE_CHECKING
 
 import equinox as eqx
 import jax
@@ -193,7 +193,12 @@ class _AtomisticConfiguration(Protocol):
 class AbstractAtomisticModel(StrictModule, ParameterOwner):
     """Typed atomistic model with an explicitly declared energetic capability."""
 
-    configuration: eqx.AbstractVar[_AtomisticConfiguration]
+    if TYPE_CHECKING:
+
+        @property
+        def configuration(self) -> _AtomisticConfiguration: ...
+    else:
+        configuration: eqx.AbstractVar[_AtomisticConfiguration]
     scale: eqx.AbstractVar[AtomisticScaleContract]
     precision: eqx.AbstractVar[AtomisticPrecisionPolicy]
     architecture_id: eqx.AbstractVar[str]
@@ -304,8 +309,9 @@ class AbstractAtomisticPotential(AbstractAtomisticModel):
             ),
             _ENERGY_REQUEST,
         )
+        energy = graph.require_success(result.energy)
         return eqx.error_if(
-            result.energy,
+            energy,
             ~jnp.all(result.successful),
             "Atomistic model evaluation failed; energies are not valid.",
         )
@@ -314,7 +320,12 @@ class AbstractAtomisticPotential(AbstractAtomisticModel):
 class AbstractPreparedAtomisticModel(StrictModule):
     """A numerical realization bound to its exact scientific model."""
 
-    model: eqx.AbstractVar[AbstractAtomisticModel]
+    if TYPE_CHECKING:
+
+        @property
+        def model(self) -> AbstractAtomisticModel: ...
+    else:
+        model: eqx.AbstractVar[AbstractAtomisticModel]
     prepared_id: eqx.AbstractVar[str]
     capabilities: eqx.AbstractVar[AtomisticPotentialCapabilities]
     requirements: eqx.AbstractVar[AtomisticPotentialRequirements]

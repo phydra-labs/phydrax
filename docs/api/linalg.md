@@ -876,7 +876,7 @@ before any numeric setup runs.
 | `SparseLDLT(provider="cudss", factor_cache_capacity=8)` | `cudss` / `cudss-mgmn` | CUDA 13 real symmetric solves: local canonical CSR, explicit full-input single-process MG, or site-MPI rank-local MGMN; ownership and memory contracts below are separate |
 | `SparseLU`, `SparseCholesky`, `SparseQR(provider="spqr")` | `host-sparse` | Explicit non-JIT host sparse direct providers |
 | `GMRES`, `PCG`, `MINRES`, `FGMRES`, `BiCGStab`, `LSMR`, `GeneralizedLSMR` | `native-krylov` | Pairing-aware native JAX Krylov methods; `BiCGStab` requires Euclidean or diagonal-metric coordinates, and `LSMR` retains the real Euclidean unweighted envelope |
-| `ConjugateGradient` | `lineax` | Lineax-backed Euclidean or diagonal-metric CG with real coordinates |
+| `ConjugateGradient` | `native-krylov` | Native PCG-backed Euclidean or diagonal-metric CG with real coordinates |
 
 Host sparse prepared state retains shape/batch metadata and provider factors,
 not a second CSR copy. SuperLU and CHOLMOD accept matrix RHS blocks using one
@@ -889,8 +889,8 @@ non-differentiable; JAX's sparse route keeps its device CSR and per-column solve
 
 `DenseLU` solves canonical coordinates and accepts any declared Hilbert pairing.
 `DenseCholesky`, `DenseQR`, and `DenseSVD` currently require the metric used by
-their factor transformation to be Euclidean or coordinate-diagonal. The Lineax
-adapter has the same metric restriction. Auto planning routes general pairings
+their factor transformation to be Euclidean or coordinate-diagonal;
+`ConjugateGradient` has the same metric restriction. Auto planning routes general pairings
 to dense LU when materialization is feasible, or to native `FGMRES` and
 `GeneralizedLSMR` otherwise.
 
@@ -1250,7 +1250,7 @@ from a class name or a Boolean without evidence.
 
 | Method | Side | Required preconditioner contract |
 | --- | --- | --- |
-| `PCG`, Lineax `ConjugateGradient` | left | fixed, linear, self-adjoint, and positive definite |
+| `PCG`, `ConjugateGradient` | left | fixed, linear, self-adjoint, and positive definite |
 | `MINRES` | left | fixed, linear, self-adjoint, and positive definite |
 | `GMRES` | right | fixed and linear |
 | `BiCGStab` | right | fixed and linear |
@@ -1754,7 +1754,7 @@ visibly starts from the zero guess. The selected guess is stopped, so no
 derivative flows through the proposal or the branch. `result.initial_guess`
 is an `InitialGuessDiagnostics` with the proposal and baseline residual norms,
 proposal validity, the accepted branch, and the provider identity, one entry
-per right-hand side. Native Krylov and Lineax providers accept guesses;
+per right-hand side. Native Krylov providers accept guesses;
 operator-batched and minimum-norm solves reject providers.
 
 ```python
@@ -1791,7 +1791,7 @@ breakdown records for a single right-hand side. Native block methods emit one
 vector record for the complete declared RHS block. Pseudo-block scalar solves
 reject inner-iteration observation rather than inventing a merged order.
 
-Direct, structured, sparse-host, Lineax, and other opaque providers support
+Direct, structured, sparse-host, and other opaque providers support
 terminal evidence only. `solve_many`, transpose/adjoint solves, checked solves,
 provider-guessed solves, and recycled solves forward the same contract.
 Device stop rules on native Krylov methods preserve the latest complete update;
@@ -1855,7 +1855,7 @@ compiled_solve = jax.jit(lambda rhs: phx.linalg.solve(prepared, rhs).value)
 value = compiled_solve(jnp.array([1.0, 2.0]))
 ```
 
-Device dense, structured, native Krylov, Lineax, native CUDA sparse QR, and
+Device dense, structured, native Krylov, native CUDA sparse QR, and
 local/MG cuDSS execution are JIT-compatible. Host sparse providers are
 intentionally non-JIT and require `DifferentiationPolicy("none")`.
 Local/MG cuDSS preparation uses bounded per-plan native factor memos; call

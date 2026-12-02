@@ -14,7 +14,8 @@ from jax import Array
 from .._differentiation import _identifier
 from .._trainable import fixed_field
 from ..typing import checked
-from ._array import AbstractArrayModel
+from ._array import AbstractArrayModel, ModelInputSize
+from ._binding import ModelBinding
 from ._component import ModelExecutionContract, RandomnessContract
 
 
@@ -45,9 +46,8 @@ class FrozenRealization(AbstractArrayModel):
     model: AbstractArrayModel
     key: Array = fixed_field()
     realization_id: str = eqx.field(static=True)
-    in_size: int | tuple[int, ...] | Literal["scalar"] = eqx.field(static=True)
+    in_size: ModelInputSize = eqx.field(static=True)
     out_size: int | tuple[int, ...] | Literal["scalar"] = eqx.field(static=True)
-    _input_binding = staticmethod(lambda wrapper: wrapper.model.input_binding())
 
     @checked
     def __init__(
@@ -67,6 +67,9 @@ class FrozenRealization(AbstractArrayModel):
     def __call__(self, x: Any, /, *, key: Any = None) -> Array:
         del key
         return self.model(x, key=self.key)
+
+    def input_binding(self) -> ModelBinding:
+        return self.model.input_binding()
 
     def model_execution_contract(self) -> ModelExecutionContract:
         """Return the model's contract with its randomness frozen to this realization."""

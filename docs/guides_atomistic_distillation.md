@@ -33,7 +33,8 @@ the workflow does not silently redraw probes on another backend.
 `label_atomistic_structures(teacher, loader, fields, request, graph_execution=,
 cutoff=, store=)` evaluates the teacher natively (jitted over batches of
 `AtomisticBatchPreparation`) and streams the labeled records through the canonical
-`AtomisticStructureStoreWriter` `store` (the `atomistic-data` extra). It returns the
+`AtomisticStructureStoreWriter` `store` (native Zarr v3 with zero optional extras
+for default `compression="none"`, or `phydrax[atomistic]` for `compression="zstd"`). It returns the
 committed, lazily read `AtomisticStoredStructureSource` with these teacher fields:
 
 | Slot | Level | Unit | Convention |

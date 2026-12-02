@@ -4,8 +4,9 @@
 
 `DelayAndSumBeamformingPlan` computes bistatic source–point–receiver delays and nonperiodically samples calibrated pressure channels. Beamformed images remain derived products.
 
-`XtfSideScanProvider` is an optional bounded host adapter for side-scan channels.
-It requires an explicit positive pressure calibration in pascals per stored
-count, retains channel padding through validity masks, and never infers
-navigation, towfish pose, gain, or water-column semantics absent from the
-selected backend profile.
+`XtfSideScanProvider` reads native XTF sonar pings and skips other packet types,
+including bathymetry. It requires a positive pressure calibration in pascals per
+stored count. Rows are channel records in file order; receiver positions and the
+sample clock must match the resulting array. Short rows are padded and marked
+invalid at those samples. The reader does not infer navigation, towfish pose, gain,
+or water-column semantics.

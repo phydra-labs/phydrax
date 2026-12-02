@@ -284,7 +284,7 @@ geometry, particles, roots, and control to their existing owners.
 composes polynomial limb-darkened occultation with immutable photon-counting
 bandpasses. Binned, image, frequency, ray-transfer, and complex-field response objects
 are concrete array operators. Existing likelihood, state-space, posterior, and
-BlackJAX contracts remain the only inference boundary.
+native MCMC contracts remain the only inference boundary.
 
 Contacts, transfer-branch selection, event brackets, collisions, classical-element
 singularities, provider loading, and capacity changes are discrete or singular

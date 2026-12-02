@@ -77,24 +77,35 @@ transpose.
 
 Additional bounded adapters cover:
 
-- genuine miniSEED 3 through `pymseed`, SAC, and StationXML;
+- genuine miniSEED 3 through `pymseed`, evenly sampled binary SAC versions 6 and 7,
+  and FDSN StationXML channel metadata;
 - GeoTIFF, CF-NetCDF, and consolidated ZIP-Zarr regular grids;
 - electrical survey CSV, EDI, and EMTF XML impedance;
 - ICGEM static `gfc` and geomagnetic coefficient records;
 - SINEX positions and RINEX observation arrays;
 - selected LAS curves tied to a qualified borehole trajectory.
 
-Use `phydrax[geophysics-io]` for GeoTIFF, miniSEED 3, SAC, StationXML, RINEX,
-and LAS well logs. The CF-NetCDF and ZIP-Zarr grid readers use xarray with
-the corresponding engines, also available in `phydrax[geophysical-data]`.
-See the [geophysical data guide](guides_geophysical_data.md) for engine selection
-in the separate `read_cf` and `write_cf` APIs.
+Use `phydrax[geo]` for executed PROJ pipelines, GeoTIFF, miniSEED 3, and
+consolidated ZIP-Zarr regular grids. SAC, StationXML, RINEX 2/3/4, CWLS LAS
+2.0/3.0 well logs, and direct CF-NetCDF grid reading (`read_cf_netcdf_grid`)
+are built in with zero optional extras. See the
+[geophysical data guide](guides_geophysical_data.md) for xarray engine selection
+and optional `phydrax[grib]` support in the separate `read_cf` and `write_cf` APIs.
 
-Optional parsers are imported only at the host boundary. Every normalized result
-retains exact source bytes, a `ResourceManifest`, format profile, assumptions,
-preserved fields, capabilities, and declared losses. Unselected headers or curves are
-reported as dropped from the normalized view even though the exact source resource is
-retained.
+StationXML reports channel positions as longitude, latitude, and sensor elevation,
+with depth below local ground reported separately. Channel validity dates retain the
+source text when present. RINEX applies declared observation scale factors; files
+with observation schema changes inside event records must be split before import.
+Selected LAS logs are normalized to increasing measured-depth order.
+
+Optional parsers are imported only at the host boundary. Grid readers retain the
+source manifest and qualify selected data without loading unrelated NetCDF arrays.
+GeoTIFF band scale and offset and CF packing/missing-value rules are applied before
+normalization. ZIP-Zarr requires a local consolidated archive without duplicate
+member names; create it by zipping a finished Zarr directory once rather than
+repeatedly updating entries in a ZIP store. Archive and selected grid sizes are
+checked before materialization. Waveform and selected text adapters also retain
+exact source bytes and report unselected fields as declared losses.
 
 ## PyGMT boundary
 
@@ -106,7 +117,7 @@ rendered file signature and size, and returns a hashed `ResourceManifest` plus a
 `AdapterReport`.
 
 PyGMT, xarray, GMT, and Ghostscript are not numerical dependencies. Install the
-`geospatial-render` extra and a compatible GMT runtime only for this host boundary.
+`pygmt` extra (`pip install "phydrax[pygmt]"`) and a compatible GMT runtime only for this host boundary.
 Remote `@` resources, automatic reprojection of Cartesian grids, and fabricated output
 on missing dependencies are rejected.
 

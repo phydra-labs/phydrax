@@ -7,6 +7,7 @@ from __future__ import annotations
 from abc import abstractmethod
 from collections.abc import Sequence
 from math import isfinite
+from typing import TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -64,7 +65,12 @@ class AbstractRiemannianManifold(StrictModule):
     """
 
     manifold_id: eqx.AbstractVar[str]
-    point_shape: eqx.AbstractVar[tuple[int, ...]]
+    if TYPE_CHECKING:
+
+        @property
+        def point_shape(self) -> tuple[int, ...]: ...
+    else:
+        point_shape: eqx.AbstractVar[tuple[int, ...]]
     retraction_method: eqx.AbstractVar[str]
     transport_method: eqx.AbstractVar[str]
     transport_is_isometric: eqx.AbstractVar[bool]

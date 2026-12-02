@@ -2,7 +2,9 @@
 #  Copyright 2026 PHYDRA, Inc. All rights reserved.
 #
 
+
 import abc
+from typing import TYPE_CHECKING
 
 import equinox as eqx
 from jax import Array
@@ -29,7 +31,12 @@ class _AbstractScaler(StrictModule, NonTrainableState):
 class _AbstractScalerSpecifier(_AbstractScaler):
     """Wrapper base class for specific scalers backed by an affine scaler."""
 
-    scaler: eqx.AbstractVar[_AbstractScaler]
+    if TYPE_CHECKING:
+
+        @property
+        def scaler(self) -> _AbstractScaler: ...
+    else:
+        scaler: eqx.AbstractVar[_AbstractScaler]
 
     def transform(self, x: ArrayLike) -> Array:
         return self.scaler.transform(x)

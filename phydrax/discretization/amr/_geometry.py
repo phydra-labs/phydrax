@@ -129,7 +129,7 @@ def _volume(
             / 6.0
         )
 
-    # ty: ignore[invalid-return-type]
+    # ty: ignore[invalid-explicit-return]
     return sum(
         (
             tetra(p000, p100, p010, p001),
@@ -248,7 +248,7 @@ def _swept_volume_rate(corners: Array, velocities: Array, dimension: int, /) -> 
             (p11, p01, v11, v01),
             (p01, p00, v01, v00),
         )
-        # ty: ignore[invalid-return-type]
+        # ty: ignore[invalid-explicit-return]
         return sum(
             jnp.sum(
                 0.5
@@ -524,9 +524,9 @@ class VariablePatchGeometryPlan(StrictModule, NonTrainableState):
         """Level-zero grid positions: mapped boundary plus the interior route."""
 
         extension = self.interior_motion
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         reference = extension.reference_coordinates
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         boundary_reference = reference[extension.boundary_indices]
         boundary = jax.vmap(
             lambda point: jnp.asarray(self.coordinate_map(point, time, args))
@@ -538,7 +538,7 @@ class VariablePatchGeometryPlan(StrictModule, NonTrainableState):
             if self.monitor is None
             else _TimeBoundMeshMonitor(self.monitor, time, args)
         )
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         routed = extension.extend(boundary - boundary_reference, monitor=monitor)
         return reference + routed.displacement, routed.successful
 

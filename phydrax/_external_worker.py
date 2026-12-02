@@ -14,6 +14,7 @@ import importlib
 import importlib.metadata
 import json
 import math
+import os
 import socket
 import stat
 import struct
@@ -206,6 +207,29 @@ def _archive_members(
     return members
 
 
+class _FMIRecoverableError(RuntimeError):
+    """A refusal or native failure that leaves a legal route to recovery."""
+
+
+def _send_failure(
+    connection: socket.socket, failure: BaseException, *, recoverable: bool = False
+) -> None:
+    # Exceptions are detached as bounded text, never pickled vendor objects.
+    error = f"{type(failure).__name__}: {failure}"
+    for note in getattr(failure, "__notes__", ()):
+        error += f"\n{note}"
+    # With raw control characters removed, JSON escaping at most doubles the
+    # payload bytes (quotes, backslashes, newlines), leaving room for framing.
+    error = "".join(c if c >= " " or c in "\n\r\t" else "?" for c in error)
+    error = error.encode("utf-8", errors="replace")[:4000].decode(
+        "utf-8", errors="ignore"
+    )
+    packet = {"ok": False, "error": error}
+    if recoverable:
+        packet["recoverable"] = True
+    _send_packet(connection, packet, _ERROR_PACKET_BYTES)
+
+
 def _worker_main(descriptor: int) -> None:
     """Child-only dispatch. Native imports and mutable vendor handles stay here."""
     connection = socket.socket(fileno=descriptor)
@@ -259,26 +283,35 @@ def _worker_main(descriptor: int) -> None:
                     raise ValueError(
                         "OpenDSS response limits differ from the transport budget."
                     )
-            result = handler.call(operation, operation_payload)
+            try:
+                result = handler.call(operation, operation_payload)
+            except _FMIRecoverableError as failure:
+                _send_failure(connection, failure, recoverable=True)
+                continue
             _send_packet(
                 connection,
                 {"ok": True, "value": result},
                 maximum_response_bytes,
             )
     except BaseException as failure:
-        # Exceptions are detached as bounded text, never pickled vendor objects.
-        error = f"{type(failure).__name__}: {failure}"
-        if len(error.encode("utf-8")) > 4096:
-            error = error.encode("utf-8")[:4096].decode("utf-8", errors="ignore")
-        _send_packet(
-            connection,
-            {"ok": False, "error": error},
-            _ERROR_PACKET_BYTES,
-        )
+        if isinstance(handler, _FMIWorker):
+            try:
+                handler.close()
+            except Exception as cleanup:
+                failure.add_note(f"Native cleanup also failed: {cleanup}")
+                for note in getattr(cleanup, "__notes__", ()):
+                    failure.add_note(note)
+        try:
+            _send_failure(connection, failure)
+        finally:
+            if handler is not None and not isinstance(handler, _FMIWorker):
+                handler.close()
     finally:
-        if handler is not None:
-            handler.close()
         connection.close()
+        if isinstance(handler, _FMIWorker) and handler.abandoned:
+            # Do not run interpreter/native finalizers while an abandoned FMU
+            # may still hold pointers into this process (e.g. a failed cancel).
+            os._exit(1)
 
 
 class _OpenDSSWorker:
@@ -445,17 +478,30 @@ class _OpenDSSWorker:
 class _FMIWorker:
     def __init__(self) -> None:
         self.fmu: Any = None
-        self.instantiated = False
-        self.initialized = False
-        self.terminated = False
-        self.states = {}
+        self.loader: Any
+        self.inputs_set = False
+        self.reportable_discard = False
+        self.states: dict[int, tuple[Any, float, float | None, bool]] = {}
         self.next_state = 0
-        self.step_size = None
+        self.step_size: float | None = None
 
     def open(self, config: Mapping[str, Any]) -> dict[str, Any]:
-        module = importlib.import_module("fmpy.fmi2")
-        self.exception_type = importlib.import_module("fmpy.fmi1").FMICallException
-        identity = _package_identity("FMPy", config["expected_version"])
+        import importlib.util
+
+        worker_path = Path(__file__).resolve()
+        loader_path = worker_path.parent / "interchange" / "fmi" / "_ctypes_loader.py"
+        spec = importlib.util.spec_from_file_location(
+            "_phydrax_fmi_ctypes_loader", loader_path
+        )
+        if spec is None or spec.loader is None:
+            raise ImportError(
+                f"Unable to load native FMI2 ctypes loader from {loader_path}."
+            )
+        loader_module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = loader_module
+        spec.loader.exec_module(loader_module)
+        self.loader = loader_module
+
         self.model = config["description"]
         self.variables = {
             variable["name"]: variable for variable in self.model["variables"]
@@ -481,57 +527,115 @@ class _FMIWorker:
                                 "FMU extraction exceeded unpacked-byte limit."
                             )
                         target.write(block)
-        self.fmu = module.FMU2Slave(
-            guid=self.model["guid"],
-            modelIdentifier=self.model["model_identifier"],
-            unzipDirectory=str(destination.resolve()),
-            instanceName="phydrax",
+        self.fmu = loader_module.FMI2CoSimulationLibrary(
+            destination.resolve(),
+            self.model["model_identifier"],
+            self.model["guid"],
+            instance_name="phydrax",
+            can_get_set_state=bool(self.model["can_get_set_state"]),
         )
         self.fmu.instantiate()
-        self.instantiated = True
         self.time = config["start_time"]
         self.stop_time = config["stop_time"]
-        self.fmu.setupExperiment(startTime=self.time, stopTime=self.stop_time)
-        self._set(config["start_values"])
-        self.fmu.enterInitializationMode()
-        self.fmu.exitInitializationMode()
-        self.initialized = True
-        return identity
+        self.fmu.setup_experiment(start_time=self.time, stop_time=self.stop_time)
+        starts = config["start_values"]
+        self._set(
+            {
+                name: value
+                for name, value in starts.items()
+                if self.variables[name]["causality"] == "parameter"
+            }
+        )
+        self.fmu.enter_initialization_mode()
+        self._set(
+            {
+                name: value
+                for name, value in starts.items()
+                if self.variables[name]["causality"] == "input"
+            }
+        )
+        self.fmu.exit_initialization_mode()
+        self.inputs_set = False
+        return {
+            "provider": "phydrax-fmi2",
+            "version": self.fmu.fmi_version,
+            "platform": self.fmu.platform,
+            "binary_path": self.fmu.binary_relpath,
+            "build_evidence": {
+                "fmi_version": self.fmu.fmi_version,
+                "worker_sha256": _digest_file(worker_path),
+                "loader_sha256": _digest_file(loader_path),
+                "binary_path": self.fmu.binary_relpath,
+                "binary_sha256": _digest_file(self.fmu.binary_path),
+                "platform": self.fmu.platform,
+            },
+        }
 
     def _set(self, values: Mapping[str, Any]) -> None:
         for name, value in values.items():
+            self.inputs_set = True
             variable = self.variables[name]
-            reference = [variable["value_reference"]]
+            reference = (variable["value_reference"],)
             if variable["type"] == "Real":
-                self.fmu.setReal(reference, [value])
+                self.fmu.set_real(reference, (value,))
             elif variable["type"] in ("Integer", "Enumeration"):
-                self.fmu.setInteger(reference, [value])
+                self.fmu.set_integer(reference, (value,))
             elif variable["type"] == "Boolean":
-                self.fmu.setBoolean(reference, [value])
+                self.fmu.set_boolean(reference, (value,))
             else:
-                self.fmu.setString(reference, [value])
+                self.fmu.set_string(reference, (value,))
 
     def _get(self, names: Sequence[str]) -> dict[str, Any]:
-        values = {}
+        values: dict[str, Any] = {}
         for name in names:
             variable = self.variables[name]
-            reference = [variable["value_reference"]]
+            reference = (variable["value_reference"],)
             if variable["type"] == "Real":
-                value = self.fmu.getReal(reference)[0]
+                value: Any = self.fmu.get_real(reference)[0]
             elif variable["type"] in ("Integer", "Enumeration"):
-                value = self.fmu.getInteger(reference)[0]
+                value = self.fmu.get_integer(reference)[0]
             elif variable["type"] == "Boolean":
-                value = bool(self.fmu.getBoolean(reference)[0])
+                value = self.fmu.get_boolean(reference)[0]
             else:
-                value = self.fmu.getString(reference)[0].decode("utf-8")
+                value = self.fmu.get_string(reference)[0]
             values[name] = value
         return values
 
     def call(self, operation: str, payload: Mapping[str, Any]) -> Any:
+        loader = self.loader
+        try:
+            return self._call(operation, payload)
+        except loader.FMICallError as failure:
+            if not self.fmu.abandoned and (
+                self.states
+                or (
+                    failure.status == loader.FMI2_DISCARD
+                    and self.fmu.phase == "initialized"
+                )
+            ):
+                refusal = _FMIRecoverableError(str(failure))
+                for note in getattr(failure, "__notes__", ()):
+                    refusal.add_note(note)
+                raise refusal from failure
+            raise
+
+    def _call(self, operation: str, payload: Mapping[str, Any]) -> Any:
+        phase = self.fmu.phase
+        if phase in ("discarded", "canceled", "error") and not (
+            operation in ("restore_state", "free_state")
+            or (operation == "get" and self.reportable_discard and phase == "discarded")
+        ):
+            raise _FMIRecoverableError(
+                "Restore a saved FMU state before continuing after a failed step or call."
+            )
         if operation == "set":
             self._set(payload["values"])
             return None
         if operation == "get":
+            if self.inputs_set:
+                raise _FMIRecoverableError(
+                    "FMI Co-Simulation requires a step between setting and getting values."
+                )
             return self._get(payload["names"])
         if operation == "advance":
             return self._advance(payload["target_time"])
@@ -540,85 +644,133 @@ class _FMIWorker:
                 raise ValueError("FMU state operations were not advertised.")
             if operation == "save_state":
                 if len(self.states) >= 64:
-                    raise ValueError("At most 64 live native FMU states are permitted.")
+                    raise _FMIRecoverableError(
+                        "At most 64 live native FMU states are permitted."
+                    )
                 token = self.next_state
                 self.next_state += 1
-                self.states[token] = (self.fmu.getFMUstate(), self.time, self.step_size)
+                self.states[token] = (
+                    self.fmu.get_fmu_state(),
+                    self.time,
+                    self.step_size,
+                    self.inputs_set,
+                )
                 return token
             token = payload["token"]
-            state, reached, step_size = self.states[token]
+            if token not in self.states:
+                raise _FMIRecoverableError("The FMI state token is no longer live.")
+            state, reached, step_size, inputs_set = self.states[token]
             if operation == "restore_state":
-                self.fmu.setFMUstate(state)
-                self.time, self.step_size, self.terminated = reached, step_size, False
+                self.fmu.set_fmu_state(state)
+                self.time, self.step_size = reached, step_size
+                self.reportable_discard = False
+                self.inputs_set = inputs_set
                 return reached
-            self.fmu.freeFMUstate(state)
-            del self.states[token]
+            try:
+                self.fmu.free_fmu_state(state)
+            finally:
+                if state.value is None:
+                    del self.states[token]
             return None
         raise ValueError(f"Unsupported FMI operation {operation!r}.")
 
     def _advance(self, target: float) -> dict[str, Any]:
         step_size = target - self.time
+        step_end = self.time + step_size
+        if step_end > target and math.isfinite(step_size):
+            # The native endpoint is a double addition, not the input target.
+            # Round the step down if subtracting the target would overshoot it.
+            step_size = math.nextafter(step_size, 0.0)
+            step_end = self.time + step_size
         if (
-            self.terminated
-            or step_size <= 0
+            not math.isfinite(step_size)
+            or not self.time < step_end <= target
             or (self.stop_time is not None and target > self.stop_time)
         ):
-            raise ValueError("FMI step is outside the active experiment interval.")
+            raise _FMIRecoverableError(
+                "FMI step is outside the active experiment interval."
+            )
         if (
             not self.model["variable_step"]
             and self.step_size is not None
             and not math.isclose(step_size, self.step_size, rel_tol=1e-12, abs_tol=0)
         ):
-            raise ValueError(
+            raise _FMIRecoverableError(
                 "The FMU does not advertise variable communication step sizes."
             )
-        self.step_size = step_size
-        try:
-            status = self.fmu.fmi2DoStep(
-                self.fmu.component, self.time, step_size, not bool(self.states)
+        loader = self.loader
+        self.inputs_set = False
+        status = self.fmu.do_step(
+            self.time,
+            step_size,
+            no_set_fmu_state_prior=not any(
+                saved_time < self.time for _, saved_time, _, _ in self.states.values()
+            ),
+        )
+        if status == loader.FMI2_PENDING:
+            failure = loader.FMICallError(
+                "fmi2DoStep", status, "asynchronous steps are not supported"
             )
-        except self.exception_type as failure:
-            status = failure.status
-            if status != 2:
-                if status == 5:
-                    self.fmu.cancelStep()
-                raise
-        if status in (0, 1):
-            reached, terminated = target, False
-        elif status == 2:
-            reached = self.fmu.getRealStatus(2)  # fmi2LastSuccessfulTime
-            terminated = self.fmu.getBooleanStatus(3)  # fmi2Terminated
-            if not math.isfinite(reached) or not self.time <= reached <= target:
-                raise ValueError(
-                    "FMU returned an invalid lastSuccessfulTime after discard."
+            try:
+                self.fmu.cancel_step()
+            except loader.FMICallError as cancellation:
+                failure.add_note(
+                    f"Canceling the pending step also failed: {cancellation}"
                 )
-        else:
-            raise RuntimeError(f"Unsupported FMI doStep status {status}.")
-        self.time, self.terminated = reached, terminated
+            raise failure
+        if status in (loader.FMI2_OK, loader.FMI2_WARNING):
+            reached, terminated = step_end, False
+            self.step_size = step_size
+            status_name = "ok" if status == loader.FMI2_OK else "warning"
+        else:  # discard
+            status_name = "discard"
+            reached = self.fmu.get_real_status(loader.FMI2_LAST_SUCCESSFUL_TIME)
+            if not math.isfinite(reached) or not self.time <= reached <= step_end:
+                message = "FMU returned an invalid lastSuccessfulTime after discard."
+                if self.states:
+                    raise _FMIRecoverableError(message)
+                raise ValueError(message)
+            terminated = self.fmu.get_boolean_status(loader.FMI2_TERMINATED)
+            self.reportable_discard = True
+        self.time = reached
         return {
             "reached_time": reached,
-            "status": ("ok", "warning", "discard")[status],
+            "status": status_name,
             "early_return": reached < target,
             "terminated": terminated,
         }
 
+    @property
+    def abandoned(self) -> bool:
+        return self.fmu is not None and self.fmu.abandoned
+
     def close(self) -> None:
-        if self.fmu is None:
+        fmu = self.fmu
+        if fmu is None or fmu.abandoned:
             return
-        fmu, self.fmu = self.fmu, None
-        try:
-            for state, _, _ in self.states.values():
-                fmu.freeFMUstate(state)
-            self.states.clear()
-        finally:
+        failures = []
+        for state, _, _, _ in self.states.values():
+            if fmu.abandoned:
+                break
             try:
-                if self.initialized:
-                    fmu.terminate()
-            finally:
-                if self.instantiated:
-                    fmu.freeInstance()
-                else:
-                    fmu.freeLibrary()
+                fmu.free_fmu_state(state)
+            except Exception as failure:
+                failures.append(failure)
+        self.states.clear()
+        for cleanup in (fmu.terminate, fmu.free_instance, fmu.free_library):
+            if fmu.abandoned:
+                break
+            try:
+                cleanup()
+            except Exception as failure:
+                failures.append(failure)
+        if not fmu.abandoned:
+            self.fmu = None
+        if failures:
+            first, *rest = failures
+            for failure in rest:
+                first.add_note(f"Additional FMI teardown failure: {failure}")
+            raise first
 
 
 class _HELICSWorker:

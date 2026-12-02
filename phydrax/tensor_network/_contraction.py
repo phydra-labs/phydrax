@@ -7,8 +7,6 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Sequence
 from math import prod
-from multiprocessing import get_context
-from multiprocessing.connection import Connection
 from numbers import Integral
 from time import perf_counter
 from typing import Literal
@@ -16,7 +14,6 @@ from typing import Literal
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import opt_einsum as oe
 from jax import Array
 from jax.core import Tracer
 from jax.typing import ArrayLike
@@ -29,6 +26,8 @@ from .._precision import (
 )
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
+from .._validation import finite_real_scalar, positive_finite_float, positive_integer
+from ..ein import contract, contract_path_shapes, get_symbol
 from ..typing import checked
 from ._contraction_provider import (
     ContractionExecutionPolicy,
@@ -106,14 +105,11 @@ class ContractionPlannerPolicy(StrictModule):
         maximum_search_states: int = 250_000,
         maximum_planning_seconds: float = 30.0,
     ) -> None:
-        if not isinstance(maximum_search_states, Integral) or isinstance(
-            maximum_search_states, bool
-        ):
-            raise TypeError("maximum_search_states must be an integer.")
-        states = int(maximum_search_states)
-        seconds = float(maximum_planning_seconds)
-        if states < 1 or not 0.0 < seconds < float("inf"):
-            raise ValueError("Planner state and time bounds must be finite and positive.")
+        states = positive_integer(maximum_search_states, "maximum_search_states")
+        seconds = positive_finite_float(
+            finite_real_scalar(maximum_planning_seconds, "maximum_planning_seconds"),
+            "maximum_planning_seconds",
+        )
         self.maximum_search_states = states
         self.maximum_planning_seconds = seconds
         self.policy_id = canonical_fingerprint(
@@ -227,104 +223,27 @@ class ContractionPlanCache(NonTrainableState):
         return len(self._plans)
 
 
-def _bounded_contract_path_worker(
-    connection: Connection,
-    equation: str,
-    shapes: tuple[tuple[int, ...], ...],
-    optimizer: Literal["greedy", "optimal"],
-) -> None:
-    try:
-        # Readiness separates startup from search evidence; the owner bounds
-        # their combined wall time and can terminate either phase.
-        connection.send(None)
-        started = perf_counter()
-        path, information = oe.contract_path(
-            equation,
-            *shapes,
-            shapes=True,
-            optimize=optimizer,
-        )
-        elapsed = perf_counter() - started
-        connection.send(
-            (
-                tuple(tuple(int(index) for index in step) for step in path),
-                int(information.opt_cost),
-                elapsed,
-                None,
-            )
-        )
-    except BaseException as error:
-        connection.send((None, None, None, f"{type(error).__name__}: {error}"))
-    finally:
-        connection.close()
-
-
 def _bounded_contract_path(
     equation: str,
     shapes: tuple[tuple[int, ...], ...],
     optimizer: str,
     timeout: float,
     /,
-) -> tuple[tuple[tuple[int, ...], ...], int]:
-    started = perf_counter()
-    if 1 <= len(shapes) <= 2:
-        # There is no path search with one or two operands. Retain opt_einsum's
-        # canonical cost arithmetic without spawning/importing the package.
-        fixed_path = ((0,),) if len(shapes) == 1 else ((0, 1),)
-        _, information = oe.contract_path(
-            equation, *shapes, shapes=True, optimize=list(fixed_path)
-        )
-        if perf_counter() - started > timeout:
-            raise TimeoutError("Contraction planning exceeded maximum_planning_seconds.")
-        return fixed_path, int(information.opt_cost)
-    context = get_context("spawn")
-    receiver, sender = context.Pipe(duplex=False)
-    process = context.Process(
-        target=_bounded_contract_path_worker,
-        args=(sender, equation, shapes, optimizer),
-    )
-    process.start()
-    sender.close()
-    try:
-        # Bound interpreter startup as well as search; a dead readiness worker
-        # cannot leave preparation waiting outside its admitted wall deadline.
-        remaining = timeout - (perf_counter() - started)
-        if remaining <= 0.0 or not receiver.poll(remaining):
-            raise TimeoutError(
-                "Contraction planner startup exceeded maximum_planning_seconds."
-            )
-        receiver.recv()
-        remaining = timeout - (perf_counter() - started)
-        if remaining <= 0.0 or not receiver.poll(remaining):
-            process.terminate()
-            raise TimeoutError("Contraction planning exceeded maximum_planning_seconds.")
-        path, flops, elapsed, error = receiver.recv()
-        if perf_counter() - started > timeout:
-            raise TimeoutError("Contraction planning exceeded maximum_planning_seconds.")
-    except EOFError:
-        process.join(timeout=1.0)
-        raise RuntimeError(
-            f"Contraction planner worker exited with code {process.exitcode}."
-        ) from None
-    finally:
-        receiver.close()
-        if process.is_alive():
-            process.terminate()
-        process.join(timeout=1.0)
-        if process.is_alive():
-            process.kill()
-            process.join()
-    if error is not None:
-        raise RuntimeError(f"Contraction planner failed: {error}")
-    if elapsed > timeout:
-        raise TimeoutError("Contraction planning exceeded maximum_planning_seconds.")
-    return path, flops
+) -> tuple[tuple[int, ...], ...]:
+    deadline = perf_counter() + timeout
+    match optimizer:
+        case "greedy":
+            mode: Literal["greedy", "optimal"] = "greedy"
+        case "optimal":
+            mode = "optimal"
+        case _:
+            raise ValueError("optimizer must be 'greedy' or 'optimal'.")
+    path, _ = contract_path_shapes(equation, shapes, optimize=mode, deadline=deadline)
+    return path
 
 
 def _equation(structure: ContractionStructure, /) -> str:
-    symbols = {
-        label: oe.get_symbol(index) for index, label in enumerate(structure.labels)
-    }
+    symbols = {label: get_symbol(index) for index, label in enumerate(structure.labels)}
     inputs = ",".join(
         "".join(symbols[leg.label] for leg in operand.legs)
         for operand in structure.operands
@@ -407,8 +326,13 @@ def plan_contraction(
             "Prepared contractions support real/complex 32/64-bit storage only."
         )
     contraction_dtype, accumulation_dtype = precision_.resolve_contraction(dtype_)
-    precision_probe = jnp.empty((), dtype=accumulation_dtype)
-    output_dtype = str(precision_.output(precision_probe).dtype)
+    output_dtype = accumulation_dtype
+    if precision_.output_dtype is not None:
+        output_dtype = str(
+            jax.eval_shape(
+                precision_.output, jax.ShapeDtypeStruct((), accumulation_dtype)
+            ).dtype
+        )
     key = _plan_cache_key(
         structure, resources_, planner_, precision_, optimizer_, dtype_, path_identity
     )
@@ -439,20 +363,18 @@ def plan_contraction(
     equation = _equation(structure)
     if imported_path is not None:
         path_ = imported_path
-        planner_flops = 0
         source = "imported"
         provenance = path_identity
     elif path_planner is not None:
         from ._cutensornet import plan_cutensornet_path
 
         path_, build = plan_cutensornet_path(structure, contraction_dtype, path_planner)
-        planner_flops = 0
         source = "cutensornet"
         provenance = canonical_fingerprint(
             {"request": path_planner.planner_id, "build": build}
         )
     else:
-        path_, planner_flops = _bounded_contract_path(
+        path_ = _bounded_contract_path(
             equation,
             shapes,
             optimizer_,
@@ -464,6 +386,8 @@ def plan_contraction(
         )
         if path_ and len(path_[-1]) == 1:
             path_ = path_[:-1]
+    if len(path_) > resources_.maximum_schedule_steps:
+        raise MemoryError("Contraction path exceeds maximum_schedule_steps.")
     schedule = build_contraction_schedule(
         structure,
         path_,
@@ -472,16 +396,29 @@ def plan_contraction(
     largest = max(
         (step.output_elements for step in schedule.steps), default=output_elements
     )
-    flops = max(planner_flops, schedule.total_estimated_flops)
+    flops = schedule.total_estimated_flops
     storage_operand_bytes = operand_elements * precision_itemsize(dtype_)
     output_bytes = output_elements * precision_itemsize(output_dtype)
-    workspace_bytes = (
-        storage_operand_bytes
-        + schedule.peak_live_elements * precision_itemsize(accumulation_dtype)
-        + output_bytes
+    compute_itemsize = precision_itemsize(contraction_dtype)
+    accumulation_itemsize = precision_itemsize(accumulation_dtype)
+    live_bytes = schedule.peak_live_elements * accumulation_itemsize
+    if compute_itemsize != accumulation_itemsize:
+        # Each nonfinal result can overlap its narrower cast before the input
+        # values and the wider result retire.
+        for step in schedule.steps[:-1]:
+            live_bytes = max(
+                live_bytes,
+                step.live_elements_before * compute_itemsize
+                + step.output_elements * (accumulation_itemsize + compute_itemsize),
+            )
+    # The executor retains the original inputs and any precision-converted
+    # input tuple for the whole replay, independent of logical SSA retirement.
+    converted_operand_bytes = (
+        operand_elements * compute_itemsize if contraction_dtype != dtype_ else 0
     )
-    if len(schedule.steps) > resources_.maximum_schedule_steps:
-        raise MemoryError("Contraction path exceeds maximum_schedule_steps.")
+    workspace_bytes = (
+        storage_operand_bytes + converted_operand_bytes + live_bytes + output_bytes
+    )
     if largest > resources_.maximum_intermediate_elements:
         raise MemoryError("Contraction path exceeds maximum_intermediate_elements.")
     if workspace_bytes > resources_.maximum_workspace_bytes:
@@ -674,10 +611,11 @@ def execute_schedule(
     for step in schedule.steps:
         positions = tuple(value_ids.index(value_id) for value_id in step.input_value_ids)
         selected = tuple(values[position] for position in positions)
-        result = jnp.einsum(
+        result = contract(
             step.equation,
             *selected,
             optimize=False,
+            backend="jax",
             precision=jax.lax.Precision.HIGHEST,
             preferred_element_type=accumulation_dtype,
         )

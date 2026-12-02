@@ -13,6 +13,8 @@ import jax.numpy as jnp
 import jax.random as jr
 from jax import Array
 
+from phydrax._model._array import ModelInputSize
+
 from ..._differentiation import (
     DerivativeContract,
     DerivativeRegularity,
@@ -369,7 +371,7 @@ class StackingModel(AbstractFittedModel):
 
     base_ensemble: HeterogeneousFunctionEnsemble
     meta_model: AbstractArrayModel
-    in_size: int | tuple[int, ...] | Literal["scalar"] = eqx.field(static=True)
+    in_size: ModelInputSize = eqx.field(static=True)
     out_size: int | tuple[int, ...] | Literal["scalar"] = eqx.field(static=True)
     _input_binding = ModelBinding.pointwise()
 

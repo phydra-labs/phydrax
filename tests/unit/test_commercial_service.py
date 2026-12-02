@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from phydrax.execution import ExecutionPlan, ResourceRequest
 from phydrax.lifecycle import AnalysisPlan, CheckpointManifest, CheckpointShard
@@ -720,12 +722,10 @@ def _b64(value: bytes) -> str:
 
 
 def test_jwks_ed25519_claims_and_key_rotation() -> None:
-    crypto = pytest.importorskip("cryptography.hazmat.primitives.asymmetric.ed25519")
-    serialization = pytest.importorskip("cryptography.hazmat.primitives.serialization")
     clock = _Clock(100)
     configuration = OIDCConfiguration("https://issuer.example", "phydrax", 0, 100)
-    old = crypto.Ed25519PrivateKey.generate()
-    new = crypto.Ed25519PrivateKey.generate()
+    old = ed25519.Ed25519PrivateKey.generate()
+    new = ed25519.Ed25519PrivateKey.generate()
 
     def jwk(key: Any, kid: Any) -> Any:
         raw = key.public_key().public_bytes(
@@ -827,7 +827,6 @@ def test_short_lived_scoped_secrets_and_redaction() -> None:
 
 
 def test_ed25519_sign_verify_rotate_and_revoke() -> None:
-    pytest.importorskip("cryptography")
     signer = Ed25519Signer("one", b"1" * 32)
     verifier = Ed25519Verifier("one", signer.public_key_bytes)
     envelope = signer.sign(b"payload", purpose="release", signed_at=10)

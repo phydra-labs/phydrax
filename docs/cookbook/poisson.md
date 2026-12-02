@@ -24,7 +24,6 @@ with \(g(x,y)=x^2+y^2\). The exact solution is \(u^\star(x,y)=x^2+y^2\).
 !!! example
     ```python
     import jax.random as jr
-    import optax
     import phydrax as phx
 
     geom = phx.domain.GeometryDomain(
@@ -70,7 +69,7 @@ with \(g(x,y)=x^2+y^2\). The exact solution is \(u^\star(x,y)=x^2+y^2\).
     )
 
     solver = phx.solver.FunctionalSolver(functions={"u": u}, terms=(pde, bc))
-    solver = solver.solve(num_iter=20, optim=optax.adam(1e-3), seed=0)
+    solver = solver.solve(num_iter=20, optim=phx.optim.adam(1e-3), seed=0)
     ```
 
 ### KFAC alternative
@@ -103,7 +102,6 @@ into an exact ansatz with `phx.enforcement`.
 !!! example
     ```python
     import jax.random as jr
-    import optax
     import phydrax as phx
 
     geom = phx.domain.GeometryDomain(
@@ -156,7 +154,7 @@ into an exact ansatz with `phx.enforcement`.
         terms=(pde,),
         enforcement=program,
     )
-    solver = solver.solve(num_iter=20, optim=optax.adam(1e-3), seed=0)
+    solver = solver.solve(num_iter=20, optim=phx.optim.adam(1e-3), seed=0)
     ```
 
 ## Grid evaluation

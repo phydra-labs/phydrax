@@ -5,8 +5,8 @@
 import jax
 import jax.numpy as jnp
 import numpy as np
-import opt_einsum as oe
 
+import phydrax.ein as ein
 from phydrax.discretization.lattice_boltzmann._color_gradient import (
     recolor_populations,
 )
@@ -70,8 +70,8 @@ def test_two_phase_recoloring_matches_latva_kokko_and_conserves_moments() -> Non
     closure = jnp.sum(split, axis=0)
     np.testing.assert_allclose(closure, total, atol=1e-14)
     np.testing.assert_allclose(
-        oe.contract("...q,qd->...d", closure, lattice.velocities),
-        oe.contract("...q,qd->...d", total, lattice.velocities),
+        ein.contract("...q,qd->...d", closure, lattice.velocities),
+        ein.contract("...q,qd->...d", total, lattice.velocities),
         atol=1e-14,
     )
 
@@ -137,13 +137,13 @@ def test_static_and_natural_wetting_primitives_enforce_boundary_contracts() -> N
     supplement = static_contact_angle_normal(-interface, wall, jnp.pi - angle, mask)
     np.testing.assert_allclose(imposed, -supplement, atol=1e-14)
     np.testing.assert_allclose(
-        oe.contract("...d,...d->...", imposed, wall), jnp.cos(angle), atol=1e-14
+        ein.contract("...d,...d->...", imposed, wall), jnp.cos(angle), atol=1e-14
     )
 
     phase = jnp.asarray([[0.25]], dtype=jnp.float64)
     gradient = jnp.asarray([[[0.3, -0.2]]], dtype=jnp.float64)
     adjusted = natural_wetting_gradient(phase, gradient, wall, 0.04, 0.2, mask)
-    normal_derivative = oe.contract("...d,...d->...", adjusted, wall)
+    normal_derivative = ein.contract("...d,...d->...", adjusted, wall)
     np.testing.assert_allclose(
         0.2 * normal_derivative + 0.04 * (phase**2 - 1.0), 0.0, atol=1e-14
     )

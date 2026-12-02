@@ -8,9 +8,9 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import opt_einsum as oe
 import pytest
 
+import phydrax.ein as ein
 from phydrax import DerivativeSurface, GradientLevel
 from phydrax.ml import (
     ML_INSUFFICIENT_DATA,
@@ -216,7 +216,7 @@ def test_every_discriminant_fit_family_has_declared_feature_weight_and_hyperpara
                     - 0.5
                     * (
                         model.log_determinants
-                        + oe.contract(
+                        + ein.contract(
                             "cf,cfg,cg->c",
                             probe - means,
                             model.precisions,

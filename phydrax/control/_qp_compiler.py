@@ -22,12 +22,12 @@ from .._trainable import fixed_field
 from ..dynamics import TimeGrid
 from ..linalg import OperatorProperties
 from ..optim._programming import (
-    ClarabelInteriorPoint,
     ConicProgram,
     ConvexProgramResult,
     ConvexProgramStatus,
     ConvexSolvePolicy,
     ConvexWarmStart,
+    NativeHomogeneousConic,
     NonnegativeCone,
     prepare_convex_program,
     PreparedConvexProgram,
@@ -1694,7 +1694,7 @@ def prepare_linear_quadratic_control(
     )
     selected_policy = policy
     if compilation.representation == "sparse" and selected_policy is None:
-        selected_policy = ConvexSolvePolicy(ClarabelInteriorPoint())
+        selected_policy = ConvexSolvePolicy(NativeHomogeneousConic(newton="factorized"))
     prepared = prepare_convex_program(compilation.program, selected_policy)
     return PreparedLinearControlQP(compilation, prepared)
 

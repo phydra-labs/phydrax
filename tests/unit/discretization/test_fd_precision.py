@@ -152,7 +152,7 @@ def test_conservative_multigrid_uses_field_and_certification_precision() -> None
     )
     assert result.value.dtype == jnp.float32
     assert result.residual_norms.dtype == jnp.float64
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert result.precision_evidence.evidence_id == precision.evidence().evidence_id
 
 

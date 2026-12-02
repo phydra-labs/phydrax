@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, Literal
 
 import equinox as eqx
 import jax
@@ -63,7 +63,7 @@ class _AxisStep(AbstractArrayModel):
 class _PortedIntervalStep(AbstractArrayModel):
     rate: jax.Array
     ports: ModelPorts
-    in_size: tuple[int, str, str] = eqx.field(static=True)
+    in_size: tuple[int, Literal["scalar"], Literal["scalar"]] = eqx.field(static=True)
     out_size: int = eqx.field(static=True)
 
     _input_binding = ModelBinding.pointwise("structured")
@@ -130,7 +130,7 @@ def test_fitted_model_binds_to_continuous_system_through_explicit_ports() -> Non
         port_mapping=_identity_mapping((point,), (tangent,)),
     )
     state = jnp.asarray([1.0, -3.0])
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     evidence = system.vector_field.port_binding
 
     assert jnp.allclose(system(0.0, state), model(state))
@@ -168,7 +168,7 @@ def test_fitted_model_binding_rejects_a_mismatched_owner_port() -> None:
     )
     state = jnp.asarray([2.0, -4.0])
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert system.transition.port_binding.outputs == ((point.port_id, point.port_id),)
     assert jnp.allclose(
         system(phx.dynamics.DiscreteStepContext(0.0, 0.1, 0), state),
@@ -194,7 +194,7 @@ def test_discrete_interval_ports_bind_only_in_owner_order() -> None:
     state = jnp.asarray([1.0, -2.0])
     context = phx.dynamics.DiscreteStepContext(1.0, 1.5, 0)
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert system.transition.port_binding.inputs == tuple(
         (port.port_id, port.port_id) for port in (point, source, target)
     )
@@ -277,7 +277,7 @@ def test_portless_model_takes_no_port_mapping() -> None:
     system = phx.dynamics.continuous_model_system(
         model, state_layout=layout, system_id="mlp-field"
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert system.vector_field.port_binding is None
     with pytest.raises(ValueError, match="declares no model ports"):
         phx.dynamics.continuous_model_system(

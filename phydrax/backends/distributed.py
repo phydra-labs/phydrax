@@ -155,11 +155,6 @@ MPI4JAX_CAPABILITIES = BackendCapabilities(
         "collective.mean",
         "collective.maximum",
         "collective.minimum",
-        "collective.allgather",
-        "collective.alltoall",
-        "collective.broadcast",
-        "collective.gather",
-        "collective.scatter",
         "collective.sendrecv",
     ),
     execution="device",
@@ -186,11 +181,6 @@ MPI4JAX_CAPABILITIES = BackendCapabilities(
             "mean",
             "maximum",
             "minimum",
-            "allgather",
-            "alltoall",
-            "broadcast",
-            "gather",
-            "scatter",
             "sendrecv",
         ),
         transformations=("jit", "operation_specific_jvp", "operation_specific_vjp"),
@@ -215,8 +205,9 @@ def mpi4jax_availability() -> BackendAvailability:
         MPI4JAX_CAPABILITIES,
         module="mpi4jax",
         requirement=(
-            "install phydrax[mpi] with one ABI-compatible MPI implementation; "
-            "GPU buffers additionally require explicitly qualified GPU-aware MPI"
+            "install site-matched mpi4py and mpi4jax built against one ABI-compatible "
+            "site MPI runtime; GPU buffers additionally require explicitly qualified "
+            "GPU-aware MPI"
         ),
         distributions=("mpi4jax", "mpi4py"),
         cuda_libraries=lambda: module_native_libraries(

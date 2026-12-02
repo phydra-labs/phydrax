@@ -10,7 +10,6 @@ finite-activity jump compensation.
 ```python
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import phydrax as phx
 
 forward_problem = phx.solver.DifferentialProblem(
@@ -227,7 +226,7 @@ picard_result = phx.solver.solve_deep_picard(
     sampling_plan=picard_plan,
     num_picard_steps=1,
     inner_num_iter=500,
-    optim=optax.adam(1e-3),
+    optim=phx.optim.adam(1e-3),
     query_times=jnp.asarray([0.0, 0.5]),
     query_states=jnp.asarray([[0.0], [0.5]]),
     target_damping=0.8,
@@ -276,7 +275,7 @@ shooting_result = phx.solver.solve_deep_bsde(
     initial_value_name="initial",
     control_name="control",
     num_iter=20,
-    optim=optax.adam(1e-2),
+    optim=phx.optim.adam(1e-2),
     sampling_mode="fixed",
     fixed_paths=paths,
     validation_paths=paths,
@@ -319,7 +318,7 @@ splitting_result = phx.solver.solve_deep_splitting(
     problem,
     value_name="value",
     inner_num_iter=10,
-    optim=optax.adam(1e-2),
+    optim=phx.optim.adam(1e-2),
     sampling_mode="fixed",
     fixed_paths=coarse_paths,
     validation_paths=coarse_paths,

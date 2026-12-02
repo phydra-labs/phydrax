@@ -150,20 +150,20 @@ def test_inference_mode_switches_mixed_phydrax_and_equinox_tree() -> None:
     values = jnp.ones((4,))
 
     assert converted is not tree
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert converted["phydrax"].inference
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert converted["equinox"].inference
     assert not tree["phydrax"].inference
     assert not tree["equinox"].inference
     assert converted["label"] == "fixed"
-    # ty: ignore[call-non-callable]
+    # ty: ignore[not-callable]
     assert jnp.array_equal(converted["phydrax"](values), values)
-    # ty: ignore[call-non-callable]
+    # ty: ignore[not-callable]
     assert jnp.array_equal(converted["equinox"](values), values)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert not restored["phydrax"].inference
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert not restored["equinox"].inference
 
 

@@ -244,9 +244,9 @@ def test_hp_coarsening_l2_projection_is_mass_orthogonal_on_curved_geometry() -> 
 
     parent = int(np.asarray(transfer.target_slots)[0])
     parent_count = int(np.asarray(transfer.target_dof_count)[0])
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     parent_nodes = np.asarray(coarse_epoch.discretization.elements[0][0].reference_nodes)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     child_nodes = np.asarray(fine_epoch.discretization.elements[0][0].reference_nodes)
     nodes, weights = np.polynomial.legendre.leggauss(8)
     nodes, weights = 0.5 * (nodes + 1.0), 0.5 * weights
@@ -269,12 +269,12 @@ def test_hp_coarsening_l2_projection_is_mass_orthogonal_on_curved_geometry() -> 
         )
         residual += parent_basis.T @ (measure * difference)
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert transfer.l2_evidence.successful
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         np.asarray(transfer.l2_evidence.numerical_rank),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         np.asarray(transfer.l2_evidence.dof_counts),
     )
     np.testing.assert_allclose(residual, 0.0, atol=1.0e-12)
@@ -375,27 +375,27 @@ def test_prepared_h1_epoch_builds_master_trace_constraint_and_uniform_limit() ->
     )
     epoch = prepare_finite_element_hp_epoch(refined.topology, refined.geometry, "u")
     trace_plan = dict(epoch.constraints)["u"]
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert trace_plan.reduced_dof_count < trace_plan.full_dof_count
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         np.asarray(trace_plan.expand(jnp.ones((trace_plan.reduced_dof_count,)))),
         1.0,
         atol=2.0e-13,
     )
     # ty: ignore[invalid-argument-type]
     constraint = finite_element_hp_constraint(epoch.discretization, "u", trace_plan)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert constraint.full_space.size == trace_plan.full_dof_count
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert constraint.reduced_space.size == trace_plan.reduced_dof_count
 
     uniform_epoch = prepare_finite_element_hp_epoch(topology, geometry, "u")
     uniform_plan = dict(uniform_epoch.constraints)["u"]
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert uniform_plan.full_dof_count == uniform_plan.reduced_dof_count
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         np.asarray(uniform_plan.prolongation.as_dense()),
         np.eye(15),
     )
@@ -575,11 +575,11 @@ def test_residual_jump_ledger_budgets_hysteresis_and_balance_are_deterministic()
         jnp.ones((interfaces.capacity,)),
         jnp.ones((interfaces.capacity,)),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert ledger.estimate.global_estimate > 0.0
     rough = FiniteElementHPErrorEstimate(
         topology,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         ledger.estimate.cell_indicators,
         smoothness=jnp.ones((topology.capacity, topology.dimension)),
     )

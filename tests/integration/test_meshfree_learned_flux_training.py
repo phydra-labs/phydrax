@@ -5,7 +5,6 @@ from typing import cast
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 import pytest
 
 import phydrax as phx
@@ -110,7 +109,7 @@ def test_failed_forward_is_rejected_by_objective_and_training_without_parameter_
         phx.solver.train_components(
             initial,
             (objective,),
-            optimizer=optax.sgd(0.1),
+            optimizer=phx.optim.sgd(0.1),
             steps=2,
             rejection_budget=1,
             key=jr.key(4),

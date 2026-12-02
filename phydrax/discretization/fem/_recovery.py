@@ -128,7 +128,13 @@ def _padded_routes(
     rows: np.ndarray, columns: np.ndarray, count: int, /
 ) -> tuple[np.ndarray, np.ndarray]:
     """Deterministic fixed-capacity routes from unique ``(row, column)`` pairs."""
-    pairs = np.unique(np.stack((rows, columns), axis=1), axis=0)
+    pairs = np.unique(
+        np.stack(
+            (np.asarray(rows, dtype=np.int64), np.asarray(columns, dtype=np.int64)),
+            axis=1,
+        ),
+        axis=0,
+    )
     counts = np.bincount(pairs[:, 0], minlength=count)
     capacity = max(1, int(np.max(counts, initial=0)))
     offsets = np.concatenate(([0], np.cumsum(counts)[:-1]))
@@ -301,14 +307,23 @@ def _vertex_patches(
     local: np.ndarray, count: int, /
 ) -> tuple[tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]]:
     """One-ring and two-ring vertex-to-cell pairs from patch-row cell vertices."""
-    cells = np.repeat(np.arange(local.shape[0]), local.shape[1])
-    one_ring = (local.reshape(-1), cells)
+    local_indices = np.asarray(local, dtype=np.int64)
+    cells = np.repeat(np.arange(local_indices.shape[0]), local_indices.shape[1])
+    one_ring = (local_indices.reshape(-1), cells)
     routes, valid = _padded_routes(*one_ring, count)
     first, second = np.meshgrid(
-        np.arange(local.shape[1]), np.arange(local.shape[1]), indexing="ij"
+        np.arange(local_indices.shape[1]),
+        np.arange(local_indices.shape[1]),
+        indexing="ij",
     )
     neighbors = np.unique(
-        np.stack((local[:, first.ravel()].ravel(), local[:, second.ravel()].ravel()), 1),
+        np.stack(
+            (
+                local_indices[:, first.ravel()].ravel(),
+                local_indices[:, second.ravel()].ravel(),
+            ),
+            1,
+        ),
         axis=0,
     )
     width = routes.shape[1]

@@ -95,7 +95,7 @@ def test_per_input_adaptation_separates_marginal_distributions() -> None:
             per_input=True,
         ),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     bank = adapted.layers[0].edge_basis.grid
     evaluation = jax.random.uniform(jax.random.key(21), (32, 2), minval=-1.0, maxval=1.0)
 
@@ -138,7 +138,7 @@ def test_adaptation_uses_the_layer_canonical_edge_inputs() -> None:
         calibration,
         plan=phx.nn.models.KANGridAdaptationPlan(blend=0.0, minimum_span=1e-5),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     actual = np.asarray(adapted.layers[0].edge_basis.grid.knots)[3:-3]
 
     assert np.allclose(actual, expected, atol=2e-12)
@@ -163,7 +163,7 @@ def test_adaptation_rejects_trainable_grids_and_grid_banks() -> None:
             if per_input
             else phx.nn.models.TrainableBSplineGrid
         )
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         assert isinstance(model.layers[0].edge_basis.grid, expected_grid)
 
         with pytest.raises(ValueError, match="trainable knot grids"):
@@ -293,14 +293,14 @@ def test_separable_kan_adapts_every_coordinate_model() -> None:
     assert len(report.paths) == 4
     assert {path[0] for path in report.paths} == {0, 1}
     assert np.isfinite(np.asarray(adapted(query)))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert adapted.model.scan == model.model.scan
     assert all(
         new_model.layers[0].coeffs.shape == old_model.layers[0].coeffs.shape
         for new_model, old_model in zip(
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             adapted.model.models,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             model.model.models,
             strict=True,
         )

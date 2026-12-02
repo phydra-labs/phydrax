@@ -213,7 +213,7 @@ def test_continuum_sqp_problem_exposes_exact_task_constraints_and_solves_posture
         termination=_termination(),
         coefficient_bounds=phx.optim.Bounds(-0.1, 0.1),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.optimizer.certificate is not None
     assert result.successful
     np.testing.assert_allclose(result.accepted_state.coefficients, target, atol=2.0e-6)

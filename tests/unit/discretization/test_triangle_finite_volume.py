@@ -91,7 +91,7 @@ def test_triangle_first_order_residual_preserves_constant_and_global_balance() -
     residual, diagnostics = compiled.residual_with_diagnostics(jnp.asarray(0.0), state)
 
     np.testing.assert_allclose(residual, 0.0, atol=1e-12)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(diagnostics.conservation_defect, 0.0, atol=1e-12)
     assert compiled.stable_step(state) > 0.0
 
@@ -221,7 +221,7 @@ def test_triangle_compiler_threads_precision_and_rejects_unsupported_fields() ->
     residual, diagnostics = compiled.residual_with_diagnostics(jnp.asarray(0.0), state)
 
     assert residual.dtype == jnp.float32
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert dict(diagnostics.precision_evidence.observed)["compute"] == "float32"
     with pytest.raises(ValueError, match="capacity"):
         phx.equations.compile_conservation_problem(
@@ -501,7 +501,7 @@ def test_triangle_muscl_reports_distorted_mesh_residual_order_and_conservation()
         expected_defect = math.fsum(
             balance_terms[:, 0].tolist() + boundary_terms[:, 0].tolist()
         )
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         assert float(diagnostics.conservation_defect[0]) == expected_defect
         boundary_edges = np.asarray(discretization.connectivity.boundary_edges)
         cell_edges = np.asarray(discretization.connectivity.cell_edges)
@@ -514,7 +514,7 @@ def test_triangle_muscl_reports_distorted_mesh_residual_order_and_conservation()
             )
         )
         conservation_defects.append(
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             float(jnp.max(jnp.abs(diagnostics.conservation_defect)))
         )
 

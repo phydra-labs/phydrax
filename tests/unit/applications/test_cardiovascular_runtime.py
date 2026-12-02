@@ -230,7 +230,7 @@ def test_lifecycle_checkpoint_serial_restart_lineage_capacity_and_corruption(
         committed=True,
     )
     assert second.parent_checkpoint_id == "checkpoint:0001"
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert second.parent_manifest_id == restored.archive.manifest.manifest_id
     restored_second = codec.read(second.archive.path, parent=restored)
     assert restored_second.checkpoint_id == second.checkpoint_id
@@ -405,7 +405,7 @@ def test_distributed_fem_operator_owned_shards_transpose_solve_and_restart(
     assert evidence.partition_id == single_phases.partition.partition_id
     assert evidence.device_mesh_id == collective.capability.device_mesh_id
     assert evidence.transport_id == collective.capability.transport_id
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert evidence.solver_state.owned_solution.sharding.spec[0] == "cardiovascular-parts"
 
     codec = CardiovascularLifecycleCheckpointCodec(collective_execution)

@@ -19,7 +19,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from scipy.sparse.linalg import expm
+from scipy.linalg import expm
 
 from phydrax import config as pxconfig
 from phydrax.applications.atmosphere._global import (

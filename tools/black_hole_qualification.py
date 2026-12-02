@@ -2455,10 +2455,10 @@ def qualify_production_interchange() -> dict[str, object]:
             == requirements.requirements_id,
             "execution_inventory_bound": execution.inventory_id == inventory.inventory_id,
             "execution_group_bound": execution.group == group,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             "execution_resource_evidence_bound": execution.resource_evidence.evidence_id
             == resource_evidence.evidence_id,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             "prepared_resolved_run_exact": prepared.resolved_run_spec.spec_id
             == production.resolved_run_spec.spec_id,
         },
@@ -2976,9 +2976,7 @@ def qualify_advanced() -> dict[str, object]:
     )
     completed_history = CompletedSpacetimeHistory(
         event_times,
-        # ty: ignore[invalid-argument-type]
         *axes,
-        # ty: ignore[too-many-positional-arguments]
         history_geometry,
         completed=True,
         completion_id="qualification:completed-flat-history",

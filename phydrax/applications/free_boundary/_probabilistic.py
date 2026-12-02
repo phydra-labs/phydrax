@@ -10,13 +10,13 @@ from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
-import optax
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
 import phydrax.ein as ein
 from phydrax.optim._adam import adam
+from phydrax.optim._transformation import GradientTransformationLike
+from phydrax.typing import PyTree
 
 from ..._differentiation import ComponentAuthority, DerivativeRoute, ObjectiveKind
 from ..._model import AbstractArrayModel
@@ -357,7 +357,7 @@ def fit_probabilistic_level_set_stefan(
     /,
     *,
     steps: int,
-    optimizer: optax.GradientTransformation | None = None,
+    optimizer: GradientTransformationLike | None = None,
     jit: bool = True,
 ) -> ProbabilisticStefanFitResult:
     """Fit a deep level set against relaxed probabilistic Stefan moments.

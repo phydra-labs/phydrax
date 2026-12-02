@@ -9,10 +9,10 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-import opt_einsum as oe
 import pytest
 
 import phydrax as phx
+import phydrax.ein as ein
 from phydrax._model import AbstractArrayModel, FrozenModel
 from phydrax.nn.operator.architectures.conditioning._function_frame import (
     FUNCTION_PROJECTION_INSUFFICIENT_SUPPORT,
@@ -47,7 +47,7 @@ class _PolynomialBasis(AbstractArrayModel):
     def __call__(self, coordinate: Any, /, *, key: Any = None) -> Any:
         del key
         powers = jnp.asarray(coordinate[0]) ** jnp.arange(self.coefficients.shape[-1])
-        return oe.contract("crp,p->cr", self.coefficients, powers).reshape(-1)
+        return ein.contract("crp,p->cr", self.coefficients, powers).reshape(-1)
 
 
 class _PolynomialOutput(AbstractArrayModel):

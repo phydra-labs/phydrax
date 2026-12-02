@@ -526,7 +526,6 @@ def _resolved_filter(
         topology=topology,
         # ty: ignore[invalid-argument-type]
         boundary_class=boundary_class,
-        # ty: ignore[invalid-argument-type]
         scale_rule=scale_rule,
         # ty: ignore[invalid-argument-type]
         commutation_status=commutation_status,
@@ -1263,9 +1262,9 @@ def _run_mac_coupled(case: Mapping[str, object], _reference: Any) -> Any:
         else 1.0,
     }, {
         "compilation_id": dynamics.compilation_id,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "momentum_les_id": dynamics.base_dynamics.algebraic_les.prepared_id,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "scalar_sgs_id": dynamics.scalar_sgs.prepared_id,
         "buoyancy_id": buoyancy.law_id,
     }
@@ -1359,9 +1358,9 @@ def _run_mac_ksgs(case: Mapping[str, object], _reference: Any) -> Any:
     }, {
         "compilation_id": dynamics.compilation_id,
         "ksgs_plan_id": ksgs.plan_id,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "prepared_ksgs_id": dynamics.ksgs.prepared_id,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "scalar_sgs_id": dynamics.scalar_sgs.prepared_id,
     }
 
@@ -1408,7 +1407,7 @@ def _run_frozen_imex(case: Mapping[str, object], _reference: Any) -> Any:
         "projection_divergence_norm": _maximum_abs(
             (operators.divergence(result.velocity),)
         ),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "frozen_les_action_magnitude": _maximum_abs(result.les_stage.physical_rate),
         "inverse_identity_violation": (
             0.0 if result.predictor_inverse_id == result.projection_inverse_id else 1.0
@@ -2309,7 +2308,7 @@ def _run_periodic_dynamic_production(case: Mapping[str, object], _reference: Any
         "dynamic_sgs_transfer_magnitude": abs(float(snapshot.sgs_energy_rate)),
     }, {
         "compilation_id": dynamics.compilation_id,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "dynamic_les_id": dynamics.dynamic_les.prepared_id,
         "production_plan_id": plan.plan_id,
         "production_method_id": plan.method.method_id,
@@ -2424,7 +2423,7 @@ def _run_dynamic_ksgs(case: Mapping[str, object], _reference: Any) -> Any:
     }, {
         "plan_id": plan.plan_id,
         "prepared_id": prepared.prepared_id,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "test_filter_id": prepared.test_filter.prepared_id,
     }
 

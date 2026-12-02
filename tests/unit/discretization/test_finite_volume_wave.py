@@ -7,9 +7,9 @@ from typing import Any
 
 import jax.numpy as jnp
 import numpy as np
-import opt_einsum as oe
 
 import phydrax as phx
+import phydrax.ein as ein
 
 
 def _periodic_grid(shape: Any) -> Any:
@@ -31,10 +31,10 @@ def test_roe_wave_fluctuations_sum_to_roe_flux_jump() -> None:
     )
     _, right_matrix, eigenvalues = system.eigensystem(left, right, 0)
     left_matrix, _, _ = system.eigensystem(left, right, 0)
-    expected = oe.contract(
+    expected = ein.contract(
         "...ij,...j->...i",
         right_matrix,
-        eigenvalues * oe.contract("...ij,...j->...i", left_matrix, right - left),
+        eigenvalues * ein.contract("...ij,...j->...i", left_matrix, right - left),
     )
 
     np.testing.assert_allclose(

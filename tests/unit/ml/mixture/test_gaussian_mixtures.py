@@ -124,9 +124,9 @@ def test_mixture_product_weights_and_masks_determine_mean_and_mass() -> None:
     ).fit_batch(batch)
 
     assert product.status == ML_SUCCESS
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(product.as_trainable().means[0, 0], 6.0, atol=1e-5)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(statistical.as_trainable().means[0, 0], 7.5, atol=1e-5)
     assert jnp.allclose(product.diagnostics.component_mass, jnp.array([5.0]))
     assert jnp.allclose(product.diagnostics.effective_samples, 25.0 / 13.0)
@@ -149,12 +149,12 @@ def test_random_mixture_initialization_requires_and_replays_explicit_key() -> No
     second = recipe.fit_batch(batch, key=key)
 
     assert first.status == ML_SUCCESS
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.array_equal(first.as_trainable().means, second.as_trainable().means)
     assert jnp.array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         first.as_trainable().covariance,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         second.as_trainable().covariance,
     )
     assert jnp.array_equal(first.model(_DATA), second.model(_DATA))
@@ -344,20 +344,20 @@ def test_mixture_supports_complex_features_with_hermitian_spd_geometry() -> None
     model = result.as_trainable()
 
     assert result.status == ML_SUCCESS
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.issubdtype(model.means.dtype, jnp.complexfloating)
     assert jnp.allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         model.covariance,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         jnp.conj(jnp.swapaxes(model.covariance, -1, -2)),
         atol=1e-6,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.all(jnp.linalg.eigvalsh(model.covariance) > 0.0)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.all(jnp.isreal(model.log_prob(features)))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.all(jnp.isfinite(model.log_prob(features)))
 
 

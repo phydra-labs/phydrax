@@ -56,7 +56,6 @@ def _filter(
         axis_names=axis_names,
         topology=topology,
         boundary_class=boundary_class,
-        # ty: ignore[invalid-argument-type]
         scale_rule=scale_rule,
         commutation_status=commutation_status,
         repeated_filter_semantics=repeated_filter_semantics,

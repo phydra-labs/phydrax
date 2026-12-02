@@ -58,4 +58,4 @@ def test_plus_plus_initialization_is_scale_invariant() -> None:
     recipe = KMeans(2, initialization="k-means++", max_iterations=1)
     a = recipe.fit_batch(MLBatch(_FEATURES), key=jax.random.key(9))
     b = recipe.fit_batch(MLBatch(_FEATURES * 2**-10), key=jax.random.key(9))
-    assert jnp.array_equal(a.as_trainable().centers, b.as_trainable().centers * 2**10)  # ty: ignore[unresolved-attribute]
+    assert jnp.array_equal(a.as_trainable().centers, b.as_trainable().centers * 2**10)  # ty: ignore[missing-attribute]

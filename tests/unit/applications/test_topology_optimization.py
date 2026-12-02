@@ -127,7 +127,7 @@ def _mechanics_problem(
 
 class _WarmRollbackMethod(optim.AbstractStateDesignMethod):
     @property
-    def method_id(self) -> str:
+    def method_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return "test-warm-rollback"
 
     def solve(

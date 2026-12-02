@@ -3,9 +3,11 @@
 #
 
 from collections.abc import Sequence
+from math import prod
 from typing import Any, Literal, TypeAlias
 
 from .._model import register_artifact_value
+from .._model._array import model_value_shape, ModelInputSize
 
 
 SizeLike: TypeAlias = int | Sequence[int] | Literal["scalar"]
@@ -33,7 +35,7 @@ def _tuple(item: Any, /) -> tuple[Any, ...] | None:
     return (item,)
 
 
-def _get_value_shape(size: SizeLike) -> tuple[int, ...]:
+def _get_value_shape(size: SizeLike | ModelInputSize) -> tuple[int, ...]:
     """Convert a value-size specification to a trailing value shape.
 
     Rules:
@@ -43,22 +45,15 @@ def _get_value_shape(size: SizeLike) -> tuple[int, ...]:
 
     `()` is treated as scalar.
     """
-    if size == "scalar":
-        return ()
-    if isinstance(size, int):
-        k = int(size)
-        if k <= 0:
-            raise ValueError(f"Size entries must be positive; got {size!r}.")
-        return (k,)
-    shape = tuple(size)
-    if not shape:
-        return ()
+    shape = model_value_shape(size)
     if any(s <= 0 for s in shape):
         raise ValueError(f"Shape entries must be positive; got {shape!r}.")
     return shape
 
 
-def _canonical_size(size: SizeLike) -> int | tuple[int, ...] | Literal["scalar"]:
+def _canonical_size(
+    size: SizeLike | ModelInputSize,
+) -> int | tuple[int, ...] | Literal["scalar"]:
     """Normalize a size-like spec to a stable representation.
 
     - scalar -> `"scalar"`
@@ -73,26 +68,11 @@ def _canonical_size(size: SizeLike) -> int | tuple[int, ...] | Literal["scalar"]
     return shape
 
 
-def _get_size(size: SizeLike) -> int:
+def _get_size(size: SizeLike | ModelInputSize) -> int:
     """Convert a size/shape specification to an integer feature count.
 
     - `"scalar"` -> 1
     - `k` -> `k`
     - `(s1, ..., sr)` -> `∏ si`
     """
-    if size == "scalar":
-        return 1
-    if isinstance(size, int):
-        k = int(size)
-        if k <= 0:
-            raise ValueError(f"Size entries must be positive; got {size!r}.")
-        return k
-    shape = tuple(size)
-    if not shape:
-        return 1
-    n = 1
-    for s in shape:
-        if s <= 0:
-            raise ValueError(f"Shape entries must be positive; got {shape!r}.")
-        n *= s
-    return int(n)
+    return int(prod(_get_value_shape(size)))

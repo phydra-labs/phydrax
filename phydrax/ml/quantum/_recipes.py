@@ -11,11 +11,11 @@ from typing import Any, TypeAlias
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import optax
 from jax import Array
-from jaxtyping import PyTree
 
 from phydrax.optim._adam import adam
+from phydrax.optim._transformation import OptState
+from phydrax.typing import PyTree
 
 from ..._differentiation import (
     ComponentAuthority,
@@ -374,8 +374,8 @@ class VariationalCircuitClassifierRecipe(AbstractRecipe):
         value_and_grad = eqx.filter_value_and_grad(objective)
 
         def step(
-            value: tuple[PyTree, optax.OptState], iteration: Array
-        ) -> tuple[tuple[PyTree, optax.OptState], Array, Array]:
+            value: tuple[PyTree, OptState], iteration: Array
+        ) -> tuple[tuple[PyTree, OptState], Array, Array]:
             del iteration
             parameters, state = value
             loss, gradient = value_and_grad(parameters)

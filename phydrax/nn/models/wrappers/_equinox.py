@@ -12,7 +12,8 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 from jax import Array
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from ...._callable import _ensure_special_kwonly_args, _KeyIterAdapter
 from ...._differentiation import DerivativeRegularity

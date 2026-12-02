@@ -51,7 +51,7 @@ def topology_case(width: Any, repeats: Any) -> Any:
         mesh.topology,
         (
             np.arange(vertices.shape[0], dtype=np.int32)[:, None],
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             np.asarray(mesh.connectivity.edges, dtype=np.int32),
             np.asarray(faces, dtype=np.int32),
         ),

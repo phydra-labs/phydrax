@@ -86,7 +86,7 @@ def test_lbm_halo_routes_cover_every_velocity_offset_and_codimension() -> None:
         assert all(
             route.descriptor is None
             if route.local
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             else route.descriptor.offset == route.source_offset
             for route in halo.routes
         )

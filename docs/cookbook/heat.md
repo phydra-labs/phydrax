@@ -31,7 +31,6 @@ Let \(x\in[0,1]\), \(t\in[0,T]\). In Phydrax:
     ```python
     import jax.numpy as jnp
     import jax.random as jr
-    import optax
     import phydrax as phx
 
     alpha = 0.1
@@ -100,7 +99,7 @@ Let \(x\in[0,1]\), \(t\in[0,T]\). In Phydrax:
     )
 
     solver = phx.solver.FunctionalSolver(functions={"u": u}, terms=(pde, bc, ic))
-    solver = solver.solve(num_iter=20, optim=optax.adam(1e-3), seed=0)
+    solver = solver.solve(num_iter=20, optim=phx.optim.adam(1e-3), seed=0)
     ```
 
 ### Higher-order initial data

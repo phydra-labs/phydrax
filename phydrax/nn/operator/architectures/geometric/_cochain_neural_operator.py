@@ -357,7 +357,7 @@ def _cochain_operator_contract(
     from phydrax.nn.operator.catalog import operator_architecture_contract
 
     return replace(
-        operator_architecture_contract(model.operator_architecture),
+        operator_architecture_contract(model._declared_architecture()),
         field_specs=model.fields,
     )
 
@@ -371,7 +371,7 @@ class CochainNeuralOperator(AbstractOperatorModel):
     maps, boundary policy, and harmonic evidence remain prepared runtime data.
     """
 
-    operator_architecture = "CochainNeuralOperator"
+    operator_architecture: ClassVar[str | None] = "CochainNeuralOperator"
     _operator_contract_builder = staticmethod(_cochain_operator_contract)
 
     _operator_prediction_builder: ClassVar = staticmethod(_predict_cochain_operator)

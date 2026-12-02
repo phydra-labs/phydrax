@@ -409,8 +409,23 @@ def test_process_x64_request_inside_a_matching_scope_takes_effect() -> None:
     )
 
 
+@pytest.mark.parametrize("userspace", ["system-sdk", "owned-bundle"])
 @pytest.mark.parametrize("valid", [False, True], ids=["refused", "admitted"])
-def test_rocm_preflight_is_device_inert_and_precedes_all_effects(valid: bool) -> None:
+def test_rocm_preflight_is_device_inert_and_precedes_all_effects(
+    userspace: str, valid: bool
+) -> None:
+    owned_kwargs = (
+        'bundle_manifest="/owned/phydrax_rocm_runtime/runtime.json", '
+        'bundle_version="10.1.0", '
+        "bundle_architectures=rocm.ARCHITECTURES, "
+        if userspace == "owned-bundle"
+        else 'userspace_root="/opt/rocm", userspace_version="10.1.0", '
+    )
+    owned_versions = (
+        '*((name, "10.1.0") for name in rocm.DISTRIBUTIONS),'
+        if userspace == "owned-bundle"
+        else ""
+    )
     _child(f"""
         import jax
         from phydrax import config
@@ -427,14 +442,12 @@ def test_rocm_preflight_is_device_inert_and_precedes_all_effects(valid: bool) ->
             python_implementation="CPython",
             python_version=(3, 13, 0),
             selected_major=10,
-            bundle_manifest="/owned/phydrax_rocm_runtime/runtime.json",
-            bundle_version="10.1.0",
-            bundle_architectures=rocm.ARCHITECTURES,
+            {owned_kwargs}
             versions=(
                 ("jax", "0.12.0"), ("jaxlib", "0.12.0"),
                 ("jax-rocm10-plugin", "0.12.0"),
                 ("jax-rocm10-pjrt", {"0.12.0" if valid else "0.11.2"!r}),
-                *((name, "10.1.0") for name in rocm.DISTRIBUTIONS),
+                {owned_versions}
             ),
         )
         rocm.collect_rocm_environment = lambda: facts

@@ -39,6 +39,7 @@ from ._dtype_names import category_dtype_rule, DTypeRule, exact_dtype_rule
 _Shape = TypeVarTuple("_Shape")
 _SizeVar = TypeVar("_SizeVar")
 _FormVar = TypeVar("_FormVar")
+_LeafVar = TypeVar("_LeafVar", default=Any)
 
 
 class Dim:
@@ -165,6 +166,8 @@ HostShaped = TypeAliasType("HostShaped", npt.NDArray[Any], type_params=(_Shape,)
 
 PRNGKey = TypeAliasType("PRNGKey", jax.Array)
 """A typed JAX scalar PRNG key (`jax.random.key`); legacy `uint32[2]` keys are not keys."""
+PyTree = TypeAliasType("PyTree", Any, type_params=(_LeafVar,))
+"""Static-only alias for arbitrary JAX PyTree containers with leaves of type `T`."""
 Size = TypeAliasType("Size", int, type_params=(_SizeVar,))
 Identifier = TypeAliasType("Identifier", str)
 Identifiers = TypeAliasType("Identifiers", tuple[str, ...], type_params=(_SizeVar,))

@@ -306,15 +306,15 @@ class PreparedRigidSphereClumpSet(AbstractPreparedRigidContactShape):
         return self.bodies.particles
 
     @property
-    def material_ids(self) -> Array:
+    def material_ids(self) -> Array:  # ty: ignore[incompatible-property-override]
         return self.bodies.material_ids
 
     @property
-    def contact_material_ids(self) -> Array:
+    def contact_material_ids(self) -> Array:  # ty: ignore[incompatible-property-override]
         return jnp.where(self.component_valid, self.component_material, 0).reshape((-1,))
 
     @property
-    def bounding_radii(self) -> Array:
+    def bounding_radii(self) -> Array:  # ty: ignore[incompatible-property-override]
         return self.bounding_radius
 
     @property
@@ -322,15 +322,15 @@ class PreparedRigidSphereClumpSet(AbstractPreparedRigidContactShape):
         return self.plan.shape_kind
 
     @property
-    def shape_id(self) -> str:
+    def shape_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return self.prepared_id
 
     @property
-    def routes_per_pair(self) -> int:
+    def routes_per_pair(self) -> int:  # ty: ignore[incompatible-property-override]
         return self.max_components * self.max_components
 
     @property
-    def volumes(self) -> Array:
+    def volumes(self) -> Array:  # ty: ignore[incompatible-property-override]
         volume = (
             jnp.pi * self.component_radius**2
             if self.bodies.ambient_dimension == 2

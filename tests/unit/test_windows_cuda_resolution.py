@@ -31,7 +31,7 @@ def metadata_wheel(
         f"{prefix}/METADATA": (
             f"Metadata-Version: 2.3\nName: {name}\nVersion: {version}\n"
             "Requires-Python: >=3.13,<3.14\nProvides-Extra: cuda13\n"
-            "Provides-Extra: cutensornet\nProvides-Extra: cuest\n"
+            "Provides-Extra: cuda13-tensor\n"
             + "".join(f"Requires-Dist: {item}\n" for item in requirements)
             + "\n"
         ).encode(),
@@ -60,17 +60,19 @@ def resolver_fixture(
     *,
     runtime_version: str | None = "0.2.2",
     runtime_tag: str = "cp313-cp313-win_amd64",
+    companion_tag: str = "py3-none-any",
 ) -> tuple[Path, Path]:
     links = tmp_path / "wheels"
     for name, version in (
         ("jax", "0.12.0"),
         ("jaxlib", "0.12.0"),
         ("phydrax-cuda-major", "13.0"),
-        ("phydrax-cuda13", "0.2.2"),
         ("nvidia-cuda-runtime", "13.4.92"),
+        ("nvidia-cudss-cu13", "0.8.0"),
     ):
         metadata_wheel(links, name, version)
-    metadata_wheel(links, "nvidia-cudss-cu13", "0.8.0")
+    metadata_wheel(links, "phydrax-cuda13", "0.2.2", tag=companion_tag)
+    metadata_wheel(links, "cutensor-cu13", "2.8.1", tag="py3-none-win_amd64")
     if runtime_version is not None:
         metadata_wheel(links, "phydrax-cuda13-pjrt", runtime_version, tag=runtime_tag)
     core = metadata_wheel(
@@ -78,15 +80,20 @@ def resolver_fixture(
         "phydrax",
         "0.2.2",
         requirements=(
-            "jax==0.12.0",
-            "jaxlib==0.12.0",
-            "phydrax-cuda-major==13.*",
-            "phydrax-cuda13==0.2.2",
-            "phydrax-cuda13-pjrt==0.2.2",
-            "nvidia-cuda-runtime==13.4.92",
-            "nvidia-cudss-cu13==0.8.0",
-            "cutensornet-cu13==2.14.0; extra == 'cutensornet'",
-            "phydrax-cuest==0.2.2; extra == 'cuest'",
+            "jax==0.12.0; sys_platform == 'win32' and extra == 'cuda13'",
+            "jaxlib==0.12.0; sys_platform == 'win32' and extra == 'cuda13'",
+            "phydrax-cuda-major==13.*; extra == 'cuda13'",
+            "phydrax-cuda13==0.2.2; extra == 'cuda13'",
+            "phydrax-cuda13-pjrt==0.2.2; sys_platform == 'win32' and extra == 'cuda13'",
+            "nvidia-cuda-runtime==13.4.92; sys_platform == 'win32' and extra == 'cuda13'",
+            "nvidia-cudss-cu13==0.8.0; sys_platform == 'win32' and extra == 'cuda13'",
+            "phydrax-cuda-major==13.*; extra == 'cuda13-tensor'",
+            "cutensor-cu13==2.8.1; extra == 'cuda13-tensor'",
+            (
+                "cutensornet-cu13==2.14.0; sys_platform == 'linux' and "
+                "(platform_machine == 'x86_64' or platform_machine == 'aarch64') "
+                "and extra == 'cuda13-tensor'"
+            ),
         ),
     )
     return core, links
@@ -157,12 +164,8 @@ def test_unsupported_windows_architecture_refuses_instead_of_installing_marker_o
     assert result["command"]["returncode"] != 0
 
 
-@pytest.mark.parametrize(
-    "extra,distribution",
-    (("cutensornet", "cutensornet-cu13"), ("cuest", "phydrax-cuest")),
-)
-def test_explicit_unavailable_windows_provider_is_not_noop(
-    tmp_path: Path, extra: str, distribution: str
+def test_windows_cuda13_tensor_resolves_cutensor_without_cutensornet(
+    tmp_path: Path,
 ) -> None:
     require_uv()
     core, links = resolver_fixture(tmp_path)
@@ -172,9 +175,49 @@ def test_explicit_unavailable_windows_provider_is_not_noop(
         "x86_64-pc-windows-msvc",
         "0.2.2",
         work_dir=tmp_path / "resolve",
-        extras=f"cuda13,{extra}",
+        extras="cuda13,cuda13-tensor",
+        no_index=True,
+    )
+    assert result["successful"], result
+    assert result["resolved"]["cutensor-cu13"] == "2.8.1"
+    assert "cutensornet-cu13" not in result["resolved"]
+
+
+@pytest.mark.parametrize(
+    ("extra", "distribution"),
+    (("cuda13", "phydrax-cuda13"), ("cuda13-tensor", "cutensor-cu13")),
+)
+def test_macos_cuda_extras_fail_loudly_instead_of_resolving(
+    tmp_path: Path, extra: str, distribution: str
+) -> None:
+    require_uv()
+    core, links = resolver_fixture(tmp_path, companion_tag="cp313-cp313-win_amd64")
+    result = extras.compile_case(
+        core,
+        (links,),
+        "aarch64-apple-darwin",
+        "0.2.2",
+        work_dir=tmp_path / "resolve",
+        extras=extra,
         no_index=True,
         refusal=distribution,
+    )
+    assert result["successful"], result
+    assert result["command"]["returncode"] != 0
+
+
+def test_unsupported_windows_arm64_cuda13_tensor_refuses(tmp_path: Path) -> None:
+    require_uv()
+    core, links = resolver_fixture(tmp_path, companion_tag="cp313-cp313-win_amd64")
+    result = extras.compile_case(
+        core,
+        (links,),
+        "aarch64-pc-windows-msvc",
+        "0.2.2",
+        work_dir=tmp_path / "resolve",
+        extras="cuda13-tensor",
+        no_index=True,
+        refusal="cutensor-cu13",
     )
     assert result["successful"], result
     assert result["command"]["returncode"] != 0

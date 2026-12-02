@@ -4,6 +4,9 @@
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
+from types import ModuleType
 from typing import Any
 
 import equinox as eqx
@@ -12,7 +15,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from jax.flatten_util import ravel_pytree
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
@@ -355,8 +359,17 @@ class _StructuredIpoptCallbacks:
         return True
 
 
+def _require_cyipopt() -> ModuleType:
+    if importlib.util.find_spec("cyipopt") is None:
+        raise ImportError(
+            "Optional nonlinear backend 'cyipopt' is not installed; "
+            "install phydrax[ipopt]."
+        )
+    return importlib.import_module("cyipopt")
+
+
 class IpoptMinimize(AbstractStructuredNonlinearMethod):
-    """Optional cyipopt minimization boundary with Phydrax KKT recertification."""
+    """Optional cyipopt minimization boundary (install phydrax[ipopt]) with Phydrax KKT recertification."""
 
     options: dict[str, Any] = eqx.field(static=True)
 
@@ -401,7 +414,7 @@ class IpoptMinimize(AbstractStructuredNonlinearMethod):
         termination: OptimizationTermination,
         args: Any,
     ) -> MinimizationResult:
-        cyipopt = _module("cyipopt")
+        cyipopt = _require_cyipopt()
         scipy_optimize = _module("scipy.optimize")
         parameters = validate_real_inexact_tree(initial_parameters, name="parameters")
         coordinates, unflatten = ravel_pytree(parameters)
@@ -541,7 +554,7 @@ class IpoptMinimize(AbstractStructuredNonlinearMethod):
                     "warm_start constraint multipliers have the wrong shape."
                 )
 
-        cyipopt = _module("cyipopt")
+        cyipopt = _require_cyipopt()
         callbacks = _StructuredIpoptCallbacks(program, prepared.args)
         options = self._structured_options(program, termination)
         problem = cyipopt.Problem(

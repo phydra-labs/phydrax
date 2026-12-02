@@ -108,7 +108,7 @@ def test_isogeometric_contracts() -> None:
         execution_policy=policy,
     )
     state = jnp.linspace(-0.4, 0.7, scalar.state_space.zeros().size).reshape(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         scalar.state_space.shape
     )
 

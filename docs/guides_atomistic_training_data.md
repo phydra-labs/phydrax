@@ -37,8 +37,10 @@ independent-unit lineage, unique int64 stable particle IDs and content digest.
 Reads preserve the requested order and duplicates; the source identity binds the
 ordered record content independently of memory or disk layout.
 
-The canonical on-disk store uses Zarr v3 through the optional `atomistic-data`
-extra:
+The canonical on-disk store uses a built-in native Zarr v3 codec: default
+`compression="none"` requires zero optional dependencies, while
+`compression="zstd"` uses PEP 784 `compression.zstd` (or `backports.zstd` from
+`phydrax[atomistic]` on Python < 3.14):
 
 ```text
 limits = phx.atomistic.AtomisticStoreLimits(

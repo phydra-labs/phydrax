@@ -14,6 +14,12 @@ import threading
 from dataclasses import dataclass, replace
 from typing import Protocol
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+
 from ._auth import Clock, SystemClock
 from ._contracts import AuthorizationError, IntegrityError, ResourceNotFound
 
@@ -222,21 +228,13 @@ def _signing_message(payload: bytes, purpose: str, signed_at: int) -> bytes:
 
 
 class Ed25519Signer:
-    """Optional-cryptography Ed25519 signer; private bytes never leave this object."""
+    """Ed25519 signer; private bytes never leave this object."""
 
     algorithm = "Ed25519"
 
     def __init__(self, key_id: str, private_key: bytes, /) -> None:
         if not key_id:
             raise ValueError("Ed25519 key_id must be nonempty.")
-        try:
-            from cryptography.hazmat.primitives.asymmetric.ed25519 import (
-                Ed25519PrivateKey,
-            )
-        except ImportError as error:
-            raise RuntimeError(
-                "Ed25519 signing requires the optional 'cryptography' package."
-            ) from error
         if len(private_key) != 32:
             raise ValueError("Ed25519 private keys must be 32-byte seeds.")
         self._key_id = key_id
@@ -248,14 +246,6 @@ class Ed25519Signer:
 
     @property
     def public_key_bytes(self) -> bytes:
-        try:
-            from cryptography.hazmat.primitives import serialization
-        except (
-            ImportError
-        ) as error:  # pragma: no cover - constructor already establishes boundary
-            raise RuntimeError(
-                "Ed25519 requires the optional 'cryptography' package."
-            ) from error
         return self._private_key.public_key().public_bytes(
             serialization.Encoding.Raw, serialization.PublicFormat.Raw
         )
@@ -280,12 +270,6 @@ class Ed25519Verifier:
     def __init__(self, key_id: str, public_key: bytes, /) -> None:
         if not key_id:
             raise ValueError("Ed25519 key_id must be nonempty.")
-        try:
-            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-        except ImportError as error:
-            raise RuntimeError(
-                "Ed25519 verification requires the optional 'cryptography' package."
-            ) from error
         if len(public_key) != 32:
             raise ValueError("Ed25519 public keys must contain 32 bytes.")
         self._key_id = key_id

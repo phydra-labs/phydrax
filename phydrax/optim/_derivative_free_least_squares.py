@@ -13,9 +13,9 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 from jax.flatten_util import ravel_pytree
-from jaxtyping import PyTree
 
 from phydrax._strict import StrictModule
+from phydrax.typing import PyTree
 
 from .._nonlinear_precision import NonlinearPrecisionPolicy
 from .._tree_math import (

@@ -20,7 +20,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 from jax import Array
 
 import phydrax as phx
@@ -318,7 +317,11 @@ def run_workflow(
         )
         initial = _component(ConstitutiveScale(0.8), recovery)
         trained = phx.solver.train_components(
-            initial, (objective,), optimizer=optax.lbfgs(), steps=steps, key=jr.key(seed)
+            initial,
+            (objective,),
+            optimizer=phx.optim.lbfgs(),
+            steps=steps,
+            key=jr.key(seed),
         )
         if not isinstance(trained.tree, phx.ComponentBinding) or not isinstance(
             trained.tree.model, ConstitutiveScale

@@ -7,7 +7,6 @@ from typing import Any
 
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import pytest
 
 import phydrax as phx
@@ -161,7 +160,7 @@ def test_kfac_contracts() -> None:
     initial = stage.training_solver.loss(key=jr.key(106))
     optax_trained = stage.training_solver.solve(
         num_iter=5,
-        optim=optax.adam(1e-2),
+        optim=phx.optim.adam(1e-2),
         seed=107,
         jit=False,
         keep_best=False,

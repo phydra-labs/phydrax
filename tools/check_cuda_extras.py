@@ -196,9 +196,11 @@ def metadata_errors(metadata: Message) -> list[str]:
     version = str(metadata["Version"])
     errors: list[str] = []
     for extra in sorted(extras):
-        if extra == "cudss" or (extra.startswith("cuda") and extra != "cuda13"):
+        if extra in ("cudss", "cutensor", "cutensornet", "cuest") or (
+            extra.startswith("cuda") and extra not in ("cuda13", "cuda13-tensor")
+        ):
             errors.append(f"Unsupported {extra} extra is still published")
-    for extra in ("cuda13", "cutensor", "cutensornet", "cuest"):
+    for extra in ("cuda13", "cuda13-tensor"):
         if extra not in extras:
             errors.append(f"Missing {extra} extra")
     requirements: list[Requirement] = []
@@ -215,7 +217,7 @@ def metadata_errors(metadata: Message) -> list[str]:
         ("darwin", "arm64"),
     ):
         requires_stack = host in ("linux", "win32")
-        for extra in ("cuda13", "cutensor", "cutensornet", "cuest"):
+        for extra in ("cuda13", "cuda13-tensor"):
             environment = {
                 **default_environment(),
                 "sys_platform": host,
@@ -234,25 +236,22 @@ def metadata_errors(metadata: Message) -> list[str]:
                 for item in requirements
                 if item.marker is None or item.marker.evaluate(environment)
             ]
-            expected: dict[str, str] = {}
-            if extra in ("cuda13", "cuest"):
-                expected["phydrax-cuda-major"] = "==13.*"
-            if extra == "cuda13" and requires_stack:
-                expected.update(
-                    {
-                        "jax": "==0.12.0",
-                        "jaxlib": "==0.12.0",
-                        "phydrax-cuda13": f"=={version}",
-                    }
-                )
-                if host == "win32":
-                    expected["phydrax-cuda13-pjrt"] = f"=={version}"
-            if extra in ("cutensor", "cutensornet") and requires_stack:
+            expected: dict[str, str] = {"phydrax-cuda-major": "==13.*"}
+            if extra == "cuda13":
+                expected["phydrax-cuda13"] = f"=={version}"
+                if requires_stack:
+                    expected.update(
+                        {
+                            "jax": "==0.12.0",
+                            "jaxlib": "==0.12.0",
+                        }
+                    )
+                    if host == "win32":
+                        expected["phydrax-cuda13-pjrt"] = f"=={version}"
+            if extra == "cuda13-tensor":
                 expected["cutensor-cu13"] = "==2.8.1"
-            if extra == "cutensornet" and host in ("linux", "win32"):
-                expected["cutensornet-cu13"] = "==2.14.0"
-            if extra == "cuest" and host in ("linux", "win32"):
-                expected["phydrax-cuest"] = f"=={version}"
+                if host == "linux" and machine in ("x86_64", "aarch64"):
+                    expected["cutensornet-cu13"] = "==2.14.0"
             for name, specifier in expected.items():
                 matching = [
                     item for item in selected if canonicalize_name(item.name) == name
@@ -301,7 +300,13 @@ def resolved_distributions(output: str) -> dict[str, str]:
     return dict(sorted(resolved.items()))
 
 
-def resolution_errors(resolved: dict[str, str], platform: str, version: str) -> list[str]:
+def resolution_errors(
+    resolved: dict[str, str],
+    platform: str,
+    version: str,
+    *,
+    extras: str = "cuda13",
+) -> list[str]:
     errors: list[str] = []
     if resolved.get("phydrax-cuda-major", "").split(".")[0] != "13":
         errors.append("Missing or incorrect CUDA 13 marker")
@@ -325,6 +330,9 @@ def resolution_errors(resolved: dict[str, str], platform: str, version: str) -> 
     }
     windows = platform == "x86_64-pc-windows-msvc"
     if "manylinux" not in platform and not windows:
+        errors.append(
+            f"Unsupported host {platform} must refuse CUDA resolution rather than resolving"
+        )
         if nvidia or plugins or companions:
             errors.append(
                 "Unsupported-host resolution includes NVIDIA/JAX CUDA/companion packages: "
@@ -364,6 +372,16 @@ def resolution_errors(resolved: dict[str, str], platform: str, version: str) -> 
                 errors.append(f"Unsupported Windows runtime: {name}")
     elif set(plugins) != {"jax-cuda13-plugin", "jax-cuda13-pjrt"}:
         errors.append(f"Expected CUDA 13 JAX plugin and PJRT, resolved {plugins}")
+    requested_extras = {item.strip() for item in extras.split(",") if item.strip()}
+    if "cuda13-tensor" in requested_extras:
+        if resolved.get("cutensor-cu13") != "2.8.1":
+            errors.append(
+                f"Expected cutensor-cu13==2.8.1, resolved {resolved.get('cutensor-cu13')}"
+            )
+        if not windows and resolved.get("cutensornet-cu13") != "2.14.0":
+            errors.append(
+                f"Expected cutensornet-cu13==2.14.0, resolved {resolved.get('cutensornet-cu13')}"
+            )
     for name in nvidia:
         declared_major = NVIDIA_MAJORS.get(name)
         if declared_major is None:
@@ -453,7 +471,7 @@ def compile_case(
     elif command["returncode"]:
         errors.append(f"CUDA 13 resolution failed: {command['stderr']}")
     else:
-        errors.extend(resolution_errors(resolved, platform, version))
+        errors.extend(resolution_errors(resolved, platform, version, extras=extras))
     nvidia = {
         name: version for name, version in resolved.items() if name.startswith("nvidia-")
     }
@@ -570,36 +588,44 @@ def main() -> int:
     ):
         evidence["metadata_errors"] = metadata_errors(metadata)
         find_links = (marker_dir, wheelhouse)
+        darwin = "aarch64-apple-darwin"
+        windows = "x86_64-pc-windows-msvc"
         for platform in platforms:
+            refusal = "phydrax-cuda13" if platform == darwin else None
             case = compile_case(
                 wheel,
                 find_links,
                 platform,
                 str(metadata["Version"]),
                 work_dir=work_dir / platform,
+                refusal=refusal,
             )
             evidence["cases"].append(case)
             print(
                 f"{platform} [cuda13]: {'PASS' if case['successful'] else 'FAIL'}",
                 flush=True,
             )
-        windows = "x86_64-pc-windows-msvc"
-        for extra, refusal in (
-            ("cutensor", None),
-            ("cutensornet", "cutensornet-cu13"),
-            ("cuest", "phydrax-cuest"),
-        ):
-            evidence["cases"].append(
-                compile_case(
-                    wheel,
-                    find_links,
-                    windows,
-                    str(metadata["Version"]),
-                    work_dir=work_dir / f"windows-{extra}",
-                    extras=f"cuda13,{extra}",
-                    refusal=refusal,
-                )
+        evidence["cases"].append(
+            compile_case(
+                wheel,
+                find_links,
+                windows,
+                str(metadata["Version"]),
+                work_dir=work_dir / "windows-cuda13-tensor",
+                extras="cuda13,cuda13-tensor",
             )
+        )
+        evidence["cases"].append(
+            compile_case(
+                wheel,
+                find_links,
+                darwin,
+                str(metadata["Version"]),
+                work_dir=work_dir / "darwin-cuda13-tensor",
+                extras="cuda13-tensor",
+                refusal="cutensor-cu13",
+            )
+        )
         for distribution in ("jax", "jaxlib", "phydrax-cuda13", "phydrax-cuda13-pjrt"):
             evidence["cases"].append(
                 compile_case(
@@ -615,7 +641,7 @@ def main() -> int:
     evidence["successful"] = (
         not evidence["errors"]
         and not evidence["metadata_errors"]
-        and len(evidence["cases"]) == len(platforms) + 7
+        and len(evidence["cases"]) == len(platforms) + 6
         and all(case["successful"] for case in evidence["cases"])
     )
     evidence["completed_at"] = datetime.now(UTC).isoformat()

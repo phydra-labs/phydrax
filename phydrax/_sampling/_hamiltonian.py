@@ -14,7 +14,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-from blackjax.mcmc import integrators as blackjax_integrators, nuts as blackjax_nuts
 from jax import Array
 from jax.typing import ArrayLike
 
@@ -50,6 +49,11 @@ from ._adaptation import (
     RobbinsMonroScalePolicy,
 )
 from ._addressing import derive_key, SampleAddress
+from ._hamiltonian_primitives import (
+    IntegratorState,
+    iterative_nuts_proposal,
+    velocity_verlet,
+)
 
 
 _MOMENTUM_ADDRESS = SampleAddress(
@@ -191,10 +195,14 @@ def prepare_hamiltonian_kernel(
         raise ValueError("mass_matrix must be a nonempty square matrix.")
     if jnp.iscomplexobj(mass):
         raise TypeError("Hamiltonian mass matrices must be real.")
+    if not jnp.issubdtype(mass.dtype, jnp.floating):
+        mass = mass.astype(jnp.result_type(mass, 0.0))
     size, steps, depth = float(step_size), int(leapfrog_steps), int(maximum_tree_depth)
     threshold = float(divergence_threshold)
-    if method not in ("hmc", "nuts") or steps <= 0 or depth <= 0:
-        raise ValueError("method/capacities are invalid.")
+    if method not in ("hmc", "nuts") or steps <= 0 or not 1 <= depth <= 31:
+        raise ValueError(
+            "Method and step capacity must be valid; tree depth must be in [1, 31]."
+        )
     if (
         not np.isfinite(size)
         or size <= 0.0
@@ -427,22 +435,19 @@ def _one_nuts_transition(
             jnp.vdot(velocity_right, rho).real <= 0.0
         )
 
-    integrator = blackjax_integrators.velocity_verlet(finite_log_target, kinetic_energy)
-    transition = blackjax_nuts.iterative_nuts_proposal(
+    integrator = velocity_verlet(finite_log_target, kinetic_energy)
+    transition = iterative_nuts_proposal(
         integrator,
-        # blackjax protocols take ArrayLikeTree; this kernel only passes flat Arrays.
-        kinetic_energy,  # ty: ignore[invalid-argument-type]
-        # blackjax protocols take ArrayLikeTree; this kernel only passes flat Arrays.
-        check_turning,  # ty: ignore[invalid-argument-type]
+        kinetic_energy,
+        check_turning,
         kernel.maximum_tree_depth,
         kernel.divergence_threshold,
     )
     momentum = _sample_momentum(kernel, momentum_key)
-    initial = blackjax_integrators.IntegratorState(
-        # blackjax types traced log densities as `float`; they are JAX Arrays here.
+    initial = IntegratorState(
         position,
         momentum,
-        log_target,  # ty: ignore[invalid-argument-type]
+        log_target,
         gradient,
     )
     proposal, info = transition(transition_key, initial, kernel.step_size)
@@ -456,18 +461,21 @@ def _one_nuts_transition(
     ) & jnp.all(jnp.isfinite(info.trajectory_rightmost_state.logdensity_grad))
     nonfinite_gradient = ~endpoint_gradients_finite
     divergent = info.is_divergent | ~proposal_finite | nonfinite_gradient
-    proposal_usable = proposal_finite & ~divergent
-    selected_position = jnp.where(proposal_usable, proposal.position, position)
-    selected_value = jnp.where(proposal_usable, proposal.logdensity, log_target)
-    selected_gradient = jnp.where(proposal_usable, proposal.logdensity_grad, gradient)
-    accepted = proposal_usable & jnp.any(selected_position != position)
+    # A divergent new subtree was already excluded by multinomial NUTS.
+    # Discarding a previously valid proposal here changes the transition kernel.
+    selected_position = jnp.where(proposal_finite, proposal.position, position)
+    selected_value = jnp.where(proposal_finite, proposal.logdensity, log_target)
+    selected_gradient = jnp.where(proposal_finite, proposal.logdensity_grad, gradient)
+    accepted = proposal_finite & jnp.any(selected_position != position)
     acceptance_probability = jnp.where(
-        ~divergent & jnp.isfinite(info.acceptance_rate),
+        proposal_finite & jnp.isfinite(info.acceptance_rate),
         info.acceptance_rate,
         0.0,
     )
-    maximum_depth_reached = info.num_integration_steps >= (
-        2**kernel.maximum_tree_depth - 1
+    maximum_depth_reached = (
+        (info.num_trajectory_expansions == kernel.maximum_tree_depth)
+        & ~info.is_turning
+        & ~divergent
     )
     return (
         selected_position,

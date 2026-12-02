@@ -1922,7 +1922,7 @@ the conservation primal itself. Derivatives combine the native `rhs-only`
 projection derivative with the implicit root derivative of the solve.
 `examples/meshfree_learned_metric_correction.py` (also run by `run_learned` in
 `examples/meshfree_adaptive_learning.py`) checks the gradient against central
-differences, trains a log-linear edge-feature model with `optax.lbfgs`, and
+differences, trains a log-linear edge-feature model with `phydrax.optim.lbfgs`, and
 rejects a failed attempt.
 
 ```sh

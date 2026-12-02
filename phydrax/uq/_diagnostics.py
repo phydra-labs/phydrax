@@ -10,9 +10,11 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 from jax import Array
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._strict import StrictModule
+from ._chain_diagnostics import ess_bulk, ess_tail, rhat as split_rhat
 
 
 class MCMCDiagnostics(StrictModule):
@@ -234,8 +236,6 @@ def mcmc_diagnostics(
     divergent: Array,
 ) -> MCMCDiagnostics:
     """Compute split rank-normalized R-hat and bulk/tail effective sample sizes."""
-    import blackjax.diagnostics as diagnostics
-
     leaves = jax.tree_util.tree_leaves(samples)
     if not leaves:
         raise ValueError("MCMC samples must contain array leaves.")
@@ -249,15 +249,15 @@ def mcmc_diagnostics(
             )
 
     rhat = jax.tree_util.tree_map(
-        lambda value: diagnostics.rhat(value, chain_axis=0, sample_axis=1),
+        lambda value: split_rhat(value, chain_axis=0, sample_axis=1),
         samples,
     )
     bulk_ess = jax.tree_util.tree_map(
-        lambda value: diagnostics.ess_bulk(value, chain_axis=0, sample_axis=1),
+        lambda value: ess_bulk(value, chain_axis=0, sample_axis=1),
         samples,
     )
     tail_ess = jax.tree_util.tree_map(
-        lambda value: diagnostics.ess_tail(value, chain_axis=0, sample_axis=1),
+        lambda value: ess_tail(value, chain_axis=0, sample_axis=1),
         samples,
     )
     return MCMCDiagnostics(

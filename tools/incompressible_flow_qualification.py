@@ -673,10 +673,11 @@ def _svv_shear_evidence(
         raise ValueError("The qualification requires a compiled SVV operator.")
     waves = np.stack(
         tuple(
-            np.broadcast_to(np.asarray(wave), space.modal_shape)
+            np.broadcast_to(np.asarray(wave, dtype=np.float64), space.modal_shape)
             for wave in dynamics.projector.wavenumbers
         ),
         axis=-1,
+        dtype=np.float64,
     )
     squared_norm = np.sum(waves**2, axis=-1)
     resolution = count // 2 - (count % 2 == 0)

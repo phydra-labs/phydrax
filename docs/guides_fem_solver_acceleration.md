@@ -86,7 +86,7 @@ overintegrated actions should use the generic tensor partial-assembly path.
 
 The execution strategy follows the dataflow studied in
 [Acceleration of tensor-product operations for high-order finite element methods](https://arxiv.org/abs/1711.00903),
-but is implemented through JAX and `opt_einsum`, not translated OCCA kernels.
+but is implemented through JAX and `phydrax.ein.contract`, not translated OCCA kernels.
 
 ## DG derivative and trace staging
 

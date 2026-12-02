@@ -5,11 +5,10 @@ from __future__ import annotations
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import optax
 from jax import Array
 
 from phydrax.exterior import exterior_derivative_from_jacobian, FormType, hodge_star
-from phydrax.optim import adam
+from phydrax.optim import adam, OptState
 
 
 type NeuralParameters = tuple[Array, Array, Array]
@@ -55,8 +54,8 @@ def train(steps: int = 150) -> tuple[NeuralParameters, Array, Array]:
         return jnp.mean(jnp.square(prediction - observations))
 
     def step(
-        carry: tuple[NeuralParameters, optax.OptState], _: None
-    ) -> tuple[tuple[NeuralParameters, optax.OptState], Array]:
+        carry: tuple[NeuralParameters, OptState], _: None
+    ) -> tuple[tuple[NeuralParameters, OptState], Array]:
         weights, optimizer_state = carry
         loss, gradients = jax.value_and_grad(objective)(weights)
         updates, optimizer_state = optimizer.update(gradients, optimizer_state, weights)

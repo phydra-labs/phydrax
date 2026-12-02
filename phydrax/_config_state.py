@@ -15,7 +15,7 @@ from __future__ import annotations
 import os
 import sys
 import threading
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Final
@@ -313,12 +313,8 @@ def _configure_runtime(settings: RuntimeConfig, /) -> None:
 
 
 def _configure_logging(settings: LoggingConfig, /) -> None:
-    # The logging transport imports this owner; it is loaded only when applied.
-    from . import logging as phydrax_logging
-
     with _LOCK:
         _STATE.logging_enabled = settings.enabled
-        phydrax_logging._synchronize_emission()
 
 
 def configure(settings: RuntimeConfig | LoggingConfig | ProviderConfig, /) -> None:
@@ -342,7 +338,7 @@ def configure(settings: RuntimeConfig | LoggingConfig | ProviderConfig, /) -> No
 
 
 @contextmanager
-def context(settings: NumericsConfig, /) -> Iterator[None]:
+def context(settings: NumericsConfig, /) -> Generator[None, None, None]:
     """Enter thread-local numerical settings and restore the previous values."""
     if not isinstance(settings, NumericsConfig):
         raise TypeError("context requires a NumericsConfig.")

@@ -480,9 +480,9 @@ class PreparedVortexFMM(AbstractPreparedVortexVelocity):
     def _moments(self, source: VortexSourceState, /) -> tuple[Array, Array]:
         """P2M monopoles and first moments into the frozen reference leaves, then M2M."""
         topology = self.topology
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         leaves = topology.point_leaves
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         relative = source.safe_positions() - topology.node_centers[leaves]
         active = source.active_mask.reshape(
             source.active_mask.shape + (1,) * (source.safe_strength().ndim - 1)
@@ -490,14 +490,14 @@ class PreparedVortexFMM(AbstractPreparedVortexVelocity):
         strength = jnp.where(active, source.safe_strength(), 0.0)
         dtype = source.positions.dtype
         monopole = (
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             jnp.zeros((topology.node_count,) + strength.shape[1:], dtype=dtype)
             .at[leaves]
             .add(strength)
         )
         first = (
             jnp.zeros(
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-union-attribute]
                 (topology.node_count,) + strength.shape[1:] + (self.dimension,),
                 dtype=dtype,
             )
@@ -518,7 +518,7 @@ class PreparedVortexFMM(AbstractPreparedVortexVelocity):
             )
             return child_monopole, child_first + child_monopole[..., None] * shift
 
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         return topology.upward_pass((monopole, first), translate)
 
     def _multipole_field(
@@ -555,11 +555,11 @@ class PreparedVortexFMM(AbstractPreparedVortexVelocity):
     ) -> tuple[Array, Array]:
         """Node local values and gradients from V (M2L) and X (P2L) routes and L2L."""
         topology = self.topology
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         centers = topology.node_centers
         # Masked route slots are evaluated at unit displacement so that every
         # kernel stays finite under differentiation.
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         far = topology.v_list.routes
         displacement = jnp.where(
             far.valid[:, None],
@@ -573,9 +573,9 @@ class PreparedVortexFMM(AbstractPreparedVortexVelocity):
         )
         far_value = jnp.where(far.valid[:, None], far_value, 0.0)
         far_gradient = jnp.where(far.valid[:, None, None], far_gradient, 0.0)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         leaf = topology.x_list.routes
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         points, point_valid = topology.leaf_points(leaf.source_indices)
         point_valid = point_valid & leaf.valid[:, None] & source.active_mask[points]
         point_displacement = jnp.where(
@@ -590,11 +590,11 @@ class PreparedVortexFMM(AbstractPreparedVortexVelocity):
         point_gradient = jnp.sum(
             jnp.where(point_valid[..., None, None], point_gradient, 0.0), axis=1
         )
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         (far_local, far_local_gradient), _ = topology.v_list.execution.reduce(
             (far_value, far_gradient), accumulation="deterministic"
         )
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         (leaf_local, leaf_local_gradient), _ = topology.x_list.execution.reduce(
             (point_value, point_gradient), accumulation="deterministic"
         )
@@ -607,7 +607,7 @@ class PreparedVortexFMM(AbstractPreparedVortexVelocity):
                 parent_gradient,
             )
 
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         return topology.downward_pass(
             (far_local + leaf_local, far_local_gradient + leaf_local_gradient),
             inherit,
@@ -624,7 +624,7 @@ class PreparedVortexFMM(AbstractPreparedVortexVelocity):
     ) -> tuple[Array, Array, Array, Array, Array, Array]:
         """W-list multipole and U-list regularized direct fields at every target."""
         topology = self.topology
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         centers = topology.node_centers
         positions = source.safe_positions()
         strengths = source.safe_strength()
@@ -637,15 +637,15 @@ class PreparedVortexFMM(AbstractPreparedVortexVelocity):
 
         def one_target(item: Any) -> Any:
             position, leaf, identity = item
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             nodes, valid = topology.w_list.rows(leaf)
             displacement = jnp.where(valid[:, None], position - centers[nodes], 1.0)
             values, gradients = jax.vmap(self._multipole_field)(
                 displacement, monopole[nodes], first_moment[nodes]
             )
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             leaves, leaf_valid = topology.u_list.rows(leaf)
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             points, point_valid = topology.leaf_points(leaves)
             points = points.reshape((-1,))
             pair_valid = (
@@ -1211,9 +1211,9 @@ class PreparedVortexFMM(AbstractPreparedVortexVelocity):
         topology = self.topology
         monopole, first_moment = self._moments(source)
         local_value, local_gradient = self._octree_locals(source, monopole, first_moment)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         target_leaves = jnp.maximum(topology.locate(target.positions), 0)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         delta = target.positions - topology.node_centers[target_leaves]
         (
             multipole_velocity,
@@ -1246,7 +1246,7 @@ class PreparedVortexFMM(AbstractPreparedVortexVelocity):
                 )
         else:
             vorticity = None
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         route_sources, radii, distances, route_valid = topology.far_route_geometry()
         route_monopole = monopole[route_sources]
         monopole_norm = (
@@ -1263,14 +1263,14 @@ class PreparedVortexFMM(AbstractPreparedVortexVelocity):
             )
         )
         finite = jnp.all(jnp.isfinite(velocity_all)) & jnp.all(jnp.isfinite(gradient_all))
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         source_overflow = ~topology.evidence.successful
         successful = finite & ~stale & ~source_overflow
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         translations = jnp.asarray(topology.node_count - 1, dtype=jnp.int32)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         m2l_count = jnp.sum(topology.v_list.routes.valid, dtype=jnp.int32)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         p2l_count = jnp.sum(topology.x_list.routes.valid, dtype=jnp.int32)
         m2p_count = jnp.sum(m2p_counts, dtype=jnp.int32)
         near_count = jnp.sum(near_counts, dtype=jnp.int32)

@@ -169,7 +169,7 @@ def _continuation_bifurcation() -> Any:
         "status": int(result.status),
         "points": len(result.branch.points),
         "accepted_steps": int(result.diagnostics.accepted_steps),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "checkpoint_decisions": len(result.checkpoint.accepted_decision_ids),
     }
 

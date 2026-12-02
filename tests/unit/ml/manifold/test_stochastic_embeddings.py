@@ -64,9 +64,9 @@ def test_tsne_requires_explicit_key_is_deterministic_and_is_exactly_transductive
     assert isinstance(model, TSNEModel)
     assert model.embedding.shape == (7, 2)
     assert model.training_features.shape == features.shape
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(model.embedding, repeated.as_trainable().embedding)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert not jnp.allclose(model.embedding, changed.as_trainable().embedding)
     assert first.diagnostics.eigenvalues.shape == (0,)
     assert first.diagnostics.iterations == 4
@@ -130,14 +130,14 @@ def test_tsne_jitted_fit_and_case_key_splitting_preserve_case_sample_axes() -> N
     result = recipe.fit_batch(batch, key=key)
     compiled_embedding = jax.jit(
         lambda value, random_key: (
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             recipe.fit_batch(MLBatch(value, targets), key=random_key)
             .as_trainable()
             .embedding
         )
     )(features, key)
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert result.as_trainable().embedding.shape == (2, 7, 1)
     assert result.diagnostics.objective.shape == (2,)
     assert result.diagnostics.residual.shape == (2,)
@@ -170,9 +170,9 @@ def test_fuzzy_graph_embedding_key_transform_jit_vmap_and_gradient_surfaces() ->
 
     assert isinstance(model, FuzzyGraphEmbeddingModel)
     assert model.embedding.shape == (7, 2)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(model.embedding, repeated.as_trainable().embedding)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert not jnp.allclose(model.embedding, changed.as_trainable().embedding)
     assert jax.jit(model)(points).shape == (2, 2)
     assert jax.vmap(model)(points).shape == (2, 2)
@@ -198,7 +198,7 @@ def test_fuzzy_graph_embedding_key_transform_jit_vmap_and_gradient_surfaces() ->
     assert contract.level(DerivativeSurface.MODEL_PARAMETER) is (
         GradientLevel.ALMOST_EVERYWHERE
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert contract.regularity.continuity == -1
     assert contract.level(DerivativeSurface.FIT_FEATURES) is GradientLevel.CONDITIONAL
     assert contract.level(DerivativeSurface.FIT_WEIGHTS) is GradientLevel.CONDITIONAL

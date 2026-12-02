@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import abc
 import math
+from typing import TYPE_CHECKING
 
 import equinox as eqx
 import jax
@@ -41,7 +42,12 @@ class AbstractHydrodynamicMobilityPlan(StrictModule, NonTrainableState):
 
 
 class AbstractPreparedHydrodynamicMobility(StrictModule, NonTrainableState):
-    plan: eqx.AbstractVar[AbstractHydrodynamicMobilityPlan]
+    if TYPE_CHECKING:
+
+        @property
+        def plan(self) -> AbstractHydrodynamicMobilityPlan: ...
+    else:
+        plan: eqx.AbstractVar[AbstractHydrodynamicMobilityPlan]
     system: eqx.AbstractVar[PreparedAtomisticSystem]
     active_slots: eqx.AbstractVar[Array]
     coordinate_space: eqx.AbstractVar[ArraySpace]

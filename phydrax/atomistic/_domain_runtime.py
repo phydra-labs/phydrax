@@ -50,7 +50,8 @@ from jax import Array
 from jax.sharding import PartitionSpec
 from jax.tree_util import PyTreeDef
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._data_plane import make_global_array_from_process_local_data
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint

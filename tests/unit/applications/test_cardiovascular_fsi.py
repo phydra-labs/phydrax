@@ -487,9 +487,9 @@ def test_leaflet_leakage_failure_rolls_back_structure_and_cut_cell_state_atomica
     assert jnp.array_equal(result.accepted_state.configuration, state.configuration)
     assert jnp.array_equal(result.accepted_state.velocity, state.velocity)
     assert jnp.array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         result.accepted_state.fluid_state.geometry.cell_fluid_fraction,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         state.fluid_state.geometry.cell_fluid_fraction,
     )
 

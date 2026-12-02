@@ -9,7 +9,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import pytest
 
 import phydrax as phx
@@ -459,7 +458,7 @@ def test_gino_training_checkpoint_resumes_exactly(tmp_path: Any) -> None:
     model = _gino(key=jr.key(23))
     batch = _gino_batch()
     target = jnp.sin(3.0 * batch.require_single_query().coordinates[..., 0])
-    optimizer = optax.adam(1e-3)
+    optimizer = phx.optim.adam(1e-3)
     state = optimizer.init(eqx.filter(model, eqx.is_array))
 
     def step(current: Any, optimizer_state: Any) -> Any:

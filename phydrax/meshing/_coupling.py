@@ -1203,7 +1203,7 @@ def _overset_donor_search(
     )
     total = np.sum(barycentric, axis=1, keepdims=True)
     weights = barycentric / np.where(total > 0.0, total, 1.0)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     vertex_ids = np.asarray(source.carrier.mesh.vertex_global_ids, dtype=np.int64)
     donors = np.where(weights > 0.0, vertex_ids[vertex_rows[np.maximum(cells, 0)]], -1)
     admissible = np.isin(donors, np.asarray(source_scope.entity_ids))

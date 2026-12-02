@@ -11,7 +11,7 @@ import io
 import stat
 import struct
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import PurePosixPath
@@ -275,7 +275,9 @@ def _iter_zip_members(
 
 
 @contextmanager
-def _open_admitted_zip(archive: BoundedArchive, /) -> Iterator[zipfile.ZipFile]:
+def _open_admitted_zip(
+    archive: BoundedArchive, /
+) -> Generator[zipfile.ZipFile, None, None]:
     """Open the immutable admitted container with resource-boundary errors."""
     if not isinstance(archive, BoundedArchive):
         raise TypeError("archive must be a BoundedArchive.")

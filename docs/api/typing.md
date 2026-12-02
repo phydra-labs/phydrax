@@ -96,8 +96,9 @@ The tensor forms `Bool`, `Int32`, `Int64`, `UInt32`, `Float32`, `Float64`,
 `HostInt32`, `HostInt64`, `HostFloat32`, `HostFloat64`, `HostComplex128`,
 `HostInteger`, `HostFloat`, `HostInexact`, and `HostShaped` have NumPy array
 static types. `Size[D]` is `int`, `Identifier` is `str`, `Identifiers[D]` is
-`tuple[str, ...]`, `PRNGKey` is `jax.Array`, and `ConvertibleToArray` and
-`Like[F]` describe conversion inputs.
+`tuple[str, ...]`, `PRNGKey` is `jax.Array`, `PyTree[T]` is Phydrax's canonical
+PyTree type alias (replacing direct third-party PyTree alias imports), and
+`ConvertibleToArray` and `Like[F]` describe conversion inputs.
 
 Exact forms retain their declared NumPy dtype in immutable contract plans.
 For JAX forms, checking and conversion resolve that declaration to JAX's effective

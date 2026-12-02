@@ -2384,7 +2384,8 @@ def _export_mesh_array_geometry(
         )
         vertices.append(np.asarray(block.vertices).reshape(-1))
         nodes.append(connectivity[:, : block.arity].reshape(-1))
-    vertex_array, node_array = np.concatenate(vertices), np.concatenate(nodes)
+    vertex_array = np.concatenate(vertices, dtype=np.int64)
+    node_array = np.concatenate(nodes, dtype=np.int64)
     pairs = np.unique(np.column_stack((vertex_array, node_array)), axis=0)
     if (
         np.unique(pairs[:, 0]).size != pairs.shape[0]

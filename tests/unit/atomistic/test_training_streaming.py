@@ -30,7 +30,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 import pytest
 
 from phydrax._trainable import partition_parameters
@@ -76,6 +75,7 @@ from phydrax.execution import (
     IterationSession,
 )
 from phydrax.nn.atomistic import PaiNNPotential
+from phydrax.optim import sgd
 from phydrax.sparse import StreamedRelationPlan
 from phydrax.units import ANGSTROM, BOHR, DALTON, ELECTRONVOLT
 from tests._support.compiler_profile import isolated_in_fixed_compiler_profile
@@ -244,7 +244,7 @@ def _adam(steps: int, **options: Any) -> AtomisticTrainingPolicy:
 
 def _sgd(steps: int) -> AtomisticTrainingPolicy:
     return AtomisticTrainingPolicy(
-        maximum_steps=steps, optimizer=optax.sgd(0.05), optimizer_id="optax.sgd:0.05"
+        maximum_steps=steps, optimizer=sgd(0.05), optimizer_id="phydrax.optim.sgd:0.05"
     )
 
 

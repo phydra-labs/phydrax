@@ -92,7 +92,7 @@ def test_fidelity_contracts() -> None:
 
     other = geometry.component().points({"x": jnp.asarray([0.0])})
     with pytest.raises(ValueError, match="metadata"):
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         prepared.term.condition.target(other)
     dataset = _dataset()
     split = phx.fidelity.split_fidelity_dataset(

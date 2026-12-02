@@ -15,7 +15,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 from jax import Array
-from jaxtyping import Key
 
 import phydrax as phx
 from benchmarks._runtime import (
@@ -48,6 +47,7 @@ from phydrax.operators import (
     TaylorContractionResources,
 )
 from phydrax.optim import adam
+from phydrax.typing import PRNGKey
 from tools.differential_operator_benchmarks import measure_kernel
 
 
@@ -477,7 +477,7 @@ def _quadratic_heat_problem(dimension: int, /) -> phx.stochastic.BSDEProblem:
 
 
 def _query_feynman_kac_record(
-    key: Key[Array, ""],
+    key: PRNGKey,
     dimension: int,
     /,
     *,
@@ -567,7 +567,7 @@ def _query_feynman_kac_record(
 
 
 def _direct_quadratic_heat_record(
-    key: Key[Array, ""],
+    key: PRNGKey,
     dimension: int,
     /,
     *,
@@ -608,7 +608,7 @@ def _direct_quadratic_heat_record(
 
 def _analytic_record(
     problem: BenchmarkProblem,
-    key: Key[Array, ""],
+    key: PRNGKey,
     dimension: int,
     /,
     *,
@@ -736,7 +736,7 @@ def _linear_hjb_shooting_solver(dimension: int, /) -> phx.solver.FunctionalSolve
 
 
 def _deep_picard_record(
-    key: Key[Array, ""],
+    key: PRNGKey,
     dimension: int,
     /,
     *,
@@ -845,7 +845,7 @@ def _deep_picard_record(
 
 
 def _deep_bsde_record(
-    key: Key[Array, ""],
+    key: PRNGKey,
     dimension: int,
     /,
     *,
@@ -934,7 +934,7 @@ def _deep_bsde_record(
 
 
 def _deep_splitting_record(
-    key: Key[Array, ""],
+    key: PRNGKey,
     dimension: int,
     /,
     *,
@@ -1038,7 +1038,7 @@ def _deep_splitting_record(
 
 
 def _hutchinson_laplacian_record(
-    key: Key[Array, ""],
+    key: PRNGKey,
     dimension: int,
     /,
     *,
@@ -1090,7 +1090,7 @@ def _hutchinson_laplacian_record(
 
 
 def _dimension_laplacian_record(
-    key: Key[Array, ""],
+    key: PRNGKey,
     dimension: int,
     /,
     *,
@@ -1141,7 +1141,7 @@ def _dimension_laplacian_record(
 
 
 def _implicit_score_record(
-    key: Key[Array, ""],
+    key: PRNGKey,
     dimension: int,
     /,
     *,

@@ -54,7 +54,12 @@ class DEMCohesionResponse(StrictModule):
 
 class AbstractDEMCohesionPlan(StrictModule, NonTrainableState):
     cohesion_law_id: eqx.AbstractVar[str]
-    maximum_interaction_range: eqx.AbstractVar[float | None]
+    if TYPE_CHECKING:
+
+        @property
+        def maximum_interaction_range(self) -> float | None: ...
+    else:
+        maximum_interaction_range: eqx.AbstractVar[float | None]
 
     @abc.abstractmethod
     def initialize_history(self, capacity: int, dtype: DTypeLike, /) -> Any:

@@ -27,9 +27,9 @@ def test_bounded_cell_axis_has_distinct_cell_and_face_entities() -> None:
     assert jnp.allclose(faces.coordinates_by_axis[0], jnp.linspace(0.0, 1.0, 5))
     assert jnp.allclose(jnp.sum(cells.measure), 1.0)
     assert jnp.allclose(jnp.sum(faces.measure), 1.0)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert pressure.vector_space.shape == (4,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert velocity.vector_space.shape == (5,)
     assert pressure.vector_space.space_id != velocity.vector_space.space_id
     assert jnp.count_nonzero(faces.lower_boundary_masks[0]) == 1

@@ -69,6 +69,7 @@ from ...equations import (
     AbstractImplicitMPMConstitutivePlan,
     MPMConstitutiveCapabilities,
     MPMConstitutiveResponse,
+    MPMKinematics,
     MPMLinearizedConstitutiveResponse,
 )
 from ...linalg import (
@@ -441,7 +442,7 @@ def _initial_image_map(
 @final
 class NorSandMPMConstitutivePlan(AbstractImplicitMPMConstitutivePlan, NonTrainableState):
     dimension: int = eqx.field(static=True)
-    kinematics: str = eqx.field(static=True)
+    kinematics: MPMKinematics = eqx.field(static=True)
     state_shape: tuple[int, ...] = eqx.field(static=True)
     capabilities: MPMConstitutiveCapabilities
     plan_id: str = eqx.field(static=True)

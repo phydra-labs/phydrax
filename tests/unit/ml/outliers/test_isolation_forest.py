@@ -56,19 +56,19 @@ def test_isolation_forest_requires_key_has_exact_tree_capacity_and_is_determinis
     assert model.thresholds.shape == (5, node_capacity)
     assert model.splittable.shape == (5, node_capacity)
     assert model.leaf_mass.shape == (5, node_capacity)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.array_equal(model.feature_indices, repeated_model.feature_indices)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(model.thresholds, repeated_model.thresholds)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.array_equal(model.splittable, repeated_model.splittable)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(model.leaf_mass, repeated_model.leaf_mass)
     same_changed_topology = jnp.array_equal(
         model.feature_indices,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         changed_model.feature_indices,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
     ) & jnp.allclose(model.thresholds, changed_model.thresholds)
     assert not same_changed_topology
     assert first.diagnostics.iterations == recipe.max_depth
@@ -105,9 +105,9 @@ def test_isolation_forest_preserves_case_axes_masks_weights_and_frozen_execution
     model = result.as_trainable()
     queries = features[:, :3] + 0.05
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.case_shape == (2,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.feature_indices.shape == (2, 3, 7)
     assert model(queries).shape == (2, 3)
     assert model(jnp.array([0.1, -0.2])).shape == (2,)
@@ -129,7 +129,7 @@ def test_isolation_forest_rejects_complex_ordering_and_invalid_capacity() -> Non
     with pytest.raises(TypeError, match="undefined for complex"):
         model(jnp.array([0.2 + 0.1j, -0.3 + 0.2j]))
     with pytest.raises(TypeError, match="requires real"):
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         model.relaxed()(jnp.array([0.2 + 0.1j, -0.3 + 0.2j]))
 
 
@@ -165,7 +165,7 @@ def test_hard_isolation_forest_is_exactly_stopped_and_relaxed_model_is_smooth() 
         .fit_batch(MLBatch(features), key=jax.random.key(10))
         .as_trainable()
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     smooth = hard.relaxed(temperature=0.5)
     points = jnp.array([[-0.2, 0.1], [0.8, -0.3], [4.0, 3.5]])
     hard_scores = hard(points)

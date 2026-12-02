@@ -12,9 +12,9 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 from jax import Array
-from jaxtyping import PyTree
 
 import phydrax.axes as cx
+from phydrax.typing import PyTree
 
 from .._frozendict import frozendict
 from .._strict import StrictModule

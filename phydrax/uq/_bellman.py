@@ -12,12 +12,20 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optimistix as optx
 from jax import Array
 
 import phydrax.ein as ein
 
+from .._custom_root import custom_root
 from .._strict import StrictModule
+from ..linalg import (
+    DifferentiationPolicy,
+    LinearSolvePolicy,
+    MINRES,
+    TolerancePolicy,
+)
+from ..optim import BFGS, minimize, OptimizationStatus, OptimizationTermination
+from ..optim._implicit import _implicit_tangent_solve
 from ..stochastic._state_space import (
     GaussianStatePrior,
     LinearGaussianObservationModel,
@@ -237,20 +245,52 @@ def _minimize(
     atol: float,
     max_steps: int,
 ) -> tuple[Array, Array, Array, Array, Array]:
-    solver = optx.BFGS(rtol=rtol, atol=atol)
-    solution = optx.minimise(
-        lambda value, _: objective(value),
-        solver,
-        initial,
-        max_steps=max_steps,
-        throw=False,
+    initial_ = jnp.asarray(initial)
+    stationarity = jax.grad(objective)
+    method = BFGS(max_dimension=max(4096, initial_.size))
+    termination = OptimizationTermination(
+        absolute_optimality=atol,
+        relative_optimality=rtol,
+        absolute_step=0.0,
+        relative_step=0.0,
+        maximum_steps=max_steps,
     )
-    value = jnp.asarray(solution.value)
+    linear_policy = LinearSolvePolicy(
+        MINRES(),
+        tolerance=TolerancePolicy(
+            relative=min(rtol, 1e-9),
+            absolute=min(atol, 1e-11),
+            max_steps=max(64, 4 * initial_.size),
+        ),
+        differentiation=DifferentiationPolicy("none"),
+    )
+
+    def primal_solve(
+        _: Callable[[Array], Array], guess: Array
+    ) -> tuple[Array, tuple[Array, Array]]:
+        result = minimize(
+            lambda candidate, _: objective(candidate),
+            guess,
+            method=method,
+            termination=termination,
+        )
+        converged = result.status == int(OptimizationStatus.SUCCESS)
+        iterations = jnp.asarray(result.diagnostics.iterations, dtype=jnp.int32)
+        return jnp.asarray(result.parameters, dtype=initial_.dtype), (
+            iterations,
+            converged,
+        )
+
+    value, (iterations, converged) = custom_root(
+        stationarity,
+        initial_,
+        primal_solve,
+        _implicit_tangent_solve(initial_, linear_policy),
+        has_aux=True,
+    )
     objective_value = jnp.asarray(objective(value)).reshape(())
-    gradient = jax.grad(objective)(value)
+    gradient = stationarity(value)
     gradient_norm = jnp.linalg.norm(gradient)
-    converged = solution.result == optx.RESULTS.successful
-    iterations = jnp.asarray(solution.stats["num_steps"], dtype=jnp.int32)
     finite = (
         jnp.all(jnp.isfinite(value))
         & jnp.isfinite(objective_value)

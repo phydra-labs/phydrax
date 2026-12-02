@@ -143,7 +143,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 
 import phydrax as phx
 
@@ -186,7 +185,7 @@ work = phx.solver.AlgorithmicWorkObjective(
     cases=jr.normal(jr.key(0), (8, 4)),
 )
 result = phx.solver.train_components(
-    Relaxation(0.05), (work,), optimizer=optax.adam(5e-2), steps=40, key=jr.key(1)
+    Relaxation(0.05), (work,), optimizer=phx.optim.adam(5e-2), steps=40, key=jr.key(1)
 )
 assert result.values[-1] < result.values[0]
 assert result.authorities == ((".log_omega", "accelerator"),)

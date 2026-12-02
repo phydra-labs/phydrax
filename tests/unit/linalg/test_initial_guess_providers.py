@@ -88,7 +88,7 @@ class _RhsMap(phx.StrictModule):
     model: object
 
     def __call__(self, data: Any, baseline: Any) -> Any:
-        # ty: ignore[call-non-callable]
+        # ty: ignore[not-callable]
         return self.model(data)
 
 
@@ -111,11 +111,11 @@ def test_projection_history_exactly_recovers_the_rhs_span() -> None:
     )
 
     assert jnp.allclose(history.propose(rhs, jnp.zeros(2)), jnp.asarray([2.0, 6.0]))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert bool(result.initial_guess.accepted)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert float(result.initial_guess.proposal_residual_norm) < 1.0e-12
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.initial_guess.provider_id == history.provider_id
     assert jnp.allclose(result.value, jnp.asarray([2.0, 6.0]))
 
@@ -182,18 +182,18 @@ def test_worse_or_nonfinite_proposals_visibly_keep_the_native_zero_guess() -> No
         initial_guess=_Fixed([jnp.nan, 0.0, 0.0]),
     )
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert not bool(worse.initial_guess.accepted)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert bool(worse.initial_guess.proposal_valid)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert float(worse.initial_guess.proposal_residual_norm) > float(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         worse.initial_guess.baseline_residual_norm
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert not bool(nonfinite.initial_guess.accepted)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert not bool(nonfinite.initial_guess.proposal_valid)
     for result in (worse, nonfinite):
         assert jnp.array_equal(result.value, native.value)
@@ -244,7 +244,7 @@ def test_production_selection_carries_no_derivative_but_raw_proposals_train() ->
         initial_guess=la.LearnedInitialGuess(_RhsMap(_Linear(weight))),
     )
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert bool(production_result.initial_guess.accepted)
     assert jnp.array_equal(jax.grad(production)(weight), jnp.zeros((3, 3)))
     assert float(jnp.max(jnp.abs(jax.grad(training)(weight)))) > 0.0
@@ -286,9 +286,9 @@ def test_learned_provider_binds_port_declaring_models_through_its_callable() -> 
     provider = la.LearnedInitialGuess(_BoundRhsMap(bound))
     ((location, contract),) = provider.component_contracts()
     assert location == "function.binding"
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert contract.port_binding.inputs == ((owner.inputs[0].port_id,) * 2,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert contract.port_binding.unverified == ()
     rhs = jnp.asarray([1.0, 2.0, 3.0])
     assert jnp.array_equal(provider.propose(rhs, jnp.zeros(3)), rhs)

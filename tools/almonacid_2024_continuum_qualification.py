@@ -239,17 +239,17 @@ def _compare_campaign_sample(
 
 def _save_campaign_sample(save_native: Path, prepared: Any, step: int, /) -> None:
     save_native.mkdir(parents=True, exist_ok=True)
-    state_arrays = {
-        "displacement_m": np.asarray(prepared.state.displacement_m),
-        "velocity_m_per_s": np.asarray(prepared.state.velocity_m_per_s),
-        "pressure_coefficients_Pa": np.asarray(prepared.state.pressure_coefficients_Pa),
-        "dilation_coefficients": np.asarray(prepared.state.dilation_coefficients),
-        "deformation_gradient": np.asarray(prepared.state.deformation_gradient),
-        "reference_velocity_gradient_per_s": np.asarray(
+    np.savez(
+        save_native / f"native-{step:03d}.npz",
+        displacement_m=np.asarray(prepared.state.displacement_m),
+        velocity_m_per_s=np.asarray(prepared.state.velocity_m_per_s),
+        pressure_coefficients_Pa=np.asarray(prepared.state.pressure_coefficients_Pa),
+        dilation_coefficients=np.asarray(prepared.state.dilation_coefficients),
+        deformation_gradient=np.asarray(prepared.state.deformation_gradient),
+        reference_velocity_gradient_per_s=np.asarray(
             prepared.state.reference_velocity_gradient_per_s
         ),
-    }
-    np.savez(save_native / f"native-{step:03d}.npz", **state_arrays)
+    )
 
 
 def qualify(

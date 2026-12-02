@@ -36,12 +36,12 @@ class _GaussianMarginalScore(eqx.Module):
             noise_variance = -jnp.expm1(-integrated)
         else:
             mean_scale = jnp.asarray(1.0, dtype=state.dtype)
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             reference = self.process.initial_scale * jnp.exp(
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-attribute]
                 self.process.log_scale_ratio * time / self.process.terminal_time
             )
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             noise_variance = reference**2 - self.process.initial_scale**2
         marginal_mean = mean_scale * self.mean
         marginal_variance = mean_scale**2 * self.variance + noise_variance

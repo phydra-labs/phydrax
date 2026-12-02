@@ -14,7 +14,7 @@ from __future__ import annotations
 import os
 import re
 import shlex
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager, ExitStack
 from types import MappingProxyType
 from typing import Final
@@ -201,7 +201,7 @@ def numerics(
     rank_promotion: str | None,
     transfer_guard_device_to_host: str | None,
     disable_jit: bool | None,
-) -> Iterator[None]:
+) -> Generator[None, None, None]:
     """Enter the requested thread-local JAX settings and restore them on exit."""
     with ExitStack() as stack:
         if enable_x64 is not None:
@@ -222,7 +222,7 @@ def numerics(
 
 
 @contextmanager
-def process_numerics() -> Iterator[None]:
+def process_numerics() -> Generator[None, None, None]:
     """Suspend thread-local numerical and placement scopes for process settings.
 
     Loading a module evaluates its dtype-dependent constants once for the whole
@@ -243,7 +243,7 @@ def process_numerics() -> Iterator[None]:
 
 
 @contextmanager
-def default_device(device: jax.Device, /) -> Iterator[None]:
+def default_device(device: jax.Device, /) -> Generator[None, None, None]:
     """Place uncommitted computations on a live `device` within the scope.
 
     A device is a runtime object, not host configuration, so execution owners

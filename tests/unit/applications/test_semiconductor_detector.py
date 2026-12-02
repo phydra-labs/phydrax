@@ -321,7 +321,7 @@ def test_existing_chain_transport_profiles_bind_real_routes_and_exact_nonclaims(
         profile = profiles[name]
         support = dict(profile.support_tuples[0].attributes)
         assert callable(symbol)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         assert support["code_id"].endswith(symbol.__name__)
         assert support["nonclaim"] == nonclaim
         assert not ({"candidate", "maturity", "released", "status"} & set(support))
@@ -336,10 +336,10 @@ def test_existing_chain_transport_profiles_bind_real_routes_and_exact_nonclaims(
     ):
         dependency = profiles[name].dependencies
         assert len(dependency) == 1
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         assert dependency[0].profile_id == landauer.profile_id
         assert (
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             dependency[0].support_tuple_id == landauer.support_tuples[0].support_tuple_id
         )
 

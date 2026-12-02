@@ -1,7 +1,7 @@
 #
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
-"""Host-only FMI 2.0 synchronous Co-Simulation; optional FMPy imports are lazy.
+"""Host-only FMI 2.0 synchronous Co-Simulation using native ctypes.
 
 Coupling bindings load `phydrax.solver.coupling` on first use, so importing the
 session layer does not pull in the partitioned-coupling runtime.

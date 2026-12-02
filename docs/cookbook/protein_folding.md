@@ -14,12 +14,12 @@ See the [guide](../guides_protein_folding.md),
 ## 1. Prepare the environment and retain the source
 
 Run the commands from the repository root with Python 3.13 and the local
-package installed. The physical handoff additionally needs OpenMM 8.2–8.x;
-the repository's `atomistic-interop` extra includes it. In a selected virtual
+package installed. The physical handoff additionally needs OpenMM 8.6+;
+the repository's `atomistic` extra includes it. In a selected virtual
 environment, installation is:
 
 ```bash
-python -m pip install -e '.[atomistic-interop]'
+python -m pip install -e '.[atomistic]'
 ```
 
 Dependency installation may access a package index. The benchmark itself does

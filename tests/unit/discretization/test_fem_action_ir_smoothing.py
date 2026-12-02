@@ -293,9 +293,9 @@ def test_partition_and_local_adaptation_have_stable_routes() -> None:
     refined = adaptation.target.mesh
     transfer = adaptation.transfer
     parents = np.unique(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         np.asarray(adaptation.lineage.entity_lineage(2).source_global_ids)[
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             np.asarray(adaptation.lineage.entity_lineage(2).relation_kinds)
             == int(phx.meshing.EntityLineageKind.REFINED_FROM)
         ]
@@ -303,8 +303,8 @@ def test_partition_and_local_adaptation_have_stable_routes() -> None:
 
     assert set(partition.cell_owner.tolist()) == {0, 1}
     assert parents.shape == (1,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert transfer.target_size == refined.coordinates.shape[0]
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert transfer.source_size == mesh.coordinates.shape[0]
     assert refined.blocks[0].cell_count == 5

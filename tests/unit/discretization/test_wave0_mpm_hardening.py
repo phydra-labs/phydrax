@@ -735,12 +735,22 @@ def test_sparse_box_boundary_plan_parity_single_and_multifield(
             boundary=dense_box,
             sparse_boundary=sparse_box,
         )
-    init_kwargs = {"velocity_field_slots": slots, "body_ids": slots} if multifield else {}
+    field_slots = slots if multifield else None
     s_dense = dense_dyn.initialize_state(
-        position, velocity, volume, arguments, **init_kwargs
+        position,
+        velocity,
+        volume,
+        arguments,
+        velocity_field_slots=field_slots,
+        body_ids=field_slots,
     )
     s_sparse = sparse_dyn.initialize_state(
-        position, velocity, volume, arguments, **init_kwargs
+        position,
+        velocity,
+        volume,
+        arguments,
+        velocity_field_slots=field_slots,
+        body_ids=field_slots,
     )
 
     # Confirm virtual target allocates zero dense grid workspace!

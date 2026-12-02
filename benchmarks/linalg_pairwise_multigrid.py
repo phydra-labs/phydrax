@@ -26,15 +26,15 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
-from _runtime import (
+
+import phydrax as phx
+from benchmarks._runtime import (
     capture_environment,
     compiler_evidence,
     logical_array_bytes,
     measure_lower_and_compile,
     measure_repeated,
 )
-
-import phydrax as phx
 
 
 la = phx.linalg

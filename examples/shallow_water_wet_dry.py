@@ -48,7 +48,7 @@ def run() -> Any:
     step = compiled.stable_step(state, cfl=0.25)
     result = runtime.advance(runtime.initialize_state(state, 0.0, step))
     updated = result.runtime_state.cell_average()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     observables = compiled.dynamics.shallow_water_observables(updated)
     if not bool(result.accepted):
         raise RuntimeError("Wet/dry shallow-water step was rejected")

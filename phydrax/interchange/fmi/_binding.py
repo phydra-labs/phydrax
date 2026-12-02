@@ -431,8 +431,8 @@ class FMICouplingParticipant(AbstractHostCouplingParticipant):
     Ports follow the binding order: inputs from `"hold"` and `"uniform-rate"`
     variables, outputs from `"sample"` and `"increment"` variables. Each window
     sets every bound input at the accepted communication point and performs one
-    `fmi2DoStep` to the window end. An early return, a termination request, or a
-    non-finite input (which is refused before any process I/O) fails the window.
+    `fmi2DoStep` to the window end. A discard, termination request, or non-finite
+    input (refused before any input write) fails the window.
     State capture and restore use the FMU's native get/set state; the participant
     offers no adjoint.
     """
@@ -458,7 +458,7 @@ class FMICouplingParticipant(AbstractHostCouplingParticipant):
             or session.model.guid != binding.guid
         ):
             raise ValueError("The FMI binding was checked against a different FMU.")
-        if session.closed or session.terminated:
+        if session.closed or session.terminated or session._needs_restore:
             raise ValueError("An FMI coupling participant requires an active session.")
         if not isinstance(subsystem_id, str) or not subsystem_id:
             raise ValueError("subsystem_id must be a non-empty string.")
@@ -485,6 +485,11 @@ class FMICouplingParticipant(AbstractHostCouplingParticipant):
 
     def communication_time(self) -> float:
         return self.session.time
+
+    def at_communication_point(self, time: float, /) -> bool:
+        return not (
+            self.session.closed or self.session.terminated or self.session._needs_restore
+        ) and super().at_communication_point(time)
 
     def capture(self) -> FMIState:
         return self.session.save_state()
@@ -576,10 +581,11 @@ class FMICouplingParticipant(AbstractHostCouplingParticipant):
             raise TypeError("FMI participant state must be HostParticipantState.")
         start, end = float(window.start), float(window.end)
         live = self.session.time
-        if not math.isclose(live, start, rel_tol=1e-12, abs_tol=1e-12):
+        if not self.at_communication_point(start):
             raise RuntimeError(
-                f"FMU participant {self.subsystem_id!r} is at {live!r}, not the window "
-                f"start {start!r}; restore the accepted checkpoint first."
+                f"FMU participant {self.subsystem_id!r} is not ready at the window "
+                f"start {start!r}; its live communication point is {live!r}. "
+                "Restore the accepted checkpoint first."
             )
         values = self._input_values(tuple(inputs), end - start)
         if values is None:
@@ -591,15 +597,22 @@ class FMICouplingParticipant(AbstractHostCouplingParticipant):
                 FMIWindowStatus.NONFINITE_INPUT,
                 0,
             )
-        before = self._observed(("increment",))
+        before = self._observed(("sample", "increment"))
         self.session.set_values(values)
         step = self.session.advance(end)
-        after = self._observed(("sample", "increment"))
+        status = _step_status(step)
+        if status in (FMIWindowStatus.OK, FMIWindowStatus.WARNING):
+            after = self._observed(("sample", "increment"))
+            outputs = self._outputs(after, before)
+        else:
+            # Rejected steps cannot supply a window's output. Preserve the start
+            # samples and contribute no increment to the rejected candidate.
+            outputs = self._outputs(before, None)
         return self._result(
             start_state,
             step.reached_time,
-            self._outputs(after, before),
-            _step_status(step),
+            outputs,
+            status,
             1,
         )
 

@@ -7,7 +7,6 @@ from typing import Any
 
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 
 import phydrax as phx
 import phydrax.solver._functional_gradient as functional_gradient
@@ -76,7 +75,7 @@ def test_optax_solve_returns_after_signal_stop_request(
 
     trained = _make_solver().solve(
         num_iter=5,
-        optim=optax.adam(1e-2),
+        optim=phx.optim.adam(1e-2),
         seed=0,
         log_every=1,
     )
@@ -100,7 +99,7 @@ def test_optax_solve_returns_after_keyboard_interrupt_from_step(
     init_fn: Any = init
     update_fn: Any = update
 
-    optim = optax.GradientTransformation(init_fn, update_fn)
+    optim = phx.optim.GradientTransformation(init_fn, update_fn)
 
     trained = _make_solver().solve(
         num_iter=5,

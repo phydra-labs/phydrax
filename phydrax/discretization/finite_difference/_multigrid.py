@@ -14,7 +14,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike, DTypeLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from ..._fingerprint import canonical_fingerprint, canonical_json
 from ..._strict import StrictModule
@@ -172,8 +173,8 @@ class _AxisTransfer(StrictModule, NonTrainableState):
 class StructuredTensorTransferOperator(AbstractLinearOperator):
     """Tensor-product structured restriction or prolongation without global matrices."""
 
-    source: ArraySpace
-    target: ArraySpace
+    source: ArraySpace  # ty: ignore[incompatible-mutable-override]
+    target: ArraySpace  # ty: ignore[incompatible-mutable-override]
     axis_routes: tuple[_AxisTransfer, ...]
     precision: FDExecutionPrecisionPolicy
 

@@ -3,7 +3,7 @@
 #
 
 
-from typing import Any
+from typing import Any, Literal
 
 import equinox as eqx
 import jax
@@ -17,8 +17,8 @@ import phydrax as phx
 class _StateOperator(phx.nn.operator.AbstractOperatorModel):
     gain: jax.Array
     keyed: bool = eqx.field(static=True)
-    in_size: str = eqx.field(static=True)
-    out_size: str = eqx.field(static=True)
+    in_size: Literal["scalar"] = eqx.field(static=True)
+    out_size: Literal["scalar"] = eqx.field(static=True)
 
     def __init__(self, gain: Any = 1.0, *, keyed: Any = False) -> None:
         self.gain = jnp.asarray(gain)
@@ -404,7 +404,7 @@ def test_residual_recurrence_has_gradients_and_honors_bptt_rematerialization() -
         shuffle=False,
     )
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert result.execution_model.gain != 0.5
     schedule = phx.nn.operator.training.OperatorRolloutPolicy(
         maximum_horizon=4,
@@ -453,9 +453,9 @@ def test_rollout_updates_are_batch_and_accumulation_invariant() -> None:
     )
 
     assert jnp.allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         full.last_execution_model.gain,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         accumulated.last_execution_model.gain,
     )
     assert jnp.allclose(

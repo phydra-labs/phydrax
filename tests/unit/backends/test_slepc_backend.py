@@ -63,7 +63,7 @@ class _NeverMaterializedOperator(AbstractLinearOperator):
     def adjoint_mv(self, vector: Any) -> Any:
         return jnp.conj(self.matrix.T) @ self.target.validate(vector)
 
-    # ty: ignore[invalid-method-override]
+    # ty: ignore[incompatible-method-override]
     def _materialize(self) -> None:
         raise AssertionError("SLEPc shell planning must not materialize operators")
 

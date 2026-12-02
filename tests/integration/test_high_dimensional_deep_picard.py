@@ -3,7 +3,6 @@ from typing import Any, cast
 import equinox as eqx
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 
 import phydrax as phx
 from phydrax.solver._deep_picard import solve_deep_picard
@@ -74,7 +73,7 @@ def test_dimension_100_quadratic_hjb_deep_picard_smoke() -> None:
         sampling_plan=plan,
         num_picard_steps=1,
         inner_num_iter=120,
-        optim=optax.adam(0.01),
+        optim=phx.optim.adam(0.01),
         query_times=query_times,
         query_states=query_states,
         initial_source="current",

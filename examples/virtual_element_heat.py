@@ -44,7 +44,7 @@ compiled = phx.equations.compile_virtual_element_problem(
     dirichlet_values=0.0,
 )
 system = compiled.as_dae_system()
-# ty: ignore[unresolved-attribute]
+# ty: ignore[missing-attribute]
 state = jnp.zeros(compiled.state_space.shape)
 state_rate = jnp.zeros_like(state)
 residual = system.evaluate(0.0, state, state_rate)

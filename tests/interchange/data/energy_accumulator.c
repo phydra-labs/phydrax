@@ -16,12 +16,24 @@
 #endif
 
 typedef struct {
+    void (*logger)(void *, const char *, int, const char *, const char *, ...);
+    void *(*allocateMemory)(size_t, size_t);
+    void (*freeMemory)(void *);
+    void (*stepFinished)(void *, int);
+    void *componentEnvironment;
+} Callbacks;
+
+typedef struct {
     double time, x, u, gain, event_time, input_slope, stop_time;
     int steps, stop_at_event, event_done, terminated, mode, has_stop;
+    int step_behavior;
+    const Callbacks *callbacks;
     char label[128];
 } Model;
 
-enum { OK=0, WARNING=1, DISCARD=2, ERROR=3 };
+enum { OK=0, WARNING=1, DISCARD=2, ERROR=3, FATAL=4, PENDING=5 };
+enum { NORMAL_STEP, WARNING_STEP, ERROR_STEP, FATAL_STEP, PENDING_STEP,
+       UNCANCELABLE_STEP, MISSING_TIME, INVALID_TERMINATED, UNAVAILABLE_TIME };
 
 API const char *fmi2GetTypesPlatform(void) { return "default"; }
 API const char *fmi2GetVersion(void) { return "2.0"; }
@@ -34,14 +46,21 @@ static void reset_model(Model *m) {
 }
 
 API void *fmi2Instantiate(const char *name, int kind, const char *guid,
-        const char *resources, const void *callbacks, int visible, int logging) {
-    (void)resources; (void)callbacks; (void)visible; (void)logging;
-    if (!name || kind != 1 || !guid || strcmp(guid, "{phydrax-energy-accumulator}")) return NULL;
-    Model *m = malloc(sizeof(*m));
-    if (m) reset_model(m);
+        const char *resources, const Callbacks *callbacks, int visible, int logging) {
+    (void)resources; (void)visible; (void)logging;
+    if (!name || kind != 1 || !guid || strcmp(guid, "{phydrax-energy-accumulator}") ||
+        !callbacks || !callbacks->allocateMemory || !callbacks->freeMemory) return NULL;
+    Model *m = callbacks->allocateMemory(1, sizeof(*m));
+    if (m) {
+        reset_model(m);
+        m->callbacks = callbacks;
+    }
     return m;
 }
-API void fmi2FreeInstance(void *c) { free(c); }
+API void fmi2FreeInstance(void *c) {
+    Model *m = c;
+    if (m) m->callbacks->freeMemory(m);
+}
 API int fmi2SetDebugLogging(void *c, int enabled, size_t n, const char **categories) {
     (void)enabled; (void)categories;
     /* This specimen has no log categories. */
@@ -69,7 +88,13 @@ API int fmi2Terminate(void *c) {
     Model *m = c; if (!m || m->mode != 2) return ERROR;
     m->mode = 3; return OK;
 }
-API int fmi2Reset(void *c) { if (!c) return ERROR; reset_model(c); return OK; }
+API int fmi2Reset(void *c) {
+    Model *m = c; if (!m) return ERROR;
+    const Callbacks *callbacks = m->callbacks;
+    reset_model(m);
+    m->callbacks = callbacks;
+    return OK;
+}
 
 API int fmi2GetReal(void *c, const unsigned *vr, size_t n, double *values) {
     Model *m = c; if (!m) return ERROR;
@@ -89,7 +114,7 @@ API int fmi2SetReal(void *c, const unsigned *vr, size_t n, const double *values)
     Model *m = c; if (!m || m->mode > 2 || m->terminated) return ERROR;
     for (size_t i=0; i<n; ++i) {
         if (!isfinite(values[i])) return ERROR;
-        if (vr[i]==0) m->u=values[i];
+        if (vr[i]==0 && m->mode>0) m->u=values[i];
         else if (vr[i]==1 && m->mode<2) m->x=values[i];
         else if (vr[i]==2 && m->mode<2) m->gain=values[i];
         else if (vr[i]==3 && m->mode<2) m->event_time=values[i];
@@ -99,12 +124,19 @@ API int fmi2SetReal(void *c, const unsigned *vr, size_t n, const double *values)
 }
 API int fmi2GetInteger(void *c, const unsigned *vr, size_t n, int *values) {
     Model *m = c; if (!m) return ERROR;
-    for (size_t i=0; i<n; ++i) { if (vr[i]!=10) return ERROR; values[i]=m->steps; }
+    for (size_t i=0; i<n; ++i) {
+        if (vr[i]==10) values[i]=m->steps;
+        else if (vr[i]==11) values[i]=m->step_behavior;
+        else return ERROR;
+    }
     return OK;
 }
 API int fmi2SetInteger(void *c, const unsigned *vr, size_t n, const int *values) {
-    Model *m = c; if (!m || m->mode>=2) return ERROR;
-    for (size_t i=0; i<n; ++i) { if (vr[i]!=10 || values[i]<0) return ERROR; m->steps=values[i]; }
+    Model *m = c; if (!m || (m->mode!=1 && m->mode!=2)) return ERROR;
+    for (size_t i=0; i<n; ++i) {
+        if (vr[i]!=11 || values[i]<NORMAL_STEP || values[i]>UNAVAILABLE_TIME) return ERROR;
+        m->step_behavior=values[i];
+    }
     return OK;
 }
 API int fmi2GetBoolean(void *c, const unsigned *vr, size_t n, int *values) {
@@ -142,6 +174,23 @@ API int fmi2DoStep(void *c, double current, double step, int no_prior_state) {
     Model *m = c;
     if (!m || m->mode!=2 || m->terminated || !(step>0) || !isfinite(step) ||
         fabs(current-m->time)>1e-12 || (m->has_stop && current+step>m->stop_time)) return ERROR;
+    switch (m->step_behavior) {
+        case ERROR_STEP:
+        case FATAL_STEP:
+            m->x = 100;
+            m->mode = 4;
+            m->callbacks->logger(m->callbacks->componentEnvironment, "accumulator",
+                ERROR, NULL, "Unsuccessful specimen step with mode %d", m->step_behavior);
+            return m->step_behavior == ERROR_STEP ? ERROR : FATAL;
+        case PENDING_STEP:
+        case UNCANCELABLE_STEP:
+            m->mode = 5;
+            return PENDING;
+        case MISSING_TIME:
+        case INVALID_TERMINATED:
+        case UNAVAILABLE_TIME:
+            return DISCARD;
+    }
     double reached = current+step;
     int event = !m->event_done && m->event_time>current && m->event_time<=reached;
     if (event) reached=m->event_time;
@@ -151,23 +200,32 @@ API int fmi2DoStep(void *c, double current, double step, int no_prior_state) {
     m->time=reached; m->steps++;
     if (event) {
         m->x = -m->x; m->event_done=1; m->terminated=m->stop_at_event;
-        return DISCARD;
+        if (m->terminated || reached < current+step) return DISCARD;
     }
-    return OK;
+    return m->step_behavior == WARNING_STEP ? WARNING : OK;
 }
 API int fmi2CancelStep(void *c) {
-    /* Synchronous FMUs cannot have pending asynchronous work to cancel. */
-    (void)c; return ERROR;
+    Model *m = c;
+    if (!m || m->mode!=5 || m->step_behavior==UNCANCELABLE_STEP) return ERROR;
+    m->mode = 6;
+    return OK;
 }
 API int fmi2GetStatus(void *c, int kind, int *value) {
     Model *m=c; if (!m || kind!=0) return ERROR;
     *value=m->event_done && m->time==m->event_time ? DISCARD : OK; return OK;
 }
 API int fmi2GetRealStatus(void *c, int kind, double *value) {
-    if (!c || kind!=2) return ERROR; *value=((Model*)c)->time; return OK;
+    Model *m = c;
+    if (!m || kind!=2) return ERROR;
+    if (m->step_behavior==UNAVAILABLE_TIME) return DISCARD;
+    if (m->step_behavior!=MISSING_TIME) *value=m->time;
+    return OK;
 }
 API int fmi2GetBooleanStatus(void *c, int kind, int *value) {
-    if (!c || kind!=3) return ERROR; *value=((Model*)c)->terminated; return OK;
+    Model *m = c;
+    if (!m || kind!=3) return ERROR;
+    *value=m->step_behavior==INVALID_TERMINATED ? -1 : m->terminated;
+    return OK;
 }
 API int fmi2GetIntegerStatus(void *c, int kind, int *value) {
     /* FMI2 defines no integer-valued Co-Simulation status kinds. */

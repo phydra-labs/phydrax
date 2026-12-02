@@ -34,8 +34,9 @@ def meshfree_cochain() -> CochainDiscretization:
     # Perturbed 4x4 cloud whose exact nonnegative edge metric is admitted as a
     # native positive one-complex (graph of 16 vertices and 26 edges).
     rng = np.random.default_rng(3)
-    lattice = np.stack(
-        np.meshgrid(np.arange(4.0), np.arange(4.0), indexing="ij"), axis=-1
+    lattice = np.asarray(
+        np.stack(np.meshgrid(np.arange(4.0), np.arange(4.0), indexing="ij"), axis=-1),
+        dtype=np.float64,
     ).reshape(-1, 2)
     points = lattice + 0.08 * rng.uniform(-1.0, 1.0, lattice.shape)
     boundary = np.any((lattice == 0.0) | (lattice == 3.0), axis=1)

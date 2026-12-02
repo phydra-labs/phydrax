@@ -235,7 +235,7 @@ def test_multihead_warp_contracts() -> None:
     zero_conditioned = eqx.tree_at(
         lambda item: item.displacement_condition.weight,
         conditioned,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         jnp.zeros_like(conditioned.displacement_condition.weight),
     )
     values = jr.normal(jr.key(5), (2, 8, 2))

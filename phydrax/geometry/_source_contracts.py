@@ -208,9 +208,16 @@ class AbstractSurfaceSubdivisionBoundarySource(StrictModule, NonTrainableState):
 class AbstractSurfaceChartBoundarySource(StrictModule, NonTrainableState):
     """Abstract contract for a chart-deformed surface boundary query."""
 
-    root: eqx.AbstractVar[
-        MeshingDomainBoundarySource | AbstractSurfaceSubdivisionBoundarySource
-    ]
+    if TYPE_CHECKING:
+
+        @property
+        def root(
+            self,
+        ) -> MeshingDomainBoundarySource | AbstractSurfaceSubdivisionBoundarySource: ...
+    else:
+        root: eqx.AbstractVar[
+            MeshingDomainBoundarySource | AbstractSurfaceSubdivisionBoundarySource
+        ]
     support: eqx.AbstractVar[PreparedSurfaceSourceSupport]
 
     @property
@@ -230,7 +237,12 @@ class AbstractNativePlcSource(StrictModule, NonTrainableState):
 
     source_id: eqx.AbstractVar[str]
     source_revision: eqx.AbstractVar[str]
-    complex: eqx.AbstractVar[AbstractPiecewiseLinearComplex]
+    if TYPE_CHECKING:
+
+        @property
+        def complex(self) -> AbstractPiecewiseLinearComplex: ...
+    else:
+        complex: eqx.AbstractVar[AbstractPiecewiseLinearComplex]
     binding_id: eqx.AbstractVar[str]
 
     @abstractmethod
@@ -249,9 +261,19 @@ class AbstractCellMeshingResult(StrictModule, NonTrainableState):
 
     mesh: eqx.AbstractVar[CellMesh]
     geometry: eqx.AbstractVar[CellGeometrySpec]
-    associations: eqx.AbstractVar[tuple[AbstractGeometryAssociation, ...]]
+    if TYPE_CHECKING:
+
+        @property
+        def associations(self) -> tuple[AbstractGeometryAssociation, ...]: ...
+    else:
+        associations: eqx.AbstractVar[tuple[AbstractGeometryAssociation, ...]]
     surface_source: eqx.AbstractVar[SurfaceSourceCharts | None]
-    certification: eqx.AbstractVar[_CertificationReportView | None]
+    if TYPE_CHECKING:
+
+        @property
+        def certification(self) -> _CertificationReportView | None: ...
+    else:
+        certification: eqx.AbstractVar[_CertificationReportView | None]
 
 
 __all__ = [

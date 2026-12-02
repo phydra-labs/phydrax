@@ -260,11 +260,11 @@ def run_nonlinear(node_count: int, repeats: int, /) -> dict[str, object]:
         "first_solve_seconds": first_seconds,
         "steady_refresh_solve_seconds": refresh_seconds,
         "status": int(first.status),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "iterations": int(nonlinear.diagnostics.iterations),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "linear_iterations": int(nonlinear.diagnostics.linear_iterations),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "linear_plan_id": nonlinear.provenance.linear_plan_id,
         "weighted_setup": plan.nonlinear_uses_setup,
         "residual_norm": float(first.diagnostics.free_residual_norm),

@@ -56,7 +56,7 @@ def _manifold_cases() -> Any:
 
 def test_abstract_riemannian_manifold_refuses_missing_capability() -> None:
     with pytest.raises(TypeError):
-        # ty: ignore[call-non-callable, missing-argument]
+        # ty: ignore[abstract-class-instantiation, missing-argument]
         phx.metrix.AbstractRiemannianManifold()
 
     for symbol in (

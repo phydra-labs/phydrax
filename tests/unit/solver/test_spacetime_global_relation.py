@@ -16,7 +16,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 import pytest
 from jax import Array
 
@@ -987,13 +986,13 @@ def test_global_relation_window_adapter_determinism_and_parameter_transfer() -> 
 
     schedule = CausalTimeSlabSchedule((0.0, 0.2, 0.4))
     plan_a = FunctionalTimeWindowPlan(
-        schedule, adapter_true_a, lambda _: optax.sgd(1e-2), steps=1
+        schedule, adapter_true_a, lambda _: phx.optim.sgd(1e-2), steps=1
     )
     plan_b = FunctionalTimeWindowPlan(
-        schedule, adapter_true_b, lambda _: optax.sgd(1e-2), steps=1
+        schedule, adapter_true_b, lambda _: phx.optim.sgd(1e-2), steps=1
     )
     plan_f = FunctionalTimeWindowPlan(
-        schedule, adapter_false, lambda _: optax.sgd(1e-2), steps=1
+        schedule, adapter_false, lambda _: phx.optim.sgd(1e-2), steps=1
     )
     assert plan_a.plan_id == plan_b.plan_id
     assert plan_a.plan_id != plan_f.plan_id
@@ -1002,7 +1001,7 @@ def test_global_relation_window_adapter_determinism_and_parameter_transfer() -> 
     w0 = adapter_true_a.build_solver(None, 0, schedule.bounds(0), None)
     trained_w0 = w0.solve(
         num_iter=2,
-        optim=optax.sgd(1e-2),
+        optim=phx.optim.sgd(1e-2),
         training=FunctionalTrainingPlan(),
         log_every=0,
     )
@@ -1404,7 +1403,7 @@ def test_spacetime_terminal_field_uses_committed_enforcement_step() -> None:
         functions=per_step_fns, terms=(per_step_term,), enforcement=per_step_prog
     ).solve(
         num_iter=2,
-        optim=optax.sgd(1e-2),
+        optim=phx.optim.sgd(1e-2),
         training=FunctionalTrainingPlan(),
         jit=False,
         log_every=0,
@@ -1426,7 +1425,7 @@ def test_spacetime_seam_metrics_use_window_local_probe() -> None:
     w0 = adapter.build_solver(None, 0, schedule.bounds(0), None)
     trained_w0 = w0.solve(
         num_iter=2,
-        optim=optax.sgd(1e-2),
+        optim=phx.optim.sgd(1e-2),
         training=FunctionalTrainingPlan(),
         log_every=0,
     )
@@ -1717,7 +1716,7 @@ def test_multiwindow_optimizer_transfer_roundtrip_resets_enforcement_steps() -> 
     window_plan = FunctionalTimeWindowPlan(
         schedule,
         roundtripped,
-        lambda _: optax.sgd(1e-2, momentum=0.9),
+        lambda _: phx.optim.sgd(1e-2, momentum=0.9),
         steps=2,
         training=FunctionalTrainingPlan(),
         transfer_optimizer_state=True,

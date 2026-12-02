@@ -31,7 +31,8 @@ def is_pyscf_correlation_available() -> bool:
 def require_pyscf_correlation() -> tuple[Any, Any, Any, Any, Any]:
     if not is_pyscf_correlation_available():
         raise ImportError(
-            "Coupled-cluster execution requires optional dependency 'pyscf'."
+            "Coupled-cluster execution requires optional dependency 'pyscf'; "
+            "install phydrax[chemistry]."
         )
     return (
         importlib.import_module("pyscf.gto"),

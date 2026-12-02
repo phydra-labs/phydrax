@@ -121,13 +121,13 @@ def test_kernel_pca_nystrom_and_random_features_have_key_geometry_and_jit_contra
         batch, key=jax.random.key(3)
     )
     assert jnp.allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         nystrom_a.as_trainable().landmarks,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         nystrom_b.as_trainable().landmarks,
     )
     assert nystrom_a.as_trainable()(x[:2]).shape == (2, 3)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert nystrom_a.as_trainable().as_kernel().matrix(x[:2], x[:2]).shape == (2, 2)
 
     with pytest.raises(ValueError, match="explicit JAX key"):
@@ -139,11 +139,11 @@ def test_kernel_pca_nystrom_and_random_features_have_key_geometry_and_jit_contra
         batch, key=jax.random.key(4)
     )
     rff_model = rff_a.as_trainable()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(rff_model.frequencies, rff_b.as_trainable().frequencies)
     assert jax.jit(rff_model)(x[:2]).shape == (2, 8)
     assert jax.vmap(rff_model)(x[:2]).shape == (2, 8)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert rff_model.as_kernel().matrix(x[:2], x[:2]).shape == (2, 2)
 
 
@@ -177,22 +177,22 @@ def test_ls_svm_svc_svr_and_one_class_expose_smooth_and_hard_contracts() -> None
     for result in (ls_result, svc_result):
         model = result.as_trainable()
         assert model(x[:2]).shape == (2,)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         assert model.predict_proba(x[:2]).shape == (2, 2)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         assert model.predict(x[:2]).dtype == jnp.int32
         assert "predict" in result.derivative_contract.nondifferentiable_outputs
     assert svr_result.as_trainable()(x[:2]).shape == (2,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert one_result.as_trainable().inlier_probability(x[:2]).shape == (2,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert one_result.as_trainable().predict(x[:2]).shape == (2,)
     assert svc_result.diagnostics.iterations == 8
     assert svr_result.diagnostics.iterations == 8
     assert one_result.diagnostics.iterations == 8
 
     svc_input_gradient = jax.grad(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         lambda point: jnp.sum(svc_result.as_trainable().decision_function(point))
     )(x[0])
     svr_target_gradient = jax.grad(
@@ -218,12 +218,12 @@ def test_gp_classification_reuses_exact_and_finite_uq_factor_geometry() -> None:
         MLBatch(x, labels, sample_mask=jnp.array([True, True, False, True, True]))
     )
     exact_model = exact_result.as_trainable()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     exact_posterior = exact_model.posteriors[0]
     assert isinstance(exact_posterior.factor, ExactGaussianProcessFactor)
     assert exact_posterior.factor.factorization.operator.source.size == x.shape[0]
     assert exact_posterior.factor.evidence.successful
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     probability = exact_model.predict_proba(x[:3])
     assert probability.shape == (3, 2)
     assert jnp.allclose(jnp.sum(probability, axis=-1), 1.0, atol=1e-5)
@@ -241,7 +241,7 @@ def test_gp_classification_reuses_exact_and_finite_uq_factor_geometry() -> None:
     finite_result = BernoulliGaussianProcessClassifierRecipe(
         finite_state, iterations=4
     ).fit_batch(MLBatch(x, labels))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     finite_posterior = finite_result.as_trainable().posteriors[0]
     assert isinstance(finite_posterior.factor, FiniteFeatureGaussianProcessFactor)
     assert finite_posterior.factor.correction_cholesky.shape == (3, 3)
@@ -253,6 +253,6 @@ def test_gp_classification_reuses_exact_and_finite_uq_factor_geometry() -> None:
     categorical_probability = categorical.as_trainable()(x[:2])
     assert categorical_probability.shape == (2, 3)
     assert jnp.allclose(jnp.sum(categorical_probability, axis=-1), 1.0, atol=1e-5)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert categorical.as_trainable().predict(x[:2]).dtype == jnp.int32
     assert categorical.derivative_contract.route is DerivativeRoute.UNROLLED

@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any
 
@@ -509,7 +509,7 @@ def test_vmap_and_rematerialization_are_refused(binding: CollectiveBinding) -> N
 @contextmanager
 def _single_partition_observer(
     monkeypatch: pytest.MonkeyPatch, size: int
-) -> Iterator[list[bool]]:
+) -> Generator[list[bool]]:
     observed: list[bool] = []
 
     def exchange(

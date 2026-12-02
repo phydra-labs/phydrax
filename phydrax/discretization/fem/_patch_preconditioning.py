@@ -10,9 +10,9 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
 import phydrax.ein as ein
+from phydrax.typing import PyTree
 
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
@@ -28,6 +28,7 @@ from ...linalg import (
     MaterializationPolicy,
     PreconditionerCostEstimate,
     PreconditionerProperties,
+    PreconditionerRefreshPolicy,
 )
 from ...typing import checked
 from ._generic import FiniteElementDiscretization
@@ -388,7 +389,7 @@ class FiniteElementPatchPreconditionerBuilder(AbstractPreconditionerBuilder):
         return self._builder_id
 
     @property
-    def default_refresh(self) -> str:
+    def default_refresh(self) -> PreconditionerRefreshPolicy:
         return "numeric"
 
     def properties_for(

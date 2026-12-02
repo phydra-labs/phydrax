@@ -398,7 +398,7 @@ def test_conjugate_thermal_has_solid_state_and_conservative_interface_flux() -> 
     )
 
     profile = conjugate_thermal_qualification_profile(plan)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert profile.conjugate_thermal.plan_id == plan.plan_id
     assert (
         LatticeBoltzmannQualificationClaim.CONJUGATE_THERMAL_CONSERVATION

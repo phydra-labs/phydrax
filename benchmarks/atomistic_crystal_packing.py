@@ -237,7 +237,7 @@ def _case(
         )
     )
     compiled, compile_timing = measure_lower_and_compile(
-        lambda: _advance_jit.lower(  # ty: ignore[unresolved-attribute]
+        lambda: _advance_jit.lower(  # ty: ignore[missing-attribute]
             member, admitted, interval
         ),
         lambda lowered: lowered.compile(),

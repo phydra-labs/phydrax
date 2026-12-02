@@ -45,7 +45,8 @@ import numpy as np
 from jax import Array, core as jax_core
 from jax.tree_util import PyTreeDef
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._fingerprint import canonical_fingerprint
 from .._model import register_artifact_value

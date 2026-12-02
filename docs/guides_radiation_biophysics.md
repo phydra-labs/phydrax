@@ -46,13 +46,14 @@ the two trees, and preserves original tree-entry numbers. Install the optional
 extra when this route is needed:
 
 ```bash
-python -m pip install -e '.[radiation-interop]'
+python -m pip install -e '.[root]'
 ```
 
-The extra is `radiation-interop`, with `uproot>=5.7.6,<6`. `uproot` is imported only
-inside the ROOT reader, after source-rights and file-byte admission. Importing the
-application or its interchange facade does not import an optional ROOT provider.
-No Geant4 execution or PyROOT installation is supplied by this extra.
+The extra is `root`, providing `awkward` and `uproot` (`uproot>=5.7.8,<6`).
+`uproot` is imported only inside the ROOT reader, after source-rights and
+file-byte admission. Importing the application or its interchange facade does
+not import an optional ROOT provider. No Geant4 execution or PyROOT installation
+is supplied by this extra.
 
 `import_dnadamage1_columns(physical_columns, chemical_columns, ...)` consumes the
 same pinned profile without loading a ROOT library. It requires explicit

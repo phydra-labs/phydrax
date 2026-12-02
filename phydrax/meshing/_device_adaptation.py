@@ -346,7 +346,7 @@ def _prepared_simplex(adaptation: PreparedMeshAdaptation, /) -> PreparedAdaptive
     mesh = adaptation.source.mesh
     source = _prepared_source(mesh)
     request = _simplex_request(adaptation, source)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     hierarchy = adaptation.request.hierarchy
     start = (
         _labelled_start(source, request, policy.compatibility)
@@ -363,7 +363,7 @@ def _prepared_simplex(adaptation: PreparedMeshAdaptation, /) -> PreparedAdaptive
     )
     forest = _forest(start, source, request)
     vertices = _vertices(start, source, request)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     vertex_capacity, cell_capacity = device.capacities(
         vertices["ids"].size, forest["ids"].size
     )
@@ -982,7 +982,7 @@ class PartitionedAdaptiveSimplex(StrictModule, NonTrainableState):
                 "kind": "partitioned-adaptive-simplex",
                 "prepared": prepared.prepared_id,
                 "layout": layout.signature_id,
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-union-attribute]
                 "distribution": prepared.adaptation.policy.distribution.distribution_id,
             }
         )
@@ -1402,7 +1402,7 @@ def _owner_local_mesh_subset(
         raise ValueError("Owner-local cell selection escapes its current mesh.")
     if not selected_source:
         return None
-    source_rows = np.unique(np.concatenate(used_source_vertices))
+    source_rows = np.unique(np.concatenate(used_source_vertices, dtype=np.int64))
     source_vertex_ids = np.asarray(source.vertex_global_ids, dtype=np.int64)
     source_rows = source_rows[np.argsort(source_vertex_ids[source_rows], kind="stable")]
     source_local = np.full((source_vertex_ids.size,), -1, dtype=np.int64)
@@ -1714,7 +1714,7 @@ def partition_adaptive_simplex(
     owned = tuple(np.flatnonzero(slot_owner == part) for part in range(part_count))
     pieces = tuple(_part_arrays(base, prepared, slots) for slots in owned)
     policy = prepared.adaptation.policy
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     vertex_capacity, cell_capacity = policy.device_policy.capacities(
         max(piece["vertices"].size for piece in pieces),
         max(slots.size for slots in owned),

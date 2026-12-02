@@ -14,6 +14,7 @@ from jax.typing import ArrayLike
 from ..._fingerprint import canonical_fingerprint
 from ..._probability import AbstractProbabilityLaw
 from ..._strict import StrictModule
+from ...domain._measure import MeasureKind
 from ...typing import PRNGKey
 from ._density import ContinuousFlowLaw
 from ._transport import ContinuousTransport
@@ -59,7 +60,7 @@ class ConditionalContinuousFlowLaw(AbstractProbabilityLaw):
         return self.flow_law.batch_shape
 
     @property
-    def density_measure_kind(self) -> str:
+    def density_measure_kind(self) -> MeasureKind:
         return "lebesgue"
 
     def sample(self, key: PRNGKey, sample_shape: tuple[int, ...] = ()) -> Array:
@@ -143,7 +144,7 @@ class PiecewiseContinuousFlowLaw(AbstractProbabilityLaw):
         return self.flow_law.batch_shape
 
     @property
-    def density_measure_kind(self) -> str:
+    def density_measure_kind(self) -> MeasureKind:
         return "lebesgue"
 
     def sample(self, key: PRNGKey, sample_shape: tuple[int, ...] = ()) -> Array:

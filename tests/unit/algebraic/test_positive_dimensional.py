@@ -275,10 +275,10 @@ def test_trace_failure_prevents_complete_decomposition_evidence_claim() -> None:
     assert not result.evidence_complete
     assert "not-exact-irreducibility-or-completeness" in result.claim
     with pytest.raises(AttributeError):
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         _ = result.complete
     with pytest.raises(AttributeError):
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         _ = component.irreducible
 
 

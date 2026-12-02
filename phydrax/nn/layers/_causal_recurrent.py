@@ -13,7 +13,8 @@ import jax.numpy as jnp
 import jax.random as jr
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from ..._strict import StrictModule
 from ...linalg._gaussian_chain import associative_freeze

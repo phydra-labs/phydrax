@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -569,7 +569,7 @@ class SwitchSiteRecord:
 
 
 @contextmanager
-def collect_switches() -> Iterator[list[SwitchSiteRecord]]:
+def collect_switches() -> Generator[list[SwitchSiteRecord], None, None]:
     """Collect audit records for every named switch executed inside this block."""
     records: list[SwitchSiteRecord] = []
     token = _SWITCH_COLLECTOR.set(records)
@@ -580,7 +580,7 @@ def collect_switches() -> Iterator[list[SwitchSiteRecord]]:
 
 
 @contextmanager
-def force_switch_branch(overrides: Mapping[str, bool]) -> Iterator[None]:
+def force_switch_branch(overrides: Mapping[str, bool]) -> Generator[None, None, None]:
     """Force named switches to take a constant boolean branch inside this block."""
     if not isinstance(overrides, Mapping):
         raise TypeError("overrides must be a mapping from switch owner to bool.")
@@ -601,7 +601,7 @@ def force_switch_branch(overrides: Mapping[str, bool]) -> Iterator[None]:
 
 
 @contextmanager
-def poison_domain_guards() -> Iterator[None]:
+def poison_domain_guards() -> Generator[None, None, None]:
     """Replace every ``domain_guard`` fallback with NaN inside this block."""
     token = _POISON_DOMAIN_GUARDS.set(True)
     try:

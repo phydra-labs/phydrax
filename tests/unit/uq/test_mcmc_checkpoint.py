@@ -239,3 +239,17 @@ def test_mcmc_contracts() -> None:
             num_samples=4,
             initial_positions=jnp.zeros((3, 2)),
         )
+
+
+def test_mcmc_refuses_unrepresentable_warmup_step() -> None:
+    with pytest.raises(FloatingPointError, match="warmup produced"):
+        phx.uq.sample_hmc(
+            _problem(),
+            key=jr.key(41),
+            num_chains=2,
+            num_warmup=1,
+            num_samples=4,
+            initial_step_size=1e308,
+            target_acceptance_rate=0.5,
+            num_integration_steps=1,
+        )

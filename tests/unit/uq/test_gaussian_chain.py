@@ -5,10 +5,10 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import opt_einsum as oe
 import pytest
 
 import phydrax as phx
+import phydrax.ein as ein
 from phydrax import config as pxconfig
 
 
@@ -453,10 +453,10 @@ def test_information_chain_contracts() -> None:
     empirical_mean = jnp.mean(draws, axis=0)
     centered = draws - empirical_mean
     empirical_covariance = (
-        oe.contract("sni,snj->nij", centered, centered) / draws.shape[0]
+        ein.contract("sni,snj->nij", centered, centered) / draws.shape[0]
     )
     empirical_cross = (
-        oe.contract("sni,snj->nij", centered[:, :-1], centered[:, 1:]) / draws.shape[0]
+        ein.contract("sni,snj->nij", centered[:, :-1], centered[:, 1:]) / draws.shape[0]
     )
     assert jnp.allclose(empirical_mean, recovered.means, rtol=0.0, atol=2.5e-2)
     assert jnp.allclose(

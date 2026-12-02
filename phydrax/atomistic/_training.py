@@ -25,17 +25,25 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar, final, Literal
+from typing import Any, cast, ClassVar, final, Literal
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optax
 from jax import Array
-from jaxtyping import PyTree
 
 from phydrax.optim._adam import adam
+from phydrax.optim._transformation import (
+    apply_updates,
+    chain,
+    clip_by_global_norm,
+    GradientTransformationExtraArgsLike,
+    GradientTransformationLike,
+    is_extra_args_transformation,
+    require_gradient_transformation,
+)
+from phydrax.typing import PyTree
 
 from .._differentiation import ComponentAuthority
 from .._doc import DOC_KEY0
@@ -1322,12 +1330,10 @@ class _AtomisticUpdateRule(AbstractKernelUpdateRule):
     """Optax transformation with a committed validation-plateau update scale."""
 
     rejection_commit_policy: ClassVar[tuple[str, ...]] = ()
-    optimizer: optax.GradientTransformation = eqx.field(static=True)
+    optimizer: GradientTransformationLike = eqx.field(static=True)
     rule_id: str = eqx.field(static=True)
 
-    def __init__(
-        self, optimizer: optax.GradientTransformation, /, *, rule_id: str
-    ) -> None:
+    def __init__(self, optimizer: GradientTransformationLike, /, *, rule_id: str) -> None:
         self.optimizer = optimizer
         self.rule_id = rule_id
 
@@ -1357,8 +1363,9 @@ class _AtomisticUpdateRule(AbstractKernelUpdateRule):
         /,
     ) -> tuple[PyTree[Any], AtomisticOptimizerState, AtomisticOptimizerState, Array]:
         del context
-        if isinstance(self.optimizer, optax.GradientTransformationExtraArgs):
-            updates, inner = self.optimizer.update(
+        if is_extra_args_transformation(self.optimizer):
+            extra_optimizer = cast(GradientTransformationExtraArgsLike, self.optimizer)
+            updates, inner = extra_optimizer.update(
                 gradients, rule_state.inner, parameters, value=value, grad=gradients
             )
         else:
@@ -1368,7 +1375,7 @@ class _AtomisticUpdateRule(AbstractKernelUpdateRule):
         scaled = jax.tree.map(
             lambda update: update * rule_state.update_scale.astype(update.dtype), updates
         )
-        candidate = optax.apply_updates(parameters, scaled)
+        candidate = apply_updates(parameters, scaled)
         return (
             candidate,
             dataclasses.replace(rule_state, inner=inner),
@@ -1432,7 +1439,7 @@ class AtomisticTrainingPolicy(StrictModule, NonTrainableState):
 
     maximum_steps: int = eqx.field(static=True)
     learning_rate: float = eqx.field(static=True)
-    optimizer: optax.GradientTransformation | None = eqx.field(static=True)
+    optimizer: GradientTransformationLike | None = eqx.field(static=True)
     optimizer_id: str = eqx.field(static=True)
     clip_global_norm: float | None = eqx.field(static=True)
     adaptation: AtomisticParameterSelection | AtomisticIrrepLowRankAdaptation | None
@@ -1454,7 +1461,7 @@ class AtomisticTrainingPolicy(StrictModule, NonTrainableState):
         *,
         maximum_steps: int,
         learning_rate: float = 1e-3,
-        optimizer: optax.GradientTransformation | None = None,
+        optimizer: GradientTransformationLike | None = None,
         optimizer_id: str | None = None,
         clip_global_norm: float | None = None,
         adaptation: AtomisticParameterSelection
@@ -1478,8 +1485,7 @@ class AtomisticTrainingPolicy(StrictModule, NonTrainableState):
                 raise ValueError("optimizer_id names a custom optimizer only.")
             resolved_id = f"phydrax.optim.adam:{rate!r}"
         else:
-            if not isinstance(optimizer, optax.GradientTransformation):
-                raise TypeError("optimizer must be an Optax GradientTransformation.")
+            require_gradient_transformation(optimizer, name="optimizer")
             if not optimizer_id:
                 raise ValueError("Custom optimizers require a stable optimizer_id.")
             resolved_id = _name(optimizer_id, "optimizer_id")
@@ -1554,11 +1560,13 @@ class AtomisticTrainingPolicy(StrictModule, NonTrainableState):
         self.continuation_id = canonical_fingerprint(continuation)
         self.policy_id = canonical_fingerprint({**continuation, "maximum_steps": steps})
 
-    def transformation(self) -> optax.GradientTransformation:
-        base = adam(self.learning_rate) if self.optimizer is None else self.optimizer
+    def transformation(self) -> GradientTransformationLike:
+        base: GradientTransformationLike = (
+            adam(self.learning_rate) if self.optimizer is None else self.optimizer
+        )
         if self.clip_global_norm is None:
             return base
-        return optax.chain(optax.clip_by_global_norm(self.clip_global_norm), base)
+        return chain(clip_by_global_norm(self.clip_global_norm), base)
 
     def selection_weight(self, objective: AbstractAtomisticObjective, /) -> float:
         for name, value in self.selection_weights:

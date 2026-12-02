@@ -187,8 +187,10 @@ def verify_installed_distribution(
             installed = package / relative
             identity = _artifact(installed)
             with archive.open(member) as stream:
-                # ty: ignore[invalid-argument-type]
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                hasher = hashlib.sha256()
+                while chunk := stream.read(262_144):
+                    hasher.update(chunk)
+                digest = hasher.hexdigest()
             if identity["sha256"] != digest:
                 raise ValueError(f"Executed package differs from wheel: {relative}")
             members.append(
@@ -250,8 +252,6 @@ def build_distribution(root: Path, output: Path, /, *, uv: str = "uv") -> Path:
             "--no-dev",
             "--no-editable",
             "--no-emit-project",
-            "--extra",
-            "commercial",
         ],
         root,
     )

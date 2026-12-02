@@ -374,6 +374,7 @@ def solve_homogeneous_conic(
     barrier: ConeBarrierOracle,
     /,
     *,
+    input_finite: Array,
     maximum_steps: int,
     tolerance: float,
     policy: ConvexSolvePolicy | None = None,
@@ -477,7 +478,7 @@ def solve_homogeneous_conic(
             jnp.ones((2,), dtype=program.linear.dtype),
         )
     )
-    active = jnp.asarray(True)
+    active = input_finite
     iterations = jnp.asarray(0, dtype=jnp.int32)
     last_linear_status = jnp.asarray(int(LinearSolveStatus.SUCCESS), dtype=jnp.int32)
     direction_failed = jnp.asarray(False)

@@ -12,7 +12,8 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 from jax import Array
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._strict import StrictModule
 from .._tree_math import tree_allfinite
@@ -760,7 +761,7 @@ class MonotonicityProvider(AbstractCoefficientPropertyProvider):
         self.direction = direction
 
     @property
-    def provider_id(self) -> str:
+    def provider_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return f"coefficient-monotonicity/{self.direction}/{self.operator.operator_id}"
 
     def margin(self, fields: PyTree[Any], /) -> PyTree[Array]:
@@ -785,7 +786,7 @@ class ConvexityProvider(AbstractCoefficientPropertyProvider):
         self.curvature = curvature
 
     @property
-    def provider_id(self) -> str:
+    def provider_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return f"coefficient-convexity/{self.curvature}/{self.operator.operator_id}"
 
     def margin(self, fields: PyTree[Any], /) -> PyTree[Array]:
@@ -808,7 +809,7 @@ class PositivityProvider(AbstractCoefficientPropertyProvider):
         self.strict = bool(strict)
 
     @property
-    def provider_id(self) -> str:
+    def provider_id(self) -> str:  # ty: ignore[incompatible-property-override]
         topology = "strict" if self.strict else "closed"
         return f"coefficient-positivity/{topology}/{self.operator.operator_id}"
 
@@ -834,7 +835,7 @@ class NormalizationProvider(AbstractCoefficientPropertyProvider):
         self.target = target_
 
     @property
-    def provider_id(self) -> str:
+    def provider_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return f"coefficient-normalization/{self.operator.operator_id}"
 
     def residual(self, fields: PyTree[Any], /) -> PyTree[Array]:

@@ -108,7 +108,7 @@ def test_exact_neighbors_select_unmasked_geometry_preserve_target_axes_and_freez
         result, DerivativeSurface.INPUT, DerivativeSurface.MODEL_PARAMETER
     ) == (GradientLevel.NONE, GradientLevel.ALMOST_EVERYWHERE)
     regularity = result.derivative_contract.regularity
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert (regularity.continuity, regularity.degree_bound) == (-1, 0)
     assert model.model_execution_contract().regularity == regularity
     _assert_finite(jax.grad(lambda point: jnp.sum(model(point)))(jnp.array([1.7])))
@@ -132,16 +132,16 @@ def test_exact_classifier_weights_labels_and_weight_policy_are_observable() -> N
     )
     model = result.as_trainable()
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(model.support_weight, sample_weight * measure_weight)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.array_equal(model.support_mask, jnp.array([True, True, False]))
     assert jnp.allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         model.predict_proba(jnp.array([[1.0]])),
         jnp.array([[4.0 / 7.0, 3.0 / 7.0]]),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.predict(jnp.array([[1.0]]))[0] == 0
 
     with pytest.raises(ValueError, match="integer label"):
@@ -429,7 +429,7 @@ def test_hard_neighbor_failures_and_case_query_geometry_are_explicit() -> None:
     with pytest.raises(ValueError, match="begin with fitted case shape"):
         case_model(features[:3])
     with pytest.raises(ValueError, match="unbatched fitted case"):
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         case_model.predict_chunked(cases[:, :2], chunk_size=1)
 
 

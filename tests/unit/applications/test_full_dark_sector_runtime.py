@@ -684,7 +684,6 @@ def test_packet_radiation_runtime_binds_to_the_shared_quantum_frame() -> None:
     owners = _packet_runtime_owners()
     radiation = owners[-1]
 
-    # ty: ignore[too-many-positional-arguments]
     plan = FullDarkSectorRuntimePlan(*owners, _matrix_revision())
 
     assert plan.radiation is radiation

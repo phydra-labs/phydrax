@@ -129,7 +129,7 @@ class FieldIdentified(AbstractIdentified):
 
 class PropertyIdentified(AbstractIdentified):
     @property
-    def identifier(self) -> str:
+    def identifier(self) -> str:  # ty: ignore[incompatible-property-override]
         return "property"
 
 

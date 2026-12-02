@@ -11,9 +11,9 @@ from typing import TYPE_CHECKING
 import equinox as eqx
 import jax.numpy as jnp
 from jax import Array
-from jaxtyping import PyTree
 
 import phydrax.ein as ein
+from phydrax.typing import PyTree
 
 from .._measure_weights import normalized_weights
 from .._strict import StrictModule

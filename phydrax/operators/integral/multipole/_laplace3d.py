@@ -1561,11 +1561,11 @@ class AbstractPreparedLaplaceMultipole3D(StrictModule, NonTrainableState):
     ) -> tuple[Array, Array]:
         """P2M into the frozen reference leaves, then M2M up the adaptive octree."""
         topology = self.topology
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         node_count = topology.node_count
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         leaves = topology.point_leaves
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         relative = sources - topology.node_centers[leaves]
         if normals is None:
             basis = jnp.moveaxis(self._p2m_basis(relative), -1, 0)
@@ -1599,7 +1599,7 @@ class AbstractPreparedLaplaceMultipole3D(StrictModule, NonTrainableState):
                 child_mass,
             )
 
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         moments, charge_mass = topology.upward_pass((moments, charge_mass), translate)
         return moments.reshape(
             (node_count,) + self.layout.coefficient_shape + payload_shape
@@ -1619,12 +1619,12 @@ class AbstractPreparedLaplaceMultipole3D(StrictModule, NonTrainableState):
         """
         topology = self.topology
         moments, charge_mass = self._source_moments(sources, strengths, active, normals)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         centers = topology.node_centers
         # Masked route slots are evaluated one unit away from their expansion
         # center so that every basis stays finite under differentiation.
         offset = jnp.asarray((1.0, 0.0, 0.0), dtype=centers.dtype)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         far = topology.v_list.routes
         source_center = centers[far.source_indices]
         target_center = jnp.where(
@@ -1636,9 +1636,9 @@ class AbstractPreparedLaplaceMultipole3D(StrictModule, NonTrainableState):
         translated = jnp.where(
             far.valid.reshape((-1,) + (1,) * (translated.ndim - 1)), translated, 0.0
         )
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         leaf_routes = topology.x_list.routes
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         points, point_valid = topology.leaf_points(leaf_routes.source_indices)
         point_valid = point_valid & leaf_routes.valid[:, None] & active[points]
         local_center = centers[leaf_routes.target_indices]
@@ -1659,18 +1659,18 @@ class AbstractPreparedLaplaceMultipole3D(StrictModule, NonTrainableState):
                 )
             )(positions, point_strengths, local_center, normals[points])
         locals_ = (
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             topology.v_list.execution.reduce(translated, accumulation="deterministic")[0]
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             + topology.x_list.execution.reduce(expanded, accumulation="deterministic")[0]
         )
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         locals_ = topology.downward_pass(locals_, jax.vmap(self.l2l))
         return moments, charge_mass, locals_
 
     def _octree_truncation(self, charge_mass: Array) -> MultipoleTruncationEvidence3D:
         """Geometric tail evidence of every V (M2L), W (M2P), and X (P2L) route."""
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         sources, radii, distances, valid = self.topology.far_route_geometry()
         tiny = jnp.finfo(radii.dtype).tiny
         distance = jnp.maximum(distances, tiny)
@@ -1702,13 +1702,13 @@ class AbstractPreparedLaplaceMultipole3D(StrictModule, NonTrainableState):
     ) -> tuple[Array, Array, Array, Array]:
         """Evaluate W-list multipoles and U-list direct pairs at every target."""
         topology = self.topology
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         centers = topology.node_centers
         offset = jnp.asarray((1.0, 0.0, 0.0), dtype=centers.dtype)
 
         def one_target(item: Any) -> Any:
             target, leaf, identity = item
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             nodes, valid = topology.w_list.rows(leaf)
             node_centers = jnp.where(valid[:, None], centers[nodes], target + offset)
             multipole_values = jax.vmap(
@@ -1722,9 +1722,9 @@ class AbstractPreparedLaplaceMultipole3D(StrictModule, NonTrainableState):
                 ),
                 axis=0,
             )
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             leaves, leaf_valid = topology.u_list.rows(leaf)
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             points, point_valid = topology.leaf_points(leaves)
             points = points.reshape((-1,))
             pair_valid = (
@@ -1781,11 +1781,11 @@ class AbstractPreparedLaplaceMultipole3D(StrictModule, NonTrainableState):
                 active,
                 normals,
             )
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             target_leaf = jnp.maximum(self.target_plane.logical_point_leaf_slots, 0)
             coefficients = jax.vmap(self.l2l)(
                 leaf_coefficients,
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-union-attribute]
                 self.target_plane.node_centers[target_leaf],
                 expansion_centers,
             )
@@ -1808,10 +1808,10 @@ class AbstractPreparedLaplaceMultipole3D(StrictModule, NonTrainableState):
             sources, strengths, active, normals
         )
         truncation = self._octree_truncation(charge_mass)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         centers = topology.node_centers
         offset = jnp.asarray((1.0, 0.0, 0.0), dtype=centers.dtype)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         target_leaves = jnp.maximum(topology.locate(expansion_centers), 0)
         inherited = jax.vmap(self.l2l)(
             locals_[target_leaves], centers[target_leaves], expansion_centers
@@ -1819,7 +1819,7 @@ class AbstractPreparedLaplaceMultipole3D(StrictModule, NonTrainableState):
 
         def converted_locals(item: Any) -> Any:
             center, leaf = item
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             nodes, valid = topology.w_list.rows(leaf)
             source_centers = centers[nodes]
             local_centers = jnp.where(valid[:, None], center, source_centers + offset)
@@ -1840,17 +1840,17 @@ class AbstractPreparedLaplaceMultipole3D(StrictModule, NonTrainableState):
         capacity = self._capacity_evidence()
         finite = jnp.all(jnp.isfinite(coefficients))
         successful = capacity.successful & truncation.well_separated & finite & ~stale
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         translations = jnp.asarray(topology.node_count - 1, dtype=jnp.int32)
         return MultipoleFarLocal3D(
             coefficients=coefficients,
             truncation=truncation,
             capacity=capacity,
             m2m_count=translations,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             m2l_count=jnp.sum(topology.v_list.routes.valid, dtype=jnp.int32)
             + jnp.sum(conversions, dtype=jnp.int32),
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             p2l_count=jnp.sum(topology.x_list.routes.valid, dtype=jnp.int32),
             l2l_count=translations + self.plan.target_capacity,
             successful=successful,
@@ -1900,11 +1900,11 @@ class AbstractPreparedLaplaceMultipole3D(StrictModule, NonTrainableState):
             sources, strengths, active, normals
         )
         truncation = self._octree_truncation(charge_mass)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         target_leaves = jnp.maximum(topology.locate(targets), 0)
         local_values = jax.vmap(self.l2p)(
             locals_[target_leaves],
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             topology.node_centers[target_leaves],
             targets,
         )
@@ -1925,7 +1925,7 @@ class AbstractPreparedLaplaceMultipole3D(StrictModule, NonTrainableState):
         capacity = self._capacity_evidence()
         finite = jnp.all(jnp.isfinite(values))
         successful = capacity.successful & truncation.well_separated & finite & ~stale
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         translations = jnp.asarray(topology.node_count - 1, dtype=jnp.int32)
         return LaplaceMultipoleEvaluation3D(
             values=values,
@@ -1939,9 +1939,9 @@ class AbstractPreparedLaplaceMultipole3D(StrictModule, NonTrainableState):
             successful=successful,
             p2m_count=jnp.sum(active, dtype=jnp.int32),
             m2m_count=translations,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             m2l_count=jnp.sum(topology.v_list.routes.valid, dtype=jnp.int32),
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             p2l_count=jnp.sum(topology.x_list.routes.valid, dtype=jnp.int32),
             l2l_count=translations,
             l2p_count=jnp.asarray(self.plan.target_capacity, dtype=jnp.int32),

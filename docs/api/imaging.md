@@ -26,7 +26,7 @@
         - RegistrationEvidence
         - RegistrationCheckpoint
         - DiffusionTensorImage
-        - NibabelImageProvider
+        - NiftiImageProvider
         - ConservativeVoxelCellTransfer
         - ImageToP1ProjectionPlan
         - LabelImageTransferPlan

@@ -305,11 +305,11 @@ def test_unsupported_features_are_reported_before_vendor_mutation(
                 _even_asphere_plan(), session, length_unit_in_meters=1.0e-3
             )
     assert error.value.status is AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert error.value.features == ("surfaces[0].surface_kind=even-asphere",)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert error.value.report.valid is False
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert tuple(loss.path for loss in error.value.report.losses) == (
         "surfaces[0].surface_kind",
     )

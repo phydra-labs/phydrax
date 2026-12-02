@@ -18,6 +18,7 @@ from jax.sharding import Mesh, PartitionSpec
 from phydrax.backends.distributed import (
     JAX_NATIVE_DISTRIBUTION,
     JaxCollectiveProvider,
+    mpi4jax_availability,
     MPI4JAX_CAPABILITIES,
     Mpi4JaxCollectiveProvider,
 )
@@ -30,13 +31,35 @@ def _lanes[**P](function: Callable[P, jax.Array], owners: int) -> Callable[P, ja
     return jax.vmap(function, axis_name=AXIS, axis_size=owners)
 
 
-def test_reduce_scatter_is_declared_only_where_implemented() -> None:
+def test_declared_collectives_match_implemented_provider_methods() -> None:
     assert "reduce_scatter" in JAX_NATIVE_DISTRIBUTION.collectives
     assert JaxCollectiveProvider.capabilities is JAX_NATIVE_DISTRIBUTION
-    # mpi4jax exposes no reduce-scatter primitive: the rank-local MPI route
-    # declares no such capability and offers no emulation.
-    assert "reduce_scatter" not in MPI4JAX_CAPABILITIES.distribution.collectives
-    assert not hasattr(Mpi4JaxCollectiveProvider, "reduce_scatter")
+    for name in JAX_NATIVE_DISTRIBUTION.collectives:
+        assert callable(getattr(JaxCollectiveProvider, name, None))
+
+    expected_mpi = ("sum", "mean", "maximum", "minimum", "sendrecv")
+    assert MPI4JAX_CAPABILITIES.distribution.collectives == expected_mpi
+    assert MPI4JAX_CAPABILITIES.problem_kinds == tuple(
+        f"collective.{name}" for name in expected_mpi
+    )
+    for name in expected_mpi:
+        assert callable(getattr(Mpi4JaxCollectiveProvider, name, None))
+    for unimplemented in (
+        "allgather",
+        "alltoall",
+        "broadcast",
+        "gather",
+        "scatter",
+        "reduce_scatter",
+    ):
+        assert unimplemented not in MPI4JAX_CAPABILITIES.distribution.collectives
+        assert not hasattr(Mpi4JaxCollectiveProvider, unimplemented)
+
+
+def test_mpi4jax_availability_instructs_site_matched_mpi_without_deleted_extra() -> None:
+    availability = mpi4jax_availability()
+    assert "phydrax[mpi]" not in availability.requirement
+    assert "site MPI runtime" in availability.requirement
 
 
 @pytest.mark.parametrize("owners", [1, 2, 3, 5])

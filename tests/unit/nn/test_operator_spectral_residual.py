@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, Literal
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -11,8 +11,8 @@ class _ScaledSourceOperator(phx.nn.operator.AbstractOperatorModel):
     operator_architecture = "FNO"
 
     scale: jnp.ndarray
-    in_size: str = eqx.field(static=True)
-    out_size: str = eqx.field(static=True)
+    in_size: Literal["scalar"] = eqx.field(static=True)
+    out_size: Literal["scalar"] = eqx.field(static=True)
 
     def __init__(self, scale: Any = 0.0) -> None:
         self.scale = jnp.asarray(scale)

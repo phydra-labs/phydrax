@@ -292,9 +292,9 @@ def test_triangle_mesh_exposes_one_canonical_oriented_support() -> None:
 
     support = mesh.discrete_support()
     topology = support.topology
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     boundary = topology.incidences[0].scipy_boundary()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     face_boundary = topology.incidences[1].scipy_boundary()
 
     assert isinstance(topology, phx.discretization.CellComplexTopology)

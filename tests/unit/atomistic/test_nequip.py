@@ -95,7 +95,7 @@ def test_conservative_force_matches_energy_finite_difference() -> None:
 def test_atom_and_species_permutation_preserves_energy_and_permutes_force() -> None:
     model = _model()
     structure = _structure()
-    permutation = np.asarray([2, 0, 1])
+    permutation = np.asarray([2, 0, 1], dtype=np.intp)
     permuted = AtomicStructure(
         np.asarray(structure.atomic_numbers)[permutation],
         np.asarray(structure.positions)[permutation],

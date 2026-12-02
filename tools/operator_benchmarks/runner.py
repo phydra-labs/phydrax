@@ -829,7 +829,7 @@ def evaluate_operator(
         return _predict_evaluation(current_model, evaluation)
 
     compiled_predict, compilation = measure_lower_and_compile(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         lambda: predict.lower(model),
         lambda lowered: lowered.compile(),
     )

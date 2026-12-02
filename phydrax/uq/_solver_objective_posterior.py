@@ -11,7 +11,8 @@ from typing import Any
 import jax.numpy as jnp
 from jax import Array
 from jax.flatten_util import ravel_pytree
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._admissibility import refuse_derivative_dependencies
 from .._trainable import combine_parameters, partition_parameters

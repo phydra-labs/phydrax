@@ -67,6 +67,7 @@ from .._views import (
     FieldQueryEvidence,
     FieldQueryStatus,
     FieldSideBinding,
+    FieldSupportCoverage,
     FieldTracePolicy,
     FieldTraceSide,
     InterpolationTransposeEvidence,
@@ -532,7 +533,7 @@ class FiniteElementFieldReconstructionKernel(
         return self.locator.cell_map.cell_count
 
     @property
-    def support_coverage(self) -> str:
+    def support_coverage(self) -> FieldSupportCoverage:
         return "complete"
 
     def locate(

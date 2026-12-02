@@ -485,9 +485,9 @@ def test_linear_homotopy_preserves_and_validates_declared_spaces() -> None:
     homotopy = ct.linear_homotopy(start, target)
     state_space, residual_space = homotopy.continuation_problem.declared_spaces()
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert state_space.space_id == space.space_id
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert residual_space.space_id == space.space_id
 
     incompatible = nl.NonlinearSystemProblem(

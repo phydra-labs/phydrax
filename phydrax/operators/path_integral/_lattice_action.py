@@ -5,13 +5,14 @@
 from __future__ import annotations
 
 from abc import abstractmethod
-from typing import Any, Literal, TypeAlias
+from typing import Any, Literal, TYPE_CHECKING, TypeAlias
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 from jax import Array
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from ..._sampling import FullMarkovTarget, IncrementalMarkovTarget
 from ..._strict import StrictModule
@@ -71,7 +72,12 @@ class AbstractLatticeEuclideanAction(StrictModule):
     field_space_id: eqx.AbstractVar[str]
     configuration_shape: eqx.AbstractVar[tuple[int, ...]]
     local_coordinate_shape: eqx.AbstractVar[tuple[int, ...]]
-    geometry: eqx.AbstractVar[AbstractStateGeometry]
+    if TYPE_CHECKING:
+
+        @property
+        def geometry(self) -> AbstractStateGeometry: ...
+    else:
+        geometry: eqx.AbstractVar[AbstractStateGeometry]
     evidence: eqx.AbstractVar[LatticeActionEvidence]
     action_id: eqx.AbstractVar[str]
 

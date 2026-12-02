@@ -21,5 +21,5 @@ def test_case_bound_covariance_rejects_a_case_axis_omitted_as_feature_axis() -> 
     with pytest.raises(ValueError, match="case"):
         model(jnp.array([0.0, 0.0]))
     with pytest.raises(ValueError, match="case"):
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         model.whiten(jnp.array([0.0, 0.0]))

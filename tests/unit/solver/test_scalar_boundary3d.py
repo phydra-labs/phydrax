@@ -108,7 +108,7 @@ def test_outgoing_helmholtz_cfie_and_raw_resonance_metadata_execute() -> None:
     # ty: ignore[invalid-argument-type]
     assert jnp.allclose(result.boundary_dirichlet, data, rtol=3.0e-4, atol=3.0e-4)
     assert result.potential is not None
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.potential.eta == 0.7
 
 

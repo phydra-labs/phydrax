@@ -1123,7 +1123,7 @@ def _refreshed_call(
 
 def _efs_values(prepared: PreparedCase, output: Any, /) -> dict[str, Any]:
     if prepared.program is None:
-        values = {key: np.asarray(value) for key, value in output.items()}
+        values: dict[str, Any] = {key: np.asarray(value) for key, value in output.items()}
         values["evidence"] = ()
         values["neighborhood_successful"] = None
         values["successful"] = bool(values["successful"])

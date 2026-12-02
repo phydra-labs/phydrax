@@ -672,7 +672,6 @@ def test_weighted_groups_and_chirality_admission() -> None:
 
 
 def test_store_records_keep_asu_and_expansion_provenance(tmp_path: Path) -> None:
-    pytest.importorskip("zarr")
     from phydrax.atomistic._generation import AtomisticStructureStoreGenerationSink
     from phydrax.atomistic._structure_store import (
         AtomisticStoreLayout,

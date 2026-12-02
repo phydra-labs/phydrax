@@ -11,7 +11,6 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
-import trimesh
 
 from phydrax.geometry import MeshRegion
 from phydrax.operators.integral.layer_potential._free_surface_green3d import (
@@ -27,6 +26,7 @@ from phydrax.operators.integral.layer_potential._galerkin3d import (
 from phydrax.solver._potential_flow_hydrodynamics import (
     solve_potential_flow_hydrodynamics_3d,
 )
+from tools._mesh_primitives import icosphere_mesh
 
 
 def _policy(face_count: int, *, smoke: bool) -> Any:
@@ -58,14 +58,17 @@ def _policy(face_count: int, *, smoke: bool) -> Any:
 
 
 def _case(*, depth: float | None, smoke: bool) -> Any:
-    mesh = trimesh.creation.icosphere(subdivisions=0 if smoke else 1, radius=0.5)
-    mesh.apply_translation((0.0, 0.0, -2.0))
+    vertices, faces = icosphere_mesh(
+        0 if smoke else 1,
+        radius=0.5,
+        translation=(0.0, 0.0, -2.0),
+    )
     region = MeshRegion(
-        np.asarray(mesh.vertices),
-        np.asarray(mesh.faces, dtype=np.int32),
+        jnp.asarray(vertices, dtype=jnp.float64),
+        jnp.asarray(faces, dtype=jnp.int32),
         feature_id="potential-flow-benchmark-sphere",
     )
-    face_count = mesh.faces.shape[0]
+    face_count = faces.shape[0]
     started = time.perf_counter()
     prepared = prepare_free_surface_hydrodynamics_3d(
         region,

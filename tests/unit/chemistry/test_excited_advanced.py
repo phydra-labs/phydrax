@@ -64,7 +64,7 @@ def test_rpa_representation_and_analytic_tda_couplings_close_exact_small_models(
 
     assert bool(rpa.successful)
     np.testing.assert_allclose(rpa.excitation_energies, np.sqrt(0.96), atol=2.0e-12)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(rpa.representation.symplectic_norms, 1.0, atol=2.0e-12)
     np.testing.assert_allclose(weighted[0, 1, 0], 0.2, atol=1.0e-14)
     np.testing.assert_allclose(couplings[0, 1, 0], 0.2, atol=1.0e-14)

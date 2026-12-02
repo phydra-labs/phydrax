@@ -463,8 +463,8 @@ class TreeEnsemble(AbstractFittedModel):
     node_gain: Array = fixed_field()
     node_cover: Array = fixed_field()
     base_score: Array
-    feature_schema: FeatureSchema = eqx.field(static=True)
-    target_schema: TargetSchema = eqx.field(static=True)
+    feature_schema: FeatureSchema = eqx.field(static=True)  # ty: ignore[incompatible-mutable-override]
+    target_schema: TargetSchema = eqx.field(static=True)  # ty: ignore[incompatible-mutable-override]
     objective_transform: ObjectiveTransform = eqx.field(static=True)
     aggregation: EnsembleAggregation = eqx.field(static=True)
     case_shape: tuple[int, ...] = eqx.field(static=True)
@@ -474,7 +474,7 @@ class TreeEnsemble(AbstractFittedModel):
     max_steps: int = eqx.field(static=True)
     capacity_exhausted: Array
 
-    _input_binding: ModelBinding = eqx.field(static=True)  # ty: ignore[invalid-attribute-override]
+    _input_binding: ModelBinding = eqx.field(static=True)  # ty: ignore[incompatible-attribute-override]
 
     def output_ports(self) -> tuple[ValuePort, ...]:
         return self.target_output_ports()

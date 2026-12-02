@@ -512,17 +512,21 @@ def test_distributed_run_matches_single_device_run(
             dimension, lengths, steps = 3, tuple(0.125 * n for n in counts), 6
     # Local-guarded PSATD keeps Gauss's law only to its stencil truncation; the
     # cochain Coulomb initialization is an iterative solve to ~1e-8.
-    tolerance = (
-        {"constraint_tolerance": 1e-2}
-        if route.endswith("guarded")
-        else {"constraint_tolerance": 1e-6}
-        if route == "cochain"
-        else {}
+    constraint_tolerance = (
+        1e-2 if route.endswith("guarded") else 1e-6 if route == "cochain" else 1.0e-8
     )
     reference = phx.solver.ElectromagneticPICPlan(
-        reference_base, species=species, **tolerance
+        reference_base,
+        species=species,
+        constraint_tolerance=constraint_tolerance,
     )
-    run = _distributed(base, species, mesh, **tolerance, **options)
+    run = _distributed(
+        base,
+        species,
+        mesh,
+        constraint_tolerance=constraint_tolerance,
+        **options,
+    )
     assert run.solver.solver_id != base.solver_id
     assert run.pic.plan_id != reference.plan_id
     evidence = run.evidence
@@ -1363,8 +1367,8 @@ def test_eight_owner_spectral_restart_continues_bitwise(
     base, species = _spectral_base(
         capacity, mesh, decomposition, subdomains=subdomains, counts=counts
     )
-    tolerance = {"constraint_tolerance": 1e-2} if decomposition == "local-guarded" else {}
-    run = _distributed(base, species, mesh, **tolerance)
+    constraint_tolerance = 1e-2 if decomposition == "local-guarded" else 1.0e-8
+    run = _distributed(base, species, mesh, constraint_tolerance=constraint_tolerance)
     dt = 0.4 * float(base.stable_step)
     state = _initial(run, capacity, 3, tuple(0.125 * n for n in counts), dt)
     advance = eqx.filter_jit(lambda value: run.step_detailed(value, dt))

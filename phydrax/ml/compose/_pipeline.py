@@ -9,6 +9,8 @@ from typing import Any, Literal
 
 import equinox as eqx
 
+from phydrax._model._array import ModelInputSize
+
 from ..._differentiation import (
     DerivativeContract,
 )
@@ -39,12 +41,12 @@ class FittedPipeline(AbstractFittedModel):
     provenance: CompositionProvenance
     stage_input_schemas: tuple[FeatureSchema, ...]
     stage_output_schemas: tuple[FeatureSchema, ...]
-    feature_schema: FeatureSchema
+    feature_schema: FeatureSchema  # ty: ignore[incompatible-mutable-override]
     final_feature_schema: FeatureSchema
     derivative_contract: DerivativeContract
-    in_size: int | tuple[int, ...] | Literal["scalar"] = eqx.field(static=True)
+    in_size: ModelInputSize = eqx.field(static=True)
     out_size: int | tuple[int, ...] | Literal["scalar"] = eqx.field(static=True)
-    _input_binding: ModelBinding = eqx.field(static=True)  # ty: ignore[invalid-attribute-override]
+    _input_binding: ModelBinding = eqx.field(static=True)  # ty: ignore[incompatible-attribute-override]
 
     def output_ports(self) -> tuple[ValuePort, ...]:
         final = self.steps[-1][1]

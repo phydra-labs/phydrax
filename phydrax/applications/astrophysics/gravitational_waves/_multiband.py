@@ -10,9 +10,9 @@ from typing import Any
 
 import jax.numpy as jnp
 import numpy as np
-from jaxtyping import PyTree
 
 from phydrax.ein import contract
+from phydrax.typing import PyTree
 
 from ...._fingerprint import canonical_fingerprint
 from ._approximation import (

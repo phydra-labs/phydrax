@@ -39,7 +39,7 @@ def test_darcy_compiles_as_one_product_space_problem() -> None:
     residual = compiled.residual(compiled.state_space.zeros())
 
     assert type(compiled) is phx.equations.CompiledFiniteElementProblem
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert compiled.state_space.names == ("q", "p")
     assert tuple(value.shape for value in residual) == ((8,), (4,))
     assert not hasattr(compiled, "subproblems")

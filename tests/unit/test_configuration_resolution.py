@@ -416,17 +416,34 @@ def test_union_requires_distinct_direct_nominal_kinds(alternative: str) -> None:
         __config_kind__: ClassVar[str] = Solver.__config_kind__
         count: int = 1
 
-    selected = {"missing": Missing, "inherited": Inherited, "duplicate": Duplicate}[
-        alternative
-    ]
+    @dataclass(frozen=True)
+    class RootMissing:
+        __config_kind__: ClassVar[str] = "tests.configuration.invalid-union"
+        value: Solver | Missing
 
     @dataclass(frozen=True)
-    class Root:
+    class RootInherited:
         __config_kind__: ClassVar[str] = "tests.configuration.invalid-union"
-        value: Solver | selected
+        value: Solver | Inherited
+
+    @dataclass(frozen=True)
+    class RootDuplicate:
+        __config_kind__: ClassVar[str] = "tests.configuration.invalid-union"
+        value: Solver | Duplicate
+
+    root_type: type[object]
+    match alternative:
+        case "missing":
+            root_type = RootMissing
+        case "inherited":
+            root_type = RootInherited
+        case "duplicate":
+            root_type = RootDuplicate
+        case _:
+            raise AssertionError(f"unexpected alternative {alternative!r}")
 
     with pytest.raises((TypeError, ValueError), match="kind"):
-        pxconfig.resolve(Root, values={"value": Solver()}, environment={})
+        pxconfig.resolve(root_type, values={"value": Solver()}, environment={})
 
 
 def test_composed_native_environment_is_layered_and_restorable() -> None:

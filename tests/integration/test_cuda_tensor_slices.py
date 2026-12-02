@@ -7,7 +7,7 @@ unavailable, never when a selected provider fails to execute.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Literal, TYPE_CHECKING
@@ -33,7 +33,7 @@ _DTYPES = ("float32", "float64", "complex64", "complex128")
 
 
 @contextmanager
-def _cuda_case(provider: TensorProvider) -> Iterator[SimpleNamespace]:
+def _cuda_case(provider: TensorProvider) -> Generator[SimpleNamespace]:
     # Entered by test bodies only, not at collection time.
     import equinox as eqx
     import jax

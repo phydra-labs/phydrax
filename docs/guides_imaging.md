@@ -43,10 +43,17 @@ filled. Categorical arrays require integer storage. Probability arrays require a
 nonnegative unit simplex. `DiffusionTensorImage` requires symmetric positive
 semidefinite tensors and an explicit component frame.
 
-`NibabelImageProvider` is lazy and available with `phydrax[imaging-nifti]`. It
-verifies the source file against its reference manifest, resolves qform/sform,
-preserves values and affine on export, and requires export rights. NIfTI is
-represented in RAS coordinates; LPS assets are deliberately reframed for export.
+`NiftiImageProvider` is built in with zero optional dependencies and reads
+NIfTI-1/2 (`.nii`, `.nii.gz`) and FreeSurfer MGH/MGZ (`.mgh`, `.mgz`) natively.
+It verifies the source against its reference manifest and bounds both the decoded
+stream and the materialized voxel array, including any dtype expansion from intensity
+scaling. Conflicting qform and sform transforms are rejected; if neither is coded,
+NIfTI retains the reader's centered LAS fallback in RAS coordinates.
+For timed NIfTI series, the supplied sample axis must agree with the file's spacing
+and start offset. MGH/MGZ supplies a repetition interval, not a start offset.
+NIfTI export preserves values and affine, requires export rights, and deliberately
+reframes LPS assets into RAS. Optional DICOM research interchange and PIV raster image
+loading use `phydrax[imaging]`.
 
 Medical admission composes a canonical `MeasurementAsset` but keeps PHI refusal,
 LPS/RAS, voxel geometry, and medical-tool execution as stricter imaging rules.

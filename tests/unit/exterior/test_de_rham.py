@@ -49,7 +49,7 @@ class _TwistedRealization(AbstractDeRhamComplex):
         self.cochain = cochain
 
     @property
-    def dimension(self) -> int:
+    def dimension(self) -> int:  # ty: ignore[incompatible-property-override]
         return self.cochain.dimension
 
     @property
@@ -57,7 +57,7 @@ class _TwistedRealization(AbstractDeRhamComplex):
         return "twisted"
 
     @property
-    def realization_id(self) -> str:
+    def realization_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return f"twisted:{self.cochain.realization_id}"
 
     def hilbert_complex(

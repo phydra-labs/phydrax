@@ -563,7 +563,7 @@ def _many_body_neighbor_slots(
     topology_error = "Many-body potentials require directed prepared graph edges."
     senders = _required_many_body_array(edges.senders, topology_error)
     receivers = _required_many_body_array(edges.receivers, topology_error)
-    valid = edges.edge_mask
+    valid = _required_many_body_array(edges.edge_mask, topology_error)
     geometry_error = (
         "Many-body potentials require prepared displacement and distance geometry."
     )

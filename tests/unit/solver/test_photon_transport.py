@@ -108,7 +108,6 @@ def test_prepared_cross_sections_retain_sources_and_enforce_requested_rights() -
     with pytest.raises(PermissionError, match="commercial-use-not-permitted"):
         phx.equations.RadiationCrossSectionLibrary(
             *denied,
-            # ty: ignore[too-many-positional-arguments]
             jnp.asarray((1.0,)),
             commercial_use=True,
         )

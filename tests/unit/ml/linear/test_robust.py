@@ -84,7 +84,7 @@ def test_one_step_relaxed_robust_updates_match_weighted_subgradients() -> None:
         .fit_batch(batch)
         .as_trainable()
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(huber.coefficients, jnp.array([0.4]))
 
     quantile = (
@@ -99,7 +99,7 @@ def test_one_step_relaxed_robust_updates_match_weighted_subgradients() -> None:
         .fit_batch(batch)
         .as_trainable()
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(quantile.coefficients, jnp.array([0.1]))
 
 
@@ -119,16 +119,16 @@ def test_relaxed_robust_losses_ignore_zero_weight_target_changes() -> None:
         second = recipe.fit_batch(
             MLBatch(features, changed, sample_weight=weights)
         ).as_trainable()
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         assert jnp.allclose(first.coefficients, second.coefficients)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         assert jnp.allclose(first.intercept, second.intercept)
     no_intercept = (
         HuberRegressorRecipe(fit_intercept=False, max_iterations=2, tolerance=1e6)
         .fit_batch(MLBatch(features, targets))
         .as_trainable()
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.all(no_intercept.intercept == 0.0)
 
 
@@ -285,7 +285,7 @@ def test_ransac_requires_key_is_deterministic_and_stops_subset_fit_gradients() -
     model = first.as_trainable()
     assert isinstance(model, RANSACModel)
     assert isinstance(first.diagnostics, RobustDiagnostics)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(model.coefficients, second.as_trainable().coefficients)
     assert jnp.array_equal(first.diagnostics.inlier_mask, second.diagnostics.inlier_mask)
     assert first.diagnostics.selected_subset.shape == (features.shape[0],)
@@ -324,7 +324,7 @@ def test_theil_sen_requires_key_is_deterministic_sparse_and_capacity_bounded() -
     model = first.as_trainable()
     assert isinstance(model, TheilSenModel)
     assert isinstance(first.diagnostics, RobustDiagnostics)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(model.coefficients, second.as_trainable().coefficients)
     assert jnp.array_equal(
         first.diagnostics.selected_subset, second.diagnostics.selected_subset

@@ -13,7 +13,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from ..._strict import StrictModule
 from ...discretization.finite_volume._mac_scalar import (
@@ -684,7 +685,7 @@ class _FixedIntegrationStateSolver(AbstractStateSolver):
         self.workflow = workflow
 
     @property
-    def method_id(self) -> str:
+    def method_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return "native-thermofluid-fixed-integration"
 
     def solve(

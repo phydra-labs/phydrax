@@ -57,7 +57,7 @@ def run() -> Any:
         rollout = FixedStepRolloutPlan(retention="final")
 
         def evaluate(scenario_scale: Any, feedback: Any, methane_lifetime: Any) -> Any:
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             rates = problem.method.climate.plan.gases.decay_rates.at[1, 0].set(
                 1.0 / methane_lifetime
             )

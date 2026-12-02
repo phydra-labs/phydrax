@@ -53,8 +53,8 @@ The only implemented external reader profile is
 `DNADAMAGE1_REVISION = "v11.3.0"`. `NANOMETER` is its exact length unit; energy is eV.
 The column entrypoint requires original tree-entry IDs and an admitted canonical
 column payload. The binary reader verifies retained ROOT bytes and loads `uproot`
-only at invocation. The `radiation-interop` extra installs `uproot>=5.7.6,<6`; no
-optional ROOT library is imported by the application root.
+only at invocation. The `root` extra (`phydrax[root]`) installs `awkward` and
+`uproot>=5.7.8,<6`; no optional ROOT library is imported by the application root.
 
 Both readers return declared-loss evidence: the pinned ntuples omit event time,
 track/parent/process/physical-species/carried-energy semantics and record only

@@ -137,9 +137,9 @@ class CampaignEntry:
             "raw_fields": list(self.raw_fields),
             "raw_metric_fields": ["value", "unavailable_reason"],
             "outcome_policy": "observed-violation-failed;unavailable-inconclusive",
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             "prepare": f"{self.prepare.__module__}.{self.prepare.__qualname__}",
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             "evaluator": f"{self.raw_output.__module__}.{self.raw_output.__qualname__}",
         }
 

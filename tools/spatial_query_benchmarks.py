@@ -100,7 +100,7 @@ def _case(node_count: int, query_count: int, repeats: int) -> dict[str, object]:
 
     compiled_query = eqx.filter_jit(query)
     executable, compilation = measure_lower_and_compile(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         lambda: compiled_query.lower(points),
         lambda lowered: lowered.compile(),
     )
@@ -150,7 +150,7 @@ def _phase(
 ) -> tuple[Any, dict[str, Any]]:
     compiled = eqx.filter_jit(function)
     executable, compilation = measure_lower_and_compile(
-        lambda: compiled.lower(*args),  # ty: ignore[unresolved-attribute]
+        lambda: compiled.lower(*args),  # ty: ignore[missing-attribute]
         lambda lowered: lowered.compile(),
     )
     result, first = measure_repeated(lambda: executable(*args), warmup=0, repeats=1)

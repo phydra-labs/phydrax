@@ -32,7 +32,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 import pytest
 from jax import Array
 
@@ -338,7 +337,7 @@ def test_learned_conductivity_trains_through_accepted_solves_toward_the_analytic
     result = phx.solver.train_components(
         _conductivity(INITIAL_FIELD),
         (objective,),
-        optimizer=optax.lbfgs(),
+        optimizer=phx.optim.lbfgs(),
         steps=steps,
         key=jr.key(0),
     )
@@ -536,7 +535,7 @@ def krylov_plate() -> _KrylovCase:
     result = phx.solver.train_components(
         initial,
         (objective,),
-        optimizer=optax.adam(ACCELERATOR_RATE),
+        optimizer=phx.optim.adam(ACCELERATOR_RATE),
         steps=ACCELERATOR_STEPS,
         key=jr.key(0),
     )

@@ -13,10 +13,10 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array, core
 from jax.flatten_util import ravel_pytree
-from jaxtyping import PyTree
 
 from phydrax._strict import StrictModule
 from phydrax.ein import contract
+from phydrax.typing import PyTree
 
 from ..linalg import LinearSolvePolicy
 from ._iterative._types import (
@@ -121,7 +121,7 @@ class ReducedMMA(AbstractStateDesignMethod):
         self.linear_policy = linear_policy_
 
     @property
-    def method_id(self) -> str:
+    def method_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return f"reduced-mma/{self.policy.policy_id}"
 
     def solve(

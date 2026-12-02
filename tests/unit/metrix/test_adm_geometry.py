@@ -9,10 +9,10 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
-import opt_einsum as oe
 import pytest
 
 import phydrax as phx
+import phydrax.ein as ein
 
 
 def _chart(name: Any = "adm_spacetime") -> Any:
@@ -56,13 +56,13 @@ def test_adm_contracts() -> None:
             point,
             einstein_coupling=0.0,
         )
-        expected_hamiltonian = 2.0 * oe.contract(
+        expected_hamiltonian = 2.0 * ein.contract(
             "i,ij,j->",
             normal,
             einstein,
             normal,
         )
-        expected_momentum = -decomposition.spatial_inverse @ oe.contract(
+        expected_momentum = -decomposition.spatial_inverse @ ein.contract(
             "m,mj->j",
             normal,
             einstein[:, 1:],

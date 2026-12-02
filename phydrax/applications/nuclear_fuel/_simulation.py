@@ -9,8 +9,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
-from jaxtyping import PyTree
 from numpy.typing import NDArray
+
+from phydrax.typing import PyTree
 
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ...solver import (
@@ -66,10 +67,12 @@ def _increments(
 def _output_times(prepared: PreparedFuelRod, /) -> NDArray[np.float64]:
     """Irradiation-history breakpoints plus any prescribed wall-temperature times."""
     history = prepared.admission.history
-    targets = np.asarray(history.times)[1:]
+    targets = np.asarray(history.times, dtype=np.float64)[1:]
     coolant = prepared.admission.coolant
     if isinstance(coolant, PrescribedWallTemperature):
-        targets = np.unique(np.concatenate((targets, np.asarray(coolant.times))))
+        targets = np.unique(
+            np.concatenate((targets, np.asarray(coolant.times, dtype=np.float64)))
+        )
         targets = targets[(targets > 0) & (targets <= history.end_time)]
     return targets
 

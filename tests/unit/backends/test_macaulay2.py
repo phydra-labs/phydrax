@@ -163,13 +163,13 @@ def test_closed_operations_build_data_only_requests_and_parse_exact_fake_results
         )
 
         assert result.status is ExactSymbolicStatus.SUCCESS
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         assert result.output.coefficients == ("-1", "1")
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         assert result.evidence.claim == "exact_claimed_by_external_provider"
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         assert result.evidence.run_artifact_id == "fake-worker-run"
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         assert "operation-variable-order" in result.evidence.independently_checked
 
 
@@ -240,7 +240,7 @@ def test_zero_polynomial_payload_is_a_valid_exact_result(provider: Any) -> None:
     result = parse_macaulay2_result(_encoded(payload), prepared)
 
     assert result.status is ExactSymbolicStatus.SUCCESS
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.output.coefficients == ("0",)
     assert result.externally_claimed_exact
 

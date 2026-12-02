@@ -31,25 +31,14 @@ def test_find_map_contracts() -> None:
     assert jnp.allclose(result.position, expected, atol=1e-7)
     assert jnp.array_equal(result.position, result.parameters)
     assert result.objective_history.shape == (result.num_steps + 1,)
-    assert result.objective_evaluations >= result.objective_history.size
+    assert result.num_steps >= 1
+    assert result.objective_evaluations >= result.num_steps + 1
     assert jnp.all(jnp.diff(result.objective_history) <= 1e-10)
-    assert jnp.allclose(
-        result.objective_history,
-        jnp.asarray(
-            [
-                17.79287707,
-                6.94344864,
-                2.10654950,
-                2.07847351,
-                2.07287707,
-                2.07287707,
-                2.07287707,
-            ]
-        ),
-        atol=1e-7,
-    )
-    assert result.num_steps == 6
-    assert result.objective_evaluations == 7
+    expected_initial = problem.negative_log_density(initial)
+    expected_minimum = problem.negative_log_density(expected)
+    assert jnp.allclose(result.objective_history[0], expected_initial, atol=1e-10)
+    assert jnp.allclose(result.objective_history[-1], expected_minimum, atol=1e-10)
+    assert jnp.allclose(result.objective, expected_minimum, atol=1e-10)
     assert result.duration_seconds >= result.compilation_seconds
     assert result.duration_seconds >= result.execution_seconds
     assert result.compilation_seconds >= 0.0
@@ -107,6 +96,24 @@ def test_find_map_contracts() -> None:
 
     assert jnp.allclose(result.position, log_location, atol=1e-8)
     assert jnp.allclose(result.parameters, 2.5, atol=1e-8)
+
+
+def test_find_map_stops_after_line_search_refuses_all_trials() -> None:
+    initial = jnp.asarray(0.0)
+    space = phx.uq.ParameterSpace(initial, priors=phx.uq.Normal(0.0, 1.0))
+    # Cancel the prior's quadratic term so the objective has constant slope.
+    problem = phx.uq.PosteriorProblem(space, lambda value: value + 0.5 * value**2)
+
+    result = phx.uq.find_map(
+        problem, max_steps=5, objective_tolerance=1e-9, raise_on_failure=False
+    )
+
+    assert not result.converged
+    assert result.termination_reason == "line_search_failed"
+    assert result.num_steps == 0
+    assert result.position == initial
+    assert result.objective_history.shape == (1,)
+    assert result.objective_evaluations > 1
 
 
 def test_structured_gp_problems_reuse_compiled_map_executable() -> None:

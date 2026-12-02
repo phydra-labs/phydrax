@@ -14,7 +14,8 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._config_state import logging_enabled as _logging_enabled
 from .._frozendict import frozendict

@@ -763,18 +763,18 @@ class PolygonSimplicityResult(StrictModule, NonTrainableState):
     ``uncertain_pairs`` the candidate pairs whose class stayed unresolved.
     """
 
-    status: Array
-    orientation: Array
-    intersecting_pairs: Array
-    uncertain_pairs: Array
+    status: Array | np.ndarray
+    orientation: Array | np.ndarray
+    intersecting_pairs: Array | np.ndarray
+    uncertain_pairs: Array | np.ndarray
     mode: PredicateMode = eqx.field(static=True)
 
     def __init__(
         self,
-        status: Array,
-        orientation: Array,
-        intersecting_pairs: Array,
-        uncertain_pairs: Array,
+        status: Array | np.ndarray,
+        orientation: Array | np.ndarray,
+        intersecting_pairs: Array | np.ndarray,
+        uncertain_pairs: Array | np.ndarray,
         mode: PredicateMode,
     ) -> None:
         if not isinstance(mode, PredicateMode):

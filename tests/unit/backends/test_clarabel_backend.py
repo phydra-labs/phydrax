@@ -16,7 +16,7 @@ def test_clarabel_capabilities_are_lazy_and_host_only() -> None:
     assert capabilities.supports("optimization.linear-program")
     assert capabilities.supports("optimization.quadratic-program")
     assert capabilities.supports("optimization.conic-program")
-    assert availability.requirement == "install phydrax[clarabel]"
+    assert availability.requirement == "install phydrax[solvers]"
 
 
 def test_missing_clarabel_raises_selected_backend_error() -> None:

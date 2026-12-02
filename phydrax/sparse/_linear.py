@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from math import prod
-from typing import Any, ClassVar, final, Literal, Protocol, TYPE_CHECKING
+from typing import Any, ClassVar, final, Protocol, TYPE_CHECKING
 
 import equinox as eqx
 import jax
@@ -68,7 +68,7 @@ class LinearAction(Protocol):
 class SparseLinearMap(AbstractSparseLinearOperator):
     """Scalar-coefficient linear action over one immutable sparse relation."""
 
-    _fused_block_action_kind: ClassVar[Literal["fused"]] = "fused"
+    _fused_block_action_kind: ClassVar[str] = "fused"
 
     relation: SparseRelation
     coefficients: Array

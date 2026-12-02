@@ -5,22 +5,35 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any, cast, NamedTuple, Protocol, TypeAlias, TypeVar
+from typing import Any, NamedTuple, Protocol, TypeAlias, TypeVar
 
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-from blackjax.mcmc import hmc, integrators, metrics, proposal, termination, trajectory
 from jax import Array
 from jax.flatten_util import ravel_pytree
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
+from phydrax.typing import PyTree
 
-_Proposal = cast(Any, proposal.Proposal)
-_Trajectory = cast(Any, trajectory.Trajectory)
-_IterativeUTurnState = cast(Any, termination.IterativeUTurnState)
-_reorder_trajectories = cast(Any, trajectory.reorder_trajectories)
+from .._sampling._hamiltonian_primitives import (
+    append_to_trajectory,
+    gaussian_euclidean_metric,
+    hmc_energy,
+    HMCState,
+    IntegratorState,
+    iterative_uturn_numpyro,
+    IterativeUTurnState,
+    merge_trajectories,
+    progressive_biased_sampling,
+    progressive_uniform_sampling,
+    Proposal,
+    proposal_generator,
+    reorder_trajectories,
+    Trajectory,
+    velocity_verlet,
+)
+
 
 _T = TypeVar("_T")
 
@@ -38,9 +51,7 @@ class HamiltonianMetric(Protocol):
     def check_turning(self) -> Callable[..., Any]: ...
 
 
-_Integrator: TypeAlias = Callable[
-    [integrators.IntegratorState, ArrayLike], integrators.IntegratorState
-]
+_Integrator: TypeAlias = Callable[[IntegratorState, ArrayLike], IntegratorState]
 
 
 class InterleavedNUTSStats(NamedTuple):
@@ -54,12 +65,12 @@ class _NUTSContinuation(NamedTuple):
     integrator_key: Array
     initial_energy: Array
     expansion_index: Array
-    global_proposal: proposal.Proposal
-    global_trajectory: trajectory.Trajectory
-    termination_state: termination.IterativeUTurnState
+    global_proposal: Proposal
+    global_trajectory: Trajectory
+    termination_state: IterativeUTurnState
     local_step: Array
-    local_proposal: proposal.Proposal
-    local_trajectory: trajectory.Trajectory
+    local_proposal: Proposal
+    local_trajectory: Trajectory
 
 
 class _NUTSEmission(NamedTuple):
@@ -92,8 +103,8 @@ class _SchedulerCarry(NamedTuple):
 # (continuation, whether a draw was emitted, emitted draw or placeholder).
 _QuantumResult: TypeAlias = tuple[_NUTSContinuation, Array, _NUTSEmission]
 InterleavedNUTSAdvancer: TypeAlias = Callable[
-    [hmc.HMCState, Array, Array, Array],
-    tuple[hmc.HMCState, PyTree[Array], dict[str, Array], InterleavedNUTSStats],
+    [HMCState, Array, Array, Array],
+    tuple[HMCState, PyTree[Array], dict[str, Array], InterleavedNUTSStats],
 ]
 
 
@@ -111,17 +122,17 @@ def build_interleaved_nuts_advancer(
     threshold = float(divergence_threshold)
 
     def run(
-        current_states: hmc.HMCState,
+        current_states: HMCState,
         step_sizes: Array,
         inverse_mass_matrices: Array,
         draw_keys: Array,
-    ) -> tuple[hmc.HMCState, PyTree[Array], dict[str, Array], InterleavedNUTSStats]:
+    ) -> tuple[HMCState, PyTree[Array], dict[str, Array], InterleavedNUTSStats]:
         chains, count = draw_keys.shape
 
         def prepare_chain(
-            state: hmc.HMCState, keys: Array, inverse_mass_matrix: Array
+            state: HMCState, keys: Array, inverse_mass_matrix: Array
         ) -> tuple[PyTree[Array], Array, Array]:
-            metric = metrics.default_metric(inverse_mass_matrix)
+            metric = gaussian_euclidean_metric(inverse_mass_matrix)
             split_keys = jax.vmap(lambda key: jr.split(key, 2))(keys)
             momentum_keys = split_keys[:, 0]
             integrator_keys = split_keys[:, 1]
@@ -168,14 +179,8 @@ def build_interleaved_nuts_advancer(
             acceptance_rate=jnp.zeros(scalar_shape, dtype=scalar_dtype),
             is_divergent=jnp.zeros(scalar_shape, dtype=jnp.bool_),
             energy=jnp.zeros(scalar_shape, dtype=scalar_dtype),
-            num_integration_steps=jnp.zeros(
-                scalar_shape,
-                dtype=jnp.asarray(0).dtype,
-            ),
-            num_trajectory_expansions=jnp.zeros(
-                scalar_shape,
-                dtype=jnp.asarray(0).dtype,
-            ),
+            num_integration_steps=jnp.zeros(scalar_shape, dtype=jnp.int32),
+            num_trajectory_expansions=jnp.zeros(scalar_shape, dtype=jnp.int32),
         )
         initial = _SchedulerCarry(
             continuations=continuations,
@@ -269,44 +274,45 @@ def build_interleaved_nuts_advancer(
 
 
 def _initialize_transition(
-    state: hmc.HMCState,
+    state: HMCState,
     momentum: PyTree[Array],
     kinetic_energy: Array,
     integrator_key: Array,
     *,
     max_num_doublings: int,
 ) -> _NUTSContinuation:
-    integrator_state = integrators.IntegratorState(
+    integrator_state = IntegratorState(
         state.position,
         momentum,
         state.logdensity,
         state.logdensity_grad,
     )
     initial_energy = -state.logdensity + kinetic_energy
-    initial_proposal = _Proposal(
+    zero_i32 = jnp.asarray(0, dtype=jnp.int32)
+    initial_proposal = Proposal(
         integrator_state,
         initial_energy,
         jnp.zeros_like(initial_energy),
         jnp.full_like(initial_energy, -jnp.inf),
     )
-    initial_trajectory = _Trajectory(
+    initial_trajectory = Trajectory(
         integrator_state,
         integrator_state,
         momentum,
-        jnp.asarray(0),
+        zero_i32,
     )
     continuation = _NUTSContinuation(
         current_state=state,
         integrator_key=integrator_key,
         initial_energy=initial_energy,
-        expansion_index=jnp.asarray(0),
+        expansion_index=zero_i32,
         global_proposal=initial_proposal,
         global_trajectory=initial_trajectory,
         termination_state=_new_termination_state(
             state.position,
             max_num_doublings=max_num_doublings,
         ),
-        local_step=jnp.asarray(0),
+        local_step=zero_i32,
         local_proposal=initial_proposal,
         local_trajectory=initial_trajectory,
     )
@@ -315,11 +321,13 @@ def _initialize_transition(
 
 def _new_termination_state(
     position: PyTree[Array], *, max_num_doublings: int
-) -> termination.IterativeUTurnState:
+) -> IterativeUTurnState:
     flat_position, _ = ravel_pytree(position)
-    checkpoints = jnp.zeros((max_num_doublings, flat_position.shape[0]))
+    checkpoints = jnp.zeros(
+        (max_num_doublings, flat_position.shape[0]), dtype=flat_position.dtype
+    )
     zero = jnp.asarray(0, dtype=jnp.int32)
-    return _IterativeUTurnState(checkpoints, checkpoints, zero, zero)
+    return IterativeUTurnState(checkpoints, checkpoints, zero, zero)
 
 
 def _initialize_subtrajectory(continuation: _NUTSContinuation) -> _NUTSContinuation:
@@ -328,26 +336,31 @@ def _initialize_subtrajectory(continuation: _NUTSContinuation) -> _NUTSContinuat
         continuation.expansion_index,
     )
     direction_key, _, _ = jr.split(expansion_key, 3)
-    direction = jnp.where(jr.bernoulli(direction_key), 1, -1)
+    direction = jnp.where(
+        jr.bernoulli(direction_key),
+        jnp.asarray(1, dtype=jnp.int32),
+        jnp.asarray(-1, dtype=jnp.int32),
+    )
     start_state = jax.lax.cond(
         direction > 0,
         lambda: continuation.global_trajectory.rightmost_state,
         lambda: continuation.global_trajectory.leftmost_state,
     )
-    local_proposal = _Proposal(
+    zero_i32 = jnp.asarray(0, dtype=jnp.int32)
+    local_proposal = Proposal(
         start_state,
         continuation.initial_energy,
         jnp.zeros_like(continuation.initial_energy),
         jnp.full_like(continuation.initial_energy, -jnp.inf),
     )
-    local_trajectory = _Trajectory(
+    local_trajectory = Trajectory(
         start_state,
         start_state,
         start_state.momentum,
-        jnp.asarray(0),
+        zero_i32,
     )
     return continuation._replace(
-        local_step=jnp.asarray(0),
+        local_step=zero_i32,
         local_proposal=local_proposal,
         local_trajectory=local_trajectory,
     )
@@ -365,19 +378,17 @@ def _advance_one_quantum(
     integrator_override: _Integrator | None = None,
 ) -> _QuantumResult:
     metric = (
-        metrics.default_metric(inverse_mass_matrix)
+        gaussian_euclidean_metric(inverse_mass_matrix)
         if metric_override is None
         else metric_override
     )
     integrator = (
-        integrators.velocity_verlet(logdensity_fn, metric.kinetic_energy)
+        velocity_verlet(logdensity_fn, metric.kinetic_energy)
         if integrator_override is None
         else integrator_override
     )
-    _, generate_proposal = proposal.proposal_generator(
-        trajectory.hmc_energy(metric.kinetic_energy)
-    )
-    _, update_termination_state, is_criterion_met = termination.iterative_uturn_numpyro(
+    _, generate_proposal = proposal_generator(hmc_energy(metric.kinetic_energy))
+    _, update_termination_state, is_criterion_met = iterative_uturn_numpyro(
         metric.check_turning
     )
     expansion_key = jr.fold_in(
@@ -385,33 +396,39 @@ def _advance_one_quantum(
         continuation.expansion_index,
     )
     direction_key, trajectory_key, global_proposal_key = jr.split(expansion_key, 3)
-    direction = jnp.where(jr.bernoulli(direction_key), 1, -1)
+    direction = jnp.where(
+        jr.bernoulli(direction_key),
+        jnp.asarray(1, dtype=jnp.int32),
+        jnp.asarray(-1, dtype=jnp.int32),
+    )
     local_proposal_key = jr.fold_in(trajectory_key, continuation.local_step)
     new_state = integrator(
         continuation.local_trajectory.rightmost_state,
         direction * step_size,
     )
     new_proposal = generate_proposal(continuation.initial_energy, new_state)
-    is_divergent = -new_proposal.weight > divergence_threshold
+    is_divergent = jnp.asarray(
+        -new_proposal.weight > divergence_threshold, dtype=jnp.bool_
+    )
 
-    def initialize_local(_: None) -> tuple[trajectory.Trajectory, proposal.Proposal]:
+    def initialize_local(_: None) -> tuple[Trajectory, Proposal]:
         return (
-            _Trajectory(
+            Trajectory(
                 new_state,
                 new_state,
                 new_state.momentum,
-                jnp.asarray(1),
+                jnp.asarray(1, dtype=jnp.int32),
             ),
             new_proposal,
         )
 
-    def extend_local(_: None) -> tuple[trajectory.Trajectory, proposal.Proposal]:
+    def extend_local(_: None) -> tuple[Trajectory, Proposal]:
         return (
-            trajectory.append_to_trajectory(
+            append_to_trajectory(
                 continuation.local_trajectory,
                 new_state,
             ),
-            proposal.progressive_uniform_sampling(
+            progressive_uniform_sampling(
                 local_proposal_key,
                 continuation.local_proposal,
                 new_proposal,
@@ -435,9 +452,9 @@ def _advance_one_quantum(
         local_trajectory.momentum_sum,
         new_state.momentum,
     )
-    next_local_step = continuation.local_step + 1
+    next_local_step = continuation.local_step + jnp.asarray(1, dtype=jnp.int32)
     target_steps = jnp.left_shift(
-        jnp.asarray(1),
+        jnp.asarray(1, dtype=jnp.int32),
         continuation.expansion_index,
     )
     local_done = (next_local_step >= target_steps) | is_divergent | is_turning_subtree
@@ -449,13 +466,17 @@ def _advance_one_quantum(
             local_trajectory=local_trajectory,
             termination_state=termination_state,
         )
-        return updated, jnp.asarray(False), _placeholder_emission(updated)
+        return (
+            updated,
+            jnp.asarray(False, dtype=jnp.bool_),
+            _placeholder_emission(updated),
+        )
 
     def finish_subtrajectory(_: object) -> _QuantumResult:
         ordered_local_trajectory = jax.lax.cond(
             direction > 0,
             lambda: local_trajectory,
-            lambda: _Trajectory(
+            lambda: Trajectory(
                 local_trajectory.rightmost_state,
                 local_trajectory.leftmost_state,
                 local_trajectory.momentum_sum,
@@ -463,8 +484,8 @@ def _advance_one_quantum(
             ),
         )
 
-        def accumulate_acceptance(_: None) -> proposal.Proposal:
-            return _Proposal(
+        def accumulate_acceptance(_: None) -> Proposal:
+            return Proposal(
                 continuation.global_proposal.state,
                 continuation.global_proposal.energy,
                 continuation.global_proposal.weight,
@@ -474,8 +495,8 @@ def _advance_one_quantum(
                 ),
             )
 
-        def sample_global_proposal(_: None) -> proposal.Proposal:
-            return proposal.progressive_biased_sampling(
+        def sample_global_proposal(_: None) -> Proposal:
+            return progressive_biased_sampling(
                 global_proposal_key,
                 continuation.global_proposal,
                 local_proposal,
@@ -487,12 +508,12 @@ def _advance_one_quantum(
             sample_global_proposal,
             operand=None,
         )
-        left_trajectory, right_trajectory = _reorder_trajectories(
+        left_trajectory, right_trajectory = reorder_trajectories(
             direction,
             continuation.global_trajectory,
             ordered_local_trajectory,
         )
-        global_trajectory = trajectory.merge_trajectories(
+        global_trajectory = merge_trajectories(
             left_trajectory,
             right_trajectory,
         )
@@ -504,7 +525,9 @@ def _advance_one_quantum(
             right_momentum,
             momentum_sum,
         )
-        next_expansion_index = continuation.expansion_index + 1
+        next_expansion_index = continuation.expansion_index + jnp.asarray(
+            1, dtype=jnp.int32
+        )
         transition_done = (
             is_divergent
             | is_turning_subtree
@@ -520,7 +543,7 @@ def _advance_one_quantum(
 
         def finish_transition(_: None) -> _QuantumResult:
             sampled_state = global_proposal.state
-            state = hmc.HMCState(
+            state = HMCState(
                 sampled_state.position,
                 sampled_state.logdensity,
                 sampled_state.logdensity_grad,
@@ -531,20 +554,20 @@ def _advance_one_quantum(
                 logdensity=jnp.asarray(state.logdensity),
                 acceptance_rate=(
                     jnp.exp(global_proposal.sum_log_p_accept)
-                    / global_trajectory.num_states
+                    / global_trajectory.num_states.astype(global_proposal.energy.dtype)
                 ),
                 is_divergent=is_divergent,
                 energy=global_proposal.energy,
                 num_integration_steps=global_trajectory.num_states,
                 num_trajectory_expansions=next_expansion_index,
             )
-            return final_continuation, jnp.asarray(True), emission
+            return final_continuation, jnp.asarray(True, dtype=jnp.bool_), emission
 
         def continue_transition(_: None) -> _QuantumResult:
             next_continuation = _initialize_subtrajectory(updated)
             return (
                 next_continuation,
-                jnp.asarray(False),
+                jnp.asarray(False, dtype=jnp.bool_),
                 _placeholder_emission(next_continuation),
             )
 
@@ -565,14 +588,15 @@ def _advance_one_quantum(
 
 def _placeholder_emission(continuation: _NUTSContinuation) -> _NUTSEmission:
     zero = jnp.zeros_like(continuation.initial_energy)
+    zero_i32 = jnp.asarray(0, dtype=jnp.int32)
     return _NUTSEmission(
         state=continuation.current_state,
         logdensity=continuation.current_state.logdensity,
         acceptance_rate=zero,
-        is_divergent=jnp.asarray(False),
+        is_divergent=jnp.asarray(False, dtype=jnp.bool_),
         energy=zero,
-        num_integration_steps=jnp.asarray(0),
-        num_trajectory_expansions=jnp.asarray(0),
+        num_integration_steps=zero_i32,
+        num_trajectory_expansions=zero_i32,
     )
 
 

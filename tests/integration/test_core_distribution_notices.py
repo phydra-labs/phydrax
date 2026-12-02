@@ -67,6 +67,10 @@ def test_core_wheel_rebuilt_from_sdist_delivers_applicable_notices(
         assert {
             "LICENSE",
             "NOTICE",
+            "LICENSES/BLACKJAX-APACHE-2.0.txt",
+            "LICENSES/OPT-EINSUM-MIT.txt",
+            "LICENSES/OPTAX-APACHE-2.0.txt",
+            "LICENSES/S2FFT-MIT.txt",
             "LICENSES/JAXWAVELETS-MIT.txt",
             "LICENSES/PYTHON-SGP4-MIT.txt",
         } <= legal

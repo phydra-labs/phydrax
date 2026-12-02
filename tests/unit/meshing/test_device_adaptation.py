@@ -500,13 +500,13 @@ def test_device_refine_coarsen_refine_before_single_commit_matches_host() -> Non
         np.asarray(device.target.mesh.coordinates),
         np.asarray(host.target.mesh.coordinates),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert device.hierarchy.hierarchy_id == host.hierarchy.hierarchy_id
     slope = np.asarray((0.75, -1.25))
     before = np.asarray(source.mesh.coordinates) @ slope + 0.5
     after = np.asarray(device.target.mesh.coordinates) @ slope + 0.5
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         np.asarray(device.transfer.apply(before)),
         after,
         rtol=0.0,
@@ -541,7 +541,7 @@ def test_iterative_3d_corner_refinement_preserves_neighbors_and_boundaries() -> 
         neighbors[partner // width, partner % width], owner * width + local
     )
     result = commit_adaptive_simplex(prepared, state)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.evidence.maximum_generation >= 4
     _assert_conforming(result.target.mesh, 1.0)
     cells = _cells(result.target.mesh)

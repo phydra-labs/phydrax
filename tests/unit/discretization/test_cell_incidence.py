@@ -219,16 +219,16 @@ def test_mixed_standard_blocks_share_one_oriented_complex() -> None:
         CellBlock("hexahedra", "hexahedron", [list(range(8))], global_ids=[0]),
     )
     mesh = CellMesh(points, blocks)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     counts = np.asarray(mesh.connectivity.face_cell_counts)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert mesh.connectivity.face_count == 6 + 5 + 5 + 4 - 3
     assert np.count_nonzero(counts == 2) == 3
     _assert_boundary_of_boundary_vanishes(mesh.topology)
     boundary = mesh.topology.incidences[2].scipy_boundary() @ np.ones(4)
     np.testing.assert_array_equal(boundary != 0.0, counts == 1)
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         np.asarray(mesh.connectivity.boundary_faces),
         counts == 1,
     )

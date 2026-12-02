@@ -613,7 +613,7 @@ def test_distributed_restart_requires_committed_rank_and_reconstructs_typed_stat
         writer_id="child-writer",
         parent_manifest=manifest,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     child_metadata = dict(child_publication.artifact_manifest.metadata)
     assert child_metadata["analysis_plan_id"] == child_plan.analysis_plan_id
     assert child_metadata["numeric_revision_id"] == child_plan.numeric_revision_id

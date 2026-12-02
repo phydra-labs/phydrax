@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Callable, Sequence
 from math import prod
+from typing import Literal
 
 import equinox as eqx
 import jax
@@ -133,7 +134,7 @@ class FlowProcessDistribution(AbstractProcessDistribution):
     condition: Array
     event_shape: tuple[int, ...] = eqx.field(static=True)
     batch_shape: tuple[int, ...] = eqx.field(static=True)
-    uncertainty_source: str = eqx.field(static=True)
+    uncertainty_source: Literal["process"] = eqx.field(static=True)
     process_id: str = eqx.field(static=True)
 
     @checked

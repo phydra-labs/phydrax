@@ -56,7 +56,16 @@ class GeospatialDependencyError(ImportError):
                 ),
             ),
         )
-        super().__init__(f"This operation requires the optional {package} package.")
+        hint = (
+            "; install phydrax[pygmt]"
+            if package == "pygmt"
+            else (
+                "; install phydrax[xarray] or phydrax[pygmt]"
+                if package == "xarray"
+                else ""
+            )
+        )
+        super().__init__(f"This operation requires the optional {package} package{hint}.")
 
 
 def _optional_module(package: str, source_id: str) -> ModuleType:

@@ -314,13 +314,15 @@ def test_optimizer_changes_control_response_but_not_the_clock(
         assert float(objective(updated)) < float(objective(trainable)) * 1e-12
         np.testing.assert_array_equal(optimized.time_s, sample(inputs).time_s)
         if history_values:
+            if not isinstance(inputs, Almonacid2024InputHistory):
+                raise AssertionError(
+                    "expected Almonacid2024InputHistory when history_values is True"
+                )
             updated_history = combine_parameters(updated, model_state, fixed)
             np.testing.assert_array_equal(
                 updated_history.activation_time_s,
-                # ty: ignore[unresolved-attribute]
                 inputs.activation_time_s,
             )
-            # ty: ignore[unresolved-attribute]
             np.testing.assert_array_equal(
                 updated_history.strain_time_s, inputs.strain_time_s
             )

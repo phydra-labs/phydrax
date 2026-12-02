@@ -9,7 +9,11 @@ from collections.abc import Sequence
 from typing import Literal
 
 import equinox as eqx
-import optax
+
+from phydrax.optim._transformation import (
+    GradientTransformationExtraArgsLike,
+    GradientTransformationLike,
+)
 
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState, require_parameter_roles
@@ -119,7 +123,7 @@ def train_functional_hierarchy(
     field_name: str,
     hierarchy: SubdomainHierarchy,
     plan: FunctionalHierarchyPlan,
-    optimizer: optax.GradientTransformation | optax.GradientTransformationExtraArgs,
+    optimizer: GradientTransformationLike | GradientTransformationExtraArgsLike,
     /,
     *,
     seed: int = 0,
@@ -245,7 +249,7 @@ def train_functional_cycles(
     field_name: str,
     hierarchy: SubdomainHierarchy,
     plan: FunctionalCyclePlan,
-    optimizer: optax.GradientTransformation | optax.GradientTransformationExtraArgs,
+    optimizer: GradientTransformationLike | GradientTransformationExtraArgsLike,
     /,
     *,
     seed: int = 0,

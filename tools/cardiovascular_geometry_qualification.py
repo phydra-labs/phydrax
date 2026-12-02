@@ -69,7 +69,7 @@ def manufactured_lv_slab(subdivisions: int) -> Any:
                     )
                 )
     mesh = CellMesh.from_tetrahedra(points, np.asarray(cells, dtype=np.int32))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     faces = np.asarray(mesh.connectivity.faces)
     face_points = points[faces]
     assignments = {

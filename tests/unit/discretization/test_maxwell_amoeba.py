@@ -271,7 +271,7 @@ def test_high_order_teno_filter_lowering_and_neutral_guardrails() -> None:
         left, right = teno.reconstruct(values)
         assert left.shape == values.shape
         assert right.shape == values.shape
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         assert teno.qualification.passed
     vector_values = jnp.stack((values, values**2), axis=1)
 

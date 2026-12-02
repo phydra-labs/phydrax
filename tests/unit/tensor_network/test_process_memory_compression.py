@@ -92,8 +92,11 @@ def test_local_kraus_contractions_match_full_kronecker_process() -> None:
             local = np.kron(operator, np.eye(3, dtype=np.complex128))
             updated += local @ state @ local.conj().T
         state = sum(
-            np.asarray(operator) @ updated @ np.asarray(operator).conj().T
-            for operator in channel
+            (
+                np.asarray(operator) @ updated @ np.asarray(operator).conj().T
+                for operator in channel
+            ),
+            np.zeros_like(updated),
         )
     probability = np.trace(state).real
     reduced = np.trace(state.reshape(2, 3, 2, 3), axis1=1, axis2=3) / probability

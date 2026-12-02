@@ -24,6 +24,6 @@ def test_bayesian_random_initialization_requires_and_replays_explicit_key() -> N
     first = recipe.fit_batch(batch, key=key)
     second = recipe.fit_batch(batch, key=key)
     assert first.status == ML_SUCCESS
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.array_equal(first.as_trainable().means, second.as_trainable().means)
     assert jnp.array_equal(first.model(features), second.model(features))

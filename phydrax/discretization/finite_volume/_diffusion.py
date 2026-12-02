@@ -396,8 +396,8 @@ class ConservativeDiffusionPlan(StrictModule, NonTrainableState):
 class PreparedConservativeDiffusion(AbstractLinearOperator):
     """Conservative cell-to-face flux followed by face-to-cell divergence."""
 
-    source: ArraySpace
-    target: ArraySpace
+    source: ArraySpace  # ty: ignore[incompatible-mutable-override]
+    target: ArraySpace  # ty: ignore[incompatible-mutable-override]
     plan: ConservativeDiffusionPlan
     coefficient: Array
     conservation_report: FDConservationReport

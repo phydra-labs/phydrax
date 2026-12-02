@@ -838,10 +838,12 @@ def _velocity_grid(lower: float, upper: float, growth: float) -> tuple[Any, Arra
         ),
     )
     axes = [
-        np.asarray(values)
+        np.asarray(values, dtype=np.float64)
         for values in discretization.grid.primary_entity_layout.coordinates_by_axis
     ]
-    nodes = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1)
+    nodes = np.asarray(
+        np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1), dtype=np.float64
+    )
     return reconstruction, jnp.asarray(growth * nodes)
 
 

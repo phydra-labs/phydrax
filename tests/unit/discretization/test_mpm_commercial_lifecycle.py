@@ -112,7 +112,7 @@ def test_runtime_lifecycle_mass_and_activity_are_authoritative() -> None:
         detail.diagnostics.transfer.particle_mass, 0.03, atol=1e-12
     )
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         detail.accepted_state.lifecycle_state.particle_ids,
         lifecycle.particle_ids,
     )

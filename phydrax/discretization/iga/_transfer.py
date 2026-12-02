@@ -474,7 +474,12 @@ def _basis_matrix(axis: SplineAxisPlan, points: np.ndarray, /) -> np.ndarray:
 
 def _verification_points(source: SplineAxisPlan, target: SplineAxisPlan, /) -> np.ndarray:
     breakpoints = np.unique(
-        np.concatenate((np.asarray(source.knots), np.asarray(target.knots)))
+        np.concatenate(
+            (
+                np.asarray(source.knots, dtype=np.float64),
+                np.asarray(target.knots, dtype=np.float64),
+            )
+        )
     )
     lower, upper = source.parameter_interval
     breakpoints = breakpoints[(breakpoints >= lower) & (breakpoints <= upper)]

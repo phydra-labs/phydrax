@@ -94,11 +94,11 @@ def test_virtual_element_contracts() -> None:
         dirichlet_values=0.0,
     )
     dae = compiled.as_dae_system()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     state = jnp.zeros(compiled.state_space.shape)
     residual = dae.evaluate(0.0, state, jnp.zeros_like(state))
     eigenproblem = compiled.as_generalized_eigenproblem()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     vector = jnp.ones(compiled.state_space.shape)
 
     assert jnp.allclose(residual, 0.0)

@@ -80,7 +80,8 @@ mass.
 ## Support optimization
 
 `SemidiscreteQuantizer` composes the differentiable fixed-realization objective with
-an ordinary Optax transformation. It does not introduce another optimizer framework.
+a native `phydrax.optim` (or optional Optax via `phydrax[ml]`) gradient
+transformation. It does not introduce another optimizer framework.
 An optional `support_transform` maps optimizer coordinates into physical sensor,
 particle, or collocation locations. Use a smooth domain parameterization rather than
 clipping an update:
@@ -88,7 +89,7 @@ clipping an update:
 ```py
 quantizer = phx.transport.SemidiscreteQuantizer(
     phx.transport.SemidiscreteSinkhorn(0.05, max_iterations=200),
-    optax.adam(1e-2),
+    phx.optim.adam(1e-2),
     num_steps=100,
     support_transform=jax.nn.sigmoid,  # unconstrained -> open unit interval
 )

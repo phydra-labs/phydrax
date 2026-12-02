@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from fractions import Fraction
 
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
@@ -632,7 +633,7 @@ def test_elliptic_revolution_offset_preserves_exact_surface_and_lineage(
     )
     for coedge, edge in enumerate(geometry.coedge_edges):
         first, last = np.asarray(geometry.edge_ranges[edge], dtype=np.float64)
-        parameters = np.linspace(first, last, 7)
+        parameters = jnp.linspace(first, last, 7)
         lifted = target.patches[0].evaluate(geometry.pcurves[coedge].evaluate(parameters))
         curve = geometry.curves[geometry.edge_curves[edge]]
         np.testing.assert_allclose(

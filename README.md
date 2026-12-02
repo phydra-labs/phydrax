@@ -359,7 +359,7 @@ Most workflows are composing a few primitives:
   comparison, oblate occultation, microlensing, native
   relic/BBN/recombination/Einstein--Boltzmann evolution, nonlinear
   halo/lensing/light-cone products, and compact-object EOS/TOV models compose existing
-  observation, interpolation, spin-spherical, likelihood, posterior, and BlackJAX
+  observation, interpolation, spin-spherical, likelihood, posterior, and native MCMC
   contracts. Dark matter now includes periodic and AMR wave evolution, mixed gravity,
   generalized SIDM, relativistic stress-energy PM and Einstein--Vlasov coupling,
   durable semantically unbounded reactions/showers/cascades, declared dark
@@ -489,7 +489,7 @@ Numerical supports and finite field spaces live in `phx.discretization`, includi
 bounded, periodic, half-line, and real-line global tensor bases; rational Chebyshev
 transforms and spectral resolution evidence; the allow-listed 1D/2D/3D
 tensor-product isogeometric foundation; material-particle supports and conservative SPH;
-and exact-sampling round-sphere spaces with S2FFT transforms, Laplace--Beltrami
+and exact-sampling round-sphere spaces with native spherical harmonic transforms, Laplace--Beltrami
 actions, area measures, and SFNO interoperability. See the
 [discretization guide](docs/guides_discretization.md), the
 [isogeometric-analysis guide](docs/guides_isogeometric_analysis.md), the
@@ -588,7 +588,6 @@ $$
 ```python
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 # Native configuration is device-inert; x64 is enabled by default unless
 # JAX_ENABLE_X64 is explicitly set. See docs/guides_configuration.md.
 import phydrax as phx
@@ -649,7 +648,7 @@ solver = phx.solver.FunctionalSolver(
     terms=(pde_penalty, bc_penalty),
     enforcement=None,
 )
-solver = solver.solve(num_iter=20, optim=optax.adam(1e-3), seed=0)
+solver = solver.solve(num_iter=20, optim=phx.optim.adam(1e-3), seed=0)
 ```
 
 ## Installation
@@ -678,11 +677,12 @@ packaging implementation. CUDA 13 is the only supported CUDA major. See
 [Installation](docs/installation.md) for platform limits, qualification status,
 diagnostics, and distributed deployment.
 
-Optional prepared tensor and molecular implementations are selected separately:
-`phydrax[cuda13,cutensor]`, `phydrax[cuda13,cutensornet]`, and
-`phydrax[cuda13,cuest]`. They retain native planning, scientific identity,
+Optional prepared CUDA tensor contractions are selected separately with
+`phydrax[cuda13,cuda13-tensor]`, which provides cuTENSOR on Linux and Windows
+and cuTensorNet on Linux. It retains native planning, scientific identity,
 precision, failure, and resource ownership; installation never switches native
-defaults. cuEST's C runtime is a separate optional wheel. Site-bound cuDSS MGMN
+defaults. Optional cuEST molecular integrals use a locally built `phydrax-cuest`
+wheelhouse runtime (parked from public PyPI extras). Site-bound cuDSS MGMN
 and cuDecomp require explicit, supervised, CUDA-aware MPI artifacts rather than
 a universal MPI dependency. See the
 [CUDA library installation contract](docs/installation.md#optional-numerical-cuda-libraries).
@@ -700,28 +700,38 @@ blanket speedup claim. See [Apple GPU execution](docs/guides_metal_execution.md)
 for explicit dtype construction, diagnostics, qualification, and limitations.
 
 On Linux x86-64, `phydrax[rocm10]` selects matched upstream JAX/JAXlib/AMD
-plugin 0.12.0 and the packaged ROCm 10.1.0 runtime for standard CPython 3.13.
-The runtime includes `gfx942`, `gfx950`, and `gfx1250` payloads for the
-MI300/MI350 families and published MI400/CDNA 5 targets, and sets up libraries
-and compiler tools automatically. MI400 coverage is provisional, not a blanket
-qualification of every announced SKU. A compatible AMD kernel
-driver remains a system prerequisite. Select `JAX_PLATFORMS=rocm,cpu` for
-workflows with host callbacks; numerical execution stays on the selected GPU.
+plugin 0.12.0 (`jax-rocm10-plugin==0.12.0`) for standard CPython 3.13. It admits
+a compatible system/external ROCm 10.1 runtime directly without requiring an
+unpublished runtime wheel, and optionally pairs with a locally built ROCm 10.1.0
+wheelhouse bundle (`gfx942`, `gfx950`, and `gfx1250` payloads for the
+MI300/MI350 families and published MI400/CDNA 5 targets). MI400 coverage is
+provisional, not a blanket qualification of every announced SKU. A compatible
+AMD kernel driver remains a system prerequisite. Select `JAX_PLATFORMS=rocm,cpu`
+for workflows with host callbacks; numerical execution stays on the selected GPU.
 Native JAX execution and collectives share Phydrax's existing substrates;
 CUDA-only native providers and compiled MACE/FMM kernels remain unavailable.
 See [AMD installation and qualification](docs/installation.md#amd-gpus).
 
-On Linux x86-64, `phydrax[oneapi]` selects upstream Intel GPU support and
-`phydrax[tpu]` selects upstream JAX/libtpu. Both require standard CPython 3.13.
-The oneAPI extra pins JAX 0.12.0 with JAXlib/plugin/PJRT 0.11.2: this is an
-experimental mixed-frontend stack, not Intel's documented matched release.
-It requires a separate environment from the CUDA13, Metal, and TPU extras.
-TPU uses matching JAX/JAXlib 0.12.0 and JAX's stable libtpu `0.0.50.*` family. Explicitly select
-`JAX_PLATFORMS=oneapi` or `JAX_PLATFORMS=tpu`; package installation is not
-hardware qualification. Neither extra silently becomes CPU-only on this Mac.
-See [Intel GPU execution](docs/guides_oneapi_execution.md) and
+On Linux x86-64, `phydrax[tpu]` selects upstream JAX/libtpu (matching
+JAX/JAXlib 0.12.0 and JAX's stable libtpu `0.0.50.*` family) for standard
+CPython 3.13. Explicitly select `JAX_PLATFORMS=tpu`; package installation is not
+hardware qualification, and unsupported hosts fail resolution rather than
+silently becoming CPU-only. Intel oneAPI support is parked from public PyPI
+extras until upstream ships a matching JAX 0.12.0 release. See
 [TPU execution](docs/guides_tpu_execution.md) for driver, bootstrap, precision,
 and unqualified-hardware boundaries.
+
+Optional scientific domain bundles (`atomistic`, `chemistry`, `energy`, `geo`,
+`imaging`, `ml`, `robotics`, `root`, `solvers`, `uq`) and isolated toolchains
+(`grib`, `ipopt`, `iree`, `layout`, `onnx`, `onnx-export`, `opticstudio`,
+`privacy`, `pygmt`, `rosbag`, `tensorrt`, `xarray`) are documented in
+[Installation](docs/installation.md#optional-extras). Core installation includes
+only 10 direct dependencies (`cryptography`, `diffrax`, `equinox`, `h5py`,
+`jax`, `mpmath`, `numpy`, `pyyaml`, `scipy`, `typing-extensions`) with native
+Pure-JAX/stdlib implementations for logging, tensor contractions, spherical/Wigner
+transforms, optimization, MCMC/diagnostics, DP-SGD training, FMI 2.0, CfRadial,
+SAC/StationXML/LAS/RINEX, XTF, NIfTI/MGH, uncompressed LAS/E57, and uncompressed
+Zarr v3 atomistic structure stores.
 
 The base install includes native JAXPR structural tracing and deterministic
 coloring for sparse derivative plans. Compiled sparse Jacobian and Hessian plans

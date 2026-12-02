@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from fractions import Fraction
-from typing import Any
+from typing import Any, Literal
 
 import equinox as eqx
 import jax
@@ -414,7 +414,7 @@ class _ShiftedField(phx.AbstractArrayModel):
     network: phx.nn.models.MLP
     shift: jax.Array = phx.fixed_field()
     in_size: int = eqx.field(static=True)
-    out_size: str = eqx.field(static=True)
+    out_size: Literal["scalar"] = eqx.field(static=True)
 
     def __init__(self, network: Any, shift: Any) -> None:
         self.network = network

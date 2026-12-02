@@ -80,17 +80,18 @@ moments, covariances, and orthogonal bases exactly.
 ## Gradient accumulation
 
 `FunctionalSolver.solve(..., gradient_accumulation=K)` is available for standard
-Optax transformations. One logical update refreshes and prepares `K`
+gradient transformations (native `phydrax.optim` or optional Optax transforms
+via `phydrax[ml]`). One logical update refreshes and prepares `K`
 independently keyed scalar objective realizations while holding functions,
 optimizer state, target state, and the one-based `iter_` schedule fixed. Each
 realization has unit support; PhydraX averages their numerator gradients and
-calls Optax once. `num_iter` counts optimizer updates, while
+invokes the optimizer update once. `num_iter` counts optimizer updates, while
 `training_state.progress.microstep` counts prepared objective realizations.
 
 ```python
 trained = solver.solve(
     num_iter=1_000,
-    optim=optax.adam(1e-3),
+    optim=phx.optim.adam(1e-3),
     train_term_sample_size=2,
     gradient_accumulation=4,
     keep_best=False,
@@ -241,12 +242,12 @@ training = phx.solver.FunctionalTrainingPlan(
 )
 trained = solver.solve(
     num_iter=10_000,
-    optim=optax.adam(1e-3),
+    optim=phx.optim.adam(1e-3),
     training=training,
 )
 continued = trained.solve(
     num_iter=20_000,
-    optim=optax.adam(1e-3),
+    optim=phx.optim.adam(1e-3),
     training=training,
     resume=True,
 )

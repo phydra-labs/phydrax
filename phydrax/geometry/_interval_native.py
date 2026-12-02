@@ -33,6 +33,7 @@ from ._interval_enclosure import (
     _ieee_minimum,
     _UNATTRIBUTED_AXIS,
     _ValueIdentity,
+    HostArray,
     IntervalExtensionError,
     IntervalOperandIdentity,
 )
@@ -42,7 +43,7 @@ if TYPE_CHECKING:
     from .._meshcore import IntervalBoxProgram, IntervalBranchProgram
 
 
-type _Interval = tuple[np.ndarray | np.generic, np.ndarray | np.generic]
+type _Interval = tuple[HostArray, HostArray]
 type _Shape = tuple[int, ...]
 type _Row = tuple[int, int, int, int, int, int, int, int]
 

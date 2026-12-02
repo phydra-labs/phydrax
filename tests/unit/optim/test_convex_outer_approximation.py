@@ -54,7 +54,7 @@ def test_ecp_convex_constraint_excludes_nonlinear_infeasible_binary() -> None:
 
     assert result.successful
     assert result.primal[0] == pytest.approx(0.0, abs=1e-7)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.certificate.candidate_audit.constraint_violation <= 1e-7
 
 

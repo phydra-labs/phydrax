@@ -14,11 +14,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
-from jaxtyping import PyTree
 
 from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
-from ..typing import checked
+from ..typing import checked, PyTree
 from ._method import (
     AbstractLinearCombinatorialMethod,
     CombinatorialPlan,

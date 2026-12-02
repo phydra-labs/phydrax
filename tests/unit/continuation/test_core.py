@@ -700,13 +700,13 @@ def test_application_transactions_commit_once_and_checkpoint_only_accepted_state
         step.source_application_state_id == "application-state-1"
         for step in result.steps[1:]
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.accepted_state.application_state == {"version": 1}
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.checkpoint.application_data == {"version": 1}
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.checkpoint.accepted_decision_ids == (result.steps[0].decision_id,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.checkpoint.attempt_decision_ids == tuple(
         step.decision_id for step in result.steps
     )
@@ -721,7 +721,7 @@ def test_application_transactions_commit_once_and_checkpoint_only_accepted_state
     )
     assert bool(evidence.matches)
     assert restored.application_state == {"version": 1}
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert restored.decision_id == result.accepted_state.decision_id
     with pytest.raises(ValueError, match="did not match"):
         phx.continuation.restore_continuation_checkpoint(

@@ -3,7 +3,7 @@
 #
 
 
-from typing import Any
+from typing import Any, Literal
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -15,8 +15,8 @@ from phydrax.nn.operator import AbstractOperatorModel
 
 
 class _MaskedSourceMeanOperator(AbstractOperatorModel):
-    in_size: str = eqx.field(static=True)
-    out_size: str = eqx.field(static=True)
+    in_size: Literal["scalar"] = eqx.field(static=True)
+    out_size: Literal["scalar"] = eqx.field(static=True)
 
     def __init__(self) -> None:
         self.in_size = "scalar"

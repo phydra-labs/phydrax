@@ -15,9 +15,9 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
 from phydrax._strict import StrictModule
+from phydrax.typing import PyTree
 
 from ._delay import StateDependentDelay
 
@@ -808,15 +808,17 @@ class StateDependentAdaptiveController(dfx.AbstractAdaptiveStepSizeController):
         self.tracker = tracker
 
     @property
-    def rtol(self) -> RealScalarLike:
+    def rtol(self) -> RealScalarLike:  # ty: ignore[incompatible-property-override]
         return self.controller.rtol
 
     @property
-    def atol(self) -> RealScalarLike:
+    def atol(self) -> RealScalarLike:  # ty: ignore[incompatible-property-override]
         return self.controller.atol
 
     @property
-    def norm(self) -> Callable[[PyTree], RealScalarLike]:
+    def norm(  # ty: ignore[incompatible-property-override]
+        self,
+    ) -> Callable[[PyTree], RealScalarLike]:
         return self.controller.norm
 
     def wrap(self, direction: IntScalarLike) -> StateDependentAdaptiveController:

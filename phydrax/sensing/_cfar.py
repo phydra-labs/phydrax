@@ -75,14 +75,14 @@ def _bisect_monotone_decreasing(
     """Solve ``fn_log_pfa(alpha) == target_log_pfa`` for positive decreasing ``fn``."""
     # Expand upper bracket until below target.
     hi = high
-    while fn_log_pfa(hi) > target_log_pfa:  # ty: ignore[call-non-callable]
+    while fn_log_pfa(hi) > target_log_pfa:  # ty: ignore[not-callable]
         hi *= 2.0
         if hi > 1.0e12:
             return hi
     lo = low
     for _ in range(80):
         mid = 0.5 * (lo + hi)
-        if fn_log_pfa(mid) > target_log_pfa:  # ty: ignore[call-non-callable]
+        if fn_log_pfa(mid) > target_log_pfa:  # ty: ignore[not-callable]
             lo = mid
         else:
             hi = mid

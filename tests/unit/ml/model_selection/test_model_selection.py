@@ -399,7 +399,7 @@ def test_grid_random_and_successive_halving_are_deterministic_and_exact() -> Non
     ).run(_MeanRecipe, batch, splits, _structured_scorer, key=jr.key(6))
 
     assert grid.best_candidate.as_kwargs()["offset"] == 0.0
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(grid.best_fit.as_trainable().center, 0.0)
     assert tuple(
         item.candidate.candidate_id for item in random_first.evaluations

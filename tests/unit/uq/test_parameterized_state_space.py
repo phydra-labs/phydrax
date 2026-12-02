@@ -76,7 +76,7 @@ def test_parameterized_state_space_binds_physical_parameters_into_context() -> N
     assert jnp.allclose(bound.args["fixed"], 2.0)
     context = bound.step_context(0, 0)
     assert jnp.allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         bound.model.transition.parameters(0.0, 0.5, context).offset,
         jnp.asarray([0.3]),
     )

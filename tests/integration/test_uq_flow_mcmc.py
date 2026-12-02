@@ -73,11 +73,11 @@ def test_flow_nuts_recovers_conjugate_posterior_and_predictive_axes() -> None:
     assert result.diagnostics.max_rhat < 1.1
     assert result.diagnostics.divergence_count == 0
     assert jnp.sum(result.global_accepted_count) > 0
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert prediction.samples.dims == (
         "__phydra_uq_chain",
         "__phydra_uq_draw",
         "x",
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert prediction.samples.shape == (4, 120, 9)

@@ -44,18 +44,18 @@ Two design choices make this interoperable:
 - **Labeled product domains**: every coordinate is a named factor (`"x"`, `"t"`, `"data"`, `"p"`, …).
 - **Structured batches**: sampling preserves axis semantics (paired sampling and coord-separable grids).
 
-Host-side transitions share `phydrax.logging`: a default-silent Loguru event
-substrate with context-local run/plan identifiers, privacy-bounded text and JSONL
-sinks, and explicit multithread/process behavior. It correlates rather than
-replaces TensorBoard metrics, numerical diagnostics, lifecycle archives,
-hash-chained audit records, and explicit runtime snapshots. See
+Host-side transitions share `phydrax.logging`: a default-silent standard-library
+`logging` event substrate with context-local run/plan identifiers, privacy-bounded
+text and JSONL sinks, and explicit multithread/process behavior. It correlates
+rather than replaces TensorBoard metrics, numerical diagnostics, lifecycle
+archives, hash-chained audit records, and explicit runtime snapshots. See
 [Structured logging and observability](guides_logging.md).
 
 `phydrax.privacy` owns privacy units, adjacency and trust assumptions, budget
 accounting, provider-coupled private mechanisms, public-safe certificates, and
 release-root composition. The initial operator-training profile uses one
-operator case as the unit, independent Poisson sampling, upstream JAX Privacy
-clipping/noise, and Google PLD or RDP accounting. It remains research-only:
+operator case as the unit, independent Poisson sampling, native pure-JAX
+clipping/noise, and Google PLD or RDP accounting (`phydrax[privacy]`). It remains research-only:
 ordinary JAX PRNG, raw private metrics, private normalization and selection,
 distributed execution, complex parameters, and Riemannian mechanisms have no
 public-release profile. See [Differential privacy](guides_privacy.md).
@@ -207,9 +207,9 @@ production or qualification evidence.
 Axis domains cover bounded, periodic, half-line, and real-line support; rational
 Chebyshev bases, canonical modal transfers, physical modal-tail diagnostics, and
 cross-resolution eigenspace evidence retain their mapping, trace, exactness, and
-resource identities. Exact-sampling round-sphere spaces separately expose S2FFT mode
-layouts, physical area measure, scalar Laplace--Beltrami actions, complete-degree noise
-bases, and the prepared discretization consumed by SFNO.
+resource identities. Exact-sampling round-sphere spaces separately expose native
+spherical mode layouts, physical area measure, scalar Laplace--Beltrami actions,
+complete-degree noise bases, and the prepared discretization consumed by SFNO.
 Local stencil programs, structured compact/transform-line solves, periodic/bounded SBP
 calculus, entropy-conservative SBP flux differencing, and compatible finite-volume MAC
 flow compose without conflating quadrature sites, mesh entities, and field DOFs.
@@ -1617,8 +1617,8 @@ profile. Resolved-run identity precedes execution, configuration migration uses
 explicit pure forward edges, repositories require declared POSIX or conditional-object
 durability, and topology-changing restart validates direct canonical range transfer.
 The in-process service is a reference orchestrator over injected storage, scheduler,
-identity, KMS, and transport providers. Asymmetric JWT/X.509 and Ed25519 use optional
-cryptography and fail when unavailable; no provider integration or global
+identity, KMS, and transport providers. Asymmetric JWT/X.509 and Ed25519 use the
+core `cryptography` dependency; no provider integration or global
 certification is implied.
 
 The bounded stochastic closure includes multiplicative and affine-Hausdorff
@@ -1760,7 +1760,6 @@ with the analytic choice \(g(x,y)=x^2+y^2\) (so the exact solution is \(u^\star(
     ```python
     import jax.numpy as jnp
     import jax.random as jr
-    import optax
     import phydrax as phx
 
     geom = phx.domain.GeometryDomain(
@@ -1807,7 +1806,7 @@ with the analytic choice \(g(x,y)=x^2+y^2\) (so the exact solution is \(u^\star(
     boundary_term = phx.terms.ResidualPenalty(boundary_condition, boundary_source, scale=10.0)
 
     solver = phx.solver.FunctionalSolver(functions={"u": u}, terms=[pde_term, boundary_term])
-    solver = solver.solve(num_iter=20, optim=optax.adam(1e-3), seed=0)
+    solver = solver.solve(num_iter=20, optim=phx.optim.adam(1e-3), seed=0)
     ```
 
 ### Enforced boundary conditions (replace penalties with an ansatz)
@@ -1819,7 +1818,6 @@ which maps \(u\mapsto\tilde u\).
 !!! example
     ```python
     import jax.random as jr
-    import optax
     import phydrax as phx
 
     geom = phx.domain.GeometryDomain(
@@ -1861,7 +1859,7 @@ which maps \(u\mapsto\tilde u\).
     solver = phx.solver.FunctionalSolver(
         functions=functions, terms=[pde_term], enforcement=program
     )
-    solver = solver.solve(num_iter=20, optim=optax.adam(1e-3), seed=0)
+    solver = solver.solve(num_iter=20, optim=phx.optim.adam(1e-3), seed=0)
     ```
 
 ### Adding data (anchors / sensors) is “just another term”

@@ -12,13 +12,17 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import jax.scipy as jsp
-import optax
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
 import phydrax.ein as ein
 from phydrax.optim._adam import adam
+from phydrax.optim._transformation import (
+    chain,
+    clip_by_global_norm,
+    GradientTransformationLike,
+)
+from phydrax.typing import PyTree
 
 from .._differentiation import ComponentAuthority, DerivativeRoute, ObjectiveKind
 from .._strict import StrictModule
@@ -291,7 +295,7 @@ def fit_sparse_variational_gaussian_process(
     *,
     key: Array,
     config: VariationalConfig | None = None,
-    optimizer: optax.GradientTransformation | None = None,
+    optimizer: GradientTransformationLike | None = None,
     continuation: SparseVariationalGaussianProcessResult | None = None,
 ) -> SparseVariationalGaussianProcessResult:
     """Optimize a weighted SVGP ELBO with absolute-step deterministic batches.
@@ -313,8 +317,8 @@ def fit_sparse_variational_gaussian_process(
     if not isinstance(configuration, VariationalConfig):
         raise TypeError("config must be VariationalConfig or None.")
     if optimizer is None:
-        transformation = optax.chain(
-            optax.clip_by_global_norm(configuration.gradient_clip),
+        transformation = chain(
+            clip_by_global_norm(configuration.gradient_clip),
             adam(configuration.learning_rate),
         )
         rule_id = (

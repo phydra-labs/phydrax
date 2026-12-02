@@ -133,7 +133,7 @@ def _cad_partition(count: int) -> Any:
 
 
 def _layout_bytes(count: int) -> bytes:
-    # ty: ignore[unresolved-import]
+    # ty: ignore[import-not-found]
     import gdstk
 
     with TemporaryDirectory(prefix="phydrax-layout-benchmark-") as temporary:
@@ -2552,7 +2552,7 @@ def benchmark_device_bisection(resolution: int) -> dict[str, object]:
                 "allocated_cells": int(state.cursors[1]),
             }
         )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     compilations = {name: entry._cached._cache_size() for name, entry in entries.items()}
     result, commit_seconds = _timed(
         lambda: phx.meshing.commit_adaptive_simplex(prepared, state)
@@ -2702,7 +2702,7 @@ def benchmark_local_metric(resolution: int) -> dict[str, object]:
             ),
         },
         "compiled": {"adapt_device_metric": cost},
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         "compilations_after_calls": device_metric._compiled_adapt._cached._cache_size(),
         "stages_seconds": {
             "host_preparation": host_preparation,
@@ -3548,7 +3548,7 @@ def _predicate_stages(
         "filtered_uncertain": int(np.count_nonzero(~filtered.certain)),
         "exact_zero": int(np.count_nonzero(exact.signs == 0)),
     }
-    # ty: ignore[invalid-return-type]
+    # ty: ignore[invalid-explicit-return]
     return stages, compiled, counts, _array_bytes(result)
 
 

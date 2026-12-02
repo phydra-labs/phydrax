@@ -51,7 +51,7 @@ def test_product_domain_sampling_produces_labeled_points_batch() -> None:
 
 def test_product_boundary_is_additive_component_collection() -> None:
     domain = Interval1d(0.0, 1.0) @ TimeInterval(0.0, 1.0)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     boundary = domain.boundary()
 
     assert isinstance(boundary, ComponentSum)

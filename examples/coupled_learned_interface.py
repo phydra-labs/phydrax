@@ -47,7 +47,6 @@ import equinox as eqx
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 from jax import Array
 
 import phydrax as phx
@@ -547,7 +546,7 @@ def learned_conductivity() -> tuple[
     result = phx.solver.train_components(
         conductivity(INITIAL_FIELD),
         (objective,),
-        optimizer=optax.lbfgs(),
+        optimizer=phx.optim.lbfgs(),
         steps=15,
         key=jr.key(0),
     )

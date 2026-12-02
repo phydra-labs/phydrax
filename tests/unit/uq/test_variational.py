@@ -61,9 +61,9 @@ def test_mean_field_vi_recovers_analytic_gaussian_posterior() -> None:
     expected_mean = 1.2
     expected_scale = jnp.sqrt(0.2)
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert abs(float(result.family.location) - expected_mean) < 0.08
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert abs(float(result.family.scale) - float(expected_scale)) < 0.08
     assert abs(float(jnp.mean(result.samples)) - expected_mean) < 0.1
     assert abs(float(jnp.std(result.samples)) - float(expected_scale)) < 0.1
@@ -74,7 +74,7 @@ def test_mean_field_vi_recovers_analytic_gaussian_posterior() -> None:
         jax.random.key(20),
         num_observation_samples=2,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert observations.samples.data.shape == (1000, 2)
 
 

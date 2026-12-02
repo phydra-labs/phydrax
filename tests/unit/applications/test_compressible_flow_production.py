@@ -287,7 +287,7 @@ def test_structured_fv_real_shock_aware_all_speed_and_ale_fallback() -> None:
     left = system.primitive_to_conserved(jnp.asarray((0.35, 0.65, 1.0e-3, 500.0)))
     right = system.primitive_to_conserved(jnp.asarray((0.36, 0.65, 1.0e-3, 500.0)))
     low_flux = low_dissipation.method.interface_solver.face_flux(system, left, right, 0)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     high_flux = higher_dissipation.method.interface_solver.face_flux(
         system, left, right, 0
     )

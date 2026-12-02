@@ -44,11 +44,11 @@ def test_linear_conic_compiler_preserves_soc_block_and_decision_layout() -> None
     decision = compilation.decision_layout
     rows = compilation.stage_soc_slices[0][0]
     candidate = decision.encode(jnp.asarray([[1.0], [0.75]]), jnp.asarray([[-0.25]]))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     matrix = conic.constraint_matrix.as_dense()
     slack = conic.constraint_rhs[rows] - matrix[rows] @ candidate
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert conic.cone.cones[-1].contains(slack, tolerance=1e-12)
     np.testing.assert_allclose(slack, [0.5, -0.25], atol=1e-12)
     assert compilation.quadratic_compilation.constraint_layout.num_inequalities == 0

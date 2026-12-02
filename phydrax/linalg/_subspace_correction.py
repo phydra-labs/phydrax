@@ -11,7 +11,8 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
@@ -40,6 +41,7 @@ from ._preconditioning import (
     _sparse_assembly_policy_payload,
     _validate_setup_operator,
     AbstractPreconditionerBuilder,
+    PreconditionerRefreshPolicy,
     PreconditionerSource,
 )
 from ._properties import OperatorProperties
@@ -782,7 +784,7 @@ class AdditiveSubspaceCorrectionBuilder(AbstractPreconditionerBuilder):
         return self._builder_id
 
     @property
-    def default_refresh(self) -> str:
+    def default_refresh(self) -> PreconditionerRefreshPolicy:
         return "numeric"
 
     def properties_for(
@@ -923,7 +925,7 @@ class MultiplicativeSubspaceCorrectionBuilder(AbstractPreconditionerBuilder):
         return self._builder_id
 
     @property
-    def default_refresh(self) -> str:
+    def default_refresh(self) -> PreconditionerRefreshPolicy:
         return "numeric"
 
     def properties_for(

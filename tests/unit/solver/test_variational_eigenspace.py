@@ -9,7 +9,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import pytest
 
 import phydrax as phx
@@ -406,7 +405,7 @@ def test_functional_solver_refines_held_out_strong_eigen_residual() -> None:
     initial = held_out.ritz(solver.functions)
     trained = solver.solve(
         num_iter=40,
-        optim=optax.adam(5e-2),
+        optim=phx.optim.adam(5e-2),
         keep_best=True,
         jit=True,
         log_every=0,

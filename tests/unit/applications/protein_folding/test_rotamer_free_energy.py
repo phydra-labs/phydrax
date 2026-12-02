@@ -224,7 +224,7 @@ def test_rotamer_free_energy_scenario_2() -> None:
         atol=2e-3,
     )
     term, system, positions = _fixture()
-    permutation = np.asarray([8, 0, 6, 2, 5, 1, 7, 3, 4])
+    permutation = np.asarray([8, 0, 6, 2, 5, 1, 7, 3, 4], dtype=np.intp)
     permuted_term, permuted_system, reordered = _fixture(permutation=permutation)
     first = term.prepare(system).evaluate(positions)
     second = permuted_term.prepare(permuted_system).evaluate(reordered)

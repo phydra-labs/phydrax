@@ -119,7 +119,7 @@ def _tree_checksum(tree: Any, /) -> float:
 def _compiled_case(
     function: Any, arguments: Any, /, *, repeats: int, reference: Any | None = None
 ) -> dict[str, Any]:
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     lowered = eqx.filter_jit(function).lower(*arguments)
     started = time.perf_counter()
     executable = lowered.compile()

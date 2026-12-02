@@ -8,7 +8,7 @@ from abc import abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from enum import IntEnum
 from math import isfinite
-from typing import Any, final, NamedTuple
+from typing import Any, final, NamedTuple, TYPE_CHECKING
 
 import equinox as eqx
 import jax
@@ -16,9 +16,9 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
 import phydrax.ein as ein
+from phydrax.typing import PyTree
 
 from ..._admissibility import domain_guard, safe_norm
 from ..._array_tree import ArrayPyTreeSchema
@@ -493,7 +493,12 @@ class AbstractHybridPlantPort(StrictModule):
     execution_signature_id: eqx.AbstractVar[str]
     topology_id: eqx.AbstractVar[str]
     step_policy_id: eqx.AbstractVar[str]
-    frame_ids: eqx.AbstractVar[tuple[str, ...]]
+    if TYPE_CHECKING:
+
+        @property
+        def frame_ids(self) -> tuple[str, ...]: ...
+    else:
+        frame_ids: eqx.AbstractVar[tuple[str, ...]]
     supports_external_wrenches: eqx.AbstractVar[bool]
 
     @abstractmethod

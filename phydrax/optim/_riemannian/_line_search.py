@@ -9,7 +9,8 @@ from typing import Any
 
 import jax
 from jax import Array
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._iterative._globalization import (
     armijo_backtracking as _armijo_backtracking,

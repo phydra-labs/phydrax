@@ -25,9 +25,9 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike, DTypeLike
-from jaxtyping import PyTree
 
 import phydrax.ein as ein
+from phydrax.typing import PyTree
 
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._owned_programs import run_owned_program
@@ -4042,7 +4042,7 @@ class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
                 strict=True,
             ):
                 exact_degree = 2 * element.degree + element.topological_dimension * max(
-                    # ty: ignore[unresolved-attribute]
+                    # ty: ignore[missing-attribute]
                     coordinate_element.degree - 1,
                     0,
                 )
@@ -4056,7 +4056,7 @@ class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
                 elif block.cell_kind == "quadrilateral":
                     tensor_degree = (
                         2 * element.degree
-                        # ty: ignore[unresolved-attribute]
+                        # ty: ignore[missing-attribute]
                         + element.topological_dimension * coordinate_element.degree
                         - 1
                     )
@@ -4065,7 +4065,7 @@ class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
                 elif block.cell_kind == "hexahedron":
                     tensor_degree = (
                         2 * element.degree
-                        # ty: ignore[unresolved-attribute]
+                        # ty: ignore[missing-attribute]
                         + element.topological_dimension * coordinate_element.degree
                         - 1
                     )

@@ -14,8 +14,8 @@ class _SingleColumnSumOperator(la.AbstractLinearOperator):
     """A scalar-action provider with a one-column block capacity."""
 
     delegate: la.FunctionLinearOperator
-    source: la.ArraySpace
-    target: la.ArraySpace
+    source: la.ArraySpace  # ty: ignore[incompatible-mutable-override]
+    target: la.ArraySpace  # ty: ignore[incompatible-mutable-override]
 
     def __init__(self) -> None:
         self.source = la.ArraySpace((16,), dtype=jnp.float64)

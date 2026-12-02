@@ -33,7 +33,6 @@ For this runnable example, we choose a simple analytic “operator” that maps 
     import jax
     import jax.numpy as jnp
     import jax.random as jr
-    import optax
     import phydrax as phx
 
     key = jr.key(0)
@@ -93,7 +92,7 @@ For this runnable example, we choose a simple analytic “operator” that maps 
     term = phx.terms.ResidualPenalty(condition, source)
 
     solver = phx.solver.FunctionalSolver(functions={"u": u_hat}, terms=[term])
-    solver = solver.solve(num_iter=20, optim=optax.adam(1e-3), seed=0)
+    solver = solver.solve(num_iter=20, optim=phx.optim.adam(1e-3), seed=0)
     ```
 
 !!! note
@@ -2511,7 +2510,6 @@ certification with `certify_cad_design`.
     import jax
     import jax.numpy as jnp
     import jax.random as jr
-    import optax
     import phydrax as phx
     from phydrax.applications.compressible_flow import (
         AerodynamicCADSurfaceFunctional,
@@ -2691,7 +2689,7 @@ certification with `certify_cad_design`.
         measure_mode="area",
         key=jr.key(0),
     )
-    optimizer = optax.adam(1.0e-3)
+    optimizer = phx.optim.adam(1.0e-3)
     opt_state = optimizer.init(eqx.filter(canto, eqx.is_inexact_array))
 
     def _train_loss(model: CANTO) -> jax.Array:

@@ -98,14 +98,14 @@ def test_advance_mesh_motion_untangles_folded_mesh_with_fixed_boundary() -> None
         Decision.RELOCATE,
         Decision.ACCEPT_MOTION,
     ]
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert advance.relocation.untangling.succeeded
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     relocated = np.asarray(advance.relocation.coordinates)
     boundary = np.arange(relocated.shape[0]) != center
     np.testing.assert_array_equal(relocated[boundary], folded[boundary])
     np.testing.assert_allclose(relocated[center], (0.5, 0.5), atol=1.0e-5)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert advance.result.audit.passed
     assert advance.transition is None
 
@@ -125,19 +125,19 @@ def test_advance_mesh_motion_requests_isotropic_remesh_metric_when_squeezed() ->
     assert advance.adaptation is None
     assert advance.assessments[0].decision in (Decision.RELOCATE, Decision.REMESH)
     assert advance.assessments[-1].decision is not Decision.ACCEPT_MOTION
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert advance.relocation.accepted
     metric = advance.remesh_metric
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert metric.scope.source_id == advance.result.mesh.mesh_id
     # The reference size h = 1/4 per vertex restores isotropic reference cells.
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         np.asarray(metric.values)[:, 0, 0],
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         np.asarray(metric.values)[:, 1, 1],
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert np.all(np.asarray(metric.values)[:, 0, 0] > 1.0)
 
 

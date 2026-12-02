@@ -5,20 +5,18 @@ import equinox as eqx
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
-from jax import Array
-from jaxtyping import Key
 
 import phydrax as phx
 import phydrax.solver._functional_objective as functional_objective
+from phydrax.typing import PRNGKey
 
 
 class _NestedSampledObjective(phx.terms.AbstractSamplingTerm):
-    recorder: Callable[[Key[Array, ""]], None] = eqx.field(static=True)
+    recorder: Callable[[PRNGKey], None] = eqx.field(static=True)
     target_shift: float = eqx.field(static=True)
     label: str | None = eqx.field(static=True)
 
-    def sample(self, *, key: Key[Array, ""] = jr.key(0)) -> Any:
+    def sample(self, *, key: PRNGKey = jr.key(0)) -> Any:
         self.recorder(key)
         return {
             "target": (
@@ -32,7 +30,7 @@ class _NestedSampledObjective(phx.terms.AbstractSamplingTerm):
         functions: Mapping,
         /,
         *,
-        key: Key[Array, ""] = jr.key(0),
+        key: PRNGKey = jr.key(0),
         iter_: Any = None,
         batch: Any = None,
         **kwargs: Any,
@@ -70,7 +68,7 @@ def test_optax_materializes_each_sampled_objective_once_per_update() -> None:
 
     _solver(objective).solve(
         num_iter=4,
-        optim=optax.sgd(0.1),
+        optim=phx.optim.sgd(0.1),
         jit=True,
         keep_best=False,
         log_every=0,
@@ -90,7 +88,7 @@ def test_selection_reuses_the_optimizer_update_batch() -> None:
 
     _solver(objective).solve(
         num_iter=3,
-        optim=optax.sgd(0.1),
+        optim=phx.optim.sgd(0.1),
         evaluation_parameters=lambda _state, params: params,
         jit=False,
         keep_best=True,
@@ -118,7 +116,7 @@ def test_nested_batches_and_multiple_objectives_use_distinct_subkeys() -> None:
 
     trained = _solver(*objectives).solve(
         num_iter=2,
-        optim=optax.sgd(0.05),
+        optim=phx.optim.sgd(0.05),
         jit=False,
         keep_best=False,
         log_every=0,
@@ -163,7 +161,7 @@ def test_optax_materializes_each_integration_realization_once_per_update(
 
     solver.solve(
         num_iter=3,
-        optim=optax.sgd(0.1),
+        optim=phx.optim.sgd(0.1),
         jit=True,
         keep_best=True,
         log_every=0,

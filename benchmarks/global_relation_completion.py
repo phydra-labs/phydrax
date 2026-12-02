@@ -49,7 +49,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 from jax import Array
 
 import phydrax as phx
@@ -1028,7 +1027,7 @@ def _run_disk_optimization_strategies(
     adam_solver, adam_wall = measure_synchronized(
         lambda: base_solver.solve(
             num_iter=cfg.disk_adam_iters,
-            optim=optax.adam(1e-2),
+            optim=phx.optim.adam(1e-2),
             training=FunctionalTrainingPlan(),
             seed=1,
             jit=True,
@@ -1050,7 +1049,7 @@ def _run_disk_optimization_strategies(
     lbfgs_solver, lbfgs_wall = measure_synchronized(
         lambda: base_solver.solve(
             num_iter=cfg.disk_lbfgs_iters,
-            optim=optax.lbfgs(),
+            optim=phx.optim.lbfgs(),
             training=FunctionalTrainingPlan(),
             seed=1,
             jit=True,

@@ -509,7 +509,7 @@ def test_explicit_transition_failure_stops_game_callbacks_and_preserves_status()
 
     assert int(evaluation.status) == int(GamePolicyEvaluationStatus.TRANSITION_FAILED)
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         evaluation.trajectory.transition_evidence.attempted,
         jnp.asarray([True, False]),
     )

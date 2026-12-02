@@ -6,14 +6,15 @@ from __future__ import annotations
 
 from abc import abstractmethod
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._fingerprint import canonical_fingerprint
 from .._frozendict import frozendict
@@ -433,8 +434,16 @@ class AbstractLinearRepresentation(StrictModule):
     """Explicit finite linear coordinates for one ordered field specification."""
 
     field_spec: eqx.AbstractVar[ProductFieldSpec]
-    native_coefficient_space: eqx.AbstractVar[AbstractVectorSpace]
-    coefficient_space: eqx.AbstractVar[AbstractVectorSpace]
+    if TYPE_CHECKING:
+
+        @property
+        def native_coefficient_space(self) -> AbstractVectorSpace: ...
+
+        @property
+        def coefficient_space(self) -> AbstractVectorSpace: ...
+    else:
+        native_coefficient_space: eqx.AbstractVar[AbstractVectorSpace]
+        coefficient_space: eqx.AbstractVar[AbstractVectorSpace]
     real_coordinates: eqx.AbstractVar[AbstractRealCoordinateMap | None]
     certificate: eqx.AbstractVar[LinearRepresentationCertificate]
     numeric_version: eqx.AbstractVar[int]
@@ -472,8 +481,8 @@ class AbstractLinearRepresentation(StrictModule):
 
 class _ProductRealCoordinateMap(AbstractRealCoordinateMap, NonTrainableState):
     # Sole constructor call site passes BlockSpace instances (see __init__ types).
-    source_space: BlockSpace
-    coordinate_space: BlockSpace
+    source_space: BlockSpace  # ty: ignore[incompatible-mutable-override]
+    coordinate_space: BlockSpace  # ty: ignore[incompatible-mutable-override]
     maps: tuple[AbstractRealCoordinateMap | None, ...]
 
     def __init__(

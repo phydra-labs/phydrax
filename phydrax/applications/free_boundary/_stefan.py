@@ -10,12 +10,12 @@ from typing import Any, get_args, Literal, TypeAlias
 
 import jax
 import jax.numpy as jnp
-import optax
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
 from phydrax.optim._adam import adam
+from phydrax.optim._transformation import GradientTransformationLike
+from phydrax.typing import PyTree
 
 from ..._differentiation import ComponentAuthority, DerivativeRoute, ObjectiveKind
 from ..._doc import DOC_KEY0
@@ -626,7 +626,7 @@ def fit_stefan_pinn(
     /,
     *,
     steps: int,
-    optimizer: optax.GradientTransformation | None = None,
+    optimizer: GradientTransformationLike | None = None,
     jit: bool = True,
 ) -> StefanFitResult:
     """Optimize any Stefan representation against a typed ``StefanLoss``.
@@ -683,7 +683,7 @@ def fit_stefan_time_slabs(
     /,
     *,
     steps_per_slab: int,
-    optimizer: optax.GradientTransformation | None = None,
+    optimizer: GradientTransformationLike | None = None,
     jit: bool = True,
 ) -> StefanFitResult:
     """Train causally over increasing time slabs while carrying model parameters.

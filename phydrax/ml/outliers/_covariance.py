@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import Any, ClassVar, TypeAlias
+from typing import Any, ClassVar, Literal, TypeAlias
 
 import equinox as eqx
 import jax
@@ -102,7 +102,7 @@ class CovarianceOutlierModel(AbstractFittedModel):
     log_determinant: Array
     case_shape: tuple[int, ...] = eqx.field(static=True)
     in_size: int = eqx.field(static=True)
-    out_size: str = eqx.field(static=True)
+    out_size: Literal["scalar"] = eqx.field(static=True)
     _input_binding: ClassVar[ModelBinding] = _BLOCKWISE_BINDING
 
     def _prediction_contract(self) -> DerivativeContract:
@@ -273,7 +273,7 @@ class EllipticEnvelopeModel(AbstractFittedModel):
     threshold: Array
     case_shape: tuple[int, ...] = eqx.field(static=True)
     in_size: int = eqx.field(static=True)
-    out_size: str = eqx.field(static=True)
+    out_size: Literal["scalar"] = eqx.field(static=True)
     _input_binding: ClassVar[ModelBinding] = _BLOCKWISE_BINDING
 
     def _prediction_contract(self) -> DerivativeContract:

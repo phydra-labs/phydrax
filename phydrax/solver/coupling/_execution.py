@@ -41,7 +41,8 @@ from jax import Array
 from jax.core import ShapedArray
 from jax.sharding import NamedSharding, PartitionSpec
 from jax.tree_util import PyTreeDef
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from ..._execution_pool import PoolExecutionSignature
 from ..._execution_resources import ExecutionGroupSpec

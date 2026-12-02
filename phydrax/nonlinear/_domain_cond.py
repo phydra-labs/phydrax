@@ -427,8 +427,7 @@ def _dead_code_elimination(
 
 _domain_call.def_impl(_implementation)
 _domain_call.def_effectful_abstract_eval(_abstract)
-# JAX registers per-instance rules; its class-method annotation cannot express this.
-_domain_call.to_lojax = _lower_high_call  # ty: ignore[invalid-assignment]
+_domain_call.to_lojax = _lower_high_call
 batching.fancy_primitive_batchers[_domain_call] = _batch
 ad.primitive_jvps[_domain_call] = _jvp
 ad.primitive_linearizations[_domain_call] = _linearize
@@ -446,7 +445,7 @@ mlir.register_lowering(
 # partial-evaluation, refusal callback, and lowering remains with its owner.
 _pure_cond.def_impl(_pure_cond_implementation)
 _pure_cond.def_effectful_abstract_eval(conditionals.cond_p.abstract_eval)
-_pure_cond.to_lojax = conditionals.cond_p.to_lojax  # ty: ignore[invalid-assignment]
+_pure_cond.to_lojax = conditionals.cond_p.to_lojax
 batching.fancy_primitive_batchers[_pure_cond] = _pure_cond_batch
 ad.primitive_jvps[_pure_cond] = ad.primitive_jvps[conditionals.cond_p]
 ad.primitive_linearizations[_pure_cond] = ad.primitive_linearizations[conditionals.cond_p]

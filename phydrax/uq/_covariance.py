@@ -13,7 +13,8 @@ import jax.numpy as jnp
 from jax import Array, core as jax_core
 from jax.flatten_util import ravel_pytree
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._strict import StrictModule
 from ..linalg import (

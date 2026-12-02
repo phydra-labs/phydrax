@@ -81,7 +81,12 @@ def _check_tolerance(
 def test_stored_coverage_tolerances_and_status(
     dimension: int, relative: float, scenario: str
 ) -> None:
-    vertices = np.vstack((np.zeros((1, dimension)), np.diag(np.arange(1, dimension + 1))))
+    vertices = np.vstack(
+        (
+            np.zeros((1, dimension), dtype=np.float64),
+            np.diag(np.arange(1, dimension + 1, dtype=np.float64)),
+        )
+    )
     cells = np.arange(dimension + 1, dtype=np.int32)[None, :]
     construct = CellMesh.from_triangles if dimension == 2 else CellMesh.from_tetrahedra
     source_vertices = vertices.copy()

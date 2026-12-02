@@ -3,13 +3,17 @@
 import json
 import os
 import sys
+import zipfile
 from pathlib import Path
 from unittest.mock import Mock
 from xml.etree import ElementTree
 
 import pytest
 
-from tools import _cuda_optional_qualification as qualification
+from tools import (
+    _cuda_optional_qualification as qualification,
+    qualify_cuda_wheels as wheel_qualification,
+)
 from tools._cuda_optional_qualification import collect_profile_coverage, LibraryProfile
 
 
@@ -288,3 +292,97 @@ def test_cutensor_full_math_profile_runs_on_every_selected_device(
     assert len(hostile) == 2
     assert all("LD_LIBRARY_PATH" not in call.args[2] for call in hostile)
     assert run_profile.call_args_list[-1].args[7] == "native-host-slices"
+
+
+@pytest.mark.parametrize(
+    ("libraries", "expected_extras", "expected_direct", "reinstalls_cuest"),
+    [
+        (["cutensor"], "cuda13,cuda13-tensor", (), False),
+        (["cutensornet"], "cuda13,cuda13-tensor", (), False),
+        (["cutensor", "cutensornet"], "cuda13,cuda13-tensor", (), False),
+        (["cuest"], "cuda13", ("phydrax-cuest==0.2.2", "pyscf>=2.14.0,<3"), True),
+        (
+            ["cutensor", "cuest"],
+            "cuda13,cuda13-tensor",
+            ("phydrax-cuest==0.2.2", "pyscf>=2.14.0,<3"),
+            True,
+        ),
+    ],
+    ids=[
+        "cutensor",
+        "cutensornet",
+        "cutensor-and-cutensornet",
+        "cuest",
+        "cutensor-and-cuest",
+    ],
+)
+def test_qualify_cuda_wheels_maps_library_profiles_to_published_extras_and_local_cuest(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    libraries: list[str],
+    expected_extras: str,
+    expected_direct: tuple[str, ...],
+    reinstalls_cuest: bool,
+) -> None:
+    wheel = tmp_path / "phydrax-0.2.2-py3-none-any.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr(
+            "phydrax-0.2.2.dist-info/METADATA",
+            "Name: phydrax\nVersion: 0.2.2\nProvides-Extra: cuda13\n"
+            "Provides-Extra: cuda13-tensor\n",
+        )
+    monkeypatch.setattr(sys, "platform", "linux")
+    runner = Mock(
+        return_value={
+            "command": [],
+            "cwd": str(tmp_path),
+            "returncode": 0,
+            "timed_out": False,
+            "stdout": "",
+            "stderr": "",
+            "stdout_path": "",
+            "stderr_path": "",
+            "stdout_sha256": "",
+            "stderr_sha256": "",
+        }
+    )
+    monkeypatch.setattr(wheel_qualification, "run", runner)
+    evidence: wheel_qualification.Evidence = {
+        "timestamp": "",
+        "completed_at": "",
+        "major": 13,
+        "required_gpus": 1,
+        "command_timeout_seconds": 60.0,
+        "selected_devices": [0],
+        "libraries": libraries,
+        "library_qualification": None,
+        "artifact_directory": str(tmp_path),
+        "coverage": {},
+        "venv": str(tmp_path / "venv"),
+        "wheels": {},
+        "install": [],
+        "tests": None,
+        "audits": {},
+        "extras_gate": None,
+        "errors": [],
+        "successful": False,
+        "mode": "hardware",
+        "hardware_qualified": False,
+        "work_root": str(tmp_path),
+        "harness": {},
+        "identity": {},
+        "installation_checks": [],
+        "refusal_installation": None,
+    }
+    assert wheel_qualification.install(
+        tmp_path / "venv/bin/python",
+        {"phydrax": wheel},
+        tmp_path,
+        evidence,
+    )
+    command = runner.call_args.args[0]
+    assert f"phydrax[{expected_extras}] @ {wheel.as_uri()}" in command
+    for requirement in expected_direct:
+        assert requirement in command
+    assert ("phydrax-cuest" in command) is reinstalls_cuest
+    assert not any("[cuest" in item or ",cuest" in item for item in command)

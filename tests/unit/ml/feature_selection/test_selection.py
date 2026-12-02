@@ -3,14 +3,14 @@
 #
 
 
-from typing import Any
+from typing import Any, Literal
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import opt_einsum as oe
 import pytest
 
+import phydrax.ein as ein
 from phydrax import (
     DerivativeContract,
     DerivativeRoute,
@@ -42,7 +42,7 @@ from phydrax.ml.feature_selection import (
 class _LinearModel(AbstractArrayModel):
     coefficients: jax.Array
     in_size: int = eqx.field(static=True)
-    out_size: str = eqx.field(static=True)
+    out_size: Literal["scalar"] = eqx.field(static=True)
 
     def __init__(self, coefficients: Any) -> None:
         self.coefficients = jnp.asarray(coefficients)
@@ -51,7 +51,7 @@ class _LinearModel(AbstractArrayModel):
 
     def __call__(self, x: Any, /, *, key: Any = None) -> Any:
         del key
-        return oe.contract("...f,f->...", jnp.asarray(x), self.coefficients)
+        return ein.contract("...f,f->...", jnp.asarray(x), self.coefficients)
 
 
 _DIRECT_CONTRACT = DerivativeContract(
@@ -226,7 +226,7 @@ def test_continuous_sparse_gate_preserves_values_and_stays_finite_at_degeneracy(
     ).fit_batch(_batch())
     normalized = (scores - jnp.min(scores)) / (jnp.max(scores) - jnp.min(scores))
     expected = jax.nn.sigmoid((normalized - 0.4) / 0.25)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(result.as_trainable().gates, expected)
 
     equal = ContinuousSparseGateRecipe(
@@ -239,9 +239,9 @@ def test_continuous_sparse_gate_preserves_values_and_stays_finite_at_degeneracy(
         jnp.ones((5,)),
     )
     zero_variance = ContinuousSparseGateRecipe().fit_batch(constant_batch)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.all(jnp.isfinite(equal.as_trainable().gates))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.all(jnp.isfinite(zero_variance.as_trainable().gates))
     assert (
         equal.derivative_contract.level(DerivativeSurface.FIT_FEATURES)
@@ -282,7 +282,7 @@ def test_continuous_sparse_gate_hyperparameters_are_validated_array_leaves() -> 
     with pytest.raises(Exception, match="temperature must be finite and positive"):
         invalid_gates = jax.jit(
             lambda temperature: (
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-attribute]
                 ContinuousSparseGateRecipe(
                     temperature=temperature,
                     sparsity=0.4,
@@ -296,7 +296,7 @@ def test_continuous_sparse_gate_hyperparameters_are_validated_array_leaves() -> 
     with pytest.raises(Exception, match=r"sparsity must be finite and lie in \[0, 1\]"):
         invalid_gates = jax.jit(
             lambda sparsity: (
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-attribute]
                 ContinuousSparseGateRecipe(
                     temperature=0.2,
                     sparsity=sparsity,
@@ -347,7 +347,7 @@ def test_continuous_sparse_gate_gradients_match_its_conditional_contract() -> No
             sample_weight=weights_,
         )
         gates = (
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             ContinuousSparseGateRecipe(
                 temperature=temperature,
                 sparsity=sparsity,

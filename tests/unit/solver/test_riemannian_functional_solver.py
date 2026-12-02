@@ -8,9 +8,9 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import pytest
-from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
 import phydrax as phx
+from tests._support.tfevents import read_scalar_tags
 
 
 def _geometric_solver() -> Any:
@@ -230,9 +230,7 @@ def test_riemannian_solver_logging_and_tensorboard_diagnostics(
     assert "optimizer/riemannian/tangent_step_norm" in metric_names
     assert "optimizer/riemannian/constraint_residual_max" in metric_names
 
-    accumulator = EventAccumulator(str(tensorboard_dir))
-    accumulator.Reload()
-    scalar_tags = set(accumulator.Tags()["scalars"])
+    scalar_tags = read_scalar_tags(tensorboard_dir)
     assert "optimizer/riemannian/gradient_norm" in scalar_tags
     assert "optimizer/riemannian/tangent_step_norm" in scalar_tags
     assert "optimizer/riemannian/constraint_residual_max" in scalar_tags

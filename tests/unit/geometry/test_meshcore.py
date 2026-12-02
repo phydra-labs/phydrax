@@ -297,9 +297,10 @@ def test_intersection_simplices_partition_the_clipped_moments() -> None:
 def test_delaunay_2d_is_exactly_empty_circle_on_random_and_lattice_points() -> None:
     rng = np.random.default_rng(0)
     random_points = rng.random((200, 2))
-    lattice = np.stack(np.meshgrid(np.arange(6.0), np.arange(6.0)), axis=-1).reshape(
-        (-1, 2)
-    )
+    lattice = np.asarray(
+        np.stack(np.meshgrid(np.arange(6.0), np.arange(6.0)), axis=-1),
+        dtype=np.float64,
+    ).reshape((-1, 2))
     for points in (random_points, lattice):
         triangulation = DelaunayTriangulation(points)
         _assert_empty_circles(points, triangulation.simplices)
@@ -326,7 +327,10 @@ def test_delaunay_2d_reports_duplicates_and_rejects_collinear_points() -> None:
 def test_delaunay_3d_is_exactly_empty_sphere_and_fills_the_hull() -> None:
     rng = np.random.default_rng(1)
     random_points = rng.random((60, 3))
-    lattice = np.stack(np.meshgrid(*(np.arange(4.0),) * 3), axis=-1).reshape((-1, 3))
+    lattice = np.asarray(
+        np.stack(np.meshgrid(*(np.arange(4.0),) * 3), axis=-1),
+        dtype=np.float64,
+    ).reshape((-1, 3))
     for points in (random_points, lattice):
         tetrahedra = DelaunayTriangulation(points).simplices
         a, b, c, d = (points[tetrahedra[:, index]] for index in range(4))

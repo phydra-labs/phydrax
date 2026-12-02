@@ -12,10 +12,66 @@ continues to install the base JAX dependency, which also supports CPU execution.
 Neither command removes existing accelerator plugins or forces CPU execution;
 set `JAX_PLATFORMS=cpu` before numerical imports to select CPU at runtime.
 
-Install `phydrax[sklearn-interop]` to convert fitted scikit-learn estimators with
-`phydrax.ml.interop.from_sklearn`. The converter admits scikit-learn 1.9.1 through
-1.10.x. This is a host-side import feature, not a requirement for running the
-converted model or for the `qa` tooling.
+Core installation depends on **10 direct packages**: `cryptography`, `diffrax`,
+`equinox`, `h5py`, `jax`, `mpmath`, `numpy`, `pyyaml`, `scipy`, and
+`typing-extensions`. Built-in native implementations cover structured logging
+(Python stdlib `logging`), Ed25519 signing and mTLS (`cryptography`), tensor
+contractions and contraction path planning (`phydrax.ein` and
+`phydrax.tensor_network`), spherical harmonic and Wigner-D transforms, first-order
+and L-BFGS optimization (`phydrax.optim`), MCMC/SMC/Pathfinder sampling and
+Vehtari split-$\hat{R}$/ESS diagnostics (`phydrax.uq`), DP-SGD training
+(`phydrax.privacy`), sparse QP/MPC (`NativeHomogeneousConic`), FMI 2.0
+Co-Simulation (`ctypes`), CfRadial NetCDF-3/4, SAC/StationXML/LAS/RINEX, Triton
+XTF, NIfTI-1/2 and FreeSurfer MGH/MGZ (`NiftiImageProvider`), uncompressed
+LAS 1.0–1.4 lidar, ASTM E57 point clouds, and default uncompressed Zarr v3
+atomistic structure stores.
+
+## Optional extras
+
+All 33 public optional extras are conflict-free across domain bundles and
+toolchains. The five execution platform extras (`cpu`, `cuda13`, `metal`,
+`rocm10`, `tpu`) are mutually exclusive.
+
+| Group | Extra | Packages | Scope |
+| --- | --- | --- | --- |
+| **Platforms (7)** | `cpu` | `jax[cpu]` | Explicit CPU JAX dependency |
+| | `cuda13` | `jax[cuda13]` (Linux), `jax` (Windows), `jaxlib==0.12.0`, `phydrax-cuda-major==13.*`, `phydrax-cuda13==0.2.2`, `phydrax-cuda13-pjrt==0.2.2` (Windows) | NVIDIA CUDA 13 runtime and cuDSS/AmgX/QUDA companion |
+| | `cuda13-tensor` | `phydrax-cuda-major==13.*`, `cutensor-cu13==2.8.1`, `cutensornet-cu13==2.14.0` (Linux) | Prepared cuTENSOR (Linux/Windows) and cuTensorNet (Linux) contractions |
+| | `metal` | `phydrax-metal==0.2.2` | Apple Silicon MPS companion |
+| | `rocm10` | `jax==0.12.0`, `jaxlib==0.12.0`, `jax-rocm10-plugin==0.12.0` | AMD ROCm 10 JAX plugin (system ROCm 10.1 or optional local wheelhouse) |
+| | `tpu` | `jax[tpu]==0.12.0` | Cloud TPU upstream runtime |
+| | `meshcore` | `phydrax-meshcore==0.2.2` | Native CAD and meshing companion |
+| **Domain bundles (10)** | `atomistic` | `ase`, `MDAnalysis`, `openmm`, `ParmEd`, `backports-zstd` (`<3.14`) | Atomistic ecosystem adapters and `zstd` structure-store compression |
+| | `chemistry` | `pyscf`, `qcelemental`, `qcengine` | PySCF, QCSchema, and QCEngine quantum-chemistry interchange |
+| | `energy` | `helics`, `opendssdirect.py` | HELICS co-simulation and OpenDSS distribution-network bridge (FMI 2.0 is native) |
+| | `geo` | `h5netcdf[h5py]`, `pymseed[numpy]`, `pyproj`, `rasterio`, `xarray`, `zarr` | PROJ, GeoTIFF, miniSEED 3, xarray CF-NetCDF, and Zarr geophysical/geospatial I/O |
+| | `imaging` | `pillow`, `pydicom` | Bounded DICOM research interchange and PIV raster image loading (NIfTI/MGH is native) |
+| | `ml` | `optax`, `scikit-learn` | Optional Optax optimizer interop and `from_sklearn` estimator conversion (1.9.1–1.10.x) |
+| | `robotics` | `mujoco`, `mujoco-mjx` | MuJoCo and MJX robotics interoperability |
+| | `root` | `awkward`, `uproot` | HEP ROOT columnar trees and radiation-biophysics `dnadamage1` ROOT import |
+| | `solvers` | `clarabel`, `pyscipopt` | Clarabel host conic solver and SCIP host MILP solver |
+| | `uq` | `arviz`, `blackjax` | ArviZ `InferenceData` export (`to_arviz`) and optional `BlackJAXKernel` interop |
+| **Isolated toolchains (12)** | `grib` | `cfgrib`, `eccodes` | GRIB geophysical datasets (requires system `libeccodes`) |
+| | `ipopt` | `cyipopt` | IPOPT nonlinear programming bridge (requires system `libipopt` + C compiler) |
+| | `iree` | `iree-base-compiler`, `iree-base-runtime` | Matched IREE AOT compiler and runtime |
+| | `layout` | `gdstk` | GDSII and OASIS planar layout interchange |
+| | `onnx` | `onnxruntime` | Lightweight host ONNX Runtime inference (`load_onnx`) |
+| | `onnx-export` | `jax2onnx` | ONNX graph export |
+| | `opticstudio` | `zospy` (Windows) | Windows-only licensed Zemax OpticStudio bridge |
+| | `privacy` | `dp-accounting` | Audited Google PLD/RDP differential-privacy accounting (DP-SGD is native) |
+| | `pygmt` | `pygmt`, `xarray` | PyGMT geospatial map rendering (requires system GMT + Ghostscript) |
+| | `rosbag` | `apsw`, `rosbags` | ROS 1/2 bag and MCAP sensor admission |
+| | `tensorrt` | `mlir-tensorrt-compiler`, `mlir-tensorrt-runtime`, `tensorrt-cu13-libs` (Linux) | Pinned MLIR-TensorRT compiled inference export (`save_tensorrt`) |
+| | `xarray` | `xarray` | Standalone `xarray` DataArray/Dataset bridge without GDAL/rasterio |
+| **Contributor (4)** | `docs` | `griffelib`, `mkdocs`, `mkdocs-material`, `mkdocstrings`, `mkdocstrings-python`, `pymdown-extensions` | Documentation site build |
+| | `notebooks` | `marimo`, `matplotlib` | Interactive notebooks and plotting |
+| | `qa` | `ruff`, `scikit-build-core`, `scipy-stubs`, `ty` | Pinned linting, formatting, and static type checking |
+| | `tests` | `hypothesis`, `pytest`, `pytest-xdist` | Test runner and property-based testing |
+
+Install `phydrax[ml]` to convert fitted scikit-learn estimators with
+`phydrax.ml.interop.from_sklearn` (admitting scikit-learn 1.9.1 through 1.10.x)
+or to pass external Optax gradient transformations alongside Phydrax's native
+`phydrax.optim` optimizers.
 
 The core wheel carries the PNPL `LICENSE`, its one-line `NOTICE`, and applicable
 third-party license texts in `.dist-info/licenses/`. A source distribution also
@@ -23,11 +79,9 @@ includes notices for its fixtures and native build sources. Accelerator
 companions carry the notices for their own payloads; installing an extra does
 not license externally supplied datasets, checkpoints, or vendor runtimes.
 
-The default checkout stack selects matching JAX and JAXlib 0.12.0 releases.
-The explicitly selected oneAPI extra instead pins the experimental
-JAX 0.12.0 / JAXlib 0.11.2 combination described below. On x86-64, upstream
-wheels require AVX2 and FMA (Intel Haswell or newer). The NumPy and SciPy
-requirements already exceed JAX 0.12's minimums.
+The default checkout stack selects matching JAX and JAXlib 0.12.0 releases. On
+x86-64, upstream wheels require AVX2 and FMA (Intel Haswell or newer). The NumPy
+and SciPy requirements already exceed JAX 0.12's minimums.
 
 Phydrax authenticates the JAX 0.12.0 indexing sources before repairing premature
 address narrowing and negative-index normalization. A signed array index is
@@ -133,37 +187,33 @@ The catalog's Metal profiles remain candidates. Follow the
 installed-wheel evidence, performance methodology, and unsupported operations.
 CUDA providers and Pallas CUDA kernels are not included in the Metal companion.
 
-## Intel GPUs and Cloud TPUs
+## Cloud TPUs
 
 ```bash
-pip install "phydrax[oneapi]"  # Linux x86-64; Intel GPU driver required
 pip install "phydrax[tpu]"     # Linux x86-64 TPU VM; glibc >= 2.31
 ```
 
-These extras use upstream binaries, not Phydrax-owned Intel or TPU companions.
+This extra uses upstream binaries, not a Phydrax-owned TPU companion.
 The provider requirement is unconditional: unsupported hosts must fail
 resolution instead of silently receiving an empty accelerator extra.
 
 | Extra | Selected stack | Boundary |
 | --- | --- | --- |
-| `oneapi` | JAX 0.12.0, JAXlib 0.11.2, oneAPI plugin/PJRT 0.11.2 | JAX's minimum-JAXlib combination; not Intel's documented all-0.11.2 release |
 | `tpu` | JAX/JAXlib 0.12.0, stable libtpu `0.0.50.*` | Upstream TPU runtime; requires actual TPU hardware |
 
 JAX owns the libtpu install requirement. Host diagnostics admit compatible
 patch releases and retain the exact installed version and library digest.
 Hardware qualification applies only to the actual stack observed.
 
-The oneAPI plugin installs its pinned user-space SDK through `with-oneapi`.
-The Intel GPU compute driver remains a system prerequisite. Its JAXlib pin
-conflicts with CUDA13, Metal, and TPU: use a separate environment rather than
-relaxing metadata or bypassing version checks. Native Windows, WSL, macOS, and
-Linux ARM are not supported Intel targets for this release.
+Intel oneAPI GPU support is currently parked from public PyPI extras until
+upstream Intel JAX oneAPI publishes a matched JAX/JAXlib 0.12.0 release;
+`phydrax.backends.oneapi_environment()` remains available for inspecting
+existing user-managed environments.
 
-Select `JAX_PLATFORMS=oneapi` or `JAX_PLATFORMS=tpu` before numerical work.
-Host-only diagnostics are available through
-`phydrax.backends.oneapi_environment()` and `tpu_environment()`. Their default
-does not initialize devices. `initialize_backend=True` explicitly observes the
-selected runtime; a successful report is still not scientific qualification.
+Select `JAX_PLATFORMS=tpu` before numerical work. Host-only diagnostics are
+available through `phydrax.backends.tpu_environment()`. Its default does not
+initialize devices. `initialize_backend=True` explicitly observes the selected
+runtime; a successful report is still not scientific qualification.
 
 Keep x64 enabled for exact indices and choose each numerical role's dtype
 explicitly. Neither the x64 flag nor a vendor name proves FP64 support. TPU's
@@ -172,9 +222,9 @@ matrix multiplication. For multi-host TPU execution, configure the existing
 `RuntimeBootstrap(autodetect=True)` on every process before device discovery.
 Installation does not provision cloud resources.
 
-Intel and TPU hardware qualification remains pending. Read the
-[Intel guide](guides_oneapi_execution.md) and [TPU guide](guides_tpu_execution.md)
-for precise support boundaries and the installed-artifact workflow.
+TPU hardware qualification remains pending. Read the
+[TPU guide](guides_tpu_execution.md) for precise support boundaries and the
+installed-artifact workflow.
 Installed-wheel qualification also requires resource evidence for each declared
 compiled scientific region: lowering, compilation, first execution, and warm
 execution timings; logical retained output bytes; XLA's compiled argument,
@@ -188,7 +238,7 @@ same evidence for the example's PINN training step; a CPU run only exercises
 the recording path.
 The [retained software evidence](data/accelerator_installation.json) distinguishes
 dependency resolution, CPU compatibility, refusal behavior, and the actual
-Metal shared-source regression from unperformed Intel/TPU execution.
+Metal shared-source regression from unperformed TPU execution.
 
 ## AMD GPUs
 
@@ -198,24 +248,25 @@ On native Linux x86-64 with standard CPython 3.13:
 pip install "phydrax[rocm10]"
 ```
 
-This extra selects JAX/JAXlib and the matching AMD plugin/PJRT 0.12.0 stack
-plus the packaged ROCm 10.1.0 userspace runtime. Its `gfx942`, `gfx950`, and
-`gfx1250` payloads target the MI300/MI350 families and the published MI400/CDNA 5
-architecture, rather than a two-model allowlist. Installation does not detect the
-GPU or require a separate architecture-specific command.
-A compatible AMD kernel driver, supported OS, and device permissions remain
-system prerequisites. The unconditional runtime requirements refuse unsupported
-wheel platforms rather than silently producing a CPU-only accelerator install.
+This extra selects JAX/JAXlib and the matching AMD plugin (`jax-rocm10-plugin==0.12.0`)
+from PyPI without requiring unpublished runtime wheels. A compatible AMD kernel
+driver, supported OS, device permissions, and a compatible system/external
+ROCm 10.1 userspace runtime (or an optional locally built ROCm 10.1.0 wheelhouse
+bundle) remain system prerequisites. The unconditional plugin requirements refuse
+unsupported wheel platforms rather than silently producing a CPU-only accelerator
+install.
 
-The runtime comprises `phydrax-rocm-runtime`, `phydrax-rocm-core`,
+When using the optional local wheelhouse bundle rather than a system ROCm 10.1
+SDK, the bundle comprises `phydrax-rocm-runtime`, `phydrax-rocm-core`,
 `phydrax-rocm-libraries`, `phydrax-rocm-device-gfx1250`,
-`phydrax-rocm-device-gfx942`, and `phydrax-rocm-device-gfx950`.
-The component versions identify the upstream SDK release. Payload provenance and
-Phydrax packaging identity remain distinct.
-The loader binds the packaged native dependency closure and compiler resources
-automatically; users do not set `LD_LIBRARY_PATH`, `ROCM_PATH`, or `LLVM_PATH`.
-Foreign already-loaded runtimes and overlapping SDK distributions are refused,
-not silently mixed with the selected bundle.
+`phydrax-rocm-device-gfx942`, and `phydrax-rocm-device-gfx950` targeting
+`gfx942`, `gfx950`, and `gfx1250` for the MI300/MI350 families and published
+MI400/CDNA 5 targets. The component versions identify the upstream SDK release;
+payload provenance and Phydrax packaging identity remain distinct. When the
+bundled runtime is installed, the loader binds its packaged native dependency
+closure and compiler resources automatically; users do not set `LD_LIBRARY_PATH`,
+`ROCM_PATH`, or `LLVM_PATH`. Foreign already-loaded runtimes and overlapping SDK
+distributions are refused, not silently mixed with a bundled runtime.
 
 [AMD's GPU specifications](https://rocm.docs.amd.com/en/latest/reference/gpu-specs.html)
 map MI300A, MI300X, and MI325X to `gfx942`, and MI350P, MI350X, and MI355X to
@@ -232,14 +283,14 @@ SKUs are not inferred from a marketing family name. AMD lists MI430X availabilit
 in 2027; no separate compiler-target mapping or Phydrax hardware qualification
 is asserted for that model. Physical testing here covers MI300X only.
 
-These release commands require the runtime wheels to be published. Local builds
-do not imply PyPI publication. Build the core and runtime wheelhouse locally:
+To install against an optional locally built ROCm 10.1.0 wheelhouse bundle
+instead of a system ROCm 10.1 SDK, build the core and runtime wheelhouse locally:
 
 ```bash
 python tools/build_rocm_wheels.py --download \
   --sources .tmp/rocm-upstream --wheelhouse .tmp/rocm-wheelhouse
 uv build --wheel --out-dir .tmp/rocm-wheelhouse
-uv pip install --find-links .tmp/rocm-wheelhouse "phydrax[rocm10]"
+uv pip install --find-links .tmp/rocm-wheelhouse "phydrax[rocm10]" phydrax-rocm-runtime==10.1.0
 ```
 
 The runtime builder uses pinned upstream URLs and SHA256 identities. Normal
@@ -468,20 +519,22 @@ native execution default:
 
 | Installation | Native owner and scope |
 | --- | --- |
-| `phydrax[cuda13,cutensor]` | Device-local prepared tensor contractions |
-| `phydrax[cuda13,cutensornet]` | Fixed-path prepared contractions and separately requested shape-only path search |
-| `phydrax[cuda13,cuest]` | Nonperiodic, all-electron, real-FP64 density-fitted RHF and analytic first nuclear forces |
+| `phydrax[cuda13,cuda13-tensor]` | Device-local prepared cuTENSOR contractions (Linux and Windows) and fixed-path cuTensorNet contractions / shape-only path search (Linux x86-64 and aarch64) |
+| Local wheelhouse `phydrax-cuest==0.2.2` *(parked from public PyPI extras)* | Nonperiodic, all-electron, real-FP64 density-fitted RHF and analytic first nuclear forces |
 
 The small tensor/cuEST wrapper libraries belong to the lockstep CUDA companion.
-cuTENSOR and cuTensorNet runtimes come from their separately pinned CUDA13 wheels.
-The cuEST C runtime is a separate optional `phydrax-cuest==0.2.2` wheel built from
-the checksum-pinned NVIDIA redistributable, with its license and provenance.
-The vendor Python bindings alone do not provide this C-runtime contract.
-An unpublished local runtime wheel must be supplied through the same wheelhouse;
-building it does not publish it.
+`cuda13-tensor` pins `cutensor-cu13==2.8.1` unconditionally (so unsupported hosts
+such as macOS fail loudly rather than silently installing an empty extra) and
+`cutensornet-cu13==2.14.0` on Linux x86-64 and aarch64.
+The cuEST C runtime is a separate optional `phydrax-cuest==0.2.2` wheel built
+locally from the checksum-pinned NVIDIA redistributable under `native/cuest_runtime/`,
+with its license and provenance; it is parked from public PyPI extras until
+redistribution licensing clears. The vendor Python bindings alone do not provide
+this C-runtime contract. An unpublished local runtime wheel must be supplied
+through a local wheelhouse (`--find-links`); building it does not publish it.
 
 ```sh
-uv sync --extra cuda13 --extra cutensor --extra cutensornet --extra cuest
+uv sync --extra cuda13 --extra cuda13-tensor
 ```
 
 See [tensor execution](guides_tensor_platform.md) and
@@ -756,9 +809,9 @@ claim follows from these checks. Exact evidence and benchmark scopes are in
 The checkout benchmark identity includes the tracked `uv.lock`. `pyproject.toml`
 pins uv `0.13.5`; verify with `uv lock --check` that the lock matches the project
 metadata before running the recorded benchmark commands or any verification
-gate. The universal lock omits `phydrax-rocm-runtime`, which
-`tools/build_rocm_wheels.py` builds and which is not published, so a locked
-`rocm10` environment installs those wheels separately.
+gate. Optional locally built ROCm runtime wheels (`tools/build_rocm_wheels.py`)
+are not required by the `rocm10` extra and are installed from a local wheelhouse
+only when explicitly opting out of a system ROCm 10.1 SDK.
 
 For checkout verification on shared-memory Spark hosts, hide CUDA from CPU-only
 test workers with `CUDA_VISIBLE_DEVICES=""`, keep
@@ -1092,12 +1145,14 @@ grid, capacities, and guarded tiling, not the smaller historical `1/2/4` problem
 
 ## GPU-direct MPI interoperability
 
-`phydrax[mpi]` is opt-in interoperability support. GPU-direct mpi4jax requires a
-site-provided CUDA-aware MPI and a mpi4jax build matching both that MPI and
-JAX's CUDA major. Ordinary PyPI MPI wheels are built without CUDA support;
-shipping another MPI in the environment can also shadow the cluster's MPI and
-fabric integration. Use the site's `mpicc`, its MPI libraries, and its matching
-`mpirun` for mpi4py and mpi4jax.
+MPI interoperability is site-managed rather than published as a universal
+Phydrax extra: install site-matched `mpi4py` and `mpi4jax` built against the
+cluster's MPI runtime. GPU-direct mpi4jax requires a site-provided CUDA-aware
+MPI and a mpi4jax build matching both that MPI and JAX's CUDA major. Ordinary
+PyPI MPI wheels are built without CUDA support; shipping another MPI in the
+environment can also shadow the cluster's MPI and fabric integration. Use the
+site's `mpicc`, its MPI libraries, and its matching `mpirun` for mpi4py and
+mpi4jax.
 
 For CUDA 13, point `CUDA_ROOT` at a CUDA 13 toolkit view containing `bin`,
 `include`, and `lib` (or `lib64`). This is a build prerequisite, not a runtime

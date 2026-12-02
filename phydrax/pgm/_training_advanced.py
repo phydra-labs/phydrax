@@ -10,10 +10,11 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import optax
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.optim._transformation import GradientTransformationLike
+from phydrax.typing import PyTree
 
 from .._differentiation import ComponentAuthority, DerivativeRoute, ObjectiveKind
 from .._strict import StrictModule
@@ -162,7 +163,7 @@ def _contrastive_divergence_objective(
 
 def _persistent_kernel(
     graph: DiscreteFactorGraph,
-    optimizer: optax.GradientTransformation,
+    optimizer: GradientTransformationLike,
     /,
     *,
     context: str,
@@ -194,7 +195,7 @@ _INERT_ROOT_KEY_SEED = 0
 
 def initialize_persistent_training(
     graph: DiscreteFactorGraph,
-    optimizer: optax.GradientTransformation,
+    optimizer: GradientTransformationLike,
     chains: GibbsState,
     /,
 ) -> PersistentFactorGraphTrainingState:
@@ -211,7 +212,7 @@ def initialize_persistent_training(
 
 def persistent_contrastive_divergence_step(
     state: PersistentFactorGraphTrainingState,
-    optimizer: optax.GradientTransformation,
+    optimizer: GradientTransformationLike,
     prepared: PreparedChromaticGibbs,
     positive_assignments: ArrayLike,
     key: PRNGKey,
@@ -277,7 +278,7 @@ def persistent_contrastive_divergence_step(
 
 def stochastic_maximum_likelihood_step(
     state: PersistentFactorGraphTrainingState,
-    optimizer: optax.GradientTransformation,
+    optimizer: GradientTransformationLike,
     prepared: PreparedChromaticGibbs,
     positive_assignments: ArrayLike,
     key: PRNGKey,

@@ -3,7 +3,6 @@ from typing import Any
 import equinox as eqx
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import pytest
 
 import phydrax as phx
@@ -156,7 +155,7 @@ def test_named_diffusion_field_is_jointly_optimized_by_functional_solver() -> No
 
     trained = solver.solve(
         num_iter=80,
-        optim=optax.adam(5e-2),
+        optim=phx.optim.adam(5e-2),
         seed=8,
         jit=True,
         keep_best=True,
@@ -194,21 +193,21 @@ def test_stochastic_constraints_preserve_fixed_and_resampled_collocation_semanti
         phx.integration.per_step(target, plan),
     )
     random_a = phx.integration.materialize(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         resampled.source.target,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         resampled.source.plan,
         key=jr.key(10),
     )
     random_b = phx.integration.materialize(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         resampled.source.target,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         resampled.source.plan,
         key=jr.key(11),
     )
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert eqx.tree_equal(fixed.source.realization.batch, fixed_realization.batch)
     assert not eqx.tree_equal(random_a.batch, random_b.batch)
     assert fixed.loss({"u": observable}, key=jr.key(12)) < 1e-12

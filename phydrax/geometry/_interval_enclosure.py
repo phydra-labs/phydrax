@@ -45,7 +45,7 @@ if TYPE_CHECKING:
     from ._interval_native import NativeIntervalProgram
 
 
-type HostArray = np.ndarray | np.generic
+type HostArray = np.ndarray | np.floating[Any] | np.integer[Any] | np.bool_
 type Interval = tuple[HostArray, HostArray]
 type IntervalExecution = Literal["host", "native", "batched"]
 
@@ -76,7 +76,9 @@ _SPLIT_MAGNITUDE_LIMIT = 2.0**996
 _PRODUCT_MAGNITUDE_FLOOR = 2.0**-969
 
 
-def _sum_is_exact(first: HostArray, second: HostArray, total: HostArray, /) -> NDArray:
+def _sum_is_exact(
+    first: HostArray, second: HostArray, total: HostArray, /
+) -> NDArray[np.bool_]:
     """Whether binary64 ``total = first + second`` has no rounding error (TwoSum)."""
     if np.asarray(total).dtype.kind not in "fc":
         return np.ones(np.shape(total), dtype=np.bool_)
@@ -90,7 +92,7 @@ def _sum_is_exact(first: HostArray, second: HostArray, total: HostArray, /) -> N
 
 def _product_is_exact(
     first: HostArray, second: HostArray, product: HostArray, /
-) -> NDArray:
+) -> NDArray[np.bool_]:
     """Whether binary64 ``product = first * second`` has no rounding error (TwoProduct).
 
     The Veltkamp/Dekker error is exact only without split overflow and without
@@ -139,7 +141,7 @@ def _round_out_inexact(
     )
 
 
-def _ieee_minimum(first: HostArray, second: HostArray | float, /) -> NDArray:
+def _ieee_minimum(first: HostArray, second: HostArray | float, /) -> NDArray[Any]:
     """IEEE 754-2019 ``minimum``: -0 orders below +0 and the first NaN operand wins.
 
     NumPy leaves the operand of a signed-zero tie unspecified (x86-64 returns
@@ -153,7 +155,7 @@ def _ieee_minimum(first: HostArray, second: HostArray | float, /) -> NDArray:
     return np.asarray(np.where(take_first, first, second))
 
 
-def _ieee_maximum(first: HostArray, second: HostArray | float, /) -> NDArray:
+def _ieee_maximum(first: HostArray, second: HostArray | float, /) -> NDArray[Any]:
     """IEEE 754-2019 ``maximum``: +0 orders above -0 and the first NaN operand wins."""
     take_first = np.isnan(first) | (
         ~np.isnan(second)
@@ -162,10 +164,12 @@ def _ieee_maximum(first: HostArray, second: HostArray | float, /) -> NDArray:
     return np.asarray(np.where(take_first, first, second))
 
 
-type _IeeeExtremum = Callable[[HostArray, HostArray | float], NDArray]
+type _IeeeExtremum = Callable[[HostArray, HostArray | float], NDArray[Any]]
 
 
-def _ieee_accumulate(extremum: _IeeeExtremum, value: HostArray, axis: int, /) -> NDArray:
+def _ieee_accumulate(
+    extremum: _IeeeExtremum, value: HostArray, axis: int, /
+) -> NDArray[Any]:
     """Running IEEE extremum along ``axis`` in ``ceil(log2(extent))`` select passes.
 
     Each pass folds the adjacent earlier window into the later one, so every
@@ -264,7 +268,7 @@ def _host_interval_subtract(first: Interval, second: Interval, /) -> Interval:
         )
 
 
-def _zero_times_unbounded(left: HostArray, right: HostArray, /) -> NDArray:
+def _zero_times_unbounded(left: HostArray, right: HostArray, /) -> NDArray[np.bool_]:
     left_, right_ = np.asarray(left), np.asarray(right)
     return ((left_ == 0.0) & np.isinf(right_)) | (np.isinf(left_) & (right_ == 0.0))
 
@@ -329,7 +333,7 @@ def _host_interval_multiply(first: Interval, second: Interval, /) -> Interval:
 
 def _quotient_is_exact(
     numerator: HostArray | float, denominator: HostArray, quotient: HostArray, /
-) -> NDArray:
+) -> NDArray[np.bool_]:
     """Whether binary64 ``quotient = numerator / denominator`` is exact."""
     numerator_ = np.asarray(numerator, dtype=np.float64)
     denominator_ = np.asarray(denominator, dtype=np.float64)
@@ -541,7 +545,7 @@ def _reduce_extremum(
 ) -> Interval:
     """Reduce both endpoints over ``axes`` in the native lane order (C order of ``axes``)."""
 
-    def endpoint(bound: HostArray, /) -> NDArray:
+    def endpoint(bound: HostArray, /) -> NDArray[Any]:
         array = np.asarray(bound)
         kept = array.ndim - len(axes)
         moved = np.moveaxis(array, axes, tuple(range(kept, array.ndim)))
@@ -685,7 +689,7 @@ def _boolean_interval(value: Interval, /) -> tuple[HostArray, HostArray]:
         lower.dtype.kind != "b"
         or upper.dtype.kind != "b"
         or lower.shape != upper.shape
-        or np.any(lower & ~upper)
+        or np.any(lower & np.logical_not(upper))
     ):
         raise IntervalExtensionError("Boolean interval endpoints must be ordered.")
     return lower, upper
@@ -1302,8 +1306,10 @@ def _bernstein_range(net: Interval, first: Interval, last: Interval, /) -> Inter
     """
     degree = np.shape(net[0])[-1] - 1
     boxes = np.shape(first[0])[0]
-    lower = np.broadcast_to(np.asarray(net[0]), (boxes, *np.shape(net[0])))
-    upper = np.broadcast_to(np.asarray(net[1]), lower.shape)
+    lower = np.broadcast_to(
+        np.asarray(net[0], dtype=np.float64), (boxes, *np.shape(net[0]))
+    )
+    upper = np.broadcast_to(np.asarray(net[1], dtype=np.float64), lower.shape)
     one = (np.ones(()), np.ones(()))
     result_lower: NDArray[np.float64] | None = None
     result_upper: NDArray[np.float64] | None = None
@@ -1312,8 +1318,8 @@ def _bernstein_range(net: Interval, first: Interval, last: Interval, /) -> Inter
         for step in range(degree):
             point = last if step < index else first
             parameter = (
-                np.asarray(point[0])[:, None, None],
-                np.asarray(point[1])[:, None, None],
+                np.asarray(point[0], dtype=np.float64)[:, None, None],
+                np.asarray(point[1], dtype=np.float64)[:, None, None],
             )
             combined = interval_add(
                 interval_multiply(
@@ -1322,7 +1328,8 @@ def _bernstein_range(net: Interval, first: Interval, last: Interval, /) -> Inter
                 ),
                 interval_multiply(parameter, (row_lower[..., 1:], row_upper[..., 1:])),
             )
-            row_lower, row_upper = np.asarray(combined[0]), np.asarray(combined[1])
+            row_lower = np.asarray(combined[0], dtype=np.float64)
+            row_upper = np.asarray(combined[1], dtype=np.float64)
         value_lower = row_lower[..., 0]
         value_upper = row_upper[..., 0]
         result_lower = (
@@ -1438,7 +1445,9 @@ def _bspline_jet_interval(
         table_key = (key, degree, span, order_count)
         table = tables.get(table_key)
         if table is None:
-            table = _bspline_span_jet_table(knot_values, degree, span, order_count)
+            table = _bspline_span_jet_table(
+                np.asarray(knot_values, dtype=np.float64), degree, span, order_count
+            )
             tables[table_key] = table
         origin = (np.asarray(left), np.asarray(left))
         width = interval_subtract((np.asarray(right), np.asarray(right)), origin)
@@ -1647,7 +1656,12 @@ def _primitive(
         case "div":
             return (interval_divide(values[0], values[1]),)
         case "neg":
-            return (_round_out(-np.asarray(values[0][1]), -np.asarray(values[0][0])),)
+            return (
+                _round_out(
+                    np.negative(np.asarray(values[0][1])),
+                    np.negative(np.asarray(values[0][0])),
+                ),
+            )
         case "abs":
             return (interval_absolute(values[0]),)
         case "square":

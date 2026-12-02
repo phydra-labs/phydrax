@@ -2631,10 +2631,10 @@ class UnstructuredFiniteVolumeDiscretization(AbstractPreparedDiscretization):
                 cell_centers = jnp.asarray(moments.first_moments) / cell_volumes[:, None]
         else:
             if plan.cell_dimension == 2:
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-union-attribute]
                 face_count = connectivity.edges.shape[0]
             else:
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-union-attribute]
                 face_count = connectivity.faces.shape[0]
             # ty: ignore[invalid-argument-type]
             owner, neighbor, owner_sign = _owner_neighbor(connectivity, cell_count)

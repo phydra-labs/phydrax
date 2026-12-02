@@ -206,7 +206,7 @@ def test_compiled_heat_matches_handwritten_jit_and_parameter_gradient() -> None:
     assert compiled.layout.field_spaces[0].representation == "point_value"
     assert (
         compiled.layout.field_spaces[0].vector_space.dtype
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         == spatial.physical_space.vector_space.dtype
     )
     state = jnp.sin(jnp.pi * axis.nodes)

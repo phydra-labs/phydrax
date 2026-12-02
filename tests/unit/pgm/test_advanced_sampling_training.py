@@ -3,7 +3,6 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import optax
 import pytest
 
 import phydrax as phx
@@ -109,10 +108,10 @@ def test_joint_blocks_parallel_tempering_clusters_and_online_reducers() -> None:
         key=jax.random.key(40),
         num_sweeps=2,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert best.reduction.score == phx.pgm.factor_graph_log_score(
         graph,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         best.reduction.position,
     )
     first, first_info = jax.jit(
@@ -215,7 +214,7 @@ def test_training_objectives_persistent_chains_and_exact_em() -> None:
 
     prepared = phx.pgm.prepare_chromatic_gibbs(graph)
     chains = phx.pgm.initialize_gibbs(prepared, jnp.asarray([[0], [1]]))
-    optimizer = optax.sgd(0.01)
+    optimizer = phx.optim.sgd(0.01)
     training = phx.pgm.initialize_persistent_training(graph, optimizer, chains)
     updated = phx.pgm.persistent_contrastive_divergence_step(
         training,
@@ -294,9 +293,9 @@ def test_factor_graph_checkpoint_round_trip(tmp_path: Any) -> None:
     restored = phx.pgm.read_factor_graph_checkpoint(path)
 
     assert restored.graph.structure_id == graph.structure_id
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.array_equal(restored.belief_state.messages, belief_state.messages)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.array_equal(restored.gibbs_state.positions, gibbs_state.positions)
     assert jnp.array_equal(
         # ty: ignore[invalid-argument-type]

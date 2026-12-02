@@ -15,9 +15,9 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike, DTypeLike
-from jaxtyping import PyTree
 
 import phydrax.ein as ein
+from phydrax.typing import PyTree
 
 from .._dtype_names import inexact_result_type
 from .._trainable import fixed_field
@@ -545,8 +545,8 @@ class LocalBlockDiagonalLinearOperator(AbstractLinearOperator):
     """Homogeneous local blocks forming one global structured linear action."""
 
     blocks: Array
-    source: ArraySpace
-    target: ArraySpace
+    source: ArraySpace  # ty: ignore[incompatible-mutable-override]
+    target: ArraySpace  # ty: ignore[incompatible-mutable-override]
     num_blocks: int = eqx.field(static=True)
     input_block_size: int = eqx.field(static=True)
     output_block_size: int = eqx.field(static=True)
@@ -708,8 +708,8 @@ class BlockDiagonalLinearOperator(AbstractLinearOperator):
     """Exact block diagonal operator preserving block-vector structure."""
 
     blocks: tuple[AbstractLinearOperator, ...]
-    source: BlockSpace
-    target: BlockSpace
+    source: BlockSpace  # ty: ignore[incompatible-mutable-override]
+    target: BlockSpace  # ty: ignore[incompatible-mutable-override]
 
     def __init__(
         self,
@@ -1324,8 +1324,8 @@ class KroneckerLinearOperator(AbstractLinearOperator):
     """Kronecker product whose action contracts one factor axis at a time."""
 
     factors: tuple[AbstractLinearOperator, ...]
-    source: TensorProductSpace
-    target: TensorProductSpace
+    source: TensorProductSpace  # ty: ignore[incompatible-mutable-override]
+    target: TensorProductSpace  # ty: ignore[incompatible-mutable-override]
 
     def __init__(
         self,
@@ -1406,8 +1406,8 @@ class EmbeddedTensorProductLinearOperator(AbstractLinearOperator):
 
     local_operator: AbstractLinearOperator
     axes: tuple[int, ...] = eqx.field(static=True)
-    source: TensorProductSpace
-    target: TensorProductSpace
+    source: TensorProductSpace  # ty: ignore[incompatible-mutable-override]
+    target: TensorProductSpace  # ty: ignore[incompatible-mutable-override]
 
     @checked
     def __init__(
@@ -1587,8 +1587,8 @@ class KroneckerSumLinearOperator(AbstractLinearOperator):
     """Kronecker sum of square factors without materializing the full matrix."""
 
     factors: tuple[AbstractLinearOperator, ...]
-    source: TensorProductSpace
-    target: TensorProductSpace
+    source: TensorProductSpace  # ty: ignore[incompatible-mutable-override]
+    target: TensorProductSpace  # ty: ignore[incompatible-mutable-override]
 
     def __init__(
         self,

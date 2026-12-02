@@ -166,9 +166,9 @@ def test_overset_coupling_search_reproduces_affine_fields_and_adjoint() -> None:
     overlay = OversetCoupling.search(donor, receptor, source_scope, target_scope)
     assert not overlay.conservative
     evidence = overlay.search_evidence
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert np.all(np.asarray(evidence.found))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert evidence.method.endswith("interpolation")
     donors = np.asarray(donor.point_coordinates(source_scope))
     receptors = np.asarray(receptor.point_coordinates(target_scope))
@@ -201,7 +201,7 @@ def test_overset_coupling_search_reports_outside_and_excluded_donor_failures() -
     corner = OversetCoupling.search(
         donor, receptor, _vertex_scope(donor, identifiers[~far_corner]), first
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert np.all(np.asarray(corner.search_evidence.found))
     center = np.all(np.isclose(coordinates, 0.5), axis=1)
     with pytest.raises(phx.meshing.CouplingSearchError, match="excluded_donor=1"):
@@ -232,7 +232,7 @@ def test_contact_coupling_search_matches_gaps_and_reports_outside_and_ambiguous_
         atol=1e-12,
     )
     np.testing.assert_allclose(coupling.reference_gap, 0.01, atol=1e-12)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(coupling.search_evidence.distances, 0.01, atol=1e-12)
     with pytest.raises(phx.meshing.CouplingSearchError, match="outside=9"):
         ContactCoupling.search(

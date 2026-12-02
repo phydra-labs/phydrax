@@ -345,7 +345,8 @@ class PartiallyInputConvexNetwork(_AbstractStructuredInputModel):
     convex_input_layers: tuple[Linear, ...]
     context_layers: tuple[Linear, ...]
     state_layers: tuple[Linear, ...]
-    in_size: tuple[int | tuple[int, ...] | Literal["scalar"], ...]
+    # Structured 2-input model: in_size stores (context_size, convex_size).
+    in_size: tuple[_CanonicalSize, _CanonicalSize]
     out_size: Literal["scalar"]
     width_size: int
     activation: ConvexActivation

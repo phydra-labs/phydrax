@@ -254,7 +254,6 @@ _DEFERRED_EXPORTS = {
     "MTImpedanceData": "._em_formats",
     "read_edi_impedance": "._em_formats",
     "read_emtf_xml_impedance": "._em_formats",
-    "GeodeticFormatDependencyError": "._geodetic_formats",
     "read_rinex_observations": "._geodetic_formats",
     "read_sinex_positions": "._geodetic_formats",
     "RINEXObservationData": "._geodetic_formats",
@@ -493,7 +492,6 @@ _DEFERRED_EXPORTS = {
     "StationXMLMetadata": "._waveform_formats",
     "QualifiedWellLog": "._well_formats",
     "read_las_curve": "._well_formats",
-    "WellFormatDependencyError": "._well_formats",
 }
 
 
@@ -639,7 +637,6 @@ if TYPE_CHECKING:
     from ._electrical_formats import ElectricalTabularSurvey, read_electrical_survey_csv
     from ._em_formats import MTImpedanceData, read_edi_impedance, read_emtf_xml_impedance
     from ._geodetic_formats import (
-        GeodeticFormatDependencyError,
         read_rinex_observations,
         read_sinex_positions,
         RINEXObservationData,
@@ -1047,7 +1044,7 @@ if TYPE_CHECKING:
         StationChannelMetadata,
         StationXMLMetadata,
     )
-    from ._well_formats import QualifiedWellLog, read_las_curve, WellFormatDependencyError
+    from ._well_formats import QualifiedWellLog, read_las_curve
 
 
 __all__ = [
@@ -1385,7 +1382,6 @@ __all__ = [
     "MTImpedanceData",
     "read_edi_impedance",
     "read_emtf_xml_impedance",
-    "GeodeticFormatDependencyError",
     "read_rinex_observations",
     "read_sinex_positions",
     "RINEXObservationData",
@@ -1396,7 +1392,6 @@ __all__ = [
     "read_icgem_gfc",
     "QualifiedWellLog",
     "read_las_curve",
-    "WellFormatDependencyError",
     "OpenPMDLaserEnvelopeError",
     "OpenPMDLaserEnvelopeExportResult",
     "OpenPMDLaserEnvelopeImportPolicy",

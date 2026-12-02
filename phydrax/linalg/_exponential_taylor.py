@@ -13,7 +13,8 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._admissibility import guard_derivative_validity
 from ..typing import PRNGKey

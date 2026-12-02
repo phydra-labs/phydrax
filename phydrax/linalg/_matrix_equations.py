@@ -105,8 +105,8 @@ class MatrixEquationLinearOperator(AbstractLinearOperator):
     terms: tuple[MatrixEquationTerm, ...]
     row_space: AbstractVectorSpace
     column_space: AbstractVectorSpace
-    source: ArraySpace
-    target: ArraySpace
+    source: ArraySpace  # ty: ignore[incompatible-mutable-override]
+    target: ArraySpace  # ty: ignore[incompatible-mutable-override]
 
     def __init__(
         self,

@@ -16,9 +16,9 @@ import jax.numpy as jnp
 import jax.random as jr
 from jax import Array, core as jax_core
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
 from phydrax._strict import StrictModule
+from phydrax.typing import PyTree
 
 from ..stochastic._wiener import WienerRealization
 from ._delay import (
@@ -186,8 +186,8 @@ class _DelayDiffusionVectorField(StrictModule):
 class _PathConsistentDelayInterpolation(dfx.AbstractLocalInterpolation):
     """Euler local extension evaluated on the integration Wiener path."""
 
-    t0: Array  # ty: ignore[invalid-attribute-override]
-    t1: Array  # ty: ignore[invalid-attribute-override]
+    t0: Array  # ty: ignore[incompatible-attribute-override]
+    t1: Array  # ty: ignore[incompatible-attribute-override]
     y0: Array
     drift: Array
     diffusion: _FrozenDelayDiffusion
@@ -510,7 +510,7 @@ class _StochasticRetardedSolver(_RetardedSolver):
     geometry: Any
 
     @property
-    def interpolation_cls(  # ty: ignore[invalid-attribute-override]
+    def interpolation_cls(
         self,
     ) -> _PathConsistentInterpolationFactory:
         return _PathConsistentInterpolationFactory(

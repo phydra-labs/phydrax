@@ -100,7 +100,7 @@ class HyperRectangle(AbstractGeometry):
         return self._label
 
     @property
-    def adf(self) -> Callable[[Array], Array]:
+    def adf(self) -> Callable[[Array], Array]:  # ty: ignore[incompatible-property-override]
         return self._adf
 
     @property

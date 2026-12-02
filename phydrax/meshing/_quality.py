@@ -847,8 +847,10 @@ def _measure_rule(kind: str, /) -> _MeasureRule:
     under a JAX transformation, where a JAX tabulation would be traced.
     """
 
-    gauss = np.asarray((0.5 - 0.5 / np.sqrt(3.0), 0.5 + 0.5 / np.sqrt(3.0)))
-    gauss_weights = np.asarray((0.5, 0.5))
+    gauss = np.asarray(
+        (0.5 - 0.5 / np.sqrt(3.0), 0.5 + 0.5 / np.sqrt(3.0)), dtype=np.float64
+    )
+    gauss_weights = np.asarray((0.5, 0.5), dtype=np.float64)
     match kind:
         case "hexahedron":
             points = np.stack(np.meshgrid(gauss, gauss, gauss, indexing="ij"), -1)
@@ -869,7 +871,9 @@ def _measure_rule(kind: str, /) -> _MeasureRule:
             )
             weights = 0.5 * gauss_weights
         case "pyramid":
-            collapsed = np.stack(np.meshgrid(gauss, gauss, gauss, indexing="ij"), -1)
+            collapsed = np.stack(
+                np.meshgrid(gauss, gauss, gauss, indexing="ij"), -1, dtype=np.float64
+            )
             collapsed = collapsed.reshape(-1, 3)
             height = collapsed[:, 2:3]
             points = np.concatenate(
@@ -3057,7 +3061,7 @@ def _block_centroids(kind: str, points: Array, /) -> tuple[Array, Array]:
         volumes.append(volume)
         moments.append(jnp.sum(volume[..., None] * centroid, axis=1))
     total = jnp.sum(jnp.concatenate(volumes, axis=1), axis=1)
-    # ty: ignore[invalid-return-type]
+    # ty: ignore[invalid-explicit-return]
     return sum(moments), total
 
 

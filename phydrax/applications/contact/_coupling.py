@@ -10,7 +10,8 @@ from typing import Any
 import equinox as eqx
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from ..._strict import StrictModule
 from ...discretization.contact._compiled_search import (

@@ -8,11 +8,11 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import opt_einsum as oe
 import pytest
 
 import phydrax as phx
 import phydrax.axes as cx
+import phydrax.ein as ein
 
 
 def _batch(*, mask: Any = None) -> Any:
@@ -55,7 +55,7 @@ def test_factorized_form_matches_dense_contraction_without_full_grid() -> None:
 
     evaluation = phx.integration.factorized_inner_product(field, field, batch)
     dense = field.contract().data
-    expected = oe.contract(
+    expected = ein.contract(
         "xyi,xyj,x,y->ij",
         jnp.conj(dense),
         dense,

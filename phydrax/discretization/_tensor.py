@@ -241,6 +241,8 @@ class AbstractStrongFormDiscretization(AbstractPreparedDiscretization):
     only for analysis or small systems.
     """
 
+    support: eqx.AbstractVar[DiscreteSupport]
+
     @property
     @abc.abstractmethod
     def state_shape(self) -> tuple[int, ...]:

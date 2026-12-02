@@ -10,13 +10,13 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import opt_einsum as oe
 import pytest
-import trimesh
 
 import phydrax as phx
 import phydrax._spectral as multiresolution
 import phydrax.discretization as spectral
+import phydrax.ein as ein
+from tests._support.mesh_primitives import icosphere_mesh
 
 
 def _assert_finite_model_gradient(model: Any, loss: Any) -> None:
@@ -368,19 +368,16 @@ def test_stiffness_plan_rejects_negative_semidefinite_operator() -> None:
 
 
 def test_triangle_mesh_plan_preserves_sparse_sphere_eigenspace_multiplicities() -> None:
-    mesh = trimesh.creation.icosphere(subdivisions=3, radius=1.0)
-    triangle_mesh = phx.geometry.simplicial.TriangleMesh(
-        np.asarray(mesh.vertices),
-        np.asarray(mesh.faces),
-    )
+    vertices, faces = icosphere_mesh(3, radius=1.0)
+    triangle_mesh = phx.geometry.simplicial.TriangleMesh(vertices, faces)
     plan = phx.graph.spectral_discretization_from_triangle_mesh(
         triangle_mesh,
         n_modes=9,
     )
     eigenvalues = np.asarray(plan.eigenvalues)
 
-    assert plan.analysis.shape == (9, mesh.vertices.shape[0])
-    assert plan.synthesis.shape == (mesh.vertices.shape[0], 9)
+    assert plan.analysis.shape == (9, vertices.shape[0])
+    assert plan.synthesis.shape == (vertices.shape[0], 9)
     assert np.allclose(plan.analysis @ plan.synthesis, np.eye(9), atol=1e-6)
     assert np.isclose(eigenvalues[0], 0.0, atol=1e-8)
     assert np.allclose(eigenvalues[1:4], 2.0, rtol=0.02)
@@ -648,9 +645,9 @@ def test_eqgino_is_rotation_and_reflection_equivariant() -> None:
 
     for orthogonal in transforms:
         transformed_batch = batch_for(
-            oe.contract("ij,pj->pi", orthogonal, source_coordinates),
+            ein.contract("ij,pj->pi", orthogonal, source_coordinates),
             representation.transform(source_values, orthogonal),
-            oe.contract("ij,pj->pi", orthogonal, query_coordinates),
+            ein.contract("ij,pj->pi", orthogonal, query_coordinates),
         )
         transformed = model(transformed_batch)
         expected = representation.transform(reference, orthogonal)

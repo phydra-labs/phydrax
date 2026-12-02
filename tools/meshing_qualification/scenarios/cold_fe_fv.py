@@ -162,7 +162,7 @@ def _fv_worker(phase: str, archive: Path, /) -> dict[str, object]:
         np.asarray(restored.content_state.conservative_content), axis=0
     )
     continued_content = np.sum(
-        np.asarray(state.content_state.conservative_content), axis=0
+        np.asarray(state.content_state.conservative_content, dtype=np.float64), axis=0
     )
     ledger = continued.accepted_flux_integrals
     source_integral, boundary_integral, net_integral = ledger.conservation_sums()

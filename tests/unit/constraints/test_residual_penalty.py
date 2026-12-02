@@ -197,7 +197,7 @@ def test_residual_penalty_fixed_sampling_reuses_batch_and_honors_override() -> N
     fixed_term = ResidualPenalty(condition, phx.integration.fixed(realization))
 
     batch0 = _batch(realization)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     batch1 = _batch(fixed_term.source.realization)
     assert isinstance(batch0, PointBatch)
     assert isinstance(batch1, PointBatch)
@@ -241,7 +241,7 @@ def test_residual_penalty_fixed_sampling_coord_separable() -> None:
     term = ResidualPenalty(condition, phx.integration.fixed(realization))
 
     batch0 = _batch(realization)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     batch1 = _batch(term.source.realization)
     assert isinstance(batch0, GridBatch)
     assert isinstance(batch1, GridBatch)

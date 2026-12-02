@@ -1507,7 +1507,7 @@ def _compiled_phase(
     """Lower, compile, call once and warm one ahead-of-time executable."""
     jitted = eqx.filter_jit(function)
     executable, compilation = measure_lower_and_compile(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         lambda: jitted.lower(*arguments),
         lambda lowered: lowered.compile(),
     )

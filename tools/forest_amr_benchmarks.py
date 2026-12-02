@@ -103,9 +103,9 @@ def _scale(maximum_level: int, cycles: int, /) -> dict[str, object]:
         jnp.exp(-40.0 * jnp.sum((jnp.asarray(centers) - 0.3) ** 2, axis=1)),
         0.0,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     advect_before = _advect._cache_size()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     transfer_before = _transfer._cache_size()
     adapt_seconds = []
     transition_seconds = []
@@ -165,9 +165,9 @@ def _scale(maximum_level: int, cycles: int, /) -> dict[str, object]:
         "leaf_counts": leaf_counts,
         "distinct_workset_signatures": len(set(workset_signatures)),
         "distinct_transfer_signatures": len(set(transfer_signatures)),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         "advect_executables": _advect._cache_size() - advect_before,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         "transfer_executables": _transfer._cache_size() - transfer_before,
         "maximum_conservation_residual": max(residuals, default=0.0),
         "adapt_seconds_median": float(np.median(adapt_seconds)),

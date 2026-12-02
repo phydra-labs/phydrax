@@ -13,9 +13,9 @@ import equinox as eqx
 import jax.numpy as jnp
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
 import phydrax.axes as cx
+from phydrax.typing import PyTree
 
 from .._fingerprint import array_tree_fingerprint
 from .._frozendict import frozendict

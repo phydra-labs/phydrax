@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import replace
 from math import prod
-from typing import Literal, TypeAlias
+from typing import ClassVar, Literal, TypeAlias
 
 import equinox as eqx
 import jax
@@ -115,7 +115,7 @@ def _convolution_contract(model: CNO | UNO) -> ConfiguredOperatorContract:
     """
     from phydrax.nn.operator.catalog import operator_architecture_contract
 
-    contract = operator_architecture_contract(model.operator_architecture)
+    contract = operator_architecture_contract(model._declared_architecture())
     if model.support_plan.periodic:
         return contract
     return replace(
@@ -621,7 +621,7 @@ class _CNOBlock(StrictModule):
 class CNO(AbstractOperatorModel):
     """Boundary-declared anti-aliased Convolutional Neural Operator."""
 
-    operator_architecture = "CNO"
+    operator_architecture: ClassVar[str | None] = "CNO"
     _operator_contract_builder = staticmethod(_convolution_contract)
 
     in_size: int | Literal["scalar"]
@@ -845,7 +845,7 @@ class CNO(AbstractOperatorModel):
 class UNO(AbstractOperatorModel):
     """Boundary-declared U-shaped operator with measure-aware resampling."""
 
-    operator_architecture = "UNO"
+    operator_architecture: ClassVar[str | None] = "UNO"
     _operator_contract_builder = staticmethod(_convolution_contract)
 
     in_size: int | Literal["scalar"]

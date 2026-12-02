@@ -46,7 +46,10 @@ def is_pyscf_available() -> bool:
 
 def require_pyscf() -> tuple[Any, Any, Any]:
     if not is_pyscf_available():
-        raise ImportError("PySCF execution requires optional dependency 'pyscf'.")
+        raise ImportError(
+            "PySCF execution requires optional dependency 'pyscf'; "
+            "install phydrax[chemistry]."
+        )
     return (
         importlib.import_module("pyscf.gto"),
         importlib.import_module("pyscf.scf"),
@@ -281,7 +284,10 @@ class PySCFProvider(AbstractElectronicProvider):
         self, calculation: ElectronicCalculationPlan, /
     ) -> PreparedPySCFCalculation:
         if not is_pyscf_available():
-            raise ImportError("PySCF execution requires optional dependency 'pyscf'.")
+            raise ImportError(
+                "PySCF execution requires optional dependency 'pyscf'; "
+                "install phydrax[chemistry]."
+            )
         self.capabilities.require(calculation)
         model = calculation.model_chemistry
         if model.method.family not in (

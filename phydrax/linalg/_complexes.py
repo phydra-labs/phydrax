@@ -15,7 +15,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array, core
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._strict import StrictModule
 from ..typing import parse, PRNGKey
@@ -89,8 +90,8 @@ def coordinate_space(space: AbstractVectorSpace, /) -> ArraySpace:
 @final
 class _CoordinateOperator(AbstractLinearOperator):
     operator: AbstractLinearOperator
-    source: ArraySpace
-    target: ArraySpace
+    source: ArraySpace  # ty: ignore[incompatible-mutable-override]
+    target: ArraySpace  # ty: ignore[incompatible-mutable-override]
 
     def __init__(self, operator: AbstractLinearOperator, /) -> None:
         self.operator = operator
@@ -395,8 +396,8 @@ def hodge_laplacian(
 @final
 class _CoordinateMassOperator(AbstractLinearOperator):
     paired_space: AbstractVectorSpace
-    source: ArraySpace
-    target: ArraySpace
+    source: ArraySpace  # ty: ignore[incompatible-mutable-override]
+    target: ArraySpace  # ty: ignore[incompatible-mutable-override]
 
     def __init__(self, space: AbstractVectorSpace, /) -> None:
         self.paired_space = space

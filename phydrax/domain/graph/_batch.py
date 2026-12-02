@@ -4,9 +4,8 @@
 
 from collections.abc import Iterator, Mapping
 
-from jaxtyping import PyTree
-
 import phydrax.axes as cx
+from phydrax.typing import PyTree
 
 from ..._frozendict import frozendict
 from ..._strict import StrictModule
@@ -19,7 +18,7 @@ GRAPH_ENTITY_INDEX_KEY = "__phydrax_graph_entity_index__"
 GRAPH_GRAPH_INDEX_KEY = "__phydrax_graph_index__"
 
 
-class GraphBatch(StrictModule, Mapping[str, PyTree[cx.AxisArray]]):  # ty: ignore[invalid-method-override]
+class GraphBatch(StrictModule, Mapping[str, PyTree[cx.AxisArray]]):  # ty: ignore[incompatible-method-override]
     """A sampled graph-domain batch with topology and named graph axes.
 
     `GraphBatch` mirrors `PointBatch` for finite graph supports while carrying the

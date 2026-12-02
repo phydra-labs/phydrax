@@ -312,7 +312,7 @@ def test_spatial_dosimetry_refuses_wrong_quantity_and_grid() -> None:
     ).integrate(series)
     support = integrated.asset.field.support
     shifted = phx.imaging.MedicalImageSupport(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         support.spatial_shape,
         phx.imaging.ImageIndexAffine(
             np.asarray(
@@ -324,7 +324,7 @@ def test_spatial_dosimetry_refuses_wrong_quantity_and_grid() -> None:
                 )
             ),
             "voxel-index",
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             support.spatial_affine.coordinate_contract,
             phx.imaging.ImageAxisConvention.LPS,
         ),

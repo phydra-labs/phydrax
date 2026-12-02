@@ -52,7 +52,7 @@ import ntpath
 import os
 import stat
 import sys
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from functools import cache
 from typing import NoReturn
@@ -454,7 +454,7 @@ def _sid_text(sid: bytes) -> str:
 
 
 @contextmanager
-def _creation_security(enabled: bool) -> Iterator[ctypes.c_void_p]:
+def _creation_security(enabled: bool) -> Generator[ctypes.c_void_p, None, None]:
     descriptor = ctypes.c_void_p()
     kernel, _, security = _apis()
     if enabled:

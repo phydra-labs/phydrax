@@ -14,7 +14,8 @@ import jax.numpy as jnp
 import jax.random as jr
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._probability import AbstractProbabilityLaw
 from .._strict import StrictModule

@@ -132,7 +132,7 @@ def test_monolithic_heat_exchange_is_conservative_and_implicit() -> None:
     result = phx.solver.solve_reactive_monolithic_step(prepared, state)
     assert result.successful
     assert result.accepted_state.fluid.temperature[0] < state.fluid.temperature[0]
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.abs(result.evaluation.energy_residual) < 1.0e-12
 
 
@@ -145,7 +145,7 @@ def test_monolithic_implicit_drag_closes_momentum() -> None:
     assert result.successful
     assert result.accepted_state.particle_velocity[0, 0] > 0.0
     assert result.accepted_state.fluid.velocity[0, 0] < 1.0
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.linalg.norm(result.evaluation.momentum_residual) < 1.0e-12
 
 
@@ -185,7 +185,7 @@ def test_monolithic_species_exchange_closes_inventory() -> None:
         state,
     )
     assert result.successful
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.max(jnp.abs(result.evaluation.species_residual)) < 1.0e-12
     assert not jnp.isclose(
         result.accepted_state.fluid.species_concentration[0, 0],
@@ -246,5 +246,5 @@ def test_stiff_monolithic_exchange_converges_without_staggered_iterations() -> N
         state,
     )
     assert result.successful
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.linalg.norm(result.evaluation.momentum_residual) < 1.0e-12

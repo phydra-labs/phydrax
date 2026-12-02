@@ -84,7 +84,7 @@ def _case(atom_count: int, features: int, repeats: int, /) -> dict[str, Any]:
         )
         arguments = (potential, batch, execution, batch.positions)
         # Equinox's annotation erases its documented compiled .lower interface.
-        lowering = _COMPILED_EVALUATE.lower  # ty: ignore[unresolved-attribute]
+        lowering = _COMPILED_EVALUATE.lower  # ty: ignore[missing-attribute]
         executable, phases = measure_lower_and_compile(
             partial(lowering, *arguments), methodcaller("compile")
         )

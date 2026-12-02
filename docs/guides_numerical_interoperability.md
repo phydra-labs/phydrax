@@ -2227,7 +2227,7 @@ route against its exact discrete recursion, a `"uniform-rate"` and `"sample"`
 coupling in which the node owns the conduction, an FMU discard (early return at its
 temperature cutout) that restores the zone, bitwise replay after a restored
 rejection, an unrecoverable rejection without restore, and every refusal above.
-Without FMPy or a C compiler these checks skip as inconclusive.
+Without a C compiler to build the FMU specimen these checks skip as inconclusive.
 
 ## Bounded and distributed execution
 
@@ -2615,8 +2615,9 @@ support, and the runner, and the captured runtime environment.
 | `failed` | A node failed, a reference does not resolve in a collection that completed, or a scaling scenario names a row that `benchmarks/numerical_interoperability.py` does not register. |
 | `inconclusive` | Collection failed for the reference (a failed module, package, or directory collector covering it, or a collection that aborted, for example on a conftest import error), a node was skipped or not observed (including a route that missed `--route-timeout`), or an optional provider is unavailable. |
 
-The FMI scenario declares FMPy and a native C compiler as optional providers. Without
-either, its nodes skip and the scenario is inconclusive, never passed. Unselected
+The FMI scenario declares a native C compiler as an optional provider (the FMI
+2.0 Co-Simulation `ctypes` loader is built in). Without a C compiler, its nodes
+skip and the scenario is inconclusive, never passed. Unselected
 scenarios make the report outcome `inconclusive`. The exit status is nonzero when a
 selected scenario failed or was inconclusive. Scaling scenarios qualify resource
 admission (bounded worksets, materialization budgets, route sizes) as operational

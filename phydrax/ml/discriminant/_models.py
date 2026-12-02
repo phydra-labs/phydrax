@@ -239,7 +239,7 @@ class LinearDiscriminantModel(AbstractFittedModel):
     coefficients: Array
     intercepts: Array
     labels: Array = fixed_field()
-    target_schema: TargetSchema
+    target_schema: TargetSchema  # ty: ignore[incompatible-mutable-override]
     case_shape: tuple[int, ...] = eqx.field(static=True)
     in_size: int = eqx.field(static=True)
     out_size: int = eqx.field(static=True)
@@ -303,7 +303,7 @@ class QuadraticDiscriminantModel(AbstractFittedModel):
     log_priors: Array
     log_determinants: Array
     labels: Array = fixed_field()
-    target_schema: TargetSchema
+    target_schema: TargetSchema  # ty: ignore[incompatible-mutable-override]
     case_shape: tuple[int, ...] = eqx.field(static=True)
     in_size: int = eqx.field(static=True)
     out_size: int = eqx.field(static=True)

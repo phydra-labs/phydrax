@@ -341,8 +341,8 @@ linear state storage.
 Equations that depend on future state are not causal initial-value problems.
 `solve_functional_differential` instead treats the whole trajectory as a piecewise
 Chebyshev--Lobatto polynomial unknown and solves differential, continuity, boundary,
-periodic, phase, and observation residuals by global Optimistix root finding or least
-squares. Every interval uses ascending endpoint-inclusive reference nodes, analytic
+periodic, phase, and observation residuals by global native `phydrax.nonlinear`
+root finding or `phydrax.optim` least squares. Every interval uses ascending endpoint-inclusive reference nodes, analytic
 barycentric interpolation weights, and Clenshaw--Curtis weights for the unweighted
 Lebesgue residual measure.
 
@@ -372,6 +372,12 @@ mesh to physical time. Callbacks then receive
 `FunctionalDifferentialContext(args, parameters, period)`, and the solution exposes
 the inferred `parameters` and `period`. With no inferred quantities, callbacks receive
 the original `args` unchanged.
+
+With `method="auto"`, square systems require a root while overdetermined systems
+seek a least-squares stationary point. A small least-squares gradient alone is
+not a root certificate. If `throw=False`, a failed solve returns its diagnostic
+state, but it cannot supply implicit derivatives. The plan's `adjoint` policies
+can configure the tangent and transpose solves for either method.
 
 ## Capability matrix
 

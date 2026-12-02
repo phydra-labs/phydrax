@@ -25,7 +25,7 @@ from tools.metrix_benchmarks import run_state_geometry_benchmarks
 
 def test_abstract_state_geometry_contract_is_exported_and_abstract() -> None:
     with pytest.raises(TypeError):
-        # ty: ignore[call-non-callable, missing-argument]
+        # ty: ignore[abstract-class-instantiation, missing-argument]
         AbstractStateGeometry()
 
     geometry = EuclideanStateGeometry()

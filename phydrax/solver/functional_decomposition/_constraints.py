@@ -8,7 +8,11 @@ import math
 
 import equinox as eqx
 import jax.random as jr
-import optax
+
+from phydrax.optim._transformation import (
+    GradientTransformationExtraArgsLike,
+    GradientTransformationLike,
+)
 
 from ..._sampling._addressing import derive_key, SampleAddress
 from ..._strict import StrictModule
@@ -87,7 +91,7 @@ def solve_augmented_interface(
     solver: FunctionalSolver,
     constraint_index: int,
     plan: AugmentedInterfacePlan,
-    optimizer: optax.GradientTransformation | optax.GradientTransformationExtraArgs,
+    optimizer: GradientTransformationLike | GradientTransformationExtraArgsLike,
     /,
     *,
     seed: int = 0,

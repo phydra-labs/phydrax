@@ -4,27 +4,30 @@
 
 from __future__ import annotations
 
-import importlib.metadata
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast, get_args, Literal, TypeAlias
 
-import blackjax
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-from blackjax.mcmc.hmc import HMCState
-from blackjax.mcmc.nuts import NUTSInfo
 from jax import Array
 from jax.flatten_util import ravel_pytree
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._fingerprint import array_tree_fingerprint
 from .._frozendict import frozendict
+from .._sampling._hamiltonian_primitives import (
+    build_nuts_kernel,
+    HMCState,
+    nuts_init,
+    NUTSInfo,
+)
 from .._strict import StrictModule
 from ..nn.flows import AbstractFlowDistribution
 from ..typing import checked
@@ -468,8 +471,8 @@ def sample_flow_nuts(
     if not jnp.isfinite(initial_step) or initial_step <= 0.0:
         raise ValueError("initial_step_size must be positive and finite.")
     doublings = int(max_num_doublings)
-    if doublings <= 0:
-        raise ValueError("max_num_doublings must be positive.")
+    if not 1 <= doublings <= 31:
+        raise ValueError("max_num_doublings must be in [1, 31].")
     method = _validate_chain_method(chain_method)
     if resume_from is not None and initial_positions is not None:
         raise ValueError("initial_positions cannot be supplied when resuming flow NUTS.")
@@ -522,7 +525,6 @@ def sample_flow_nuts(
         "dtype": flat_reference.dtype.str,
         "config": flow_config.as_dict(),
         "flow_architecture": "native-affine-coupling",
-        "optax_version": importlib.metadata.version("optax"),
         "root_key": [int(value) for value in jr.key_data(root_key).reshape(-1)],
     }
     compatibility = (
@@ -685,7 +687,7 @@ def _prepare_flow_nuts_run(
             warmup_durations,
             nuts_adaptation_duration,
         ) = _adapt_mcmc(
-            blackjax.nuts,
+            "nuts",
             flat_logdensity,
             flat_positions,
             warmup_keys=warmup_keys,
@@ -1217,7 +1219,7 @@ def _advance_nuts_collect(
     max_num_doublings: int,
     chain_method: ChainMethod,
 ) -> tuple[HMCState, Array, NUTSInfo]:
-    kernel = blackjax.nuts.build_kernel()
+    kernel = build_nuts_kernel()
 
     def run_chain(
         state: HMCState,
@@ -1325,10 +1327,8 @@ def _initialize_nuts_states(
     chain_method: ChainMethod,
 ) -> HMCState:
     if chain_method == "vectorized":
-        return jax.vmap(lambda value: blackjax.nuts.init(value, logdensity_fn))(positions)
-    return _stack_trees(
-        [blackjax.nuts.init(position, logdensity_fn) for position in positions]
-    )
+        return jax.vmap(lambda value: nuts_init(value, logdensity_fn))(positions)
+    return _stack_trees([nuts_init(position, logdensity_fn) for position in positions])
 
 
 @eqx.filter_jit
@@ -1345,7 +1345,7 @@ def _advance_composite_chains(
     max_num_doublings: int,
     chain_method: ChainMethod,
 ) -> tuple[HMCState, Array, _FlowNUTSMetrics]:
-    kernel = blackjax.nuts.build_kernel()
+    kernel = build_nuts_kernel()
 
     def run_chain(
         flow_value: AbstractFlowDistribution,
@@ -1368,7 +1368,7 @@ def _advance_composite_chains(
                 logdensity_fn,
                 num_steps=num_global_steps,
             )
-            local_state = blackjax.nuts.init(flow_state.position, logdensity_fn)
+            local_state = nuts_init(flow_state.position, logdensity_fn)
             local_keys = jax.vmap(lambda index: jr.fold_in(local_base_key, index))(
                 jnp.arange(num_local_steps, dtype=jnp.uint32)
             )
@@ -1643,7 +1643,7 @@ def _read_flow_nuts_checkpoint(
             "Flow-NUTS checkpoint entered a frozen phase before adaptation completed."
         )
 
-    one_state = blackjax.nuts.init(flat_reference, flat_logdensity)
+    one_state = nuts_init(flat_reference, flat_logdensity)
     state_template = jax.tree_util.tree_map(
         lambda value: jnp.broadcast_to(value, (chains, *value.shape)),
         one_state,

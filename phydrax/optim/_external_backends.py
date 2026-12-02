@@ -16,7 +16,8 @@ import numpy as np
 from jax import Array
 from jax.flatten_util import ravel_pytree
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._tree_math import validate_real_inexact_tree
 from ..linalg import (

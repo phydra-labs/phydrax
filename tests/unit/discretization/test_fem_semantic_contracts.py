@@ -183,7 +183,7 @@ def test_transfer_distinguishes_raw_dual_and_hilbert_adjoint() -> None:
     source = jnp.asarray([2.0, -1.0])
     target = jnp.asarray([0.5, 3.0, -2.0])
     raw = transfer.pullback(target)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     adjoint = transfer.hilbert_adjoint.mv(target)
 
     assert jnp.allclose(raw, primal.T @ target)

@@ -35,7 +35,7 @@ def test_diffrax_coordinates_preserve_quaternion_public_layout() -> None:
         rtol=1e-9,
         atol=1e-11,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     evidence = solution.temporal_evidence.state_coordinates
 
     assert solution.states.shape == (1, 1, 4)

@@ -14,7 +14,7 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 
-# ty: ignore[unresolved-import]
+# ty: ignore[import-not-found]
 from material_point_commercial_qualification import _base
 
 import phydrax as phx

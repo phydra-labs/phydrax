@@ -23,7 +23,9 @@ def _run(
 
 def _voronoi(n: int, count: int, seed: int) -> np.ndarray:
     x = (np.arange(n) + 0.5) / n
-    points = np.stack(np.meshgrid(x, x, indexing="ij"), axis=-1)
+    points = np.asarray(
+        np.stack(np.meshgrid(x, x, indexing="ij"), axis=-1), dtype=np.float64
+    )
     seeds = np.random.default_rng(seed).random((count, 2))
     offsets = np.abs(points[:, :, None, :] - seeds[None, None])
     offsets = np.minimum(offsets, 1.0 - offsets)

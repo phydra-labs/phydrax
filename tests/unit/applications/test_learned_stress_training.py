@@ -369,9 +369,9 @@ def test_periodic_transition_binds_port_declaring_stress_models_to_plan_ports() 
     transition.validate_model(model)
     assert transition.owner_ports() == ports
     evidence = transition.component_binding(model).contract().port_binding
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert evidence.inputs == ((ports.inputs[0].port_id,) * 2,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert evidence.outputs == ((ports.outputs[0].port_id,) * 2,)
     result = transition.evaluate(
         model,

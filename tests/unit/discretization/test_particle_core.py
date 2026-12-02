@@ -26,11 +26,11 @@ def test_particle_contracts() -> None:
     assert particles.capacity == 3
     assert particles.active_count == 3
     assert particles.ambient_dimension == 2
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert particles.support.topology.neighborhoods is None
     assert particles.position_space.representation == "particle_value"
     assert particles.velocity_space.representation == "particle_value"
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert particles.position_space.vector_space.shape == (3, 2)
     assert particles.measures[0].total_mass == pytest.approx(1.0)
     assert particles.numeric_version == "initial"

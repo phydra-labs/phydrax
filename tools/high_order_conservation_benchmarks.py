@@ -15,7 +15,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-# ty: ignore[unresolved-import]
+# ty: ignore[import-not-found]
 from high_order_conservation_qualification import (
     _smooth_periodic_state,
     _tensor_problem,

@@ -7,9 +7,9 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
-import opt_einsum as oe
 
 import phydrax as phx
+import phydrax.ein as ein
 
 
 def _structured_space(count: Any, *, component_shape: Any = ()) -> Any:
@@ -64,7 +64,7 @@ def _poisson_error(count: Any) -> Any:
     solution = compiled.expand(result.value)
     block = space.default_runtime.bases[0]
     local = solution[space.dof_map.cell_dofs[0][:, : block.arity]]
-    values = oe.contract("cqi,ci->cq", block.basis_values[..., : block.arity], local)
+    values = ein.contract("cqi,ci->cq", block.basis_values[..., : block.arity], local)
     points = block.physical_points
     exact = (
         points[..., 0] * (1.0 - points[..., 0]) * points[..., 1] * (1.0 - points[..., 1])

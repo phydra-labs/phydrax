@@ -115,7 +115,7 @@ class RadialShellMeshPlan(AbstractParticleInternalMeshPlan):
             raise ValueError("mesh_id must be nonempty.")
 
     @property
-    def cell_capacity(self) -> int:
+    def cell_capacity(self) -> int:  # ty: ignore[incompatible-property-override]
         return self.cell_count
 
     def prepare(self) -> PreparedRadialShellMesh:
@@ -149,7 +149,7 @@ class PreparedRadialShellMesh(AbstractPreparedParticleInternalMesh):
         )
 
     @property
-    def cell_capacity(self) -> int:
+    def cell_capacity(self) -> int:  # ty: ignore[incompatible-property-override]
         return self.plan.cell_capacity
 
     def metrics(self, outer_scale: ArrayLike, /) -> ParticleShellMetrics:

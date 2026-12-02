@@ -3,7 +3,6 @@ from typing import Any
 import equinox as eqx
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import pytest
 
 import phydrax as phx
@@ -194,7 +193,7 @@ def test_implicit_score_matching_trains_gaussian_score_field() -> None:
 
     trained = solver.solve(
         num_iter=120,
-        optim=optax.adam(0.05),
+        optim=phx.optim.adam(0.05),
         jit=True,
         keep_best=False,
         log_every=0,
@@ -248,7 +247,7 @@ def test_resampled_particle_provider_runs_once_per_optimizer_update() -> None:
 
     solver.solve(
         num_iter=4,
-        optim=optax.sgd(0.01),
+        optim=phx.optim.sgd(0.01),
         jit=True,
         keep_best=False,
         log_every=0,

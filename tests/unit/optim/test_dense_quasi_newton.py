@@ -13,9 +13,9 @@ import jax.random as jr
 import numpy as np
 import pytest
 from jax import Array
-from jaxtyping import PyTree
 
 import phydrax as phx
+from phydrax.typing import PyTree
 
 
 def _termination(

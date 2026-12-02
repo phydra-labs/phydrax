@@ -11,7 +11,7 @@ import math
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal, TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -198,8 +198,13 @@ class CochainResidualInput:
 class AbstractOperatorLossTerm(ABC):
     """One named scalar objective evaluated against a rich operator batch."""
 
-    name: str
-    weight: float
+    if TYPE_CHECKING:
+
+        @property
+        def name(self) -> str: ...
+
+        @property
+        def weight(self) -> float: ...
 
     @property
     def accumulation_kind(self) -> OperatorAccumulationKind:

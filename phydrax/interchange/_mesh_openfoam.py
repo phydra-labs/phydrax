@@ -1451,7 +1451,7 @@ def _encode_of_vol_field(
 
 
 def _cell_signed_volume6(loops: Sequence[np.ndarray], points: np.ndarray) -> float:
-    all_v = np.unique(np.concatenate(loops))
+    all_v = np.asarray(np.unique(np.concatenate(loops)), dtype=np.int64)
     origin = np.mean(points[all_v], axis=0)
     vol6 = 0.0
     for loop in loops:

@@ -62,7 +62,7 @@ def test_graph_dataset_contracts() -> None:
         jnp.array([0, 0, 1, 1, 1], dtype=jnp.int32),
     )
     assert jnp.allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         domain.component({"graph": phx.domain.Nodes()}).mass.value,
         5.0,
     )
@@ -81,7 +81,7 @@ def test_graph_dataset_contracts() -> None:
         jnp.array([1, 3], dtype=jnp.int32),
     )
     assert jnp.allclose(
-        # ty: ignore[invalid-argument-type, unresolved-attribute]
+        # ty: ignore[invalid-argument-type, missing-union-attribute]
         domain.component({"graph": phx.domain.BoundaryNodes([1])}).mass.value,
         2.0,
     )
@@ -109,7 +109,7 @@ def test_graph_dataset_contracts() -> None:
 
     assert domain.layout is not None
     assert batch.graph.nodes.shape == (6, 1)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert batch.graph.senders.shape == (4,)
     assert batch.graph.n_node.shape == (2,)
     assert jnp.allclose(
@@ -221,7 +221,7 @@ def test_graph_dataset_domain_layout_preserves_graph_operator_results() -> None:
     def u(node: Any) -> Any:
         return node[0]
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert batch.graph.edge_mask.shape == (4,)
     assert jnp.allclose(
         jnp.asarray(phx.operators.graph_gradient(u)(batch).data), jnp.array([1.0, 2.0])

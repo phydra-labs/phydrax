@@ -14,14 +14,14 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import polars as pl
 
 import phydrax as phx
 import phydrax.ein as ein
-from benchmarks._io import atomic_write, write_json_atomic
+from benchmarks._io import write_json_atomic
 
 from .external import ExternalCandidateAudit
 from .matrix import (
+    _write_jsonl_atomic,
     aggregate_benchmark_results,
     benchmark_metadata,
     BenchmarkRunMetadata,
@@ -3889,7 +3889,7 @@ def run_operator_benchmark_protocol(
     )
 
 
-def _rows(values: Any) -> Any:
+def _rows(values: Any) -> list[dict[str, Any]]:
     return [asdict(value) for value in values]
 
 
@@ -3902,77 +3902,25 @@ def save_benchmark_protocol_artifacts(
     root = Path(directory)
     root.mkdir(parents=True, exist_ok=True)
     json_path = root / "operator_benchmarks.json"
-    aggregate_path = root / "operator_benchmarks.parquet"
-    trial_path = root / "operator_benchmark_trials.parquet"
-    sample_efficiency_path = root / "operator_sample_efficiency.parquet"
-    promotion_path = root / "operator_promotions.parquet"
-    symmetry_path = root / "operator_symmetry.parquet"
-    portfolio_path = root / "operator_portfolio_promotions.parquet"
-    difficulty_path = root / "operator_scenario_difficulty.parquet"
-    pareto_path = root / "operator_pareto_fronts.parquet"
-    symmetry_rows = _rows(result.symmetry_results)
-    symmetry_frame = (
-        pl.DataFrame(symmetry_rows)
-        if symmetry_rows
-        else pl.DataFrame(
-            schema={
-                "scenario": pl.String,
-                "architecture": pl.String,
-                "family": pl.String,
-                "seed": pl.Int64,
-                "size_scale": pl.Float64,
-                "evaluation": pl.String,
-                "declared_group": pl.String,
-                "audit_group": pl.String,
-                "element_relative_l2": pl.List(pl.Float64),
-                "element_maximum_absolute_error": pl.List(pl.Float64),
-                "mean_equivariance_defect": pl.Float64,
-                "worst_equivariance_defect": pl.Float64,
-                "maximum_absolute_equivariance_error": pl.Float64,
-                "mean_rotated_pair_difference": pl.Float64,
-                "mean_reflected_pair_difference": pl.Float64,
-                "reference_worst_defect": pl.Float64,
-            }
-        )
-    )
-    atomic_write(symmetry_path, symmetry_frame.write_parquet)
-    atomic_write(
-        aggregate_path,
-        lambda temporary: pl.DataFrame(_rows(result.aggregates)).write_parquet(temporary),
-    )
-    atomic_write(
-        trial_path,
-        lambda temporary: pl.DataFrame(_rows(result.trials)).write_parquet(temporary),
-    )
-    atomic_write(
-        sample_efficiency_path,
-        lambda temporary: pl.DataFrame(_rows(result.sample_efficiency)).write_parquet(
-            temporary
-        ),
-    )
-    atomic_write(
-        difficulty_path,
-        lambda temporary: pl.DataFrame(_rows(result.difficulty_audits)).write_parquet(
-            temporary
-        ),
-    )
+    aggregate_path = root / "operator_benchmarks.jsonl"
+    trial_path = root / "operator_benchmark_trials.jsonl"
+    sample_efficiency_path = root / "operator_sample_efficiency.jsonl"
+    promotion_path = root / "operator_promotions.jsonl"
+    symmetry_path = root / "operator_symmetry.jsonl"
+    portfolio_path = root / "operator_portfolio_promotions.jsonl"
+    difficulty_path = root / "operator_scenario_difficulty.jsonl"
+    pareto_path = root / "operator_pareto_fronts.jsonl"
+    _write_jsonl_atomic(symmetry_path, _rows(result.symmetry_results))
+    _write_jsonl_atomic(aggregate_path, _rows(result.aggregates))
+    _write_jsonl_atomic(trial_path, _rows(result.trials))
+    _write_jsonl_atomic(sample_efficiency_path, _rows(result.sample_efficiency))
+    _write_jsonl_atomic(difficulty_path, _rows(result.difficulty_audits))
     pareto_rows = [
         asdict(point) for front in result.pareto_fronts for point in front.points
     ]
-    atomic_write(
-        pareto_path,
-        lambda temporary: pl.DataFrame(pareto_rows).write_parquet(temporary),
-    )
-    atomic_write(
-        promotion_path,
-        lambda temporary: pl.DataFrame(_rows(result.promotions)).write_parquet(temporary),
-    )
-    atomic_write(
-        portfolio_path,
-        lambda temporary: pl.DataFrame(_rows(result.portfolio_promotions)).write_parquet(
-            temporary
-        ),
-    )
+    _write_jsonl_atomic(pareto_path, pareto_rows)
+    _write_jsonl_atomic(promotion_path, _rows(result.promotions))
+    _write_jsonl_atomic(portfolio_path, _rows(result.portfolio_promotions))
     write_json_atomic(json_path, result.to_dict())
     return (
         json_path,

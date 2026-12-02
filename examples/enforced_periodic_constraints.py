@@ -29,7 +29,6 @@ import time
 
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 from jax import Array
 from jax.typing import ArrayLike
 
@@ -145,7 +144,7 @@ def _poisson_channel() -> None:
     report("before training", solver.ansatz_functions()["u"])
     started = time.perf_counter()
     trained = solver.solve(
-        num_iter=TRAINING_STEPS, optim=optax.adam(5e-3), seed=0, log_every=0
+        num_iter=TRAINING_STEPS, optim=phx.optim.adam(5e-3), seed=0, log_every=0
     )
     elapsed = time.perf_counter() - started
     u_hat = trained.ansatz_functions()["u"]

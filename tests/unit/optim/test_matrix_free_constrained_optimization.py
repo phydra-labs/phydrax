@@ -104,19 +104,19 @@ def test_primal_dual_contracts() -> None:
     )
 
     np.testing.assert_allclose(result.parameters, jnp.array([1.0]), atol=2e-6)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.certificate.inequality_sources == ("bound:0:upper",)
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         result.certificate.inequality_multipliers,
         jnp.array([2.0]),
         atol=2e-6,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.certificate.primal_feasibility < 1e-7
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.certificate.dual_feasibility < 1e-7
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.certificate.complementarity < 1e-7
     dtype = jnp.asarray(0.0).dtype
     kkt_space = phx.linalg.BlockSpace(
@@ -193,9 +193,9 @@ def test_primal_dual_contracts() -> None:
     assert result.diagnostics.iterations == 1
     assert result.diagnostics.accepted_steps == 1
     assert result.diagnostics.objective_evaluations > 1
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.certificate.primal_feasibility <= 1e-7
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.certificate.dual_feasibility <= 1e-7
     constraint = phx.optim.NonlinearConstraint(
         lambda parameters, _: jnp.repeat(jnp.sum(parameters)[None], 2),
@@ -247,7 +247,7 @@ def test_primal_dual_contracts() -> None:
     assert result.diagnostics.setup_refreshes == 1
     assert result.diagnostics.numeric_refreshes == 2
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         result.certificate.stationarity_residual,
         jnp.array([0.0]),
     )

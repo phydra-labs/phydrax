@@ -48,7 +48,7 @@ def _periodic_advection(resolutions: Any, cfl: Any) -> Any:
             dt = jnp.minimum(stable, case.final_time - time)
             result = stepper.advance(time, state, dt)
             state, time = result.state, result.time
-        # ty: ignore[call-non-callable]
+        # ty: ignore[not-callable]
         exact = case.exact_state(discretization.cell_centers, time, None)
         norms = phx.equations.finite_volume_error_norms(
             state, exact, discretization.cell_volumes

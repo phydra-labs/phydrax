@@ -111,10 +111,10 @@ def test_unbounded_committed_epoch_chain_uses_tiny_fixed_resident_pools(
         assert max(map(int, result.resident_high_water)) <= 1
 
     tip = graph.run_tip("long-run")
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert tip.epoch_sequence == epoch_count - 1
     lineage = []
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     current = tip.epoch_manifest_id
     while current is not None:
         persisted = graph.load_epoch(current)

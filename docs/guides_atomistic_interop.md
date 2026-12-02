@@ -307,8 +307,9 @@ includes component slices, input digest, executable identity, molecule identitie
 final coordinates. Validate minimum separation before promoting an assembly into a
 production system.
 
-Optional packages remain lazy imports. `pip install phydrax[atomistic-interop]` installs
-ASE, OpenMM, ParmEd, and MDAnalysis. OpenFF Interchange is currently distributed through
+Optional packages remain lazy imports. `pip install "phydrax[atomistic]"` installs
+ASE, OpenMM, ParmEd, MDAnalysis, and `backports-zstd` (on Python < 3.14 for
+optional `zstd` structure-store compression). OpenFF Interchange is currently distributed through
 its upstream channels and must be installed separately. h5py is a core trajectory
 dependency; PACKMOL remains an external executable. The MACE source provider (mace-torch,
 e3nn, torch) is never a Phydrax dependency; install it in a separate interpreter and pin

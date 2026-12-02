@@ -328,9 +328,9 @@ def test_calibration_is_filter_jittable_and_warm_start_reuses_dual() -> None:
     assert first.successful and eager_nearby.successful and warm_nearby.successful
     assert compiled_nearby.successful
     assert jnp.allclose(compiled_nearby.weights, eager_nearby.weights, atol=1e-9)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert warm_nearby.diagnostics.optimization.iterations <= (
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         eager_nearby.diagnostics.optimization.iterations
     )
 

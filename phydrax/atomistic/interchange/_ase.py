@@ -41,7 +41,8 @@ def require_ase() -> ModuleType:
     if not is_ase_available():
         raise AdapterError(
             AdapterStatus.OPTIONAL_DEPENDENCY_UNAVAILABLE,
-            "ASE conversion requires optional dependency 'ase'.",
+            "ASE conversion requires optional dependency 'ase'; "
+            "install phydrax[atomistic].",
         )
     return importlib.import_module("ase")
 

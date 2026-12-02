@@ -280,7 +280,7 @@ def test_nuts_and_hmc_sample_every_separable_mlp_final_layer_subtree() -> None:
         )
     )
     final_layers = tuple(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         f".model.models[{index}].layers[{len(factor.layers) - 1}]"
         for index, factor in enumerate(model.model.models)
     )

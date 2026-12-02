@@ -15,7 +15,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from ... import ein
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
@@ -435,8 +436,8 @@ def _wilson_action(
 class AbstractLatticeDiracOperator(AbstractPseudofermionDiracOperator):
     """Matrix-free lattice Dirac contract on canonical site-major spinors."""
 
-    source: ArraySpace
-    target: ArraySpace
+    source: ArraySpace  # ty: ignore[incompatible-mutable-override]
+    target: ArraySpace  # ty: ignore[incompatible-mutable-override]
     boundary: LatticeBoundaryPhasePlan
     links: Array
     gamma_matrices: Array
@@ -1037,8 +1038,8 @@ class EvenOddSchurPlan(StrictModule):
 class EvenOddSchurOperator(AbstractLinearOperator):
     """Matrix-free reduced checkerboard Schur complement."""
 
-    source: ArraySpace
-    target: ArraySpace
+    source: ArraySpace  # ty: ignore[incompatible-mutable-override]
+    target: ArraySpace  # ty: ignore[incompatible-mutable-override]
     operator: AbstractLatticeDiracOperator
     plan: EvenOddSchurPlan
     boundary_id: str = eqx.field(static=True)
@@ -1248,8 +1249,8 @@ class TwistedMassDoubletOperator(AbstractLinearOperator):
     """Two-flavor Wilson doublet ``D_W + i mu gamma5 tau3``."""
 
     wilson: AbstractLatticeDiracOperator
-    source: ArraySpace
-    target: ArraySpace
+    source: ArraySpace  # ty: ignore[incompatible-mutable-override]
+    target: ArraySpace  # ty: ignore[incompatible-mutable-override]
     twisted_mass: float = eqx.field(static=True)
     boundary_id: str = eqx.field(static=True)
     representation_id: str = eqx.field(static=True)
@@ -1654,8 +1655,8 @@ class DomainWallDiracOperator(AbstractLinearOperator):
     """Finite Shamir domain-wall operator with explicit fifth-axis closure."""
 
     kernel: AbstractLatticeDiracOperator
-    source: ArraySpace
-    target: ArraySpace
+    source: ArraySpace  # ty: ignore[incompatible-mutable-override]
+    target: ArraySpace  # ty: ignore[incompatible-mutable-override]
     fifth_extent: int = eqx.field(static=True)
     domain_wall_height: float = eqx.field(static=True)
     fermion_mass: float = eqx.field(static=True)
@@ -1778,8 +1779,8 @@ class MobiusDomainWallDiracOperator(AbstractLinearOperator):
     """Finite Möbius domain-wall operator with independent b and c kernels."""
 
     kernel: AbstractLatticeDiracOperator
-    source: ArraySpace
-    target: ArraySpace
+    source: ArraySpace  # ty: ignore[incompatible-mutable-override]
+    target: ArraySpace  # ty: ignore[incompatible-mutable-override]
     fifth_extent: int = eqx.field(static=True)
     domain_wall_height: float = eqx.field(static=True)
     fermion_mass: float = eqx.field(static=True)
@@ -1983,8 +1984,8 @@ class RationalSignApproximation(StrictModule):
 
 
 class _Gamma5HermitianKernel(AbstractLinearOperator):
-    source: ArraySpace
-    target: ArraySpace
+    source: ArraySpace  # ty: ignore[incompatible-mutable-override]
+    target: ArraySpace  # ty: ignore[incompatible-mutable-override]
     kernel: AbstractLatticeDiracOperator
     boundary_id: str = eqx.field(static=True)
     representation_id: str = eqx.field(static=True)
@@ -2018,8 +2019,8 @@ class _Gamma5HermitianKernel(AbstractLinearOperator):
 
 
 class _SquaredHermitianKernel(AbstractLinearOperator):
-    source: ArraySpace
-    target: ArraySpace
+    source: ArraySpace  # ty: ignore[incompatible-mutable-override]
+    target: ArraySpace  # ty: ignore[incompatible-mutable-override]
     kernel: _Gamma5HermitianKernel
     boundary_id: str = eqx.field(static=True)
     representation_id: str = eqx.field(static=True)

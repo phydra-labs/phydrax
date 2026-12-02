@@ -65,7 +65,7 @@ def test_compressible_operator_adapter_builds_group_safe_dataset() -> None:
     )
 
     assert dataset.size == 6
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert dataset.batch.input("geometry").values.shape == (6, 4, 2)
     assert dataset.targets.fields["pressure_coefficient"].values.shape == (6, 5)
     groups = []

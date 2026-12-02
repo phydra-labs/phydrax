@@ -2,10 +2,10 @@ from typing import Any
 
 import jax.numpy as jnp
 import jax.random as jr
-import opt_einsum as oe
 import pytest
 
 import phydrax as phx
+import phydrax.ein as ein
 
 
 def _linear_problem(rate: Any) -> Any:
@@ -34,7 +34,7 @@ def test_piecewise_linear_lift_and_coarsening_satisfy_chens_identity() -> None:
     assert jnp.allclose(fine_terminal[0], coarse_terminal[0])
     assert jnp.allclose(fine_terminal[1], coarse_terminal[1])
     symmetric = 0.5 * (coarse.second_level + jnp.swapaxes(coarse.second_level, -1, -2))
-    expected = 0.5 * oe.contract(
+    expected = 0.5 * ein.contract(
         "...i,...j->...ij", coarse.first_level, coarse.first_level
     )
     assert jnp.allclose(symmetric, expected)

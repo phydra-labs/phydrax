@@ -13,6 +13,7 @@ import jax.numpy as jnp
 from jax import Array
 
 import phydrax.ein as ein
+from phydrax._model._array import ModelInputSize
 from phydrax.graph._query_batch import query_neighbors, QueryNeighborhood
 from phydrax.nn._base import _AbstractBaseModel
 from phydrax.nn._keys import EvalKey, split_eval_key
@@ -466,7 +467,7 @@ class LocalGlobalOperator(AbstractOperatorModel):
     local_operator: AbstractOperatorModel
     mixer: Linear | None
     fusion: LocalGlobalFusion
-    in_size: int | tuple[int, ...] | Literal["scalar"]
+    in_size: ModelInputSize
     out_size: int | tuple[int, ...] | Literal["scalar"]
 
     def __init__(

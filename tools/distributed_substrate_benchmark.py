@@ -261,7 +261,7 @@ def run(
         ),
         iterations,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     solution_error = jnp.max(jnp.where(mask, jnp.abs(result.value - values), 0.0))
     jax.block_until_ready(solution_error)
     return {
@@ -305,13 +305,13 @@ def run(
         },
         "distributed_pcg": {
             "seconds": pcg_seconds,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             "iterations": int(np.asarray(result.iterations)),
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             "converged": bool(np.asarray(result.converged)),
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             "breakdown": int(np.asarray(result.breakdown)),
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             "residual_norm": float(np.asarray(result.residual_norm)),
             "residual_absolute_tolerance": 1e-12 * float(np.linalg.norm(2 * host[:size])),
             "maximum_solution_error": float(np.asarray(solution_error)),

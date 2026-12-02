@@ -3,9 +3,9 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
-import opt_einsum as oe
 
 import phydrax as phx
+import phydrax.ein as ein
 
 
 def _periodic_space(count: Any = 8) -> Any:
@@ -321,11 +321,11 @@ def test_channel_contracts() -> None:
     small = phx.discretization.ChannelStokesPlan(_channel_space(6), 0.1).prepare(1.0)
     large = phx.discretization.ChannelStokesPlan(_channel_space(10), 0.1).prepare(1.0)
     assert small.report.correction_rank == large.report.correction_rank == 4
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert small.ultraspherical.helmholtz.rank == 2
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert small.ultraspherical.biharmonic.rank == 4
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert small.ultraspherical.pressure_recovery.rank == 1
     assert large.report.factor_bytes > small.report.factor_bytes
     assert large.report.factor_bytes / small.report.factor_bytes < 2.0
@@ -352,7 +352,7 @@ def _manufactured_nonzero_channel_mode(
     )
     pressure_modes = jnp.zeros(space.modal_shape, dtype="complex128")
     pressure_modes = pressure_modes.at[ix, :, iz].set(pressure)
-    second_derivative = oe.contract(
+    second_derivative = ein.contract(
         "ij,xjzc->xizc", derivative @ derivative, velocity, backend="jax"
     )
     helmholtz = (prepared.shift + 0.1 * wave_square) * velocity - 0.1 * second_derivative

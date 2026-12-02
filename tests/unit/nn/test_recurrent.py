@@ -380,5 +380,5 @@ def test_causal_coordinate_streaming_preserves_physical_boundary_context() -> No
         whole.ordered_outputs,
     )
     assert second.final_context is second.recurrent.final_context
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.array_equal(second.final_context.time, times[-1])

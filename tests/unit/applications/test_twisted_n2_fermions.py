@@ -72,7 +72,7 @@ def test_regulated_operator_normal_is_kahler_normal_plus_mass_shift() -> None:
     kahler = TwistedKahlerDiracOperator(theory, layout, coordinates)
     regulated = RegulatedTwistedDiracOperator(kahler, theory.fermion_mass)
     vector = (
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         jnp.arange(kahler.source.size, dtype=jnp.float64).reshape(kahler.source.shape)
         + 1.0j
     )

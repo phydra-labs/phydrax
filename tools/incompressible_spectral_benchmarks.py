@@ -53,9 +53,9 @@ def _execution_record(value: jax.Array) -> dict[str, object]:
         "shape": list(value.shape),
         "dtype": str(value.dtype),
         "backend": jax.default_backend(),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "device_platform": device.platform,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "device_kind": device.device_kind,
     }
 
@@ -236,7 +236,7 @@ def _measure_channel_stokes_route(
     jax.block_until_ready(
         prescribed.factorization.factors
         if prescribed.factorization is not None
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         else prescribed.ultraspherical.bulk_influence
     )
     channel_prepare = 1e3 * (time.perf_counter() - started)

@@ -1,7 +1,7 @@
 #
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
-"""Bounded FMI 2.0 synchronous Co-Simulation through optional FMPy."""
+"""Bounded FMI 2.0 synchronous Co-Simulation through native ctypes."""
 
 from __future__ import annotations
 
@@ -15,13 +15,12 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from ..._external_resource import read_bounded_resource
+from ..._external_resource import BoundedResource, read_bounded_resource
 from ..._external_runtime import (
     _artifact,
     _host_only,
     _HostWorker,
     _limits,
-    _require_optional,
 )
 from ..._external_worker import _DEFAULT_BYTES
 from ..._fingerprint import canonical_fingerprint
@@ -175,7 +174,7 @@ def _xml_description(data: bytes, digest: str) -> FMIModelDescription:
         else:
             depth -= 1
     # typeshed omits the `root` attribute CPython sets on exhausted iterparse iterators.
-    root = parser.root  # ty: ignore[unresolved-attribute]
+    root = parser.root  # ty: ignore[missing-attribute]
     if root.tag != "fmiModelDescription" or root.get("fmiVersion") != "2.0":
         raise ValueError("Only FMI 2.0 synchronous Co-Simulation is supported.")
     co_simulation = root.find("CoSimulation")
@@ -274,6 +273,19 @@ def inspect_fmu(
     resource = read_bounded_resource(
         path, trusted_root=trusted_root, limits=_limits(max_archive_bytes)
     )
+    return _inspect_fmu(
+        resource, sha256, max_archive_bytes, max_unpacked_bytes, max_files
+    )
+
+
+def _inspect_fmu(
+    resource: BoundedResource,
+    sha256: str,
+    max_archive_bytes: int,
+    max_unpacked_bytes: int,
+    max_files: int,
+    /,
+) -> FMIModelDescription:
     if resource.manifest.content_sha256 != sha256:
         raise ValueError("FMU archive SHA-256 does not match its required pin.")
     archive = admit_zip_resource(
@@ -336,7 +348,6 @@ class FMICoSimulationSession:
         stop_time: float | None = None,
         start_values: Mapping[str, Any] | None = None,
         timeout: float = 30,
-        expected_fmpy_version: str | None = None,
         source_url: str = "",
         max_archive_bytes: int = 64 * 1024 * 1024,
         max_unpacked_bytes: int = 256 * 1024 * 1024,
@@ -353,27 +364,17 @@ class FMICoSimulationSession:
             raise ValueError(
                 "FMI experiment start/stop times must be finite and ordered."
             )
-        self.model = inspect_fmu(
-            path,
-            sha256=sha256,
-            trusted_root=trusted_root,
-            max_archive_bytes=max_archive_bytes,
-            max_unpacked_bytes=max_unpacked_bytes,
-            max_files=max_files,
-        )
-        _require_optional(
-            "fmpy",
-            "install FMPy and supply an FMI 2.0 Co-Simulation FMU with a host-compatible binary",
-        )
-        values = self._validated_values(start_values or {}, initializing=True)
         resource = read_bounded_resource(
             path, trusted_root=trusted_root, limits=_limits(max_archive_bytes)
         )
-        if resource.manifest.content_sha256 != sha256:
-            raise ValueError("FMU changed between inspection and session preparation.")
+        self.model = _inspect_fmu(
+            resource, sha256, max_archive_bytes, max_unpacked_bytes, max_files
+        )
+        values = self._validated_values(start_values or {}, initializing=True)
         self.session_id = uuid.uuid4().hex
         self.time = start_time
         self.terminated = False
+        self._needs_restore = False
         self._license = license_id
         self._resource_id = canonical_fingerprint(
             {
@@ -393,7 +394,6 @@ class FMICoSimulationSession:
                 "start_values": values,
                 "max_unpacked_bytes": max_unpacked_bytes,
                 "max_files": max_files,
-                "expected_version": expected_fmpy_version,
             },
             inputs={"model.fmu": resource.data},
             timeout=timeout,
@@ -422,7 +422,7 @@ class FMICoSimulationSession:
         return _artifact(
             "fmi2-co-simulation-session",
             {"calls": self._worker.calls, "runtime": self._worker.info},
-            producer="FMPy/FMI2",
+            producer="phydrax-fmi2",
             version=self._worker.info["version"],
             build_id=self._worker.info["build_id"],
             license_id=self._license,
@@ -466,6 +466,7 @@ class FMICoSimulationSession:
             )
         data = self._worker.call("advance", {"target_time": target_time})
         self.time, self.terminated = data["reached_time"], data["terminated"]
+        self._needs_restore = data["status"] == "discard"
         return FMIStepResult(
             target_time,
             self.time,
@@ -492,6 +493,7 @@ class FMICoSimulationSession:
         self._check_state(state)
         reached = self._worker.call("restore_state", {"token": state.token})
         self.time, self.terminated = reached, False
+        self._needs_restore = False
 
     def free_state(self, state: FMIState) -> None:
         self._check_state(state)

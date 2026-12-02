@@ -304,7 +304,11 @@ def _refinement_iterations(subdivisions: int, degree: int) -> int:
         ),
     )
     assert bool(result.successful)
-    np.testing.assert_allclose(setup.mv(result.value), rhs, rtol=1e-7, atol=1e-8)
+    residual = setup.mv(result.value) - rhs
+    assert float(jnp.linalg.norm(residual)) <= (
+        1e-8 * float(jnp.linalg.norm(rhs)) + 1e-11
+    )
+    np.testing.assert_allclose(setup.mv(result.value), rhs, rtol=1e-6, atol=1e-7)
     return int(np.asarray(result.diagnostics.iterations))
 
 

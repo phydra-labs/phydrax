@@ -89,9 +89,9 @@ def test_pure_neumann_sipg_attaches_verified_component_nullspace() -> None:
     compiled = phx.equations.compile_finite_element_problem(form, discretization)
     system, right_hand_side = compiled.linear_system()
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert int(system.nullspace_policy.right.dimension) == 1
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert bool(system.nullspace_policy.certificate.valid)
     assert jnp.linalg.norm(system.operator.mv(jnp.ones((6,)))) < 1.0e-12
     assert jnp.linalg.norm(right_hand_side) < 1.0e-12

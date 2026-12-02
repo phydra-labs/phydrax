@@ -14,12 +14,16 @@ import jax.numpy as jnp
 import jax.random as jr
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._sampling import AbstractProposal
 from .._strict import StrictModule
-from ..stochastic._state_space import state_space_key, StateSpaceProblem
-from ..stochastic._state_space import StateSpaceStepContext
+from ..stochastic._state_space import (
+    state_space_key,
+    StateSpaceProblem,
+    StateSpaceStepContext,
+)
 from ..typing import parse, PRNGKey
 from ._particle import (
     bootstrap_particle_filter,

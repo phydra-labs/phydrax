@@ -447,11 +447,11 @@ class AxisArray:
         return self._binary(other, jnp.matmul)
 
     # Elementwise array comparison intentionally returns an AxisArray, as jax.Array does.
-    def __eq__(self, other: object) -> AxisArray:  # ty: ignore[invalid-method-override]
+    def __eq__(self, other: object) -> AxisArray:  # ty: ignore[incompatible-method-override]
         return self._binary(other, jnp.equal)
 
     # Elementwise array comparison intentionally returns an AxisArray, as jax.Array does.
-    def __ne__(self, other: object) -> AxisArray:  # ty: ignore[invalid-method-override]
+    def __ne__(self, other: object) -> AxisArray:  # ty: ignore[incompatible-method-override]
         return self._binary(other, jnp.not_equal)
 
     def __lt__(self, other: AxisArray | ArrayLike) -> AxisArray:

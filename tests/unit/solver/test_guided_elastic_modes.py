@@ -14,7 +14,7 @@ from phydrax.solver._guided_elastic_modes import (
 
 def test_fixed_q_form_retains_longitudinal_strain_energy() -> None:
     form = guided_elasticity_form("u", 1.0, 2.0, 1.0)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     kernel = form.actions[0].kernel
     displacement = jnp.asarray([[[0.0, 0.0, 1.0]]], dtype=jnp.complex128)
     transverse_gradient = jnp.zeros((1, 1, 3, 2), dtype=jnp.complex128)

@@ -73,7 +73,7 @@ def _point_batch(
 def test_function_samples_values_are_one_array_or_none() -> None:
     # ty: ignore[invalid-argument-type]
     samples = phx.nn.operator.FunctionSamples(values=[[1.0], [2.0]])
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert samples.values.shape == (2, 1)
     with pytest.raises(TypeError, match="one array or None"):
         # ty: ignore[invalid-argument-type]
@@ -306,9 +306,9 @@ def test_case_slicing_preserves_shared_coordinates_with_per_case_masks() -> None
         case_shape=(4,),
     )
     sliced = batch.take(jnp.asarray([3, 1]))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert sliced.function_input("u").coordinates.shape == (5, 1)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert sliced.function_input("u").mask.shape == (2, 5)
     # ty: ignore[invalid-argument-type]
     assert jnp.array_equal(sliced.function_input("u").coordinates, coordinates)

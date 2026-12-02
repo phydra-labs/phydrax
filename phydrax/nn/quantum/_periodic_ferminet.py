@@ -16,9 +16,9 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
 from phydrax.ein import contract
+from phydrax.typing import PyTree
 
 from ..._fingerprint import canonical_fingerprint
 from ..._sampling._proposals import SingleCoordinateProposalPayload
@@ -380,7 +380,9 @@ class PeriodicFermiNet(AbstractPeriodicElectronicAmplitude, ParameterOwner):
         return self.cell_features.twist
 
     @property
-    def configuration_shape(self) -> tuple[int, int]:
+    def configuration_shape(  # ty: ignore[incompatible-property-override]
+        self,
+    ) -> tuple[int, int]:
         return (self.electron_count, self.spatial_dimension)
 
     def _single(self, cartesian_coordinates: Array, /) -> LogAmplitude:

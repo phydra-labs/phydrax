@@ -44,15 +44,15 @@ def test_exact_regression_and_classification_dense_chunked_jit_vmap_parity() -> 
     reg_model = reg_result.as_trainable()
     cls_model = cls_result.as_trainable()
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(reg_model(query), reg_model.predict_chunked(query, chunk_size=2))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(cls_model(query), cls_model.predict_chunked(query, chunk_size=2))
     assert jax.jit(reg_model)(query).shape == (4,)
     assert jax.vmap(reg_model)(query).shape == (4,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert cls_model.predict_proba(query).shape == (4, 2)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert cls_model.predict(query).dtype == jnp.int32
     assert "neighbor_indices" in reg_result.derivative_contract.nondifferentiable_outputs
     assert "predict" in cls_result.derivative_contract.nondifferentiable_outputs
@@ -81,7 +81,7 @@ def test_neighbor_cases_masks_outputs_and_fixed_capacity_status_are_explicit() -
     )
     assert not exhausted.valid
     assert exhausted.status == ML_CAPACITY_EXHAUSTED
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert exhausted.as_trainable().support.shape == (3, 2)
 
 
@@ -119,11 +119,11 @@ def test_soft_kernel_neighbors_are_smooth_and_distinct_from_hard_top_k() -> None
     soft_cls = soft_cls_result.as_trainable()
 
     assert not jnp.allclose(soft_reg(query), hard_model(query))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert soft_reg.weights(query).shape == (2, features.shape[0])
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(jnp.sum(soft_reg.weights(query), axis=-1), 1.0)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(jnp.sum(soft_cls.predict_proba(query), axis=-1), 1.0)
     assert soft_reg_result.derivative_contract.route is DerivativeRoute.RELAXED
     assert soft_cls_result.derivative_contract.route is DerivativeRoute.RELAXED
@@ -170,15 +170,15 @@ def test_radius_regression_and_classification_expose_empty_and_hard_semantics() 
     far = jnp.array([[20.0, 20.0]])
 
     assert jnp.isnan(reg_model(far)[0])
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.all(cls_model.predict_proba(far) == 0.0)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert cls_model.predict(far)[0] == -1
     assert "radius_membership" in reg_result.derivative_contract.nondifferentiable_outputs
     assert "radius_membership" in cls_result.derivative_contract.nondifferentiable_outputs
     assert jnp.allclose(
         reg_model(features[:4]),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         reg_model.predict_chunked(features[:4], chunk_size=2),
         equal_nan=True,
     )

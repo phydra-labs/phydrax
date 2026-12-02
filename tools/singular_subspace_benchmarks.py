@@ -17,7 +17,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
-from jaxtyping import PyTree
 
 from benchmarks._runtime import (
     capture_benchmark_identity,
@@ -76,6 +75,7 @@ from phydrax.typing import (
     HostInexact,
     parse,
     PRNGKey,
+    PyTree,
     Scope,
 )
 

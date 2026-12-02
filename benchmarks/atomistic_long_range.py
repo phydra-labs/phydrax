@@ -633,7 +633,7 @@ def build_geometry(
     side = math.ceil(round(atoms ** (1.0 / 3.0), 12))
     side = side + 1 if side**3 < atoms else side
     sites = np.stack(
-        np.meshgrid(*(np.arange(side),) * 3, indexing="ij"), axis=-1
+        np.meshgrid(*(np.arange(side),) * 3, indexing="ij"), axis=-1, dtype=np.int64
     ).reshape(-1, 3)
     chosen = np.sort(rng.permutation(len(sites))[:atoms])
     fractional = (sites[chosen] + 0.5 + rng.uniform(-jitter, jitter, (atoms, 3))) / side

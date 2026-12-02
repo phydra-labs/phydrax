@@ -24,8 +24,8 @@ def _as_scalar(x: Any) -> Any:
 
 
 class XYLatentModel(_AbstractBaseModel):
-    in_size: int | str
-    out_size: int | str
+    in_size: int | Literal["scalar"]
+    out_size: int | Literal["scalar"]
 
     def __init__(self) -> None:
         self.in_size = 2
@@ -37,8 +37,8 @@ class XYLatentModel(_AbstractBaseModel):
 
 
 class ScalarLatentModel(_AbstractBaseModel):
-    in_size: int | str
-    out_size: int | str
+    in_size: int | Literal["scalar"]
+    out_size: int | Literal["scalar"]
 
     def __init__(self) -> None:
         self.in_size = "scalar"

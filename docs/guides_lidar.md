@@ -24,11 +24,14 @@ A ray support retains normalized direction, origin, bounds, acquisition time, va
 
 ## LAS boundary
 
-Install `phydrax[lidar-las]` for uncompressed LAS (`.las`) through
-`LasPointProvider`. Compressed LAZ (`.laz`) also needs a separately installed
-laspy-compatible decoder such as `lazrs` or `laszip`; the extra installs neither.
+`LasPointProvider` reads uncompressed LAS 1.0–1.4 (`.las`) natively with zero
+optional dependencies. Compressed LAZ (`.laz`) is refused explicitly and must be
+decompressed to uncompressed LAS 1.0–1.4 prior to admission.
 
 LAS stores derived Cartesian point products, not authoritative pulse origins or
 time-of-flight. The bounded adapter returns a `LidarPointProduct` and an
 `AdapterReport` declaring unavailable raw beam semantics. A coordinate contract is
 required explicitly; missing CRS is never guessed.
+LAS GPS time tags retain their stored values. The report identifies GPS week
+time or adjusted standard GPS time when the file version declares an encoding;
+legacy tags have no declared encoding. They are not converted to UTC.

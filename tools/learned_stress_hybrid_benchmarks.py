@@ -194,7 +194,7 @@ def run(*, quick: bool) -> dict:
 
     jitted = eqx.filter_jit(advance)
     compiled, compilation = measure_lower_and_compile(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         lambda: jitted.lower(model, state),
         lambda lowered: lowered.compile(),
     )

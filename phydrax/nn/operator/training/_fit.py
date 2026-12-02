@@ -19,10 +19,16 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
-from jaxtyping import PyTree
 
 from phydrax.optim._adam import adam
+from phydrax.optim._transformation import (
+    GradientTransformation,
+    GradientTransformationExtraArgs,
+    GradientTransformationExtraArgsLike,
+    GradientTransformationLike,
+    is_extra_args_transformation,
+)
+from phydrax.typing import PyTree
 
 from ...._differentiation import ComponentAuthority, DerivativeRoute, ObjectiveKind
 from ...._execution_runtime import ExecutionGroup
@@ -863,7 +869,7 @@ class _AlignedOptaxUpdateRule(AbstractKernelUpdateRule):
     """
 
     rejection_commit_policy: ClassVar[tuple[str, ...]] = ()
-    optimizer: optax.GradientTransformation = eqx.field(static=True)
+    optimizer: GradientTransformationLike = eqx.field(static=True)
     policy: ConflictFreeUpdatePolicy
     evaluation_view: EvaluationParametersFn | None = eqx.field(static=True)
     rule_id: str = eqx.field(static=True)
@@ -1222,13 +1228,11 @@ def _resolve_operator_fit_optimizer(
     rollout_route: OperatorRolloutRoute | None,
     rollout_policy: OperatorRolloutPolicy | None,
     task: OperatorTask | None,
-    optimizer: optax.GradientTransformation
-    | optax.GradientTransformationExtraArgs
-    | None,
+    optimizer: GradientTransformationLike | GradientTransformationExtraArgsLike | None,
     learning_rate: float,
     optimizer_id: str | None,
     /,
-) -> tuple[dict[str, str], optax.GradientTransformation, str]:
+) -> tuple[dict[str, str], GradientTransformationLike, str]:
     target_aliases = _rollout_target_aliases(
         model,
         specified_terms,
@@ -1517,8 +1521,8 @@ def fit_operator(
     include_model_losses: bool = True,
     gradient_composition: ConflictFreeGradientPolicy | None = None,
     update_alignment: ConflictFreeUpdatePolicy | None = None,
-    optimizer: optax.GradientTransformation
-    | optax.GradientTransformationExtraArgs
+    optimizer: GradientTransformationLike
+    | GradientTransformationExtraArgsLike
     | None = None,
     optimizer_id: str | None = None,
     optimizer_state_compression: OptimizerStateCompressionPolicy | None = None,
@@ -1972,12 +1976,11 @@ def fit_operator(
             transformation_id=resolved_optimizer_id,
         )
         transformation_type = (
-            optax.GradientTransformationExtraArgs
-            if isinstance(optimizer, optax.GradientTransformationExtraArgs)
-            else optax.GradientTransformation
+            GradientTransformationExtraArgs
+            if is_extra_args_transformation(optimizer)
+            else GradientTransformation
         )
-        # optax types optimizer states as ArrayTree; this state is an Equinox PyTree.
-        optimizer = transformation_type(compressed.init, compressed.update)  # ty: ignore[invalid-argument-type]
+        optimizer = transformation_type(compressed.init, compressed.update)
         compression_record = {
             "format": repr(optimizer_state_compression.format),
             "block_axes": optimizer_state_compression.block_axes,

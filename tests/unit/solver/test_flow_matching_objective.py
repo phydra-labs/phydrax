@@ -3,7 +3,6 @@ from typing import Any
 import equinox as eqx
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 
 import phydrax as phx
 
@@ -104,7 +103,7 @@ def test_flow_matching_contracts() -> None:
 
     trained = solver.solve(
         num_iter=60,
-        optim=optax.adam(0.1),
+        optim=phx.optim.adam(0.1),
         jit=True,
         keep_best=False,
         log_every=0,
@@ -134,7 +133,7 @@ def test_resampled_endpoint_provider_runs_once_per_optimizer_update() -> None:
     )
     solver.solve(
         num_iter=4,
-        optim=optax.sgd(0.05),
+        optim=phx.optim.sgd(0.05),
         jit=True,
         keep_best=False,
         log_every=0,

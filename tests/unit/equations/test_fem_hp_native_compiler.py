@@ -63,11 +63,11 @@ def test_multi_field_hp_epoch_and_physical_mass_projection_are_native() -> None:
             "q": ("L2", (2,), (1, 0)),
         },
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert tuple(space.name for space in epoch.discretization.field_spaces) == ("u", "q")
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert epoch.discretization.elements[1][0].conformity == "L2"
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert epoch.discretization.elements[1][0].reference_nodes.shape[0] == 12
 
     source_basis = jnp.asarray(((1.0, 0.0), (0.5, 0.5), (0.0, 1.0)))

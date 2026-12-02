@@ -8,6 +8,8 @@ from typing import Literal
 import jax.numpy as jnp
 from jax import Array
 
+from phydrax._model._array import ModelInputSize
+
 from ...._differentiation import DerivativeRegularity
 from ...._doc import DOC_KEY0
 from ..._base import _AbstractBaseModel, _AbstractStructuredInputModel
@@ -32,7 +34,7 @@ class ConcatenatedModel(_AbstractStructuredInputModel):
 
     models: tuple[_AbstractBaseModel, ...]
     axis: int
-    in_size: int | tuple[int, ...] | Literal["scalar"]
+    in_size: ModelInputSize
     out_size: int | tuple[int, ...] | Literal["scalar"]
 
     def __init__(self, models: Sequence[_AbstractBaseModel], *, axis: int = -1) -> None:

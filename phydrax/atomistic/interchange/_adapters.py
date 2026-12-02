@@ -510,7 +510,10 @@ def force_field_to_mapping(bundle: AtomisticInterchangeBundle, /) -> dict[str, A
 def _require_optional(module: str) -> ModuleType:
     root = module.split(".", maxsplit=1)[0]
     if find_spec(root) is None or (module != root and find_spec(module) is None):
-        raise ImportError(f"Atomistic interchange requires optional package {module!r}.")
+        hint = "; install phydrax[atomistic]" if root in {"openmm", "parmed"} else ""
+        raise ImportError(
+            f"Atomistic interchange requires optional package {module!r}{hint}."
+        )
     return import_module(module)
 
 
@@ -1558,7 +1561,6 @@ def from_parmed_structure(
     structure: Any, units: AtomisticUnitSystem, /, *, cutoff: float = 10.0
 ) -> AtomisticInterchangeBundle:
     parmed = _require_optional("parmed")
-    openmm = _require_optional("openmm")
     factors = _openmm_unit_factors(units)
     length_factor = factors["length_from_angstrom"]
     energy_factor = 4.184 * factors["energy_from_kilojoule"]
@@ -1677,7 +1679,7 @@ def from_parmed_structure(
     if periodic:
         vectors = np.asarray(
             [
-                vector.value_in_unit(openmm.unit.angstrom)
+                vector.value_in_unit(parmed.unit.angstrom)
                 for vector in structure.box_vectors
             ]
         )

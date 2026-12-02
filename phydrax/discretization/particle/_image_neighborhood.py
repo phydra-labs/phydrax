@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import abc
 from math import prod
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, TYPE_CHECKING
 
 import equinox as eqx
 import jax
@@ -1543,8 +1543,16 @@ class AbstractParticleImageNeighborhoodPlan(StrictModule, NonTrainableState):
 class AbstractPreparedParticleImageNeighborhood(StrictModule, NonTrainableState):
     """Prepared image-aware search bound to one particle support and cell."""
 
-    plan: eqx.AbstractVar[AbstractParticleImageNeighborhoodPlan]
-    search: eqx.AbstractVar[AbstractImageRouteSearch]
+    if TYPE_CHECKING:
+
+        @property
+        def plan(self) -> AbstractParticleImageNeighborhoodPlan: ...
+
+        @property
+        def search(self) -> AbstractImageRouteSearch: ...
+    else:
+        plan: eqx.AbstractVar[AbstractParticleImageNeighborhoodPlan]
+        search: eqx.AbstractVar[AbstractImageRouteSearch]
     particle_ids: eqx.AbstractVar[Array]
     default_active_mask: eqx.AbstractVar[Array]
     key: eqx.AbstractVar[DiscretizationKey]

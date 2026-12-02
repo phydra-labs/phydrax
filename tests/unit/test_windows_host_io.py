@@ -14,7 +14,7 @@ import hashlib
 import os
 import stat
 import sys
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import cache
@@ -101,7 +101,7 @@ def _handle_count() -> int:
 
 
 @contextmanager
-def _temporary_dacl(root: int, sddl: str | None) -> Iterator[None]:
+def _temporary_dacl(root: int, sddl: str | None) -> Generator[None]:
     """Change a real held directory's DACL and restore it even after assertions."""
     kernel, _, security = native._apis()
     _, mutation = _test_apis()

@@ -87,7 +87,6 @@ TEST_DISTRIBUTION_MANIFEST_JSON = canonical_json(
 
 @pytest.fixture
 def release_fixture(monkeypatch: Any) -> Any:
-    pytest.importorskip("cryptography")
     role_keys = {
         "criterion-approver": ("approve",),
         "executor": ("execute", "replay-execute"),
@@ -399,10 +398,9 @@ def test_distribution_mapping_cannot_relabel_scientific_evidence(
             )
 
 
-def test_production_admission_fails_closed(
-    release_fixture: Any,
-) -> None:
-    for mutation in (
+@pytest.mark.parametrize(
+    "mutation",
+    (
         "tamper",
         "stale",
         "revoked",
@@ -410,57 +408,58 @@ def test_production_admission_fails_closed(
         "dependency",
         "replay",
         "opaque",
-    ):
-        bundle, proof, policy, _, _ = release_fixture
-        token = _admit(release_fixture)
-        if mutation == "tamper":
-            signature = bundle.attestations[0]
-            changed = replace(signature, content_json="{}")
-            policy.proofs = (
-                replace(
-                    proof,
-                    bundle=replace(
-                        bundle, attestations=(changed, *bundle.attestations[1:])
-                    ),
-                ),
-            )
-        elif mutation == "revoked":
-            policy.roles.store.revoke("execute", 110)
-        elif mutation == "dependency":
-            policy.proofs = (
-                replace(
-                    proof,
-                    bundle=replace(
-                        bundle,
-                        dependencies=(
-                            SupportDependency(
-                                "missing", THERMAL_ECM_SUPPORT.support_tuple_id
-                            ),
+    ),
+)
+def test_production_admission_fails_closed(
+    release_fixture: Any,
+    mutation: str,
+) -> None:
+    bundle, proof, policy, _, _ = release_fixture
+    token = _admit(release_fixture)
+    if mutation == "tamper":
+        signature = bundle.attestations[0]
+        changed = replace(signature, content_json="{}")
+        policy.proofs = (
+            replace(
+                proof,
+                bundle=replace(bundle, attestations=(changed, *bundle.attestations[1:])),
+            ),
+        )
+    elif mutation == "revoked":
+        policy.roles.store.revoke("execute", 110)
+    elif mutation == "dependency":
+        policy.proofs = (
+            replace(
+                proof,
+                bundle=replace(
+                    bundle,
+                    dependencies=(
+                        SupportDependency(
+                            "missing", THERMAL_ECM_SUPPORT.support_tuple_id
                         ),
                     ),
                 ),
-            )
-        elif mutation == "replay":
-            policy.proofs = (
-                replace(
-                    proof,
-                    bundle=replace(
-                        bundle, replay=replace(bundle.replay, reused_caches=True)
-                    ),
-                ),
-            )
-        elif mutation == "opaque":
-            policy.proofs = ()
-        with pytest.raises((ValueError, RuntimeError)):
-            validate_battery_execution_admission(
-                proof.profile,
-                THERMAL_ECM_SUPPORT,
-                token,
-                distribution_id="distribution:other"
-                if mutation == "distribution"
-                else TEST_DISTRIBUTION_ID,
-                at_time=180 if mutation == "stale" else 100,
-            )
+            ),
+        )
+    elif mutation == "replay":
+        policy.proofs = (
+            replace(
+                proof,
+                bundle=replace(bundle, replay=replace(bundle.replay, reused_caches=True)),
+            ),
+        )
+    elif mutation == "opaque":
+        policy.proofs = ()
+    with pytest.raises((ValueError, RuntimeError)):
+        validate_battery_execution_admission(
+            proof.profile,
+            THERMAL_ECM_SUPPORT,
+            token,
+            distribution_id="distribution:other"
+            if mutation == "distribution"
+            else TEST_DISTRIBUTION_ID,
+            at_time=180 if mutation == "stale" else 100,
+        )
 
 
 def test_expiry_is_capped_by_typed_evidence_and_unknown_candidates_refused(
@@ -705,7 +704,7 @@ def test_channel_withdrawal_rollback_cas_and_signed_empty_refusal(
         at_time=101,
         expires_at=180,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert repository.current("production", policy.roles, at_time=101).index_id is None
     rollback = advance_channel(
         repository,
@@ -745,7 +744,7 @@ def test_channel_withdrawal_rollback_cas_and_signed_empty_refusal(
     )
     assert (refusal.action, refusal.index_id, refusal.generation) == ("refuse", None, 4)
     assert (
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         reopened.current("production", policy.roles, at_time=103).state_id
         == refusal.state_id
     )

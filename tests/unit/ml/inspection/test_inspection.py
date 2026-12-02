@@ -3,14 +3,14 @@
 #
 
 
-from typing import Any
+from typing import Any, Literal
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import opt_einsum as oe
 import pytest
 
+import phydrax.ein as ein
 from phydrax import (
     DerivativeContract,
     DerivativeRoute,
@@ -43,7 +43,7 @@ class _QuadraticModel(AbstractArrayModel):
     coefficients: jax.Array
     curvature: jax.Array
     in_size: int = eqx.field(static=True)
-    out_size: str = eqx.field(static=True)
+    out_size: Literal["scalar"] = eqx.field(static=True)
 
     def __init__(self, coefficients: Any, curvature: Any) -> None:
         self.coefficients = jnp.asarray(coefficients)
@@ -54,16 +54,16 @@ class _QuadraticModel(AbstractArrayModel):
     def __call__(self, x: Any, /, *, key: Any = None) -> Any:
         del key
         values = jnp.asarray(x)
-        return oe.contract("...f,f->...", values, self.coefficients) + 0.5 * oe.contract(
-            "...f,f->...", values * values, self.curvature
-        )
+        return ein.contract(
+            "...f,f->...", values, self.coefficients
+        ) + 0.5 * ein.contract("...f,f->...", values * values, self.curvature)
 
 
 class _LinearModel(AbstractArrayModel):
     coefficients: jax.Array
     intercept: jax.Array
     in_size: int = eqx.field(static=True)
-    out_size: str = eqx.field(static=True)
+    out_size: Literal["scalar"] = eqx.field(static=True)
 
     def __init__(self, coefficients: Any, intercept: Any = 0.0) -> None:
         self.coefficients = jnp.asarray(coefficients)
@@ -74,13 +74,14 @@ class _LinearModel(AbstractArrayModel):
     def __call__(self, x: Any, /, *, key: Any = None) -> Any:
         del key
         return (
-            oe.contract("...f,f->...", jnp.asarray(x), self.coefficients) + self.intercept
+            ein.contract("...f,f->...", jnp.asarray(x), self.coefficients)
+            + self.intercept
         )
 
 
 class _HolomorphicSquare(AbstractArrayModel):
     in_size: int = 2
-    out_size: str = "scalar"
+    out_size: Literal["scalar"] = "scalar"
 
     def __call__(self, x: Any, /, *, key: Any = None) -> Any:
         del key
@@ -89,7 +90,7 @@ class _HolomorphicSquare(AbstractArrayModel):
 
 class _BlockModel(AbstractArrayModel):
     in_size: int = 2
-    out_size: str = "scalar"
+    out_size: Literal["scalar"] = "scalar"
     _input_binding = ModelBinding.blockwise()
 
     def __call__(self, x: Any, /, *, key: Any = None) -> Any:
@@ -314,7 +315,7 @@ class _CenteredLinearModel(AbstractArrayModel):
     coefficients: jax.Array
     feature_mean: jax.Array = fixed_field()
     in_size: int = eqx.field(static=True)
-    out_size: str = eqx.field(static=True)
+    out_size: Literal["scalar"] = eqx.field(static=True)
 
     def __init__(self, coefficients: Any, feature_mean: Any) -> None:
         self.coefficients = jnp.asarray(coefficients)
@@ -324,6 +325,6 @@ class _CenteredLinearModel(AbstractArrayModel):
 
     def __call__(self, x: Any, /, *, key: Any = None) -> Any:
         del key
-        return oe.contract(
+        return ein.contract(
             "...f,f->...", jnp.asarray(x) - self.feature_mean, self.coefficients
         )

@@ -8,7 +8,6 @@ from typing import Any
 
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 
 import phydrax as phx
 import phydrax.axes as cx
@@ -63,7 +62,7 @@ def test_inverse_poisson_likelihood_and_posterior_benchmark() -> None:
     initial_nll = solver.loss(key=jr.key(11))
     trained = solver.solve(
         num_iter=250,
-        optim=optax.adam(5e-2),
+        optim=phx.optim.adam(5e-2),
         seed=12,
         jit=True,
         keep_best=False,  # Per-step minibatch losses are not a stable selector.

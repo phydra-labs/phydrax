@@ -21,6 +21,7 @@ import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
+from jax.typing import ArrayLike
 
 from .._execution_runtime import ExecutionGroup
 from .._fingerprint import canonical_fingerprint
@@ -344,13 +345,13 @@ class OwnerLocalCellBlock(StrictModule, NonTrainableState):
 
 
 def _reconstruct_owner_local_geometry(
-    vertex_coordinates: Array,
-    vertex_ids: Array,
-    coordinates: Array,
+    vertex_coordinates: ArrayLike,
+    vertex_ids: ArrayLike,
+    coordinates: ArrayLike,
     blocks: tuple[OwnerLocalCellBlock, ...],
     source_map: CellGeometryCoordinateMap | ExactPowerCellGeometrySource | None,
-    periodic_vertex_roots: Array | None,
-    periodic_vertex_windings: Array | None,
+    periodic_vertex_roots: ArrayLike | None,
+    periodic_vertex_windings: ArrayLike | None,
     /,
 ) -> tuple[CellMesh | None, CellGeometrySpec | None]:
     from ._exact_power_geometry import ExactPowerCellGeometrySource

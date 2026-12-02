@@ -123,7 +123,7 @@ def main() -> None:
                 "recovery": result.metrics.recovery.tolist(),
                 "throughput_proxy": float(result.metrics.throughput_proxy),
                 "hydraulic_resistance": float(result.metrics.hydraulic_resistance),
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-union-attribute]
                 "critical_diameter": float(result.screening.critical_diameter),
             },
             indent=2,

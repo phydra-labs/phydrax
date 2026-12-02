@@ -8,7 +8,7 @@ import dataclasses
 import hashlib
 import json
 import os
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
@@ -115,7 +115,7 @@ def _open_verified_state(
     state_name: str,
     expected_checksum: str,
     /,
-) -> Iterator[BinaryIO]:
+) -> Generator[BinaryIO, None, None]:
     """Hold and verify one canonical state file beneath its checkpoint root."""
 
     if (

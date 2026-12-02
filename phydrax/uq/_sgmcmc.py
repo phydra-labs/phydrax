@@ -15,10 +15,11 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-from blackjax.sgmcmc import diffusions
-from blackjax.sgmcmc.sgnht import init as init_sgnht, SGNHTState
 from jax import Array
-from jaxtyping import PyTree
+from jax.flatten_util import ravel_pytree
+from jax.typing import ArrayLike
+
+from phydrax.typing import PRNGKey, PyTree
 
 from .._fingerprint import array_tree_fingerprint, array_tree_signature
 from .._frozendict import frozendict
@@ -80,6 +81,107 @@ _GradientEstimateFn: TypeAlias = Callable[
 _AdvanceFn: TypeAlias = Callable[
     [PyTree[Array], Array, LikelihoodBatch, Array], tuple[PyTree[Array], Array, Array]
 ]
+
+
+class SGNHTState(NamedTuple):
+    """Canonical chain state for Stochastic Gradient Nosé-Hoover Thermostat dynamics."""
+
+    position: PyTree[Array]
+    momentum: PyTree[Array]
+    xi: Array
+
+
+def generate_gaussian_noise(rng_key: PRNGKey, position: PyTree[Array]) -> PyTree[Array]:
+    """Sample standard normal noise matching the structure and dtype of ``position``."""
+    flat, unravel = ravel_pytree(position)
+    return unravel(jr.normal(rng_key, shape=flat.shape, dtype=flat.dtype))
+
+
+def overdamped_langevin() -> Callable[
+    [PRNGKey, PyTree[Array], PyTree[Array], ArrayLike, float],
+    PyTree[Array],
+]:
+    """Euler-Maruyama integrator for overdamped Langevin diffusion (SGLD)."""
+
+    def one_step(
+        rng_key: PRNGKey,
+        position: PyTree[Array],
+        logdensity_grad: PyTree[Array],
+        step_size: ArrayLike,
+        temperature: float = 1.0,
+    ) -> PyTree[Array]:
+        noise = generate_gaussian_noise(rng_key, position)
+        noise_scale = jnp.sqrt(2.0 * temperature * jnp.asarray(step_size))
+        return jax.tree_util.tree_map(
+            lambda p, g, n: p + step_size * g + noise_scale * n,
+            position,
+            logdensity_grad,
+            noise,
+        )
+
+    return one_step
+
+
+def init_sgnht(position: PyTree[Array], rng_key: PRNGKey, xi: ArrayLike) -> SGNHTState:
+    """Initialize an SGNHT chain state with Gaussian momentum and scalar thermostat."""
+    flat, _ = ravel_pytree(position)
+    momentum = generate_gaussian_noise(rng_key, position)
+    return SGNHTState(position, momentum, jnp.asarray(xi, dtype=flat.dtype))
+
+
+def sgnht(
+    alpha: float = 0.01, beta: float = 0.0
+) -> Callable[
+    [
+        PRNGKey,
+        PyTree[Array],
+        PyTree[Array],
+        Array,
+        PyTree[Array],
+        ArrayLike,
+        float,
+    ],
+    tuple[PyTree[Array], PyTree[Array], Array],
+]:
+    """Euler integrator for stochastic-gradient Nosé-Hoover thermostat dynamics."""
+    alpha_val = float(alpha)
+    beta_val = float(beta)
+
+    def one_step(
+        rng_key: PRNGKey,
+        position: PyTree[Array],
+        momentum: PyTree[Array],
+        xi: Array,
+        logdensity_grad: PyTree[Array],
+        step_size: ArrayLike,
+        temperature: float = 1.0,
+    ) -> tuple[PyTree[Array], PyTree[Array], Array]:
+        noise = generate_gaussian_noise(rng_key, position)
+        next_position = jax.tree_util.tree_map(
+            lambda x, p: x + step_size * p,
+            position,
+            momentum,
+        )
+        step = jnp.asarray(step_size)
+        noise_scale = jnp.sqrt(
+            step * temperature * (2.0 * alpha_val - step * temperature * beta_val)
+        )
+        next_momentum = jax.tree_util.tree_map(
+            lambda p, g, n: (1.0 - xi * step) * p + step * g + noise_scale * n,
+            momentum,
+            logdensity_grad,
+            noise,
+        )
+        momentum_leaves = jax.tree_util.tree_leaves(next_momentum)
+        momentum_dot = sum(
+            (jnp.sum(leaf * leaf) for leaf in momentum_leaves),
+            jnp.zeros_like(xi),
+        )
+        dimension = sum(jnp.asarray(leaf).size for leaf in momentum_leaves)
+        next_xi = xi + step * (momentum_dot / dimension - temperature)
+        return next_position, next_momentum, next_xi
+
+    return one_step
 
 
 class _SGMCMCCheckpointProgress(TypedDict):
@@ -1231,7 +1333,7 @@ def _compile_transition(
 ) -> tuple[_AdvanceFn, float]:
     gradient_fn = _gradient_estimator(problem, control_variate, estimator)
     if algorithm == "sgld":
-        integrator = diffusions.overdamped_langevin()
+        sgld_integrator = overdamped_langevin()
 
         def one_step(
             step_key: Array,
@@ -1242,7 +1344,7 @@ def _compile_transition(
             estimator_key = jr.fold_in(step_key, 0x65726164)
             estimate = gradient_fn(state, minibatch, estimator_key)
             return (
-                integrator(
+                sgld_integrator(
                     step_key,
                     state,
                     estimate.gradient,
@@ -1256,7 +1358,7 @@ def _compile_transition(
     else:
         if diffusion is None:
             raise ValueError("diffusion is required for SGNHT transitions.")
-        integrator = diffusions.sgnht(float(diffusion), 0.0)
+        sgnht_integrator = sgnht(float(diffusion), 0.0)
 
         def one_step(
             step_key: Array,
@@ -1266,7 +1368,7 @@ def _compile_transition(
         ) -> tuple[PyTree[Array], Array, Array]:
             estimator_key = jr.fold_in(step_key, 0x65726164)
             estimate = gradient_fn(state.position, minibatch, estimator_key)
-            position, momentum, xi = integrator(
+            position, momentum, xi = sgnht_integrator(
                 step_key,
                 state.position,
                 state.momentum,

@@ -10,17 +10,21 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
 import phydrax.ein as ein
+from phydrax.typing import PyTree
 
 from .._sampling import derive_key, SampleAddress
 from .._strict import StrictModule
 from .._trainable import require_parameter_roles
 from ..nn.parameters import ParameterSubspace
+from ..optim._transformation import (
+    GradientTransformationExtraArgsLike,
+    GradientTransformationLike,
+    is_gradient_transformation,
+)
 from ..solver._functional_solver import FunctionalSolver
 
 
@@ -276,7 +280,7 @@ def fit_swag(
     solver: FunctionalSolver,
     /,
     *,
-    optim: optax.GradientTransformation | optax.GradientTransformationExtraArgs,
+    optim: GradientTransformationLike | GradientTransformationExtraArgsLike,
     num_iter: int,
     collection: SWAGCollectionPlan,
     parameter_subspace: ParameterSubspace | None = None,
@@ -290,11 +294,10 @@ def fit_swag(
         raise TypeError("solver must be a FunctionalSolver.")
     if not isinstance(collection, SWAGCollectionPlan):
         raise TypeError("collection must be a SWAGCollectionPlan.")
-    if not isinstance(
-        optim,
-        (optax.GradientTransformation, optax.GradientTransformationExtraArgs),
-    ):
-        raise TypeError("SWAG currently supports standard or extra-argument Optax only.")
+    if not is_gradient_transformation(optim):
+        raise TypeError(
+            "SWAG currently supports standard or extra-argument gradient transformations only."
+        )
     iterations = int(num_iter)
     if iterations < collection.start_step:
         raise ValueError("num_iter must reach the SWAG collection start step.")

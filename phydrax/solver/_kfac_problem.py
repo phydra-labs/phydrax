@@ -11,10 +11,10 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 from jax.flatten_util import ravel_pytree
-from jaxtyping import PyTree
 
 from phydrax.domain import DomainFunction
 from phydrax.terms import ResidualPenalty
+from phydrax.typing import PyTree
 
 from ..enforcement import EnforcementProgram
 from ..operators.differential._requests import trace_derivative_requests

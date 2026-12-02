@@ -47,12 +47,14 @@ def _union_quadrature(
     grids: tuple[BSplineGrid, ...], polynomial_degree: int
 ) -> tuple[Array, Array]:
     breakpoints = np.unique(
-        np.concatenate(tuple(np.asarray(grid.breakpoints) for grid in grids))
+        np.concatenate(
+            tuple(np.asarray(grid.breakpoints, dtype=np.float64) for grid in grids)
+        )
     )
     order = max(1, ceil((polynomial_degree + 1) / 2))
     reference = gauss_legendre_data(order)
-    reference_nodes = np.asarray(reference.nodes)
-    reference_weights = np.asarray(reference.weights)
+    reference_nodes = np.asarray(reference.nodes, dtype=np.float64)
+    reference_weights = np.asarray(reference.weights, dtype=np.float64)
     nodes: list[float] = []
     weights: list[float] = []
     for lower, upper in zip(breakpoints[:-1], breakpoints[1:], strict=True):

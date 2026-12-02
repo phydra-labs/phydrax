@@ -111,8 +111,10 @@ def test_imported_path_identity_and_resource_cost_are_recomputed() -> None:
     assert left.cost.output_elements == right.cost.output_elements == 10
     assert left.cost.peak_live_elements == 46
     assert right.cost.peak_live_elements == 53
-    assert left.cost.estimated_flops == 2 * 3 * 4 + 2 * 4 * 5
-    assert right.cost.estimated_flops == 3 * 4 * 5 + 2 * 3 * 5
+    assert left.cost.estimated_flops == 2 * (2 * 3 * 4 + 2 * 4 * 5)
+    assert right.cost.estimated_flops == 2 * (3 * 4 * 5 + 2 * 3 * 5)
+    assert left.schedule.total_estimated_flops == left.cost.estimated_flops
+    assert right.schedule.total_estimated_flops == right.cost.estimated_flops
     assert left.cost.workspace_bytes == (38 + 46 + 10) * 8
     assert right.cost.workspace_bytes == (38 + 53 + 10) * 8
     assert left.cost.planner_search_bound == right.cost.planner_search_bound == 0
@@ -135,7 +137,7 @@ def test_imported_path_identity_and_resource_cost_are_recomputed() -> None:
         ("maximum_output_elements", 9, "output"),
         ("maximum_intermediate_elements", 9, "intermediate"),
         ("maximum_workspace_bytes", 751, "workspace"),
-        ("maximum_flops", 63, "flops"),
+        ("maximum_flops", 127, "flops"),
         ("maximum_schedule_steps", 1, "schedule"),
     ],
 )
@@ -148,6 +150,45 @@ def test_imported_paths_still_obey_resource_admission(
             path=((0, 1), (0, 1)),
             dtype="float64",
             resources=tn.ContractionResourcePolicy(**{limit: value}),
+        )
+
+
+def test_native_candidate_admission_and_schedule_repeatability() -> None:
+    structure = _chain()
+    with pytest.raises(RuntimeError, match="maximum_search_states before planning"):
+        tn.plan_contraction(
+            structure,
+            dtype="float64",
+            optimizer="optimal",
+            planner=tn.ContractionPlannerPolicy(maximum_search_states=3),
+        )
+    first = tn.plan_contraction(structure, dtype="float64", optimizer="optimal")
+    second = tn.plan_contraction(structure, dtype="float64", optimizer="optimal")
+    replay = tn.plan_contraction(structure, dtype="float64", path=first.path)
+    assert first.schedule.schedule_id == second.schedule.schedule_id
+    assert first.schedule.schedule_id == replay.schedule.schedule_id
+    assert first.cost.estimated_flops == replay.cost.estimated_flops
+
+
+def test_workspace_includes_nonfinal_accumulation_and_recast_overlap() -> None:
+    structure = _structure(("i", "j", "i", "j"), "", dict(i=8, j=8))
+    path = ((0, 1), (0, 2), (0, 1))
+    precision = tn.TensorNetworkPrecisionPolicy(
+        contraction_dtype="float32",
+        accumulation_dtype="float64",
+    )
+    storage_bytes = 4 * 8 * 4
+    outer_product_peak = 4 * 8 * 4 + 8 * 8 * (8 + 4)
+    workspace = storage_bytes + outer_product_peak + 8
+    plan = tn.plan_contraction(structure, dtype="float32", path=path, precision=precision)
+    assert plan.cost.workspace_bytes == workspace
+    with pytest.raises(MemoryError, match="maximum_workspace_bytes"):
+        tn.plan_contraction(
+            structure,
+            dtype="float32",
+            path=path,
+            precision=precision,
+            resources=tn.ContractionResourcePolicy(maximum_workspace_bytes=workspace - 1),
         )
 
 
@@ -436,12 +477,12 @@ def test_empty_residual_preserves_declared_accumulation_through_placement(
 def test_unique_native_paths_do_not_launch_search_workers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from phydrax.tensor_network import _contraction
+    import multiprocessing
 
-    def unexpected_worker(_method: str) -> NoReturn:
-        raise AssertionError("A unique native contraction path launched a search worker.")
+    def unexpected_worker(_method: str | None = None) -> NoReturn:
+        raise AssertionError("Native contraction planning launched a search worker.")
 
-    monkeypatch.setattr(_contraction, "get_context", unexpected_worker)
+    monkeypatch.setattr(multiprocessing, "get_context", unexpected_worker)
     unary = _structure(("ii",), "", {"i": 3})
     binary = _structure(("ij", "jk"), "ki", {"i": 2, "j": 3, "k": 4})
     for optimizer in ("greedy", "optimal"):

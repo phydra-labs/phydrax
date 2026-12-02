@@ -561,7 +561,10 @@ def test_complex_identity_vjp_is_finite_without_zero_abs_nan(
     )
     np.testing.assert_allclose(
         np.asarray(pure_grad_a),
-        -np.outer(np.asarray(cotangent), np.asarray(rhs)),
+        -np.outer(
+            np.asarray(cotangent, dtype=np.complex128),
+            np.asarray(rhs, dtype=np.complex128),
+        ),
         rtol=1e-12,
         atol=1e-13,
     )

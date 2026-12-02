@@ -145,7 +145,7 @@ def test_random_vortex_solver_uses_named_antithetic_realizations() -> None:
         core_radius=jnp.full((2,), 0.1),
         volume=jnp.ones((2,)),
     )
-    # ty: ignore[call-non-callable]
+    # ty: ignore[not-callable]
     solver = phx.applications.vortex_flow.RandomVortexSolverPlan(
         direct,
         0.01,
@@ -168,7 +168,7 @@ def test_native_learned_vorticity_reconstruction_is_divergence_free() -> None:
     coordinates = jnp.arange(count) / count
     xx, yy = jnp.meshgrid(coordinates, coordinates, indexing="ij")
     vorticity = jnp.sin(2.0 * jnp.pi * xx) * jnp.cos(2.0 * jnp.pi * yy)
-    # ty: ignore[call-non-callable]
+    # ty: ignore[not-callable]
     result = phx.applications.vortex_flow.PeriodicVorticityReconstructionPlan(
         (count, count),
         (1.0, 1.0),
@@ -260,7 +260,7 @@ def _unit_mass_flexible_coupling() -> Any:
         state_shape=(1,),
         system_id="unit-mass-structure",
     )
-    # ty: ignore[call-non-callable]
+    # ty: ignore[not-callable]
     return phx.applications.vortex_flow.VortexFlexibleCouplingPlan(system)
 
 

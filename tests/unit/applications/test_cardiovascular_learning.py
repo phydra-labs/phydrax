@@ -222,7 +222,7 @@ def test_fixed_topology_cohort_split_and_preprocessing_are_leakage_safe() -> Non
         jnp.stack(
             # ty: ignore[invalid-argument-type]
             [
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-union-attribute]
                 train_cases[case_id].operator_batch.input("parameter_field").values
                 for case_id in first.train_ids
             ]

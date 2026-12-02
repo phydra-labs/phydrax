@@ -125,7 +125,8 @@ class HelicsValueSession:
     ) -> None:
         _host_only(time_delta, publications, subscriptions)
         _require_optional(
-            "helics", "install helics>=3 with a host-compatible native HELICS library"
+            "helics",
+            "install phydrax[energy] (helics>=3 with a host-compatible native HELICS library)",
         )
         if not name.strip() or "\x00" in name or not license_id.strip():
             raise ValueError(

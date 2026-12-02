@@ -581,7 +581,7 @@ class IREEExportPolicy:
             "--iree-input-demote-f64-to-f32=false",
             "--iree-input-demote-i64-to-i32=false",
             "--iree-input-demote-f32-to-f16=false",
-            "--iree-global-opt-enable-demote-contraction-inputs-to-bf16=none",
+            "--iree-global-opt-demote-contraction-inputs-operations=none",
             "--iree-opt-const-expr-hoisting=false",
             *linkage,
             *arch,

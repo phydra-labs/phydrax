@@ -42,11 +42,11 @@ def test_pca_preserves_case_sample_mask_weight_and_canonicalization_contracts() 
     result = PCA(2, differentiate="basis").fit_batch(batch)
     model = result.as_trainable()
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.offset.shape == (2, 3)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.transform(features).shape == (2, 5, 2)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.inverse_transform(model.transform(features)).shape == features.shape
     assert result.diagnostics.singular_values.shape == (2, 2)
     assert result.diagnostics.explained_energy.shape == (2, 2)
@@ -54,7 +54,7 @@ def test_pca_preserves_case_sample_mask_weight_and_canonicalization_contracts() 
     assert result.diagnostics.weighted_orthogonality_error.shape == (2,)
     assert result.diagnostics.projector_gradient_supported.shape == (2,)
     assert result.diagnostics.basis_gradient_supported.shape == (2,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     pivots = _pivot_values(model.weighted_components)
     assert jnp.allclose(jnp.imag(pivots), 0.0)
     assert jnp.all(jnp.real(pivots) >= 0.0)
@@ -67,13 +67,13 @@ def test_truncated_svd_is_origin_anchored_jittable_and_vmappable() -> None:
     model = result.as_trainable()
     points = jnp.array([[1.0, 0.0, 0.0], [0.0, 2.0, 0.0]])
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(model.offset, 0.0)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(model.project(features), features, atol=1e-5)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jax.jit(model.transform)(points).shape == (2, 2)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jax.vmap(model.transform)(points).shape == (2, 2)
     assert model.input_binding().batch_mode == "blockwise"
 
@@ -105,13 +105,13 @@ def test_physical_pod_centering_mask_complex_phase_and_inverse_are_metric_correc
         )
     )
     model = result.as_trainable()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     gram = model.components @ jnp.diag(metric) @ jnp.conj(model.components).T
 
     assert jnp.allclose(gram, jnp.eye(2), atol=2e-5)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(model.project(values)[..., :2], values[..., :2], atol=3e-5)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(model.project(values)[..., 2], model.offset[..., 2])
     assert result.diagnostics.query_layout_provenance == (
         "grid:x",
@@ -119,7 +119,7 @@ def test_physical_pod_centering_mask_complex_phase_and_inverse_are_metric_correc
     )
     assert result.diagnostics.centering_provenance == "masked-weighted-feature-mean"
     assert "feature:physical" in result.diagnostics.weighting_provenance
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     pivots = _pivot_values(model.weighted_components)
     assert jnp.allclose(jnp.imag(pivots), 0.0, atol=1e-6)
     assert jnp.all(jnp.real(pivots) >= 0.0)
@@ -144,12 +144,12 @@ def test_pca_projector_prediction_fit_feature_and_fit_weight_gradients_are_finit
 
     def feature_loss(value: Array) -> Array:
         fitted = PCA(2).fit_batch(MLBatch(value)).as_trainable()
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         return jnp.sum(jnp.square(fitted.project(point)))
 
     def weight_loss(weight: Array) -> Array:
         fitted = PCA(2).fit_batch(MLBatch(features, sample_weight=weight)).as_trainable()
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         return jnp.sum(jnp.square(fitted.project(point)))
 
     feature_gradient = jax.grad(feature_loss)(features)
@@ -187,13 +187,13 @@ def test_incremental_pca_merges_immutable_chunks_and_matches_batch_projector() -
     exact = PCA(2).fit_batch(batch)
     model = incremental.as_trainable()
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.chunks_seen == 3
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(model.projector(), exact.as_trainable().projector(), atol=2e-4)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(model.total_weight, jnp.sum(batch.sample_weight))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.update_recipe(chunk_size=4).previous is model
     assert jax.jit(model.transform)(features).shape == (8, 2)
 

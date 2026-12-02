@@ -195,6 +195,12 @@ def _case(
         "plan_id": plan.plan_id,
         "execution_id": executor.lowering_id,
         "build_identity": executor.build_identity,
+        "schedule": {
+            "id": plan.schedule.schedule_id,
+            "estimated_flops": plan.cost.estimated_flops,
+            "peak_live_elements": plan.schedule.peak_live_elements,
+            "logical_workspace_bytes": plan.cost.workspace_bytes,
+        },
         "planning_included_here": False,
         "case_end_to_end_seconds": perf_counter() - started,
         "case_end_to_end_scope": "preparation, all warm samples, derivatives, oracle checks, refresh, rebuild, and host slice campaign; excludes separately reported path planning",

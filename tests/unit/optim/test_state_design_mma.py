@@ -126,7 +126,7 @@ class _BarrierStateSolver(phx.optim.AbstractStateSolver):
         self.barrier = float(barrier)
 
     @property
-    def method_id(self) -> str:
+    def method_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return f"barrier-state-solver/{self.barrier}"
 
     def solve(

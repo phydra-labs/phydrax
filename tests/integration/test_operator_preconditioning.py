@@ -15,8 +15,8 @@ import phydrax as phx
 
 class _DiagonalInverseOperator(phx.nn.operator.AbstractOperatorModel):
     inverse_diagonal: jax.Array
-    in_size: str = eqx.field(static=True)
-    out_size: str = eqx.field(static=True)
+    in_size: Literal["scalar"] = eqx.field(static=True)
+    out_size: Literal["scalar"] = eqx.field(static=True)
 
     def __init__(self, inverse_diagonal: Any) -> None:
         self.inverse_diagonal = jnp.asarray(inverse_diagonal, dtype=jnp.float32)

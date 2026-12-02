@@ -228,7 +228,7 @@ def run_spectral_pde_benchmark(
         real_solution.states[:, 1],
     )
     packed_defect = jnp.max(jnp.abs(packed_solution.states - expected_packed))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     coordinates = packed_solution.temporal_evidence.state_coordinates
     if coordinates is None:
         raise RuntimeError(
@@ -293,13 +293,13 @@ def split_form_capacity_metrics(
     )
     return {
         "mode_count": count,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "pair_count": prepared.report.pair_count,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "pair_chunk_size": prepared.report.pair_chunk_size,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "pair_workspace_bytes": prepared.report.pair_workspace_bytes,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "skew_sbp_defect": prepared.report.skew_sbp_defect,
     }
 

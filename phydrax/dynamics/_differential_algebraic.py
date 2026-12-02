@@ -12,7 +12,8 @@ import equinox as eqx
 import jax.numpy as jnp
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._strict import StrictModule
 from ..linalg import (
@@ -60,8 +61,8 @@ DAELinearSetup: TypeAlias = Callable[
 class _ActiveDAESetupOperator(AbstractLinearOperator):
     """Use the exact identity setup for an inactive replay root."""
 
-    source: ArraySpace
-    target: ArraySpace
+    source: ArraySpace  # ty: ignore[incompatible-mutable-override]
+    target: ArraySpace  # ty: ignore[incompatible-mutable-override]
     operator: AbstractLinearOperator
     active: Array
 

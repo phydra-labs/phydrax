@@ -261,7 +261,7 @@ def test_space_filling_curve_partitioning_is_weighted_deterministic_and_order_in
             phx.SpatialCoordinateContract.si(),
         ),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     shuffled_native = np.asarray(shuffled.carrier.mesh.blocks[0].global_ids)
     permuted = phx.meshing.prepare_mesh_distribution(
         shuffled, policy=policy, cell_weights=weight_by_id[shuffled_native]
@@ -351,7 +351,7 @@ def _quad_mesh(nx: Any, ny: Any, *, refine: Any = (), extend: Any = 0) -> Any:
         phx.meshing.certify_cell_mesh(mesh, phx.SpatialCoordinateContract.si()),
     )
     by_id = dict(zip(ids, parents, strict=True))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     native = np.asarray(part.carrier.mesh.blocks[0].global_ids)
     return part, np.asarray([by_id[int(value)] for value in native])
 

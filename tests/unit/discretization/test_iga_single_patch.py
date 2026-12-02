@@ -90,7 +90,7 @@ def test_anisotropic_isoparametric_axes_prepare() -> None:
     prepared = plan.prepare(numeric_version="anisotropic")
 
     assert plan.basis.degrees == (2, 3)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert prepared.field_spaces[0].layout.value_shape == (
         quadratic.coefficient_count,
         cubic.coefficient_count,

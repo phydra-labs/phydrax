@@ -292,7 +292,7 @@ def test_invalid_reset_nan_padding_is_sanitized_and_has_zero_support() -> None:
         shuffle=False,
     )
     assert result.completed_steps == 0
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     np.testing.assert_array_equal(result.last_model.scale, jnp.asarray(2.0))
 
 
@@ -415,7 +415,7 @@ def test_fixed_step_data_rejection_and_batch_accumulation_invariance() -> None:
         # ty: ignore[invalid-argument-type]
         **kwargs,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     np.testing.assert_allclose(full.last_model.scale, accumulated.last_model.scale)
 
 
@@ -463,9 +463,9 @@ def test_rollout_transition_binds_port_declaring_models_through_layout_ports() -
     assert transition.owner_ports() == ports
     transition.validate_model(model)
     evidence = transition.component_binding(model).contract().port_binding
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert evidence.inputs == ((point.port_id, point.port_id),)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert evidence.outputs == ((point.port_id, point.port_id),)
     result = transition.evaluate(model, context, state, None, key=None, iteration=None)
     np.testing.assert_allclose(result.accepted_state, [2.0, -2.0])
@@ -550,9 +550,9 @@ def test_checkpoint_resume_is_exact_and_rejects_objective_mismatch(tmp_path: Any
         **common,
     )
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         uninterrupted.last_model.scale,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         resumed.last_model.scale,
     )
     assert resumed.resumed_from_step == 1

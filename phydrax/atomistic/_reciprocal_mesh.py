@@ -515,7 +515,7 @@ def _mesh_tables(plan: ReciprocalMeshPlan, /) -> _MeshTables:
     half = shape[2] // 2 + 1
     axes = [np.rint(np.fft.fftfreq(count) * count) for count in shape[:2]]
     axes.append(np.arange(half, dtype=np.float64))
-    modes = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1)
+    modes = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1, dtype=np.float64)
     on_nyquist = np.stack(
         [
             (np.abs(modes[..., axis]) * 2 == count)

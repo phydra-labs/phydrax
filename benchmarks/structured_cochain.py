@@ -92,7 +92,7 @@ def campaign(
             if name == "d_stencil":
                 # Equinox annotates filter_jit as Callable, omitting runtime lower().
                 compiled_d_stencil, timing = measure_lower_and_compile(
-                    lambda: _stencil_d.lower(  # ty: ignore[unresolved-attribute]
+                    lambda: _stencil_d.lower(  # ty: ignore[missing-attribute]
                         bridge, degree, source
                     ),
                     lambda lowered: lowered.compile(),
@@ -105,7 +105,7 @@ def campaign(
                 executable = compiled_d_stencil.compiled
             elif name == "d_routes":
                 compiled_d_routes, timing = measure_lower_and_compile(
-                    lambda: _route_d.lower(  # ty: ignore[unresolved-attribute]
+                    lambda: _route_d.lower(  # ty: ignore[missing-attribute]
                         incidence, source
                     ),
                     lambda lowered: lowered.compile(),
@@ -118,7 +118,7 @@ def campaign(
                 executable = compiled_d_routes.compiled
             elif name == "delta_stencil":
                 compiled_delta_stencil, timing = measure_lower_and_compile(
-                    lambda: _stencil_delta.lower(  # ty: ignore[unresolved-attribute]
+                    lambda: _stencil_delta.lower(  # ty: ignore[missing-attribute]
                         bridge, degree + 1, target
                     ),
                     lambda lowered: lowered.compile(),
@@ -131,7 +131,7 @@ def campaign(
                 executable = compiled_delta_stencil.compiled
             else:
                 compiled_delta_routes, timing = measure_lower_and_compile(
-                    lambda: _route_delta.lower(  # ty: ignore[unresolved-attribute]
+                    lambda: _route_delta.lower(  # ty: ignore[missing-attribute]
                         incidence, source_mass, target_mass, target
                     ),
                     lambda lowered: lowered.compile(),

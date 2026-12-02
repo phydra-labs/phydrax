@@ -64,14 +64,14 @@ def test_ordinal_encoder_fail_and_indicator_policies_names_inverse_jit_and_vmap(
     model = result.as_trainable()
     encoded = jax.jit(jax.vmap(model))(jnp.array([[1, 20], [7, 30]]))
     assert jnp.array_equal(encoded, jnp.array([[1, 1, 0, 0], [-1, 2, 1, 0]]))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.output_schema.names == ("color", "size", "color_unknown", "size_unknown")
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.output_schema.kinds == ("ordinal", "ordinal", "boolean", "boolean")
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.array_equal(model.inverse_transform(encoded[:1]), jnp.array([[1, 20]]))
     with pytest.raises((eqx.EquinoxRuntimeError, ValueError), match="not invertible"):
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         model.inverse_transform(encoded[1:])
     assert (
         result.derivative_contract.level(phx.DerivativeSurface.INPUT)
@@ -104,7 +104,7 @@ def test_onehot_encoder_schema_unknown_indicator_inverse_and_hard_contract() -> 
             ]
         ),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.output_schema.names == (
         "color=0",
         "color=1",
@@ -114,10 +114,10 @@ def test_onehot_encoder_schema_unknown_indicator_inverse_and_hard_contract() -> 
         "color_unknown",
         "size_unknown",
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.array_equal(model.inverse_transform(encoded[:1]), jnp.array([[1, 20]]))
     with pytest.raises((eqx.EquinoxRuntimeError, ValueError), match="not invertible"):
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         model.inverse_transform(encoded[1:])
     assert result.diagnostics.category_weight.shape == (2, 3)
     assert result.diagnostics.input_shape == (3, 2)
@@ -157,7 +157,7 @@ def test_target_encoder_preserves_case_sample_axes_masks_weights_and_target_grad
     )
     unknown = model(jnp.array([[[7]], [[7]]]))
     assert jnp.array_equal(unknown[..., 1], jnp.ones((2, 1)))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.output_schema.names == ("group_target", "group_unknown")
     assert result.diagnostics.category_weight.shape == (2, 1, 2)
     assert (
@@ -177,12 +177,12 @@ def test_target_encoder_preserves_case_sample_axes_masks_weights_and_target_grad
         is phx.GradientLevel.CONDITIONAL
     )
     with pytest.raises(NotImplementedError, match="not invertible"):
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         model.inverse_transform(transformed)
 
     target_gradient = jax.grad(
         lambda y: jnp.sum(
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             TargetEncoder(schema, smoothing=1.0)
             .fit_batch(phx.ml.MLBatch(features[0], y))
             .as_trainable()

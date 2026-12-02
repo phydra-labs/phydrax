@@ -139,12 +139,12 @@ def test_forest_belief_propagation_accepts_dynamic_prepared_plan_and_state() -> 
     eager = phx.pgm.run_belief_propagation(prepared, state)
     compiled = eqx.filter_jit(phx.pgm.run_belief_propagation)(prepared, state)
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.allclose(compiled.log_normalizer, eager.log_normalizer)
     assert jnp.allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         compiled.variable_log_probabilities.values,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         eager.variable_log_probabilities.values,
     )
 
@@ -169,12 +169,12 @@ def test_max_product_and_loopy_belief_propagation_accept_dynamic_plans() -> None
         loopy_prepared, loopy_state
     )
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.array_equal(compiled_max.map_assignment, eager_max.map_assignment)
     assert jnp.allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         compiled_loopy.variable_log_probabilities.values,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         eager_loopy.variable_log_probabilities.values,
     )
 

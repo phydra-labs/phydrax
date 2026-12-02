@@ -10,9 +10,9 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-import opt_einsum as oe
 import pytest
 
+import phydrax.ein as ein
 from phydrax.applications.solid_mechanics._loads import (
     ClosedSurfacePressure,
     CompositeMechanicalLoad,
@@ -239,7 +239,7 @@ def test_general_follower_action_keeps_its_nonsymmetric_tangent() -> None:
 
     def law(reference: Any, current: Any, measure: Any, state: Any, args: Any) -> Any:
         del reference, measure, state, args
-        return oe.contract("ij,...j->...i", matrix, current)
+        return ein.contract("ij,...j->...i", matrix, current)
 
     load = GeneralFollowerLoad(
         law,

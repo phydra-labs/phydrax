@@ -96,15 +96,15 @@ class AtomisticPotentialEnergySurface(AbstractPreparedPotentialEnergySurface):
         )
 
     @property
-    def system_id(self) -> str:
+    def system_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return self.system_identity.fingerprint()
 
     @property
-    def provider_id(self) -> str:
+    def provider_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return self.provider_identity.fingerprint()
 
     @property
-    def surface_id(self) -> str:
+    def surface_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return self.surface_identity.fingerprint()
 
     def evaluate(
@@ -232,15 +232,15 @@ class ExternalAtomisticPotentialEnergySurface(AbstractPreparedPotentialEnergySur
         )
 
     @property
-    def system_id(self) -> str:
+    def system_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return self.system_identity.fingerprint()
 
     @property
-    def provider_id(self) -> str:
+    def provider_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return self.provider.provider_id
 
     @property
-    def surface_id(self) -> str:
+    def surface_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return self.surface_identity.fingerprint()
 
     def evaluate(

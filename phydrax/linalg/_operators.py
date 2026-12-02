@@ -16,7 +16,8 @@ import numpy as np
 from jax import Array
 from jax.extend import core as jax_core
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
@@ -1318,8 +1319,8 @@ class BlockLinearOperator(AbstractLinearOperator):
     """Explicit block operator without flattening block vectors during application."""
 
     blocks: tuple[tuple[AbstractLinearOperator | None, ...], ...]
-    source: BlockSpace
-    target: BlockSpace
+    source: BlockSpace  # ty: ignore[incompatible-mutable-override]
+    target: BlockSpace  # ty: ignore[incompatible-mutable-override]
 
     def __init__(
         self,

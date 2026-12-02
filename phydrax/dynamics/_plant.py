@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from abc import abstractmethod
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import equinox as eqx
 import jax
@@ -14,7 +14,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array, core as jax_core
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._array_tree import ArrayPyTreeSchema
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
@@ -671,7 +672,12 @@ class AbstractDiscretePlant(StrictModule):
     """Domain-neutral final transaction wrappers around protected proposals."""
 
     state_schema: eqx.AbstractVar[ArrayPyTreeSchema]
-    control_schema: eqx.AbstractVar[ArrayPyTreeSchema | None]
+    if TYPE_CHECKING:
+
+        @property
+        def control_schema(self) -> ArrayPyTreeSchema | None: ...
+    else:
+        control_schema: eqx.AbstractVar[ArrayPyTreeSchema | None]
     parameter_schema: eqx.AbstractVar[ArrayPyTreeSchema]
     reset_fallback: eqx.AbstractVar[Any]
     semantic_provenance: eqx.AbstractVar[SemanticProvenance]

@@ -407,7 +407,7 @@ def test_rigid_lid_adapter_uses_native_heat_and_stress_quadrature_without_water_
     )
     assert float(result.candidate_state.surface_stress_work) > 0
     assert all(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         port.quantity.quantity_kind != "water_mass_per_area"
         for port in receiver.input_ports
     )

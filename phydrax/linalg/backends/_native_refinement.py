@@ -10,7 +10,8 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 from jax import Array
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from ..._iteration import (
     IterationCoordinates,
@@ -772,7 +773,6 @@ def _is_coordinate_transformed_state(child_state: Any, /) -> bool:
 
 
 def _extract_matvec_count(output: Any, status_shape: tuple[int, ...], /) -> Array:
-    from ._lineax import LineaxBackendOutput
     from ._native_block_krylov import NativeBlockKrylovBackendOutput
     from ._native_krylov import NativeKrylovBackendOutput
 
@@ -782,7 +782,6 @@ def _extract_matvec_count(output: Any, status_shape: tuple[int, ...], /) -> Arra
             NativeKrylovBackendOutput,
             NativeBlockKrylovBackendOutput,
             NativeRefinementBackendOutput,
-            LineaxBackendOutput,
         ),
     ):
         return jnp.broadcast_to(

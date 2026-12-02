@@ -28,6 +28,7 @@ from .._views import (
     FieldQueryEvidence,
     FieldQueryStatus,
     FieldSideBinding,
+    FieldSupportCoverage,
     FieldTraceSide,
 )
 from ._cell_map import PreparedFiniteElementCellMap
@@ -173,7 +174,7 @@ class FormFieldReconstructionKernel(AbstractFieldReconstructionKernel, NonTraina
         return self.locator.cell_map.cell_count
 
     @property
-    def support_coverage(self) -> str:
+    def support_coverage(self) -> FieldSupportCoverage:
         return "complete"
 
     def _basis(self, cell: Array, reference: Array, /) -> Array:

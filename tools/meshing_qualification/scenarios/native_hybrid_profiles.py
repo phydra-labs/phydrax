@@ -2845,7 +2845,9 @@ def _curved_periodic_reference_core(
             role = "upper"
             triangles = topology.triangles(face)
         else:
-            feet = np.asarray(sorted({int(vertex) % count for vertex in face}))
+            feet = np.asarray(
+                sorted({int(vertex) % count for vertex in face}), dtype=np.int64
+            )
             points = profile[feet]
             roles = [
                 name

@@ -120,10 +120,10 @@ def test_native_complex_nonholomorphic_branch_uses_real_execution_coordinates() 
         jnp.asarray([5.0 / 12.0 + 5.0j / 8.0]),
         atol=1e-10,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert result.branch.geometry.execution_state_space.shape == (2, 1)
     assert np.issubdtype(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         result.branch.geometry.execution_state_space.dtype,
         np.floating,
     )
@@ -159,7 +159,7 @@ def test_finite_algebra_public_axis_round_trips_through_continuation() -> None:
     assert result.points[-1].state.shape == coordinates.public_shape
     np.testing.assert_allclose(result.points[-1].state, 0.2)
     assert (
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         result.branch.geometry.representation.state_coordinates.coordinate_id
         == coordinates.coordinate_id
     )
@@ -207,7 +207,7 @@ def test_constrained_spectral_coordinates_preserve_the_declared_subspace() -> No
     assert result.status == phx.continuation.ContinuationStatus.SUCCESS
     assert float(coordinates.defect(result.points[-1].state)) <= 1e-9
     assert (
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         result.branch.geometry.representation.state_coordinates.evidence.domain_kind
         == "constrained_subspace"
     )

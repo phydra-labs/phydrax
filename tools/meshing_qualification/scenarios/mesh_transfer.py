@@ -121,38 +121,38 @@ def _supermesh_case(
     refinement, refinement_record = _measured(
         lambda: phx.geometry.prepare_common_refinement(source, target, policy=policy)
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     evidence = refinement.evidence
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     if not refinement.succeeded:
         raise RuntimeError(
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             f"Common refinement failed: {refinement.status.name}: {evidence.reason}."
         )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     dimension = refinement.dimension
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     volumes = np.asarray(refinement.volumes, dtype=np.float64)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     moments = np.asarray(refinement.first_moments, dtype=np.float64)
     ledgers = {}
     for role, cells, measures, first in (
         (
             "source",
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             refinement.source_cells,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             refinement.source_measures,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             refinement.source_first_moments,
         ),
         (
             "target",
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             refinement.target_cells,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             refinement.target_measures,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             refinement.target_first_moments,
         ),
     ):
@@ -181,9 +181,9 @@ def _supermesh_case(
         "measure_defect": abs(float(np.sum(volumes)) - 1.0),
         "first_moment_defect": float(np.max(np.abs(np.sum(moments, axis=0) - 0.5))),
     }
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     offsets = np.asarray(refinement.simplex_offsets, dtype=np.int64)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     simplices = np.asarray(refinement.simplices, dtype=np.float64)
     signed = np.linalg.det(simplices[:, 1:] - simplices[:, :1]) / np.prod(
         np.arange(1, dimension + 1)
@@ -212,7 +212,7 @@ def _supermesh_case(
         or evidence.uncertain_predicate_count
         or evidence.invalid_cell_count
         or evidence.intersection_failure_count
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         or not (source_result.audit.passed and target_result.audit.passed)
     ):
         raise RuntimeError(
@@ -225,23 +225,23 @@ def _supermesh_case(
         # ty: ignore[invalid-argument-type]
         "target": {**_result_identity(target_result), "mesh_id": target.mesh_id},
         "identities": {
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             "refinement_id": refinement.refinement_id,
             "evidence_id": evidence.evidence_id,
             "policy_id": policy.policy_id,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             "source_topology_id": refinement.source_topology_id,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             "target_topology_id": refinement.target_topology_id,
         },
         "quality": {
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             "source": _quality_summary(source_result.quality),
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             "target": _quality_summary(target_result.quality),
         },
         "coverage": {
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             "status": refinement.status.name,
             "reason": evidence.reason,
             "maximum_relative_source_defect": evidence.maximum_relative_source_defect,
@@ -257,7 +257,7 @@ def _supermesh_case(
             "simplex_partition_maximum_relative_defect": partition_defect,
         },
         "pairs": {
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             "entries": refinement.entry_count,
             "overlap_simplices": simplices.shape[0],
         },
@@ -358,9 +358,9 @@ def _prepare_finite_volume_remap(discretization: Any, /) -> tuple[Any, ...]:
             triangles=np.asarray(triangles.blocks[0].vertices),
         ).prepare()
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     source_result = phx.meshing.certify_cell_mesh(source.mesh, contract)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     target_result = phx.meshing.certify_cell_mesh(target.mesh, contract)
     prepared, refinement_record = _measured(
         lambda: discretization.prepare_unstructured_conservative_remap(
@@ -369,24 +369,24 @@ def _prepare_finite_volume_remap(discretization: Any, /) -> tuple[Any, ...]:
             provenance="qualification-remap-p1",
         )
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     if not prepared.succeeded:
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         raise RuntimeError(f"P0 remap preparation failed: {prepared.reason}.")
     limited_plan, limited_record = _measured(
         lambda: discretization.UnstructuredSecondOrderRemapPlan(
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             prepared.plan,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             prepared.refinement,
             source,
         )
     )
     unlimited_plan, unlimited_record = _measured(
         lambda: discretization.UnstructuredSecondOrderRemapPlan(
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             prepared.plan,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             prepared.refinement,
             source,
             limiter=discretization.UnstructuredRemapLimiter.NONE,
@@ -563,9 +563,9 @@ def _qualify_remap_l2_projection(discretization: Any, /) -> tuple[Any, ...]:
             policy=phx.geometry.CommonRefinementPolicy(overlap_simplices=True),
         )
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     if not fem_refinement.succeeded:
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         raise RuntimeError(f"L2 projection refinement failed: {fem_refinement.status}.")
     prepared_target, target_record = _measured(
         lambda: discretization.prepare_l2_projection_target(fem_target, field_name="u")
@@ -590,11 +590,11 @@ def _qualify_remap_l2_projection(discretization: Any, /) -> tuple[Any, ...]:
     projected, projection_record = _measured(
         lambda: jax.block_until_ready(
             (
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-attribute]
                 transfer.apply(jnp.ones_like(jnp.asarray(fem_smooth))),
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-attribute]
                 transfer.apply(jnp.asarray(_remap_linear(source_dofs))),
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-attribute]
                 transfer.apply(jnp.asarray(fem_smooth)),
             )
         )
@@ -602,13 +602,13 @@ def _qualify_remap_l2_projection(discretization: Any, /) -> tuple[Any, ...]:
     source_integral = float(np.dot(source_weights, fem_smooth))
     fem = {
         "flags": {
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             "preserves_constants": transfer.preserves_constants,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             "preserves_linear": transfer.preserves_linear,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             "conservative": transfer.conservative,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             "positivity_preserving": transfer.positivity_preserving,
         },
         # ty: ignore[not-subscriptable]
@@ -626,21 +626,21 @@ def _qualify_remap_l2_projection(discretization: Any, /) -> tuple[Any, ...]:
             # ty: ignore[not-subscriptable]
             np.max(np.abs(np.asarray(projected[2]) - _remap_field(target_dofs)))
         ),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         "target_mass_condition": float(prepared_target.mass_condition.value),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         "factorization_status": int(prepared_target.factorization.status),
     }
     if (
         not (
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             transfer.preserves_constants
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             and transfer.preserves_linear
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             and transfer.conservative
         )
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         or transfer.positivity_preserving
         or max(
             fem["constant_error"],
@@ -819,10 +819,10 @@ def _bisection_adapt(
     )
     # ty: ignore[invalid-argument-type]
     result, execution = _measured(lambda: phx.meshing.execute_mesh_adaptation(prepared))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     if not result.target.audit.passed:
         raise RuntimeError(f"{route.name} produced a target that failed its audit.")
-    # ty: ignore[invalid-return-type]
+    # ty: ignore[invalid-explicit-return]
     return result, {"prepare": preparation, "execute": execution}
 
 
@@ -840,18 +840,18 @@ def _bisection_lineage(result: phx.meshing.MeshAdaptationResult, /) -> dict[str,
     """Every entity is an identity, a lineage relation, or created/deleted."""
     source, target = result.source.mesh, result.target.mesh
     lineage = result.lineage
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     dimensions = tuple(record.dimension for record in lineage.entities)
     width = np.asarray(source.blocks[0].vertices).shape[1]
     complete = (
         dimensions == tuple(range(width))
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         and lineage.source_topology_id == source.topology_id
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         and lineage.target_topology_id == target.topology_id
     )
     relations = {}
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     for record in lineage.entities:
         before = np.asarray(source.entity_set(record.dimension).entity_ids)
         after = np.asarray(target.entity_set(record.dimension).entity_ids)
@@ -876,7 +876,7 @@ def _bisection_lineage(result: phx.meshing.MeshAdaptationResult, /) -> dict[str,
         }
     if not complete:
         raise RuntimeError("Bisection lineage does not account for every entity.")
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     return {"lineage_id": lineage.lineage_id, "complete": complete, **relations}
 
 
@@ -918,36 +918,36 @@ def _bisection_transfer(result: phx.meshing.MeshAdaptationResult, /) -> dict[str
     source = np.asarray(result.source.mesh.coordinates)
     target = np.asarray(result.target.mesh.coordinates)
     slope = np.linspace(0.5, 1.5, source.shape[1])
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     linear = np.asarray(transfer.apply(source @ slope + 0.25))
     reproduction = float(np.max(np.abs(linear - (target @ slope + 0.25))))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     constant = np.asarray(transfer.apply(np.ones((source.shape[0],))))
     smooth = np.sin(3.0 * source[:, 0]) * np.cos(2.0 * source[:, -1])
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     moved = np.asarray(transfer.apply(smooth))
     residual = _bisection_p1_integral(result.target.mesh, moved) - _bisection_p1_integral(
         result.source.mesh, smooth
     )
     if (
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         not transfer.preserves_constants
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         or not transfer.preserves_linear
         or reproduction > 1.0e-12
         or float(np.max(np.abs(constant - 1.0))) > 1.0e-14
     ):
         raise RuntimeError("The bisection transfer does not reproduce P1 fields.")
     return {
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "transfer_id": transfer.transfer_id,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "preserves_constants": transfer.preserves_constants,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "preserves_linear": transfer.preserves_linear,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "conservative": transfer.conservative,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "positivity_preserving": transfer.positivity_preserving,
         "linear_reproduction_error": reproduction,
         "constant_reproduction_error": float(np.max(np.abs(constant - 1.0))),
@@ -986,7 +986,7 @@ def _bisection_shape_classes(
         angles.append(current.quality.minimum_angle)
         ratios.append(current.quality.minimum_mean_ratio)
     bounded = min(angles) >= angle * (1.0 - 1.0e-9) and min(ratios) >= 0.999 * mean_ratio
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     if not bounded or result.evidence.maximum_generation < cycles:
         raise RuntimeError("Repeated bisection left the uniform shape-class bound.")
     return {
@@ -999,7 +999,7 @@ def _bisection_shape_classes(
         "minimum_angle_ratio_to_source": min(angles) / source.quality.minimum_angle,
         "minimum_mean_ratio_ratio_to_source": min(ratios)
         / source.quality.minimum_mean_ratio,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "maximum_generation": result.evidence.maximum_generation,
         "final_cells": current.mesh.blocks[0].cell_count,
         "bounded": bounded,
@@ -1059,7 +1059,7 @@ def _bisection_round_trip(
         "statuses": [status.value for status in statuses],
         "restores_source_topology": identical,
         "quality": {
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             "before": _quality_summary(source.quality),
             "refined": _quality_summary(second.target.quality),
             "after": _quality_summary(restored.target.quality),
@@ -1079,7 +1079,7 @@ def _bisection_round_trip(
             "local_refinement": _bisection_evidence(second.evidence),
             "coarsening": _bisection_evidence(restored.evidence),
         },
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "hierarchy_id": second.hierarchy.hierarchy_id,
         # ty: ignore[invalid-argument-type]
         "shape_classes": _bisection_shape_classes(source, rounds, cycles),
@@ -1119,7 +1119,7 @@ def qualify_bisection() -> dict[str, object]:
         "conservation": {
             name: {
                 stage: values["p1_integral_residual"]
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-attribute]
                 for stage, values in record["transfer"].items()
             }
             for name, record in dimensions.items()

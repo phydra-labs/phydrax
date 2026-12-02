@@ -14,10 +14,10 @@ import jax
 import jax.numpy as jnp
 from jax import Array, core as jax_core
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
 import phydrax.axes as cx
 from phydrax.domain import ComponentSum, DomainFunction
+from phydrax.typing import PyTree
 
 from .._doc import DOC_KEY0
 from .._fingerprint import canonical_fingerprint

@@ -100,10 +100,10 @@ Canonical events contain bounded scalar metadata and identifiers; they must not
 contain PHI, model inputs, scientific arrays, credentials, arbitrary environment
 variables, command arguments, stdout, stderr, or unrestricted exception text.
 
-PhydraX-owned sinks disable Loguru local-variable diagnosis and backtraces. New log
-files are owner-only. Applications that install remote sinks or broaden event
-contents change the qualified local boundary and own the resulting disclosure.
-Raw logs are never added automatically to support bundles.
+PhydraX-owned sinks never format local variables or raw tracebacks into log
+records. New log files are owner-only. Applications that install remote sinks or
+broaden event contents change the qualified local boundary and own the resulting
+disclosure. Raw logs are never added automatically to support bundles.
 
 `WandbTrainingSink` accepts an application-owned run and does not initialize or
 authenticate a client. Supplying an online run explicitly extends the application's

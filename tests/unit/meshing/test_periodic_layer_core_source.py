@@ -1561,13 +1561,16 @@ def test_original_mapped_cap_scope_rejects_missing_and_extra_interface_faces(
         )[4]
         old_rows = {int(value): row for row, value in enumerate(old_ids)}
         new_rows = {int(value): row for row, value in enumerate(proposal.vertex_ids)}
-        boundary = np.unique(
-            np.concatenate(
-                (
-                    np.asarray(arrays.faces).reshape(-1),
-                    np.asarray(arrays.segments).reshape(-1),
+        boundary = np.asarray(
+            np.unique(
+                np.concatenate(
+                    (
+                        np.asarray(arrays.faces, dtype=np.intp).reshape(-1),
+                        np.asarray(arrays.segments, dtype=np.intp).reshape(-1),
+                    )
                 )
-            )
+            ),
+            dtype=np.intp,
         )
         fixed = set(np.asarray(inputs, dtype=np.int64)) | set(old_ids[boundary])
         for identifier in fixed:

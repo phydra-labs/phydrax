@@ -2,7 +2,7 @@
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
 
-from typing import Any
+from typing import Any, Literal
 
 import equinox as eqx
 import jax
@@ -243,9 +243,11 @@ def test_field_ionization_process_creates_identified_neutral_electrons() -> None
 
 class _SubgridClaim(PIC.AbstractPICProcess):
     process_id: str = eqx.field(static=True)
-    stage: str = eqx.field(static=True)
+    stage: Literal["momentum", "creation", "population"] = eqx.field(static=True)
     stochastic: bool = eqx.field(static=True)
-    radiation_ownership: str | None = eqx.field(static=True)
+    radiation_ownership: (
+        Literal["resolved-field", "subgrid-reaction", "diagnostic-only"] | None
+    ) = eqx.field(static=True)
     species_indices: tuple[int, ...] = eqx.field(static=True)
 
     def __init__(self, identifier: str) -> None:

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
+from phydrax import _oneapi_environment as environment
 from phydrax.backends import (
     assess_oneapi_environment,
     OneapiDeviceFacts,
@@ -144,15 +146,63 @@ def test_version_contract_is_exact(name: str, version: str | None, code: str) ->
     report = assess_oneapi_environment(_version(_facts(), name, version))
     assert not report.successful
     assert any(issue.code == code for issue in report.issues)
+    assert all("phydrax[oneapi]" not in issue.message for issue in report.issues)
 
 
 @pytest.mark.parametrize(
     "name",
-    ("jax-cuda13-plugin", "phydrax-metal", "libtpu", "intel-extension-for-openxla"),
+    (
+        "jax-cuda13-plugin",
+        "phydrax-cuda13-pjrt",
+        "jax-rocm10-plugin",
+        "jax-rocm10-pjrt",
+        "phydrax-metal",
+        "libtpu",
+        "intel-extension-for-openxla",
+    ),
 )
 def test_competing_accelerator_distributions_refuse(name: str) -> None:
     facts = _version(_facts(), name, "1.0")
     report = assess_oneapi_environment(facts)
+    assert not report.successful
+    assert any(issue.code == "conflicting-plugins" for issue in report.issues)
+
+
+def test_dynamic_jax_plugins_entry_point_detection_catches_competing_plugins(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entries = (
+        SimpleNamespace(
+            name="xla_oneapi", dist=SimpleNamespace(name="JAX.OneAPI_Plugin")
+        ),
+        SimpleNamespace(
+            name="xla_rocm10", dist=SimpleNamespace(name="jax_rocm10_plugin")
+        ),
+        SimpleNamespace(name="cuda", dist=SimpleNamespace(name="phydrax_cuda13_pjrt")),
+        SimpleNamespace(name="custom_accel", dist=None),
+        SimpleNamespace(name="sycl", dist=None),
+    )
+    distributions = (
+        SimpleNamespace(metadata={"Name": "jax-oneapi-plugin"}, version="0.11.2"),
+        SimpleNamespace(metadata={"Name": "jax-oneapi-pjrt"}, version="0.11.2"),
+        SimpleNamespace(metadata={"Name": "jax-rocm10-pjrt"}, version="0.12.0"),
+        SimpleNamespace(metadata={"Name": "numpy"}, version="2.5.5"),
+    )
+    monkeypatch.setattr(
+        environment.metadata,
+        "entry_points",
+        lambda *, group: entries if group == "jax_plugins" else (),
+    )
+    monkeypatch.setattr(environment.metadata, "distributions", lambda: distributions)
+    competing = environment._competing_plugins()
+    assert competing == (
+        "jax-rocm10-pjrt",
+        "jax-rocm10-plugin",
+        "phydrax-cuda13-pjrt",
+        "unattributed:custom_accel",
+        "unattributed:sycl",
+    )
+    report = assess_oneapi_environment(replace(_facts(), competing_plugins=competing))
     assert not report.successful
     assert any(issue.code == "conflicting-plugins" for issue in report.issues)
 

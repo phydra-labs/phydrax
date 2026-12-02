@@ -169,9 +169,9 @@ def test_port_declaring_observation_location_binds_declared_owner_ports() -> Non
         port_mapping=in_order(owner, owner),
     )
     evidence = location.component_contract().port_binding
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert evidence.inputs == tuple((port.port_id,) * 2 for port in owner.inputs)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert evidence.unverified == ()
     assert jnp.allclose(
         # ty: ignore[invalid-argument-type]

@@ -224,29 +224,29 @@ def _welded_complex(mesh: CellMesh, welded: np.ndarray, /) -> _Complex:
         count = block.cell_count
         owners = np.arange(cursor, cursor + count)
         if block.cell_kind == "polyhedron":
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             selected = np.isin(tables.star_cell, owners)
             vertices = _csr_rows(
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-union-attribute]
                 np.concatenate(((0,), np.cumsum(tables.cell_vertex_counts))),
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-union-attribute]
                 tables.cell_vertex_values,
             )[owners]
             cell_rows.append(np.where(vertices >= 0, welded[np.maximum(vertices, 0)], -1))
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             faces = np.asarray(connectivity.cell_face_values, dtype=np.int64)
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             face_offsets = np.asarray(connectivity.cell_face_offsets, dtype=np.int64)
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             signs = np.asarray(connectivity.cell_face_sign_values, dtype=np.float64)
             incidence_cell = np.repeat(
                 np.arange(face_offsets.size - 1), np.diff(face_offsets)
             )
             chosen = np.isin(incidence_cell, owners)
             loops = _csr_rows(
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-union-attribute]
                 np.asarray(connectivity.face_vertex_offsets, dtype=np.int64),
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-union-attribute]
                 np.asarray(connectivity.face_vertex_values, dtype=np.int64),
             )[faces[chosen]]
             lengths = np.sum(loops >= 0, axis=1)
@@ -263,13 +263,13 @@ def _welded_complex(mesh: CellMesh, welded: np.ndarray, /) -> _Complex:
             edge_rows.append(
                 welded[
                     np.stack(
-                        # ty: ignore[unresolved-attribute]
+                        # ty: ignore[missing-union-attribute]
                         (tables.star_first[selected], tables.star_second[selected]),
                         1,
                     )
                 ]
             )
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             edge_cells.append(tables.star_cell[selected])
         else:
             rows = welded[np.asarray(block.vertices, dtype=np.int64)]

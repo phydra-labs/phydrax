@@ -10,12 +10,13 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import optax
 from jax import Array
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._fingerprint import array_tree_fingerprint
 from .._strict import StrictModule
+from .._tree_math import tree_norm
 from ..typing import checked, parse
 from ._minibatch_posterior import LikelihoodBatch, MinibatchPosteriorProblem
 from ._parameterized_state_space import ParameterizedStateSpaceProblem
@@ -99,7 +100,7 @@ class AutodiffStochasticGradientEstimator(AbstractStochasticGradientEstimator):
             position,
             batch,
         )
-        gradient_norm = optax.tree.norm(gradient)
+        gradient_norm = tree_norm(gradient)
         finite = (
             jnp.isfinite(value)
             & jnp.isfinite(gradient_norm)
@@ -221,7 +222,7 @@ class ParticleGenealogicalGradientEstimator(AbstractStochasticGradientEstimator)
             prior_gradient,
             likelihood_score.gradient,
         )
-        gradient_norm = optax.tree.norm(gradient)
+        gradient_norm = tree_norm(gradient)
         likelihood_estimate = jnp.sum(filtered.final_state.log_likelihood)
         log_density = (
             likelihood_estimate

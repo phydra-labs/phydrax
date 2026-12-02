@@ -139,14 +139,14 @@ class _AbstractSoftTree(AbstractFittedModel):
     tree_weight: Array
     base_score: Array
     temperature: Array
-    feature_schema: FeatureSchema = eqx.field(static=True)
-    target_schema: TargetSchema = eqx.field(static=True)
+    feature_schema: FeatureSchema = eqx.field(static=True)  # ty: ignore[incompatible-mutable-override]
+    target_schema: TargetSchema = eqx.field(static=True)  # ty: ignore[incompatible-mutable-override]
     objective_transform: ObjectiveTransform = eqx.field(static=True)
     case_shape: tuple[int, ...] = eqx.field(static=True)
     depth: int = eqx.field(static=True)
     in_size: int = eqx.field(static=True)
     out_size: int | tuple[int, ...] | Literal["scalar"] = eqx.field(static=True)
-    _input_binding: ModelBinding = eqx.field(static=True)  # ty: ignore[invalid-attribute-override]
+    _input_binding: ModelBinding = eqx.field(static=True)  # ty: ignore[incompatible-attribute-override]
 
     def output_ports(self) -> tuple[ValuePort, ...]:
         return self.target_output_ports()

@@ -14,7 +14,8 @@ import jax.random as jr
 from jax import Array
 from jax.flatten_util import ravel_pytree
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._sampling import derive_key, SampleAddress
 from .._strict import StrictModule

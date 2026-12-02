@@ -7,6 +7,7 @@ from __future__ import annotations
 from abc import abstractmethod
 from collections.abc import Callable, Sequence
 from enum import IntEnum
+from typing import TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -123,7 +124,12 @@ class LocalOperatorEstimate(StrictModule):
 class AbstractLocalQuantumOperator(StrictModule):
     """Matrix-free quantum operator capable of evaluating ``(H psi) / psi``."""
 
-    configuration_shape: eqx.AbstractVar[tuple[int, ...]]
+    if TYPE_CHECKING:
+
+        @property
+        def configuration_shape(self) -> tuple[int, ...]: ...
+    else:
+        configuration_shape: eqx.AbstractVar[tuple[int, ...]]
     operator_id: eqx.AbstractVar[str]
 
     @abstractmethod

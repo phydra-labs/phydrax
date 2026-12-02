@@ -44,6 +44,7 @@ from .._plans import _certified_rank, LinearSolvePlan
 from .._policies import (
     AbstractLinearMethod,
     BiCGStab,
+    ConjugateGradient,
     Craig,
     FGMRES,
     GeneralizedLSMR,
@@ -1011,7 +1012,7 @@ def solve_native_krylov(
     def solve_column(
         target: Array, guess: Array, observed_state: IterationRuntimeState | None
     ) -> _SolveResult:
-        if method_name == PCG().name:
+        if method_name in (PCG().name, ConjugateGradient().name):
             return _square_solve(
                 problem,
                 target,
@@ -1153,7 +1154,7 @@ def solve_native_krylov(
         )
         value = value_column[:, None]
         auxiliary = jax.tree.map(lambda item: item[None], auxiliary_column)
-    elif method_name in (PCG().name, ProjectedPCG().name):
+    elif method_name in (PCG().name, ConjugateGradient().name, ProjectedPCG().name):
         value, auxiliary, _ = _square_pcg_batched(
             problem,
             rhs,

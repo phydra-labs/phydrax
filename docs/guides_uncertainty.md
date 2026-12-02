@@ -1555,7 +1555,11 @@ never silently accepted as a Laplace center.
 
 ## NUTS and fixed-trajectory HMC
 
-`sample_nuts` and `sample_hmc` use BlackJAX. Each chain adapts independently during
+`sample_nuts` and `sample_hmc` run Phydrax's native pure-JAX Hamiltonian
+samplers and Stan-style window adaptation with zero optional dependencies
+(external BlackJAX kernels are also supported explicitly through
+`phx.uq.BlackJAXKernel` and `phx.uq.sample_kernel` when `phydrax[uq]` is
+installed). Each chain adapts independently during
 warmup, then samples with a frozen kernel. Results preserve separate leading chain
 and draw axes instead of silently pooling chains.
 
@@ -1617,7 +1621,7 @@ causal_hmc = phx.uq.sample_hmc(
 )
 ```
 
-Warmup and the Metropolis correction remain BlackJAX operations. Each production
+Warmup and the Metropolis correction remain native Phydrax HMC operations. Each production
 trajectory block must converge to the sequential velocity-Verlet endpoint. Inspect
 `causal_hmc.causal_diagnostics`; any fallback or failed residual gate invalidates a
 claim of causal acceleration. Causal HMC exchanges extra parallel work and memory for
@@ -2210,7 +2214,7 @@ global sampler statistics, deterministic keys, and phase timings. `SGMCMCResult`
 archives include algorithm and approximation identities, source configuration and
 fingerprint, control-variate metadata, gradient/update accounting, thermostat or
 momentum traces when present, and deterministic replay keys.
-`phx.uq.to_arviz(posterior_draws)` accepts ordinary, flow-assisted, or
+`phx.uq.to_arviz(posterior_draws)` (requires `phydrax[uq]`) accepts ordinary, flow-assisted, or
 stochastic-gradient MCMC and retains separate `chain` and `draw` dimensions.
 Method-specific sample statistics are added when present. Generic observed-data and
 pointwise-log-likelihood groups are omitted because neither posterior contract

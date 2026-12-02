@@ -25,6 +25,8 @@ Neither hand-authored column fixtures nor this adapter qualify the provider.
 from __future__ import annotations
 
 import hashlib
+import importlib
+import importlib.util
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -318,7 +320,7 @@ def import_dnadamage1_root(
     required_semantics: tuple[str, ...] = (),
     commercial_use: bool = False,
 ) -> ImportedRadiationLedgers:
-    """Import an admitted real ROOT file; requires the optional ``uproot`` package."""
+    """Import an admitted real ROOT file; requires ``uproot`` (install ``phydrax[root]``)."""
     source.require_rights(commercial_use=commercial_use)
     path_ = Path(path)
     manifest = source.rights[0]
@@ -326,7 +328,12 @@ def import_dnadamage1_root(
         checksum = hashlib.file_digest(stream, manifest.checksum_algorithm).hexdigest()
     if checksum != manifest.checksum or path_.stat().st_size != manifest.size_bytes:
         raise ValueError("ROOT file bytes do not match their admitted source artifact.")
-    import uproot
+    if importlib.util.find_spec("uproot") is None:
+        raise ImportError(
+            "ROOT dnadamage1 import requires optional dependency 'uproot'; "
+            "install phydrax[root]."
+        )
+    uproot = importlib.import_module("uproot")
 
     with uproot.open(path_) as root:
         physical = root["ntuple/ntuple_1"].arrays(list(_PHYSICAL), library="np")

@@ -2586,9 +2586,13 @@ def _refinement_operation_rows(
         endpoints = tuple(sorted((global_vertex(first), global_vertex(second))))
         split_parents[output_row] = origin
         split_vertices[output_row] = endpoints
-        support = supports.get(first, frozenset()) | supports.get(second, frozenset())
-        if len(support) == 2:
-            split_source_edges[output_row] = edge_lookup.get(tuple(sorted(support)), -1)
+        edge_support = supports.get(first, frozenset()) | supports.get(
+            second, frozenset()
+        )
+        if len(edge_support) == 2:
+            split_source_edges[output_row] = edge_lookup.get(
+                tuple(sorted(edge_support)), -1
+            )
     return split_parents, split_source_edges, split_vertices
 
 

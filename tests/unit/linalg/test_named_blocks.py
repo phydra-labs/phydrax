@@ -539,8 +539,8 @@ def test_mapped_block_operator_uses_explicit_row_and_column_maps() -> None:
 
 class _ActionOnlyMatrix(la.AbstractLinearOperator):
     matrix: Array
-    source: la.ArraySpace
-    target: la.ArraySpace
+    source: la.ArraySpace  # ty: ignore[incompatible-mutable-override]
+    target: la.ArraySpace  # ty: ignore[incompatible-mutable-override]
 
     def __init__(self, matrix: Array, materializable: bool) -> None:
         self.matrix = matrix

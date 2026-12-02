@@ -479,8 +479,8 @@ class PreparedMappedTensorGrid(StrictModule, NonTrainableState):
 class MappedDiffusionOperator(AbstractLinearOperator):
     """Physical tensor diffusion in conservative mapped divergence form."""
 
-    source: ArraySpace
-    target: ArraySpace
+    source: ArraySpace  # ty: ignore[incompatible-mutable-override]
+    target: ArraySpace  # ty: ignore[incompatible-mutable-override]
     mapped_grid: PreparedMappedTensorGrid
     coefficient: Array
     conservation_report: FDConservationReport

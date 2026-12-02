@@ -19,7 +19,7 @@ import io
 import os
 import stat
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -367,7 +367,9 @@ def open_parent_descriptor(
 
 
 @contextmanager
-def open_regular_file(path: str | os.PathLike[str], /) -> Iterator[io.BufferedReader]:
+def open_regular_file(
+    path: str | os.PathLike[str], /
+) -> Generator[io.BufferedReader, None, None]:
     """Open one regular file without following it or any parent link."""
 
     directory_descriptor, name = open_parent_descriptor(path, create=False)
@@ -501,7 +503,7 @@ class OpenedHostFile:
         os.lseek(self.descriptor, 0, os.SEEK_SET)
 
     @contextmanager
-    def duplicate_stream(self) -> Iterator[BinaryIO]:
+    def duplicate_stream(self) -> Generator[BinaryIO, None, None]:
         """Yield a seekable stream without transferring the held descriptor."""
 
         with os.fdopen(os.dup(self.descriptor), "rb") as stream:
@@ -555,7 +557,7 @@ def open_directory_beneath(
     *,
     trusted_root: str | os.PathLike[str],
     maximum_depth: int,
-) -> Iterator[OpenedHostDirectory]:
+) -> Generator[OpenedHostDirectory, None, None]:
     """Hold one directory and every traversed parent beneath a trusted root."""
 
     root_text, components = resource_components(
@@ -615,7 +617,7 @@ def open_regular_beneath(
     *,
     trusted_root: str | os.PathLike[str],
     maximum_depth: int,
-) -> Iterator[OpenedHostFile]:
+) -> Generator[OpenedHostFile, None, None]:
     """Hold one regular file and every traversed directory beneath a root."""
 
     root_text, components = resource_components(

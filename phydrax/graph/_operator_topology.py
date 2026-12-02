@@ -17,7 +17,8 @@ import jax.core as jcore
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._fingerprint import iter_array_bytes
 from .._strict import StrictModule

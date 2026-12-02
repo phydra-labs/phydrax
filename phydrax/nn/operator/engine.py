@@ -47,6 +47,13 @@ class AbstractOperatorModel(
         Callable[[Any], Mapping[str, Any] | tuple[tuple[str, Any], ...]] | None
     ] = None
 
+    def _declared_architecture(self) -> str:
+        if self.operator_architecture is None:
+            raise TypeError(
+                f"{type(self).__name__} does not declare an operator architecture."
+            )
+        return self.operator_architecture
+
     @property
     def operator_contract(self) -> ConfiguredOperatorContract:
         """Return the runtime contract declared by this concrete operator engine."""
@@ -60,10 +67,7 @@ class AbstractOperatorModel(
                 self,
                 self._operator_contract_builder(self),
             )
-        if self.operator_architecture is None:
-            raise TypeError(
-                f"{type(self).__name__} does not declare an operator architecture."
-            )
+        architecture = self._declared_architecture()
         configuration = (
             ()
             if self._operator_contract_configuration is None
@@ -72,7 +76,7 @@ class AbstractOperatorModel(
         return _reconcile_instance_contract(
             self,
             operator_architecture_contract(
-                self.operator_architecture,
+                architecture,
                 configuration=configuration,
             ),
         )

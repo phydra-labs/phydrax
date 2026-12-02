@@ -14,7 +14,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-# ty: ignore[unresolved-import]
+# ty: ignore[import-not-found]
 from geometry_realization_qualification import _motion_setup
 
 import phydrax as phx

@@ -312,7 +312,7 @@ def test_relation_deletion_and_slot_reuse_cancel_old_arrival_and_rebuild_source_
     emitted = ep.step_neural_network(runtime, ep.initialize_neural_network(runtime))
     assert bool(emitted.evidence.successful)
     assert emitted.state.queue.size == 1
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert float(emitted.state.learning.pre_trace[0]) > 0.0
     deletion = ep.SynapseRelationEvent(
         int(ep.SynapseRelationEventKind.DEACTIVATE),
@@ -331,9 +331,9 @@ def test_relation_deletion_and_slot_reuse_cancel_old_arrival_and_rebuild_source_
     deleted = ep.apply_neural_relation_event(runtime, emitted.state, deletion)
     assert bool(deleted.evidence.successful)
     assert deleted.state.queue.size == 0
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_array_equal(deleted.state.learning.pre_trace, [0.0])
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_array_equal(deleted.state.learning.post_trace, [0.0])
     activation = ep.SynapseRelationEvent(
         int(ep.SynapseRelationEventKind.ACTIVATE),

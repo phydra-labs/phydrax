@@ -102,7 +102,7 @@ def test_additive_and_multiplicative_subspace_corrections_match_dense_references
         jax.jit(lambda value: forward.apply(value))(residual),
         forward_expected,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     cost = additive.cost_for(operator)
     assert cost.storage_bytes == 112
     assert cost.setup_matvec_count == 0
@@ -148,7 +148,7 @@ def test_chebyshev_preconditioner_is_fixed_degree_matrix_free_and_jittable() -> 
 
     assert jnp.allclose(compiled, value)
     assert jnp.linalg.norm(operator.mv(value) - residual) < 1e-4
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert action.degree == 8
     assert builder.cost_for(operator).setup_matvec_count == 0
     with pytest.raises(ValueError, match="degree"):

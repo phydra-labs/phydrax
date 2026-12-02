@@ -15,10 +15,10 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
 import phydrax as phx
 from phydrax.linalg._preconditioners import PrecisionCastPreconditioner
+from phydrax.typing import PyTree
 
 
 pytestmark = pytest.mark.strict_jax

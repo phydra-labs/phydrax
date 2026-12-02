@@ -9,10 +9,10 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 from jax.typing import DTypeLike
-from jaxtyping import PyTree
 
 import phydrax.linalg as la
 from phydrax.linalg.svd import SVDSolvePolicy
+from phydrax.typing import PyTree
 
 from ..._strict import StrictModule
 from ...discretization.contact._interface import (

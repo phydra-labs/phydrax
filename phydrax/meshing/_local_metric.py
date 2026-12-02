@@ -1214,7 +1214,7 @@ def _initial_state(
         != _OK
     ):
         raise ValueError("Source triangles must be certified positively oriented.")
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     edges = np.sort(np.asarray(mesh.connectivity.edges, dtype=np.int64), axis=1)
     features = np.flatnonzero((edge_classes > 0) | protected_edges)
     count = points.shape[0]
@@ -3287,7 +3287,8 @@ def _optimal_box_geometry(
                 topology.ball_cells[
                     topology.ball_offsets[removed] : topology.ball_offsets[removed + 1]
                 ],
-            )
+            ),
+            dtype=np.int64,
         )
     )
     rows = state.cells[cells]
@@ -3821,8 +3822,11 @@ def _optimal_collapse_batch(
             ),
             axis=1,
         )
+        live_sliding_mask = np.asarray(live_sliding, dtype=np.bool_)
         absent = np.repeat(
-            np.stack((np.zeros_like(live_sliding), ~live_sliding), axis=1), steps, axis=1
+            np.stack((np.zeros_like(live_sliding_mask), ~live_sliding_mask), axis=1),
+            steps,
+            axis=1,
         )
         starts = np.repeat(live_kept, lanes)
         ends_for_points = np.repeat(targets, steps, axis=1).reshape((-1,))
@@ -6815,7 +6819,7 @@ def _try_native_scalar_box_2d(
     cells = np.asarray(block.vertices, dtype=np.int64)
     cell_ids = np.asarray(block.global_ids, dtype=np.int64)
     edges = np.sort(
-        np.asarray(mesh.connectivity.edges, dtype=np.int64),  # ty: ignore[unresolved-attribute]
+        np.asarray(mesh.connectivity.edges, dtype=np.int64),  # ty: ignore[missing-union-attribute]
         axis=1,
     )
     next_vertex_id = int(np.max(vertex_ids)) + 1
@@ -7079,7 +7083,7 @@ def execute_local_metric_adaptation(
                 f"collapsed_groups must be integer-valued with shape ({vertex_count},)."
             )
         groups = groups.astype(np.int64)
-        edges = np.asarray(mesh.connectivity.edges, dtype=np.int64)  # ty: ignore[unresolved-attribute]
+        edges = np.asarray(mesh.connectivity.edges, dtype=np.int64)  # ty: ignore[missing-union-attribute]
         if (
             np.any(groups < -1)
             or np.any(~fixed[groups >= 0])

@@ -3,9 +3,9 @@ from __future__ import annotations
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
-from jaxtyping import PyTree
 
 import phydrax.linalg as la
+from phydrax.typing import PyTree
 
 
 type ArrayTree = PyTree[Array]

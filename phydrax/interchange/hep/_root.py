@@ -30,7 +30,7 @@ def read_root_event_tree(
     """Read one explicitly profiled ROOT tree through optional uproot."""
     if importlib.util.find_spec("uproot") is None:
         raise HEPOptionalDependencyError(
-            "ROOT event import requires uproot; install phydrax[hep-columnar]."
+            "ROOT event import requires uproot; install phydrax[root]."
         )
     tree_name_ = str(tree_name).strip()
     if not tree_name_:

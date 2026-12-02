@@ -437,8 +437,9 @@ def test_matrix_aggregates_seeds_persists_artifacts_and_checks_thresholds(
     )
     assert len(matrix.results) == 2
     assert all(aggregate.seeds == (3, 5) for aggregate in matrix.aggregates)
-    json_path, parquet_path = save_benchmark_artifacts(tmp_path, matrix)
-    assert json_path.is_file() and parquet_path.is_file()
+    json_path, table_path = save_benchmark_artifacts(tmp_path, matrix)
+    assert json_path.is_file() and table_path.is_file()
+    assert table_path.suffix == ".jsonl"
     threshold = OperatorBenchmarkThreshold(
         scenario.name,
         "weighted_mean",

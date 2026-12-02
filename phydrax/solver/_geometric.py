@@ -33,8 +33,8 @@ if TYPE_CHECKING:
 class GeometricLocalInterpolation(dfx.AbstractLocalInterpolation):
     """One-step interpolation that evaluates through a state retraction."""
 
-    t0: Array  # ty: ignore[invalid-attribute-override]
-    t1: Array  # ty: ignore[invalid-attribute-override]
+    t0: Array  # ty: ignore[incompatible-attribute-override]
+    t1: Array  # ty: ignore[incompatible-attribute-override]
     y0: Array
     y1: Array
     local_increment: Array
@@ -173,7 +173,7 @@ class GeometricEuler(AbstractGeometricSolver):
     """First-order retraction Euler method for deterministic dynamics."""
 
     term_structure: ClassVar = dfx.AbstractTerm
-    interpolation_cls: ClassVar[Callable[..., GeometricLocalInterpolation]] = (
+    interpolation_cls: ClassVar[Callable[..., dfx.AbstractLocalInterpolation]] = (
         GeometricLocalInterpolation
     )
 
@@ -300,7 +300,7 @@ class StormerVerlet(AbstractGeometricSolver):
     """Second-order symplectic integrator for separable canonical Hamiltonians."""
 
     term_structure: ClassVar = dfx.AbstractTerm
-    interpolation_cls: ClassVar[Callable[..., GeometricLocalInterpolation]] = (
+    interpolation_cls: ClassVar[Callable[..., dfx.AbstractLocalInterpolation]] = (
         GeometricLocalInterpolation
     )
     configuration_dimension: int = eqx.field(static=True)
@@ -388,7 +388,7 @@ class RKMK(AbstractGeometricSolver):
     """Explicit Runge--Kutta--Munthe-Kaas method in retraction coordinates."""
 
     term_structure: ClassVar = dfx.AbstractTerm
-    interpolation_cls: ClassVar[Callable[..., GeometricLocalInterpolation]] = (
+    interpolation_cls: ClassVar[Callable[..., dfx.AbstractLocalInterpolation]] = (
         GeometricLocalInterpolation
     )
     method: RKMKMethod = eqx.field(static=True)
@@ -547,7 +547,7 @@ class CommutatorFreeSolver(AbstractGeometricSolver):
     """Tableau-driven composition method requiring no commutator evaluation."""
 
     term_structure: ClassVar = dfx.AbstractTerm
-    interpolation_cls: ClassVar[Callable[..., GeometricLocalInterpolation]] = (
+    interpolation_cls: ClassVar[Callable[..., dfx.AbstractLocalInterpolation]] = (
         GeometricLocalInterpolation
     )
     tableau: CommutatorFreeTableau
@@ -653,7 +653,7 @@ class SRKMK(AbstractGeometricSolver, dfx.AbstractStratonovichSolver):
     """Explicit first-order Stratonovich RKMK method for drift plus diffusion."""
 
     term_structure: ClassVar = dfx.MultiTerm[tuple[dfx.AbstractTerm, dfx.AbstractTerm]]
-    interpolation_cls: ClassVar[Callable[..., GeometricLocalInterpolation]] = (
+    interpolation_cls: ClassVar[Callable[..., dfx.AbstractLocalInterpolation]] = (
         GeometricLocalInterpolation
     )
 

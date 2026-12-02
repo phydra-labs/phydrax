@@ -889,7 +889,9 @@ def test_exterior_relation_compatibility_and_far_field(unit: _Solved) -> None:
 
     # The relation holds to the dense solve's roundoff (measured 4e-15 of the
     # term norms); 1e-11 is far below any discretization effect.
-    assert dual_norm(sum(terms)) <= 1.0e-11 * sum(dual_norm(term) for term in terms)
+    assert dual_norm(sum(terms, np.zeros_like(terms[0]))) <= 1.0e-11 * sum(
+        dual_norm(term) for term in terms
+    )
     # Zero net flux of the bounded exterior field, to roundoff.
     assert abs(lengths @ conormal) <= 1.0e-12 * (lengths @ np.abs(conormal))
     assert abs(constant) <= 2.0 * COARSE_ERRORS.constant

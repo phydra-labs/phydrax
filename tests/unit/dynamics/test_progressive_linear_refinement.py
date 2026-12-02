@@ -131,9 +131,9 @@ def test_mac_transition_binds_port_declaring_rates_through_layout_ports() -> Non
     )
     transition.validate_model(model)
     evidence = transition.component_binding(model).contract().port_binding
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert evidence.inputs == ((ports.inputs[0].port_id,) * 2,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert evidence.outputs == ((ports.outputs[0].port_id,) * 2,)
     state = jnp.zeros(
         layout.shape, dtype=dynamics.momentum.operators.pressure_space.dtype

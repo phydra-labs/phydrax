@@ -7,10 +7,10 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
-import opt_einsum as oe
 import pytest
 
 import phydrax as phx
+import phydrax.ein as ein
 
 
 def _tri_mesh() -> Any:
@@ -40,7 +40,7 @@ def test_sum_factorized_gradient_contracts_every_nodal_axis() -> None:
         axis=-1,
     ).reshape((-1, 2))
     _, dense_gradient = family.tabulate(points)
-    expected = oe.contract("qia,i->qa", dense_gradient, coefficients.reshape((-1,)))
+    expected = ein.contract("qia,i->qa", dense_gradient, coefficients.reshape((-1,)))
 
     assert gradient.shape == (2, 2, 2)
     assert jnp.linalg.norm(gradient) > 0.0

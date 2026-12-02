@@ -6,10 +6,10 @@
 from typing import Any
 
 import jax.numpy as jnp
-import opt_einsum as oe
 import pytest
 
 import phydrax as phx
+import phydrax.ein as ein
 
 
 def _space(*, component_shape: Any = ()) -> Any:
@@ -124,13 +124,13 @@ def test_cell_actions_and_exact_transposes_use_the_same_basis() -> None:
     gradient_transpose = reference.reference_gradient_transpose(runtime, gradient_dual)
 
     assert jnp.allclose(
-        oe.contract("cqk,cqk->", values, value_dual),
-        oe.contract("cik,cik->", local, value_transpose),
+        ein.contract("cqk,cqk->", values, value_dual),
+        ein.contract("cik,cik->", local, value_transpose),
         atol=1e-10,
     )
     assert jnp.allclose(
-        oe.contract("cqkd,cqkd->", gradients, gradient_dual),
-        oe.contract("cik,cik->", local, gradient_transpose),
+        ein.contract("cqkd,cqkd->", gradients, gradient_dual),
+        ein.contract("cik,cik->", local, gradient_transpose),
         atol=1e-10,
     )
 

@@ -11,13 +11,13 @@ from typing import Any, cast
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import optax
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
 from phydrax.ein import contract
 from phydrax.optim._adam import adam
+from phydrax.optim._transformation import GradientTransformationLike
+from phydrax.typing import PyTree
 
 from ..._differentiation import ComponentAuthority, DerivativeRoute, ObjectiveKind
 from ..._fingerprint import canonical_fingerprint
@@ -372,7 +372,7 @@ def fit_variational_kinetic_model(
     lag: int = 1,
     n_modes: int = 2,
     weighting: LaggedPairWeighting = LaggedPairWeighting.GEOMETRIC,
-    optimizer: optax.GradientTransformation | None = None,
+    optimizer: GradientTransformationLike | None = None,
     checkpoint_path: str | Path | None = None,
     checkpoint_every: int = 1,
     resume: bool = False,

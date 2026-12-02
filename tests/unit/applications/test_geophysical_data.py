@@ -426,14 +426,16 @@ def test_actual_optional_cf_storage_round_trip(
 ) -> None:
     for format, dependency, suffix in [
         ("netcdf", "scipy", ".nc"),
+        ("netcdf", "h5netcdf", ".nc4"),
         ("zarr", "zarr", ".zarr"),
     ]:
         pytest.importorskip(dependency)
         bindings = {"tas": _binding()}
         data, _ = from_cf_dataset(_packed_dataset(), bindings=bindings)
         path = tmp_path / ("weather" + suffix)
-        write_cf(data, path, format=format)
-        restored, _ = read_cf(path, format=format, bindings=bindings)
+        engine = dependency if format == "netcdf" else "scipy"
+        write_cf(data, path, format=format, engine=engine)
+        restored, _ = read_cf(path, format=format, engine=engine, bindings=bindings)
         np.testing.assert_array_equal(restored.valid("tas"), data.valid("tas"))
         np.testing.assert_allclose(
             restored.values("tas"), data.values("tas"), equal_nan=True

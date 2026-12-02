@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, Literal
 
 import equinox as eqx
 import jax
@@ -17,7 +17,7 @@ from phydrax.nn.models import (
 
 class _QuadraticEnergy(AbstractArrayModel):
     in_size: int = 3
-    out_size: str = "scalar"
+    out_size: Literal["scalar"] = "scalar"
 
     def __call__(self, state: Any, /, *, key: Any = None) -> Any:
         del key

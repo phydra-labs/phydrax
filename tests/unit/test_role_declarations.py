@@ -19,7 +19,6 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import jaxtyping
 import numpy as np
 import pytest
 
@@ -283,11 +282,6 @@ def _admits_inexact_array(annotation: typing.Any, /) -> bool:
         )
     if not isinstance(annotation, type):
         return False
-    if issubclass(annotation, jaxtyping.AbstractArray):
-        dtypes = annotation.dtypes
-        return not isinstance(dtypes, tuple) or any(
-            dtype.startswith(("float", "bfloat", "complex")) for dtype in dtypes
-        )
     return issubclass(annotation, (jax.Array, np.ndarray))
 
 

@@ -20,6 +20,7 @@ import numpy as np
 from jax import Array, core as jax_core
 
 import phydrax.ein as ein
+from phydrax._model._array import ModelInputSize
 
 from ..._differentiation import (
     DerivativeContract,
@@ -931,8 +932,8 @@ class BoundaryCompletedOperator(AbstractOperatorModel):
     case_conditioned_nonlinear: bool = eqx.field(static=True)
     _nonlinear_arity: int = eqx.field(static=True)
     _max_grid_index: int = eqx.field(static=True)
-    in_size: int | tuple[int, ...] | str = eqx.field(static=True)
-    out_size: int | tuple[int, ...] | str = eqx.field(static=True)
+    in_size: ModelInputSize = eqx.field(static=True)
+    out_size: int | tuple[int, ...] | Literal["scalar"] = eqx.field(static=True)
     operator_id: Identifier = eqx.field(static=True)
 
     @checked

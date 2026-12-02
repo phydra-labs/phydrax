@@ -9,8 +9,8 @@ coordinates, reference measures, stochastic kernels, and density semantics.
 `ArrayEventLayout`, `ComplexEventLayout`, and `PyTreeEventLayout` map public events to
 stable real coordinates without inferring event axes from rank. `WienerNoiseLayout`
 records ordered named Brownian blocks. A `WienerTerm` may be dense, diagonal, or an
-explicit Lineax operator; mixed blocks lower to one matrix-free block-column action in
-the canonical Diffrax backend.
+explicit `phydrax.linalg.AbstractLinearOperator`; mixed blocks lower to one
+matrix-free block-column action in the canonical Diffrax backend.
 
 ## Matrix and state-dependent Itô diffusion
 

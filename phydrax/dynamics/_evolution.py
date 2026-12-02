@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import abc
-from typing import Any, TypeAlias
+from typing import Any, TYPE_CHECKING, TypeAlias
 
 import equinox as eqx
 import jax
@@ -149,7 +149,12 @@ class EvolutionTrajectory(StrictModule):
 class AbstractEvolution(StrictModule):
     """Pathwise segment evolution independent of analysis algorithms."""
 
-    system: eqx.AbstractVar[System]
+    if TYPE_CHECKING:
+
+        @property
+        def system(self) -> System: ...
+    else:
+        system: eqx.AbstractVar[System]
     evolution_id: eqx.AbstractVar[str]
     method_id: eqx.AbstractVar[str]
     backend_id: eqx.AbstractVar[str]

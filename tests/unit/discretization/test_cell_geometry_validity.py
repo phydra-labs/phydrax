@@ -777,7 +777,12 @@ def test_quadratic_tetra_screen_randomized_reference_and_chunks() -> None:
             term = interval_multiply(point_interval, (gradient, gradient))
             total = term if total is None else interval_add(total, term)
         assert total is not None
-        columns.append((np.min(total[0], axis=1), np.max(total[1], axis=1)))
+        columns.append(
+            (
+                np.min(np.asarray(total[0], dtype=np.float64), axis=1),
+                np.max(np.asarray(total[1], dtype=np.float64), axis=1),
+            )
+        )
     matrix = tuple(
         tuple((columns[col][0][:, row], columns[col][1][:, row]) for col in range(3))
         for row in range(3)

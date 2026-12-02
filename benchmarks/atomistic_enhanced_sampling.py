@@ -171,7 +171,7 @@ def _phase(
     """Lower, compile, run once, then time synchronized warm executions."""
     jitted = eqx.filter_jit(function)
     executable, compilation = measure_lower_and_compile(
-        lambda: jitted.lower(  # ty: ignore[unresolved-attribute]
+        lambda: jitted.lower(  # ty: ignore[missing-attribute]
             *arguments
         ),
         methodcaller("compile"),

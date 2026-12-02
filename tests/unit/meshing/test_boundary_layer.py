@@ -209,9 +209,9 @@ def _box(lower: Any, upper: Any, count: Any, *, outward: Any) -> Any:
                         quad.append(vertex(value))
                     a, b, c, d = quad
                     triangles.extend(((a, b, c), (a, c, d)))
-    points = np.asarray(points)
-    return points, _oriented(
-        points, np.asarray(triangles), 0.5 * (lower + upper), outward
+    point_array = np.asarray(points)
+    return point_array, _oriented(
+        point_array, np.asarray(triangles), 0.5 * (lower + upper), outward
     )
 
 
@@ -385,7 +385,7 @@ def test_planar_quad_wall_grows_hexahedra_with_pyramid_triangle_cap() -> None:
     np.testing.assert_allclose(
         result.evidence.achieved_thicknesses, SCHEDULE.thicknesses, rtol=1e-12
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert {block.cell_kind for block in result.cap.blocks} == {"triangle"}
     layer_index = np.asarray(result.layer_index)
     pyramids = result.mesh.block("pyramids")
@@ -441,7 +441,7 @@ def test_closed_icosphere_grows_certified_closed_cap_without_fans() -> None:
     assert np.all(np.isfinite(np.asarray(evidence.maximum_level_deviations)))
     assert evidence.fan_column_count == 0
     assert result.closed_cap
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     radii = np.linalg.norm(np.asarray(result.cap.coordinates), axis=1)
     assert np.all(radii > 0.4)
     _assert_certified(result)
@@ -465,7 +465,7 @@ def test_outward_box_grows_convex_ridge_fans_and_corner_patches() -> None:
         evidence.achieved_thicknesses, SCHEDULE.thicknesses, rtol=1e-9
     )
     assert result.closed_cap
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert {block.cell_kind for block in result.cap.blocks} == {"triangle"}
     _assert_certified(result)
 

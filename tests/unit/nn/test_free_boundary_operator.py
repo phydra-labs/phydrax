@@ -87,7 +87,7 @@ def test_sph_free_surface_adapter_preserves_surface_measure_and_mask() -> None:
     np.testing.assert_array_equal(surface.mask, jnp.asarray((True, False)))
     # ty: ignore[no-matching-overload]
     np.testing.assert_allclose(surface.quadrature_weights, jnp.asarray((1.0, 1.0)))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert surface.values.shape == (2, 5)
 
 
@@ -169,5 +169,5 @@ def test_vof_adapter_preserves_plic_interface_branch() -> None:
         batch.function_input("volume_fraction").values, (0.25, 0.75)
     )
     np.testing.assert_array_equal(batch.function_input("interface").mask, (True, False))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert batch.function_input("interface").values.shape == (2, 4)

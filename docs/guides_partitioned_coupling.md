@@ -726,15 +726,16 @@ t0=..., window_size=...)` is the only boundary that executes it:
   interface certification, ledger rows, diagnostics, and the accepted/candidate
   state are the native window contract; each host participant contributes a
   `HostParticipantState` marker (accepted time and windows) to the `CouplingState`.
-- Lifecycle: before a window every host process must sit at the accepted
-  communication point. With `rollback="restore"` (a real save/restore of the complete
-  host state, such as FMI `canGetAndSetFMUstate`), each such participant is
-  captured individually, a rejected window restores it, and an accepted one releases
-  the checkpoint. Without restore only an explicit, non-retrying policy is admitted.
+- Lifecycle: before a window every host process must be ready to resume at the
+  accepted communication point. With `rollback="restore"` (a real save/restore
+  of the complete host state, such as FMI `canGetAndSetFMUstate`), each such
+  participant is captured individually. A rejected window restores it; an
+  accepted one releases the checkpoint. Without restore only an explicit,
+  non-retrying policy is admitted.
   A rejected window is `commit="rejected"` when every participant without restore
-  stayed at the accepted point, and `commit="unrecoverable"` otherwise; restorable
-  participants are restored in both cases, and the next window after an
-  unrecoverable one refuses to start. When a host call raises, every captured
+  is ready to resume at the accepted point, and `commit="unrecoverable"` otherwise.
+  Restorable participants are restored in both cases, and the next window after
+  an unrecoverable one refuses to start. When a host call raises, every captured
   participant is restored and released independently; the original error
   propagates, and any restore or release failure (for example of a session the
   failing call closed) is attached to it as a note.

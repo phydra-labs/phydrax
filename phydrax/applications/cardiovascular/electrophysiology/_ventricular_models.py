@@ -117,13 +117,21 @@ def _ohmic_ir(program_name: str) -> CompiledReactionIR:
 class _VentricularReactionBase:
     state_layout: ClassVar[CardiacReactionStateLayout]
     parameter_layout: ClassVar[CardiacReactionParameterLayout]
-    default_parameters: Array
     current_names: ClassVar[tuple[str, ...]]
-    model_id: str
-    scaling: CardiacMembraneScaling
-    reaction_ir: CompiledReactionIR
 
     if TYPE_CHECKING:
+
+        @property
+        def default_parameters(self) -> Array: ...
+
+        @property
+        def model_id(self) -> str: ...
+
+        @property
+        def scaling(self) -> CardiacMembraneScaling: ...
+
+        @property
+        def reaction_ir(self) -> CompiledReactionIR: ...
 
         def evaluate(
             self,

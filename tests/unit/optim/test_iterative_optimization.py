@@ -8,7 +8,6 @@ from typing import Any
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
-import optimistix as optx
 import pytest
 
 import phydrax as phx
@@ -31,7 +30,7 @@ def test_minimization_problem_auxiliary_status_and_provenance_contracts() -> Non
     result = phx.optim.minimize(
         problem,
         jnp.array([0.0, 0.0]),
-        method=phx.optim.OptimistixMethod(optx.BFGS(rtol=1e-10, atol=1e-10)),
+        method=phx.optim.BFGS(),
         termination=_termination(),
         args=jnp.array([2.0, -1.0]),
     )
@@ -40,51 +39,10 @@ def test_minimization_problem_auxiliary_status_and_provenance_contracts() -> Non
     assert result.status == phx.optim.OptimizationStatus.SUCCESS
     assert result.successful
     assert result.provenance.problem_id == "auxiliary-quadratic"
-    assert result.provenance.backend == "optimistix"
+    assert result.provenance.backend == "phydrax-native"
     np.testing.assert_allclose(result.auxiliary["shift"], jnp.array([2.0, -1.0]))
     # ty: ignore[invalid-argument-type]
     assert phx.optim.optimization_status_message(result.status) == "success"
-
-
-def test_optimistix_adapter_supports_filtered_jit_status_paths() -> None:
-    problem = phx.optim.MinimizationProblem(
-        lambda value, target: jnp.sum((value - target) ** 2)
-    )
-    method = phx.optim.OptimistixMethod(optx.BFGS(rtol=1e-10, atol=1e-10))
-    solve = eqx.filter_jit(
-        lambda initial, target: phx.optim.minimize(
-            problem,
-            initial,
-            method=method,
-            termination=_termination(),
-            args=target,
-        )
-    )
-
-    successful = solve(jnp.array([0.0]), jnp.array([2.0]))
-    nonfinite = solve(jnp.array([jnp.nan]), jnp.array([2.0]))
-
-    np.testing.assert_allclose(successful.parameters, jnp.array([2.0]), atol=1e-7)
-    assert int(successful.status) == int(phx.optim.OptimizationStatus.SUCCESS)
-    assert int(successful.diagnostics.accepted_steps) == -1
-    assert int(nonfinite.status) == int(phx.optim.OptimizationStatus.NONFINITE_INPUT)
-    assert jnp.isnan(nonfinite.parameters[0])
-
-
-def test_optimistix_adapter_rejects_unenforceable_evaluation_budget() -> None:
-    problem = phx.optim.MinimizationProblem(lambda value, _: jnp.sum(value**2))
-    termination = phx.optim.OptimizationTermination(
-        maximum_steps=10,
-        maximum_evaluations=10,
-    )
-
-    with pytest.raises(ValueError, match="cannot enforce maximum_evaluations"):
-        phx.optim.minimize(
-            problem,
-            jnp.array([1.0]),
-            method=phx.optim.OptimistixMethod(optx.BFGS(rtol=1e-8, atol=1e-8)),
-            termination=termination,
-        )
 
 
 def test_minimization_problem_rejects_non_scalar_and_constrained_backend_mismatch() -> (
@@ -98,12 +56,6 @@ def test_minimization_problem_rejects_non_scalar_and_constrained_backend_mismatc
         lambda value, _: jnp.sum(value**2),
         bounds=phx.optim.Bounds(0.0, 1.0),
     )
-    with pytest.raises(ValueError, match="does not translate"):
-        phx.optim.minimize(
-            constrained,
-            jnp.array([0.5]),
-            method=phx.optim.OptimistixMethod(optx.BFGS(rtol=1e-8, atol=1e-8)),
-        )
     with pytest.raises(ValueError, match="unconstrained"):
         phx.optim.minimize(
             constrained,
@@ -174,7 +126,7 @@ def test_external_optimization_exposes_terminal_evidence_only() -> None:
     result = phx.optim.minimize(
         lambda value, target: jnp.sum((value - target) ** 2),
         jnp.asarray([0.0]),
-        method=phx.optim.OptimistixMethod(optx.BFGS(rtol=1e-10, atol=1e-10)),
+        method=phx.optim.SciPyMinimize("BFGS"),
         args=jnp.asarray([2.0]),
         iteration=phx.execution.IterationPlan(
             granularity="terminal",

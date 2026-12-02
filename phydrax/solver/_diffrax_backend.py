@@ -16,9 +16,9 @@ import lineax as lx
 import optimistix as optx
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
 import phydrax.ein as ein
+from phydrax.typing import PyTree
 
 from .._iteration import (
     bind_iteration_scope,
@@ -33,7 +33,7 @@ from .._iteration import (
     update_iteration,
 )
 from .._strict import StrictModule
-from ..linalg import AbstractLinearOperator, AbstractRealCoordinateMap
+from ..linalg import AbstractLinearOperator, AbstractRealCoordinateMap, ArraySpace
 from ..metrix import AbstractStateGeometry
 from ..stochastic._wiener import WienerRealization
 from ._differential import (
@@ -314,7 +314,17 @@ def _combined_diffusion(
             ):
                 local = flat_control[block.start : block.stop].reshape(block.shape)
                 if term.representation == "operator":
-                    contribution = cast(AbstractLinearOperator, coefficient).mv(local)
+                    if not isinstance(coefficient, AbstractLinearOperator):
+                        raise TypeError(
+                            "Operator Wiener coefficients must evaluate to a Phydrax AbstractLinearOperator."
+                        )
+                    local_input = (
+                        local.astype(coefficient.source.dtype)
+                        if isinstance(coefficient.source, ArraySpace)
+                        and local.dtype != coefficient.source.dtype
+                        else local
+                    )
+                    contribution = jnp.asarray(coefficient.mv(local_input))
                 elif term.representation == "diagonal":
                     contribution = jnp.asarray(coefficient) * local
                 else:

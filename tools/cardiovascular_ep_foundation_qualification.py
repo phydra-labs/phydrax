@@ -142,7 +142,7 @@ def qualify(cube_count: int, dt_ms: float, step_count: int, pulse_ms: float, /) 
         archive = write_monodomain_checkpoint(runtime, prefix.state, checkpoint_path)
         restored = read_monodomain_checkpoint(runtime, checkpoint_path)
         resumed = run_monodomain_steps(runtime, restored, step_count - split)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         checkpoint_id = archive.manifest.checkpoint_id
     replay_identical = (
         bool(uninterrupted.successful)

@@ -283,7 +283,33 @@ def test_nonlinear_nonconvergence_is_returned_when_throw_is_disabled() -> None:
     assert "num_steps" in solution.stats
 
 
-def test_parameter_gradient_uses_optimistix_implicit_solve() -> None:
+def test_square_collocation_rejects_nonroot_least_squares_stationarity() -> None:
+    problem = phx.solver.FunctionalDifferentialBoundaryProblem(
+        lambda time, state, values, offset: jnp.zeros_like(state),
+        boundary=lambda left, right, trajectory, offset: left**2 + offset,
+    )
+    plan = phx.solver.FunctionalCollocationPlan(
+        jnp.asarray([0.0, 1.0]), degree=1, throw=False
+    )
+
+    def solve(offset: Any) -> phx.solver.FunctionalDifferentialSolution:
+        return phx.solver.solve_functional_differential(
+            problem, plan, jnp.asarray(0.0), args=offset
+        )
+
+    offset = jnp.asarray(1.0)
+    solution = solve(offset)
+    assert solution.result == phx.optim.OptimizationStatus.CERTIFICATION_FAILED
+    assert not solution.successful
+    assert solution.max_residual == 1.0
+    differentiate = eqx.filter_jit(
+        lambda value: jax.jvp(lambda arg: solve(arg).states, (value,), (value,))
+    )
+    with pytest.raises(eqx.EquinoxRuntimeError, match="converged primal"):
+        differentiate(offset)
+
+
+def test_parameter_gradient_uses_implicit_root_solve() -> None:
     problem = phx.solver.FunctionalDifferentialBoundaryProblem(
         lambda time, state, values, rate: rate * (1.0 + time),
         boundary=lambda left, right, trajectory, rate: left,

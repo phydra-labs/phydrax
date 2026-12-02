@@ -10,11 +10,31 @@ from typing import Any, cast
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import optax
 from jax import Array
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._strict import StrictModule
+from .._tree_math import (
+    tree_allfinite,
+    tree_inner,
+    tree_negative,
+    tree_where,
+)
+from ..optim._group_layout import OptimizerGroupLayout
+from ..optim._iterative._globalization import (
+    strong_wolfe_line_search,
+    StrongWolfeLineSearch,
+)
+from ..optim._lbfgs_kernel import (
+    admit_lbfgs_pair,
+    append_lbfgs_pair,
+    initial_lbfgs_history,
+    lbfgs_direction,
+    lbfgs_pair_curvature,
+    LBFGSHistory,
+    reset_lbfgs_history,
+)
 from ._posterior import PosteriorProblem
 
 
@@ -122,40 +142,116 @@ def _compiled_initial_evaluation(
 @eqx.filter_jit
 def _compiled_lbfgs_step(
     position: PyTree[Array],
-    optimizer_state: Any,
+    history: LBFGSHistory,
     objective: Array,
     gradient: PyTree[Array],
     problem: PosteriorProblem,
     *,
     learning_rate: float,
-    memory: int,
-) -> tuple[PyTree[Array], Any, Array, PyTree[Array], Array]:
-    objective_fn = lambda value: problem.negative_log_density(value)
-    optimizer = optax.lbfgs(
-        learning_rate=learning_rate,
-        memory_size=memory,
+) -> tuple[PyTree[Array], LBFGSHistory, Array, PyTree[Array], Array, Array, Array, Array]:
+    objective_fn = lambda value: jnp.asarray(
+        problem.negative_log_density(value), dtype=jnp.float64
+    ).reshape(())
+    value_and_grad = jax.value_and_grad(objective_fn)
+    layout = OptimizerGroupLayout()
+    policy = StrongWolfeLineSearch(
+        initial_rate=learning_rate,
+        minimum_rate=min(1.0e-12, learning_rate),
+        maximum_rate=max(1.0e6, learning_rate),
     )
-    value_and_grad_from_state = optax.value_and_grad_from_state(objective_fn)
-    updates, next_optimizer_state = optimizer.update(
-        gradient,
-        optimizer_state,
+
+    def _step(base: PyTree[Any], tangent: PyTree[Any], rate: Array) -> PyTree[Array]:
+        return jax.tree.map(
+            lambda p, d: p + jnp.asarray(rate, dtype=p.dtype) * d,
+            base,
+            tangent,
+        )
+
+    direction = lbfgs_direction(gradient, history, layout)
+    directional = tree_inner(gradient, direction)
+    zero = jnp.zeros((), dtype=directional.dtype)
+    bad_direction = ~(jnp.isfinite(directional) & (directional < zero))
+    direction = tree_where(bad_direction, tree_negative(gradient), direction)
+    active_history = reset_lbfgs_history(history, jnp.reshape(bad_direction, (1,)))
+
+    ls_result = strong_wolfe_line_search(
+        value_and_grad,
         position,
-        value=objective,
-        grad=gradient,
-        value_fn=objective_fn,
+        objective,
+        gradient,
+        direction,
+        step=_step,
+        contains=tree_allfinite,
+        policy=policy,
     )
-    next_position = eqx.apply_updates(position, updates)
-    next_objective, next_gradient = value_and_grad_from_state(
+
+    def _fallback_steepest(
+        _: None,
+    ) -> tuple[PyTree[Array], Array, PyTree[Array], Array, Array, Array, LBFGSHistory]:
+        reset_history = reset_lbfgs_history(
+            active_history, jnp.ones((1,), dtype=jnp.bool_)
+        )
+        steepest = strong_wolfe_line_search(
+            value_and_grad,
+            position,
+            objective,
+            gradient,
+            tree_negative(gradient),
+            step=_step,
+            contains=tree_allfinite,
+            policy=policy,
+        )
+        return (
+            steepest.parameters,
+            steepest.value,
+            steepest.gradient,
+            steepest.accepted,
+            ls_result.evaluations + steepest.evaluations,
+            ls_result.finite_candidate_seen | steepest.finite_candidate_seen,
+            reset_history,
+        )
+
+    def _keep_primary(
+        _: None,
+    ) -> tuple[PyTree[Array], Array, PyTree[Array], Array, Array, Array, LBFGSHistory]:
+        return (
+            ls_result.parameters,
+            ls_result.value,
+            ls_result.gradient,
+            ls_result.accepted,
+            ls_result.evaluations,
+            ls_result.finite_candidate_seen,
+            active_history,
+        )
+
+    needs_fallback = (~ls_result.accepted) & (active_history.count[0] > 0)
+    (
         next_position,
-        state=next_optimizer_state,
+        next_objective,
+        next_gradient,
+        accepted,
+        evaluations,
+        finite_candidate_seen,
+        base_history,
+    ) = jax.lax.cond(needs_fallback, _fallback_steepest, _keep_primary, None)
+
+    step_delta = jax.tree.map(jnp.subtract, next_position, position)
+    grad_delta = jax.tree.map(jnp.subtract, next_gradient, gradient)
+    curvature, step_sq, change_sq = lbfgs_pair_curvature(step_delta, grad_delta, layout)
+    admitted = accepted & admit_lbfgs_pair(curvature, step_sq, change_sq, 1.0e-12)
+    next_history = append_lbfgs_pair(
+        base_history, step_delta, grad_delta, curvature, change_sq, admitted, layout
     )
     next_objective = jnp.asarray(next_objective, dtype=jnp.float64).reshape(())
     return (
         next_position,
-        next_optimizer_state,
+        next_history,
         next_objective,
         next_gradient,
         _tree_l2_norm(next_gradient),
+        evaluations,
+        accepted,
+        finite_candidate_seen,
     )
 
 
@@ -194,11 +290,7 @@ def find_map(
 
     position = problem.initial_position if initial_position is None else initial_position
     problem.parameter_space.constrain(position)
-    optimizer = optax.lbfgs(
-        learning_rate=step_size,
-        memory_size=history_size,
-    )
-    optimizer_state = optimizer.init(position)
+    history: LBFGSHistory | None = None
     objective_evaluations = 1
 
     started = time.perf_counter()
@@ -227,17 +319,19 @@ def find_map(
     optimization_seconds = 0.0
     compiled_step = None
     if not converged:
+        history = initial_lbfgs_history(
+            position, history_size, OptimizerGroupLayout(), jnp.float64
+        )
         compilation_started = time.perf_counter()
         compiled_step = (
             cast(Any, _compiled_lbfgs_step)
             .lower(
                 position,
-                optimizer_state,
+                history,
                 objective,
                 gradient,
                 problem,
                 learning_rate=step_size,
-                memory=history_size,
             )
             .compile()
         )
@@ -252,36 +346,34 @@ def find_map(
         step_started = time.perf_counter()
         (
             next_position,
-            optimizer_state,
+            history,
             next_objective,
             next_gradient,
             next_gradient_norm,
+            step_evaluations,
+            accepted,
+            finite_candidate_seen,
         ) = compiled_step(
             position,
-            optimizer_state,
+            history,
             objective,
             gradient,
             problem,
             learning_rate=step_size,
-            memory=history_size,
         )
         jax.block_until_ready(next_gradient_norm)
         optimization_seconds += time.perf_counter() - step_started
-        objective_evaluations += _line_search_evaluations(optimizer_state)
-        next_objective = jnp.asarray(next_objective, dtype=jnp.float64).reshape(())
+        objective_evaluations += int(step_evaluations)
+        if not bool(accepted):
+            termination_reason = (
+                "line_search_failed"
+                if bool(finite_candidate_seen)
+                else "non_finite_evaluation"
+            )
+            break
         num_steps = step
 
-        try:
-            _validate_evaluation(next_objective, next_gradient)
-        except FloatingPointError:
-            objective = next_objective
-            gradient = next_gradient
-            gradient_norm = next_gradient_norm
-            position = next_position
-            objective_history.append(next_objective)
-            termination_reason = "non_finite_evaluation"
-            break
-
+        next_objective = jnp.asarray(next_objective, dtype=jnp.float64).reshape(())
         objective_history.append(next_objective)
         previous_value = float(jnp.asarray(objective, dtype=jnp.float64).reshape(()))
         next_value = float(jnp.asarray(next_objective, dtype=jnp.float64).reshape(()))
@@ -334,13 +426,6 @@ def _tree_l2_norm(tree: PyTree[Any]) -> Array:
             jnp.zeros(()),
         )
     )
-
-
-def _line_search_evaluations(optimizer_state: Any) -> int:
-    line_search_state = optimizer_state[-1]
-    info = getattr(line_search_state, "info", None)
-    count = getattr(info, "num_linesearch_steps", 1)
-    return max(1, int(count))
 
 
 def _validate_evaluation(objective: Array, gradient: PyTree[Any]) -> None:

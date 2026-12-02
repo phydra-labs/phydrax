@@ -87,26 +87,26 @@ def test_identical_meshes_remap_as_exact_jittable_identity() -> None:
     assert remap.status is CommonRefinementStatus.SUCCESS
     assert remap.succeeded
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         remap.plan.target_offsets,
         np.arange(source.cell_count + 1),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_array_equal(remap.plan.source_indices, np.arange(source.cell_count))
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         remap.plan.intersection_measures,
         source.cell_volumes,
         rtol=1e-14,
     )
     values = _cell_averages(source, lambda x: jnp.sin(3.0 * x[..., 0]) + x[..., 1] ** 2)
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         eqx.filter_jit(remap.plan.apply)(values),
         values,
         rtol=1e-13,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     gradient = jax.grad(lambda value: jnp.sum(remap.plan.apply(value) ** 2))(values)
     np.testing.assert_allclose(gradient, 2.0 * values, rtol=1e-13)
     second = eqx.filter_jit(_second_order(remap, source).apply)(values)
@@ -129,16 +129,16 @@ def test_containment_and_mixed_cells_cover_both_ledgers() -> None:
         source, target, provenance="containment"
     )
     assert remap.succeeded
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(remap.plan.intersection_measures, (1.0, 1.0))
     np.testing.assert_allclose(remap.evidence.source_coverage_defects, 0.0, atol=1e-14)
     np.testing.assert_allclose(remap.evidence.target_coverage_defects, 0.0, atol=1e-14)
     values = jnp.asarray([[1.0], [3.0]])
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     mapped = remap.plan.apply(values)
     np.testing.assert_allclose(mapped, [[2.0]])
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         remap.plan.conservation_defect(values, mapped),
         0.0,
         atol=1e-14,
@@ -154,7 +154,7 @@ def test_containment_and_mixed_cells_cover_both_ledgers() -> None:
         mixed_source, target, provenance="mixed"
     )
     assert mixed.succeeded
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(np.sum(mixed.plan.intersection_measures), 2.0)
 
 
@@ -170,13 +170,13 @@ def test_tetrahedron_identity_and_conservation() -> None:
         geometry, geometry, provenance="tetra"
     )
     assert remap.succeeded
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(remap.plan.intersection_measures, geometry.cell_volumes)
     values = jnp.asarray([[4.0]])
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(remap.plan.apply(values), values)
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         remap.plan.conservation_defect(values, remap.plan.apply(values)),
         0.0,
     )
@@ -227,18 +227,18 @@ def test_coincident_faces_give_exact_complete_coverage() -> None:
     evidence = remap.evidence
     assert evidence.source_gap_count == evidence.target_gap_count == 0
     assert evidence.source_double_count == evidence.target_double_count == 0
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_array_equal(remap.plan.target_offsets, (0, 1, 2, 3, 4))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_array_equal(remap.plan.source_indices, (0, 0, 1, 1))
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         remap.plan.intersection_measures,
         target.cell_volumes,
         rtol=1e-15,
     )
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         remap.plan.apply(jnp.asarray((-2.0, 5.0))),
         (-2.0, -2.0, 5.0, 5.0),
         rtol=1e-15,
@@ -254,7 +254,7 @@ def test_constants_are_conserved_by_first_and_second_order_remap() -> None:
     assert remap.succeeded
     constant = jnp.full((source.cell_count, 2), jnp.asarray((3.7, -1.25)))
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         remap.plan.apply(constant),
         jnp.broadcast_to(constant[:1], (target.cell_count, 2)),
         rtol=1e-12,
@@ -281,7 +281,7 @@ def test_second_order_remap_reproduces_linear_fields_on_nonmatching_meshes() -> 
     exact = _cell_averages(target, linear)
     second = _second_order(remap, source, UnstructuredRemapLimiter.NONE).apply(values)
     np.testing.assert_allclose(second.values, exact, rtol=1e-12, atol=1e-12)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert np.max(np.abs(remap.plan.apply(values) - exact)) > 1e-3
 
 
@@ -305,7 +305,7 @@ def test_limiter_keeps_discontinuous_fields_in_bounds_and_conserves() -> None:
     total = float(jnp.sum(source.cell_volumes * jnp.abs(step)))
     assert abs(float(limited.conservation_residual_after)) <= 1e-14 * total
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         remap.plan.conservation_defect(step, limited.values),
         0.0,
         atol=1e-14 * total,
@@ -412,10 +412,10 @@ def test_warped_polyhedral_faces_remap_onto_finite_volume_cell_volumes() -> None
         source, source, provenance="warped-identity"
     )
     assert identity.status is CommonRefinementStatus.SUCCESS
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_array_equal(identity.plan.source_indices, (0, 1))
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         identity.plan.intersection_measures,
         volumes,
         rtol=1e-14,
@@ -429,22 +429,22 @@ def test_warped_polyhedral_faces_remap_onto_finite_volume_cell_volumes() -> None
     )
     assert forward.status is reverse.status is CommonRefinementStatus.SUCCESS
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         forward.plan.intersection_measures,
         volumes,
         rtol=1e-14,
     )
     values = jnp.asarray([[1.0], [3.0]])
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     mapped = forward.plan.apply(values)
     np.testing.assert_allclose(mapped, [[(volumes[0] + 3.0 * volumes[1]) / 2.0]])
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         forward.plan.conservation_defect(values, mapped),
         0.0,
         atol=1e-14,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(reverse.plan.apply(mapped), [mapped[0], mapped[0]])
 
 
@@ -462,9 +462,9 @@ def test_first_order_remap_is_dual_to_the_reverse_remap() -> None:
     rng = np.random.default_rng(11)
     u = jnp.asarray(rng.normal(size=quads.cell_count))
     w = jnp.asarray(rng.normal(size=triangles.cell_count))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     target_pairing = jnp.sum(triangles.cell_volumes * forward.plan.apply(u) * w)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     source_pairing = jnp.sum(quads.cell_volumes * u * reverse.plan.apply(w))
     np.testing.assert_allclose(target_pairing, source_pairing, rtol=1e-13)
 

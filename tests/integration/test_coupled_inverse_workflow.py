@@ -23,7 +23,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 import pytest
 from jax import Array
 
@@ -499,7 +498,7 @@ def test_training_recovers_conductivity_and_heat_flux(
     result = phx.solver.train_components(
         _component(1.0, 1.0),
         (objective,),
-        optimizer=optax.lbfgs(),
+        optimizer=phx.optim.lbfgs(),
         steps=TRAINING_STEPS,
         key=jr.key(0),
     )
@@ -593,7 +592,7 @@ def _rejected_training(objective: phx.solver.SolverObjective) -> None:
     result = phx.solver.train_components(
         phx.bind_component(parameters, phx.ComponentAuthority.MODEL),
         (objective,),
-        optimizer=optax.adam(1e-2),
+        optimizer=phx.optim.adam(1e-2),
         steps=1,
         key=jr.key(0),
         rejection_budget=1,

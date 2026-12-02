@@ -805,8 +805,21 @@ def _collective_candidate_winners(
         axis_name,
         connectivity.policy.donor_priority == "finest-donor",
     )
-    return tuple(
-        np.asarray(jax.device_get(value.addressable_shards[0].data)) for value in result
+    (
+        present_any,
+        best_part,
+        best_cell,
+        best_rank,
+        best_measure,
+        best_residual,
+    ) = result
+    return (
+        np.asarray(jax.device_get(present_any.addressable_shards[0].data)),
+        np.asarray(jax.device_get(best_part.addressable_shards[0].data)),
+        np.asarray(jax.device_get(best_cell.addressable_shards[0].data)),
+        np.asarray(jax.device_get(best_rank.addressable_shards[0].data)),
+        np.asarray(jax.device_get(best_measure.addressable_shards[0].data)),
+        np.asarray(jax.device_get(best_residual.addressable_shards[0].data)),
     )
 
 

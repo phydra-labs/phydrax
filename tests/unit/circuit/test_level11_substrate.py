@@ -99,7 +99,7 @@ def test_circuit_input_layout_bindings_policies_and_jit_are_typed() -> None:
     callable_problem = phx.circuit.circuit_dae_problem(
         prepared, state, args=2.0, input_policy=callable_policy
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.allclose(callable_problem.input_policy.evaluate(0.0, state, 2.0), inputs)
 
     held_policy = phx.dynamics.HeldInputPolicy(
@@ -111,7 +111,7 @@ def test_circuit_input_layout_bindings_policies_and_jit_are_typed() -> None:
     held_problem = phx.circuit.circuit_dae_problem(
         prepared, state, input_policy=held_policy
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.allclose(held_problem.input_policy.evaluate(0.5, state, None), inputs)
 
     reversed_layout = phx.dynamics.InputLayout(
@@ -340,7 +340,7 @@ def test_spice_behavioral_learned_and_electrothermal_adapters() -> None:
         None,
     )
     assert learned_evaluation.terminal_currents[0] > 0.0
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert learned.implicit_law.evidence.passive_by_construction
 
     circuit = phx.circuit.prepare_circuit_dae(_rc_circuit())

@@ -164,7 +164,7 @@ def test_population_recycling_and_selection_match_manual_event_integrals() -> No
     diagnostics = term.diagnostics(hyperparameters)
 
     np.testing.assert_allclose(diagnostics.event_log_factors, expected)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(diagnostics.selection.efficiency, 1.0)
     np.testing.assert_allclose(term.per_case_log_prob(hyperparameters), expected)
     assert bool(diagnostics.valid)

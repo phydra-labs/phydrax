@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any
+from typing import Any, Literal
 
 import equinox as eqx
 import jax
@@ -18,8 +18,8 @@ import phydrax as phx
 
 class _LinearOperator(phx.nn.operator.AbstractOperatorModel):
     weight: jax.Array
-    in_size: str = eqx.field(static=True)
-    out_size: str = eqx.field(static=True)
+    in_size: Literal["scalar"] = eqx.field(static=True)
+    out_size: Literal["scalar"] = eqx.field(static=True)
 
     def __init__(self) -> None:
         self.weight = jnp.asarray([[1.0]], dtype=jnp.float32)
@@ -85,7 +85,7 @@ def _fit(dataset: Any, privacy: Any) -> Any:
         key=jr.key(7),
         jit=True,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     jax.block_until_ready(result.execution_model.weight)
     return result
 

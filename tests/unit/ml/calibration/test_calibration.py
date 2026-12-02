@@ -352,13 +352,13 @@ def test_exact_and_smooth_isotonic_are_monotone_distinct_and_extrapolate_constan
     exact = exact_result.as_trainable()
     smooth = smooth_result.as_trainable()
     probes = jnp.linspace(-4.0, 4.0, 41)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     exact_positive = exact.positive_probability(probes)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     smooth_positive = smooth.positive_probability(probes)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     last = int(exact.block_count) - 1
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     boundary = exact.positive_probability(jnp.array([-1e6, 1e6]))
 
     assert isinstance(exact, IsotonicCalibrationModel)
@@ -412,21 +412,21 @@ def test_isotonic_prediction_gradients_match_exact_and_smooth_contracts() -> Non
         lambda values: eqx.tree_at(
             lambda item: item.values, exact, values
         ).positive_probability(point)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
     )(exact.values)
     smooth_parameter_gradient = jax.grad(
         lambda values: eqx.tree_at(
             lambda item: item.values, smooth, values
         ).positive_probability(point)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
     )(smooth.values)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     smooth_input_gradient = jax.grad(smooth.positive_probability)(point)
     bandwidth_gradient = jax.grad(
         lambda bandwidth: eqx.tree_at(
             lambda item: item.bandwidth, smooth, bandwidth
         ).positive_probability(point)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
     )(smooth.bandwidth)
 
     assert jnp.all(jnp.isfinite(exact_parameter_gradient))

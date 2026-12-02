@@ -438,7 +438,7 @@ class _SequentialPreflight:
 def opticstudio_availability() -> BackendAvailability:
     """Probe optional-package and host support without launching OpticStudio."""
 
-    requirement = "install ZOSPy and a licensed Windows OpticStudio installation"
+    requirement = "install phydrax[opticstudio] (ZOSPy) and a licensed Windows OpticStudio installation"
     # This is intentionally the only non-session import boundary.
     try:
         zospy = importlib.import_module("zospy")

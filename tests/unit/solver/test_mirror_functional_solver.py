@@ -8,9 +8,9 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import pytest
-from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
 import phydrax as phx
+from tests._support.tfevents import read_scalar_tags
 
 
 def _negative_entropy_geometry(dimension: Any) -> Any:
@@ -131,9 +131,7 @@ def test_functional_solver_logs_mirror_tensorboard_metrics(tmp_path: Any) -> Non
         tensorboard_log_dir=tmp_path,
         tensorboard_every=1,
     )
-    accumulator = EventAccumulator(str(tmp_path))
-    accumulator.Reload()
-    tags = set(accumulator.Tags()["scalars"])
+    tags = read_scalar_tags(tmp_path)
 
     assert {
         "optimizer/mirror/learning_rate",

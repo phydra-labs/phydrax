@@ -13,9 +13,9 @@ from typing import Any, final
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import optax
 from jax import Array
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._sampling._addressing import derive_key, SampleAddress
 from .._strict import StrictModule
@@ -48,13 +48,20 @@ from ..optim._riemannian import (
     AbstractRiemannianLineSearchOptimizer,
     AbstractRiemannianOptimizer,
 )
+from ..optim._transformation import (
+    GradientTransformationExtraArgsLike,
+    GradientTransformationLike,
+    has_line_search_state,
+    is_extra_args_transformation,
+    is_gradient_transformation,
+)
 from ..typing import PRNGKey
 from ._solver_objective import AbstractSolverObjective, kernel_objective
 
 
 type ComponentOptimizer = (
-    optax.GradientTransformation
-    | optax.GradientTransformationExtraArgs
+    GradientTransformationLike
+    | GradientTransformationExtraArgsLike
     | AbstractDistributionEvolutionMethod
     | KFAC
     | AbstractMirrorOptimizer
@@ -66,10 +73,6 @@ _CHECKPOINT_FORMAT = "phydrax-component-training"
 _EVOLUTION_OBJECTIVE_ID = "train-components-evolution"
 _EVOLUTION_INITIALIZATION = SampleAddress(
     "training", _EVOLUTION_OBJECTIVE_ID, target="algorithm", role="initialization"
-)
-_LINE_SEARCH_STATES = (
-    optax.ScaleByBacktrackingLinesearchState,
-    optax.ScaleByZoomLinesearchState,
 )
 
 
@@ -108,16 +111,8 @@ class ComponentTrainingResult(StrictModule):
     checkpoint_path: str | None = eqx.field(static=True)
 
 
-def _has_line_search(
-    optimizer: optax.GradientTransformationExtraArgs, tree: PyTree[Any], /
-) -> bool:
-    state = jax.eval_shape(optimizer.init, partition_parameters(tree)[0])
-    return any(
-        isinstance(value, _LINE_SEARCH_STATES)
-        for value in jax.tree_util.tree_leaves(
-            state, is_leaf=lambda value: isinstance(value, _LINE_SEARCH_STATES)
-        )
-    )
+def _has_line_search(optimizer: GradientTransformationLike, tree: PyTree[Any], /) -> bool:
+    return has_line_search_state(optimizer, partition_parameters(tree)[0])
 
 
 def _update_rule(
@@ -127,8 +122,9 @@ def _update_rule(
     if isinstance(optimizer, KFAC):
         raise ValueError(
             f"{_CONTEXT}: KFAC forms its curvature from FunctionalSolver residual "
-            "terms; solver objectives expose one scalar objective. Use an Optax, "
-            "mirror, Riemannian, or distribution-evolution optimizer."
+            "terms; solver objectives expose one scalar objective. Use a Phydrax "
+            "or Optax gradient transformation, mirror, Riemannian, or "
+            "distribution-evolution optimizer."
         )
     if isinstance(optimizer, AbstractDistributionEvolutionMethod):
         return DistributionEvolutionUpdateRule(
@@ -142,7 +138,7 @@ def _update_rule(
         return RiemannianLineSearchUpdateRule(optimizer, rule_id="train-components")
     if isinstance(optimizer, AbstractRiemannianOptimizer):
         return RiemannianUpdateRule(optimizer, rule_id="train-components")
-    if isinstance(optimizer, optax.GradientTransformationExtraArgs):
+    if is_extra_args_transformation(optimizer):
         line_search = _has_line_search(optimizer, tree)
         return OptaxUpdateRule(
             optimizer,
@@ -153,11 +149,11 @@ def _update_rule(
             ),
             reevaluates_objective=line_search,
         )
-    if isinstance(optimizer, optax.GradientTransformation):
+    if is_gradient_transformation(optimizer):
         return OptaxUpdateRule(optimizer, rule_id="train-components-optax")
     raise TypeError(
-        "optimizer must be an Optax transformation, a Phydrax mirror or Riemannian "
-        "optimizer, a distribution-evolution method, or a KFAC configuration."
+        "optimizer must be an Optax transformation, a Phydrax gradient, mirror, "
+        "or Riemannian optimizer, a distribution-evolution method, or a KFAC configuration."
     )
 
 

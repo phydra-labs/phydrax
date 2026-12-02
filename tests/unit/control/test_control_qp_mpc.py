@@ -244,13 +244,13 @@ def test_decision_and_constraint_layouts_identify_every_compiled_block() -> None
         slice(2, 4),
     )
     assert constraints_layout.terminal_inequality_slice == slice(4, 5)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert qp.num_equalities == 9
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert qp.num_user_equalities == 9
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert qp.num_user_inequalities == 5
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert qp.num_inequalities == 21
 
     np.testing.assert_array_equal(
@@ -264,7 +264,7 @@ def test_decision_and_constraint_layouts_identify_every_compiled_block() -> None
         cross[0].T,
     )
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         qp.equality_matrix[
             constraints_layout.initial_condition_slice,
             decision.initial_state_slice,
@@ -273,21 +273,21 @@ def test_decision_and_constraint_layouts_identify_every_compiled_block() -> None
     )
     first_dynamics = constraints_layout.dynamics_slices[0]
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         qp.equality_matrix[first_dynamics, decision.state_slice(0)],
         -dynamics[0],
     )
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         qp.equality_matrix[first_dynamics, decision.control_slice(0)],
         -controls[0],
     )
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         qp.equality_matrix[first_dynamics, decision.state_slice(1)],
         jnp.eye(2),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_array_equal(qp.equality_rhs[first_dynamics], [0.5, -0.5])
     np.testing.assert_array_equal(
         # ty: ignore[not-subscriptable]
@@ -310,19 +310,19 @@ def test_decision_and_constraint_layouts_identify_every_compiled_block() -> None
     np.testing.assert_array_equal(qp.linear[decision.control_slice(1)], jnp.array([6.0]))
     first_stage_equality = constraints_layout.stage_equality_slices[0]
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         qp.equality_matrix[first_stage_equality, decision.state_slice(0)],
         jnp.ones((1, 2)),
     )
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         qp.equality_matrix[first_stage_equality, decision.control_slice(0)],
         jnp.zeros((1, 1)),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_array_equal(qp.equality_rhs[first_stage_equality], [0.0])
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         qp.equality_matrix[
             constraints_layout.terminal_equality_slice,
             decision.state_slice(2),
@@ -343,19 +343,19 @@ def test_decision_and_constraint_layouts_identify_every_compiled_block() -> None
     np.testing.assert_array_equal(qp.upper_bounds[first_control], [2.0])
     first_stage_inequality = constraints_layout.stage_inequality_slices[0]
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         qp.inequality_matrix[first_stage_inequality, decision.state_slice(0)],
         jnp.ones((2, 2)),
     )
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         qp.inequality_matrix[first_stage_inequality, decision.control_slice(0)],
         jnp.ones((2, 1)),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_array_equal(qp.inequality_rhs[first_stage_inequality], [20.0, 20.0])
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         qp.inequality_matrix[
             constraints_layout.terminal_inequality_slice,
             decision.state_slice(2),

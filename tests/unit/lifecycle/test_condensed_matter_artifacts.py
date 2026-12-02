@@ -80,9 +80,9 @@ def test_periodic_family_archive_round_trip_requires_matching_structure(
     restored, reopened = read_periodic_artifact_archive(path, state, _provenance())
 
     assert reopened.artifact_id == written.artifact_id
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert restored.numeric_id == state.numeric_id
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_array_equal(restored.values, state.values)
 
     # ty: ignore[invalid-argument-type]
@@ -110,11 +110,11 @@ def test_quantum_sector_archive_preserves_direct_basis_tables(tmp_path: Any) -> 
         _provenance("profile:sector"),
     )
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert restored.basis_id == basis.basis_id
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_array_equal(restored.state_charges, basis.state_charges)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_array_equal(restored.suffix_counts, basis.suffix_counts)
 
 
@@ -150,18 +150,18 @@ def test_detector_result_archive_preserves_masks_residuals_and_sign(
     )
 
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         restored.interpolation_support,
         result.interpolation_support,
     )
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         restored.current_integral_closure_defect,
         result.current_integral_closure_defect,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert restored.sign_convention == result.sign_convention
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert not bool(restored.successful)
 
 

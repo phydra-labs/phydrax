@@ -3,6 +3,7 @@
 #
 
 
+from dataclasses import replace
 from typing import Any
 
 import equinox as eqx
@@ -10,7 +11,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optimistix as optx
 import pytest
 
 import phydrax as phx
@@ -107,7 +107,7 @@ def test_stochastic_gradient_baseline_optimizes_fixed_expectation() -> None:
         np.testing.assert_allclose(result.parameters, jnp.array([1.0]), atol=2e-4)
         assert result.status == phx.optim.OptimizationStatus.SUCCESS
         np.testing.assert_allclose(result.objective, 4.0 / 3.0, atol=1e-7)
-        assert result.provenance.backend == "optax"
+        assert result.provenance.backend == "phydrax"
 
 
 def test_stochastic_adam_evaluation_budget_gates_complete_iterations() -> None:
@@ -193,9 +193,9 @@ def test_scenario_consensus_methods_recover_expected_value_solution() -> None:
         np.testing.assert_allclose(result.parameters, jnp.array([1.0]), atol=1e-4)
         assert result.status == phx.optim.OptimizationStatus.SUCCESS
         assert result.diagnostics.primal_feasibility < 1e-4
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         assert result.scenario_parameters.shape == (3, 1)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         assert result.duals.shape == (3, 1)
 
 
@@ -219,11 +219,57 @@ def test_scenario_consensus_rejects_nonfinite_input_at_workflow_boundary() -> No
         assert jnp.isnan(result.parameters[0])
 
 
+class _IncompleteCountsBFGS(phx.optim.AbstractMinimizationMethod):
+    """Native BFGS wrapper reporting incomplete evaluation counts for contract tests."""
+
+    inner: phx.optim.BFGS
+
+    def __init__(self) -> None:
+        self.inner = phx.optim.BFGS()
+
+    @property
+    def method_id(self) -> str:
+        return "test-incomplete-bfgs"
+
+    @property
+    def capabilities(self) -> phx.optim.OptimizationCapabilities:
+        return self.inner.capabilities
+
+    def solve(
+        self,
+        problem: phx.optim.MinimizationProblem,
+        initial_parameters: Any,
+        /,
+        *,
+        termination: phx.optim.OptimizationTermination,
+        args: Any = None,
+    ) -> phx.optim.MinimizationResult:
+        result = self.inner.solve(
+            problem,
+            initial_parameters,
+            termination=termination,
+            args=args,
+        )
+        incomplete = replace(result.diagnostics, counts_complete=False)
+        return phx.optim.MinimizationResult(
+            result.parameters,
+            result.objective,
+            result.auxiliary,
+            result.status,
+            incomplete,
+            result.provenance,
+            certificate=result.certificate,
+            method_evidence=result.method_evidence,
+            precision_evidence=result.precision_evidence,
+            iteration_evidence=result.iteration_evidence,
+        )
+
+
 def test_scenario_consensus_rejects_incomplete_inner_evaluation_counts() -> None:
     method = phx.optim.ConsensusADMM(
         maximum_outer_steps=2,
         inner_maximum_steps=4,
-        inner_method=phx.optim.OptimistixMethod(optx.BFGS(rtol=1e-6, atol=1e-6)),
+        inner_method=_IncompleteCountsBFGS(),
     )
 
     with pytest.raises(ValueError, match="cannot enforce maximum_evaluations"):

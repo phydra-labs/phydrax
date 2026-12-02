@@ -105,7 +105,7 @@ def run(*, moist: Any = False, interactive: Any = False, steps: Any = 2) -> Any:
         if not interactive
         else float(
             jnp.mean(
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-union-attribute]
                 processes.surface_physics.temperature(
                     continuation.state.surface_water,
                     continuation.state.surface_energy,

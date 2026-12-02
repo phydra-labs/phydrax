@@ -10,9 +10,9 @@ from typing import Any, Literal, TypeAlias
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import optax
 from jax import Array
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._dtype_names import precision_dtype_name
 from .._fingerprint import canonical_fingerprint
@@ -25,6 +25,18 @@ from .._precision import (
 )
 from .._strict import StrictModule
 from ..typing import parse
+from ._transformation import (
+    _loaded_optax,
+    AdamState,
+    EmptyState,
+    MaskedState,
+    OptState,
+    require_gradient_transformation,
+    RpropState,
+    ScaleByScheduleState,
+    TraceState,
+    Updates,
+)
 
 
 OptimizerStateLeafRole: TypeAlias = Literal[
@@ -120,33 +132,70 @@ class CompressedOptimizerState(StrictModule):
     plan_id: str = eqx.field(static=True)
 
 
-def _role_tree(state: Any, /) -> PyTree[str]:
-    # Role trees reuse the Optax state containers with string role leaves, so
-    # they are built with ``_make`` rather than the array-typed constructors.
-    if isinstance(state, optax.ScaleByAdamState):
-        return optax.ScaleByAdamState._make(
+def _optax_role_tree(state: Any, /) -> PyTree[str] | None:
+    module = _loaded_optax()
+    if module is None:
+        return None
+    namespace = module.__dict__
+    adam_cls = namespace.get("ScaleByAdamState")
+    if isinstance(adam_cls, type) and isinstance(state, adam_cls):
+        return adam_cls._make(
             (
                 "exact",
                 jax.tree.map(lambda _: "first-moment", state.mu),
                 jax.tree.map(lambda _: "second-moment", state.nu),
             )
         )
-    if isinstance(state, optax.ScaleByLionState):
-        return optax.ScaleByLionState._make(
-            ("exact", jax.tree.map(lambda _: "first-moment", state.mu))
+    lion_cls = namespace.get("ScaleByLionState")
+    if isinstance(lion_cls, type) and isinstance(state, lion_cls):
+        return lion_cls._make(("exact", jax.tree.map(lambda _: "first-moment", state.mu)))
+    rms_cls = namespace.get("ScaleByRmsState")
+    if isinstance(rms_cls, type) and isinstance(state, rms_cls):
+        return rms_cls._make((jax.tree.map(lambda _: "second-moment", state.nu),))
+    trace_cls = namespace.get("TraceState")
+    if isinstance(trace_cls, type) and isinstance(state, trace_cls):
+        return trace_cls._make((jax.tree.map(lambda _: "trace", state.trace),))
+    schedule_cls = namespace.get("ScaleByScheduleState")
+    if isinstance(schedule_cls, type) and isinstance(state, schedule_cls):
+        return schedule_cls._make(("exact",))
+    empty_cls = namespace.get("EmptyState")
+    if isinstance(empty_cls, type) and isinstance(state, empty_cls):
+        return empty_cls()
+    masked_cls = namespace.get("MaskedState")
+    if isinstance(masked_cls, type) and isinstance(state, masked_cls):
+        return masked_cls(inner_state=_role_tree(state.inner_state))
+    return None
+
+
+def _role_tree(state: Any, /) -> PyTree[str]:
+    # Role trees reuse the optimizer state containers with string role leaves, so
+    # they are built with ``_make`` rather than array-typed constructors.
+    if isinstance(state, AdamState):
+        return AdamState._make(
+            (
+                "exact",
+                jax.tree.map(lambda _: "first-moment", state.mu),
+                jax.tree.map(lambda _: "second-moment", state.nu),
+            )
         )
-    if isinstance(state, optax.ScaleByRmsState):
-        return optax.ScaleByRmsState._make(
-            (jax.tree.map(lambda _: "second-moment", state.nu),)
+    if isinstance(state, TraceState):
+        return TraceState._make((jax.tree.map(lambda _: "trace", state.trace),))
+    if isinstance(state, RpropState):
+        return RpropState._make(
+            (
+                jax.tree.map(lambda _: "accumulator", state.step_sizes),
+                jax.tree.map(lambda _: "trace", state.prev_gradients),
+            )
         )
-    if isinstance(state, optax.TraceState):
-        return optax.TraceState._make((jax.tree.map(lambda _: "trace", state.trace),))
-    if isinstance(state, optax.ScaleByScheduleState):
-        return optax.ScaleByScheduleState._make(("exact",))
-    if isinstance(state, optax.EmptyState):
-        return optax.EmptyState()
-    if isinstance(state, optax.MaskedState):
-        return optax.MaskedState(inner_state=_role_tree(state.inner_state))
+    if isinstance(state, ScaleByScheduleState):
+        return ScaleByScheduleState._make(("exact",))
+    if isinstance(state, EmptyState):
+        return EmptyState()
+    if isinstance(state, MaskedState):
+        return MaskedState(inner_state=_role_tree(state.inner_state))
+    optax_roles = _optax_role_tree(state)
+    if optax_roles is not None:
+        return optax_roles
     if isinstance(state, tuple):
         return tuple(_role_tree(item) for item in state)
     if isinstance(state, list):
@@ -342,7 +391,7 @@ def decompress_optimizer_state(
     plan: OptimizerStateCompressionPlan,
     state: CompressedOptimizerState,
     /,
-) -> optax.OptState:
+) -> OptState:
     """Reconstruct the exact prepared optimizer treedef in compute dtype."""
     if not isinstance(plan, OptimizerStateCompressionPlan):
         raise TypeError("plan must be an OptimizerStateCompressionPlan.")
@@ -370,12 +419,12 @@ def decompress_optimizer_state(
 
 
 class PreparedCompressedOptimizer(StrictModule):
-    """Optax-compatible transformation with resident compressed state."""
+    """Gradient transformation wrapper with resident compressed state."""
 
     transformation: Any = eqx.field(static=True)
     plan: OptimizerStateCompressionPlan = eqx.field(static=True)
 
-    def init(self, params: Any, /) -> CompressedOptimizerState:
+    def init(self, params: Any) -> CompressedOptimizerState:
         state = self.transformation.init(params)
         return compress_optimizer_state(self.plan, state)
 
@@ -384,9 +433,8 @@ class PreparedCompressedOptimizer(StrictModule):
         updates: Any,
         state: CompressedOptimizerState,
         params: Any | None = None,
-        /,
         **extra_args: Any,
-    ) -> tuple[optax.Updates, CompressedOptimizerState]:
+    ) -> tuple[Updates, CompressedOptimizerState]:
         decompressed = decompress_optimizer_state(self.plan, state)
         transformed, next_state = self.transformation.update(
             updates,
@@ -406,12 +454,8 @@ def prepare_compressed_optimizer(
     transformation_id: str,
     leaf_roles: Any | None = None,
 ) -> PreparedCompressedOptimizer:
-    """Bind an Optax transform to one explicit compression plan."""
-    if not isinstance(
-        transformation,
-        (optax.GradientTransformation, optax.GradientTransformationExtraArgs),
-    ):
-        raise TypeError("transformation must be a public Optax transformation.")
+    """Bind a gradient transform to one explicit compression plan."""
+    require_gradient_transformation(transformation, name="transformation")
     initial = transformation.init(params)
     plan = prepare_optimizer_state_compression(
         initial,

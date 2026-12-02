@@ -81,7 +81,7 @@ if not bool(final_neighborhood.successful):
 
 print("solver", solution.resolved_method)
 print("particle count", particle_count)
-# ty: ignore[unresolved-attribute]
+# ty: ignore[missing-attribute]
 print("cell shape", compiled.dynamics.neighborhood.cell_shape)
 print("pair capacity", compiled.dynamics.neighborhood.pair_capacity)
 print("initial candidate pairs", int(initial_neighborhood.pair_count))

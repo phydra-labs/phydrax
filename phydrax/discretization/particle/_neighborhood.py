@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import abc
+from typing import TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -155,7 +156,12 @@ class AbstractParticleNeighborhoodPlan(StrictModule, NonTrainableState):
     """Structural plan for a geometry-dependent particle relation."""
 
     key: eqx.AbstractVar[DiscretizationKey]
-    box: eqx.AbstractVar[ParticleBox | PeriodicCell | None]
+    if TYPE_CHECKING:
+
+        @property
+        def box(self) -> ParticleBox | PeriodicCell | None: ...
+    else:
+        box: eqx.AbstractVar[ParticleBox | PeriodicCell | None]
     backend: eqx.AbstractVar[ParticleRealization]
     plan_id: eqx.AbstractVar[str]
 
@@ -169,9 +175,19 @@ class AbstractParticleNeighborhoodPlan(StrictModule, NonTrainableState):
 class AbstractPreparedParticleNeighborhood(StrictModule, NonTrainableState):
     """Prepared fixed-shape neighborhood backend."""
 
-    plan: eqx.AbstractVar[AbstractParticleNeighborhoodPlan]
+    if TYPE_CHECKING:
+
+        @property
+        def plan(self) -> AbstractParticleNeighborhoodPlan: ...
+    else:
+        plan: eqx.AbstractVar[AbstractParticleNeighborhoodPlan]
     key: eqx.AbstractVar[DiscretizationKey]
-    box: eqx.AbstractVar[ParticleBox | PeriodicCell | None]
+    if TYPE_CHECKING:
+
+        @property
+        def box(self) -> ParticleBox | PeriodicCell | None: ...
+    else:
+        box: eqx.AbstractVar[ParticleBox | PeriodicCell | None]
     backend: eqx.AbstractVar[ParticleRealization]
     pair_capacity: eqx.AbstractVar[int]
     particle_discretization_id: eqx.AbstractVar[str]

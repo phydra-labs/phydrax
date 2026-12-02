@@ -32,6 +32,7 @@ import numpy as np
 import pytest
 
 import phydrax as phx
+from phydrax._external_runtime import ExternalRuntimeError
 from phydrax.interchange.fmi import (
     fmi_unit_definition,
     FMICoSimulationSession,
@@ -553,6 +554,20 @@ def test_fmu_discard_rejects_the_window_and_restores_the_zone(zone_fmus: Any) ->
         assert node_temperature(result.accepted_state) == NODE_START
 
 
+def test_no_progress_discard_without_restore_is_unrecoverable(zone_fmus: Any) -> None:
+    with open_zone(zone_fmus["none"], start=290.0, maximum=290.0) as session:
+        prepared = conduction_plan(session, EXPLICIT, 0.1)
+        result = cpl.advance_host_coupling_window(
+            prepared, prepared.initial_state, jnp.asarray(1.0)
+        )
+        assert session.time == 0.0
+        assert result.commit == "unrecoverable"
+        with pytest.raises(ValueError, match="cannot return to an accepted checkpoint"):
+            cpl.advance_host_coupling_window(
+                prepared, result.accepted_state, jnp.asarray(1.0)
+            )
+
+
 # Scenario B: the native node owns the conduction; the FMU receives its heat.
 
 
@@ -841,10 +856,8 @@ def _session(archive: tuple[Path, str], /, *, stop_time: float | None) -> Any:
     )
 
 
-def test_failed_host_call_restores_the_other_participants_and_keeps_its_error(
-    zone_fmus: Any,
-) -> None:
-    # `first` advances window two; `second` then fails past its stop time and dies.
+def test_refused_host_call_restores_both_participants(zone_fmus: Any) -> None:
+    # `first` advances window two before `second` refuses it at its stop time.
     with (
         _session(zone_fmus["restore"], stop_time=None) as first_session,
         _session(zone_fmus["restore"], stop_time=0.15) as second_session,
@@ -856,14 +869,15 @@ def test_failed_host_call_restores_the_other_participants_and_keeps_its_error(
             prepared, prepared.initial_state, jnp.asarray(1.0)
         ).accepted_state
 
-        with pytest.raises(Exception) as failure:
+        before = tuple(zone_temperature(s) for s in (first_session, second_session))
+        with pytest.raises(ExternalRuntimeError, match="outside the active experiment"):
             cpl.advance_host_coupling_window(prepared, accepted, jnp.asarray(1.0))
 
-        assert "closed" not in str(failure.value)
-        assert any("'second'" in note for note in failure.value.__notes__)
-        assert second_session.closed
-        # The live participant returned to the accepted communication point.
-        assert first_session.time == pytest.approx(float(accepted.time))
+        for session, temperature in zip(
+            (first_session, second_session), before, strict=True
+        ):
+            assert session.time == pytest.approx(float(accepted.time))
+            assert zone_temperature(session) == temperature
 
 
 def test_rejected_window_restores_restorable_participants_beside_unrestorable_ones(

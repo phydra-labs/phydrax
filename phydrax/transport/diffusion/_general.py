@@ -8,7 +8,6 @@ from typing import Any
 
 import equinox as eqx
 import jax.numpy as jnp
-import lineax as lx
 from jax import Array
 from jax.typing import ArrayLike
 
@@ -17,6 +16,7 @@ from ..._fingerprint import canonical_fingerprint
 from ..._score_field import StateTimeScoreField
 from ..._strict import StrictModule
 from ...dynamics import ContinuousSystem, StateLayout
+from ...linalg import DenseLinearOperator
 from ...stochastic._general_diffusion import AbstractItoScoreDiffusion
 from ...typing import PRNGKey
 from ._guidance import GuidedScoreField, ScoreContext
@@ -89,11 +89,11 @@ class _GeneralDiffusionOperator(StrictModule):
 
     def __call__(
         self, reverse_time: Array, state: Array, args: object, /
-    ) -> lx.MatrixLinearOperator:
+    ) -> DenseLinearOperator:
         del args
         forward_time = self.process.terminal_time - reverse_time
         factor = self.process.diffusion_factor(forward_time, state)
-        return lx.MatrixLinearOperator(factor)
+        return DenseLinearOperator(factor)
 
 
 class GeneralReverseProblem(StrictModule):

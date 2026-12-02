@@ -17,7 +17,6 @@ import jax.random as jr
 import jax.scipy as jsp
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
 from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
@@ -29,7 +28,7 @@ from ..nonlinear import (
     NewtonKrylov,
     NonlinearTermination,
 )
-from ..typing import checked, parse, PRNGKey
+from ..typing import checked, parse, PRNGKey, PyTree
 from ._method import AbstractLinearCombinatorialMethod, solve_combinatorial
 from ._problem import AbstractCombinatorialSpace, LinearCombinatorialProblem
 from ._types import CombinatorialCertification

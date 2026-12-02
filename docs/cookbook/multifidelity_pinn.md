@@ -13,7 +13,6 @@ evaluation.
 
 ```python
 import jax
-import optax
 
 import phydrax as phx
 ```
@@ -66,7 +65,7 @@ low_solver = phx.solver.FunctionalSolver(
     evaluation_terms=(low_validation.term,),
 ).solve(
     num_iter=2_000,
-    optim=optax.adam(1e-3),
+    optim=phx.optim.adam(1e-3),
     seed=4,
     log_every=100,
 )
@@ -121,7 +120,7 @@ stage = phx.solver.prepare_fidelity_pinn_stage(
 )
 trained_stage = stage.training_solver.solve(
     num_iter=4_000,
-    optim=optax.adam(1e-3),
+    optim=phx.optim.adam(1e-3),
     seed=6,
     log_every=100,
 )

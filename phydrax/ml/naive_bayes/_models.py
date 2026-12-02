@@ -151,7 +151,7 @@ class GaussianNaiveBayesModel(AbstractNaiveBayesModel):
     variances: Array
     log_priors: Array
     labels: Array = fixed_field()
-    target_schema: TargetSchema
+    target_schema: TargetSchema  # ty: ignore[incompatible-mutable-override]
     case_shape: tuple[int, ...] = eqx.field(static=True)
     in_size: int = eqx.field(static=True)
     out_size: int = eqx.field(static=True)
@@ -196,7 +196,7 @@ class BernoulliNaiveBayesModel(AbstractNaiveBayesModel):
     feature_log_neg_prob: Array
     log_priors: Array
     labels: Array = fixed_field()
-    target_schema: TargetSchema
+    target_schema: TargetSchema  # ty: ignore[incompatible-mutable-override]
     threshold: float = eqx.field(static=True)
     case_shape: tuple[int, ...] = eqx.field(static=True)
     in_size: int = eqx.field(static=True)
@@ -247,7 +247,7 @@ class MultinomialNaiveBayesModel(AbstractNaiveBayesModel):
     feature_log_prob: Array
     log_priors: Array
     labels: Array = fixed_field()
-    target_schema: TargetSchema
+    target_schema: TargetSchema  # ty: ignore[incompatible-mutable-override]
     complement: bool = eqx.field(static=True)
     case_shape: tuple[int, ...] = eqx.field(static=True)
     in_size: int = eqx.field(static=True)
@@ -296,7 +296,7 @@ class CategoricalNaiveBayesModel(AbstractNaiveBayesModel):
     feature_log_prob: Array
     log_priors: Array
     labels: Array = fixed_field()
-    target_schema: TargetSchema
+    target_schema: TargetSchema  # ty: ignore[incompatible-mutable-override]
     category_counts: tuple[int, ...] = eqx.field(static=True)
     case_shape: tuple[int, ...] = eqx.field(static=True)
     in_size: int = eqx.field(static=True)

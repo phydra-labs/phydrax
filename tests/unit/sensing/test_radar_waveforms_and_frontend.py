@@ -93,7 +93,7 @@ def _central_finite_diff(
         xm = x.copy()
         xp[idx] += eps
         xm[idx] -= eps
-        # ty: ignore[call-non-callable]
+        # ty: ignore[not-callable]
         grad[idx] = (float(fn(xp)) - float(fn(xm))) / (2.0 * eps)
     return grad
 

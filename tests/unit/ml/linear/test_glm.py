@@ -125,7 +125,7 @@ def test_one_step_glm_updates_match_weighted_score_equations() -> None:
         .fit_batch(MLBatch(features, jnp.array([1]), sample_weight=weight))
         .as_trainable()
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(logistic.coefficients, jnp.array([0.2]))
 
     poisson = (
@@ -138,7 +138,7 @@ def test_one_step_glm_updates_match_weighted_score_equations() -> None:
         .fit_batch(MLBatch(features, jnp.array([3.0]), sample_weight=weight))
         .as_trainable()
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(poisson.coefficients, jnp.array([0.8]))
 
 
@@ -156,9 +156,9 @@ def test_zero_weight_samples_do_not_change_weighted_logistic_or_poisson_objectiv
     second_logistic = logistic.fit_batch(
         MLBatch(features, flipped, sample_weight=weights)
     ).as_trainable()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(first_logistic.coefficients, second_logistic.coefficients)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(first_logistic.intercept, second_logistic.intercept)
 
     counts = jnp.arange(1.0, features.shape[0] + 1.0)
@@ -170,9 +170,9 @@ def test_zero_weight_samples_do_not_change_weighted_logistic_or_poisson_objectiv
     second_poisson = poisson.fit_batch(
         MLBatch(features, changed_counts, sample_weight=weights)
     ).as_trainable()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(first_poisson.coefficients, second_poisson.coefficients)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(first_poisson.intercept, second_poisson.intercept)
 
 
@@ -382,5 +382,5 @@ def test_glm_domain_failures_missing_classes_and_nonconvergence_are_honest() -> 
         .fit_batch(MLBatch(features, jnp.linspace(0.5, 2.0, features.shape[0])))
         .as_trainable()
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.all(no_intercept.intercept == 0.0)

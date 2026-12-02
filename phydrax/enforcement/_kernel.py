@@ -1084,7 +1084,7 @@ class _KernelCorrectionProvider(AbstractLinearCorrectionProvider):
 
 
 class CanonicalKernelCorrectionProvider(_KernelCorrectionProvider):
-    plan: CanonicalKernelCorrectionPlan
+    plan: CanonicalKernelCorrectionPlan  # ty: ignore[incompatible-mutable-override]
 
     def __init__(
         self,
@@ -1096,7 +1096,7 @@ class CanonicalKernelCorrectionProvider(_KernelCorrectionProvider):
 
 
 class FiniteFeatureKernelCorrectionProvider(_KernelCorrectionProvider):
-    plan: FiniteFeatureKernelCorrectionPlan
+    plan: FiniteFeatureKernelCorrectionPlan  # ty: ignore[incompatible-mutable-override]
 
     def __init__(
         self,
@@ -1108,7 +1108,7 @@ class FiniteFeatureKernelCorrectionProvider(_KernelCorrectionProvider):
 
 
 class SectionKernelCorrectionProvider(_KernelCorrectionProvider):
-    plan: SectionKernelCorrectionPlan
+    plan: SectionKernelCorrectionPlan  # ty: ignore[incompatible-mutable-override]
 
     def __init__(
         self,
@@ -1128,7 +1128,7 @@ class SectionKernelCorrectionProvider(_KernelCorrectionProvider):
 
 
 class MatrixFreeKernelCorrectionProvider(_KernelCorrectionProvider):
-    plan: MatrixFreeKernelCorrectionPlan
+    plan: MatrixFreeKernelCorrectionPlan  # ty: ignore[incompatible-mutable-override]
 
     def __init__(
         self,

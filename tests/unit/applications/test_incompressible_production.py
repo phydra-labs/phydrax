@@ -762,7 +762,7 @@ def test_mac_pressure_gradient_and_native_statistics_are_bound(tmp_path: Any) ->
     initial = prepared.initialize(velocity)
     snapshot = prepared.statistics_snapshot(initial.time, initial.accepted_state)
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert plan.constant_pressure_gradient.forcing_id == dynamics.problem.forcing_id
     assert plan.checkpoint_encoding.bindings == ()
     assert snapshot.operators_id == operators.prepared_id

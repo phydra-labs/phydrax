@@ -14,11 +14,11 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
-from s2fft.recursions.risbo_jax import compute_full as _wigner_small_d
 
 import phydrax.ein as ein
 
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
+from ..._spectral._spherical_kernels import risbo_wigner_d_full as _wigner_small_d
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ...linalg import (

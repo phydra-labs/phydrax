@@ -92,7 +92,7 @@ def test_sgd_regression_multioutput_masks_weights_sparse_determinism_jit_and_gra
     second = recipe.fit_batch(batch, key=jax.random.key(1))
     model = first.as_trainable()
     assert isinstance(model, SGDRegressorModel)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(model.coefficients, second.as_trainable().coefficients)
     assert model(features).shape == targets.shape
     assert jax.jit(model)(features).shape == targets.shape
@@ -192,7 +192,7 @@ def test_perceptron_key_determinism_sparse_hard_outputs_and_unrolled_gradients()
     )
     model = first.as_trainable()
     assert isinstance(model, PerceptronModel)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(model.coefficients, second.as_trainable().coefficients)
     assert model(features).shape == targets.shape
     assert model.predict(features).shape == targets.shape
@@ -313,9 +313,9 @@ def test_one_step_online_updates_match_weighted_equations() -> None:
         .fit_batch(MLBatch(features, jnp.array([3.0]), sample_weight=weight))
         .as_trainable()
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(regression.coefficients, jnp.array([1.2]))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(regression.intercept, 0.6)
 
     logistic = (
@@ -323,9 +323,9 @@ def test_one_step_online_updates_match_weighted_equations() -> None:
         .fit_batch(MLBatch(features, jnp.array([1]), sample_weight=weight))
         .as_trainable()
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(logistic.coefficients, jnp.array([0.2]))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(logistic.intercept, 0.1)
 
     perceptron = (
@@ -333,9 +333,9 @@ def test_one_step_online_updates_match_weighted_equations() -> None:
         .fit_batch(MLBatch(features, jnp.array([1]), sample_weight=weight))
         .as_trainable()
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(perceptron.coefficients, jnp.array([2.0]))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(perceptron.intercept, 1.0)
 
 
@@ -350,9 +350,9 @@ def test_online_updates_ignore_zero_weight_samples_exactly() -> None:
     second_regression = reg_recipe.fit_batch(
         MLBatch(features, changed_regression, sample_weight=weights)
     ).as_trainable()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(first_regression.coefficients, second_regression.coefficients)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(first_regression.intercept, second_regression.intercept)
 
     changed_classification = classification.at[2].set(1 - classification[2])
@@ -363,9 +363,9 @@ def test_online_updates_ignore_zero_weight_samples_exactly() -> None:
     second_classifier = classifier_recipe.fit_batch(
         MLBatch(features, changed_classification, sample_weight=weights)
     ).as_trainable()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(first_classifier.coefficients, second_classifier.coefficients)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(first_classifier.intercept, second_classifier.intercept)
 
 
@@ -374,9 +374,9 @@ def test_online_capacity_and_deterministic_no_shuffle_policy() -> None:
     deterministic = SGDRegressorRecipe(passes=2, shuffle=False, fit_intercept=False)
     first = deterministic.fit_batch(MLBatch(features, regression)).as_trainable()
     second = deterministic.fit_batch(MLBatch(features, regression)).as_trainable()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(first.coefficients, second.coefficients)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.all(first.intercept == 0.0)
     with pytest.raises(ValueError, match="passes must be positive"):
         SGDRegressorRecipe(passes=0)

@@ -29,10 +29,10 @@ import shutil
 import statistics
 import zipfile
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from secrets import token_hex
-from typing import Any
+from typing import Any, assert_never
 from xml.etree import ElementTree
 
 from tools._accelerator_process import read_json_evidence, run
@@ -220,22 +220,6 @@ def runtime_errors(record: Mapping[str, object], accelerator: Accelerator) -> li
                 errors.append(
                     "TPU scientific qualification requires highest matmul precision (six BF16 passes)"
                 )
-        case Accelerator.ONEAPI:
-            platform_name = record.get("platform")
-            client = str(record.get("client_platform", "")).lower()
-            if not (
-                platform_name == "oneapi"
-                or (
-                    platform_name == "gpu"
-                    and (
-                        client in {"oneapi", "sycl"}
-                        or str(runtime).lower().startswith(("oneapi", "sycl"))
-                    )
-                )
-            ):
-                errors.append(
-                    "Actual Intel oneAPI runtime is required, not CPU or another GPU"
-                )
         case Accelerator.ROCM10:
             if (
                 not accelerator.matches_rocm_runtime(
@@ -248,6 +232,8 @@ def runtime_errors(record: Mapping[str, object], accelerator: Accelerator) -> li
                 errors.append(
                     f"Actual ROCm identity and selected installation family {accelerator.rocm_major} are required"
                 )
+        case _:
+            assert_never(accelerator)
     if record.get("x64_enabled") is not True:
         errors.append("Exact wide integer addressing requires x64 enabled")
     if (
@@ -773,7 +759,27 @@ def _bundle_record_valid(provenance: dict[str, Any], diagnostics: dict[str, Any]
         return False
 
 
-def probe_record(path: Path, accelerator: Accelerator) -> dict[str, Any] | None:
+def _use_rocm_runtime_bundle(
+    accelerator: Accelerator,
+    find_links: Sequence[Path],
+    requested: bool,
+) -> bool:
+    if accelerator is not Accelerator.ROCM10:
+        return False
+    if requested:
+        return True
+    return any(
+        path.is_dir() and any(path.glob("phydrax_rocm_runtime-*.whl"))
+        for path in find_links
+    )
+
+
+def probe_record(
+    path: Path,
+    accelerator: Accelerator,
+    *,
+    require_rocm_bundle: bool = False,
+) -> dict[str, Any] | None:
     """Load complete size-bounded evidence and validate its producer data contract."""
     try:
         record = read_json_evidence(path)
@@ -806,11 +812,33 @@ def probe_record(path: Path, accelerator: Accelerator) -> dict[str, Any] | None:
     ):
         return None
     distributions = provenance["distributions"]
-    expected = accelerator.distributions
+    if not isinstance(distributions, dict):
+        return None
+    facts = diagnostics.get("facts")
     if (
-        not isinstance(distributions, dict)
-        or not {"phydrax", *expected} <= distributions.keys()
+        not isinstance(facts, dict)
+        or facts.get("device_probed") is not True
+        or not isinstance(diagnostics.get("issues"), list)
     ):
+        return None
+    has_bundle_distributions = any(
+        name in distributions for name in Accelerator.ROCM10.runtime_distributions
+    )
+    has_bundle_facts = (
+        provenance["rocm_bundle"] is not None
+        or facts.get("bundle_manifest") is not None
+        or facts.get("bundle_version") is not None
+        or bool(facts.get("bundle_architectures"))
+        or bool(facts.get("bundle_components"))
+        or facts.get("bundle_loaded") is True
+    )
+    validate_rocm_bundle = accelerator is Accelerator.ROCM10 and (
+        require_rocm_bundle or has_bundle_distributions or has_bundle_facts
+    )
+    expected = dict(accelerator.distributions)
+    if validate_rocm_bundle:
+        expected.update(accelerator.runtime_distributions)
+    if not {"phydrax", *expected} <= distributions.keys():
         return None
     if any(
         not isinstance(name, str) or not _distribution_record_valid(item)
@@ -836,13 +864,6 @@ def probe_record(path: Path, accelerator: Accelerator) -> dict[str, Any] | None:
         name.startswith("jax-rocm") and name not in expected for name in distributions
     ):
         return None
-    facts = diagnostics.get("facts")
-    if (
-        not isinstance(facts, dict)
-        or facts.get("device_probed") is not True
-        or not isinstance(diagnostics.get("issues"), list)
-    ):
-        return None
     if runtime_errors(runtime, accelerator):
         return None
     if accelerator is Accelerator.TPU and not _tpu_diagnostics_match(
@@ -855,9 +876,15 @@ def probe_record(path: Path, accelerator: Accelerator) -> dict[str, Any] | None:
     ):
         return None
     if accelerator is Accelerator.ROCM10:
-        if not _bundle_record_valid(provenance, diagnostics):
+        if validate_rocm_bundle:
+            if not _bundle_record_valid(provenance, diagnostics):
+                return None
+        elif facts.get("bundle_error") is not None or any(
+            isinstance(issue, dict) and issue.get("severity") == "error"
+            for issue in diagnostics["issues"]
+        ):
             return None
-    elif provenance["rocm_bundle"] is not None:
+    elif provenance["rocm_bundle"] is not None or has_bundle_distributions:
         return None
     return record
 
@@ -889,10 +916,14 @@ def _copy_harness(destination: Path) -> None:
 def qualify(args: argparse.Namespace) -> dict[str, Any]:
     accelerator = Accelerator(args.accelerator)
     wheel = args.phydrax_wheel.resolve()
+    use_rocm_bundle = _use_rocm_runtime_bundle(
+        accelerator, args.find_links, args.rocm_runtime_bundle
+    )
     report: dict[str, Any] = {
         "accelerator": accelerator.value,
         "wheel": str(wheel),
         "wheel_sha256": sha256(wheel),
+        "rocm_runtime_bundle": use_rocm_bundle,
         "stages": {},
         "static_architecture_coverage": [],
         "static_assets_are_hardware_qualification": False,
@@ -909,6 +940,8 @@ def qualify(args: argparse.Namespace) -> dict[str, Any]:
         errors.append("Qualification work directory must be outside the source checkout")
     if args.tpu_autodetect and accelerator is not Accelerator.TPU:
         errors.append("--tpu-autodetect requires the TPU selection")
+    if args.rocm_runtime_bundle and accelerator is not Accelerator.ROCM10:
+        errors.append("--rocm-runtime-bundle requires the ROCm 10 selection")
     device_ids = [0] if args.device_id is None else args.device_id
     if any(device < 0 for device in device_ids) or len(set(device_ids)) != len(
         device_ids
@@ -950,6 +983,11 @@ def qualify(args: argparse.Namespace) -> dict[str, Any]:
                 str(venv / "bin/python"),
                 f"phydrax[{accelerator}] @ {wheel.as_uri()}",
                 *(
+                    (f"phydrax-rocm-runtime=={accelerator.sdk_version}",)
+                    if use_rocm_bundle
+                    else ()
+                ),
+                *(
                     value
                     for path in args.find_links
                     for value in ("--find-links", str(path.resolve()))
@@ -973,7 +1011,15 @@ def qualify(args: argparse.Namespace) -> dict[str, Any]:
         if key in ROCM_ENVIRONMENT
     }
     report["devices"] = [
-        _qualify_device(args, accelerator, harness, venv, expected, device_id)
+        _qualify_device(
+            args,
+            accelerator,
+            harness,
+            venv,
+            expected,
+            device_id,
+            use_rocm_bundle=use_rocm_bundle,
+        )
         for device_id in device_ids
     ]
     for device_report in report["devices"]:
@@ -981,7 +1027,11 @@ def qualify(args: argparse.Namespace) -> dict[str, Any]:
             f"Device {device_report['selected_device_id']}: {error}"
             for error in device_report["errors"]
         )
-        if accelerator is Accelerator.ROCM10 and "installed" in device_report:
+        if (
+            accelerator is Accelerator.ROCM10
+            and use_rocm_bundle
+            and "installed" in device_report
+        ):
             report["static_architecture_coverage"] = ["gfx1250", "gfx942", "gfx950"]
     report["successful"] = not errors
     report["hardware_qualified"] = not errors
@@ -995,6 +1045,8 @@ def _qualify_device(
     venv: Path,
     expected: Path,
     device_id: int,
+    *,
+    use_rocm_bundle: bool = False,
 ) -> dict[str, Any]:
     report: dict[str, Any] = {
         "selected_device_id": device_id,
@@ -1007,6 +1059,8 @@ def _qualify_device(
     stages: dict[str, Any] = report["stages"]
     environment = clean_environment(venv, accelerator)
     environment["PHYDRAX_ACCELERATOR_DEVICE_ID"] = str(device_id)
+    if use_rocm_bundle:
+        environment["PHYDRAX_ROCM_REQUIRE_BUNDLE"] = "1"
     bootstrap = (
         "; phx.config.configure(phx.config.RuntimeConfig(bootstrap=phx.config.RuntimeBootstrap(autodetect=True)))"
         if args.tpu_autodetect
@@ -1036,7 +1090,7 @@ def _qualify_device(
         timeout=args.timeout,
     )
     probe = (
-        probe_record(probe_path, accelerator)
+        probe_record(probe_path, accelerator, require_rocm_bundle=use_rocm_bundle)
         if stages["installed-runtime"]["returncode"] == 0
         and not stages["installed-runtime"]["timed_out"]
         else None
@@ -1152,6 +1206,11 @@ def main() -> int:
         "--tpu-autodetect",
         action="store_true",
         help="Explicitly request existing JAX TPU launcher discovery in each child",
+    )
+    parser.add_argument(
+        "--rocm-runtime-bundle",
+        action="store_true",
+        help="Install and qualify the optional local phydrax-rocm-runtime wheelhouse bundle",
     )
     args = parser.parse_args()
     report = qualify(args)

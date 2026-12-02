@@ -248,11 +248,11 @@ def test_sparse_coarse_factor_and_smoother_refresh_share_symbolic_state() -> Non
         max_bytes=2_000_000,
     )
     action = builder.prepare(operator, materialization=materialization)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     original_transfer = action.hierarchy.levels[0].prolongation
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     original_smoother = action.hierarchy.levels[0].smoother
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     original_coarse = action.hierarchy.levels[-1].smoother
     assert isinstance(original_smoother, la.GaussSeidelPreconditioner)
     assert isinstance(original_coarse, la.SparseFactorizationPreconditioner)
@@ -267,15 +267,15 @@ def test_sparse_coarse_factor_and_smoother_refresh_share_symbolic_state() -> Non
         updated,
         materialization=materialization,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     refreshed_smoother = refreshed.hierarchy.levels[0].smoother
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     refreshed_coarse = refreshed.hierarchy.levels[-1].smoother
 
     assert isinstance(refreshed_smoother, la.GaussSeidelPreconditioner)
     assert isinstance(refreshed_coarse, la.SparseFactorizationPreconditioner)
     assert refreshed_smoother.forward_factor is not None
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert refreshed.hierarchy.levels[0].prolongation is original_transfer
     assert (
         refreshed_smoother.forward_factor.analysis
@@ -288,7 +288,7 @@ def test_sparse_coarse_factor_and_smoother_refresh_share_symbolic_state() -> Non
     )
     assert all(
         f"level-{index}:builder-action-refreshed"
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         in refreshed.hierarchy.diagnostics.reuse_decisions
         for index in range(2)
     )
@@ -302,13 +302,13 @@ def test_sparse_coarse_factor_and_smoother_refresh_share_symbolic_state() -> Non
         ),
         materialization=materialization,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     rebuilt_coarse = rebuilt.hierarchy.levels[-1].smoother
     assert isinstance(rebuilt_coarse, la.SparseFactorizationPreconditioner)
     assert rebuilt_coarse.factorization.plan is not original_coarse.factorization.plan
     assert any(
         "reuse-invalidated-pattern-change" in decision
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         for decision in rebuilt.hierarchy.diagnostics.reuse_decisions
     )
 
@@ -324,13 +324,13 @@ def test_sparse_coarse_factor_and_smoother_refresh_share_symbolic_state() -> Non
         materialization=materialization,
     )
     assert isinstance(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         reprepared.hierarchy.levels[0].smoother,
         la.DiagonalPreconditioner,
     )
     assert all(
         f"level-{index}:builder-action-prepared"
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         in reprepared.hierarchy.diagnostics.reuse_decisions
         for index in range(2)
     )
@@ -634,9 +634,9 @@ def test_lower_precision_single_solve_actions_keep_coordinate_residuals(
     assert bool(result.successful)
     assert result.value.dtype == jnp.float64
     assert jnp.linalg.norm(matrix @ result.value - rhs) < 1e-11
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert evidence.preconditioner_dtype == "float32"
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert evidence.residual_dtype == "float64"
     lowered_storage = la.plan(problem, lowered).candidates[-1]
     full_storage = la.plan(problem, policy(None)).candidates[-1]

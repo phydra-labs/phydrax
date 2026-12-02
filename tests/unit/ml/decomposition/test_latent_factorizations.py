@@ -58,13 +58,13 @@ def test_cca_weighted_masked_scores_inverse_complex_policy_and_gradients() -> No
     )
     model = result.as_trainable()
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.transform(x).shape == (8, 2)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.transform_targets(y).shape == (8, 2)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.inverse_transform(model.transform(x)).shape == x.shape
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.predict_targets(x).shape == y.shape
     assert jnp.all(result.diagnostics.singular_values >= 0.0)
     assert result.diagnostics.minimum_eigengap.shape == ()
@@ -72,9 +72,9 @@ def test_cca_weighted_masked_scores_inverse_complex_policy_and_gradients() -> No
     assert contract.level(DerivativeSurface.FIT_FEATURES) is GradientLevel.CONDITIONAL
     assert contract.level(DerivativeSurface.FIT_TARGETS) is GradientLevel.CONDITIONAL
     assert contract.level(DerivativeSurface.FIT_WEIGHTS) is GradientLevel.CONDITIONAL
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jax.jit(model.transform)(x).shape == (8, 2)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jax.vmap(model.transform)(x).shape == (8, 2)
 
     point_gradient = jax.grad(lambda value: jnp.sum(jnp.square(model(value))))(x[0])
@@ -85,7 +85,7 @@ def test_cca_weighted_masked_scores_inverse_complex_policy_and_gradients() -> No
             .fit_batch(MLBatch(features, targets, sample_weight=sample_weight))
             .as_trainable()
         )
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         return jnp.sum(jnp.square(fitted.transform(features[:2])))
 
     feature_gradient, target_gradient, weight_gradient = jax.grad(
@@ -99,7 +99,7 @@ def test_cca_weighted_masked_scores_inverse_complex_policy_and_gradients() -> No
     complex_result = CCA(1, regularization=1e-3).fit_batch(
         MLBatch(x.astype(jnp.complex64) * (1.0 + 0.2j), y.astype(jnp.complex64))
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.iscomplexobj(complex_result.as_trainable().x_rotations)
 
 
@@ -109,15 +109,15 @@ def test_pls_prediction_inverse_jit_and_declared_fit_gradients() -> None:
     result = PLS(2).fit_batch(MLBatch(x, y, sample_weight=weights))
     model = result.as_trainable()
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.transform(x).shape == (8, 2)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.inverse_transform(model.transform(x)).shape == x.shape
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.predict(x).shape == y.shape
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jax.jit(model.predict)(x).shape == y.shape
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.all(jnp.isfinite(model.predict(x)))
     complex_pls = PLS(1).fit_batch(
         MLBatch(
@@ -125,7 +125,7 @@ def test_pls_prediction_inverse_jit_and_declared_fit_gradients() -> None:
             y.astype(jnp.complex64) * (1.0 - 0.2j),
         )
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.iscomplexobj(complex_pls.as_trainable().x_weights)
 
     def loss(features: Any, targets: Any, sample_weight: Any) -> Any:
@@ -134,17 +134,17 @@ def test_pls_prediction_inverse_jit_and_declared_fit_gradients() -> None:
             .fit_batch(MLBatch(features, targets, sample_weight=sample_weight))
             .as_trainable()
         )
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         return jnp.sum(jnp.square(fitted.predict(features[:2])))
 
     gradients = jax.grad(loss, argnums=(0, 1, 2))(x, y, weights)
     assert all(jnp.all(jnp.isfinite(value)) for value in gradients)
     parameter_gradient = jax.grad(
         lambda decoder: jnp.sum(
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             PLS(2).fit_batch(MLBatch(x, y)).as_trainable().transform(x[:2]) @ decoder
         )
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
     )(model.y_loadings)
     assert jnp.all(jnp.isfinite(parameter_gradient))
 
@@ -157,19 +157,19 @@ def test_factor_analysis_affine_inverse_case_axes_and_unrolled_fit_gradients() -
     ).fit_batch(MLBatch(cases, sample_weight=jnp.linspace(1.0, 2.0, x.shape[0])))
     model = result.as_trainable()
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     scores = model.transform(cases)
     assert scores.shape == (2, 8, 2)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.inverse_transform(scores).shape == cases.shape
     assert result.diagnostics.iterations.shape == (2,)
     assert result.diagnostics.converged.shape == (2,)
     assert result.diagnostics.weighted_orthogonality_error.shape == (2,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jax.jit(model.transform)(cases).shape == scores.shape
 
     prediction_gradient = jax.grad(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         lambda value: jnp.sum(jnp.square(model.transform(value)))
     )(cases)
 
@@ -179,7 +179,7 @@ def test_factor_analysis_affine_inverse_case_axes_and_unrolled_fit_gradients() -
             .fit_batch(MLBatch(features, sample_weight=sample_weight))
             .as_trainable()
         )
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         return jnp.sum(jnp.square(fitted.transform(features[:2])))
 
     feature_gradient, weight_gradient = jax.grad(fit_loss, argnums=(0, 1))(
@@ -191,7 +191,7 @@ def test_factor_analysis_affine_inverse_case_axes_and_unrolled_fit_gradients() -
     complex_factor = FactorAnalysis(1, max_iterations=3, tolerance=1e3).fit_batch(
         MLBatch(x.astype(jnp.complex64) * (1.0 + 0.2j))
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.iscomplexobj(complex_factor.as_trainable().loadings)
 
 
@@ -213,15 +213,15 @@ def test_ica_requires_key_rejects_complex_reports_nonconvergence_and_differentia
         MLBatch(nonlinear), key=jax.random.key(1)
     )
     model = result.as_trainable()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.transform(nonlinear).shape == (8, 2)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.inverse_transform(model.transform(nonlinear)).shape == nonlinear.shape
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jax.jit(model.transform)(nonlinear).shape == (8, 2)
 
     prediction_gradient = jax.grad(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         lambda point: jnp.sum(jnp.square(model.transform(point)))
     )(nonlinear[0])
 
@@ -233,7 +233,7 @@ def test_ica_requires_key_rejects_complex_reports_nonconvergence_and_differentia
             )
             .as_trainable()
         )
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         return jnp.sum(jnp.square(fitted.transform(features[:2])))
 
     feature_gradient, weight_gradient = jax.grad(fit_loss, argnums=(0, 1))(
@@ -301,17 +301,17 @@ def test_nmf_key_mask_nonconvergence_inverse_jit_and_unrolled_gradients() -> Non
         key=jax.random.key(1),
     )
     model = result.as_trainable()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     scores = model.transform(values)
     assert scores.shape == (6, 2)
     assert jnp.all(scores >= 0.0)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.inverse_transform(scores).shape == values.shape
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jax.jit(model.transform)(values).shape == scores.shape
     assert result.diagnostics.mask_provenance == "zero-extension"
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     prediction_gradient = jax.grad(lambda point: jnp.sum(model.transform(point)))(
         values[0]
     )
@@ -324,7 +324,7 @@ def test_nmf_key_mask_nonconvergence_inverse_jit_and_unrolled_gradients() -> Non
             )
             .as_trainable()
         )
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         return jnp.sum(fitted.transform(features[:2]))
 
     feature_gradient, weight_gradient = jax.grad(fit_loss, argnums=(0, 1))(
@@ -343,12 +343,12 @@ def test_sparse_coding_and_dictionary_learning_masks_complex_keys_and_gradients(
         dictionary, regularization=1e-3, transform_iterations=12
     ).fit_batch(MLBatch(values, feature_mask=mask))
     sparse_model = sparse.as_trainable()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     scores = sparse_model.transform(values)
     assert scores.shape == (6, 2)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert sparse_model.inverse_transform(scores).shape == values.shape
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jax.jit(sparse_model.transform)(values).shape == scores.shape
     assert "active_set" in sparse.derivative_contract.nondifferentiable_outputs
 
@@ -357,7 +357,7 @@ def test_sparse_coding_and_dictionary_learning_masks_complex_keys_and_gradients(
     complex_sparse = SparseCoding(complex_dictionary, transform_iterations=4).fit_batch(
         MLBatch(complex_values)
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.iscomplexobj(complex_sparse.as_trainable().dictionary)
 
     with pytest.raises(ValueError, match="explicit JAX key"):
@@ -377,10 +377,10 @@ def test_sparse_coding_and_dictionary_learning_masks_complex_keys_and_gradients(
         key=jax.random.key(1),
     )
     learned_model = learned.as_trainable()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert learned_model.transform(values).shape == (6, 2)
     assert jnp.allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         jnp.linalg.norm(learned_model.dictionary, axis=-1),
         1.0,
         atol=1e-5,
@@ -392,11 +392,11 @@ def test_sparse_coding_and_dictionary_learning_masks_complex_keys_and_gradients(
         transform_iterations=2,
         tolerance=1e6,
     ).fit_batch(MLBatch(complex_values), key=jax.random.key(5))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.iscomplexobj(complex_learned.as_trainable().dictionary)
 
     sparse_input_gradient = jax.grad(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         lambda point: jnp.real(jnp.sum(sparse_model.transform(point)))
     )(values[0])
 
@@ -406,7 +406,7 @@ def test_sparse_coding_and_dictionary_learning_masks_complex_keys_and_gradients(
             .fit_batch(MLBatch(features))
             .as_trainable()
         )
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         return jnp.real(jnp.sum(fitted.transform(features[:2])))
 
     def dictionary_fit_loss(features: Any, sample_weight: Any) -> Any:
@@ -423,7 +423,7 @@ def test_sparse_coding_and_dictionary_learning_masks_complex_keys_and_gradients(
             )
             .as_trainable()
         )
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         return jnp.real(jnp.sum(fitted.transform(features[:2])))
 
     sparse_fit_gradient = jax.grad(sparse_fit_loss)(values)

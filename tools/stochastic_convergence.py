@@ -9,10 +9,10 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 from jax import Array
-from jaxtyping import Key
 
 import phydrax as phx
 import phydrax.ein as ein
+from phydrax.typing import PRNGKey
 
 
 @dataclass(frozen=True)
@@ -73,7 +73,7 @@ def _modal_coefficients(states: Array, modes: Array, weights: Array, /) -> Array
 
 
 def run_stochastic_heat_convergence_benchmark(
-    key: Key[Array, ""],
+    key: PRNGKey,
     /,
     *,
     temporal_paths: int = 256,
@@ -356,7 +356,7 @@ class StochasticAdvectionDiffusionBenchmarkResult:
 
 
 def run_stochastic_advection_diffusion_benchmark(
-    key: Key[Array, ""],
+    key: PRNGKey,
     /,
     *,
     num_samples: int = 32768,
@@ -458,7 +458,7 @@ def _brownian_terminal_values(
 
 
 def run_multiplicative_reaction_diffusion_benchmark(
-    key: Key[Array, ""],
+    key: PRNGKey,
     /,
     *,
     num_paths: int = 1024,
@@ -661,7 +661,7 @@ class MultilevelMonteCarloBenchmarkResult:
 
 
 def run_multilevel_monte_carlo_benchmark(
-    key: Key[Array, ""],
+    key: PRNGKey,
     /,
     *,
     target_rmse: float = 0.04,
@@ -780,7 +780,7 @@ class RoughLogODEConvergenceBenchmarkResult:
 
 
 def run_rough_logode_convergence_benchmark(
-    key: Key[Array, ""],
+    key: PRNGKey,
     /,
     *,
     fine_steps: int = 32,

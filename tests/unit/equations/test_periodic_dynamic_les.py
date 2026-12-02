@@ -341,7 +341,7 @@ def test_periodic_compiler_consumes_dynamic_les_rate_and_evidence() -> None:
     assert stage.algebraic_les is None
     assert stage.dynamic_les is not None
     assert stage.dynamic_les.continuation_state is None
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert dynamics.dynamic_les.prepared_id == stage.dynamic_les.prepared_id
     np.testing.assert_allclose(
         stage.rates.sgs_rate,
@@ -355,7 +355,7 @@ def test_periodic_compiler_consumes_dynamic_les_rate_and_evidence() -> None:
     )
     assert bool(diagnostics.dynamic_les_available)
     assert not bool(diagnostics.algebraic_les_available)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert diagnostics.dynamic_les_id == dynamics.dynamic_les.prepared_id
     assert bool(diagnostics.dynamic_evidence_finite)
     assert diagnostics.dynamic_regularization_activity_count > 0
@@ -382,16 +382,16 @@ def test_periodic_compiler_lagrangian_state_is_explicit_and_rejection_preserves_
         dynamic_test_discretization=test,
     )
     velocity = _state(resolved)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     continuation = dynamics.dynamic_les.initial_state(velocity)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     accepted = dynamics.stage(
         0.0,
         velocity,
         continuation_state=continuation,
         accepted_update_mask=True,
     ).dynamic_les.continuation_state
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     rejected = dynamics.stage(
         0.0,
         1.1 * velocity,
@@ -400,22 +400,22 @@ def test_periodic_compiler_lagrangian_state_is_explicit_and_rejection_preserves_
     ).dynamic_les.continuation_state
 
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         rejected.averaged_numerator,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         accepted.averaged_numerator,
     )
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         rejected.averaged_denominator,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         accepted.averaged_denominator,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_array_equal(rejected.initialized_mask, accepted.initialized_mask)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert int(rejected.accepted_updates) == int(accepted.accepted_updates)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert int(rejected.rejected_updates) > int(accepted.rejected_updates)
     with pytest.raises(TypeError, match="explicit initialized continuation"):
         dynamics.stage(0.0, velocity)

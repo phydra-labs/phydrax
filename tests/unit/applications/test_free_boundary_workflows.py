@@ -9,7 +9,6 @@ import equinox as eqx
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 import pytest
 
 import phydrax as phx
@@ -60,7 +59,7 @@ def test_stefan_fit_optimizes_a_trainable_representation_end_to_end() -> None:
         model,
         loss,
         steps=8,
-        optimizer=optax.adam(0.05),
+        optimizer=phx.optim.adam(0.05),
         jit=True,
     )
 
@@ -104,7 +103,7 @@ def test_stefan_fit_refuses_a_nonfinite_update_instead_of_committing_it() -> Non
 
     with pytest.raises(TrainingRejectionBudgetError, match="nonfinite"):
         phx.applications.free_boundary.fit_stefan_pinn(
-            model, loss, steps=2, optimizer=optax.sgd(0.1)
+            model, loss, steps=2, optimizer=phx.optim.sgd(0.1)
         )
 
 

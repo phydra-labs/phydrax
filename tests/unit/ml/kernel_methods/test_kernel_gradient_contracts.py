@@ -382,7 +382,7 @@ def test_generic_gp_classifier_fit_gradients_status_and_complex_contract() -> No
     gradients = jax.grad(fit_loss, argnums=(0, 1, 2, 3, 4, 5))(
         features,
         weights,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         base.state.kernel.length_scale,
         base.state.noise_scale,
         base.state.jitter,
@@ -443,5 +443,5 @@ def test_case_batched_nystrom_rejects_one_global_out_of_sample_kernel() -> None:
     )
 
     with pytest.raises(ValueError, match="does not define one global kernel"):
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         model.as_kernel()

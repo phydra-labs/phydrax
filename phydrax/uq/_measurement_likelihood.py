@@ -15,9 +15,9 @@ import jax.scipy as jsp
 from jax import Array
 from jax.flatten_util import ravel_pytree
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
 import phydrax.axes as cx
+from phydrax.typing import PyTree
 
 from ..typing import parse
 from ._posterior_terms import AbstractPosteriorTerm

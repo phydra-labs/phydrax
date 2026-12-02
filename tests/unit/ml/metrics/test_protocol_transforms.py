@@ -193,7 +193,7 @@ def test_all_public_edge_statuses_are_jax_integer_scalars() -> None:
 
 def test_abstract_scorer_protocol_is_abstract_and_call_delegates_to_score() -> None:
     with pytest.raises(TypeError, match="abstract"):
-        # ty: ignore[call-non-callable, missing-argument]
+        # ty: ignore[abstract-class-instantiation, missing-argument]
         metrics.AbstractScorer()
 
     scorer = metrics.FunctionScorer(

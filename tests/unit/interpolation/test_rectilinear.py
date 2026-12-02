@@ -126,7 +126,7 @@ def test_four_dimensional_rectilinear_map_is_affine_exact_and_resource_bounded()
     )
 
     assert jnp.allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         apply_gather_stencil(values.reshape((-1,)), stencil).values,
         jnp.asarray((3.0,)),
     )

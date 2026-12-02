@@ -184,13 +184,13 @@ def _record(
         "steady_ms": steady_ms,
         "cold_nearby_ms": cold_nearby_ms,
         "warm_nearby_ms": warm_nearby_ms,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "iterations": int(diagnostics.optimization.iterations),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "cold_nearby_iterations": int(cold_nearby.diagnostics.optimization.iterations),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "warm_nearby_iterations": int(warm_nearby.diagnostics.optimization.iterations),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "linear_iterations": int(diagnostics.optimization.linear_iterations),
         "status": int(result.status),
         "optimizer_status": int(diagnostics.optimizer_status),

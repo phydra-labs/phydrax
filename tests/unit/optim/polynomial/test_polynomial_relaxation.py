@@ -292,9 +292,9 @@ def test_equalities_and_inequalities_are_compiled_and_replayed_in_original_domai
     )
 
     assert prepared.plan.estimate.zero_rows == 4
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(result.candidate.equality_values, [0.0], atol=1e-7)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(result.candidate.inequality_values, [1.0], atol=1e-7)
     np.testing.assert_allclose(result.lower_bound, 1.0, atol=1e-7)
     np.testing.assert_allclose(result.upper_bound, 1.0, atol=1e-7)

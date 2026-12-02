@@ -42,7 +42,7 @@ def _solve(
     prepared: bd.PreparedBubbleCloud, /
 ) -> tuple[bd.BubbleCloudResult, dict[str, float]]:
     started = time.perf_counter()
-    lowered = bd.solve_bubble_cloud.lower(prepared)  # ty: ignore[unresolved-attribute]
+    lowered = bd.solve_bubble_cloud.lower(prepared)  # ty: ignore[missing-attribute]
     lowering = time.perf_counter() - started
     started = time.perf_counter()
     executable = lowered.compile()
@@ -67,7 +67,7 @@ def _evaluate_rates(
     prepared: bd.PreparedBubbleCloud, /
 ) -> tuple[bd.BubbleCloudRates, dict[str, float]]:
     started = time.perf_counter()
-    lowered = _rates.lower(prepared)  # ty: ignore[unresolved-attribute]
+    lowered = _rates.lower(prepared)  # ty: ignore[missing-attribute]
     lowering = time.perf_counter() - started
     started = time.perf_counter()
     executable = lowered.compile()

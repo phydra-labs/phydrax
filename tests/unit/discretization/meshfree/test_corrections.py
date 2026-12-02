@@ -22,7 +22,6 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optax
 import pytest
 from jax import Array
 from scipy.optimize import Bounds, LinearConstraint, linprog, minimize
@@ -47,7 +46,7 @@ from phydrax.discretization.meshfree import (
 )
 from phydrax.linalg import MaterializationPolicy
 from phydrax.linalg.svd import DenseSVD, SVDSolvePolicy
-from phydrax.optim import ConicSensitivityStatus
+from phydrax.optim import ConicSensitivityStatus, lbfgs, sgd
 from phydrax.solver import SolverObjective
 from phydrax.sparse import EdgeRelation
 
@@ -579,9 +578,7 @@ def test_native_training_step_decreases_the_loss_and_keeps_moments_exact(
     initial = jnp.zeros((2,), dtype=jnp.float64)
     before = float(training_loss(training, target, initial))
     assert np.isfinite(before) and before > 0.0
-    result, coefficients = train(
-        training, target, initial, optimizer=optax.lbfgs(), steps=1
-    )
+    result, coefficients = train(training, target, initial, optimizer=lbfgs(), steps=1)
     assert result.accepted_updates == 1
     after = float(training_loss(training, target, coefficients))
     assert after < before
@@ -609,7 +606,7 @@ def test_failed_projection_and_primal_attempt_is_rejected_not_stepped(
         training,
         target,
         failing,
-        optimizer=optax.sgd(1e-3),
+        optimizer=sgd(1e-3),
         steps=1,
         rejection_budget=1,
     )

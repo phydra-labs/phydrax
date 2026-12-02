@@ -131,7 +131,7 @@ class LatentContractionModel(
 
     _factor_sizes: tuple[int, ...]
     _total_in_size: int
-    _input_binding: ModelBinding  # ty: ignore[invalid-attribute-override]
+    _input_binding: ModelBinding  # ty: ignore[incompatible-attribute-override]
     _scan_enabled_aligned: bool
     _scan_static_aligned: object | None
     _scan_factor_size_uniform: bool

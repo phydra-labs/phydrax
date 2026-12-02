@@ -14,6 +14,7 @@ from jax import Array
 from jax.typing import ArrayLike
 
 from .._probability import AbstractProbabilityLaw
+from ..domain._measure import MeasureKind
 
 
 if TYPE_CHECKING:
@@ -32,7 +33,7 @@ class AbstractDistribution(AbstractProbabilityLaw):
         return ()
 
     @property
-    def density_measure_kind(self) -> Literal["lebesgue"]:
+    def density_measure_kind(self) -> MeasureKind:
         return "lebesgue"
 
     @abstractmethod

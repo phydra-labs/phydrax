@@ -362,7 +362,7 @@ def test_form_residual_and_auxiliary_use_same_nonsymmetric_gradient() -> None:
     weights = jnp.full((1, quadrature_count), 1.0 / quadrature_count)
     test_gradients = jnp.zeros((1, quadrature_count, 1, 3))
     test_gradients = test_gradients.at[..., 1].set(1.0)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     local_residual = form.actions[0].kernel(
         (jnp.zeros((1, quadrature_count, 3)),),
         gradients,
@@ -389,7 +389,7 @@ def test_form_residual_and_auxiliary_use_same_nonsymmetric_gradient() -> None:
     displacement = (
         discretization.dof_maps[0].dof_coordinates @ (deformation - jnp.eye(3)).T
     )
-    # ty: ignore[call-non-callable]
+    # ty: ignore[not-callable]
     auxiliary = form.auxiliary_evaluator(displacement, None)
     trial = auxiliary.trial_state.state(route.site_ids[0]).trial
     np.testing.assert_allclose(
@@ -424,7 +424,7 @@ def test_constrained_cpfem_auxiliary_uses_expanded_equilibrium_field() -> None:
     assert bool(auxiliary.valid)
     route.validate(auxiliary.trial_state)
     for site, shape in zip(route.site_ids, route.state_shapes, strict=True):
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         assert auxiliary.trial_state.state(site).trial.shape == shape
 
 
@@ -452,7 +452,7 @@ def test_route_supports_exact_texture_fields_with_two_orientations() -> None:
     form = cpfem.cpfem_equilibrium_form(discretization, "u", route, transaction, 0.1)
     displacement_gradient = _simple_shear(0.35) - jnp.eye(3)
     displacement = discretization.dof_maps[0].dof_coordinates @ displacement_gradient.T
-    # ty: ignore[call-non-callable]
+    # ty: ignore[not-callable]
     auxiliary = form.auxiliary_evaluator(displacement, None)
     trial = auxiliary.trial_state.state(route.site_ids[0]).trial
     assert bool(auxiliary.valid)
@@ -540,7 +540,7 @@ def test_global_rejection_requests_cutback_and_rolls_back_every_route() -> None:
     deformation = _simple_shear(0.4)
     displacement_gradient = deformation - jnp.eye(3)
     displacement = discretization.dof_maps[0].dof_coordinates @ displacement_gradient.T
-    # ty: ignore[call-non-callable]
+    # ty: ignore[not-callable]
     auxiliary = form.auxiliary_evaluator(displacement, None)
 
     assert bool(auxiliary.successful)

@@ -34,16 +34,12 @@ def _metadata() -> Message:
     message["Provides-Extra"] = "cuda13"
     for requirement in (
         "jax>=0.12.0,<0.13",
-        'jax==0.12.0; extra == "oneapi"',
         'jax==0.12.0; extra == "rocm10"',
-        'jaxlib==0.11.2; extra == "oneapi"',
-        'jax-oneapi-plugin[with-oneapi]==0.11.2; extra == "oneapi"',
         'jax[tpu]==0.12.0; extra == "tpu"',
         'jax[cuda13]==0.12.0; extra == "cuda13"',
         'jaxlib==0.12.0; extra == "cuda13"',
         'jaxlib==0.12.0; extra == "rocm10"',
         'jax-rocm10-plugin==0.12.0; extra == "rocm10"',
-        'phydrax-rocm-runtime==10.1.0; extra == "rocm10"',
     ):
         message["Requires-Dist"] = requirement
     return message
@@ -237,12 +233,10 @@ def test_platform_marked_empty_extra_is_refused(accelerator: Accelerator) -> Non
     assert any("empty extra" in error for error in metadata_errors(message))
 
 
-def test_mixed_frontend_oneapi_stack_does_not_hide_jaxlib_conflict() -> None:
+def test_parked_oneapi_extra_is_refused_in_published_metadata() -> None:
     message = _metadata()
-    message["Requires-Dist"] = "jaxlib==0.12.0"
-    assert any(
-        "jaxlib" in error and "excludes" in error for error in metadata_errors(message)
-    )
+    message["Provides-Extra"] = "oneapi"
+    assert any("Parked oneapi extra" in error for error in metadata_errors(message))
 
 
 @pytest.mark.parametrize("accelerator", tuple(Accelerator))
@@ -314,22 +308,14 @@ def test_resolver_matrix_is_complete_and_unsupported_hosts_refuse() -> None:
     assert any(case.name == "tpu-old-glibc" and not case.expected for case in cases)
     assert not any(case.conflict == "metal" for case in cases)
     constraint = next(
-        case for case in cases if case.name == "oneapi-conflicts-jaxlib-0.12.0"
+        case for case in cases if case.name == "rocm10-conflicts-jaxlib-0.11.2"
     )
-    assert constraint.constraint == "jaxlib==0.12.0" and not constraint.expected
+    assert constraint.constraint == "jaxlib==0.11.2" and not constraint.expected
 
 
 @pytest.mark.parametrize(
     "name,provider,version,tag",
     (
-        (
-            "oneapi-arm",
-            "jax-oneapi-plugin[with-oneapi]",
-            "0.11.2",
-            "manylinux_2_31_aarch64",
-        ),
-        ("oneapi-mac", "jax-oneapi-plugin[with-oneapi]", "0.11.2", "macosx_13_0_arm64"),
-        ("oneapi-windows", "jax-oneapi-plugin[with-oneapi]", "0.11.2", "win_amd64"),
         ("tpu-arm", "libtpu", "0.0.50", "manylinux_2_31_aarch64"),
         ("tpu-mac", "libtpu", "0.0.50", "macosx_13_0_arm64"),
         ("tpu-windows", "libtpu", "0.0.50", "win_amd64"),
@@ -494,19 +480,19 @@ def test_operational_failure_never_counts_even_with_provider_refusal_text(
 
 
 def test_unrelated_unsatisfiable_or_unpublished_metal_is_not_accelerator_proof() -> None:
-    oneapi = next(case for case in resolution_matrix() if case.name == "oneapi-arm")
-    unrelated = "No solution found: Because unrelated-package requires impossible-version, your requirements are unsatisfiable. You also requested jax-oneapi-plugin[with-oneapi]==0.11.2."
+    rocm = next(case for case in resolution_matrix() if case.name == "rocm10-arm")
+    unrelated = "No solution found: Because unrelated-package requires impossible-version, your requirements are unsatisfiable. You also requested jax-rocm10-plugin==0.12.0."
     assert refusal_errors(
-        oneapi,
+        rocm,
         unrelated,
         metadata=_metadata(),
-        baseline=Accelerator.ONEAPI.distributions,
+        baseline=Accelerator.ROCM10.distributions,
     )
     old_metal = ResolutionCase(
-        "oneapi-conflicts-metal",
+        "rocm10-conflicts-metal",
         "x86_64-manylinux_2_31",
         "3.13",
-        Accelerator.ONEAPI,
+        Accelerator.ROCM10,
         False,
         "metal",
     )
@@ -531,7 +517,6 @@ def test_rocm_selector_separates_install_and_runtime(accelerator: Accelerator) -
         "jaxlib": "0.12.0",
         f"jax-{accelerator}-plugin": "0.12.0",
         f"jax-{accelerator}-pjrt": "0.12.0",
-        **accelerator.runtime_distributions,
     }
     assert accelerator.requirement == f"jax-{accelerator}-plugin==0.12.0"
     cases = [
@@ -539,7 +524,7 @@ def test_rocm_selector_separates_install_and_runtime(accelerator: Accelerator) -
         for case in resolution_matrix()
         if case.extra is accelerator and case.constraint is not None
     ]
-    assert len(cases) == 5
+    assert len(cases) == 4
 
 
 @pytest.mark.parametrize("major", (10,))
@@ -576,14 +561,10 @@ def test_rocm_does_not_request_upstream_amd_index_extra(major: int) -> None:
     "component",
     ("runtime", "core", "libraries", "device-gfx1250", "device-gfx942", "device-gfx950"),
 )
-def test_rocm_resolution_requires_complete_matching_bundle(
+def test_rocm_published_resolution_rejects_unpublished_bundle_components(
     accelerator: Accelerator, component: str
 ) -> None:
-    installed = accelerator.distributions
-    name = f"phydrax-rocm-{component}"
-    del installed[name]
-    assert resolution_errors(installed, accelerator)
-    installed[name] = "99.0.0"
+    installed = {**accelerator.distributions, f"phydrax-rocm-{component}": "10.1.0"}
     assert resolution_errors(installed, accelerator)
 
 
@@ -593,20 +574,11 @@ def test_resolver_refuses_unsupported_runtime_family() -> None:
 
 
 @pytest.mark.parametrize("major", (10,))
-def test_rocm_metadata_requires_explicit_owned_runtime_pin(major: int) -> None:
+def test_rocm_metadata_refuses_unpublished_runtime_bundle_requirement(major: int) -> None:
     message = _metadata()
-    requirements = message.get_all("Requires-Dist", [])
-    del message["Requires-Dist"]
-    for requirement in requirements:
-        if (
-            requirement.startswith("phydrax-rocm-runtime")
-            and f'"rocm{major}"' in requirement
-        ):
-            continue
-        message["Requires-Dist"] = requirement
+    message["Requires-Dist"] = f'phydrax-rocm-runtime==10.1.0; extra == "rocm{major}"'
     assert any(
-        "missing explicit phydrax-rocm-runtime" in error
-        for error in metadata_errors(message)
+        "unpublished phydrax-rocm-*" in error for error in metadata_errors(message)
     )
 
 

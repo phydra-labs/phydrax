@@ -433,9 +433,9 @@ def test_traced_equal_independent_materials_keep_independent_gradients() -> None
         )
         prepared = fm.prepare_fourier_modal_maxwell(problem)
         return jnp.imag(
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             prepared.elements[0].operator.matrix[2, 1]
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             + prepared.elements[1].operator.matrix[2, 1]
         )
 
@@ -478,7 +478,7 @@ def test_unequal_traced_values_cannot_reuse_one_material_slot() -> None:
             fm.HomogeneousMaxwellPort(vacuum, port_id="right"),
         )
         prepared = fm.prepare_fourier_modal_maxwell(problem)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         return prepared.elements[1].operator.matrix[2, 1]
 
     with pytest.raises(

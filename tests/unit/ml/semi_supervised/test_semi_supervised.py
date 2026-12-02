@@ -3,7 +3,7 @@
 #
 
 
-from typing import Any
+from typing import Any, Literal
 
 import equinox as eqx
 import jax
@@ -115,7 +115,7 @@ class _PriorRecipe(AbstractRecipe):
 
 class _ScoreModel(AbstractArrayModel):
     in_size: int = eqx.field(static=True)
-    out_size: str = eqx.field(static=True)
+    out_size: Literal["scalar"] = eqx.field(static=True)
 
     def __init__(self, in_size: Any) -> None:
         self.in_size = int(in_size)
@@ -135,7 +135,7 @@ class _ScoreRecipe(AbstractRecipe):
 class _ConstantModel(AbstractArrayModel):
     value: jax.Array
     in_size: int = eqx.field(static=True)
-    out_size: str = eqx.field(static=True)
+    out_size: Literal["scalar"] = eqx.field(static=True)
 
     def __init__(self, value: Any, in_size: Any) -> None:
         self.value = jnp.asarray(value)

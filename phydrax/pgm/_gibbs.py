@@ -613,13 +613,13 @@ def _mixing_diagnostics(
 ) -> GibbsDiagnostics:
     chains, draws = samples.shape[0], samples.shape[1]
     if chains >= 2 and draws >= 4:
-        from blackjax import diagnostics
+        from ..uq._chain_diagnostics import ess_bulk, ess_tail, rhat as split_rhat
 
-        variance = jnp.var(samples.astype("float64"), axis=(0, 1))
+        variance = jnp.var(samples.astype(jnp.float64), axis=(0, 1))
         total = jnp.asarray(chains * draws, dtype=jnp.float64)
-        rhat = diagnostics.rhat(samples, chain_axis=0, sample_axis=1)
-        bulk = diagnostics.ess_bulk(samples, chain_axis=0, sample_axis=1)
-        tail = diagnostics.ess_tail(samples, chain_axis=0, sample_axis=1)
+        rhat = split_rhat(samples, chain_axis=0, sample_axis=1)
+        bulk = ess_bulk(samples, chain_axis=0, sample_axis=1)
+        tail = ess_tail(samples, chain_axis=0, sample_axis=1)
         rhat = jnp.where(variance == 0, 1.0, rhat)
         bulk = jnp.where(variance == 0, total, bulk)
         tail = jnp.where(variance == 0, total, tail)

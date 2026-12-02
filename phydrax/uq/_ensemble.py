@@ -15,6 +15,7 @@ import jax.random as jr
 from jax import Array
 
 import phydrax.axes as cx
+from phydrax._model._array import ModelInputSize
 
 from .._frozendict import frozendict
 from .._model import FrozenModel
@@ -378,7 +379,7 @@ class RandomizedPriorModel(_AbstractBaseModel):
     learned: _AbstractBaseModel
     prior: FrozenModel
     beta: float
-    in_size: int | tuple[int, ...] | Literal["scalar"]
+    in_size: ModelInputSize
     out_size: int | tuple[int, ...] | Literal["scalar"]
 
     def __init__(

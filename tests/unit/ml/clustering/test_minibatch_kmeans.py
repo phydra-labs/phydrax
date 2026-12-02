@@ -30,8 +30,8 @@ def test_full_batch_matches_two_lloyd_iterations() -> None:
         2, max_iterations=2, initialization="first", empty_policy="retain"
     ).fit_batch(batch)
     np.testing.assert_allclose(
-        mini.as_trainable().centers,  # ty: ignore[unresolved-attribute]
-        full.as_trainable().centers,  # ty: ignore[unresolved-attribute]
+        mini.as_trainable().centers,  # ty: ignore[missing-attribute]
+        full.as_trainable().centers,  # ty: ignore[missing-attribute]
         atol=1e-12,
     )
 
@@ -46,7 +46,7 @@ def test_closing_quantizer_identities(complex_data: bool) -> None:
     d = result.diagnostics
     w = batch.effective_weight("statistical")
     p = d.cluster_mass / jnp.sum(d.cluster_mass)
-    centers = result.as_trainable().centers  # ty: ignore[unresolved-attribute]
+    centers = result.as_trainable().centers  # ty: ignore[missing-attribute]
     np.testing.assert_allclose(
         jnp.sum(p[:, None] * centers, axis=0),
         jnp.sum(w[:, None] * x, axis=0) / jnp.sum(w),
@@ -64,7 +64,7 @@ def test_one_cluster_is_weighted_mean() -> None:
     weights = jnp.arange(1, 7, dtype=jnp.float64)
     result = MiniBatchKMeans(1).fit_batch(MLBatch(_X, sample_weight=weights), key=_KEY)
     np.testing.assert_allclose(
-        result.as_trainable().centers[0],  # ty: ignore[unresolved-attribute]
+        result.as_trainable().centers[0],  # ty: ignore[missing-attribute]
         jnp.sum(_X * weights[:, None], axis=0) / jnp.sum(weights),
     )
 
@@ -74,7 +74,7 @@ def test_power_of_two_scaling() -> None:
     w = jnp.arange(1, 7, dtype=jnp.float64)
     a = recipe.fit_batch(MLBatch(_X, sample_weight=w), key=_KEY)
     b = recipe.fit_batch(MLBatch(_X * 8, sample_weight=w * 4), key=_KEY)
-    np.testing.assert_array_equal(b.as_trainable().centers, a.as_trainable().centers * 8)  # ty: ignore[unresolved-attribute]
+    np.testing.assert_array_equal(b.as_trainable().centers, a.as_trainable().centers * 8)  # ty: ignore[missing-attribute]
     np.testing.assert_array_equal(b.model(_X * 8), a.model(_X))
 
 
@@ -110,12 +110,12 @@ def test_revival_and_translation() -> None:
     c = off.fit_batch(MLBatch(x), key=_KEY)
     assert a.diagnostics.minibatch.revivals > 0
     assert c.diagnostics.minibatch.revivals == 0
-    assert jnp.sum(a.as_trainable().active_clusters) == 4  # ty: ignore[unresolved-attribute]
-    assert jnp.sum(c.as_trainable().active_clusters) < 4  # ty: ignore[unresolved-attribute]
+    assert jnp.sum(a.as_trainable().active_clusters) == 4  # ty: ignore[missing-attribute]
+    assert jnp.sum(c.as_trainable().active_clusters) < 4  # ty: ignore[missing-attribute]
     assert a.diagnostics.objective < c.diagnostics.objective * 0.1
     np.testing.assert_allclose(
-        b.as_trainable().centers,  # ty: ignore[unresolved-attribute]
-        a.as_trainable().centers + 128,  # ty: ignore[unresolved-attribute]
+        b.as_trainable().centers,  # ty: ignore[missing-attribute]
+        a.as_trainable().centers + 128,  # ty: ignore[missing-attribute]
         atol=1e-10,
     )
     np.testing.assert_array_equal(b.model(x + 128), a.model(x))
@@ -190,7 +190,7 @@ def test_masked_contents_do_not_affect_fit() -> None:
     recipe = MiniBatchKMeans(2, accumulation="deterministic")
     a = recipe.fit_batch(MLBatch(_X.at[4:].set(jnp.nan), sample_mask=mask), key=_KEY)
     b = recipe.fit_batch(MLBatch(_X.at[4:].set(1e9), sample_mask=mask), key=_KEY)
-    np.testing.assert_array_equal(a.as_trainable().centers, b.as_trainable().centers)  # ty: ignore[unresolved-attribute]
+    np.testing.assert_array_equal(a.as_trainable().centers, b.as_trainable().centers)  # ty: ignore[missing-attribute]
     np.testing.assert_array_equal(a.diagnostics.objective, b.diagnostics.objective)
 
 
@@ -200,8 +200,8 @@ def test_case_independence() -> None:
     a = recipe.fit_batch(MLBatch(x), key=_KEY)
     b = recipe.fit_batch(MLBatch(x.at[1].set(_X * 10)), key=_KEY)
     np.testing.assert_array_equal(
-        a.as_trainable().centers[0],  # ty: ignore[unresolved-attribute]
-        b.as_trainable().centers[0],  # ty: ignore[unresolved-attribute]
+        a.as_trainable().centers[0],  # ty: ignore[missing-attribute]
+        b.as_trainable().centers[0],  # ty: ignore[missing-attribute]
     )
     np.testing.assert_array_equal(a.diagnostics.objective[0], b.diagnostics.objective[0])
     np.testing.assert_array_equal(
@@ -315,7 +315,7 @@ def test_key_refusals() -> None:
 @pytest.mark.strict_jax
 def test_float32_is_preserved() -> None:
     result = MiniBatchKMeans(2).fit_batch(MLBatch(_X.astype(jnp.float32)), key=_KEY)
-    assert result.as_trainable().centers.dtype == jnp.float32  # ty: ignore[unresolved-attribute]
+    assert result.as_trainable().centers.dtype == jnp.float32  # ty: ignore[missing-attribute]
     assert result.diagnostics.objective.dtype == jnp.float32
 
 
@@ -332,5 +332,5 @@ def test_deterministic_replay() -> None:
     recipe = MiniBatchKMeans(2, accumulation="deterministic")
     a = recipe.fit_batch(MLBatch(_X), key=_KEY)
     b = recipe.fit_batch(MLBatch(_X), key=_KEY)
-    np.testing.assert_array_equal(a.as_trainable().centers, b.as_trainable().centers)  # ty: ignore[unresolved-attribute]
+    np.testing.assert_array_equal(a.as_trainable().centers, b.as_trainable().centers)  # ty: ignore[missing-attribute]
     np.testing.assert_array_equal(a.diagnostics.objective, b.diagnostics.objective)

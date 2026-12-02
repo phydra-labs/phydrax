@@ -212,9 +212,9 @@ def test_exact_layout_arbitrary_arc_length_provenance_and_zero_noise_mechanics()
     assert len(set(plan.layout.component_query_ids[50:62])) == 1
     assert plan.layout.component_query_ids[12] != plan.layout.component_query_ids[50]
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     frame_evaluation = plan.frame.reconstruction.evaluate(runtime.payload.reduced_state)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     strain_evaluation = plan.strain.reconstruction.evaluate(runtime.payload.reduced_state)
     assert jnp.array_equal(
         frame_evaluation.arc_lengths,
@@ -281,7 +281,7 @@ def test_same_plant_key_replays_noise_and_sample_hold_is_explicit() -> None:
     assert jnp.array_equal(first.values, replay.values)
     assert jnp.array_equal(first.noise, replay.noise)
     assert jnp.array_equal(first.noise_key, replay.noise_key)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.array_equal(first_candidate.held_values, replay_candidate.held_values)
     assert jnp.allclose(first.values, first.ideal_values + first.bias + first.noise)
 

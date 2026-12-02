@@ -306,7 +306,16 @@ def _region_components(
         (np.ones((links.shape[0],)), (links[:, 0], links[:, 1])), shape=(sides, sides)
     )
     _, component = connected_components(graph, directed=False)
-    keys = np.unique(np.stack((labels.reshape(-1), component), axis=1), axis=0)
+    keys = np.unique(
+        np.stack(
+            (
+                np.asarray(labels, dtype=np.int64).reshape(-1),
+                np.asarray(component, dtype=np.int64),
+            ),
+            axis=1,
+        ),
+        axis=0,
+    )
     return np.bincount(keys[:, 0], minlength=region_count), component
 
 
@@ -372,8 +381,12 @@ def _vertex_stars(
         (np.ones((row.size,)), (row, np.concatenate(cols))), shape=(corners, corners)
     )
     _, component = connected_components(graph, directed=False)
-    slot_key = corner_vertices * (region_count * region_count) + corner_pairs
-    fans = np.unique(np.stack((slot_key, component), axis=1), axis=0)
+    slot_key = np.asarray(corner_vertices, dtype=np.int64) * (
+        region_count * region_count
+    ) + np.asarray(corner_pairs, dtype=np.int64)
+    fans = np.unique(
+        np.stack((slot_key, np.asarray(component, dtype=np.int64)), axis=1), axis=0
+    )
     slots, fan_count = np.unique(fans[:, 0], return_counts=True)
     singular = np.zeros((vertex_count,), dtype=np.bool_)
     singular[slots[fan_count > 1] // (region_count * region_count)] = True

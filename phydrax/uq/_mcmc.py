@@ -11,23 +11,28 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast, Literal, NamedTuple, Protocol, TypeAlias, TypeVar
 
-import blackjax
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-from blackjax.mcmc import (
-    hmc as blackjax_hmc,
-    integrators,
-    trajectory,
-)
-from blackjax.mcmc.proposal import safe_energy_diff, static_binomial_sampling
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._frozendict import frozendict
 from .._sampling import AbstractChainSampleResult
+from .._sampling._hamiltonian_primitives import (
+    flip_momentum,
+    hmc_energy,
+    hmc_init,
+    HMCState,
+    IntegratorState,
+    safe_energy_diff,
+    static_binomial_sampling,
+    velocity_verlet,
+    window_adaptation,
+)
 from .._strict import StrictModule
 from ._causal_hmc import (
     _causal_block,
@@ -330,15 +335,15 @@ def sample_nuts(
     checkpoint_id: str | None = None,
     resume_from: str | Path | None = None,
 ) -> MCMCResult:
-    """Run independently adapted BlackJAX No-U-Turn sampler chains.
+    """Run independently adapted No-U-Turn sampler chains.
 
     ``chain_method=\"interleaved\"`` keeps vectorized warmup and lets production
     chains cross draw boundaries independently within each sampling chunk. It
     targets many-chain accelerator workloads with unequal NUTS trajectory lengths;
     sequential and vectorized execution remain available for cheaper targets.
     """
-    if int(max_num_doublings) <= 0:
-        raise ValueError("max_num_doublings must be positive.")
+    if not 1 <= int(max_num_doublings) <= 31:
+        raise ValueError("max_num_doublings must be in [1, 31].")
     if trajectory not in ("sequential", "causal"):
         raise ValueError("trajectory must be 'sequential' or 'causal'.")
     causal = (
@@ -400,7 +405,7 @@ def sample_hmc(
     checkpoint_id: str | None = None,
     resume_from: str | Path | None = None,
 ) -> MCMCResult:
-    """Run independently adapted fixed-trajectory BlackJAX HMC chains."""
+    """Run independently adapted fixed-trajectory HMC chains."""
     if int(num_integration_steps) <= 0:
         raise ValueError("num_integration_steps must be positive.")
     if trajectory_method not in ("sequential", "causal"):
@@ -538,6 +543,7 @@ def _sample_mcmc(
     sample_keys = split_keys[:, 1]
     settings = {
         "algorithm": algorithm,
+        "transition_scheme": "native-hamiltonian",
         "num_chains": chains,
         "num_warmup": warmup_steps,
         "target_acceptance_rate": target,
@@ -565,7 +571,6 @@ def _sample_mcmc(
         if destination is not None
         else None
     )
-    algorithm_factory = blackjax.nuts if algorithm == "nuts" else blackjax.hmc
     logdensity_fn = lambda current: problem.log_density(current)
     started = time.perf_counter()
 
@@ -574,7 +579,7 @@ def _sample_mcmc(
         destination,
         compatibility,
         started,
-        algorithm_factory,
+        algorithm,
         logdensity_fn,
         position,
         chain_positions,
@@ -663,7 +668,7 @@ def _prepare_mcmc_run(
     destination: Path | None,
     compatibility: Mapping[str, Any] | None,
     started: float,
-    algorithm_factory: _MCMCAlgorithm,
+    algorithm: Literal["nuts", "hmc"],
     logdensity_fn: _LogDensity,
     position: PyTree[Array],
     chain_positions: PyTree[Array],
@@ -686,7 +691,7 @@ def _prepare_mcmc_run(
             warmup_durations,
             adaptation_duration,
         ) = _adapt_mcmc(
-            algorithm_factory,
+            algorithm,
             logdensity_fn,
             chain_positions,
             warmup_keys=warmup_keys,
@@ -746,7 +751,6 @@ def _prepare_mcmc_run(
         progress = _read_mcmc_checkpoint(
             Path(resume_from),
             compatibility=compatibility,
-            algorithm_factory=algorithm_factory,
             logdensity_fn=logdensity_fn,
             position=position,
             chains=chains,
@@ -961,7 +965,7 @@ def _mcmc_run_result(
 
 
 def _adapt_mcmc(
-    algorithm_factory: _MCMCAlgorithm,
+    algorithm: Literal["nuts", "hmc"],
     logdensity_fn: _LogDensity,
     positions: PyTree[Array],
     *,
@@ -973,20 +977,27 @@ def _adapt_mcmc(
     extra_parameters: Mapping[str, Any],
     chain_method: NUTSChainMethod,
 ) -> _MCMCWarmup:
-    adaptation = blackjax.window_adaptation(
-        algorithm_factory,
+    adaptation = window_adaptation(
+        algorithm,
         logdensity_fn,
         is_mass_matrix_diagonal=is_mass_matrix_diagonal,
         initial_step_size=initial_step_size,
         target_acceptance_rate=target_acceptance_rate,
         **extra_parameters,
     )
-    adaptation_run = cast(Any, adaptation.run)
+
+    def checked_step_sizes(values: Array) -> Array:
+        if not bool(jnp.all(jnp.isfinite(values) & (values > 0.0))):
+            raise FloatingPointError(
+                "MCMC warmup produced a nonfinite or nonpositive step size."
+            )
+        return values
+
     if chain_method in ("vectorized", "interleaved"):
         started = time.perf_counter()
 
         def adapt_chain(warmup_key: Array, chain_position: PyTree[Array]) -> Any:
-            result, _ = adaptation_run(
+            result, _ = adaptation.run(
                 warmup_key,
                 chain_position,
                 num_steps=warmup_steps,
@@ -1000,7 +1011,7 @@ def _adapt_mcmc(
         return (
             results.state,
             results.state,
-            results.parameters["step_size"],
+            checked_step_sizes(results.parameters["step_size"]),
             results.parameters["inverse_mass_matrix"],
             durations,
             duration,
@@ -1013,7 +1024,7 @@ def _adapt_mcmc(
     durations = []
     for warmup_key, chain_position in zip(warmup_keys, chain_positions, strict=True):
         started = time.perf_counter()
-        result, _ = adaptation_run(
+        result, _ = adaptation.run(
             warmup_key,
             chain_position,
             num_steps=warmup_steps,
@@ -1028,7 +1039,7 @@ def _adapt_mcmc(
     return (
         batched_states,
         batched_states,
-        jnp.stack(step_sizes),
+        checked_step_sizes(jnp.stack(step_sizes)),
         jnp.stack(mass_matrices),
         duration_array,
         float(sum(durations)),
@@ -1115,19 +1126,13 @@ class _PreparedNUTSSchedulerCarry(NamedTuple):
 
 
 _T = TypeVar("_T")
-_HMCState: TypeAlias = blackjax_hmc.HMCState
+_HMCState: TypeAlias = HMCState
 _MCMCMetrics: TypeAlias = dict[str, Array]
 # (final chain states, retained positions, per-draw metrics) of one sampling chunk.
 _MCMCChunk: TypeAlias = tuple[_HMCState, PyTree[Array], _MCMCMetrics]
 _PreparedInfo: TypeAlias = _PreparedNUTSInfo | _PreparedHMCInfo
 # (current, warmup, step sizes, inverse masses, per-chain durations, total duration).
 _MCMCWarmup: TypeAlias = tuple[_HMCState, _HMCState, Array, Array, Array, float]
-
-
-class _MCMCAlgorithm(Protocol):
-    """BlackJAX top-level sampling API used for warmup and state templates."""
-
-    def init(self, position: PyTree[Any], logdensity_fn: _LogDensity, /) -> _HMCState: ...
 
 
 class _MCMCAdvancer(Protocol):
@@ -1259,8 +1264,7 @@ def _merge_causal_records(left: _CausalRecord, right: _CausalRecord) -> _CausalR
 
 
 def _causal_continuation(continuation: _NUTSContinuation) -> _NUTSContinuation:
-    # NUTS proposals hold `IntegratorState`s; BlackJAX types them as `NamedTuple`.
-    state = cast(integrators.IntegratorState, continuation.global_proposal.state)
+    state = cast(IntegratorState, continuation.global_proposal.state)
     logdensity = jnp.asarray(state.logdensity)
     initial = _CausalIntegratorState(
         position=state.position,
@@ -1269,9 +1273,9 @@ def _causal_continuation(continuation: _NUTSContinuation) -> _NUTSContinuation:
         logdensity_grad=state.logdensity_grad,
         causal=_empty_causal_record(logdensity, converged=True),
     )
-    # BlackJAX trajectories read only the `IntegratorState` fields, which the
-    # causal state extends with its causal record.
-    trajectory_state = cast(integrators.IntegratorState, initial)
+    # Trajectories read only the `IntegratorState` fields, which the causal
+    # state extends with its causal record.
+    trajectory_state = cast(IntegratorState, initial)
     global_proposal = continuation.global_proposal._replace(state=initial)
     global_trajectory = continuation.global_trajectory._replace(
         leftmost_state=trajectory_state,
@@ -1351,11 +1355,11 @@ def _prepared_hmc_transition(
     metric = _prepared_metric(kinetic)
     momentum_key, integration_key, acceptance_key = jr.split(key, 3)
     momentum = metric.sample_momentum(momentum_key, state.position)
-    initial = integrators.IntegratorState(
+    initial = IntegratorState(
         state.position, momentum, state.logdensity, state.logdensity_grad
     )
     if causal_config is None:
-        integrator = integrators.velocity_verlet(logdensity_fn, metric.kinetic_energy)
+        integrator = velocity_verlet(logdensity_fn, metric.kinetic_energy)
         final = jax.lax.fori_loop(
             0,
             int(num_integration_steps),
@@ -1395,22 +1399,22 @@ def _prepared_hmc_transition(
             block_index += 1
         position, final_momentum = phase
         logdensity, gradient = jax.value_and_grad(logdensity_fn)(position)
-        final = integrators.IntegratorState(
+        final = IntegratorState(
             position,
             final_momentum,
             logdensity,
             gradient,
         )
-    final = blackjax_hmc.flip_momentum(final)
-    initial_energy = trajectory.hmc_energy(metric.kinetic_energy)(initial)
-    proposed_energy = trajectory.hmc_energy(metric.kinetic_energy)(final)
+    final = flip_momentum(final)
+    initial_energy = hmc_energy(metric.kinetic_energy)(initial)
+    proposed_energy = hmc_energy(metric.kinetic_energy)(final)
     delta = safe_energy_diff(initial_energy, proposed_energy)
-    divergent = jnp.asarray(-delta > 1000.0)
+    divergent = jnp.abs(delta) > 1000.0
     selected, acceptance_info = static_binomial_sampling(
-        acceptance_key, delta, initial, final
+        acceptance_key, jnp.where(divergent, -jnp.inf, delta), initial, final
     )
     accepted, acceptance_rate, _ = acceptance_info
-    next_state = blackjax_hmc.HMCState(
+    next_state = HMCState(
         selected.position, selected.logdensity, selected.logdensity_grad
     )
     return next_state, _PreparedHMCInfo(
@@ -2062,7 +2066,6 @@ def _read_mcmc_checkpoint(
     source: Path,
     *,
     compatibility: Mapping[str, Any],
-    algorithm_factory: _MCMCAlgorithm,
     logdensity_fn: _LogDensity,
     position: PyTree[Array],
     chains: int,
@@ -2075,7 +2078,7 @@ def _read_mcmc_checkpoint(
     completed = int(state.get("completed_draws", -1))
     if completed < 0:
         raise CheckpointCorruptionError("Checkpoint completed draw count is invalid.")
-    one_state = algorithm_factory.init(position, logdensity_fn)
+    one_state = hmc_init(position, logdensity_fn)
     state_template = jax.tree_util.tree_map(
         lambda value: jnp.broadcast_to(value, (chains, *value.shape)),
         one_state,
@@ -2092,7 +2095,11 @@ def _read_mcmc_checkpoint(
         state["sample_tree"], arrays, sample_template
     )
     expected_draw_shape = (chains, completed)
-    step_sizes = _checkpoint_array(arrays, "step_sizes", leading=chains)
+    step_sizes = _checkpoint_array(arrays, "step_sizes", shape=(chains,))
+    if not bool(jnp.all(jnp.isfinite(step_sizes) & (step_sizes > 0.0))):
+        raise CheckpointCorruptionError(
+            "Checkpoint MCMC step sizes must be finite and positive."
+        )
     inverse_mass_matrices = _checkpoint_array(
         arrays, "inverse_mass_matrices", leading=chains
     )

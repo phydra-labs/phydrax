@@ -427,9 +427,9 @@ def test_metric_combination_dominates_is_idempotent_and_order_independent() -> N
     same = meshing.combine_mesh_metrics((first, first))
 
     assert combined.successful and combined.evidence.passed
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     values = np.asarray(combined.field.values)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_array_equal(values, np.asarray(reversed_.field.values))
     assert combined.evidence.evidence_id == reversed_.evidence.evidence_id
     assert combined.result_id == reversed_.result_id
@@ -438,7 +438,7 @@ def test_metric_combination_dominates_is_idempotent_and_order_independent() -> N
         scale = np.max(np.abs(np.asarray(field.values)))
         assert np.all(np.linalg.eigvalsh(excess) >= -1.0e-9 * scale)
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         np.asarray(same.field.values),
         np.asarray(first.values),
         rtol=1.0e-10,

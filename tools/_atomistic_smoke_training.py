@@ -219,8 +219,6 @@ def _ingress(domain: Any, model: Any, row: TrainingRow, /) -> Any:
 
 
 def _setup(execution: Any, strategy: Strategy, /) -> _Training:
-    import optax
-
     from phydrax._differentiation import ComponentAuthority
     from phydrax._execution_array import replicate_tree
     from phydrax._training_kernel import (
@@ -236,6 +234,7 @@ def _setup(execution: Any, strategy: Strategy, /) -> _Training:
     from phydrax.discretization.spatial._distributed_relations import (
         DistributedOwnershipPlan,
     )
+    from phydrax.optim import sgd
     from tests._support.atomistic_domain import LOCAL_CAPACITY
     from tools.atomistic_distributed_smoke import build_domain, owner_address
 
@@ -256,9 +255,7 @@ def _setup(execution: Any, strategy: Strategy, /) -> _Training:
             scales=(ENERGY_SCALE, FORCE_SCALE),
         ),
         TrainingKernelSpec(
-            OptaxUpdateRule(
-                optax.sgd(LEARNING_RATE), rule_id=f"sgd:{reduction.reduction_id}"
-            ),
+            OptaxUpdateRule(sgd(LEARNING_RATE), rule_id=f"sgd:{reduction.reduction_id}"),
             context="atomistic distributed smoke data x domain training",
             rejection_budget=0,
         ),

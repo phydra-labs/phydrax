@@ -579,7 +579,7 @@ def test_trainable_face_binding_exposes_only_predictor_parameters_in_fv_method()
     assert ArrayRole.PARAMETER not in frozen_resolution.roles
     assert not jax.tree_util.tree_leaves(partition_parameters(frozen_method)[0])
     (scale,) = jax.tree_util.tree_leaves(partition_parameters(trainable_method)[0])
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert scale is trainable.predictor.scale
 
     left = jnp.arange(10.0).reshape((2, 5))
@@ -597,7 +597,7 @@ def test_trainable_face_binding_exposes_only_predictor_parameters_in_fv_method()
 
     gradient = eqx.filter_grad(correction)(trainable_method)
     assert float(gradient.closure.correction.predictor.scale) == 10.0
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert float(artifact.predictor.scale) == 0.25
 
 

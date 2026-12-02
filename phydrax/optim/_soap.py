@@ -6,15 +6,24 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from math import isfinite
-from typing import Any, cast, NamedTuple, Self
+from typing import Any, NamedTuple, Self
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optax
 from jax import Array
 from jax.typing import ArrayLike, DTypeLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
+
+from ._transformation import (
+    GradientTransformation,
+    OptState,
+    Params,
+    safe_int32_increment,
+    ScalarOrSchedule,
+    Updates,
+)
 
 
 PreconditionerMatrix = Array | None
@@ -245,7 +254,7 @@ def scale_by_soap(
     precision: jax.lax.PrecisionLike = jax.lax.Precision.HIGHEST,
     moment_dtype: DTypeLike | None = None,
     preconditioner_dtype: DTypeLike | None = None,
-) -> optax.GradientTransformation:
+) -> GradientTransformation:
     """Scale gradients with SOAP's Adam moments in adaptive eigenbases.
 
     The first call accumulates axis covariances and initializes their orthogonal
@@ -279,7 +288,7 @@ def scale_by_soap(
                 "preconditioner_dtype must provide at least 32-bit precision."
             )
 
-    def initialize(params: optax.Params) -> SOAPState:
+    def initialize(params: Params) -> SOAPState:
         def zero_moment(parameter: ArrayLike) -> Array:
             dtype = _state_dtype(
                 _real_floating_dtype(parameter),
@@ -314,8 +323,8 @@ def scale_by_soap(
         )
 
     def initialize_basis(
-        gradients: optax.Updates, state: SOAPState
-    ) -> tuple[optax.Updates, SOAPState]:
+        gradients: Updates, state: SOAPState
+    ) -> tuple[Updates, SOAPState]:
         covariance = jax.tree.map(
             lambda gradient, conditioner: _update_covariance(
                 gradient,
@@ -340,9 +349,7 @@ def scale_by_soap(
             basis,
         )
 
-    def optimizer_step(
-        gradients: optax.Updates, state: SOAPState
-    ) -> tuple[optax.Updates, SOAPState]:
+    def optimizer_step(gradients: Updates, state: SOAPState) -> tuple[Updates, SOAPState]:
         projected = jax.tree.map(
             lambda gradient, basis: _project(
                 gradient,
@@ -458,26 +465,26 @@ def scale_by_soap(
         )
 
     def update(
-        updates: optax.Updates,
-        state: optax.OptState,
-        params: optax.Params | None = None,
-    ) -> tuple[optax.Updates, optax.OptState]:
+        updates: Updates,
+        state: OptState,
+        params: Params | None = None,
+    ) -> tuple[Updates, OptState]:
         del params
-        # Optax only passes back the state produced by ``initialize``.
-        soap_state = cast(SOAPState, state)
-        count = jnp.asarray(optax.safe_int32_increment(soap_state.count))
-        counted = soap_state._replace(count=count)
+        if not isinstance(state, SOAPState):
+            raise TypeError("SOAP updates require a SOAPState.")
+        count = jnp.asarray(safe_int32_increment(state.count))
+        counted = state._replace(count=count)
         return jax.lax.cond(
             count == 1,
             lambda: initialize_basis(updates, counted),
             lambda: optimizer_step(updates, counted),
         )
 
-    return optax.GradientTransformation(initialize, update)
+    return GradientTransformation(initialize, update)
 
 
 def _resolve_learning_rate(
-    learning_rate: optax.ScalarOrSchedule,
+    learning_rate: ScalarOrSchedule,
     count: Array,
     /,
 ) -> Array:
@@ -489,7 +496,7 @@ def _resolve_learning_rate(
 
 
 def soap(
-    learning_rate: optax.ScalarOrSchedule = 3e-3,
+    learning_rate: ScalarOrSchedule = 3e-3,
     *,
     b1: float = 0.95,
     b2: float = 0.95,
@@ -503,7 +510,7 @@ def soap(
     precision: jax.lax.PrecisionLike = jax.lax.Precision.HIGHEST,
     moment_dtype: DTypeLike | None = None,
     preconditioner_dtype: DTypeLike | None = None,
-) -> optax.GradientTransformation:
+) -> GradientTransformation:
     """Construct the Phydrax-native SOAP optimizer.
 
     SOAP combines per-axis Shampoo covariance eigenbases with Adam moments in
@@ -536,17 +543,18 @@ def soap(
         preconditioner_dtype=preconditioner_dtype,
     )
 
-    def initialize(params: optax.Params) -> optax.OptState:
+    def initialize(params: Params) -> OptState:
         return core.init(params)
 
     def update(
-        updates: optax.Updates,
-        state: optax.OptState,
-        params: optax.Params | None = None,
-    ) -> tuple[optax.Updates, optax.OptState]:
+        updates: Updates,
+        state: OptState,
+        params: Params | None = None,
+    ) -> tuple[Updates, OptState]:
         directions, next_state = core.update(updates, state, params)
-        # ``core`` is ``scale_by_soap``, whose update always returns a SOAPState.
-        count = cast(SOAPState, next_state).count
+        if not isinstance(next_state, SOAPState):
+            raise TypeError("SOAP updates require a SOAPState.")
+        count = next_state.count
         schedule_step = jnp.maximum(count - 2, 0)
         rate = _resolve_learning_rate(learning_rate, schedule_step)
         active = count > 1
@@ -574,7 +582,7 @@ def soap(
             )
         return scaled_updates, next_state
 
-    return optax.GradientTransformation(initialize, update)
+    return GradientTransformation(initialize, update)
 
 
 __all__ = ["SOAPPreconditioner", "SOAPState", "scale_by_soap", "soap"]

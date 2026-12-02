@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any
 
 import equinox as eqx
-import optax
 from jax import Array
 
 from phydrax.domain import DomainFunction
@@ -60,6 +59,11 @@ from ..optim._iterative import (
 from ..optim._kfac._config import KFAC
 from ..optim._mirror_descent import AbstractMirrorOptimizer
 from ..optim._riemannian import AbstractRiemannianOptimizer
+from ..optim._transformation import (
+    GradientTransformationExtraArgsLike,
+    GradientTransformationLike,
+    rprop,
+)
 from ..terms import MomentPenalty, ResidualPenalty
 from ..terms._randomized_moment import RandomizedMomentPenalty
 from ..terms._randomized_residual import RandomizedResidualTerm
@@ -591,8 +595,8 @@ class FunctionalSolver(StrictModule):
         self,
         *,
         num_iter: int,
-        optim: optax.GradientTransformation
-        | optax.GradientTransformationExtraArgs
+        optim: GradientTransformationLike
+        | GradientTransformationExtraArgsLike
         | AbstractDistributionEvolutionMethod
         | KFAC
         | AbstractMirrorOptimizer
@@ -717,7 +721,7 @@ class FunctionalSolver(StrictModule):
         from ._functional_backend import solve as _solve
         from ._functional_run import FunctionalSolveConfig
 
-        optimizer = optax.rprop(1e-3) if optim is None else optim
+        optimizer = rprop(1e-3) if optim is None else optim
         config = FunctionalSolveConfig(
             num_iter=num_iter,
             evaluation_parameters=evaluation_parameters,

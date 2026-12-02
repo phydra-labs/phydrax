@@ -96,7 +96,7 @@ def test_directed_mixed_delays_use_exact_nongrid_prehistory_and_declared_units()
     ) / 0.2
     expected_i = (-i + (1.0 - i) * jax.nn.sigmoid(10.0 * e - 3.0)) / 0.1
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         problem.initial_right_derivative,
         jnp.stack((expected_e, expected_i), axis=-1),
         rtol=2e-13,
@@ -109,9 +109,9 @@ def test_directed_mixed_delays_use_exact_nongrid_prehistory_and_declared_units()
         seconds, model, lambda time, args: initial + time * slope, t0=0.0, t1=0.4
     )
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         comparison.initial_right_derivative,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         problem.initial_right_derivative,
     )
 

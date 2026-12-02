@@ -259,15 +259,15 @@ def test_pounders_demotes_model_success_when_physical_stationarity_fails() -> No
     )
 
     assert result.status == int(opt.OptimizationStatus.CERTIFICATION_FAILED)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.status_evidence.internal_status == int(opt.OptimizationStatus.SUCCESS)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert bool(result.status_evidence.demoted)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert not bool(result.optimality_certificate.certified)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert float(result.optimality_certificate.optimality_norm) > 1e-6
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.optimality_certificate.kind == "derivative-free-stationarity"
     assert int(result.method_evidence.interpolation_rank) < 6
 
@@ -400,15 +400,15 @@ def test_scaled_constrained_model_sqp_ipm_and_kkt_inertia() -> None:
         termination=_termination(),
     )
     assert interior_point.status == int(opt.OptimizationStatus.CERTIFICATION_FAILED)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert interior_point.status_evidence.internal_status == int(
         opt.OptimizationStatus.SUCCESS
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert bool(interior_point.status_evidence.demoted)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert interior_point.optimality_certificate.kind == "active-kkt"
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert not bool(interior_point.optimality_certificate.certified)
     assert jnp.allclose(interior_point.parameters, target, atol=2e-5)
     assert int(interior_point.method_evidence.kkt_rhs_solves) == 2 * int(

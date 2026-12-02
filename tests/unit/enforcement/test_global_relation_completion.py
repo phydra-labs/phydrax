@@ -15,7 +15,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 import pytest
 from jax import Array
 
@@ -1738,7 +1737,7 @@ def test_global_relation_completion_rollback_on_rejected_trial() -> None:
     )
     trained = solver_rej.solve(
         num_iter=3,
-        optim=optax.sgd(1e-2),
+        optim=phx.optim.sgd(1e-2),
         training=FunctionalTrainingPlan(),
         seed=0,
         jit=False,

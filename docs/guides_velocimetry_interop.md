@@ -19,9 +19,13 @@ Examples of scientifically relevant loss include:
 
 - OpenPIV text is accepted only when columns and the rectilinear coordinate layout are unambiguous.
 - Supported PIVlab MAT/HDF5 layouts retain calibration, timing, vector type, and masks when present; unsupported object/cell layouts are rejected.
-- xarray/pivpy conversion is optional and lazy. Named dimensions are validated, and object dtype or implicit materialization is rejected.
+- xarray/pivpy conversion is optional and lazy (`phydrax[xarray]` or `phydrax[geo]`). Named dimensions are validated, and object dtype or implicit materialization is rejected.
 - OpenPTV-style targets, reconstructed particles, link records, and tracks remain separate record kinds with explicit index-base, time, frame, and unit mapping.
-- Common image formats use an optional image reader. Bit-depth normalization and grayscale conversion are explicit policies.
+- NumPy frames and optional Pillow raster frames (`phydrax[imaging]`) retain scalar
+  sample values without automatic normalization. Multi-frame files, multichannel
+  rasters, and embedded transparency require an explicit loader policy. Decoded
+  byte limits also apply to the requested floating dtype. A pair's explicit masks
+  may mark nonfinite pixels invalid; a standalone read requires finite values.
 
 ## Downstream Phydrax adapters
 

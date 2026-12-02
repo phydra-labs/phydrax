@@ -14,7 +14,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike, DTypeLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._admissibility import guard_derivative_validity
 from .._custom_root import custom_root
@@ -202,7 +203,7 @@ def _template_for_plan(
     device_bindable = (
         symbolic_state.device_bindable
         if isinstance(symbolic_state, NativeRefinementSymbolicState)
-        else selected_plan.backend not in ("host-sparse", "lineax")
+        else selected_plan.backend != "host-sparse"
     )
     rejection_reason = (
         None
@@ -1202,7 +1203,6 @@ def _solve_prepared(
         "native-krylov",
         "native-block-krylov",
         "native-refinement",
-        "lineax",
     ):
         matvec_count = _rhs_broadcast(backend.matvec_count, status.shape)
         adjoint_matvec_count = _rhs_broadcast(backend.adjoint_matvec_count, status.shape)

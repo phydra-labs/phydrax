@@ -83,7 +83,7 @@ def test_single_curve_bootstrap_recovers_a_flat_curve_and_quote_jacobian() -> No
         jnp.array([0.0, -true_rate, -2.0 * true_rate]),
         atol=2e-6,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.curves.curve("usd-discount").node_quote_jacobian.shape == (3, 2)
 
 

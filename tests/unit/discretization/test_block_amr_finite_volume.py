@@ -235,5 +235,5 @@ def test_weno_reconstruction_halo_requirement_uses_stencil_radius() -> None:
     plan = BlockAMRFiniteVolumePlan(
         _prepared(periodic=True, halo=3), _system(), method, boundaries
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert plan.method.reconstruction.order == 5

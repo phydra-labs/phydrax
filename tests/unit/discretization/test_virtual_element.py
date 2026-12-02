@@ -8,10 +8,10 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
-import opt_einsum as oe
 import pytest
 
 import phydrax as phx
+import phydrax.ein as ein
 
 
 def _single_polygon(points: Any, degree: Any = 1) -> Any:
@@ -106,13 +106,13 @@ def test_polygon_mesh_canonicalizes_orientation_and_arbitrary_arity() -> None:
 
     assert mesh.blocks[0].cell_kind == "polygon"
     assert mesh.blocks[0].arity == 5
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert connectivity.cell_vertices.shape == (1, 5)
     assert connectivity.cell_count == 1
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert connectivity.polygon_count == 1
     assert int(mesh.topology.entity_sets[2].entity_ids[0]) == 17
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.all(connectivity.boundary_edges)
 
 
@@ -159,7 +159,7 @@ def test_virtual_element_dof_layout_and_edge_orientation() -> None:
     )
     space = phx.discretization.VirtualElementPlan(mesh, field).prepare()
     dof_map = space.dof_map
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     expected = coordinates.shape[0] + 2 * mesh.connectivity.edges.shape[0] + 3 * 2
 
     assert dof_map.global_dof_count == expected
@@ -195,13 +195,13 @@ def test_virtual_element_families_have_distinct_entity_topologies() -> None:
     assert hdiv.field_space.conformity == "Hdiv"
     assert hcurl.field_space.conformity == "Hcurl"
     assert l2.field_space.conformity == "L2"
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert h1.field_space.layout.names == ("vertices",)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert hdiv.field_space.layout.names == ("edges", "cells")
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert hcurl.field_space.layout.names == ("edges", "cells")
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert l2.field_space.layout.names == ("cells",)
     assert h1.field_space.representation == "functional"
     assert hdiv.field_space.representation == "flux_moment"
@@ -251,7 +251,7 @@ def test_stabilization_annihilates_polynomial_image() -> None:
     )
     projection = space.default_runtime.projections[0]
     coefficients = projection.h1_coefficients
-    consistent = oe.contract(
+    consistent = ein.contract(
         "cai,cab,cbj->cij", coefficients, projection.gradient_gram, coefficients
     )
     stabilized = phx.discretization.stabilize_virtual_element_tensor(
@@ -339,7 +339,7 @@ def test_vector_reconstruction_orients_shared_edges_and_exposes_exact_trace(
         space,
         ((1.0, 2.0, -1.0), (-0.5, 1.0, 3.0)),
     )
-    local = oe.contract("cia,ca->ci", projection.dof_matrix, coefficients)
+    local = ein.contract("cia,ca->ci", projection.dof_matrix, coefficients)
     state = _global_state_from_local(space, local)
     reconstruction = phx.equations.project_virtual_element_field(space, state)
 
@@ -445,7 +445,7 @@ def test_discontinuous_l2_reconstructs_cell_polynomials_without_a_trace() -> Non
     coefficients = coefficients.at[:, exponents.index((0, 1))].set(
         -geometry.characteristic_lengths
     )
-    local = oe.contract("cia,ca->ci", projection.dof_matrix, coefficients)
+    local = ein.contract("cia,ca->ci", projection.dof_matrix, coefficients)
     state = _global_state_from_local(space, local)
     reconstruction = phx.equations.project_virtual_element_field(space, state)
     points = geometry.centroids[:, None, :]

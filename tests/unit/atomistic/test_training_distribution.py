@@ -18,7 +18,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 import pytest
 
 from phydrax._data_plane import (
@@ -63,6 +62,7 @@ from phydrax.atomistic._training_objectives import (
     energy_objective_term,
     force_objective_term,
 )
+from phydrax.optim import sgd
 from tests._support.atomistic_domain import (
     domain_training_fixture,
     global_energy,
@@ -161,7 +161,7 @@ def _kernel(reduction: AbstractAtomisticObjectiveReduction) -> Any:
             ),
         ),
         TrainingKernelSpec(
-            OptaxUpdateRule(optax.sgd(0.1), rule_id=f"sgd:{reduction.reduction_id}"),
+            OptaxUpdateRule(sgd(0.1), rule_id=f"sgd:{reduction.reduction_id}"),
             context="training distribution test",
             rejection_budget=0,
         ),
@@ -486,9 +486,7 @@ def _domain_rows(owner_lanes: int, data_lanes: int) -> Any:
         model,
         objectives,
         TrainingKernelSpec(
-            OptaxUpdateRule(
-                optax.sgd(_LEARNING_RATE), rule_id=f"sgd:{reduction.reduction_id}"
-            ),
+            OptaxUpdateRule(sgd(_LEARNING_RATE), rule_id=f"sgd:{reduction.reduction_id}"),
             context="data-domain training test",
             rejection_budget=0,
         ),

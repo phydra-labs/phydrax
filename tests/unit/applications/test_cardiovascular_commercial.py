@@ -1247,7 +1247,7 @@ def test_release_artifact_builder_emits_dependency_complete_g5_evidence(
     }
     # ty: ignore[invalid-argument-type]
     assert set(report["distribution_artifacts"]) == {"wheel", "sdist", "container"}
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     for record in report["distribution_artifacts"].values():
         assert record["sha256"] == _file_sha256(Path(record["path"]))
 
@@ -1574,7 +1574,7 @@ def test_release_artifact_builder_derives_unsigned_records_and_keeps_authority_e
         "artifact-hashes",
         # ty: ignore[invalid-argument-type]
     } == set(report["generated"])
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     for record in report["generated"].values():
         assert Path(record["path"]).is_file()
         assert len(record["sha256"]) == 64

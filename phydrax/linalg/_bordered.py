@@ -62,8 +62,8 @@ class BorderedBlockLinearOperator(AbstractLinearOperator):
 
     _fused_block_action_kind: ClassVar[str] = "fused"
 
-    source: ArraySpace
-    target: ArraySpace
+    source: ArraySpace  # ty: ignore[incompatible-mutable-override]
+    target: ArraySpace  # ty: ignore[incompatible-mutable-override]
     local_blocks: Array | BandedLinearOperator
     upper: Array
     lower: Array

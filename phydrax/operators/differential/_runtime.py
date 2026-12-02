@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, TYPE_CHECKING
@@ -27,7 +27,7 @@ _DERIVATIVE_EXECUTION_CONTEXT: ContextVar[
 def derivative_execution_context(
     plans: Mapping[tuple[int, tuple[DerivativeStep, ...]], DerivativeExecutionPlan],
     /,
-) -> Iterator[None]:
+) -> Generator[None, None, None]:
     """Bind ordered source-path plans while constructing one residual graph."""
     token = _DERIVATIVE_EXECUTION_CONTEXT.set(dict(plans))
     try:
@@ -47,7 +47,7 @@ def get_derivative_execution_plan(
 
 
 @contextmanager
-def derivative_runtime_context() -> Iterator[None]:
+def derivative_runtime_context() -> Generator[None, None, None]:
     """Create a per-call runtime context for differential-operator memoization."""
     current = _DERIVATIVE_RUNTIME_CONTEXT.get()
     if current is not None:

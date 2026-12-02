@@ -14,12 +14,14 @@ import phydrax as phx
 from phydrax.interchange import AdapterError, AdapterStatus
 from phydrax.velocimetry.imaging import DenseDisplacementField2D
 from phydrax.velocimetry.io import (
+    from_xarray,
     piv_to_observation_sequence,
     piv_to_tensor_grid,
     read_openpiv_text,
     read_pivlab,
     require_pivpy,
     require_xarray,
+    to_xarray,
     write_openpiv_text,
     write_pivlab,
 )
@@ -91,15 +93,15 @@ def test_openpiv_pixel_round_trip_preserves_orientation_zero_and_invalidity(
         delta_t=2.0,
     )
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(restored.positions_rc, source.positions_rc)
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         np.asarray(restored.displacement_rc)[np.asarray(source.valid)],
         np.asarray(source.displacement_rc)[np.asarray(source.valid)],
     )
     assert bool(np.asarray(restored.valid)[0, 0])
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_array_equal(np.asarray(restored.displacement_rc)[0, 0], [0.0, 0.0])
     assert not bool(np.asarray(restored.valid)[1, 0])
     assert write_report.status == AdapterStatus.DECLARED_LOSS
@@ -214,7 +216,7 @@ def test_physical_piv_grid_and_observation_adapters_flip_y_without_component_swa
     np.testing.assert_array_equal(values[1, 1], [0.0, 0.0])
     assert bool(valid[1, 1])
     assert not bool(valid[0, 0])
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert space.layout.value_shape == (2, 3, 2)
     assert report.status == AdapterStatus.LOSSLESS
 
@@ -245,4 +247,39 @@ def test_optional_labeled_dependencies_fail_at_call_boundary(monkeypatch: Any) -
     with pytest.raises(AdapterError) as pivpy_error:
         require_pivpy()
     assert xarray_error.value.status == AdapterStatus.OPTIONAL_DEPENDENCY_UNAVAILABLE
+    assert "phydrax[xarray]" in str(xarray_error.value)
     assert pivpy_error.value.status == AdapterStatus.OPTIONAL_DEPENDENCY_UNAVAILABLE
+
+
+def test_xarray_round_trip_preserves_pixel_field_and_validity() -> None:
+    xr = pytest.importorskip("xarray")
+    source = _pixel_field()
+
+    dataset, write_report = to_xarray(source)
+
+    assert isinstance(dataset, xr.Dataset)
+    assert write_report.status == AdapterStatus.LOSSLESS
+    assert set(dataset.data_vars) == {
+        "position_row_down",
+        "position_column_right",
+        "displacement_row_down",
+        "displacement_column_right",
+        "valid",
+    }
+    assert dataset.attrs["coordinate_convention"] == "row-down-column-right"
+
+    restored, read_report = from_xarray(dataset)
+
+    assert read_report.status == AdapterStatus.LOSSLESS
+    assert restored.geometry_id == source.geometry_id
+    assert restored.field_id == source.field_id
+    assert restored.provenance == source.provenance
+    np.testing.assert_allclose(restored.positions_rc, source.positions_rc)
+    np.testing.assert_allclose(
+        np.asarray(restored.displacement_rc)[np.asarray(source.valid)],
+        np.asarray(source.displacement_rc)[np.asarray(source.valid)],
+    )
+    np.testing.assert_array_equal(restored.valid, source.valid)
+    assert bool(np.asarray(restored.valid)[0, 0])
+    np.testing.assert_array_equal(np.asarray(restored.displacement_rc)[0, 0], [0.0, 0.0])
+    assert not bool(np.asarray(restored.valid)[1, 0])

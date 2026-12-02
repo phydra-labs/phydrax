@@ -612,7 +612,7 @@ def test_transported_coupled_state_is_restartable_jittable_and_differentiable() 
             (
                 system.physical_flux(local_state, 0),
                 viscous.reshape((-1,)),
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-union-attribute]
                 rate.conserved_source,
             )
         )

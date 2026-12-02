@@ -98,7 +98,8 @@ def test_matrix_free_sector_action_matches_independent_full_fock_car_signs() -> 
         [
             full_basis.basis_index(np.asarray(sector.coordinate(index)).tolist())
             for index in range(sector.dimension)
-        ]
+        ],
+        dtype=np.intp,
     )
     reference = np.asarray(full)[np.ix_(indices, indices)]
     np.testing.assert_allclose(sector_matrix, reference)

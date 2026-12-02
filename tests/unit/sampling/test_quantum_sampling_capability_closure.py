@@ -81,6 +81,23 @@ def test_hamiltonian_initial_positions_fail_closed_even_for_constant_target() ->
     assert not result.final_state.valid[0]
 
 
+def test_hamiltonian_nuts_retains_valid_prefix_of_divergent_tree() -> None:
+    kernel = prepare_hamiltonian_kernel(
+        lambda value: jnp.where(jnp.abs(value[0]) < 1.0, 0.0, -jnp.inf),
+        jnp.asarray([[1]]),
+        step_size=0.5,
+        method="nuts",
+        maximum_tree_depth=4,
+        target_id="bounded-uniform",
+    )
+    state = initialize_hamiltonian_state(kernel, jnp.zeros((48, 1)))
+    result = sample_hamiltonian(kernel, state, key=jr.key(23), num_draws=1)
+
+    assert bool(jnp.any(result.divergent & result.accepted))
+    assert bool(jnp.all(jnp.abs(result.samples) < 1.0))
+    assert not bool(jnp.any(result.divergent & result.maximum_depth_reached))
+
+
 def test_hamiltonian_state_is_bound_to_exact_prepared_kernel() -> None:
     log_target = lambda value: -0.5 * jnp.sum(value**2)
     first = prepare_hamiltonian_kernel(

@@ -9,9 +9,9 @@ from typing import Any
 
 import jax.numpy as jnp
 import numpy as np
-from jaxtyping import PyTree
 
 from phydrax.ein import contract
+from phydrax.typing import PyTree
 
 from ....rom import PreparedEmpiricalInterpolation
 from ._approximation import (

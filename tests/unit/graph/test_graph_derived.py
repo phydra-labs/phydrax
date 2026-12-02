@@ -104,7 +104,7 @@ def test_mesh_dual_graph_boundary_component_samples_faces() -> None:
     assert jnp.allclose(
         jnp.asarray(batch["graph"]["face_index"].data), jnp.array([0, 1], dtype=jnp.int32)
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert boundary.mass.value == 2.0
 
 

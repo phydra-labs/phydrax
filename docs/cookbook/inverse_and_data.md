@@ -26,7 +26,6 @@ operator. Everything is still “minimize functionals over domains”.
     import jax
     import jax.numpy as jnp
     import jax.random as jr
-    import optax
     import phydrax as phx
 
     geom = phx.domain.GeometryDomain(
@@ -123,7 +122,7 @@ operator. Everything is still “minimize functionals over domains”.
         functions={"u": u, "k": k},
         terms=(pde, bc, data),
     )
-    solver = solver.solve(num_iter=20, optim=optax.adam(1e-3), seed=0)
+    solver = solver.solve(num_iter=20, optim=phx.optim.adam(1e-3), seed=0)
     ```
 
 ## Notes

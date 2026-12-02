@@ -481,7 +481,7 @@ def _distributed_qualification(root: Path) -> dict[str, object]:
         ),
         "solver_successful": single_evidence.solver_state.successful,
         "owned_array_sharding": str(
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             single_evidence.solver_state.owned_solution.sharding.spec
         ),
         "identity_binding": {
@@ -539,7 +539,7 @@ def qualification_report() -> dict[str, object]:
         # ty: ignore[unsupported-operator]
         and distributed["single_device_solver_serial_residual"] <= 1.0e-6
         and distributed["solver_successful"]
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         and all(distributed["identity_binding"].values())
         and distributed["checkpoint_restart_exact"]
         and distributed["multi_device_valid_or_blocked"]

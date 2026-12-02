@@ -5,6 +5,7 @@
 
 from typing import Any
 
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
@@ -60,9 +61,7 @@ def _completed_minkowski_history(
     )
     return CompletedSpacetimeHistory(
         times,
-        # ty: ignore[invalid-argument-type]
         *axes,
-        # ty: ignore[too-many-positional-arguments]
         geometry,
         completed=completed,
         completion_id=f"completed-minkowski-{transverse_rate}",
@@ -202,77 +201,51 @@ def _quasilocal_slices(masses: Any, *, mots_derivative_valid: Any = True) -> Any
     geometries = []
     for index, mass in enumerate(masses):
         surface = SphericalSpectralSurface(
-            # ty: ignore[invalid-argument-type]
-            np.asarray(((complex(mass),),)),
-            # ty: ignore[invalid-argument-type]
-            np.zeros(3),
+            jnp.asarray(((complex(mass),),)),
+            jnp.zeros(3),
             "fixed-spherical-surface-plan",
         )
         stability = MOTSStabilityEvidence(
-            # ty: ignore[invalid-argument-type]
-            np.zeros((1, 1)),
-            # ty: ignore[invalid-argument-type]
-            np.zeros((1, 1)),
-            # ty: ignore[invalid-argument-type]
-            np.zeros((1,)),
-            # ty: ignore[invalid-argument-type]
-            np.asarray(0.0),
-            # ty: ignore[invalid-argument-type]
-            np.asarray(0.0),
-            # ty: ignore[invalid-argument-type]
-            np.asarray(True),
-            # ty: ignore[invalid-argument-type]
-            np.asarray(True),
-            # ty: ignore[invalid-argument-type]
-            np.asarray(True),
-            # ty: ignore[invalid-argument-type]
-            np.asarray(True),
+            jnp.zeros((1, 1)),
+            jnp.zeros((1, 1)),
+            jnp.zeros((1,)),
+            jnp.asarray(0.0),
+            jnp.asarray(0.0),
+            jnp.asarray(True),
+            jnp.asarray(True),
+            jnp.asarray(True),
+            jnp.asarray(True),
         )
         mots.append(
             MOTSSolveResult(
                 surface,
-                # ty: ignore[invalid-argument-type]
-                np.zeros((1,)),
-                # ty: ignore[invalid-argument-type]
-                np.asarray(0.0),
-                # ty: ignore[invalid-argument-type]
-                np.asarray(index + 1, dtype=np.int32),
+                jnp.zeros((1,)),
+                jnp.asarray(0.0),
+                jnp.asarray(index + 1, dtype=jnp.int32),
                 stability,
-                # ty: ignore[invalid-argument-type]
-                np.asarray(True),
-                # ty: ignore[invalid-argument-type]
-                np.asarray(True),
-                # ty: ignore[invalid-argument-type]
-                np.asarray(True),
-                # ty: ignore[invalid-argument-type]
-                np.asarray(True),
-                np.asarray(mots_derivative_valid),
-                # ty: ignore[invalid-argument-type]
-                np.asarray(0, dtype=np.int32),
+                jnp.asarray(True),
+                jnp.asarray(True),
+                jnp.asarray(True),
+                jnp.asarray(True),
+                jnp.asarray(mots_derivative_valid),
+                jnp.asarray(0, dtype=jnp.int32),
                 "fixed-mots-plan",
             )
         )
         area = 16.0 * np.pi * mass**2
         geometries.append(
             HorizonGeometryEvidence(
-                np.asarray(area),
-                np.asarray(2.0 * mass),
-                np.asarray(mass),
-                # ty: ignore[invalid-argument-type]
-                np.asarray(0.0),
-                np.asarray(mass),
-                # ty: ignore[invalid-argument-type]
-                np.asarray(0.0),
-                # ty: ignore[invalid-argument-type]
-                np.asarray(0.0),
-                # ty: ignore[invalid-argument-type]
-                np.asarray(True),
-                # ty: ignore[invalid-argument-type]
-                np.asarray(True),
-                # ty: ignore[invalid-argument-type]
-                np.asarray(True),
-                # ty: ignore[invalid-argument-type]
-                np.asarray(True),
+                jnp.asarray(area),
+                jnp.asarray(2.0 * mass),
+                jnp.asarray(mass),
+                jnp.asarray(0.0),
+                jnp.asarray(mass),
+                jnp.asarray(0.0),
+                jnp.asarray(0.0),
+                jnp.asarray(True),
+                jnp.asarray(True),
+                jnp.asarray(True),
+                jnp.asarray(True),
                 "mostly-plus",
             )
         )

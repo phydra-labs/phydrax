@@ -162,9 +162,9 @@ def test_direct_solvers_match_weighted_normal_equations_and_tikhonov_hypergradie
         model = recipe.fit_batch(
             MLBatch(features, targets, sample_weight=weights)
         ).as_trainable()
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         assert jnp.allclose(model.coefficients, expected[:-1], rtol=1e-4, atol=1e-5)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         assert jnp.allclose(model.intercept, expected[-1], rtol=1e-4, atol=1e-5)
 
     base = TikhonovRecipe(jnp.eye(features.shape[-1]), strength=0.1)
@@ -228,11 +228,11 @@ def test_linear_families_preserve_real_precision_and_intercept_policy(dtype: Any
                 result.diagnostics.condition,
             )
         )
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         assert model.coefficients.dtype == dtype
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         assert model.intercept.dtype == dtype
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         assert jnp.all(model.intercept == 0.0)
 
 
@@ -257,7 +257,7 @@ def test_direct_solvers_operator_sparse_complex_and_failure_diagnostics() -> Non
         .fit_batch(MLBatch(complex_features, complex_targets))
         .as_trainable()
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.iscomplexobj(complex_model.coefficients)
     assert jnp.all(jnp.isfinite(complex_model(complex_features)))
     complex_sparse_model = (
@@ -265,7 +265,7 @@ def test_direct_solvers_operator_sparse_complex_and_failure_diagnostics() -> Non
         .fit_batch(MLBatch(complex_features, complex_targets))
         .as_trainable()
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.iscomplexobj(complex_sparse_model.coefficients)
     assert jnp.all(jnp.isfinite(complex_sparse_model(complex_features)))
 
@@ -360,9 +360,9 @@ def test_lasso_one_step_matches_weighted_proximal_gradient_equation() -> None:
         .as_trainable()
     )
     # Gradient is 2 * 2 * (0 - 3) = -12; soft-threshold(1.2, 0.05) = 1.15.
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(model.coefficients, jnp.array([1.15]))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.all(model.intercept == 0.0)
 
 

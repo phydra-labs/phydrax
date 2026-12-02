@@ -8,10 +8,10 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-import opt_einsum as oe
 import pytest
 
 import phydrax as phx
+import phydrax.ein as ein
 from phydrax.solver._probabilistic_ode import _block_filter
 
 
@@ -235,7 +235,7 @@ def test_dense_and_block_diagonal_factors_agree_for_separable_vector_system() ->
     probe = jnp.arange(9.0).reshape((3, 3))
     assert jnp.allclose(
         block.covariance_matvec(probe),
-        oe.contract("tij,tj->ti", block.dense_covariance(), probe),
+        ein.contract("tij,tj->ti", block.dense_covariance(), probe),
     )
 
 
@@ -534,7 +534,7 @@ def test_dense_matrix_free_output_retains_no_covariance_matrix() -> None:
     assert solution.covariance_representation == "matrix_free"
     assert jnp.allclose(
         solution.covariance_matvec(probe),
-        oe.contract("tij,tj->ti", solution.dense_covariance(), probe),
+        ein.contract("tij,tj->ti", solution.dense_covariance(), probe),
     )
 
 

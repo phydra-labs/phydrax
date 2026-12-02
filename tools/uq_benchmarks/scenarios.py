@@ -14,7 +14,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import jax.scipy as jsp
-import optax
 
 import phydrax as phx
 import phydrax.ein as ein
@@ -24,7 +23,7 @@ from benchmarks._runtime import (
     measure_synchronized,
 )
 from phydrax.axes import AxisArray
-from phydrax.optim import adam
+from phydrax.optim import adam, apply_updates
 from phydrax.uq._conditional_moments import _condition_affine_gaussian_diagonal
 
 from .configuration import BenchmarkConfiguration
@@ -2278,7 +2277,7 @@ def _small_deep_ensemble_predictions(
             parameters,
         )
         return (
-            optax.apply_updates(parameters, updates),
+            apply_updates(parameters, updates),
             next_optimizer_state,
         )
 

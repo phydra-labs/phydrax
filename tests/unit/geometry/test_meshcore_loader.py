@@ -11,7 +11,7 @@ from typing import Any
 
 import numpy as np
 
-# ty: ignore[unresolved-import]
+# ty: ignore[import-not-found]
 import numpy._core._multiarray_umath as numpy_extension
 import pytest
 
@@ -142,7 +142,7 @@ def test_meshcore_failing_its_arithmetic_self_test_is_unavailable(
             return self.value
 
     class SelfTest(Function):
-        def __call__(self, failed: Any) -> Any:  # ty: ignore[invalid-method-override]
+        def __call__(self, failed: Any) -> Any:  # ty: ignore[incompatible-method-override]
             failed._obj.value = failed_check
             return self.value
 

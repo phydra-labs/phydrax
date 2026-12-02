@@ -17,7 +17,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
@@ -503,8 +504,8 @@ class PreparedCompositeAMRDiffusion(AbstractLinearOperator):
     deliberately absent from this linear operator.
     """
 
-    source: PyTreeSpace
-    target: PyTreeSpace
+    source: PyTreeSpace  # ty: ignore[incompatible-mutable-override]
+    target: PyTreeSpace  # ty: ignore[incompatible-mutable-override]
     plan: CompositeAMRDiffusionPlan
     coefficient: tuple[Array, ...]
     edge_weights: Array

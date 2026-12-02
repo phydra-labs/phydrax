@@ -33,6 +33,7 @@ from ...equations import (
     AbstractImplicitMPMConstitutivePlan,
     MPMConstitutiveCapabilities,
     MPMConstitutiveResponse,
+    MPMKinematics,
     MPMLinearizedConstitutiveResponse,
 )
 from ...linalg import hermitian_exp, SmallLinearSolvePlan, solve_small_linear
@@ -551,7 +552,7 @@ class MuIMPMConstitutivePlan(AbstractImplicitMPMConstitutivePlan, NonTrainableSt
     bulk_modulus: Array
     regularization: MuIMPMRegularizationKind = eqx.field(static=True)
     dimension: int = eqx.field(static=True)
-    kinematics: str = eqx.field(static=True)
+    kinematics: MPMKinematics = eqx.field(static=True)
     state_shape: tuple[int, ...] = eqx.field(static=True)
     capabilities: MPMConstitutiveCapabilities
     plan_id: str = eqx.field(static=True)

@@ -251,9 +251,9 @@ def test_bordered_refresh_preserves_preconditioner_plan_across_branch_steps() ->
     assert refreshed.prepared_id == prepared.prepared_id
     assert int(refreshed.numeric_version) == int(prepared.numeric_version) + 1
     assert (
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         refreshed.principal.preconditioning_state.plan.plan_id
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         == prepared.principal.preconditioning_state.plan.plan_id
     )
     assert result.provenance.principal_plan_id == plan.principal_plan.plan_id

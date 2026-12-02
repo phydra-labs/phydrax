@@ -122,15 +122,15 @@ def run_case(cells: int, /) -> dict[str, object]:
         "state_and_adjoint_solves": int(result.state_design.diagnostics.linear_solves),
         "optimality": float(result.state_design.diagnostics.final_optimality_norm),
         "state_accepted": bool(result.state_design.state_acceptance.accepted),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "adjoint_accepted": bool(result.state_design.adjoint_acceptance.accepted),
         "state_residual": float(result.state_design.state_acceptance.residual_norm),
         "state_threshold": float(result.state_design.state_acceptance.threshold),
         "adjoint_defect": float(
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             result.state_design.adjoint_acceptance.transpose_defect_norm
         ),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "adjoint_threshold": float(result.state_design.adjoint_acceptance.threshold),
         "wall_seconds": wall_seconds,
     }

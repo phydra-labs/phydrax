@@ -104,7 +104,8 @@ class _Geometry:
 def _pydicom_module() -> Any:
     if importlib.util.find_spec("pydicom") is None:
         raise DICOMDependencyError(
-            "The optional pydicom dependency is required for DICOM profile imports."
+            "The optional pydicom dependency is required for DICOM profile imports; "
+            "install phydrax[imaging]."
         )
     return importlib.import_module("pydicom")
 

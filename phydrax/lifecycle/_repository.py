@@ -13,11 +13,11 @@ import stat
 import threading
 import time
 import zlib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast, Iterator, Protocol
+from typing import cast, Protocol
 
 import equinox as eqx
 
@@ -1293,7 +1293,9 @@ class POSIXArtifactRepository:
         return value
 
     @contextmanager
-    def _open_parent_descriptor(self, path: Path, /) -> Iterator[tuple[int, str]]:
+    def _open_parent_descriptor(
+        self, path: Path, /
+    ) -> Generator[tuple[int, str], None, None]:
         try:
             relative = path.relative_to(self.root)
         except ValueError as error:
@@ -1468,7 +1470,7 @@ class POSIXArtifactRepository:
         return _json_record(self._read_bounded_file(path, maximum))
 
     @contextmanager
-    def _exclusive_lock(self) -> Iterator[None]:
+    def _exclusive_lock(self) -> Generator[None, None, None]:
         if os.name != "posix":
             raise OSError("POSIXArtifactRepository locking requires a POSIX host.")
         import fcntl

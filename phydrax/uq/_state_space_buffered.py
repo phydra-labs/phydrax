@@ -12,11 +12,11 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 from jax import Array
-from jaxtyping import PyTree
 
 from phydrax.optim._adam import adam
+from phydrax.optim._transformation import chain, clip_by_global_norm
+from phydrax.typing import PyTree
 
 from .._differentiation import ComponentAuthority, DerivativeRoute, ObjectiveKind
 from .._fingerprint import canonical_fingerprint
@@ -313,8 +313,8 @@ def fit_buffered_state_space_variational(
         ),
         TrainingKernelSpec(
             OptaxUpdateRule(
-                optax.chain(
-                    optax.clip_by_global_norm(optimization.gradient_clip),
+                chain(
+                    clip_by_global_norm(optimization.gradient_clip),
                     adam(optimization.learning_rate),
                 ),
                 rule_id=canonical_fingerprint(

@@ -12,7 +12,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 import pytest
 
 import phydrax as phx
@@ -103,7 +102,7 @@ def test_pou_colored_block_schedule_respects_fixed_patch_state() -> None:
 
     result = phx.solver.solve_functional_decomposition(
         prepared,
-        optax.adam(0.05),
+        phx.optim.adam(0.05),
         jit=True,
     )
 
@@ -136,7 +135,7 @@ def test_relaxed_schwarz_owns_fixed_trace_state_and_reduces_defect() -> None:
 
     result = phx.solver.solve_functional_decomposition(
         prepared,
-        optax.sgd(0.1),
+        phx.optim.sgd(0.1),
         jit=True,
     )
 
@@ -376,7 +375,7 @@ def test_arbitrary_hierarchy_trains_ordered_nonlinear_corrections() -> None:
         "u",
         hierarchy,
         phx.solver.FunctionalHierarchyPlan((1, 1)),
-        optax.sgd(0.01),
+        phx.optim.sgd(0.01),
         jit=False,
     )
 
@@ -512,7 +511,7 @@ def test_generalized_trace_aitken_and_bounded_asynchronous_schedule() -> None:
             1,
             maximum_staleness=1,
         ),
-        optax.sgd(0.1),
+        phx.optim.sgd(0.1),
         jit=True,
     )
 
@@ -604,7 +603,7 @@ def test_aitken_relaxes_complete_sweep(sweep: Any) -> None:
             trace_points=6,
         ),
     )
-    optimizer = optax.sgd(0.1)
+    optimizer = phx.optim.sgd(0.1)
     state = None
     previous = None
     omega = 0.7
@@ -683,7 +682,7 @@ def test_schwarz_chunk_and_checkpoint_resume(
             trace_points=6,
         ),
     )
-    optimizer = optax.sgd(0.02, momentum=0.9)
+    optimizer = phx.optim.sgd(0.02, momentum=0.9)
     uninterrupted = phx.solver.solve_functional_decomposition(
         prepared, optimizer, jit=True
     )
@@ -722,7 +721,7 @@ def test_aitken_refuses_heterogeneous_trace_quantities() -> None:
         ),
     )
     partial = phx.solver.solve_functional_decomposition(
-        prepared, optax.sgd(0.1), max_sweeps=1
+        prepared, phx.optim.sgd(0.1), max_sweeps=1
     )
     assert partial.state.trace_state is not None
     exchange = partial.state.trace_state.exchanges[1]
@@ -740,7 +739,9 @@ def test_aitken_refuses_heterogeneous_trace_quantities() -> None:
     )
     state = eqx.tree_at(lambda value: value.trace_state, partial.state, traces)
     with pytest.raises(ValueError, match="quantity"):
-        phx.solver.solve_functional_decomposition(prepared, optax.sgd(0.1), state=state)
+        phx.solver.solve_functional_decomposition(
+            prepared, phx.optim.sgd(0.1), state=state
+        )
 
 
 @pytest.mark.strict_jax
@@ -756,7 +757,9 @@ def test_fixed_float_jacobi_targets_keep_existing_relaxation() -> None:
     initial = phx.solver.capture_schwarz_trace_state(
         problem, problem.functions, prepared.trace_batches, sweep=0
     )
-    result = phx.solver.solve_functional_decomposition(prepared, optax.sgd(0.1), jit=True)
+    result = phx.solver.solve_functional_decomposition(
+        prepared, phx.optim.sgd(0.1), jit=True
+    )
     raw = phx.solver.capture_schwarz_trace_state(
         problem, result.state.functions, prepared.trace_batches, sweep=1
     )

@@ -14,10 +14,10 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 from jax import Array
 
 from phydrax.optim._adam import adam
+from phydrax.optim._transformation import GradientTransformation
 
 from .._differentiation import ComponentAuthority, DerivativeRoute, ObjectiveKind
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
@@ -255,7 +255,7 @@ class KineticRolloutTrainingPlan(StrictModule):
             }
         )
 
-    def optimizer(self, /) -> optax.GradientTransformation:
+    def optimizer(self, /) -> GradientTransformation:
         return adam(self.learning_rate)
 
     def scan_arguments(self, horizon: int, /) -> dict[str, Any]:

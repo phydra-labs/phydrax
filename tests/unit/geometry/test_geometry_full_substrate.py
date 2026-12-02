@@ -884,7 +884,7 @@ def test_fixed_topology_bspline_loft_preserves_mixed_patch_dispatch(
         weight_index,
         weights.at[0, 0].multiply(1.01),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     realization = differentiable.kernel.realize(state)
     realized_frame = realization.atlas.frame(indices, references)
     assert np.array_equal(np.asarray(realization.faces), np.asarray(model.mesh_faces))
@@ -936,7 +936,7 @@ def test_fixed_topology_brep_preserves_connectivity_and_shape_gradients(
 
     initial = volume(jnp.asarray(1.0))
     derivative = jax.grad(volume)(jnp.asarray(1.0))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     realization = geometry.kernel.realize(geometry.state)
     assert np.array_equal(np.asarray(realization.faces), np.asarray(model.mesh_faces))
     assert float(realization.seam_residual) < 1e-10

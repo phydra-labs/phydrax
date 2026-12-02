@@ -632,7 +632,8 @@ def test_exchange_gather_and_transpose_are_exact_adjoints(
     np.testing.assert_allclose(np.asarray(vjp), expected, rtol=1e-14, atol=1e-14)
     np.testing.assert_allclose(np.asarray(mixed), expected, rtol=1e-14, atol=1e-14)
     np.testing.assert_allclose(
-        np.asarray(tangent), 2.0 * np.tile(np.asarray(owned), (owners, 1))
+        np.asarray(tangent),
+        2.0 * np.tile(np.asarray(owned, dtype=np.float64), (owners, 1)),
     )
     # <gather(x), y> == <x, transpose(y)> summed over owners: no owner-count
     # scaling and every contribution returned exactly once.

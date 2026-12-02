@@ -2536,7 +2536,9 @@ def _sensor_observations(sensors: int, /) -> Callable[[tuple[Any, ...]], tuple[A
     c, m = phx.solver.coupling, phx.measurement
     side = int(round(np.sqrt(sensors)))
     local = (np.arange(side) + 0.5) / side
-    grid = np.stack(np.meshgrid(local, local, indexing="xy"), -1).reshape(-1, 2)
+    grid = np.stack(
+        np.meshgrid(local, local, indexing="xy"), -1, dtype=np.float64
+    ).reshape(-1, 2)
     quantity = m.QuantitySpec(
         "benchmark", "temperature", "temperature", phx.units.KELVIN, "temperature"
     )

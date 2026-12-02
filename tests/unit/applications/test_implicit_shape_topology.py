@@ -13,7 +13,6 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax import Array
-from jaxtyping import PyTree
 
 import phydrax as phx
 from phydrax._strict import StrictModule
@@ -62,6 +61,7 @@ from phydrax.optim import (
     StateAcceptancePolicy,
 )
 from phydrax.sparse import EdgeRelation, SparseCoordinateOperator
+from phydrax.typing import PyTree
 
 
 @final

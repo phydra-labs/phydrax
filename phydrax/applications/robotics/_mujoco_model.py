@@ -202,7 +202,7 @@ def mujoco_host_availability() -> BackendAvailability:
     return probe_backend(
         MUJOCO_HOST_CAPABILITIES,
         module="mujoco",
-        requirement="install the optional mujoco provider to adapt compiled models",
+        requirement="install phydrax[robotics] (optional mujoco provider) to adapt compiled models",
         distributions=("mujoco",),
     )
 

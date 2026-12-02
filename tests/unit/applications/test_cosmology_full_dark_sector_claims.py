@@ -289,7 +289,6 @@ def test_dark_sector_claim_rejects_missing_required_physics_evidence() -> None:
 
 
 def _promotion_trust() -> Any:
-    pytest.importorskip("cryptography")
     role_keys = {
         "criterion-approver": ("criterion-key",),
         "executor": ("executor-key",),

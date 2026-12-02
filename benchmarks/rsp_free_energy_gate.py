@@ -139,7 +139,8 @@ def potentials(p: Matrix, c: Matrix, theta: float, target: int) -> Matrix:
     rows, columns = np.nonzero(p)
     augmented = sparse.csr_matrix(
         (theta * c[rows, columns] - np.log(p[rows, columns]), (rows, columns)),
-        shape=p.shape,
+        shape=(p.shape[0], p.shape[1]),
+        dtype=np.float64,
     )
     return np.asarray(dijkstra(augmented.T, indices=target), dtype=np.float64)
 
@@ -188,11 +189,21 @@ def physical_gmres(
     )
     w[target, :] = 0.0
     keep = np.arange(p.shape[0]) != target
-    a = sparse.csr_matrix(np.eye(p.shape[0] - 1) - w[np.ix_(keep, keep)])
+    a = sparse.csr_matrix(
+        np.eye(p.shape[0] - 1, dtype=np.float64) - w[np.ix_(keep, keep)],
+        dtype=np.float64,
+    )
     y = np.ones(p.shape[0], dtype=np.float64)
-    y[keep], _ = gmres(a, w[keep, target], rtol=1e-11, atol=0.0, restart=50, maxiter=100)
+    y[keep], _ = gmres(
+        a, w[keep, target].reshape((-1,)), rtol=1e-11, atol=0.0, restart=50, maxiter=100
+    )
     moment, _ = gmres(
-        a, ((w * c) @ y)[keep], rtol=1e-11, atol=0.0, restart=50, maxiter=100
+        a,
+        ((w * c) @ y)[keep].reshape((-1,)),
+        rtol=1e-11,
+        atol=0.0,
+        restart=50,
+        maxiter=100,
     )
     with np.errstate(divide="ignore", invalid="ignore"):
         return (h[keep] - np.log(y[keep])) / theta, moment / y[keep]

@@ -95,17 +95,17 @@ def _replay(runtime: Any, initial: Any, realized: Any, mode: Any, block_size: An
     )
     started = time.perf_counter()
     result = plan.rollout(initial)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     jax.block_until_ready(result.final_state.transport_state.cell_state)
     duration = time.perf_counter() - started
     reference = realized.final_state.transport_state
     final = result.final_state.transport_state
     return {
         "duration_seconds": duration,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "cell_defect": float(jnp.max(jnp.abs(final.cell_state - reference.cell_state))),
         "magnetic_defect": float(
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             jnp.max(jnp.abs(final.magnetic_flux - reference.magnetic_flux))
         ),
         "all_intervals_accepted": bool(jnp.all(result.accepted)),

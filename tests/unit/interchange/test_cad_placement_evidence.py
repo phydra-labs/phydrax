@@ -194,10 +194,10 @@ def test_exchange_qualifies_reused_use_ids_and_preserves_full_paths(
     assert assembly_use_label(None, "x") != assembly_use_label("root", "x")
     assert assembly_use_label("a:b", "c") != assembly_use_label("a", "b:c")
 
-    for extension, writer, reader in (
-        ("step", write_step, read_step),
-        ("iges", write_iges, read_iges),
-        ("brep", write_brep_text, read_brep_text),
+    for extension, writer in (
+        ("step", write_step),
+        ("iges", write_iges),
+        ("brep", write_brep_text),
     ):
         path = tmp_path / f"qualified.{extension}"
         exported = writer(model, path)
@@ -206,10 +206,24 @@ def test_exchange_qualifies_reused_use_ids_and_preserves_full_paths(
         ]
         assert len(labels) == len(set(labels))
         assert expected <= set(labels)
-        kwargs = {"source_length_unit": METER} if extension == "brep" else {}
-        restored = reader(
-            path, CadImportPolicy(contract), trusted_root=tmp_path, **kwargs
-        )
+        match extension:
+            case "step":
+                restored = read_step(
+                    path, CadImportPolicy(contract), trusted_root=tmp_path
+                )
+            case "iges":
+                restored = read_iges(
+                    path, CadImportPolicy(contract), trusted_root=tmp_path
+                )
+            case "brep":
+                restored = read_brep_text(
+                    path,
+                    CadImportPolicy(contract),
+                    trusted_root=tmp_path,
+                    source_length_unit=METER,
+                )
+            case _:
+                raise AssertionError(f"unexpected extension {extension!r}")
         imported_labels = [
             key for key, _ in restored.provenance if key.startswith("assembly-use:")
         ]

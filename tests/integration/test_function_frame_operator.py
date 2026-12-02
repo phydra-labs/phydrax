@@ -187,7 +187,7 @@ def test_function_frame_reconstructor_trains_through_fit_operator() -> None:
         batch_size=2,
     )
     updated = _trainable_arrays(result.last_execution_model)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     prediction = result.trained_operator.predict(dataset.batch)
 
     assert result.completed_steps == 1

@@ -53,7 +53,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from jax.sharding import NamedSharding, PartitionSpec
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._data_plane import (
     epoch_shard,
@@ -756,7 +757,7 @@ class AtomisticDataParallelReduction(AbstractAtomisticObjectiveReduction):
         )
 
     @property
-    def reduction_id(self) -> str:
+    def reduction_id(self) -> str:  # ty: ignore[incompatible-property-override]
         """Host decoding of the canonical reduction digest."""
         return self.reduction_identity.fingerprint()
 

@@ -1,22 +1,25 @@
-"""Key annotations and closed selector aliases must be valid type forms."""
+"""Key, PyTree, and closed selector aliases must be valid type forms."""
 
 from __future__ import annotations
 
-from typing import Literal, TypeAlias
+from typing import Any, Literal, TypeAlias
 
 from jax import Array
-from jaxtyping import Key
+
+from phydrax.typing import PRNGKey, PyTree
 
 
 Mode: TypeAlias = Literal["dense", "sparse"]
 UndeclaredMode: type = Literal["dense", "sparse"]  # ty: ignore[invalid-assignment]
 
 
-def draw(key: Key[Array, ""], /) -> Array:
+def draw(key: PRNGKey, /) -> Array:
     return key
 
 
-def bare(key: Key, /) -> None: ...  # ty: ignore[invalid-type-form]
+def accept_tree(
+    tree: PyTree, typed: PyTree[Array], nested: PyTree[dict[str, Any]], /
+) -> None: ...
 
 
 def select(mode: Mode, /) -> None: ...

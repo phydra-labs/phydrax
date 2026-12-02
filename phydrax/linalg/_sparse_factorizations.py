@@ -2513,7 +2513,7 @@ def _supernodal_refresh_jvp(
     callback: _SupernodalFactorCallback,
     primals: tuple[Array],
     tangents: tuple[Array],
-) -> tuple[tuple[Array, ...], tuple[Array, ...]]:
+) -> tuple[tuple[Array, ...], tuple[Array | np.ndarray, ...]]:
     """Exact panel tangents from the refreshed panels, at every order.
 
     The panel tangent solves the linearized factor identity with the stored

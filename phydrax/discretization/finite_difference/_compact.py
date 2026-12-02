@@ -214,8 +214,8 @@ def _modified_symbol_error(
 class PreparedCompactOperator(AbstractLinearOperator):
     """Tensor-axis periodic compact action using a structured cyclic line solve."""
 
-    source: ArraySpace
-    target: ArraySpace
+    source: ArraySpace  # ty: ignore[incompatible-mutable-override]
+    target: ArraySpace  # ty: ignore[incompatible-mutable-override]
     grid: PreparedTensorGrid
     line_operator: BasePlusLowRankLinearOperator
     prepared_line_solve: PreparedLowRankSolve

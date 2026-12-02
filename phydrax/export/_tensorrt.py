@@ -23,7 +23,7 @@ import re
 import sys
 import tempfile
 import threading
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType
@@ -204,7 +204,7 @@ def import_tensorrt() -> tuple[ModuleType, ModuleType]:
 @contextmanager
 def _snapshot_plugin_dsos(
     digests: Sequence[tuple[str, str]], /
-) -> Iterator[dict[str, str]]:
+) -> Generator[dict[str, str], None, None]:
     """Bind each DSO digest to the private bytes that the native loader reads."""
     if not digests:
         yield {}

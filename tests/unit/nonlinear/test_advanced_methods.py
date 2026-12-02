@@ -51,7 +51,7 @@ class _NoDenseDistinctJacobian(la.AbstractLinearOperator):
     def adjoint_mv(self, vector: Any) -> Any:
         return self.transpose_mv(vector)
 
-    # ty: ignore[invalid-method-override]
+    # ty: ignore[incompatible-method-override]
     def _materialize(self) -> None:
         raise AssertionError("The distinct-space Jacobian must remain matrix-free.")
 
@@ -85,7 +85,7 @@ class _NoMaterializeArrayOperator(la.AbstractLinearOperator):
         covector = self.target.riesz(self.target.validate(vector))
         return self.source.inverse_riesz(jnp.conj(self.matrix.T) @ covector)
 
-    # ty: ignore[invalid-method-override]
+    # ty: ignore[incompatible-method-override]
     def _materialize(self) -> None:
         raise AssertionError("The supplied nonlinear setup must remain matrix-free.")
 

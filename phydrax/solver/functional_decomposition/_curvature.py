@@ -35,12 +35,14 @@ from .._functional_solver import FunctionalSolver
 
 
 if TYPE_CHECKING:
-    import optax
-
     from ...optim._evolution_strategy import AbstractDistributionEvolutionMethod
     from ...optim._kfac._config import KFAC
     from ...optim._mirror_descent import AbstractMirrorOptimizer
     from ...optim._riemannian import AbstractRiemannianOptimizer
+    from ...optim._transformation import (
+        GradientTransformationExtraArgsLike,
+        GradientTransformationLike,
+    )
     from ._prepare import PreparedFunctionalDecomposition
 
 
@@ -190,8 +192,8 @@ def solve_decomposition_kfac(
     /,
     *,
     num_iter: int,
-    optimizer: optax.GradientTransformation
-    | optax.GradientTransformationExtraArgs
+    optimizer: GradientTransformationLike
+    | GradientTransformationExtraArgsLike
     | AbstractDistributionEvolutionMethod
     | KFAC
     | AbstractMirrorOptimizer

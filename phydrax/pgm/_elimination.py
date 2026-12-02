@@ -21,6 +21,7 @@ from jax.typing import ArrayLike
 from .._fingerprint import canonical_fingerprint
 from .._probability import AbstractProbabilityLaw
 from .._strict import StrictModule
+from ..domain._measure import MeasureKind
 from ..typing import checked, PRNGKey
 from ._kernel import FactorGraphResourcePolicy
 from ._model import (
@@ -568,7 +569,7 @@ class NormalizedFactorGraphLaw(AbstractProbabilityLaw):
         return ()
 
     @property
-    def density_measure_kind(self) -> str:
+    def density_measure_kind(self) -> MeasureKind:
         return "counting"
 
     def contains(self, value: ArrayLike, /) -> Array:

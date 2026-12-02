@@ -7,7 +7,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
-import opt_einsum as oe
+import numpy as np
 import pytest
 
 from phydrax.tensor_network._boundary_mps import (
@@ -297,7 +297,13 @@ def test_ttn_messages_equal_direct_exact_contraction() -> None:
     result = contract_tree_messages(
         TreeTensorNetwork(structure, (leaf0, leaf1, branch, root))
     )
-    expected = oe.contract("ia,jb,abc,c->ij", leaf0, leaf1, branch, root)
+    expected = np.einsum(
+        "ia,jb,abc,c->ij",
+        np.asarray(leaf0),
+        np.asarray(leaf1),
+        np.asarray(branch),
+        np.asarray(root),
+    )
     assert result.evidence.exact
     assert result.evidence.accepted
     assert jnp.allclose(result.value, expected)

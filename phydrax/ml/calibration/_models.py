@@ -11,9 +11,9 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 from jax import Array
-from jaxtyping import PyTree
 
 import phydrax.ein as ein
+from phydrax.typing import PyTree
 
 from ..._differentiation import (
     DerivativeContract,
@@ -288,7 +288,7 @@ class PlattCalibrationModel(AbstractFittedModel):
     slope: Array
     intercept: Array
     labels: Array = fixed_field()
-    target_schema: TargetSchema
+    target_schema: TargetSchema  # ty: ignore[incompatible-mutable-override]
     case_shape: tuple[int, ...] = eqx.field(static=True)
     in_size: int = eqx.field(static=True)
     out_size: int = eqx.field(static=True)
@@ -346,7 +346,7 @@ class PlattCalibrationModel(AbstractFittedModel):
 class TemperatureCalibrationModel(AbstractFittedModel):
     temperature: Array
     labels: Array = fixed_field()
-    target_schema: TargetSchema
+    target_schema: TargetSchema  # ty: ignore[incompatible-mutable-override]
     case_shape: tuple[int, ...] = eqx.field(static=True)
     in_size: int = eqx.field(static=True)
     out_size: int = eqx.field(static=True)
@@ -400,7 +400,7 @@ class VectorCalibrationModel(AbstractFittedModel):
     scale: Array
     bias: Array
     labels: Array = fixed_field()
-    target_schema: TargetSchema
+    target_schema: TargetSchema  # ty: ignore[incompatible-mutable-override]
     case_shape: tuple[int, ...] = eqx.field(static=True)
     in_size: int = eqx.field(static=True)
     out_size: int = eqx.field(static=True)
@@ -457,7 +457,7 @@ class MatrixCalibrationModel(AbstractFittedModel):
     matrix: Array
     bias: Array
     labels: Array = fixed_field()
-    target_schema: TargetSchema
+    target_schema: TargetSchema  # ty: ignore[incompatible-mutable-override]
     case_shape: tuple[int, ...] = eqx.field(static=True)
     in_size: int = eqx.field(static=True)
     out_size: int = eqx.field(static=True)
@@ -514,7 +514,7 @@ class MulticlassCalibrationModel(AbstractFittedModel):
     slope: Array
     intercept: Array
     labels: Array = fixed_field()
-    target_schema: TargetSchema
+    target_schema: TargetSchema  # ty: ignore[incompatible-mutable-override]
     case_shape: tuple[int, ...] = eqx.field(static=True)
     in_size: int = eqx.field(static=True)
     out_size: int = eqx.field(static=True)
@@ -958,7 +958,7 @@ class IsotonicCalibrationModel(AbstractFittedModel):
     values: Array
     block_count: Array
     labels: Array = fixed_field()
-    target_schema: TargetSchema
+    target_schema: TargetSchema  # ty: ignore[incompatible-mutable-override]
     case_shape: tuple[int, ...] = eqx.field(static=True)
     in_size: int = eqx.field(static=True)
     out_size: int = eqx.field(static=True)
@@ -1032,7 +1032,7 @@ class SmoothIsotonicCalibrationModel(AbstractFittedModel):
     values: Array
     block_count: Array
     labels: Array = fixed_field()
-    target_schema: TargetSchema
+    target_schema: TargetSchema  # ty: ignore[incompatible-mutable-override]
     bandwidth: Array
     case_shape: tuple[int, ...] = eqx.field(static=True)
     in_size: int = eqx.field(static=True)
@@ -1247,7 +1247,7 @@ class CalibratedClassifierModel(AbstractFittedModel):
     base_model: AbstractArrayModel
     calibration_model: AbstractArrayModel
     labels: Array = fixed_field()
-    target_schema: TargetSchema
+    target_schema: TargetSchema  # ty: ignore[incompatible-mutable-override]
     in_size: int = eqx.field(static=True)
     out_size: int = eqx.field(static=True)
 

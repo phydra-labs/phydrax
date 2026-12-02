@@ -5,12 +5,13 @@
 
 from typing import Any
 
-import blackjax
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import pytest
 
 import phydrax as phx
+from phydrax._sampling._hamiltonian_primitives import build_hmc_kernel, hmc_init
 from phydrax.uq._causal_hmc import build_causal_hmc_kernel
 
 
@@ -31,14 +32,14 @@ def _posterior_problem() -> Any:
     )
 
 
-def test_dense_causal_hmc_matches_blackjax_endpoint_energy_and_decision() -> None:
+def test_dense_causal_hmc_matches_sequential_endpoint_energy_and_decision() -> None:
     for block_size in (3, 8):
-        state = blackjax.hmc.init(jnp.asarray([0.3, -0.2]), _logdensity)
+        state = hmc_init(jnp.asarray([0.3, -0.2]), _logdensity)
         key = jax.random.key(11)
         step_size = jnp.asarray(0.1)
         inverse_mass = jnp.asarray([1.0, 0.8])
         steps = 8
-        sequential_state, sequential_info = blackjax.hmc.build_kernel()(
+        sequential_state, sequential_info = build_hmc_kernel()(
             key,
             state,
             _logdensity,
@@ -90,12 +91,12 @@ def test_dense_causal_hmc_matches_blackjax_endpoint_energy_and_decision() -> Non
 
 
 def test_pair_hutchinson_causal_hmc_converges_to_sequential_trace() -> None:
-    state = blackjax.hmc.init(jnp.asarray([0.3, -0.2]), _logdensity)
+    state = hmc_init(jnp.asarray([0.3, -0.2]), _logdensity)
     key = jax.random.key(12)
     step_size = jnp.asarray(0.08)
     inverse_mass = jnp.asarray([1.0, 0.8])
     steps = 10
-    _, sequential_info = blackjax.hmc.build_kernel()(
+    _, sequential_info = build_hmc_kernel()(
         key,
         state,
         _logdensity,
@@ -123,7 +124,6 @@ def test_pair_hutchinson_causal_hmc_converges_to_sequential_trace() -> None:
     assert bool(causal_info.causal_converged)
     assert float(causal_info.causal_maximum_residual) < 1e-8
     assert jnp.allclose(
-        # ty: ignore[invalid-argument-type]
         causal_info.proposal.position,
         sequential_info.proposal.position,
         atol=2e-8,
@@ -289,7 +289,7 @@ def test_default_pair_hutchinson_causal_hmc_produces_draws() -> None:
 def test_causal_hmc_exposes_low_memory_adjoint_end_to_end(
     route: phx.nonlinear.CausalAdjointRoute,
 ) -> None:
-    state = blackjax.hmc.init(jnp.asarray([0.3, -0.2], dtype=jnp.float64), _logdensity)
+    state = hmc_init(jnp.asarray([0.3, -0.2], dtype=jnp.float64), _logdensity)
     key = jax.random.key(94)
     policy = phx.nonlinear.CausalAdjointPolicy(
         route,
@@ -333,3 +333,19 @@ def test_causal_hmc_exposes_low_memory_adjoint_end_to_end(
     assert jnp.allclose(low_info.acceptance_rate, dense_info.acceptance_rate, atol=2e-11)
     assert low_info.is_accepted == dense_info.is_accepted
     assert phx.uq.CausalHMCConfig(adjoint=policy).as_dict()["adjoint_route"] == route
+
+
+def test_causal_hmc_refuses_asymmetric_dense_metric() -> None:
+    kernel = build_causal_hmc_kernel(phx.uq.CausalHMCConfig(linearization="dense-exact"))
+    state = hmc_init(jnp.zeros(2), _logdensity)
+    # A Cholesky of the symmetrized metric would succeed while the original
+    # off-diagonal entries are not a consistent precision for the momentum draw.
+    with pytest.raises(eqx.EquinoxRuntimeError, match="symmetric and positive definite"):
+        kernel(
+            jax.random.key(4),
+            state,
+            _logdensity,
+            0.1,
+            jnp.asarray([[2.0, 0.8], [0.0, 1.0]]),
+            1,
+        )

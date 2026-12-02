@@ -343,7 +343,7 @@ def test_solver_failure_freezes_state_and_dimension_and_density_guards_reject() 
     problem = _scalar_linear_problem()
     failed = phx.uq.bellman_filter(problem, method="optimization", optimizer_max_steps=1)
 
-    assert failed.status[0] == phx.uq.BELLMAN_INITIALIZATION_OPTIMIZER_FAILURE
+    assert failed.status[0] == phx.uq.BELLMAN_PREDICTION_OPTIMIZER_FAILURE
     assert jnp.allclose(failed.filtered_modes[0], problem.model.prior.location)
     with pytest.raises(ValueError, match="max_dimension"):
         phx.uq.bellman_filter(problem, max_dimension=0)

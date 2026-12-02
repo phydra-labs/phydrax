@@ -3,7 +3,6 @@ from typing import Any
 import equinox as eqx
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 
 import phydrax as phx
 from phydrax.stochastic._state_time import trajectory_state_time_samples
@@ -56,7 +55,7 @@ def test_dimension_100_ornstein_uhlenbeck_score_improves_over_zero_field() -> No
     )
     trained = solver.solve(
         num_iter=100,
-        optim=optax.adam(0.05),
+        optim=phx.optim.adam(0.05),
         jit=True,
         keep_best=False,
         log_every=0,

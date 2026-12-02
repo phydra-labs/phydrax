@@ -4,7 +4,7 @@
 
 
 import warnings
-from typing import Any
+from typing import Any, Literal
 
 import equinox as eqx
 import jax
@@ -161,8 +161,8 @@ def _as_scalar(x: Any) -> Any:
 
 
 class _ScalarLatentModel(_AbstractBaseModel):
-    in_size: int | str
-    out_size: int | str
+    in_size: int | Literal["scalar"]
+    out_size: int | Literal["scalar"]
 
     def __init__(self) -> None:
         self.in_size = "scalar"

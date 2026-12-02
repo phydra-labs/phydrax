@@ -85,7 +85,7 @@ if not bool(solution.backend_successful & neighborhood.successful):
 
 print("solver", solution.resolved_method)
 print("particle count", particle_count)
-# ty: ignore[unresolved-attribute]
+# ty: ignore[missing-attribute]
 print("cell shape", compiled.dynamics.neighborhood.cell_shape)
 print("pair count", int(neighborhood.pair_count))
 print("maximum cell occupancy", int(neighborhood.maximum_cell_occupancy))

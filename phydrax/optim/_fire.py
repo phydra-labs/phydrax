@@ -28,7 +28,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array, core
 from jax.typing import ArrayLike, DTypeLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._strict import StrictModule
 from ..typing import Bool, Float, Int32

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from abc import abstractmethod
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import equinox as eqx
 import jax
@@ -27,7 +28,12 @@ class ReducedPotentialEvaluation(StrictModule):
 
 
 class AbstractReducedPotential(StrictModule, NonTrainableState):
-    event_shape: eqx.AbstractVar[tuple[int, ...]]
+    if TYPE_CHECKING:
+
+        @property
+        def event_shape(self) -> tuple[int, ...]: ...
+    else:
+        event_shape: eqx.AbstractVar[tuple[int, ...]]
     potential_id: eqx.AbstractVar[str]
 
     @abstractmethod

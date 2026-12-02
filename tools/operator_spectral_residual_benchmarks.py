@@ -155,16 +155,16 @@ def run_operator_spectral_residual_benchmark(
     )
     exact = jnp.sin(2.0 * jnp.pi * x)
     source = (2.0 * jnp.pi) ** 2 * exact
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     state = poisson.project_state(exact)
     args = {"source": source}
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     poisson_energy = poisson.residual_energy(state, args)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     gradient = jax.grad(lambda value: poisson.residual_energy(value, args))(state)
     gradient_norm = jnp.sqrt(jnp.real(jnp.vdot(gradient, gradient)))
     _, first, steady = _measure(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         lambda value: poisson.residual_energy(value, args),
         state,
         repeats,
@@ -191,7 +191,7 @@ def run_operator_spectral_residual_benchmark(
         mixed_space.axes[0].nodes[:, None]
         + jnp.sin(2.0 * jnp.pi * mixed_space.axes[1].nodes)[None, :]
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     mixed_energy = mixed.residual_energy(mixed.project_state(mixed_values))
 
     wave_number = count // 2 - 1
@@ -212,9 +212,9 @@ def run_operator_spectral_residual_benchmark(
             dealiasing=phx.discretization.PolynomialClosureDealiasingPlan(2),
         ),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     retained_energy = retained.residual_energy(high_state)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     full_energy = full.residual_energy(high_state)
     expected = jnp.asarray(0.125, dtype=full_energy.dtype)
     values = jnp.asarray(
@@ -230,7 +230,7 @@ def run_operator_spectral_residual_benchmark(
     finite = bool(jnp.all(jnp.isfinite(values)))
     return OperatorSpectralResidualBenchmarkRecord(
         mode_count=count,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         closure_count=full.evaluation.num_modes,
         poisson_residual_energy=float(poisson_energy),
         poisson_gradient_norm=float(gradient_norm),

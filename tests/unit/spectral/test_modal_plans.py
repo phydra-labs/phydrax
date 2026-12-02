@@ -125,12 +125,13 @@ def test_sparse_stiffness_solver_recovers_path_graph_low_modes() -> None:
     count = 300
     stiffness = scipy_sparse.diags(
         (
-            -np.ones(count - 1),
-            np.concatenate(([1.0], np.full(count - 2, 2.0), [1.0])),
-            -np.ones(count - 1),
+            [-1.0] * (count - 1),
+            [1.0, *([2.0] * (count - 2)), 1.0],
+            [-1.0] * (count - 1),
         ),
         offsets=(-1, 0, 1),
         format="csr",
+        dtype=np.float64,
     )
     mass = scipy_sparse.eye(count, format="csr")
 

@@ -15,9 +15,9 @@ import jax.random as jr
 import numpy as np
 from jax import Array
 from jax.flatten_util import ravel_pytree
-from jaxtyping import PyTree
 
 import phydrax.ein as ein
+from phydrax.typing import PyTree
 
 from .._polynomial._orthogonal import standard_normal_hermite_rule_data
 from .._strict import StrictModule

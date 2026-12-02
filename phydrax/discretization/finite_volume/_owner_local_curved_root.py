@@ -389,7 +389,9 @@ def _aggregate_root_results(
         source_native = np.asarray(refinement.source_measures, dtype=np.float64)
         target_native = np.asarray(refinement.target_measures, dtype=np.float64)
         source_errors = np.asarray(integration.source_errors, dtype=np.float64)[:, 0]
-        target_errors = np.asarray(integration.target_errors, dtype=np.float64)[:, 0]
+        packet_target_errors = np.asarray(integration.target_errors, dtype=np.float64)[
+            :, 0
+        ]
         source_coordinate_bounds = np.asarray(
             integration.source_coordinate_bounds, dtype=np.float64
         )
@@ -443,12 +445,12 @@ def _aggregate_root_results(
                 target_bounds_by_id.get(key), target_coordinate_bounds[row]
             )
             target_errors_by_id[key] = max(
-                target_errors_by_id.get(key, 0.0), float(target_errors[row])
+                target_errors_by_id.get(key, 0.0), float(packet_target_errors[row])
             )
             expected = float(target_measure_array[target_index[key]])
             if abs(expected - float(target_native[row])) > _measure_limit(
                 float(target_native[row]),
-                float(target_errors[row]),
+                float(packet_target_errors[row]),
                 target_coordinate_bounds[row],
                 integration_policy,
             ):

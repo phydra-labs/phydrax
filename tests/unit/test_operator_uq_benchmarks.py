@@ -7,7 +7,6 @@ import json
 from typing import Any
 
 import jax.numpy as jnp
-import polars as pl
 
 from tools.operator_benchmarks import (
     calibration_case_checksum,
@@ -82,12 +81,16 @@ def test_operator_uq_suite_runs_grid_and_point_cloud_and_serializes(
         for evaluation in result.evaluations
     )
 
-    json_path, parquet_path = save_operator_uq_artifacts(tmp_path, suite)
+    json_path, table_path = save_operator_uq_artifacts(tmp_path, suite)
     payload = json.loads(json_path.read_text(encoding="utf-8"))
-    table = pl.read_parquet(parquet_path)
+    rows = [
+        json.loads(line)
+        for line in table_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
     assert payload["metadata"]["commit_identity"] == "unit-test"
-    assert set(table["architecture"]) == {"fno", "deeponet"}
-    assert table.height == sum(len(result.evaluations) for result in suite.results)
+    assert {row["architecture"] for row in rows} == {"fno", "deeponet"}
+    assert len(rows) == sum(len(result.evaluations) for result in suite.results)
 
 
 def test_operator_uq_projection_laplace_preserves_operator_geometry() -> None:

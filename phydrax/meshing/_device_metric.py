@@ -5074,7 +5074,7 @@ def _prepared_metric(adaptation: PreparedMeshAdaptation, /) -> Any:
     _validate_classification(
         state, topology, _periodic_state_context(mesh, source, state, topology, mode)
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     vertex_capacity, cell_capacity = policy.device_policy.capacities(
         vertex_count, cell_count
     )
@@ -5325,7 +5325,7 @@ def _outcome(
         native.lineage,
         native.stencil,
         native.transfer,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         _target_metric(adaptation.request.metric, native.target.mesh, metric),
         evidence,
         None,

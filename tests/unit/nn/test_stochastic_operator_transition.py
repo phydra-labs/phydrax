@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, Literal
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -12,8 +12,8 @@ import phydrax as phx
 class _BrownianFieldOperator(phx.nn.operator.AbstractProbabilisticOperatorModel):
     scale_power: Array
     uncertainty_source: str
-    in_size: str
-    out_size: str
+    in_size: Literal["scalar"]
+    out_size: Literal["scalar"]
 
     def __init__(
         self, scale_power: Any = 0.5, uncertainty_source: Any = "process"

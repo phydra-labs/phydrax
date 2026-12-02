@@ -53,7 +53,10 @@ def is_ase_calculator_available() -> bool:
 
 def require_ase_calculator() -> Any:
     if not is_ase_calculator_available():
-        raise ImportError("ASE calculator execution requires optional dependency 'ase'.")
+        raise ImportError(
+            "ASE calculator execution requires optional dependency 'ase'; "
+            "install phydrax[atomistic]."
+        )
     return importlib.import_module("ase")
 
 

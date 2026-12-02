@@ -160,7 +160,6 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.RESIDENT_FILE,
                 ("read",),
                 revision="safe-explicit-schema",
-                dependency="chemistry",
                 capabilities=("species", "reactions"),
             ),
             _capability(
@@ -188,7 +187,6 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read", "write"),
                 revision="profile-required",
-                dependency="h5py",
                 capabilities=("hierarchical-arrays", "chunking"),
                 losses=("no-generic-semantic-interpretation",),
             ),
@@ -199,7 +197,7 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read",),
                 revision="cf-profile",
-                dependency="geophysical-data",
+                dependency="geo",
                 capabilities=("named-dimensions", "coordinates", "units"),
             ),
             _capability(
@@ -209,7 +207,7 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.DIRECTORY_STORE,
                 ("read",),
                 revision="explicit-codec-profile",
-                dependency="geophysical-data",
+                dependency="geo",
                 capabilities=("chunked-arrays",),
             ),
             _capability(
@@ -219,7 +217,7 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read",),
                 revision="provider-profile",
-                dependency="geophysical-data",
+                dependency="grib",
                 capabilities=("forecast-fields",),
             ),
             _capability(
@@ -229,7 +227,7 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read",),
                 revision="explicit-raster-profile",
-                dependency="geophysics-io",
+                dependency="geo",
                 capabilities=("raster", "crs", "nodata"),
             ),
             _capability(
@@ -257,7 +255,7 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read",),
                 revision="3",
-                dependency="geophysics-io",
+                dependency="geo",
                 capabilities=("waveforms",),
             ),
             _capability(
@@ -267,7 +265,6 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read",),
                 revision="provider-profile",
-                dependency="geophysics-io",
                 capabilities=("waveforms",),
             ),
             _capability(
@@ -277,7 +274,6 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.RESIDENT_FILE,
                 ("read",),
                 revision="fdsn-stationxml",
-                dependency="geophysics-io",
                 capabilities=("station-metadata",),
             ),
             _capability(
@@ -296,7 +292,6 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read",),
                 revision="provider-profile",
-                dependency="geophysics-io",
                 capabilities=("observations",),
             ),
             _capability(
@@ -306,7 +301,6 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.RESIDENT_FILE,
                 ("read",),
                 revision="explicit-subset",
-                dependency="geophysics-io",
                 capabilities=("curves", "depth"),
             ),
             _capability(
@@ -343,17 +337,15 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read",),
                 revision="explicit-profile",
-                dependency="radar-cfradial",
                 capabilities=("radar-sweeps",),
             ),
             _capability(
                 "las-point-cloud",
                 "measurement",
-                (".las", ".laz"),
+                (".las",),
                 CarrierKind.SEEKABLE_FILE,
                 ("read",),
                 revision="explicit-profile",
-                dependency="lidar-las",
                 capabilities=("point-cloud",),
             ),
             _capability(
@@ -363,13 +355,12 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read",),
                 revision="explicit-profile",
-                dependency="e57",
                 capabilities=("point-cloud",),
             ),
             _capability(
                 "rosbag",
                 "measurement",
-                (".bag", ".db3"),
+                (".bag", ".db3", ".mcap"),
                 CarrierKind.RESOURCE_SET,
                 ("read",),
                 revision="explicit-profile",
@@ -383,7 +374,6 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read",),
                 revision="explicit-profile",
-                dependency="sonar-xtf",
                 capabilities=("sonar-pings",),
             ),
             _capability(
@@ -393,7 +383,7 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.RESIDENT_FILE,
                 ("read",),
                 revision="explicit-sop-profiles",
-                dependency="imaging-dicom",
+                dependency="imaging",
                 capabilities=("pixels", "patient-space", "radiotherapy"),
             ),
             _capability(
@@ -403,7 +393,6 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read", "write"),
                 revision="nifti-1",
-                dependency="imaging-nifti",
                 capabilities=("volume", "affine", "units"),
             ),
             _capability(
@@ -413,7 +402,6 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read",),
                 revision="provider-profile",
-                dependency="imaging-nifti",
                 capabilities=("volume", "affine"),
             ),
             _capability(
@@ -423,7 +411,6 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read", "write"),
                 revision="laser-envelope-subset",
-                dependency="h5py",
                 capabilities=("complex-field", "axes", "units"),
             ),
             _capability(
@@ -433,7 +420,6 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read", "write"),
                 revision="openpmd-1.1.0-meshes",
-                dependency="h5py",
                 capabilities=(
                     "cartesian",
                     "theta-mode",
@@ -457,7 +443,6 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read", "write"),
                 revision="openpmd-1.1.0-particles",
-                dependency="h5py",
                 capabilities=("particle-identity", "iteration-tracks", "units"),
                 losses=("proper-accelerations",),
             ),
@@ -468,7 +453,6 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read",),
                 revision="smilei-5.1-openpmd-1.0.0-scalar-fields",
-                dependency="h5py",
                 capabilities=("cartesian", "field-records", "staggering", "units"),
                 losses=("periodic-duplicate-samples",),
             ),
@@ -488,7 +472,6 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read",),
                 revision="puffin-2.1-integrated-one-dimensional",
-                dependency="h5py",
                 capabilities=("temporal-power", "scaled-frame", "units"),
                 losses=("sub-wavelength-structure", "harmonic-content"),
             ),
@@ -546,7 +529,6 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read", "write"),
                 revision="vtkhdf-2.3-unstructured-native",
-                dependency="h5py",
                 capabilities=(
                     "unstructured-cells",
                     "high-order-lagrange-and-serendipity",
@@ -564,7 +546,6 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read", "write"),
                 revision="cgns-sids-hdf5-native",
-                dependency="h5py",
                 capabilities=(
                     "multi-zone-unstructured",
                     "high-order-lagrange-and-serendipity",
@@ -715,7 +696,6 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.RESOURCE_SET,
                 ("read", "write"),
                 revision="xdmf-3.0-hdf5-native",
-                dependency="h5py",
                 capabilities=(
                     "unstructured-cells",
                     "high-order-lagrange-and-serendipity",
@@ -773,7 +753,7 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read",),
                 revision="gdstk-profile",
-                dependency="layout-interop",
+                dependency="layout",
                 capabilities=("polygons", "hierarchy"),
             ),
             _capability(
@@ -783,7 +763,7 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read",),
                 revision="gdstk-profile",
-                dependency="layout-interop",
+                dependency="layout",
                 capabilities=("polygons", "hierarchy"),
             ),
             _capability(
@@ -801,8 +781,7 @@ _BASE_CAPABILITIES = tuple(
                 (".fmu",),
                 CarrierKind.ARCHIVE,
                 ("read",),
-                revision="fmi-2-model-exchange",
-                dependency="fmi",
+                revision="fmi-2-co-simulation",
                 capabilities=("model-description", "binary-provider"),
             ),
             _capability(
@@ -821,7 +800,6 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read", "write", "append"),
                 revision="explicit-profile",
-                dependency="atomistic-interop",
                 capabilities=("trajectory", "units"),
             ),
             _capability(
@@ -894,7 +872,7 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read",),
                 revision="explicit-tree-profile",
-                dependency="hep-columnar",
+                dependency="root",
                 capabilities=("columnar-events",),
             ),
             _capability(
@@ -904,7 +882,6 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read",),
                 revision="explicit-profile",
-                dependency="openmc",
                 capabilities=("tallies", "run-metadata"),
             ),
             _capability(
@@ -914,7 +891,6 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read",),
                 revision="explicit-profile",
-                dependency="dagmc",
                 capabilities=("geometry", "material-tags"),
             ),
             _capability(
@@ -1002,7 +978,6 @@ _ADDITIONAL_CAPABILITIES = (
         CarrierKind.SEEKABLE_FILE,
         ("read", "write"),
         revision="field-variable-subset",
-        dependency="scipy",
         capabilities=("piv-fields", "processing-stage", "validity"),
     ),
     _capability(
@@ -1012,7 +987,6 @@ _ADDITIONAL_CAPABILITIES = (
         CarrierKind.SEEKABLE_FILE,
         ("read", "write"),
         revision="field-variable-subset",
-        dependency="h5py",
         capabilities=("piv-fields", "processing-stage", "validity"),
     ),
     _capability(
@@ -1176,7 +1150,7 @@ _ADDITIONAL_CAPABILITIES = (
         CarrierKind.SEEKABLE_FILE,
         ("read",),
         revision="explicit-tree-profile",
-        dependency="radiation-interop",
+        dependency="root",
         capabilities=("damage-events",),
     ),
     _capability(
@@ -1204,7 +1178,7 @@ _ADDITIONAL_CAPABILITIES = (
         CarrierKind.RESIDENT_FILE,
         ("read",),
         revision="provider-profile-required",
-        dependency="imageio",
+        dependency="imaging",
         capabilities=("scalar-image",),
         losses=("channel-selection-requires-explicit-loader",),
     ),
@@ -1215,7 +1189,7 @@ _ADDITIONAL_CAPABILITIES = (
         CarrierKind.RESIDENT_FILE,
         ("write",),
         revision="signature-validated-render",
-        dependency="geospatial-render",
+        dependency="pygmt",
         capabilities=("rendered-grid",),
     ),
     _capability(

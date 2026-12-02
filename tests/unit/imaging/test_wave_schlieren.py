@@ -37,7 +37,7 @@ def test_uniform_phase_screen_and_open_filter_preserve_uniform_intensity() -> No
         padding=2,
         maximum_leakage_fraction=1.0,
     ).evaluate(field, jnp.zeros(space.shape))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     np.testing.assert_allclose(result.detector_intensity.values, 1.0, atol=1e-6)
     assert bool(result.evidence.successful)
     assert transmission.transmission.shape == space.shape

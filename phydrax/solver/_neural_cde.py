@@ -13,10 +13,10 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._data_plane import EPOCH_ORDER_ALGORITHM, IndexEpochPlan
 from .._differentiation import ComponentAuthority, DerivativeRoute, ObjectiveKind
@@ -36,6 +36,10 @@ from .._training_kernel import (
     TrainingKeys,
 )
 from .._training_objective import _ObjectiveContribution
+from ..optim._transformation import (
+    GradientTransformationLike,
+    require_gradient_transformation,
+)
 from ..typing import checked
 from ._diffrax_cde import solve_diffrax_cde
 from ._driving_path import AbstractDifferentiableDrivingPath
@@ -413,7 +417,7 @@ def train_neural_cde(
     data: NeuralCDETrainingData,
     /,
     *,
-    optimizer: optax.GradientTransformation,
+    optimizer: GradientTransformationLike,
     num_steps: int,
     batch_size: int,
     vector_field: Any | None = None,
@@ -427,11 +431,10 @@ def train_neural_cde(
     args: Any = None,
     solve_options: Mapping[str, Any] | None = None,
 ) -> NeuralCDETrainingState:
-    """Run deterministic Optax updates, resumable at every private data-plane batch."""
+    """Run deterministic gradient updates, resumable at every private data-plane batch."""
     if not isinstance(data, NeuralCDETrainingData):
         raise TypeError("data must be NeuralCDETrainingData.")
-    if not isinstance(optimizer, optax.GradientTransformation):
-        raise TypeError("optimizer must be an Optax GradientTransformation.")
+    require_gradient_transformation(optimizer, name="optimizer")
     steps = int(num_steps)
     capacity = int(batch_size)
     random_seed = int(seed)

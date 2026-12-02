@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 from numbers import Integral
+from typing import Literal
 
 import equinox as eqx
 import jax
@@ -91,8 +92,8 @@ class LowRankComplexLinear(_AbstractBaseModel):
     output_factor_imag: Array
     bias_real: Array | None
     bias_imag: Array | None
-    in_size: SizeLike
-    out_size: SizeLike
+    in_size: int | tuple[int, ...] | Literal["scalar"]
+    out_size: int | tuple[int, ...] | Literal["scalar"]
     rank: int = eqx.field(static=True)
     _in_value_shape: tuple[int, ...] = eqx.field(static=True)
     _out_value_shape: tuple[int, ...] = eqx.field(static=True)

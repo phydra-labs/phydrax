@@ -114,9 +114,9 @@ def test_open_shell_reference_states_share_the_one_electron_limit() -> None:
     np.testing.assert_allclose(energies, energies[0], rtol=0.0, atol=2.0e-14)
     assert all(bool(state.evidence.converged) for state in states)
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         states[1].alpha_coefficients,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         states[1].beta_coefficients,
         rtol=0.0,
         atol=0.0,

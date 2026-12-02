@@ -56,7 +56,7 @@ def test_sparse_conic_program_retains_relation_and_native_method_capability() ->
     method = phx.optim.NativeHomogeneousConic()
     assert program.constraint_is_sparse
     assert method.capabilities.sparse
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert program.constraint_matrix.sparse_storage().nnz == 2
 
 

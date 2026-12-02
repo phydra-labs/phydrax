@@ -9,11 +9,11 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
-import opt_einsum as oe
 import pytest
 from jax import Array
 
 import phydrax as phx
+import phydrax.ein as ein
 from phydrax.discretization.fem._high_order import (
     ReferenceNodalFamily,
     SumFactorizationPlan,
@@ -132,7 +132,7 @@ def test_p1_tensor_diffusion_matches_direct_element_reference_and_axis_order() -
         state, None
     )
     gradients = jnp.asarray([[-1.0, -1.0], [1.0, 0.0], [0.0, 1.0]])
-    element_matrix = 0.5 * oe.contract("id,de,je->ij", gradients, diffusivity, gradients)
+    element_matrix = 0.5 * ein.contract("id,de,je->ij", gradients, diffusivity, gradients)
 
     assert jnp.allclose(residual, element_matrix @ state, atol=2.0e-6)
     assert jnp.allclose(reversed_residual, residual, atol=2.0e-6)
@@ -285,7 +285,7 @@ def test_tensor_product_partial_diffusion_has_exact_sparse_and_transpose_lowerin
     # ty: ignore[invalid-argument-type]
     plan = SumFactorizationPlan(reference.tensor_tabulation)
     physical_tensor = jnp.asarray([[1.7, 0.35], [-0.2, 0.8]])
-    reference_tensor = oe.contract(
+    reference_tensor = ein.contract(
         "cqrd,de,cqse,cq->cqrs",
         metric.inverse_jacobian,
         physical_tensor,

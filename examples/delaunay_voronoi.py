@@ -51,11 +51,9 @@ def verify_delaunay(points: Any) -> Any:
     balls = tuple(corner[:, None, :] for corner in corners)
     if triangulation.dimension == 2:
         orientation = phx.geometry.orient2d(*corners, mode=EXACT)
-        # ty: ignore[too-many-positional-arguments]
         inside = phx.geometry.incircle(*balls, points[None, :, :], mode=EXACT)
     else:
         orientation = phx.geometry.orient3d(*corners, mode=EXACT)
-        # ty: ignore[too-many-positional-arguments]
         inside = phx.geometry.insphere(*balls, points[None, :, :], mode=EXACT)
     if not (np.all(orientation.certain) and np.all(inside.certain)):
         raise RuntimeError("EXACT predicates left an uncertain sign.")

@@ -3,7 +3,6 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import lineax as lx
 import pytest
 
 import phydrax as phx
@@ -100,7 +99,7 @@ def test_multiple_structured_wiener_blocks_solve_without_dense_concatenation() -
         wiener_terms=(
             phx.solver.WienerTerm(
                 "operator",
-                lambda t, state, args: lx.MatrixLinearOperator(0.2 * jnp.eye(2)),
+                lambda t, state, args: phx.linalg.DenseLinearOperator(0.2 * jnp.eye(2)),
                 (2,),
                 structure="additive",
                 representation="operator",
@@ -114,7 +113,7 @@ def test_multiple_structured_wiener_blocks_solve_without_dense_concatenation() -
             ),
         ),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert problem.noise_layout.total_size == 4
     realization = phx.stochastic.WienerRealization.independent(
         jr.key(0),

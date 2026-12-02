@@ -15,7 +15,8 @@ import jax.numpy as jnp
 import jax.random as jr
 from jax import Array
 from jax.flatten_util import ravel_pytree
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._strict import StrictModule
 from ..nn.flows import AbstractFlowDistribution

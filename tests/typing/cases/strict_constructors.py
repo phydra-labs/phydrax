@@ -9,7 +9,19 @@ import jax.numpy as jnp
 from jax import Array
 from typing_extensions import assert_type, Self
 
-from phydrax import StrictModule
+from phydrax import AbstractArrayModel, StrictModule
+
+
+class Writable:
+    value: int | str
+
+
+class InvalidNarrowing(Writable):
+    value: int  # ty: ignore[incompatible-mutable-override]
+
+
+def cannot_replace_abstract_model_shape(model: AbstractArrayModel) -> None:
+    model.in_size = 5  # ty: ignore[invalid-assignment]
 
 
 class Sample(StrictModule):

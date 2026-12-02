@@ -69,8 +69,7 @@ def many_body_twist_chern(
         )
     ):
         raise ValueError("Many-body twist states, gaps, or tolerances are invalid.")
-    # opt_einsum's BackendType Literal omits "numpy", which contract supports at runtime.
-    gram = contract("xyda,xydb->xyab", np.conj(values), values, backend="numpy")  # ty: ignore[no-matching-overload]
+    gram = contract("xyda,xydb->xyab", np.conj(values), values, backend="numpy")
     normalization = float(np.max(np.abs(gram - np.eye(values.shape[-1]))))
     links = np.empty(values.shape[:2] + (2,), dtype=np.complex128)
     minimum = np.inf

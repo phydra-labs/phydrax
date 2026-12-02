@@ -50,9 +50,9 @@ def test_one_class_contracts() -> None:
     model = result.as_trainable()
     points = jnp.array([[-0.2, 0.1], [5.0, 4.5]])
     scores = model(points)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     predictions = model.predict(points)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     membership = model.smooth_membership(points, temperature=0.4)
 
     assert isinstance(model, OneClassSVMModel)
@@ -121,18 +121,18 @@ def test_one_class_contracts() -> None:
     )
     model = result.as_trainable()
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.case_shape == (2,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.dual_coefficients.shape == (2, 8)
     assert model(features[:, :3]).shape == (2, 3)
     assert model(jnp.array([0.1, -0.2])).shape == (2,)
     assert jnp.array_equal(result.diagnostics.effective_samples, jnp.array([6, 6]))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.all(model.dual_coefficients[:, 2] == 0.0)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.all(model.dual_coefficients[:, 7] == 0.0)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(jnp.sum(model.dual_coefficients, axis=-1), 1.0, atol=2e-5)
     features = _features()
     insufficient_mask = jnp.array([True, False, False, False, False, False, False, False])

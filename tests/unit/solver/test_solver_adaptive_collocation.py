@@ -7,7 +7,6 @@ from typing import Any
 
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 
 import phydrax as phx
 from phydrax.conditions import Residual
@@ -58,7 +57,7 @@ def test_solver_contracts() -> None:
     assert initial is not None
     trained = solver.solve(
         num_iter=2,
-        optim=optax.adam(1e-3),
+        optim=phx.optim.adam(1e-3),
         seed=2,
         jit=True,
         keep_best=False,
@@ -80,7 +79,7 @@ def test_solver_contracts() -> None:
     )
     trained = solver.solve(
         num_iter=2,
-        optim=optax.adam(1e-3),
+        optim=phx.optim.adam(1e-3),
         seed=8,
         jit=True,
         keep_best=False,
@@ -97,7 +96,7 @@ def test_solver_contracts() -> None:
     solver = _trainable_interval_solver(R3(refresh_every=1, sampler="uniform"))
     trained = solver.solve(
         num_iter=2,
-        optim=optax.adam(1e-3),
+        optim=phx.optim.adam(1e-3),
         seed=9,
         jit=True,
         keep_best=False,
@@ -117,7 +116,7 @@ def test_solver_logs_adaptive_population_diagnostics(phydrax_events: Any) -> Non
     )
     solver.solve(
         num_iter=1,
-        optim=optax.adam(1e-3),
+        optim=phx.optim.adam(1e-3),
         seed=7,
         jit=True,
         keep_best=False,

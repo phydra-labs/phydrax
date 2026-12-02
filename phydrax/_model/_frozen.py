@@ -17,7 +17,8 @@ from .._trainable import (
     resolve_array_roles,
 )
 from ..typing import checked
-from ._array import AbstractArrayModel
+from ._array import AbstractArrayModel, ModelInputSize
+from ._binding import ModelBinding
 from ._component import ModelExecutionContract
 
 
@@ -29,9 +30,8 @@ class FrozenModel(AbstractArrayModel, ExplicitFreeze):
     """
 
     model: AbstractArrayModel
-    in_size: int | tuple[int, ...] | Literal["scalar"]
+    in_size: ModelInputSize
     out_size: int | tuple[int, ...] | Literal["scalar"]
-    _input_binding = staticmethod(lambda wrapper: wrapper.model.input_binding())
     _delegated_methods = frozenset(
         {
             "decision_function",
@@ -56,6 +56,9 @@ class FrozenModel(AbstractArrayModel, ExplicitFreeze):
             raise AttributeError(name)
         model = object.__getattribute__(self, "model")
         return getattr(model, name)
+
+    def input_binding(self) -> ModelBinding:
+        return self.model.input_binding()
 
     def model_execution_contract(self) -> ModelExecutionContract:
         """Return the wrapped model's contract; freezing changes no evaluation claim."""

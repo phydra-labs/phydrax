@@ -9,9 +9,9 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import pytest
-from opt_einsum import contract
 
 import phydrax as phx
+from phydrax.ein import contract
 
 
 def test_low_rank_complex_linear_matches_materialized_affine_map() -> None:

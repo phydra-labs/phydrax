@@ -8,7 +8,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 import pytest
 
 from phydrax.atomistic import (
@@ -32,6 +31,7 @@ from phydrax.atomistic import (
 )
 from phydrax.discretization import ParticleImageCapacity
 from phydrax.nn.atomistic import MACEArchitecture, MACEPotential, PaiNNPotential
+from phydrax.optim import EmptyState, GradientTransformation
 from phydrax.precision import ScalarPrecisionDType
 from phydrax.sparse import StreamedRelationPlan
 from phydrax.units import ANGSTROM, DALTON, ELECTRONVOLT
@@ -414,6 +414,19 @@ def test_stress_supervision_refuses_zero_total_normalized_weight() -> None:
 
 
 def test_nonfinite_update_rolls_back_to_the_last_accepted_potential() -> None:
+    def _init_nan(params: Any) -> EmptyState:
+        del params
+        return EmptyState()
+
+    def _update_nan(
+        updates: Any, state: Any, params: Any = None
+    ) -> tuple[Any, EmptyState]:
+        del params
+        return (
+            jax.tree.map(lambda leaf: jnp.full_like(jnp.asarray(leaf), jnp.nan), updates),
+            state,
+        )
+
     batch = _periodic_batch()
     energy, forces, stress = _teacher_labels(batch)
     initial = _mace(jr.key(11))
@@ -422,8 +435,8 @@ def test_nonfinite_update_rolls_back_to_the_last_accepted_potential() -> None:
         _problem(batch, energy=energy, forces=forces, stress=stress),
         AtomisticTrainingPolicy(
             maximum_steps=3,
-            optimizer=optax.scale(float("nan")),
-            optimizer_id="optax.scale:nan",
+            optimizer=GradientTransformation(_init_nan, _update_nan),
+            optimizer_id="tests.nan_update",
         ),
         key=jr.key(12),
     )

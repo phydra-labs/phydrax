@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import equinox as eqx
 import jax
@@ -25,8 +25,8 @@ from phydrax import ein
 
 class _MatrixCorrectionOperator(phx.nn.operator.AbstractOperatorModel):
     matrix: jax.Array
-    in_size: str = eqx.field(static=True)
-    out_size: str = eqx.field(static=True)
+    in_size: Literal["scalar"] = eqx.field(static=True)
+    out_size: Literal["scalar"] = eqx.field(static=True)
 
     def __init__(self, matrix: Any) -> None:
         self.matrix = jnp.asarray(matrix, dtype=jnp.float64)

@@ -9,9 +9,9 @@ from typing import Any, Literal, TypeAlias
 
 import equinox as eqx
 from jax import Array
-from jaxtyping import PyTree
 
 import phydrax.linalg as la
+from phydrax.typing import PyTree
 
 from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule

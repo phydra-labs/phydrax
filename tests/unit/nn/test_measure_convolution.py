@@ -6,8 +6,8 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import pytest
-from opt_einsum import contract
 
+from phydrax.ein import contract
 from phydrax.nn.layers import MeasureNormalizedConvND
 
 
@@ -63,7 +63,7 @@ def test_uniform_full_measure_matches_ordinary_convolution() -> None:
             padding="SAME",
             dimension_numbers=_DIMENSION_NUMBERS[spatial_ndim],
         )
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         expected = expected + layer.bias.astype(values.dtype)
         assert jnp.allclose(actual, expected, atol=2e-6, rtol=2e-6)
 

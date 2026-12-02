@@ -512,7 +512,7 @@ def test_library_location_missing_packaged_binary_reports_unavailable(
     def _raise_missing() -> Path:
         raise FileNotFoundError("libphydrax_meshcore.so missing")
 
-    fake_mod.library_path = _raise_missing  # ty: ignore[unresolved-attribute]
+    fake_mod.library_path = _raise_missing  # ty: ignore[missing-attribute]
     monkeypatch.setattr(
         importlib.util,
         "find_spec",

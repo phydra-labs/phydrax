@@ -2,20 +2,19 @@
 
 `phydrax.privacy` is a research control plane for differential-privacy
 semantics, accounting, private operator training, and release evidence. It does
-not implement new privacy mathematics. The initial mechanism is assembled from
-[JAX Privacy](https://github.com/google-deepmind/jax_privacy) and accounted by
+not implement new privacy mathematics. An independently sampled host-side
+NumPy PCG64 batch stream feeds native JAX per-example clipping and Gaussian
+noise addition (`provider_id="phydrax-native"`), while privacy accounting uses
 [Google DP Accounting](https://github.com/google/differential-privacy/tree/main/python/dp_accounting).
 
-The admitted DP-SGD profile requires `jax-privacy==2.0.0`. Install that pinned
-provider and its accounting dependency with:
+Install the audited DP accounting dependency with:
 
 ```bash
-uv sync --extra privacy-jax
+uv sync --extra privacy
 ```
 
-The `privacy-jax` and `fmi` extras currently conflict because their upstream
-packages require incompatible `attrs` ranges. Use separate environments until
-that upstream metadata conflict is resolved.
+(Or `pip install "phydrax[privacy]"`.) The `privacy` extra installs
+the profiled `dp-accounting==0.6.0`. An unprofiled accountant is refused.
 
 ## Guarantee boundary
 

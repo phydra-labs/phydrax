@@ -125,7 +125,7 @@ class _ActivatedCallable(StrictModule):
         self.activation = activation
 
     def __call__(self, value: Any) -> Any:
-        # ty: ignore[call-non-callable]
+        # ty: ignore[not-callable]
         return self.activation(value)
 
 

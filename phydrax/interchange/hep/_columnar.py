@@ -176,7 +176,7 @@ def host_events_to_awkward(events: Sequence[HostEventRecord], /) -> Any:
     """Create an optional Awkward host view without changing Phydrax ownership."""
     if importlib.util.find_spec("awkward") is None:
         raise HEPOptionalDependencyError(
-            "Awkward host-event export requires optional awkward."
+            "Awkward host-event export requires optional awkward; install phydrax[root]."
         )
     awkward = importlib.import_module("awkward")
     return awkward.Array(host_events_to_records(events))
@@ -185,7 +185,7 @@ def host_events_to_awkward(events: Sequence[HostEventRecord], /) -> Any:
 def host_events_from_awkward(array: object, /) -> tuple[HostEventRecord, ...]:
     if importlib.util.find_spec("awkward") is None:
         raise HEPOptionalDependencyError(
-            "Awkward host-event import requires optional awkward."
+            "Awkward host-event import requires optional awkward; install phydrax[root]."
         )
     awkward = importlib.import_module("awkward")
     return host_events_from_records(awkward.to_list(array))

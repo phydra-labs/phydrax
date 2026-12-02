@@ -939,7 +939,7 @@ def test_unstructured_weno_flux_quadrature_recovers_affine_advection_residual() 
     expected_defect = math.fsum(
         balance_terms[:, 0].tolist() + boundary_terms[:, 0].tolist()
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert float(diagnostics.conservation_defect[0]) == expected_defect
     expected = -(0.6 * 0.25 + (-0.25) * (-0.15))
     np.testing.assert_allclose(residual, expected, rtol=2e-9, atol=2e-9)
@@ -949,7 +949,7 @@ def test_unstructured_weno_flux_quadrature_recovers_affine_advection_residual() 
         rtol=2e-9,
         atol=2e-9,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(diagnostics.conservation_defect, 0.0, atol=2e-12)
     assert compiled.stable_step(state) > 0.0
 

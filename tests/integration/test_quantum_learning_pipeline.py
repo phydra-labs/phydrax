@@ -67,5 +67,5 @@ def test_projected_quantum_features_fit_inside_native_pipeline() -> None:
     assert result.valid
     assert predictions.shape == (6,)
     assert jnp.all(jnp.isfinite(predictions))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.stage_output_schemas[1].names == ("z_a", "z_b")

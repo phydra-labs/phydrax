@@ -55,7 +55,7 @@ class _Correction(phx.StrictModule):
             if isinstance(self.model, phx.ComponentBinding)
             else self.model
         )
-        # ty: ignore[call-non-callable]
+        # ty: ignore[not-callable]
         return state + model(target - state)
 
 
@@ -173,9 +173,9 @@ def test_port_declaring_models_bind_through_the_callable_owner_ports() -> None:
     update = nl.FunctionNonlinearUpdate(_Correction(bound))
     ((location, contract),) = update.component_contracts()
     assert location == "function.model"
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert contract.port_binding.outputs == ((owner.outputs[0].port_id,) * 2,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert contract.port_binding.unverified == ()
     assert jnp.allclose(
         _apply(update, jnp.asarray([1.0]), jnp.asarray([2.0])).state, jnp.asarray([1.5])

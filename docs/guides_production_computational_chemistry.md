@@ -105,10 +105,13 @@ Force and DIIS admission remain numerical evidence, not release evidence.
 See [the computational-chemistry guide](guides_computational_chemistry.md) for
 the exact bind/refresh/restore contracts and
 [the complete typed recipe](cookbook/production_computational_chemistry.md).
-Optional installation is `pip install 'phydrax[cuda13,cuest]'`; consult
-[installation](installation.md) for the distinction between runtime wheels and
-the required PhydraX native extension. This surface is candidate only: it makes
-no GPU-performance, hardware-wide qualification, or release-promotion claim.
+Optional cuEST installation pairs `pip install 'phydrax[cuda13]'` with a locally
+built `phydrax-cuest` wheelhouse runtime (cuEST is parked from public PyPI
+extras); consult
+[installation](installation.md#optional-numerical-cuda-libraries) for the
+distinction between runtime wheels and the required PhydraX native extension.
+This surface is candidate only: it makes no GPU-performance, hardware-wide
+qualification, or release-promotion claim.
 
 
 ## Fixed native boundaries

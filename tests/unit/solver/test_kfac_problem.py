@@ -133,7 +133,7 @@ def test_hard_enforced_ansatz_has_finite_residual_curvature() -> None:
     params, non_trainable = partition_functional_parameters(solver.functions)
     validate_derivative_coverage(
         solver.terms,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         solver.enforcement.apply(solver.functions),
     )
     residual_map = _prepare_residual(solver, params, non_trainable, key=jr.key(7))

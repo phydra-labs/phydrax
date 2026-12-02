@@ -335,7 +335,7 @@ def _runtime_case(*, warmup: Any, repeats: Any) -> Any:
 
     jitted = eqx.filter_jit(step)
     compiled_step, timing = measure_lower_and_compile(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         lambda: jitted.lower(initial),
         lambda lowered: lowered.compile(),
     )

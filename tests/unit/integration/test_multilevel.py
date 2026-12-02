@@ -240,13 +240,13 @@ def test_mlmc_precision_ledger_and_archive_preserve_numerical_contract(
     ledger = estimate.diagnostics.error_ledger
 
     assert estimate.value.dtype == jnp.float32
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert estimate.error_estimate.dtype == jnp.float64
     assert estimate.diagnostics.correction_means[0].dtype == jnp.float64
     assert ledger.roundoff_error.dtype == jnp.float64
     assert ledger.roundoff_error > 0.0
     assert ledger.spatial_error is None
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert estimate.precision_evidence.evidence_id
 
     path = phx.integration.write_multilevel_result(
@@ -255,7 +255,7 @@ def test_mlmc_precision_ledger_and_archive_preserve_numerical_contract(
     )
     archive = phx.integration.read_multilevel_result(path)
     assert archive.metadata["precision_evidence"]["evidence_id"] == (
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         estimate.precision_evidence.evidence_id
     )
     assert archive.array("ledger/roundoff_error").dtype == np.float64

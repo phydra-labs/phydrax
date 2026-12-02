@@ -562,6 +562,42 @@ def _create_venv(
         evidence["errors"].append(f"venv creation failed: {result['stderr']}")
 
 
+_LIBRARY_EXTRAS: dict[str, str] = {
+    "cutensor": "cuda13-tensor",
+    "cutensornet": "cuda13-tensor",
+}
+
+
+def _wheel_version(wheel: Path) -> str:
+    with zipfile.ZipFile(wheel) as archive:
+        member = next(
+            name for name in archive.namelist() if name.endswith(".dist-info/METADATA")
+        )
+        metadata = BytesParser(policy=email.policy.default).parsebytes(
+            archive.read(member)
+        )
+    version = metadata.get("Version")
+    if not isinstance(version, str) or not version.strip():
+        raise ValueError(f"Main wheel metadata lacks a Version header: {wheel}")
+    return version.strip()
+
+
+def _library_install_spec(
+    libraries: Sequence[str], version: str
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Map optional library profiles onto published extras or local wheelhouse pins."""
+    extras = {"cuda13"}
+    direct: set[str] = set()
+    for library in libraries:
+        if library in _LIBRARY_EXTRAS:
+            extras.add(_LIBRARY_EXTRAS[library])
+        elif library == "cuest":
+            direct.add(f"phydrax-cuest=={version}")
+        else:
+            raise ValueError(f"Unsupported CUDA qualification library: {library}")
+    return tuple(sorted(extras)), tuple(sorted(direct))
+
+
 def install(
     python: Path,
     wheels: dict[str, Path],
@@ -570,9 +606,12 @@ def install(
     *,
     refusal: RefusalInstallation | None = None,
 ) -> bool:
-    extras = tuple(sorted(("cuda13", *evidence["libraries"])))
     phydrax_wheel = wheels["phydrax"]
     try:
+        phydrax_version = _wheel_version(phydrax_wheel)
+        extras, direct_requirements = _library_install_spec(
+            evidence["libraries"], phydrax_version
+        )
         runners = test_requirements(phydrax_wheel, required_extras=extras)
     except ValueError as error:
         evidence["errors"].append(str(error))
@@ -584,6 +623,11 @@ def install(
             for requirement in LIBRARY_PROFILES[library].extra_requirements
         }
     )
+    reinstalls = ["phydrax", "phydrax-cuda13"]
+    if sys.platform == "win32":
+        reinstalls.append("phydrax-cuda13-pjrt")
+    if "cuest" in evidence["libraries"]:
+        reinstalls.append("phydrax-cuest")
     command = [
         "uv",
         "pip",
@@ -599,16 +643,13 @@ def install(
         # Refusal targets must be private files, never cache links. Pin the
         # companion URLs too, so this install consumes the selected archives.
         *(["--link-mode", "copy"] if refusal is not None else []),
-        "--reinstall-package",
-        "phydrax",
-        "--reinstall-package",
-        "phydrax-cuda13",
         *(
-            ["--reinstall-package", "phydrax-cuda13-pjrt"]
-            if sys.platform == "win32"
-            else []
+            argument
+            for package in reinstalls
+            for argument in ("--reinstall-package", package)
         ),
         f"phydrax[{','.join(extras)}] @ {phydrax_wheel.as_uri()}",
+        *direct_requirements,
         *(
             f"{name} @ {wheel.as_uri()}"
             for name, wheel in wheels.items()

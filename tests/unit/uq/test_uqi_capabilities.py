@@ -268,7 +268,7 @@ def test_structured_hmc_and_causal_nuts_execute_production_routes() -> None:
         ),
     )
     assert causal.trajectory_method == "causal"
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.all(causal.causal_diagnostics.converged)
 
 

@@ -130,8 +130,12 @@ non-Abelian or anyonic support is not inferred from SU(2).
 
 Topology, planning, and execution are separate immutable artifacts. Topology supports
 explicit outputs, traces/diagonals, hyperedges, scalar nodes, and deterministic builders.
-A contraction schedule is an inspectable SSA-style DAG with liveness, exact shapes,
-FLOPs, live memory, objective, planner provenance, and deterministic ID.
+A contraction schedule is an inspectable SSA-style DAG with exact shapes,
+logical liveness, a product/sum FLOP estimate, and a deterministic ID.
+Native and imported paths use the same cost model. The workspace estimate
+includes storage, precision-converted operands, intermediate recasts, and
+the output; it is not a measurement of peak device allocation and does not
+bound compiler or library scratch space.
 
 Slicing has a fixed mixed-radix order and deterministic accumulation policy. Resource
 admission includes resident operands, live intermediates, outputs, accumulators, transfer
@@ -143,8 +147,8 @@ distributed failure returns no accepted aggregate.
 `phydrax.tensor_network` owns topology, schedules, precision, admission, and
 scientific evidence. `prepare_contraction(plan, operands, execution=...)` selects
 a local executor; installing optional libraries never changes the default
-`"native"`. Ordinary `phydrax.ein.contract` remains the exact upstream
-opt-einsum function: there is no global interception or provider switch.
+`"native"`. Ordinary `phydrax.ein.contract` remains Phydrax's native contraction
+boundary: there is no global interception or provider switch.
 
 The execution request has exactly these constructor controls:
 
@@ -186,9 +190,11 @@ without automatic slicing. It runs in a spawned worker under a whole-worker
 wall deadline; it passes neither numerical arrays nor live handles to that
 worker. Iterations must be in `[1, 10000]`, workspace a positive integer below
 `2**63`, time finite and positive, and seed an integer in `[0, 2**31)`.
-`planner_id` is computed. The distinct `ContractionPlannerPolicy` controls
-native search (`maximum_search_states`, `maximum_planning_seconds`), not vendor
-search iterations.
+`planner_id` is computed. The distinct `ContractionPlannerPolicy` admits
+native searches against a conservative bound on scored pair candidates and a
+cooperative host time limit (`maximum_search_states`, `maximum_planning_seconds`).
+That time limit covers shape-path planning, not schedule construction or
+numeric execution; it is not a spawned-worker wall deadline.
 
 Changing only `execution` while retaining `plan` compares executors on the
 **same path**. Replanning with `path_planner` changes the algorithmic path;

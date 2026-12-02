@@ -32,6 +32,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
+from numpy.typing import NDArray
 
 from ..._strict import StrictModule
 from ...linalg import (
@@ -195,7 +196,7 @@ def _blocks(cone: AbstractConvexCone) -> tuple[AbstractConvexCone, ...]:
 
 def _host_entries(
     operator: Array | AbstractSparseLinearOperator | None, rows: int, columns: int, /
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]]:
     """Return host ``(row, column, coefficient-index)`` triples of one operator."""
 
     if operator is None:
@@ -212,7 +213,7 @@ def _host_entries(
                 "operators; select NativeHomogeneousConic(newton='matrix-free')."
             )
         valid = np.asarray(relation.valid, dtype=np.bool_).reshape(-1)
-        edges = np.flatnonzero(valid)
+        edges = np.asarray(np.flatnonzero(valid), dtype=np.int64)
         return (
             np.asarray(relation.target_indices, dtype=np.int64).reshape(-1)[edges],
             np.asarray(relation.source_indices, dtype=np.int64).reshape(-1)[edges],
@@ -350,10 +351,10 @@ def prepare_factorized_newton(
     zero_index[zero_rows] = np.arange(zero_rows.size)
     size = n + zero_rows.size
     groups = _row_groups(a_rows, m)
-    product_keys: list[np.ndarray] = []
-    product_left: list[np.ndarray] = []
-    product_right: list[np.ndarray] = []
-    product_weights: list[np.ndarray] = []
+    product_keys: list[NDArray[np.int64]] = []
+    product_left: list[NDArray[np.int64]] = []
+    product_right: list[NDArray[np.int64]] = []
+    product_weights: list[NDArray[np.int64]] = []
     weight_cursor = 0
     work = 0
     for block, block_slice in zip(blocks, slices, strict=True):
@@ -400,7 +401,7 @@ def prepare_factorized_newton(
     diagonal = np.arange(size, dtype=np.int64)
     diagonal_keys = diagonal * size + diagonal
 
-    def flat(values: list[np.ndarray]) -> np.ndarray:
+    def flat(values: list[NDArray[np.int64]]) -> NDArray[np.int64]:
         return (
             np.concatenate(values).astype(np.int64)
             if values

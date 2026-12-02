@@ -15,7 +15,8 @@ import numpy as np
 from jax import Array, core
 from jax.tree_util import PyTreeDef
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._dtype_names import inexact_result_type
 from .._strict import StrictModule

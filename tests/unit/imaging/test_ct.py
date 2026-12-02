@@ -103,7 +103,7 @@ def test_hu_contracts() -> None:
         ((0.5, 0.5), (0.0, 1.0), (0.0, 1.0)),
     )
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         calibrated.density.uncertainty.values[:, 0, 0],
         (9.99, 8.0, 8.0),
     )

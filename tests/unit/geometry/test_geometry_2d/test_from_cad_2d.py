@@ -8,11 +8,11 @@ from typing import Any
 import jax
 import numpy as np
 import pytest
-import trimesh
 from jax import numpy as jnp
 
 import phydrax as phx
 from phydrax.interchange._mesh_table import NativeCellBlock, NativeMeshData
+from tests._support.mesh_primitives import surface_area, write_ascii_stl
 
 
 @pytest.fixture
@@ -101,9 +101,10 @@ def test_curved_boundary_normals_obey_divergence_theorem() -> None:
         phx.integration.over(component),
         phx.integration.FixedQuadraturePlan(phx.integration.GaussLegendreRule(3)),
     )
-    points = np.asarray(realization.batch.points["x"].data)
+    point_array = realization.batch.points["x"].data
+    points = np.asarray(point_array)
     weights = np.asarray(realization.batch.weights.data)
-    normals = np.asarray(geom._boundary_normals(points))
+    normals = np.asarray(geom._boundary_normals(point_array))
 
     closure = np.sum(weights[:, None] * normals, axis=0)
     position_flux = np.sum(weights * np.sum(points * normals, axis=-1))
@@ -127,18 +128,17 @@ def test_planar_mesh_sampling_respects_boundary_and_interior_support(
 def test_geometry_from_cad_file(tmp_path: Any) -> None:
     # Test initialization from a mesh file
     vertices = np.array(
-        [[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]]
+        [[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]],
+        dtype=np.float64,
     )
-    faces = np.array([[0, 1, 2], [0, 2, 3]])
-    mesh = trimesh.Trimesh(vertices=vertices, faces=faces)
-    mesh_file = tmp_path / "square.stl"
-    mesh.export(mesh_file)
+    faces = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
+    mesh_file = write_ascii_stl(tmp_path / "square.stl", vertices, faces)
 
     geom = phx.domain.GeometryDomain(
         phx.geometry.planar_region_from_source(mesh_file).compile()
     )
     assert isinstance(geom, phx.domain.GeometryDomain)
-    assert np.isclose(float(geom.area), mesh.area, atol=1e-6)
+    assert np.isclose(float(geom.area), surface_area(vertices, faces), atol=1e-6)
 
 
 def test_boundary_normals(geometry_from_square: Any) -> None:

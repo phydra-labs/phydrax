@@ -55,7 +55,8 @@ import numpy as np
 from jax import Array
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 from jax.tree_util import GetAttrKey, PyTreeDef
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._array_archive import ArrayArchiveLimits, DEFAULT_ARRAY_ARCHIVE_LIMITS
 from .._execution_array import replicate_tree

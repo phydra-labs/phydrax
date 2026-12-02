@@ -12,10 +12,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.flatten_util import ravel_pytree
-from jaxtyping import PyTree
 
 from phydrax._trainable import partition_parameters
 from phydrax.domain import ConcatenatedModelEvaluator, DomainFunction
+from phydrax.typing import PyTree
 
 from .._model import KFACAffineBlock, KFACLayoutProvider
 from ..optim._kfac._blocks import initialize_block_state

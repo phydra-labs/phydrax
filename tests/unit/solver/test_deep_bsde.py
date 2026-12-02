@@ -2,7 +2,6 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
-import optax
 
 import phydrax as phx
 from phydrax.solver._deep_bsde import solve_deep_bsde
@@ -102,7 +101,7 @@ def test_solve_deep_bsde_trains_initial_value_and_removes_temporary_objective() 
         initial_value_name="initial",
         control_name="control",
         num_iter=30,
-        optim=optax.sgd(0.25),
+        optim=phx.optim.sgd(0.25),
         sampling_mode="fixed",
         fixed_paths=paths,
         validation_paths=paths,

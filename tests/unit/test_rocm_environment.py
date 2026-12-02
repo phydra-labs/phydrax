@@ -41,6 +41,31 @@ def _facts() -> RocmEnvironmentFacts:
     )
 
 
+def _system_sdk_facts(
+    *,
+    userspace_root: str | None = "/opt/rocm",
+    userspace_version: str | None = "10.1.0",
+    missing_runtime_dependencies: tuple[str, ...] = (),
+) -> RocmEnvironmentFacts:
+    return RocmEnvironmentFacts(
+        host_platform="linux",
+        host_machine="x86_64",
+        python_implementation="CPython",
+        python_version=(3, 13, 2),
+        selected_major=10,
+        selected_platforms=("rocm",),
+        versions=(
+            ("jax", "0.12.0"),
+            ("jaxlib", "0.12.0"),
+            ("jax-rocm10-plugin", "0.12.0"),
+            ("jax-rocm10-pjrt", "0.12.0"),
+        ),
+        userspace_root=userspace_root,
+        userspace_version=userspace_version,
+        missing_runtime_dependencies=missing_runtime_dependencies,
+    )
+
+
 def _observed(version: str = "rocm 71626385") -> RocmEnvironmentFacts:
     return replace(
         _facts(),
@@ -142,6 +167,74 @@ def test_external_sdk_is_evidence_not_owned_userspace() -> None:
     facts = replace(_facts(), userspace_root="/opt/rocm", userspace_version="6.4.4")
     assert assess_rocm_environment(facts).successful
     assert not assess_rocm_environment(replace(facts, bundle_manifest=None)).successful
+
+
+@pytest.mark.parametrize(
+    ("version", "accepted"),
+    [
+        ("10.1.0", True),
+        ("10.1.2", True),
+        (None, True),
+        ("6.4.4", False),
+        ("7.1.0", False),
+        ("10.0.0", False),
+        ("10.10.0", False),
+        ("10.1.invalid", False),
+        ("10.1.0 trailing text", False),
+    ],
+)
+def test_system_rocm_sdk_admits_10_1_without_owned_bundle(
+    version: str | None, accepted: bool
+) -> None:
+    report = assess_rocm_environment(
+        _system_sdk_facts(
+            userspace_root="/opt/rocm" if version is not None else None,
+            userspace_version=version,
+        )
+    )
+    assert report.successful is accepted
+    assert not report.hardware_qualified
+    if not accepted:
+        assert any(issue.code == "runtime-dependency-mismatch" for issue in report.issues)
+
+
+def test_missing_configured_external_sdk_path_refuses_without_owned_bundle() -> None:
+    report = assess_rocm_environment(
+        _system_sdk_facts(
+            userspace_root="/missing/rocm",
+            userspace_version=None,
+            missing_runtime_dependencies=("/missing/rocm",),
+        )
+    )
+    assert not report.successful
+    assert any(issue.code == "runtime-dependency-missing" for issue in report.issues)
+
+
+def test_opt_in_probe_uses_system_rocm_when_owned_bundle_absent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(environment, "collect_rocm_environment", _system_sdk_facts)
+    monkeypatch.setattr(environment, "_runtime_provider", lambda: None)
+    calls = []
+
+    def devices(backend: str) -> list[SimpleNamespace]:
+        calls.append(backend)
+        return [
+            SimpleNamespace(
+                platform="gpu",
+                client=SimpleNamespace(platform="gpu", platform_version="rocm 10.1.0"),
+                device_kind="AMD GPU",
+                id=0,
+                process_index=0,
+            )
+        ]
+
+    monkeypatch.setattr(environment.jax, "devices", devices)
+    report = environment.rocm_environment(initialize_backend=True)
+    assert report.successful
+    assert report.facts.device_probed
+    assert not report.facts.bundle_loaded
+    assert calls == ["rocm"]
 
 
 @pytest.mark.parametrize("version", ["rocm 71626385", "ROCm 10.1.0"])

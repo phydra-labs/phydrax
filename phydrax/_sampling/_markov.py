@@ -11,7 +11,8 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._dtype_names import inexact_result_type
 from .._execution_array import shard_tree_axis

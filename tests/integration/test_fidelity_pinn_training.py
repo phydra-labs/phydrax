@@ -7,7 +7,6 @@ from typing import Any
 
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 
 import phydrax as phx
 
@@ -108,7 +107,7 @@ def test_staged_multifidelity_pinn_improves_held_out_target_error() -> None:
         evaluation_terms=(low_validation.term,),
     ).solve(
         num_iter=80,
-        optim=optax.adam(0.08),
+        optim=phx.optim.adam(0.08),
         seed=4,
         log_every=0,
     )
@@ -164,7 +163,7 @@ def test_staged_multifidelity_pinn_improves_held_out_target_error() -> None:
     )
     trained = stage.training_solver.solve(
         num_iter=100,
-        optim=optax.adam(0.06),
+        optim=phx.optim.adam(0.06),
         seed=5,
         log_every=0,
     )

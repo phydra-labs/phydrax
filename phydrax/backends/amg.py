@@ -17,7 +17,8 @@ import numpy as np
 from jax import Array
 from jax.core import Tracer
 from jax.tree_util import PyTreeDef
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule

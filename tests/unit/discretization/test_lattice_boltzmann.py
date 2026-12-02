@@ -7,10 +7,10 @@ from typing import Any
 
 import jax.numpy as jnp
 import numpy as np
-import opt_einsum as oe
 import pytest
 
 import phydrax as phx
+import phydrax.ein as ein
 from phydrax.discretization import lattice_boltzmann
 from phydrax.discretization.lattice_boltzmann._collision import (
     collide_bgk,
@@ -61,17 +61,17 @@ def test_lattice_velocity_sets_satisfy_hydrodynamic_moments(velocity_set: Any) -
     assert np.array_equal(opposite[opposite], np.arange(velocity_set.population_count))
     assert np.array_equal(c[opposite], -c)
     np.testing.assert_allclose(np.sum(w), 1.0, atol=1e-14)
-    np.testing.assert_allclose(oe.contract("q,qa->a", w, c), 0.0, atol=1e-14)
+    np.testing.assert_allclose(ein.contract("q,qa->a", w, c), 0.0, atol=1e-14)
     np.testing.assert_allclose(
-        oe.contract("q,qa,qb->ab", w, c, c), cs2 * identity, atol=1e-14
+        ein.contract("q,qa,qb->ab", w, c, c), cs2 * identity, atol=1e-14
     )
     expected_fourth = cs2**2 * (
-        oe.contract("ab,cd->abcd", identity, identity)
-        + oe.contract("ac,bd->abcd", identity, identity)
-        + oe.contract("ad,bc->abcd", identity, identity)
+        ein.contract("ab,cd->abcd", identity, identity)
+        + ein.contract("ac,bd->abcd", identity, identity)
+        + ein.contract("ad,bc->abcd", identity, identity)
     )
     np.testing.assert_allclose(
-        oe.contract("q,qa,qb,qc,qd->abcd", w, c, c, c, c),
+        ein.contract("q,qa,qb,qc,qd->abcd", w, c, c, c, c),
         expected_fourth,
         atol=1e-14,
     )
@@ -84,9 +84,9 @@ def test_lattice_discretization_requires_isotropic_cell_centers() -> None:
     ).prepare()
 
     assert discretization.population_shape == (8, 8, 9)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert discretization.population_space.layout.value_shape == (8, 8, 9)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert discretization.velocity_space.layout.value_shape == (8, 8, 2)
     assert discretization.preparation.resource_counts
     assert discretization.precision_evidence_id is not None
@@ -149,7 +149,7 @@ def test_equilibrium_collision_and_guo_moments_are_consistent() -> None:
 
     np.testing.assert_allclose(jnp.sum(equilibrium, axis=-1), density, atol=1e-14)
     np.testing.assert_allclose(
-        oe.contract("...q,qd->...d", equilibrium, c),
+        ein.contract("...q,qd->...d", equilibrium, c),
         density[..., None] * velocity,
         atol=1e-14,
     )
@@ -157,7 +157,9 @@ def test_equilibrium_collision_and_guo_moments_are_consistent() -> None:
     force = jnp.broadcast_to(jnp.asarray((1e-5, -2e-5)), velocity.shape)
     source = guo_raw_source(velocity, force, velocity_set, precision)
     np.testing.assert_allclose(jnp.sum(source, axis=-1), 0.0, atol=1e-14)
-    np.testing.assert_allclose(oe.contract("...q,qd->...d", source, c), force, atol=1e-14)
+    np.testing.assert_allclose(
+        ein.contract("...q,qd->...d", source, c), force, atol=1e-14
+    )
 
     rate = jnp.asarray(1.3)
     bgk = collide_bgk(equilibrium, equilibrium, source, rate)

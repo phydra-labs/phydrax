@@ -86,7 +86,7 @@ def test_cpdi_variants_are_complete_and_domain_state_is_transactional(kind: Any)
     next_input = assignment.update_input(moved, next_deformation, assignment_input)
     assert type(next_input) is type(assignment_input)
     if kind == "cpdi2":
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         assert not jnp.allclose(next_input.corners, assignment_input.corners)
         np.testing.assert_array_equal(assignment_input.center, position)
 

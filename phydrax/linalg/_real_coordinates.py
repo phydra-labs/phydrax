@@ -14,7 +14,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._dtype_names import precision_dtype_name
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
@@ -320,7 +321,7 @@ def prepare_real_coordinate_tree(
 class ComplexCartesianCoordinates(AbstractRealCoordinateMap, NonTrainableState):
     """Full Cartesian real coordinates for one native-complex array space."""
 
-    source_space: ArraySpace
+    source_space: ArraySpace  # ty: ignore[incompatible-mutable-override]
     pair_axis: int = eqx.field(static=True)
 
     @checked
@@ -437,7 +438,7 @@ class HermitianInvolutionCoordinates(AbstractRealCoordinateMap, NonTrainableStat
     pairing must be invariant under ``J``.
     """
 
-    source_space: ArraySpace
+    source_space: ArraySpace  # ty: ignore[incompatible-mutable-override]
     conjugate_indices: Array
     involution_phases: Array
     fixed_indices: Array

@@ -15,10 +15,11 @@ import errno
 import hashlib
 import os
 import stat
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import Iterator, Literal
+from typing import Literal
 
 from ._fingerprint import canonical_fingerprint
 from ._host_io import (
@@ -213,7 +214,7 @@ def open_bounded_resource_set(
     *,
     trusted_root: str | os.PathLike[str],
     limits: ResourceSetLimits,
-) -> Iterator[OpenedResourceSet]:
+) -> Generator[OpenedResourceSet, None, None]:
     """Hold an admitted resource-set directory for exact member reads."""
 
     consumer_boundary = False

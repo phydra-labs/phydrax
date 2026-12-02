@@ -13,7 +13,8 @@ import jax.random as jr
 import jax.scipy as jsp
 from jax import Array
 from jax.flatten_util import ravel_pytree
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._frozendict import frozendict
 from .._strict import StrictModule

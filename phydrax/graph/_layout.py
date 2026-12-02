@@ -7,9 +7,9 @@ import jax.core as jcore
 import jax.numpy as jnp
 import jax.tree_util as jtu
 import numpy as np
-from jaxtyping import PyTree
 
 from phydrax._strict import StrictModule
+from phydrax.typing import PyTree
 
 from ._ir import batch_graphs, GraphIR
 

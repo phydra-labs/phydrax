@@ -299,7 +299,6 @@ def test_trainable_binding_requires_a_parameter_model_array() -> None:
     def model(features: Any) -> Any:
         return 0.01 * jnp.ones(features.shape[:-1] + (1,))
 
-    # ty: ignore[invalid-argument-type]
     for untrainable in (model, _FixedExtent(jnp.asarray(0.01))):
         with pytest.raises(ValueError, match="no PARAMETER leaf"):
             _artifact(untrainable).as_trainable_binding()

@@ -12,7 +12,8 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 from jax import Array
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
@@ -112,7 +113,7 @@ class FiniteElementStateSolver(AbstractStateSolver):
         self.solver_id = identifier
 
     @property
-    def method_id(self) -> str:
+    def method_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return f"finite-element/{self.solver_id}"
 
     @property
@@ -225,7 +226,7 @@ class NeuralVariationalStateSolver(AbstractStateSolver):
         self.solver_id = identifier
 
     @property
-    def method_id(self) -> str:
+    def method_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return f"neural-proposal/{self.solver_id}+{self.finite_element_solver.method_id}"
 
     @property

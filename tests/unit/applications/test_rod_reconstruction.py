@@ -163,12 +163,12 @@ def test_variable_gvs_cf4_reconstruction_converges_under_fixed_refinement() -> N
     assert comparison.evidence.valid
     assert comparison.evidence.observed_order_supported
     assert (
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         comparison.medium_fine.maximum_scaled_se3_log
         < comparison.coarse_medium.maximum_scaled_se3_log
     )
     assert comparison.observed_order.scaled_se3_log > 3.5
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert comparison.medium_fine.maximum_scaled_frame_jvp < (
         comparison.coarse_medium.maximum_scaled_frame_jvp
     )

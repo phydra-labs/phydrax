@@ -1128,7 +1128,7 @@ class FiniteElementMotionExtension(StrictModule, NonTrainableState):
         origin = self.reference_coordinates[representatives]
 
         def admissible(state: Any, arguments: Any) -> Any:
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             return energy.admissible(
                 self._points(origin + arguments.scale * state, arguments.boundary_points)
             )
@@ -1138,7 +1138,7 @@ class FiniteElementMotionExtension(StrictModule, NonTrainableState):
 
                 def residual(state: Any, arguments: Any) -> Any:
                     gradient = jax.grad(
-                        # ty: ignore[unresolved-attribute]
+                        # ty: ignore[missing-union-attribute]
                         lambda interior: energy.winslow(
                             self._points(interior, arguments.boundary_points)
                         )
@@ -1154,7 +1154,7 @@ class FiniteElementMotionExtension(StrictModule, NonTrainableState):
                         values = _monitor_tensors(
                             arguments.monitor(points), count, dimension
                         )
-                        # ty: ignore[unresolved-attribute]
+                        # ty: ignore[missing-union-attribute]
                         return energy.huang(points, values)
 
                     coordinates = origin + arguments.scale * state
@@ -1162,7 +1162,7 @@ class FiniteElementMotionExtension(StrictModule, NonTrainableState):
                     values = _monitor_tensors(arguments.monitor(points), count, dimension)
                     # Huang–Kamenski balancing P = det(M)**((p - 1) / 2).
                     balance = determinant_small_linear(
-                        # ty: ignore[unresolved-attribute]
+                        # ty: ignore[missing-union-attribute]
                         energy.determinant_plan,
                         values[representatives],
                     ) ** (0.5 * (_MMPDE_EXPONENT - 1.0))
@@ -1286,7 +1286,7 @@ class FiniteElementMotionExtension(StrictModule, NonTrainableState):
                 FiniteElementMeshMotionRoute.HARMONIC
                 | FiniteElementMeshMotionRoute.LINEAR_ELASTICITY
             ):
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-union-attribute]
                 normalized, solved = self.linear.solve(class_boundary / solve_scale)
                 return result(
                     solve_scale * normalized,
@@ -1298,7 +1298,7 @@ class FiniteElementMotionExtension(StrictModule, NonTrainableState):
             case (
                 FiniteElementMeshMotionRoute.WINSLOW | FiniteElementMeshMotionRoute.MMPDE
             ):
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-union-attribute]
                 harmonic, _ = self.linear.solve(class_boundary / solve_scale)
                 root = self._stationary_route(
                     boundary_points, harmonic, monitor, solve_scale
@@ -1390,7 +1390,7 @@ class FiniteElementMeshMotionPlan(StrictModule):
             discretization.coordinate_dofs,
             strict=True,
         ):
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             if element.degree != 1 or element.local_dof_count != block.arity:
                 raise ValueError("Mesh motion requires affine P1/Q1 coordinates.")
             if not np.array_equal(np.asarray(dofs), np.asarray(block.vertices)):

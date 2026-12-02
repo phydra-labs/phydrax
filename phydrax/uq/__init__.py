@@ -137,6 +137,7 @@ from ._bellman import (
     initialize_bellman_filter,
     StateSpaceLaplaceLikelihood,
 )
+from ._blackjax_interop import BlackJAXKernel
 from ._causal_hmc import (
     CausalHMCConfig,
     CausalHMCDiagnostics,
@@ -1221,6 +1222,11 @@ from ._targeted_map_training import (
     TargetedMapTrainingPolicy,
 )
 from ._topology import TopologyEnsembleSummary
+from ._transition_kernel import (
+    AbstractMCMCTransitionKernel,
+    MCMCTransitionEvidence,
+    sample_kernel,
+)
 from ._transport_barycenters import (
     aggregate_free_support_transport_barycenter,
     aggregate_transport_barycenter,
@@ -2264,6 +2270,10 @@ __all__ = [
     "ScientificLimitStudyResult",
     "ScientificLimitVariation",
     "run_scientific_limit_study",
+    "AbstractMCMCTransitionKernel",
+    "BlackJAXKernel",
+    "MCMCTransitionEvidence",
+    "sample_kernel",
     "GaussianMixturePHDPlan",
     "GMPhdExtraction",
     "GMPhdState",

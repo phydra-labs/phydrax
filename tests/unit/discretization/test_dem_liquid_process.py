@@ -139,7 +139,7 @@ def test_surface_area_evaporation_is_conservative_and_replay_safe() -> None:
         checkpoint=phx.discretization.DEMCheckpointPolicy(1),
     )
     assert replay.successful
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.abs(replay.final_state.liquid.balance_residual) < 1.0e-12
 
 

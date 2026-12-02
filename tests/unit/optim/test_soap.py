@@ -2,7 +2,6 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
-import optax
 import pytest
 
 import phydrax as phx
@@ -21,7 +20,6 @@ def test_soap_preconditioner_respects_axis_resource_bounds() -> None:
     )
     state = transformation.init(parameters)
 
-    # ty: ignore[unresolved-attribute]
     matrix = state.covariance["matrix"].matrices
     assert matrix[0].shape == (2, 2)
     assert matrix[0].dtype == jnp.float32
@@ -29,11 +27,8 @@ def test_soap_preconditioner_respects_axis_resource_bounds() -> None:
     low_precision_state = phx.optim.scale_by_soap().init(
         jnp.zeros((2, 2), dtype=jnp.float16)
     )
-    # ty: ignore[unresolved-attribute]
     assert low_precision_state.covariance.matrices[0].dtype == jnp.float32
-    # ty: ignore[unresolved-attribute]
     assert state.covariance["scalar"].matrices == ()
-    # ty: ignore[unresolved-attribute]
     assert state.covariance["vector"].matrices == (None,)
 
 
@@ -52,11 +47,8 @@ def test_soap_vector_path_matches_sign_normalization_after_basis_warmup() -> Non
     warmup, state = optimizer.update(gradients, state, parameters)
     updates, state = optimizer.update(gradients, state, parameters)
 
-    # ty: ignore[unresolved-attribute]
     assert state.count == 2
-    # ty: ignore[invalid-argument-type]
     assert jnp.array_equal(warmup, jnp.zeros_like(parameters))
-    # ty: ignore[invalid-argument-type]
     assert jnp.allclose(updates, jnp.asarray([-0.1, 0.1]), atol=1e-10)
 
 
@@ -74,9 +66,7 @@ def test_soap_weight_decay_starts_after_basis_warmup() -> None:
     warmup, state = optimizer.update(gradients, state, parameters)
     updates, _ = optimizer.update(gradients, state, parameters)
 
-    # ty: ignore[invalid-argument-type]
     assert jnp.array_equal(warmup, jnp.zeros_like(parameters))
-    # ty: ignore[invalid-argument-type]
     assert jnp.allclose(updates, -0.05 * parameters)
 
 
@@ -95,9 +85,7 @@ def test_soap_schedule_counts_effective_parameter_updates() -> None:
     first, state = optimizer.update(gradients, state, parameters)
     second, _ = optimizer.update(gradients, state, parameters)
 
-    # ty: ignore[invalid-argument-type]
     assert jnp.allclose(first, -0.1)
-    # ty: ignore[invalid-argument-type]
     assert jnp.allclose(second, -0.2)
 
 
@@ -151,7 +139,7 @@ def test_soap_decreases_dense_quadratic_under_jit_scan() -> None:
             optimizer_state,
             parameters,
         )
-        return (optax.apply_updates(parameters, updates), optimizer_state), None
+        return (phx.optim.apply_updates(parameters, updates), optimizer_state), None
 
     (trained, _), _ = jax.jit(
         lambda carry: jax.lax.scan(body, carry, xs=None, length=80)
@@ -208,12 +196,12 @@ def test_soap_checkpoint_resume_matches_uninterrupted_steps(tmp_path: Any) -> No
         training=phx.solver.FunctionalTrainingPlan(),
     )
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert isinstance(resumed.training_state.kernel_state.rule_state, phx.optim.SOAPState)
     assert jnp.allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         resumed.training_state.current_functions["u"].func(),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         uninterrupted.training_state.current_functions["u"].func(),
     )
 

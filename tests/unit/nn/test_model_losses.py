@@ -7,16 +7,16 @@ from typing import Any, Literal
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
-from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
 from phydrax.conditions import Observation
 from phydrax.domain import Interval1d
 from phydrax.integration import fixed, from_samples, mean_over
 from phydrax.nn._base import _AbstractBaseModel
 from phydrax.nn.models import add_model_loss, MLP, SeparableMLP
+from phydrax.optim import adam, GradientTransformation, sgd
 from phydrax.solver import FunctionalSolver
 from phydrax.terms import ObservationPenalty
+from tests._support.tfevents import read_scalar_tags
 
 
 def _domain_model_solver(model: Any) -> FunctionalSolver:
@@ -80,7 +80,7 @@ def test_model_loss_is_optimized_by_solve() -> None:
 
     trained = solver.solve(
         num_iter=80,
-        optim=optax.adam(5e-2),
+        optim=adam(5e-2),
         seed=0,
         log_every=0,
     )
@@ -120,12 +120,12 @@ def test_model_loss_regularizes_domain_model_forward_weights() -> None:
         observation,
         fixed(from_samples(mean_over(component), batch)),
     )
-    tx = optax.sgd(0.1)
+    tx = sgd(0.1)
     solver = FunctionalSolver(functions={"u": u}, terms=[data])
 
     trained = solver.solve(
         num_iter=1,
-        optim=optax.GradientTransformation(tx.init, tx.update),
+        optim=GradientTransformation(tx.init, tx.update),
         keep_best=False,
         log_every=0,
     )
@@ -189,9 +189,9 @@ def test_loss_wrapper_preserves_domain_model_metadata() -> None:
 
     u = domain.Model("x")(model)
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert u.func.binding.input_mode == "flat"
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert u.func.binding.batch_mode == "blockwise"
 
 
@@ -209,7 +209,7 @@ def test_solver_logs_model_losses_to_events_and_tensorboard(
 
     solver.solve(
         num_iter=1,
-        optim=optax.adam(1e-2),
+        optim=adam(1e-2),
         seed=0,
         log_every=1,
         tensorboard_log_dir=log_dir,
@@ -222,7 +222,5 @@ def test_solver_logs_model_losses_to_events_and_tensorboard(
         metric["name"] == "train/model_losses/000_unit_penalty/loss" for metric in metrics
     )
 
-    accumulator = EventAccumulator(str(log_dir))
-    accumulator.Reload()
-    scalar_tags = set(accumulator.Tags()["scalars"])
+    scalar_tags = read_scalar_tags(log_dir)
     assert "train/model_losses/000_unit_penalty/loss" in scalar_tags

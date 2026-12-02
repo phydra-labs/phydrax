@@ -12,6 +12,7 @@ import jax.numpy as jnp
 from jax import Array
 
 from phydrax._differentiation import DerivativeRegularity
+from phydrax._model._array import ModelInputSize
 from phydrax.fidelity import FidelityPath
 from phydrax.nn._contracts import model_regularity, sum_regularity
 from phydrax.nn._keys import EvalKey, split_eval_key
@@ -265,8 +266,8 @@ class FidelityCorrectionOperator(AbstractOperatorModel):
     path: FidelityPath
     source_level_id: str
     target_level_id: str
-    in_size: int | tuple[int, ...] | str
-    out_size: int | tuple[int, ...] | str
+    in_size: ModelInputSize
+    out_size: int | tuple[int, ...] | Literal["scalar"]
 
     @checked
     def __init__(

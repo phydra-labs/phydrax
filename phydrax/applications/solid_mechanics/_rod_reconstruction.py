@@ -434,8 +434,8 @@ class PreparedRodReconstruction(StrictModule, NonTrainableState):
         for left, right in zip(union[:-1], union[1:], strict=True):
             integration_values.extend(
                 np.linspace(
-                    left,
-                    right,
+                    float(left),
+                    float(right),
                     plan.refinement + 1,
                     dtype=breakpoints.dtype,
                 )[1:].tolist()

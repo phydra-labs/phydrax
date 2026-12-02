@@ -10,16 +10,16 @@ def test_cid01_contracts() -> None:
     spec = phx.enforcement.EnforcementSpec(
         phx.conditions.Dirichlet("u", boundary, target=2.0)
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     jet = spec.transform.equation.lhs.terms[0][1]
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert (jet.field, jet.variable, jet.order, jet.normal) == (
         "u",
         "x",
         0,
         False,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert spec.transform.proof.provider_certified
     domain = Interval1d(0.0, 1.0)
     boundary = domain.component({"x": phx.domain.Boundary()})

@@ -26,7 +26,6 @@ objective holds the groups it does not admit fixed.
 ```python
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import phydrax as phx
 
 work = phx.solver.AlgorithmicWorkObjective(
@@ -38,7 +37,7 @@ work = phx.solver.AlgorithmicWorkObjective(
     cases=right_hand_sides,
 )
 result = phx.solver.train_components(
-    preconditioner, (work,), optimizer=optax.adam(1e-2), steps=100, key=jr.key(0)
+    preconditioner, (work,), optimizer=phx.optim.adam(1e-2), steps=100, key=jr.key(0)
 )
 ```
 
@@ -68,10 +67,11 @@ attempt nonfinite and the training kernel rolls it back; with
 `"reduce-support"` failed cases leave the value and the support, and their
 derivatives are gated to exact zeros even when their pullbacks are not finite.
 
-`train_components` accepts the `FunctionalSolver.solve` optimizer union: Optax
-transformations (line searches re-evaluate the objective), mirror and
-Riemannian optimizers, and distribution-evolution methods. KFAC is refused
-because its curvature needs FunctionalSolver residual terms. With
+`train_components` accepts the `FunctionalSolver.solve` optimizer union: native
+gradient transformations and transformations from an already imported Optax
+installation (line searches re-evaluate the objective), mirror and Riemannian
+optimizers, and distribution-evolution methods. KFAC is refused because its
+curvature needs FunctionalSolver residual terms. With
 `checkpoint`, the committed state is published after every attempt and a
 matching checkpoint resumes exactly; identity mismatches fail closed.
 

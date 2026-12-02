@@ -863,10 +863,10 @@ def test_complex_sde_packing_matches_real_system_pathwise_and_in_ensemble() -> N
     assert complex_ensemble.states.shape == (2, 3, 3, 1)
     assert jnp.array_equal(complex_ensemble.states, expected_ensemble)
     assert jnp.array_equal(complex_ensemble.evaluate(queries), expected_dense)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert complex_ensemble.temporal_evidence.state_coordinates is not None
     assert (
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         complex_ensemble.temporal_evidence.state_coordinates.norm_relation == "isometry"
     )
 
@@ -905,9 +905,9 @@ def test_complex_packing_wraps_events_and_split_dynamics() -> None:
     assert event_solution.event_terminated
     assert jnp.isfinite(event_solution.states[:2]).all()
     assert jnp.isinf(event_solution.states[-1]).all()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert split_solution.temporal_evidence.state_coordinates is not None
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert split_solution.temporal_evidence.equation_form == "additive-ode"
     assert jnp.allclose(
         split_solution.states[-1, 0],
@@ -963,7 +963,7 @@ def test_complex_state_policy_precision_and_real_bypass_are_explicit() -> None:
             save_times=jnp.asarray([0.1]),
             complex_state_policy=phx.solver.DiffraxComplexStatePolicy("native"),
         )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert native.temporal_evidence.state_coordinates is None
 
     real_problem = _geometric_problem()
@@ -976,14 +976,14 @@ def test_complex_state_policy_precision_and_real_bypass_are_explicit() -> None:
         save_times=jnp.asarray([1.0]),
         complex_state_policy=phx.solver.DiffraxComplexStatePolicy(),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert implicit_default.temporal_evidence.state_coordinates is None
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert explicit_default.temporal_evidence.state_coordinates is None
     assert (
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         implicit_default.temporal_evidence.configuration_id
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         == explicit_default.temporal_evidence.configuration_id
     )
 
@@ -1100,11 +1100,11 @@ def test_geometric_structured_wiener_accepts_only_explicit_full_isometric_coordi
         dt0=0.01,
         state_coordinates=coordinates,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     coordinate_evidence = solution.temporal_evidence.state_coordinates
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert coordinate_evidence.domain_kind == "full"
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert coordinate_evidence.norm_relation == "isometry"
     assert jnp.allclose(
         jnp.linalg.norm(solution.states, axis=-1),
@@ -1146,7 +1146,7 @@ def test_prepared_real_coordinate_tree_keeps_pytree_callbacks_public_and_backend
     assert solution.states["z"].dtype == jnp.complex128
     assert solution.states["x"].dtype == jnp.float64
     assert dense["z"].shape == (1, 1)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert solution.temporal_evidence.state_coordinates.evidence_id == (
         coordinates.evidence.evidence_id
     )

@@ -573,6 +573,12 @@ fallback registry, or compatibility alias remains.
 
 ---
 
+`find_map` records only accepted iterates in `objective_history`. If its
+strong-Wolfe search cannot accept a step, it stops at the last accepted point:
+`line_search_failed` means at least one candidate was finite;
+`non_finite_evaluation` means none was. Trial evaluations are still included in
+`objective_evaluations`.
+
 ::: phydrax.uq.find_map
 
 ---
@@ -800,6 +806,10 @@ historical templates are not compatible with this representation.
 
 ## Pathfinder
 
+`optimization_steps` counts accepted L-BFGS steps, not the initial position or
+padded trajectory entries. An initial position already at the gradient tolerance
+can yield a valid approximation with zero optimization steps.
+
 ::: phydrax.uq.fit_pathfinder
 
 ---
@@ -904,6 +914,12 @@ discovery, ellipsoid enclosure, flow overlap, or total evidence error.
 ::: phydrax.uq.nested_sampling_status_name
 
 ## Tempered SMC
+
+Tempered SMC chooses each temperature increment on the same resampled, moved
+ensemble it reweights. A `-inf` likelihood has zero weight at positive
+temperature. If no positive temperature increment satisfies `target_ess`, or
+the stage has no finite likelihood mass, sampling raises without committing
+the failed stage to a checkpoint.
 
 ::: phydrax.uq.sample_tempered_smc
 
@@ -1796,7 +1812,7 @@ rolls back and raises `FloatingPointError`.
 
 ## Causal fixed-trajectory HMC
 
-`sample_hmc(..., trajectory_method="causal")` keeps BlackJAX warmup, momentum
+`sample_hmc(..., trajectory_method="causal")` keeps native Phydrax warmup, momentum
 generation, energy evaluation, momentum flip, and Metropolis decision unchanged.
 Only the fixed-length velocity-Verlet trajectory is solved through the causal
 nonlinear recurrence. Production supports adapted diagonal inverse mass matrices
@@ -1811,6 +1827,11 @@ is the default; an explicit HMC sequential fallback remains recorded in
 `CausalHMCDiagnostics`. `sample_nuts(..., trajectory="causal")` uses
 `CausalNUTSConfig` with a fixed `2**max_num_doublings` trajectory capacity and
 ordinary generalized U-turn selection over only certified states.
+
+A passed residual gate controls trajectory-solve error; by itself it is not a
+proof that a tolerance-stopped causal proposal preserves volume or satisfies
+detailed balance exactly. Use sequential trajectory execution when exact
+leapfrog transitions rather than residual-controlled approximations are required.
 
 `CausalHMCConfig(adjoint=phx.nonlinear.CausalAdjointPolicy("action-scan"))`
 forwards the exact low-memory implicit derivative route to every trajectory block;
@@ -2214,3 +2235,27 @@ They use zero-padded FFT autocovariances and Geyer's initial-monotone sequence.
 The reported convention is `tau_int = 1 + 2 sum rho_lag`, so raw-scale
 effective sample size is `total_draws / tau_int`. Rank-normalized R-hat and
 bulk/tail ESS remain separate convergence evidence.
+
+## Extensible MCMC transition kernels and BlackJAX interoperability
+
+`AbstractMCMCTransitionKernel` and `MCMCTransitionEvidence` define Phydrax's
+extensible transition-kernel contract for `sample_kernel`, enabling custom
+pure-JAX MCMC transitions to reuse multi-chain execution, native Vehtari
+split-$\hat{R}$/ESS diagnostics. `BlackJAXKernel` adapts BlackJAX transition
+factories with compatible initialization and step signatures when the optional
+`phydrax[uq]` extra (`arviz`, `blackjax`) is installed, keeping array-valued
+hyperparameters as dynamic JAX PyTree leaves.
+
+::: phydrax.uq.AbstractMCMCTransitionKernel
+
+---
+
+::: phydrax.uq.MCMCTransitionEvidence
+
+---
+
+::: phydrax.uq.BlackJAXKernel
+
+---
+
+::: phydrax.uq.sample_kernel

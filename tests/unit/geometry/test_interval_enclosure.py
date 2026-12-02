@@ -1633,8 +1633,8 @@ def test_host_elementary_enclosures_are_tight_on_the_sphere_corpus(
     for first, last, low, high in zip(
         lower.tolist(),
         upper.tolist(),
-        out_lower.tolist(),
-        out_upper.tolist(),
+        np.asarray(out_lower, dtype=np.float64).tolist(),
+        np.asarray(out_upper, dtype=np.float64).tolist(),
         strict=True,
     ):
         least, most = _exact_elementary_range(function, first, last)
