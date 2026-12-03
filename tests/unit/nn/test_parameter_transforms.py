@@ -1,13 +1,29 @@
+import io
+import json
+from typing import get_args
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
+import numpy as np
 import pytest
+import scipy.linalg as spla
 
+from phydrax._model import (
+    artifact_value,
+    artifact_value_id,
+    deserialize_model_leaf,
+    model_from_structure_recipe,
+    model_structure_recipe,
+    serialize_model_leaf,
+)
 from phydrax.nn.layers import Linear
 from phydrax.nn.parameters import (
     HurwitzTransform,
     IntervalTransform,
+    OrthogonalParameterization,
+    OrthogonalTransform,
     PackedSkewSymmetricTransform,
     PositiveDefiniteTransform,
     PositiveSemidefiniteTransform,
@@ -190,3 +206,307 @@ def test_transforms_reject_invalid_coordinate_shapes() -> None:
         SymmetricTransform()(jnp.ones((2, 3)))
     with pytest.raises(ValueError, match="rows >= columns"):
         StiefelTransform()(jnp.ones((2, 3)))
+    with pytest.raises(ValueError, match="strict-triangle"):
+        OrthogonalTransform()(jnp.ones((2,)))
+
+
+@pytest.mark.strict_jax
+@pytest.mark.parametrize(
+    "parameterization",
+    get_args(OrthogonalParameterization),
+    ids=["cayley", "exponential"],
+)
+@pytest.mark.parametrize(
+    "reflect_first_axis",
+    [False, True],
+    ids=["so", "reflected-o"],
+)
+def test_orthogonal_transform_maps_batched_coordinates_to_exact_orthogonal_group(
+    parameterization: OrthogonalParameterization,
+    reflect_first_axis: bool,
+) -> None:
+    dimension = 4
+    packed_size = dimension * (dimension - 1) // 2
+    batch_shape = (2, 4)
+    raw = jnp.linspace(
+        -0.9,
+        1.1,
+        batch_shape[0] * batch_shape[1] * packed_size,
+        dtype=jnp.float64,
+    ).reshape((*batch_shape, packed_size))
+    transform = OrthogonalTransform(
+        parameterization=parameterization,
+        reflect_first_axis=reflect_first_axis,
+    )
+
+    orthogonal = jax.jit(transform)(raw)
+    assert orthogonal.shape == (*batch_shape, dimension, dimension)
+    assert orthogonal.dtype == jnp.dtype(jnp.float64)
+
+    identity = jnp.broadcast_to(
+        jnp.eye(dimension, dtype=jnp.float64),
+        orthogonal.shape,
+    )
+    transpose = jnp.swapaxes(orthogonal, -1, -2)
+    assert jnp.allclose(transpose @ orthogonal, identity, atol=1e-12, rtol=1e-12)
+    assert jnp.allclose(orthogonal @ transpose, identity, atol=1e-12, rtol=1e-12)
+
+    expected_det = jnp.full(
+        batch_shape,
+        -1.0 if reflect_first_axis else 1.0,
+        dtype=jnp.float64,
+    )
+    assert jnp.allclose(jnp.linalg.det(orthogonal), expected_det, atol=1e-12, rtol=1e-12)
+
+    # Independent SciPy/NumPy reference on one batch item.
+    sample_skew = np.zeros((dimension, dimension), dtype=np.float64)
+    rows, cols = np.tril_indices(dimension, k=-1)
+    sample_raw = np.asarray(raw[1, 2], dtype=np.float64)
+    sample_skew[rows, cols] = sample_raw
+    sample_skew[cols, rows] = -sample_raw
+    if parameterization == "cayley":
+        eye_np = np.eye(dimension, dtype=np.float64)
+        reference = np.linalg.solve(
+            eye_np - 0.5 * sample_skew,
+            eye_np + 0.5 * sample_skew,
+        )
+    else:
+        reference = spla.expm(sample_skew)
+    if reflect_first_axis:
+        reference = reference.copy()
+        reference[0, :] *= -1.0
+    assert jnp.allclose(
+        orthogonal[1, 2],
+        jnp.asarray(reference, dtype=jnp.float64),
+        atol=1e-12,
+        rtol=1e-12,
+    )
+
+    jacobian = jax.jacrev(transform)(raw)
+    assert jacobian.shape == (
+        *batch_shape,
+        dimension,
+        dimension,
+        *batch_shape,
+        packed_size,
+    )
+    assert jnp.all(jnp.isfinite(jacobian))
+
+
+@pytest.mark.strict_jax
+@pytest.mark.parametrize(
+    "parameterization",
+    get_args(OrthogonalParameterization),
+    ids=["cayley", "exponential"],
+)
+@pytest.mark.parametrize(
+    "reflect_first_axis",
+    [False, True],
+    ids=["so", "reflected-o"],
+)
+def test_orthogonal_transform_at_zero_has_exact_identity_and_nonzero_jacobian(
+    parameterization: OrthogonalParameterization,
+    reflect_first_axis: bool,
+) -> None:
+    dimension = 3
+    packed_size = dimension * (dimension - 1) // 2
+    raw = jnp.zeros((packed_size,), dtype=jnp.float64)
+    transform = OrthogonalTransform(
+        parameterization=parameterization,
+        reflect_first_axis=reflect_first_axis,
+    )
+
+    orthogonal = jax.jit(transform)(raw)
+    expected = jnp.eye(dimension, dtype=jnp.float64)
+    if reflect_first_axis:
+        expected = expected.at[0, 0].set(-1.0)
+    assert jnp.allclose(orthogonal, expected, atol=1e-15, rtol=0.0)
+
+    jacobian = jax.jacrev(transform)(raw)
+    assert jacobian.shape == (dimension, dimension, packed_size)
+    assert jnp.all(jnp.isfinite(jacobian))
+    assert float(jnp.max(jnp.abs(jacobian))) > 0.0
+
+    # Both exp(S) and (I - 0.5 S)^{-1}(I + 0.5 S) satisfy dQ(0)[dS] = D @ dS.
+    basis_jacobian = jax.jacrev(PackedSkewSymmetricTransform())(raw)
+    if reflect_first_axis:
+        basis_jacobian = basis_jacobian.at[0, :, :].multiply(
+            jnp.asarray(-1.0, dtype=jnp.float64)
+        )
+    assert jnp.allclose(jacobian, basis_jacobian, atol=1e-12, rtol=1e-12)
+
+
+@pytest.mark.strict_jax
+@pytest.mark.parametrize(
+    "parameterization",
+    get_args(OrthogonalParameterization),
+    ids=["cayley", "exponential"],
+)
+@pytest.mark.parametrize(
+    "reflect_first_axis",
+    [False, True],
+    ids=["so", "reflected-o"],
+)
+@pytest.mark.parametrize(
+    "raw_shape",
+    [(0,), (2, 3, 0)],
+    ids=["unbatched-d1", "batched-d1"],
+)
+def test_orthogonal_transform_handles_one_dimensional_edge_case(
+    parameterization: OrthogonalParameterization,
+    reflect_first_axis: bool,
+    raw_shape: tuple[int, ...],
+) -> None:
+    raw = jnp.zeros(raw_shape, dtype=jnp.float64)
+    transform = OrthogonalTransform(
+        parameterization=parameterization,
+        reflect_first_axis=reflect_first_axis,
+    )
+
+    orthogonal = jax.jit(transform)(raw)
+    expected_shape = (*raw_shape[:-1], 1, 1)
+    expected = jnp.full(
+        expected_shape,
+        -1.0 if reflect_first_axis else 1.0,
+        dtype=jnp.float64,
+    )
+    assert orthogonal.shape == expected_shape
+    assert jnp.array_equal(orthogonal, expected)
+
+    jacobian = jax.jacrev(transform)(raw)
+    assert jacobian.shape == (*expected_shape, *raw_shape)
+    assert jnp.all(jnp.isfinite(jacobian))
+
+
+@pytest.mark.strict_jax
+@pytest.mark.parametrize(
+    "parameterization",
+    get_args(OrthogonalParameterization),
+    ids=["cayley", "exponential"],
+)
+def test_orthogonal_transform_preserves_float32_and_empty_batches(
+    parameterization: OrthogonalParameterization,
+) -> None:
+    transform = OrthogonalTransform(
+        parameterization=parameterization, reflect_first_axis=True
+    )
+    raw_f32 = jnp.asarray([0.3, -0.4, 0.5], dtype=jnp.float32)
+    orthogonal_f32 = jax.jit(transform)(raw_f32)
+    assert orthogonal_f32.dtype == jnp.dtype(jnp.float32)
+    assert jnp.allclose(
+        orthogonal_f32.T @ orthogonal_f32,
+        jnp.eye(3, dtype=jnp.float32),
+        atol=1e-6,
+        rtol=1e-6,
+    )
+    assert jnp.allclose(
+        jnp.linalg.det(orthogonal_f32),
+        jnp.asarray(-1.0, dtype=jnp.float32),
+        atol=1e-6,
+        rtol=1e-6,
+    )
+
+    empty_raw = jnp.zeros((0, 3), dtype=jnp.float64)
+    empty_out = jax.jit(transform)(empty_raw)
+    assert empty_out.shape == (0, 3, 3)
+    assert empty_out.dtype == jnp.dtype(jnp.float64)
+    assert jax.jacrev(transform)(empty_raw).shape == (0, 3, 3, 0, 3)
+
+
+def test_orthogonal_transform_rejects_invalid_inputs_and_configuration() -> None:
+    assert get_args(OrthogonalParameterization) == ("cayley", "exponential")
+    assert OrthogonalTransform.preserves_shape is False
+
+    with pytest.raises(ValueError, match="parameterization"):
+        OrthogonalTransform("householder")  # ty: ignore[invalid-argument-type]
+    with pytest.raises(TypeError, match="parameterization"):
+        OrthogonalTransform(123)  # ty: ignore[invalid-argument-type]
+    with pytest.raises(TypeError, match="reflect_first_axis"):
+        OrthogonalTransform(reflect_first_axis=1)  # ty: ignore[invalid-argument-type]
+
+    transform = OrthogonalTransform()
+    with pytest.raises(TypeError, match="real coordinates"):
+        transform(jnp.asarray([1.0 + 0.5j, 0.0, 0.0], dtype=jnp.complex128))
+    with pytest.raises(TypeError, match="real coordinates"):
+        transform(jnp.asarray([True, False, True], dtype=jnp.bool_))
+    with pytest.raises(ValueError, match="packed trailing axis"):
+        transform(jnp.asarray(0.0, dtype=jnp.float64))
+    with pytest.raises(ValueError, match="strict-triangle"):
+        transform(jnp.zeros((4,), dtype=jnp.float64))
+
+
+@pytest.mark.parametrize(
+    ("parameterization", "reflect_first_axis"),
+    [("cayley", False), ("exponential", True)],
+    ids=["cayley-so", "exponential-reflected"],
+)
+def test_orthogonal_transform_round_trips_through_transformed_parameter_and_artifacts(
+    parameterization: OrthogonalParameterization,
+    reflect_first_axis: bool,
+) -> None:
+    assert (
+        artifact_value_id(OrthogonalTransform)
+        == "phydrax.nn.parameter:OrthogonalTransform"
+    )
+    assert (
+        artifact_value("phydrax.nn.parameter:OrthogonalTransform") is OrthogonalTransform
+    )
+
+    transform = OrthogonalTransform(
+        parameterization=parameterization,
+        reflect_first_axis=reflect_first_axis,
+    )
+    raw = jnp.asarray([[0.2, -0.5, 0.8], [-0.1, 0.3, -0.4]], dtype=jnp.float64)
+    parameter = TransformedParameter(raw, transform)
+
+    leaves = jax.tree_util.tree_leaves(parameter)
+    assert len(leaves) == 1
+    assert leaves[0] is parameter.raw
+
+    recipe = json.loads(json.dumps(model_structure_recipe(parameter)))
+    skeleton = model_from_structure_recipe(recipe)
+    buffer = io.BytesIO()
+    eqx.tree_serialise_leaves(buffer, parameter, filter_spec=serialize_model_leaf)
+    buffer.seek(0)
+    restored = eqx.tree_deserialise_leaves(
+        buffer, skeleton, filter_spec=deserialize_model_leaf
+    )
+    assert isinstance(restored, TransformedParameter)
+    assert isinstance(restored.transform, OrthogonalTransform)
+    assert restored.transform.parameterization == parameterization
+    assert restored.transform.reflect_first_axis is reflect_first_axis
+    assert jnp.allclose(restored(), parameter(), atol=1e-15, rtol=0.0)
+
+
+@pytest.mark.strict_jax
+@pytest.mark.parametrize(
+    "reflect_first_axis",
+    [False, True],
+    ids=["so", "reflected-o"],
+)
+def test_orthogonal_cayley_returns_nan_on_nonfinite_and_overflow_inputs(
+    reflect_first_axis: bool,
+) -> None:
+    cayley = OrthogonalTransform("cayley", reflect_first_axis=reflect_first_axis)
+    jitted_cayley = jax.jit(cayley)
+
+    bad_inputs = (
+        jnp.asarray([jnp.nan, 0.2, -0.3], dtype=jnp.float64),
+        jnp.asarray([jnp.inf, 0.2, -0.3], dtype=jnp.float64),
+        jnp.asarray([-jnp.inf, 0.2, -0.3], dtype=jnp.float64),
+        jnp.asarray([1e160, 1e160, 1e160], dtype=jnp.float64),
+    )
+    for bad in bad_inputs:
+        out_eager = cayley(bad)
+        out_jit = jitted_cayley(bad)
+        assert out_eager.shape == (3, 3)
+        assert bool(jnp.all(jnp.isnan(out_eager)))
+        assert bool(jnp.all(jnp.isnan(out_jit)))
+
+    valid_row = jnp.asarray([0.3, -0.5, 0.7], dtype=jnp.float64)
+    mixed = jnp.stack((valid_row, *bad_inputs), axis=0)
+    mixed_out = jitted_cayley(mixed)
+    assert mixed_out.shape == (5, 3, 3)
+    eye3 = jnp.eye(3, dtype=jnp.float64)
+    assert jnp.allclose(mixed_out[0].T @ mixed_out[0], eye3, atol=1e-12, rtol=1e-12)
+    assert bool(jnp.all(jnp.isnan(mixed_out[1:])))

@@ -763,7 +763,7 @@ def _prepare_operator(operator: Any, /) -> Any:
             "positive_definite"
         ) and _has_diagonal_pairing(operator.source)
         weights = (
-            _coordinate_pairing_weights(operator.source).reshape(
+            jnp.real(_coordinate_pairing_weights(operator.source)).reshape(
                 (operator.num_blocks, operator.input_block_size)
             )
             if positive

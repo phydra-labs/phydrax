@@ -168,6 +168,7 @@ def test_operator_contracts() -> None:
             "GNOT",
             "KoopmanTemporalOperator",
             "GreenKernelOperator",
+            "HilbertBundleOperator",
             "LatticeEquivariantCNO",
             "OrthogonalEquivariantPointCNO",
             "WeightSpaceOperator",

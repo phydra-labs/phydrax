@@ -547,9 +547,9 @@ unsupported complex inputs.
   `SpectralClustering`, `SpectralBiclustering`, and
   `SpectralCoclustering`.
 - `manifold`: `build_neighbor_graph`, `LocallyLinearEmbeddingRecipe`,
-  `IsomapRecipe`, `SpectralEmbeddingRecipe`,
-  `MultidimensionalScalingRecipe`, `TSNERecipe`, and
-  `FuzzyGraphEmbeddingRecipe`.
+  `IsomapRecipe`, `SpectralEmbeddingRecipe`, `DiffusionMapRecipe`,
+  `ConnectionSpectralEmbeddingRecipe`, `MultidimensionalScalingRecipe`,
+  `TSNERecipe`, and `FuzzyGraphEmbeddingRecipe`.
 - `semi_supervised`: `LabelPropagationRecipe`, `LabelSpreadingRecipe`,
   `HardLabelPropagationRecipe`, `SoftSelfTrainingRecipe`,
   `HardSelfTrainingRecipe`, `SoftOneClassCompositionRecipe`, and

@@ -17,6 +17,7 @@ from jax import Array
 from jax.typing import ArrayLike
 
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
+from .._model import register_artifact_value
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ..typing import checked, parse
@@ -382,6 +383,12 @@ class TensorLinearTransform(AbstractLinearTransform):
             moved = transformed.reshape(moved.shape[:-1] + (transformed.shape[-1],))
             result = jnp.moveaxis(moved, -1, axis)
         return result
+
+
+register_artifact_value(
+    "phydrax.linalg:DenseLinearTransform",
+    DenseLinearTransform,
+)
 
 
 __all__ = [

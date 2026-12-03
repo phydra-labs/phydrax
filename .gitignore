@@ -209,6 +209,8 @@ benchmarks/*
 !benchmarks/certified_numerics.py
 # Mixed-precision linear solver, lowered sparse preconditioner, and iterative refinement benchmark driver.
 !benchmarks/linalg_mixed_precision.py
+# Matrix-free sheaf transport scaling benchmark driver.
+!benchmarks/sheaf_transport_scaling.py
 benchmarks/advanced_solvers/**/__pycache__/
 benchmarks/advanced_solvers/**/*.pyc
 !tests/fixtures/flexodeal_0698e3d/qp_data.backup.qp.csv
