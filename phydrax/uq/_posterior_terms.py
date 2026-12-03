@@ -25,14 +25,14 @@ from .._likelihoods import (
     GaussianLikelihood,
 )
 from .._strict import StrictModule
+from ..domain import DomainFunction
 from ..typing import checked
+from ._gp_actions import AbstractGaussianProcessActionPolicy
 
 
 if TYPE_CHECKING:
-    from ..domain import DomainFunction
     from ..terms._likelihood import _AbstractSupervisedLikelihoodTerm
     from ..terms._supervised_dataset import SupervisedDatasetBatch
-    from ._gp_actions import AbstractGaussianProcessActionPolicy
     from ._gp_computation_aware import (
         ComputationAwareGaussianProcessDiscrepancy,
         GaussianProcessComputationPolicy,
@@ -407,7 +407,6 @@ class ComputationAwareGaussianProcessELBO(AbstractPosteriorTerm):
         computation: GaussianProcessComputationPolicy | None = None,
         label: str = "computation_aware_gp",
     ) -> None:
-        from ._gp_actions import AbstractGaussianProcessActionPolicy
         from ._gp_computation_aware import (
             ComputationAwareGaussianProcessDiscrepancy,
             GaussianProcessComputationPolicy,
@@ -445,8 +444,6 @@ class ComputationAwareGaussianProcessELBO(AbstractPosteriorTerm):
         self.label = _label(label)
 
     def per_case_log_prob(self, parameters: PyTree[Any], /) -> Array:
-        from ._gp_actions import AbstractGaussianProcessActionPolicy
-
         physical_mean = _field_data(self.physical_mean_fn(parameters))
         state = self.state_fn(parameters)
         if not isinstance(state, GaussianProcessLikelihoodState):

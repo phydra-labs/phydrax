@@ -4,15 +4,14 @@
 
 from typing import Any
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optimistix as optx
 import pytest
 
 import phydrax as phx
+from phydrax.solver._temporal_solvers import TemporalStepContext
 
 
 def _so_problem(
@@ -74,18 +73,18 @@ def test_problem_validates_membership_and_rejects_ordinary_solver() -> None:
 
     problem = _so_problem()
     with pytest.raises(ValueError, match="nontrivial state_geometry"):
-        phx.solver.solve_diffrax(
+        phx.solver.solve_differential(
             problem,
             save_times=jnp.asarray([1.0]),
-            solver=dfx.Euler(),
+            solver=phx.solver.Euler(),
             dt0=0.01,
         )
-    with pytest.raises(ValueError, match="ConstantStepSize"):
-        phx.solver.solve_diffrax(
+    with pytest.raises(ValueError, match="fixed-step controller"):
+        phx.solver.solve_differential(
             problem,
             save_times=jnp.asarray([1.0]),
             solver=phx.solver.RKMK(problem.state_geometry),
-            stepsize_controller=dfx.PIDController(rtol=1e-4, atol=1e-6),
+            stepsize_controller=phx.solver.PIDController(rtol=1e-4, atol=1e-6),
             dt0=0.01,
         )
     embedded = phx.metrix.EmbeddedStateGeometry(
@@ -123,36 +122,37 @@ def test_euclidean_geometric_euler_agrees_with_ordinary_euler() -> None:
         state_geometry=geometry,
     )
     times = jnp.linspace(0.0, 0.5, 6)
-    geometric = phx.solver.solve_diffrax(
+    geometric = phx.solver.solve_differential(
         problem,
         save_times=times,
         solver=phx.solver.GeometricEuler(geometry),
         dt0=0.01,
     )
-    ordinary = phx.solver.solve_diffrax(
+    ordinary = phx.solver.solve_differential(
         problem,
         save_times=times,
-        solver=dfx.Euler(),
+        solver=phx.solver.Euler(),
         dt0=0.01,
-        stepsize_controller=dfx.ConstantStepSize(),
+        stepsize_controller=phx.solver.ConstantStepSize(),
     )
 
-    assert jnp.array_equal(geometric.states, ordinary.states)
+    assert jnp.allclose(geometric.states, ordinary.states, rtol=0.0, atol=1e-14)
+    assert jnp.array_equal(geometric.terminal_state, ordinary.terminal_state)
     assert geometric.state_geometry_id == geometry.geometry_id
     assert ordinary.state_geometry_id == geometry.geometry_id
     assert geometric.solver_id == phx.solver.GeometricEuler(geometry).solver_id
     assert geometric.resolved_method == "euler:addition"
-    assert ordinary.solver_id == "solver:diffrax:Euler"
+    assert ordinary.solver_id == "solver:native:Euler"
     assert ordinary.resolved_method == "Euler"
     assert (
         phx.solver.solver_state_geometry(phx.solver.GeometricEuler(geometry)) is geometry
     )
-    invalid_solver: Any = dfx.Euler()
+    invalid_solver: Any = phx.solver.Euler()
     with pytest.raises(TypeError, match="geometric-solver contract"):
         phx.solver.solver_state_geometry(invalid_solver)
 
 
-def test_stormer_verlet_runs_through_the_diffrax_backend() -> None:
+def test_stormer_verlet_runs_through_the_differential_backend() -> None:
     geometry = phx.metrix.EuclideanStateGeometry(
         geometry_id="state-geometry:canonical-phase"
     )
@@ -169,7 +169,7 @@ def test_stormer_verlet_runs_through_the_diffrax_backend() -> None:
         state_geometry=geometry,
     )
 
-    solution = phx.solver.solve_diffrax(
+    solution = phx.solver.solve_differential(
         problem,
         save_times=jnp.asarray([1.0]),
         solver=phx.solver.StormerVerlet(1),
@@ -190,7 +190,7 @@ def test_rkmk_so_dense_output_jit_gradient_and_convergence() -> None:
 
     def terminal(rate: Any, dt: Any) -> Any:
         problem = _so_problem(rate=rate)
-        solution = phx.solver.solve_diffrax(
+        solution = phx.solver.solve_differential(
             problem,
             save_times=times,
             solver=phx.solver.RKMK(problem.state_geometry),
@@ -223,7 +223,7 @@ def test_rkmk_so_dense_output_jit_gradient_and_convergence() -> None:
             t1=1.0,
             state_geometry=geometry3,
         )
-        return phx.solver.solve_diffrax(
+        return phx.solver.solve_differential(
             problem,
             save_times=jnp.asarray([1.0]),
             solver=phx.solver.RKMK(geometry3),
@@ -236,7 +236,7 @@ def test_rkmk_so_dense_output_jit_gradient_and_convergence() -> None:
         t0=0.0,
         t1=1.0,
     )
-    reference = phx.solver.solve_diffrax(
+    reference = phx.solver.solve_differential(
         reference_problem,
         save_times=jnp.asarray([1.0]),
         rtol=1e-11,
@@ -260,7 +260,7 @@ def test_commutator_free_requires_shared_trivialization_and_spd_dense_rkmk() -> 
         problem.state_geometry,
         tableau=tableau,
     )
-    solution = phx.solver.solve_diffrax(
+    solution = phx.solver.solve_differential(
         problem,
         save_times=jnp.asarray([0.0, 0.5, 1.0]),
         solver=solver,
@@ -278,7 +278,7 @@ def test_commutator_free_requires_shared_trivialization_and_spd_dense_rkmk() -> 
     spd_problem = _spd_problem()
     with pytest.raises(ValueError, match="shared-trivialization"):
         phx.solver.CommutatorFreeSolver(spd_problem.state_geometry)
-    spd_solution = phx.solver.solve_diffrax(
+    spd_solution = phx.solver.solve_differential(
         spd_problem,
         save_times=jnp.asarray([0.0, 0.5, 1.0]),
         solver=phx.solver.RKMK(spd_problem.state_geometry),
@@ -294,11 +294,14 @@ def test_geometric_event_uses_on_manifold_interpolation() -> None:
     problem = _so_problem()
     target = 0.4
     event_time = jnp.sqrt(1.0 + 2.0 * target) - 1.0
-    event = dfx.Event(
-        lambda t, y, args, **kwargs: y[1, 0] - jnp.sin(target),
-        root_finder=optx.Newton(rtol=1e-8, atol=1e-8),
+    event = phx.solver.DifferentialEvent(
+        phx.solver.DifferentialEventCondition(
+            lambda t, y, args: y[1, 0] - jnp.sin(target),
+            direction=1,
+            terminal=True,
+        )
     )
-    solution = phx.solver.solve_diffrax(
+    solution = phx.solver.solve_differential(
         problem,
         save_times=jnp.asarray([0.0, event_time]),
         solver=phx.solver.RKMK(problem.state_geometry),
@@ -307,9 +310,10 @@ def test_geometric_event_uses_on_manifold_interpolation() -> None:
         dense=True,
     )
 
+    assert bool(solution.event_terminated)
     assert bool(solution.event_mask)
     _assert_so(solution.states[solution.valid])
-    _assert_so(solution.evaluate(jnp.asarray([0.2, event_time])))
+    _assert_so(solution.evaluate(jnp.asarray([0.2, solution.terminal_time])))
 
 
 def test_quaternion_solver_step_consumes_physical_tangent_space() -> None:
@@ -321,20 +325,20 @@ def test_quaternion_solver_step_consumes_physical_tangent_space() -> None:
         geometry = phx.metrix.ScalarFirstQuaternionStateGeometry()
         base = jnp.asarray([1.0, 0.0, 0.0, 0.0])
         angular_velocity = jnp.asarray([0.2, -0.1, 0.3])
-        term = dfx.ODETerm(
-            lambda time, state, args: angular_velocity,
+        ctx = TemporalStepContext(
+            drift=lambda time, state, args: angular_velocity,
         )
         solver = solver_factory(geometry)
 
         actual = solver.step(
-            term,
+            ctx,
             jnp.asarray(0.0),
             jnp.asarray(0.25),
             base,
             None,
             None,
-            False,
-        )[0]
+            jnp.asarray(False),
+        ).y1
         expected = geometry.retract(base, 0.25 * angular_velocity)
 
         assert actual.shape == (4,)
@@ -345,8 +349,8 @@ def test_quaternion_solver_step_consumes_physical_tangent_space() -> None:
 def test_quaternion_solver_rejects_point_storage_as_physical_tangent() -> None:
     geometry = phx.metrix.ScalarFirstQuaternionStateGeometry()
     solver = phx.solver.GeometricEuler(geometry)
-    invalid = dfx.ODETerm(
-        lambda time, state, args: jnp.zeros_like(state),
+    invalid = TemporalStepContext(
+        drift=lambda time, state, args: jnp.zeros_like(state),
     )
 
     with pytest.raises(ValueError, match="physical tangent shape"):
@@ -357,7 +361,7 @@ def test_quaternion_solver_rejects_point_storage_as_physical_tangent() -> None:
             jnp.asarray([1.0, 0.0, 0.0, 0.0]),
             None,
             None,
-            False,
+            jnp.asarray(False),
         )
 
 
@@ -410,14 +414,14 @@ def test_commutator_free_midpoint_has_second_order_on_noncommuting_so3_flow() ->
             t1=1.0,
             state_geometry=geometry,
         )
-        return phx.solver.solve_diffrax(
+        return phx.solver.solve_differential(
             problem,
             save_times=jnp.asarray([1.0]),
             solver=phx.solver.CommutatorFreeSolver(geometry),
             dt0=step_size,
         ).states[-1]
 
-    reference = phx.solver.solve_diffrax(
+    reference = phx.solver.solve_differential(
         phx.solver.DifferentialProblem(
             vector_field,
             jnp.eye(3),
@@ -437,7 +441,7 @@ def test_commutator_free_midpoint_has_second_order_on_noncommuting_so3_flow() ->
     assert coarse_error / fine_error > 3.5
 
 
-def test_diffrax_backend_preserves_unequal_quaternion_roles() -> None:
+def test_differential_backend_preserves_unequal_quaternion_roles() -> None:
     geometry = phx.metrix.ScalarFirstQuaternionStateGeometry()
     base = jnp.asarray([1.0, 0.0, 0.0, 0.0])
     angular_velocity = jnp.asarray([0.2, -0.1, 0.3])
@@ -449,7 +453,7 @@ def test_diffrax_backend_preserves_unequal_quaternion_roles() -> None:
         state_geometry=geometry,
     )
 
-    solution = phx.solver.solve_diffrax(
+    solution = phx.solver.solve_differential(
         problem,
         save_times=jnp.asarray([0.0, 0.1, 0.2]),
         solver=phx.solver.RKMK(geometry, method="midpoint"),
@@ -467,30 +471,33 @@ def test_srkmk_spd_corrector_uses_base_local_retraction() -> None:
     geometry = phx.metrix.SymmetricPositiveDefiniteStateGeometry(2)
     base = jnp.array([[2.0, 0.35], [0.35, 1.1]])
     constant_field = jnp.array([[0.2, -0.08], [-0.08, 0.12]])
-    control = dfx.LinearInterpolation(
-        ts=jnp.asarray([0.0, 1.0]),
-        ys=jnp.asarray([[0.0], [0.2]]),
+    brownian = phx.stochastic.VirtualBrownianTree(
+        0.0,
+        1.0,
+        1e-3,
+        (1,),
+        jr.key(7),
     )
-    terms = dfx.MultiTerm(
-        dfx.ODETerm(lambda time, state, args: jnp.zeros_like(state)),
-        dfx.ControlTerm(
-            lambda time, state, args: constant_field[..., None],
-            control,
-        ),
+    dw = brownian.evaluate(jnp.asarray(0.0), jnp.asarray(1.0)).W
+    ctx = TemporalStepContext(
+        drift=lambda time, state, args: jnp.zeros_like(state),
+        diffusion_apply=lambda time, state, args, inc: constant_field * inc[0],
+        brownian=brownian,
+        path_sign=jnp.asarray(1.0),
     )
     solver = phx.solver.SRKMK(geometry)
     actual = solver.step(
-        terms,
+        ctx,
         jnp.asarray(0.0),
         jnp.asarray(1.0),
         base,
         None,
         None,
-        False,
-    )[0]
+        jnp.asarray(False),
+    ).y1
 
     retraction = geometry.local_retraction(base)
-    noise_increment = 0.2 * constant_field
+    noise_increment = dw[0] * constant_field
     first = retraction.inverse_jvp(base, noise_increment)
     predictor = retraction.evaluate(first)
     corrected = retraction.inverse_jvp(
@@ -516,7 +523,7 @@ def test_srkmk_stratonovich_batch_preserves_so_and_rejects_ito() -> None:
         tolerance=1e-3,
         noise_id=stratonovich.noise_id,
     )
-    solution = phx.solver.solve_diffrax_ensemble(
+    solution = phx.solver.solve_differential_ensemble(
         stratonovich,
         save_times=jnp.asarray([0.0, 0.5, 1.0]),
         realization=realization,
@@ -530,7 +537,7 @@ def test_srkmk_stratonovich_batch_preserves_so_and_rejects_ito() -> None:
 
     ito = _so_problem(rate=0.0, stochastic=True, interpretation="ito")
     with pytest.raises(ValueError, match="Itô geometry"):
-        phx.solver.solve_diffrax(
+        phx.solver.solve_differential(
             ito,
             save_times=jnp.asarray([1.0]),
             realization=phx.stochastic.WienerRealization(

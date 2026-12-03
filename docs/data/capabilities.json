@@ -1,5 +1,5 @@
 {
-  "catalog_id": "d9388ed5e858c22ead60116b45d467f7157199ff3a9d4ac96661aa8408f14a70",
+  "catalog_id": "19f3ce47f88a0fb47d4a7108dbf3570a08161fe407029b52aff62b45cec86841",
   "declarations": [
     {
       "capability": "accelerator.csr-1d",
@@ -36046,7 +36046,7 @@
     },
     {
       "capability": "bubble-dynamics.clean-radial",
-      "declaration_id": "56c366e4558facf371b71daf7f1fd1dc6af8f193e56af5f0ba2a649d9c977b58",
+      "declaration_id": "c05000955a30833b1b43528fa0c1cf467cc0e0e53f7fa822c8c07e338023cb1b",
       "dependencies": [],
       "disposition": "candidate",
       "documentation": [],
@@ -36066,7 +36066,7 @@
           "dependencies": [],
           "kind": "capability-profile",
           "name": "bubble-dynamics.clean-radial.profile",
-          "profile_id": "7bc07ad2c6d1cc1ba73633c3b6336915ed50efc6bbed3956661e786a1c84f8d5",
+          "profile_id": "02a1a656eb17e61c1998131947994c5e6076ef590a6489cc1a538caea6a18995",
           "provider": "phydrax",
           "release_evidence": [],
           "released": false,
@@ -36083,12 +36083,12 @@
               "attributes": {
                 "equations": "rayleigh-plesset,radiation,gas-radiation,keller-miksis,gilmore",
                 "gas": "polytropic,hard-core",
-                "integration": "native-diffrax-events",
+                "integration": "native-hybrid-events",
                 "interface": "clean"
               },
               "capability": "bubble-dynamics.clean-radial",
               "kind": "capability-support-tuple",
-              "support_tuple_id": "1e6e065d994ae77945bf9f3cfcbb9d2b3288a26db1941899e2d4bca9a8d7ef9e"
+              "support_tuple_id": "98e08d11f747cc0ab97fd9b339a16650a82aec3790e541b57323f958a28a346e"
             }
           ],
           "version": "candidate"

@@ -15,9 +15,10 @@ For a conceptual overview (loss evaluation, exact enforcement, training loop beh
   differentiable CDE and neural-CDE training, probabilistic ODE filtering,
   finite-time Lyapunov spectra, finite-activity jump and hybrid trajectories,
   finite-rank semidiscrete SPDEs, and process ensembles.
-- Diffrax-backed neural Galerkin evolves a fixed-measure model manifold through
-  tangent least squares and saved-node projection audits. Characteristic tracing
-  uses the same differential backend before optional field projection.
+- Native neural Galerkin evolves a fixed-measure model manifold through
+  `solve_differential`, tangent least squares, and saved-node projection audits.
+  Characteristic tracing uses the same native differential backend before optional
+  field projection.
 - [Differential-algebraic equation integration](differential_algebraic.md) defines
   consistent initialization, prepared fixed/adaptive BDF1--BDF5, endpoint theta,
   segmented continuation, frozen-grid replay derivatives, local regularity evidence,
@@ -67,20 +68,28 @@ For a conceptual overview (loss evaluation, exact enforcement, training loop beh
       geometry have their own state transition.
     - Use `VariationalTDVPPolicy` and `solve_variational_tdvp` when the same amplitude
       manifold must evolve under projected Schrödinger or imaginary-time dynamics.
-    - Use `DifferentialProblem` plus `solve_diffrax` for numerical ODE/SDE trajectories.
+    - Use `DifferentialProblem` plus `solve_differential` (with native solvers such as
+      `Tsit5`, `Kvaerno5`, `KenCarp4`, `Euler`, `EulerHeun`, `SRA1`, `ShARK`,
+      controllers `PIDController`/`ConstantStepSize`/`StepTo`/`ClipStepSizeController`,
+      events `DifferentialEvent`/`SteadyStateCondition`, and adjoints
+      `OnlineBinomialAdjoint`/`FrozenScheduleReplayAdjoint`/`ForwardModeAdjoint`/
+      `BacksolveAdjoint`/`ImplicitAdjoint`) for numerical ODE/SDE trajectories.
+      Optional third-party Diffrax solvers are supported via `DiffraxMethod` with
+      `pip install phydrax[diffrax]`.
     - Use `NeuralGalerkinProblem`, fixed `FieldProjectionMetric` realizations, and
       `solve_neural_galerkin` when the temporal state is a learned field manifold.
-      Diffrax owns the parameter ODE; `NeuralFieldEvolutionResult` reconstructs
-      valid saved or dense parameter states as named fields.
-    - Use `trace_characteristics` for a backward Diffrax foot map, or
-      `solve_characteristic_projection` to fit a sequence of pulled-back field slices.
+      The native differential solver owns the parameter ODE; `NeuralFieldEvolutionResult`
+      reconstructs valid saved or dense parameter states as named fields.
+    - Use `trace_characteristics` for a backward characteristic foot map via
+      `solve_differential`, or `solve_characteristic_projection` to fit a sequence of
+      pulled-back field slices.
     - Use `phydrax.solver.coupling.CouplingGraph` plus explicit or implicit
       coupling policies when independently prepared native subsystems exchange
       endpoint fields or fixed-grid waveforms.
     - Use `DifferentialAlgebraicProblem`, a `TimeGrid`, and `solve_dae` for regular
       fixed-grid or adaptive index-one residuals `F(t, y, ydot, args) = 0`.
-    - Use `AbstractDifferentiableDrivingPath` plus `solve_diffrax_cde` for smooth
-      first-level controls; rough controls and their second level belong to
+    - Use `AbstractDifferentiableDrivingPath` plus `solve_controlled_differential` for
+      smooth first-level controls; rough controls and their second level belong to
       `solve_rough_differential`.
     - Use `NeuralCDETrainingData` and `train_neural_cde` for masked irregular
       physical-time training with exact optimizer/batch resume.
@@ -90,8 +99,8 @@ For a conceptual overview (loss evaluation, exact enforcement, training loop beh
     - Use `phydrax.dynamics.analysis.finite_time_lyapunov_spectrum` with a
       differentiable flow/map evolution for periodic-QR spectra and resumable
       tangent checkpoints.
-    - Use `solve_diffrax_ensemble` with a global `WienerRealization` for coupled process draws.
-    - Use `DelayDifferentialProblem` plus `solve_diffrax_delay` for causal delay IVPs.
+    - Use `solve_differential_ensemble` with a global `WienerRealization` for coupled process draws.
+    - Use `DelayDifferentialProblem` plus `solve_delay` (or `solve_delay_segmented`) for causal delay IVPs.
     - Use `solve_rough_delay` for geometric rough paths with delayed state.
     - Use `solve_jump_delay` for prescribed finite-activity events in a delay equation.
     - Use `solve_convolution_volterra` or `solve_caputo_fractional` for causal integral

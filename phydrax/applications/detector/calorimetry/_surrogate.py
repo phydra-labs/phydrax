@@ -23,7 +23,7 @@ from ...._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ....domain import DomainFunction, HyperRectangle, PointwiseEvaluator, TimeInterval
 from ....dynamics import ContinuousSystem, StateLayout
 from ....nn.models import MLP
-from ....solver import DiffraxEvolution, FunctionalSolver
+from ....solver import ContinuousEvolution, FunctionalSolver
 from ....terms import FlowMatchingTerm
 from ....transport import EndpointCouplingSample, LinearEndpointInterpolant
 from ....typing import PRNGKey
@@ -286,7 +286,7 @@ class _CalorimeterField(StrictModule):
 
 
 class PreparedCalorimeterSampler(StrictModule):
-    evolution: DiffraxEvolution
+    evolution: ContinuousEvolution
     model: ConditionalCalorimeterVelocity
     energy_scale: float = eqx.field(static=True)
     condition_minimum: Array
@@ -333,7 +333,7 @@ def prepare_calorimeter_sampler(
         system_id=fit.fit_id,
     )
     return PreparedCalorimeterSampler(
-        DiffraxEvolution(system, rtol=rtol, atol=atol, max_steps=maximum_steps),
+        ContinuousEvolution(system, rtol=rtol, atol=atol, max_steps=maximum_steps),
         fit.model,
         fit.energy_scale,
         fit.condition_minimum,

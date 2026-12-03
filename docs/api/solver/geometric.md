@@ -11,7 +11,6 @@ the second-order kick--drift--kick map. Its term must contain a
 as if they were separable Hamiltonian systems.
 
 ```python
-import diffrax as dfx
 import jax.numpy as jnp
 import phydrax as phx
 
@@ -20,18 +19,27 @@ vector_field = phx.solver.SeparableHamiltonianVectorField(
     lambda t, p, args: p,
     1,
 )
-solution = dfx.diffeqsolve(
-    dfx.ODETerm(vector_field),
-    phx.solver.StormerVerlet(1),
+problem = phx.solver.DifferentialProblem(
+    vector_field,
+    jnp.array([1.0, 0.0]),
     t0=0.0,
     t1=10.0,
+)
+solution = phx.solver.solve_differential(
+    problem,
+    save_times=jnp.linspace(0.0, 10.0, 101),
+    solver=phx.solver.StormerVerlet(1),
+    stepsize_controller=phx.solver.ConstantStepSize(),
     dt0=0.1,
-    y0=jnp.array([1.0, 0.0]),
-    stepsize_controller=dfx.ConstantStepSize(),
 )
 ```
 
+All native geometric solvers emit `GeometricLocalInterpolation` for dense queries
+and root-finding events.
+
 ::: phydrax.solver.AbstractGeometricSolver
+
+::: phydrax.solver.GeometricLocalInterpolation
 
 ::: phydrax.solver.GeometricEuler
 

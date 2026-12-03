@@ -5,7 +5,6 @@
 
 from typing import Any
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -23,8 +22,8 @@ from phydrax.applications.battery._current_control import (
     BatteryCurrentControlTerminalTarget,
 )
 from phydrax.applications.battery._experiment import (
-    BatteryDiffraxSolvePlan,
     BatteryExperimentPlan,
+    BatteryODESolvePlan,
     BatteryOutputPlan,
     BatteryRuntimeInputs,
 )
@@ -41,7 +40,7 @@ from phydrax.control import (
 )
 from phydrax.discretization import TemporalMesh
 from phydrax.qualification import CapabilityProfile, SupportTuple
-from phydrax.solver import DifferentialProblem, ThetaMethod
+from phydrax.solver import DifferentialProblem, PIDController, ThetaMethod, Tsit5
 
 
 class AnalyticCurrentParameters(StrictModule):
@@ -202,9 +201,9 @@ def _prepared_experiment(
                 "temperature_k",
             )
         ),
-        BatteryDiffraxSolvePlan(
-            solver=dfx.Tsit5(),
-            stepsize_controller=dfx.PIDController(rtol=1.0e-8, atol=1.0e-10),
+        BatteryODESolvePlan(
+            solver=Tsit5(),
+            stepsize_controller=PIDController(rtol=1.0e-8, atol=1.0e-10),
             dt0=0.05,
             relative_tolerance=1.0e-8,
             absolute_tolerance=1.0e-10,

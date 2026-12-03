@@ -46,8 +46,9 @@ Unsupported shapes fail rather than guessing which axes are geometric.
 
 ## Geodesics and parallel transport
 
-The provided right-hand sides are solver-neutral JAX functions. Pass them to a
-Diffrax ODE term or another integrator; Metrix does not own time stepping.
+The provided right-hand sides are solver-neutral JAX functions. Pass them to
+`phydrax.solver.DifferentialProblem` / `solve_differential` or another integrator;
+Metrix does not own time stepping.
 
 ::: phydrax.metrix.geodesic_acceleration
 

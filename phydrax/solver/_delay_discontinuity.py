@@ -2,14 +2,14 @@
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
 
+"""Native discontinuity schedules and interpolant root localization for delay solvers."""
+
 from __future__ import annotations
 
-from collections.abc import Callable
 from itertools import product
-from math import comb
-from typing import Any, cast, TYPE_CHECKING, TypeAlias
+from math import comb, isfinite
+from typing import Any, final
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -17,82 +17,119 @@ from jax import Array
 from jax.typing import ArrayLike
 
 from phydrax._strict import StrictModule
-from phydrax.typing import PyTree
+from phydrax._trainable import NonTrainableState
 
+from .._fingerprint import canonical_fingerprint
+from .._validation import (
+    nonnegative_integer,
+    positive_finite_float,
+    positive_integer,
+)
+from ..nonlinear import (
+    AbstractScalarRootMethod,
+    NonlinearStatus,
+    NonlinearTermination,
+    scalar_root,
+    ScalarRootProblem,
+    TOMS748,
+)
 from ._delay import StateDependentDelay
+from ._temporal_interpolation import AbstractLocalInterpolation
 
 
-class DynamicDiscontinuityState(StrictModule):
-    """Finite-capacity state for forward discontinuity propagation."""
-
-    times: Array
-    generations: Array
-    landed: Array
-    processed: Array
-    count: Array
-    bracket_active: Array
-    bracket_source: Array
-    bracket_delay: Array
-    bracket_low_time: Array
-    bracket_low_value: Array
-    bracket_high_time: Array
-    bracket_high_value: Array
-    bracket_iterations: Array
-    root_times: Array
-    num_roots: Array
-    num_restarts: Array
+def _require_array_state(value: Any, /) -> Array:
+    if not isinstance(value, Array):
+        raise TypeError(
+            "Delay discontinuity localization requires an Array-valued local interpolant; "
+            f"got {type(value).__name__}."
+        )
+    return value
 
 
-class DynamicControllerState(StrictModule):
-    inner_state: Any
-    discontinuities: DynamicDiscontinuityState
+def _compact_sorted_knots(
+    times: Array, generations: Array, depth: int, /
+) -> tuple[Array, Array]:
+    """Deduplicate identical sorted knots while keeping minimum smoothing generation."""
+    order = jnp.argsort(times)
+    ordered_times = times[order]
+    ordered_generations = generations[order].astype(jnp.int32)
+    if ordered_times.size == 0:
+        return ordered_times, ordered_generations
 
+    def reduce_generation(
+        carry: tuple[Array, Array], item: tuple[Array, Array]
+    ) -> tuple[tuple[Array, Array], Array]:
+        previous_time, minimum_generation = carry
+        item_time, item_generation = item
+        same_root = item_time == previous_time
+        next_min = jnp.where(
+            same_root,
+            jnp.minimum(minimum_generation, item_generation),
+            item_generation,
+        )
+        return (item_time, next_min), next_min
 
-_AdaptOutput: TypeAlias = tuple[
-    Array, Array, Array, Array, DynamicControllerState, dfx.RESULTS
-]
-
-if TYPE_CHECKING:
-    from diffrax._custom_types import Args, IntScalarLike, RealScalarLike, VF, Y
-
-    _StepSizeFunc: TypeAlias = Callable[
-        [PyTree[dfx.AbstractTerm], RealScalarLike, Y, Args], VF
-    ]
+    _, grouped_generations = jax.lax.scan(
+        reduce_generation,
+        (ordered_times[0], ordered_generations[0]),
+        (ordered_times, ordered_generations),
+    )
+    last_in_group = jnp.concatenate(
+        (ordered_times[:-1] != ordered_times[1:], jnp.asarray([True], dtype=jnp.bool_))
+    )
+    keep = last_in_group & jnp.isfinite(ordered_times)
+    compact_times = jnp.where(
+        keep, ordered_times, jnp.asarray(jnp.inf, dtype=ordered_times.dtype)
+    )
+    compact_generations = jnp.where(
+        keep, grouped_generations, jnp.asarray(depth, dtype=jnp.int32)
+    )
+    compact_order = jnp.argsort(compact_times)
+    return compact_times[compact_order], compact_generations[compact_order]
 
 
 def constant_discontinuity_schedule(
-    delays: Array,
-    initial_discontinuities: Array,
+    delays: ArrayLike,
+    initial_discontinuities: ArrayLike,
     /,
     *,
     depth: int,
     max_discontinuities: int,
 ) -> tuple[Array, Array]:
     """Return the ordered additive constant-delay schedule and its generations."""
-    num_delays = delays.size
-    num_sources = initial_discontinuities.size
-    combinations = comb(depth + num_delays, num_delays)
+    resolved_depth = nonnegative_integer(depth, "depth")
+    max_knots = positive_integer(max_discontinuities, "max_discontinuities")
+    lag_values = jnp.asarray(delays)
+    sources = jnp.asarray(initial_discontinuities)
+    if lag_values.ndim != 1 or sources.ndim != 1:
+        raise ValueError("delays and initial_discontinuities must be rank-1 arrays.")
+    dtype = jnp.result_type(lag_values, sources, jnp.float64)
+    lag_values = lag_values.astype(dtype)
+    sources = sources.astype(dtype)
+    num_delays = lag_values.size
+    num_sources = sources.size
+    combinations = comb(resolved_depth + num_delays, num_delays)
     candidate_count = num_sources * combinations
-    if candidate_count > max_discontinuities:
+    if candidate_count > max_knots:
         raise ValueError(
             "Delay discontinuity schedule exceeds max_discontinuities; "
-            f"requires {candidate_count}, limit is {max_discontinuities}."
+            f"requires {candidate_count}, limit is {max_knots}."
         )
     if num_sources == 0:
         return (
-            jnp.empty((0,), dtype=delays.dtype),
+            jnp.empty((0,), dtype=dtype),
             jnp.empty((0,), dtype=jnp.int32),
         )
     multi_indices = tuple(
         values
-        for values in product(range(depth + 1), repeat=num_delays)
-        if sum(values) <= depth
+        for values in product(range(resolved_depth + 1), repeat=num_delays)
+        if sum(values) <= resolved_depth
     )
-    index_matrix = jnp.asarray(multi_indices, dtype=delays.dtype)
-    offsets = index_matrix @ delays
-    candidates = initial_discontinuities[:, None] + offsets[None, :]
+    index_matrix = jnp.asarray(multi_indices, dtype=dtype)
+    offsets = index_matrix @ lag_values
+    candidates = sources[:, None] + offsets[None, :]
     generations = jnp.broadcast_to(
-        jnp.sum(jnp.asarray(multi_indices), axis=1, dtype=jnp.int32)[None, :],
+        jnp.sum(jnp.asarray(multi_indices, dtype=jnp.int32), axis=1)[None, :],
         candidates.shape,
     )
     flat_candidates = candidates.reshape((-1,))
@@ -101,8 +138,255 @@ def constant_discontinuity_schedule(
     return flat_candidates[order], flat_generations[order]
 
 
+def neutral_discontinuity_times(
+    delays: ArrayLike,
+    initial_discontinuities: ArrayLike,
+    horizon: ArrayLike,
+    /,
+    *,
+    max_discontinuities: int,
+) -> Array:
+    """Generate the ordered additive closure before a finite solve horizon.
+
+    The output has static capacity ``max_discontinuities`` and is padded with
+    ``inf``, keeping the schedule transformable under ``jit`` and ``vmap`` when
+    delay values or the horizon are traced.
+    """
+    max_knots = positive_integer(max_discontinuities, "max_discontinuities")
+    raw_delays = jnp.asarray(delays)
+    raw_sources = jnp.asarray(initial_discontinuities)
+    raw_horizon = jnp.asarray(horizon)
+    if raw_delays.ndim != 1 or raw_sources.ndim != 1:
+        raise ValueError("delays and initial_discontinuities must be rank-1 arrays.")
+    if raw_horizon.ndim != 0:
+        raise ValueError("horizon must be a scalar.")
+    dtype = jnp.result_type(raw_delays, raw_sources, raw_horizon, jnp.float64)
+    lag_values = raw_delays.astype(dtype)
+    sources = raw_sources.astype(dtype)
+    limit = raw_horizon.astype(dtype)
+    if lag_values.size > 0:
+        lag_values = eqx.error_if(
+            lag_values,
+            jnp.any(
+                (~jnp.isfinite(lag_values))
+                | (lag_values <= jnp.asarray(0.0, dtype=dtype))
+            ),
+            "Neutral discontinuity delays must be finite and positive.",
+        )
+    schedule = jnp.full((max_knots,), jnp.inf, dtype=dtype)
+    epsilon = jnp.asarray(64.0, dtype=dtype) * jnp.finfo(dtype).eps
+    inf_val = jnp.asarray(jnp.inf, dtype=dtype)
+
+    def next_after(previous: Array, known: Array) -> Array:
+        tolerance = epsilon * jnp.maximum(
+            jnp.asarray(1.0, dtype=dtype), jnp.abs(previous)
+        )
+        threshold = jnp.where(jnp.isneginf(previous), previous, previous + tolerance)
+        if sources.size == 0:
+            source_candidate = inf_val
+        else:
+            source_candidate = jnp.min(jnp.where(sources > threshold, sources, inf_val))
+        if lag_values.size == 0:
+            descendant_candidate = inf_val
+        else:
+            target = threshold - lag_values
+            indices = jax.vmap(
+                lambda value: jnp.searchsorted(known, value, side="right")
+            )(target).astype(jnp.int32)
+            safe = jnp.minimum(indices, jnp.int32(max_knots - 1))
+            descendants = known[safe] + lag_values
+            descendants = jnp.where(indices < jnp.int32(max_knots), descendants, inf_val)
+            descendant_candidate = jnp.min(descendants)
+        return jnp.minimum(source_candidate, descendant_candidate)
+
+    def append(index: Array, known: Array) -> Array:
+        previous = jnp.where(
+            index == jnp.int32(0), jnp.asarray(-jnp.inf, dtype=dtype), known[index - 1]
+        )
+        candidate = next_after(previous, known)
+        candidate = jnp.where(candidate < limit, candidate, inf_val)
+        return known.at[index].set(candidate)
+
+    schedule = jax.lax.fori_loop(0, max_knots, append, schedule)
+    next_candidate = next_after(schedule[-1], schedule)
+    return eqx.error_if(
+        schedule,
+        next_candidate < limit,
+        "Neutral discontinuity schedule exceeds max_discontinuities before t1.",
+    )
+
+
+@final
+class DiscontinuitySchedule(StrictModule, NonTrainableState):
+    """Immutable ordered discontinuity knot schedule for deterministic delay steps."""
+
+    times: Array
+    generations: Array
+    count: Array
+    horizon: Array
+    capacity: int = eqx.field(static=True)
+    schedule_id: str = eqx.field(static=True)
+
+    def __init__(
+        self,
+        times: ArrayLike,
+        generations: ArrayLike,
+        horizon: ArrayLike,
+        /,
+        *,
+        kind: str = "custom",
+    ) -> None:
+        raw_times = jnp.asarray(times)
+        raw_gens = jnp.asarray(generations, dtype=jnp.int32)
+        raw_horizon = jnp.asarray(horizon)
+        if raw_times.ndim != 1 or raw_gens.shape != raw_times.shape:
+            raise ValueError(
+                "DiscontinuitySchedule times and generations must be aligned 1D arrays."
+            )
+        if raw_horizon.ndim != 0:
+            raise ValueError("DiscontinuitySchedule horizon must be scalar.")
+        clock_dtype = jnp.result_type(raw_times, raw_horizon, jnp.float64)
+        times_arr = raw_times.astype(clock_dtype)
+        horizon_arr = raw_horizon.astype(clock_dtype)
+        order = jnp.argsort(times_arr)
+        ordered_times = times_arr[order]
+        ordered_gens = raw_gens[order]
+        finite_count = jnp.sum(jnp.isfinite(ordered_times), dtype=jnp.int32)
+        capacity = ordered_times.shape[0]
+        self.times = ordered_times
+        self.generations = ordered_gens
+        self.count = finite_count
+        self.horizon = horizon_arr
+        self.capacity = capacity
+        self.schedule_id = canonical_fingerprint(
+            {
+                "kind": f"delay-discontinuity-schedule:{kind}",
+                "capacity": capacity,
+                "clock_dtype": str(clock_dtype),
+            }
+        )
+
+    @classmethod
+    def from_constant_delays(
+        cls,
+        delays: ArrayLike,
+        initial_discontinuities: ArrayLike,
+        horizon: ArrayLike,
+        /,
+        *,
+        depth: int,
+        max_discontinuities: int,
+    ) -> DiscontinuitySchedule:
+        """Build a finite-depth additive schedule for retarded constant delays."""
+        times, generations = constant_discontinuity_schedule(
+            delays,
+            initial_discontinuities,
+            depth=depth,
+            max_discontinuities=max_discontinuities,
+        )
+        horizon_arr = jnp.asarray(horizon, dtype=times.dtype)
+        active = jnp.isfinite(times) & (times < horizon_arr)
+        filtered_times = jnp.where(active, times, jnp.asarray(jnp.inf, dtype=times.dtype))
+        compact_times, compact_gens = _compact_sorted_knots(
+            filtered_times, generations, depth
+        )
+        return cls(compact_times, compact_gens, horizon_arr, kind="constant")
+
+    @classmethod
+    def from_neutral_delays(
+        cls,
+        delays: ArrayLike,
+        initial_discontinuities: ArrayLike,
+        horizon: ArrayLike,
+        /,
+        *,
+        max_discontinuities: int,
+    ) -> DiscontinuitySchedule:
+        """Build the full additive horizon closure for neutral constant delays."""
+        times = neutral_discontinuity_times(
+            delays,
+            initial_discontinuities,
+            horizon,
+            max_discontinuities=max_discontinuities,
+        )
+        generations = jnp.zeros(times.shape, dtype=jnp.int32)
+        return cls(times, generations, horizon, kind="neutral")
+
+    def next_after(
+        self,
+        time: ArrayLike,
+        /,
+        *,
+        tolerance: ArrayLike | None = None,
+    ) -> Array:
+        """Return the earliest finite knot strictly after ``time + tolerance``."""
+        clock_dtype = self.times.dtype
+        query = jnp.asarray(time, dtype=clock_dtype)
+        if self.capacity == 0:
+            return jnp.asarray(jnp.inf, dtype=clock_dtype)
+        tol = (
+            jnp.asarray(64.0, dtype=clock_dtype)
+            * jnp.finfo(clock_dtype).eps
+            * jnp.maximum(jnp.asarray(1.0, dtype=clock_dtype), jnp.abs(query))
+            if tolerance is None
+            else jnp.asarray(tolerance, dtype=clock_dtype)
+        )
+        pending = (
+            jnp.isfinite(self.times)
+            & (self.times > query + tol)
+            & (self.times < self.horizon)
+        )
+        return jnp.min(
+            jnp.where(pending, self.times, jnp.asarray(jnp.inf, dtype=clock_dtype))
+        )
+
+    def cap_step_end(
+        self,
+        start: ArrayLike,
+        proposed_end: ArrayLike,
+        /,
+        *,
+        tolerance: ArrayLike | None = None,
+    ) -> Array:
+        """Cap a proposed step endpoint at the next scheduled discontinuity."""
+        next_knot = self.next_after(start, tolerance=tolerance)
+        return jnp.minimum(jnp.asarray(proposed_end, dtype=self.times.dtype), next_knot)
+
+
+@final
+class DynamicDiscontinuityState(StrictModule, NonTrainableState):
+    """Pure-JAX finite-capacity ordered knot queue for state-dependent delays."""
+
+    times: Array
+    generations: Array
+    landed: Array
+    processed: Array
+    count: Array
+    root_times: Array
+    num_roots: Array
+    num_restarts: Array
+    capacity: int = eqx.field(static=True)
+
+
+def _resolve_isolation_step(
+    delays: tuple[StateDependentDelay, ...], clock_dtype: jnp.dtype, /
+) -> Array:
+    isolation_steps = []
+    for delay in delays:
+        if not delay.monotone_argument:
+            if delay.root_isolation_step is None:
+                raise ValueError(
+                    "Nonmonotone delayed arguments require root_isolation_step."
+                )
+            isolation_steps.append(delay.root_isolation_step.astype(clock_dtype))
+    if not isolation_steps:
+        return jnp.asarray(jnp.inf, dtype=clock_dtype)
+    return jnp.min(jnp.stack(isolation_steps))
+
+
+@final
 class StateDependentDiscontinuityTracker(StrictModule):
-    """Certified monotone and sign-isolated nonmonotone root tracker."""
+    """Certified monotone and sign-isolated nonmonotone discontinuity tracker."""
 
     delays: tuple[StateDependentDelay, ...]
     constant_delays: Array
@@ -111,171 +395,135 @@ class StateDependentDiscontinuityTracker(StrictModule):
     horizon: Array
     root_rtol: Array
     root_atol: Array
+    maximum_isolation_step: Array
     depth: int = eqx.field(static=True)
     capacity: int = eqx.field(static=True)
     initial_count: int = eqx.field(static=True)
     max_root_iterations: int = eqx.field(static=True)
-
-    maximum_isolation_step: Array
+    root_rtol_value: float = eqx.field(static=True)
+    root_atol_value: float = eqx.field(static=True)
 
     def __init__(
         self,
         delays: tuple[StateDependentDelay, ...],
-        constant_delays: Array,
-        initial_times: Array,
-        initial_generations: Array,
-        horizon: Array,
+        constant_delays: ArrayLike,
+        initial_times: ArrayLike,
+        initial_generations: ArrayLike,
+        horizon: ArrayLike,
         /,
         *,
         depth: int,
         capacity: int,
-        root_rtol: float,
-        root_atol: float,
-        max_root_iterations: int,
+        root_rtol: float = 1e-12,
+        root_atol: float = 1e-12,
+        max_root_iterations: int = 64,
     ) -> None:
-        if not delays:
-            raise ValueError("A state-dependent tracker requires at least one delay.")
-        if depth <= 0:
-            raise ValueError("Dynamic discontinuity depth must be positive.")
-        if initial_times.ndim != 1 or initial_generations.shape != initial_times.shape:
+        delay_tuple = tuple(delays)
+        if not delay_tuple or any(
+            not isinstance(item, StateDependentDelay) for item in delay_tuple
+        ):
+            raise TypeError(
+                "A state-dependent tracker requires a non-empty tuple of StateDependentDelay terms."
+            )
+        resolved_depth = positive_integer(depth, "depth")
+        resolved_capacity = positive_integer(capacity, "capacity")
+        resolved_iters = positive_integer(max_root_iterations, "max_root_iterations")
+        rtol_f = float(root_rtol)
+        if rtol_f < 0.0 or not isfinite(rtol_f):
+            raise ValueError("root_rtol must be finite and nonnegative.")
+        atol_f = positive_finite_float(root_atol, "root_atol")
+
+        init_times = jnp.asarray(initial_times)
+        init_gens = jnp.asarray(initial_generations, dtype=jnp.int32)
+        const_lags = jnp.asarray(constant_delays)
+        if init_times.ndim != 1 or init_gens.shape != init_times.shape:
             raise ValueError("Initial discontinuity times and generations must align.")
-        initial_count = initial_times.size
-        if initial_count > capacity:
+        if const_lags.ndim != 1:
+            raise ValueError("constant_delays must be a rank-1 array.")
+        initial_count = init_times.size
+        if initial_count > resolved_capacity:
             raise ValueError(
                 "Initial discontinuity schedule exceeds the static root capacity."
             )
-        if root_rtol < 0.0 or root_atol <= 0.0:
-            raise ValueError("root_rtol must be nonnegative and root_atol positive.")
-        if max_root_iterations <= 0:
-            raise ValueError("max_root_iterations must be positive.")
-        padding = capacity - initial_count
-        order = jnp.argsort(initial_times)
-        ordered_times = initial_times[order]
-        ordered_generations = initial_generations[order].astype(jnp.int32)
-        if initial_count:
-
-            def reduce_generation(
-                carry: tuple[Array, Array], item: tuple[Array, Array]
-            ) -> tuple[tuple[Array, Array], Array]:
-                previous_time, minimum_generation = carry
-                item_time, item_generation = item
-                same_root = item_time == previous_time
-                minimum_generation = jnp.where(
-                    same_root,
-                    jnp.minimum(minimum_generation, item_generation),
-                    item_generation,
-                )
-                return (item_time, minimum_generation), minimum_generation
-
-            _, grouped_generations = jax.lax.scan(
-                reduce_generation,
-                (ordered_times[0], ordered_generations[0]),
-                (ordered_times, ordered_generations),
-            )
-            last_in_group = jnp.concatenate(
-                (
-                    ordered_times[:-1] != ordered_times[1:],
-                    jnp.asarray([True]),
-                )
-            )
-            keep = last_in_group & jnp.isfinite(ordered_times)
-            compact_times = jnp.where(keep, ordered_times, jnp.inf)
-            compact_generations = jnp.where(
-                keep,
-                grouped_generations,
-                jnp.asarray(depth, dtype=jnp.int32),
-            )
-            compact_order = jnp.argsort(compact_times)
-            ordered_times = compact_times[compact_order]
-            ordered_generations = compact_generations[compact_order]
-        self.delays = delays
-        self.constant_delays = jnp.asarray(constant_delays)
+        clock_dtype = jnp.result_type(
+            init_times, const_lags, jnp.asarray(horizon), jnp.float64
+        )
+        init_times = init_times.astype(clock_dtype)
+        ordered_times, ordered_gens = _compact_sorted_knots(
+            init_times, init_gens, resolved_depth
+        )
+        padding = resolved_capacity - initial_count
+        self.delays = delay_tuple
+        self.constant_delays = const_lags.astype(clock_dtype)
         self.initial_times = jnp.pad(
             ordered_times,
             (0, padding),
-            constant_values=jnp.inf,
+            constant_values=jnp.asarray(jnp.inf, dtype=clock_dtype),
         )
         self.initial_generations = jnp.pad(
-            ordered_generations,
-            (0, padding),
-            constant_values=depth,
+            ordered_gens, (0, padding), constant_values=jnp.int32(resolved_depth)
         )
-        self.horizon = jnp.asarray(horizon, dtype=initial_times.dtype)
-        self.root_rtol = jnp.asarray(root_rtol, dtype=initial_times.dtype)
-        self.root_atol = jnp.asarray(root_atol, dtype=initial_times.dtype)
-        self.depth = depth
-        self.capacity = capacity
+        self.horizon = jnp.asarray(horizon, dtype=clock_dtype)
+        self.root_rtol = jnp.asarray(rtol_f, dtype=clock_dtype)
+        self.root_atol = jnp.asarray(atol_f, dtype=clock_dtype)
+        self.depth = resolved_depth
+        self.capacity = resolved_capacity
         self.initial_count = initial_count
-        self.max_root_iterations = max_root_iterations
-        isolation_steps = []
-        for delay in delays:
-            if not delay.monotone_argument:
-                if delay.root_isolation_step is None:
-                    raise ValueError(
-                        "Nonmonotone delayed arguments require root_isolation_step."
-                    )
-                isolation_steps.append(delay.root_isolation_step)
-        self.maximum_isolation_step = (
-            jnp.min(jnp.stack(isolation_steps))
-            if isolation_steps
-            else jnp.asarray(jnp.inf, dtype=initial_times.dtype)
-        )
+        self.max_root_iterations = resolved_iters
+        self.root_rtol_value = rtol_f
+        self.root_atol_value = atol_f
+        self.maximum_isolation_step = _resolve_isolation_step(delay_tuple, clock_dtype)
+
+    def _monotone_mask(self) -> Array:
+        return jnp.asarray(
+            tuple(delay.monotone_argument for delay in self.delays), dtype=jnp.bool_
+        )[None, :]
+
+    def _time_tolerance(self, time: Array, /) -> Array:
+        return self.root_atol + self.root_rtol * jnp.abs(time)
 
     def initial_state(
         self,
-        time: Array,
-        value: Array,
-        args: Any,
+        time: ArrayLike,
+        value: ArrayLike,
+        args: Any = None,
         /,
     ) -> DynamicDiscontinuityState:
-        tolerance = self._time_tolerance(time)
+        clock_time = jnp.asarray(time, dtype=self.initial_times.dtype)
+        state_val = jnp.asarray(value)
+        tolerance = self._time_tolerance(clock_time)
         finite_count = jnp.sum(jnp.isfinite(self.initial_times), dtype=jnp.int32)
-        active = jnp.arange(self.capacity) < finite_count
-        landed = active & (self.initial_times <= time + tolerance)
+        active = jnp.arange(self.capacity, dtype=jnp.int32) < finite_count
+        landed = active & (self.initial_times <= clock_time + tolerance)
         state = DynamicDiscontinuityState(
             times=self.initial_times,
             generations=self.initial_generations,
             landed=landed,
-            processed=jnp.zeros(
-                (self.capacity, len(self.delays)),
-                dtype=jnp.bool_,
-            ),
+            processed=jnp.zeros((self.capacity, len(self.delays)), dtype=jnp.bool_),
             count=finite_count,
-            bracket_active=jnp.asarray(False),
-            bracket_source=jnp.asarray(0, dtype=jnp.int32),
-            bracket_delay=jnp.asarray(0, dtype=jnp.int32),
-            bracket_low_time=time,
-            bracket_low_value=jnp.zeros(
-                (self.capacity, len(self.delays)), dtype=time.dtype
-            ),
-            bracket_high_time=time,
-            bracket_high_value=jnp.zeros(
-                (self.capacity, len(self.delays)), dtype=time.dtype
-            ),
-            bracket_iterations=jnp.asarray(0, dtype=jnp.int32),
-            root_times=jnp.full((self.capacity,), jnp.inf, dtype=time.dtype),
+            root_times=jnp.full((self.capacity,), jnp.inf, dtype=clock_time.dtype),
             num_roots=jnp.asarray(0, dtype=jnp.int32),
             num_restarts=jnp.asarray(0, dtype=jnp.int32),
+            capacity=self.capacity,
         )
         for index in range(self.initial_count):
             source_time = self.initial_times[index]
-            source_generation = self.initial_generations[index]
+            source_gen = self.initial_generations[index]
             state = jax.lax.cond(
                 landed[index] & jnp.isfinite(source_time),
-                lambda current: self._append_constant_children(
-                    current,
-                    source_time,
-                    source_generation,
+                lambda current, s_t=source_time, s_g=source_gen: (
+                    self._append_constant_children(current, s_t, s_g)
                 ),
                 lambda current: current,
                 state,
             )
-        roots, root_active = self._values(state, time, value, args)
-        monotone = jnp.asarray(tuple(delay.monotone_argument for delay in self.delays))[
-            None, :
-        ]
+        _, roots, root_active = self._evaluate_predicates(
+            state, clock_time, state_val, args
+        )
         already_propagated = (
-            root_active & monotone & (roots >= -self._time_tolerance(time))
+            root_active
+            & self._monotone_mask()
+            & (roots >= -self._time_tolerance(clock_time))
         )
         return eqx.tree_at(
             lambda item: item.processed,
@@ -283,54 +531,58 @@ class StateDependentDiscontinuityTracker(StrictModule):
             state.processed | already_propagated,
         )
 
-    def _time_tolerance(self, time: Array, /) -> Array:
-        return self.root_atol + self.root_rtol * jnp.abs(time)
-
-    def _values(
+    def _evaluate_predicates(
         self,
         state: DynamicDiscontinuityState,
         time: Array,
         value: Array,
         args: Any,
         /,
-    ) -> tuple[Array, Array]:
-        delayed_arguments = jnp.stack(
-            tuple(time - delay.value(time, value, args) for delay in self.delays)
+    ) -> tuple[Array, Array, Array]:
+        delayed_args = jnp.stack(
+            tuple(
+                time - delay.value(time, value, args).astype(time.dtype)
+                for delay in self.delays
+            )
         )
-        roots = delayed_arguments[None, :] - state.times[:, None]
-        active_sources = jnp.arange(self.capacity) < state.count
-        monotone = jnp.asarray(tuple(delay.monotone_argument for delay in self.delays))[
-            None, :
-        ]
+        predicates = delayed_args[None, :] - state.times[:, None]
+        active_sources = jnp.arange(self.capacity, dtype=jnp.int32) < state.count
         active = (
             active_sources[:, None]
-            & (state.generations[:, None] < self.depth)
-            & (~state.processed | ~monotone)
+            & (state.generations[:, None] < jnp.int32(self.depth))
+            & (~state.processed | ~self._monotone_mask())
         )
-        return roots, active
+        return delayed_args, predicates, active
 
-    def _next_pending(
+    def next_pending(
         self,
         state: DynamicDiscontinuityState,
-        start: Array,
+        start: ArrayLike,
         /,
     ) -> Array:
-        active = jnp.arange(self.capacity) < state.count
-        tolerance = self._time_tolerance(start)
-        pending = active & ~state.landed & (state.times > start + tolerance)
-        return jnp.min(jnp.where(pending, state.times, jnp.inf))
+        """Return the earliest pending discontinuity knot strictly after ``start``."""
+        start_arr = jnp.asarray(start, dtype=state.times.dtype)
+        active = jnp.arange(self.capacity, dtype=jnp.int32) < state.count
+        tolerance = self._time_tolerance(start_arr)
+        pending = active & (~state.landed) & (state.times > start_arr + tolerance)
+        return jnp.min(
+            jnp.where(pending, state.times, jnp.asarray(jnp.inf, dtype=state.times.dtype))
+        )
 
     def cap_next(
         self,
         state: DynamicDiscontinuityState,
-        start: Array,
+        start: ArrayLike,
         proposed_end: ArrayLike,
         /,
     ) -> Array:
-        pending = jax.lax.stop_gradient(self._next_pending(state, start))
-        isolation_end = jax.lax.stop_gradient(start + self.maximum_isolation_step)
+        """Cap a proposed step endpoint by pending knots and isolation step."""
+        start_arr = jnp.asarray(start, dtype=state.times.dtype)
+        proposed_arr = jnp.asarray(proposed_end, dtype=state.times.dtype)
+        pending = jax.lax.stop_gradient(self.next_pending(state, start_arr))
+        isolation_end = jax.lax.stop_gradient(start_arr + self.maximum_isolation_step)
         return jax.lax.stop_gradient(
-            jnp.minimum(jnp.minimum(proposed_end, pending), isolation_end)
+            jnp.minimum(jnp.minimum(proposed_arr, pending), isolation_end)
         )
 
     def _sort(self, state: DynamicDiscontinuityState, /) -> DynamicDiscontinuityState:
@@ -358,28 +610,31 @@ class StateDependentDiscontinuityTracker(StrictModule):
         generation: Array,
         landed: Array,
         /,
+        *,
+        check_capacity: Array | None = None,
     ) -> tuple[DynamicDiscontinuityState, Array]:
-        indices = jnp.arange(self.capacity)
+        indices = jnp.arange(self.capacity, dtype=jnp.int32)
         active = indices < state.count
         tolerance = self._time_tolerance(time)
         matches = active & (jnp.abs(state.times - time) <= tolerance)
         exists = jnp.any(matches)
         existing_index = jnp.argmax(matches).astype(jnp.int32)
+        enforce = (
+            jnp.asarray(True, dtype=jnp.bool_)
+            if check_capacity is None
+            else check_capacity
+        )
         checked_time = eqx.error_if(
             time,
-            ~exists & (state.count >= self.capacity),
+            enforce & (~exists) & (state.count >= jnp.int32(self.capacity)),
             "Dynamic delay discontinuity roots exceed max_discontinuities.",
         )
-        insert_index = jnp.minimum(state.count, self.capacity - 1)
+        insert_index = jnp.minimum(state.count, jnp.int32(self.capacity - 1))
         index = jnp.where(exists, existing_index, insert_index)
-        old_generation = state.generations[index]
-        old_landed = state.landed[index]
         new_generation = jnp.where(
-            exists,
-            jnp.minimum(old_generation, generation),
-            generation,
+            exists, jnp.minimum(state.generations[index], generation), generation
         )
-        new_landed = jnp.where(exists, old_landed | landed, landed)
+        new_landed = jnp.where(exists, state.landed[index] | landed, landed)
         times = state.times.at[index].set(
             jnp.where(exists, state.times[index], checked_time)
         )
@@ -412,25 +667,39 @@ class StateDependentDiscontinuityTracker(StrictModule):
         time: Array,
         generation: Array,
         /,
+        *,
+        check_capacity: Array | None = None,
     ) -> DynamicDiscontinuityState:
-        child_generation = generation + 1
-        for delay in tuple(self.constant_delays):
-            child_time = time + delay
+        child_generation = generation + jnp.int32(1)
+        enforce = (
+            jnp.asarray(True, dtype=jnp.bool_)
+            if check_capacity is None
+            else check_capacity
+        )
+        for idx in range(self.constant_delays.shape[0]):
+            child_time = time + self.constant_delays[idx]
+            should_add = (
+                enforce
+                & (child_generation <= jnp.int32(self.depth))
+                & jnp.isfinite(child_time)
+                & (child_time < self.horizon)
+            )
 
             def add_child(
                 current: DynamicDiscontinuityState,
+                ct: Array = child_time,
+                flag: Array = should_add,
             ) -> DynamicDiscontinuityState:
                 return self._insert_source(
                     current,
-                    child_time,
+                    ct,
                     child_generation,
-                    jnp.asarray(False),
+                    jnp.asarray(False, dtype=jnp.bool_),
+                    check_capacity=flag,
                 )[0]
 
             state = jax.lax.cond(
-                (child_generation <= self.depth)
-                & jnp.isfinite(child_time)
-                & (child_time < self.horizon),
+                should_add,
                 add_child,
                 lambda current: current,
                 state,
@@ -440,24 +709,27 @@ class StateDependentDiscontinuityTracker(StrictModule):
     def mark_pending_landed(
         self,
         state: DynamicDiscontinuityState,
-        time: Array,
+        time: ArrayLike,
         /,
     ) -> tuple[DynamicDiscontinuityState, Array]:
-        active = jnp.arange(self.capacity) < state.count
-        tolerance = self._time_tolerance(time)
-        matches = active & ~state.landed & (jnp.abs(state.times - time) <= tolerance)
+        """Mark pending knots reached at ``time`` as landed and propagate constant children."""
+        clock_time = jnp.asarray(time, dtype=state.times.dtype)
+        active = jnp.arange(self.capacity, dtype=jnp.int32) < state.count
+        tolerance = self._time_tolerance(clock_time)
+        matches = (
+            active & (~state.landed) & (jnp.abs(state.times - clock_time) <= tolerance)
+        )
         landed_any = jnp.any(matches)
         generation = jnp.min(
-            jnp.where(matches, state.generations, jnp.asarray(self.depth, jnp.int32))
+            jnp.where(
+                matches, state.generations, jnp.asarray(self.depth, dtype=jnp.int32)
+            )
         )
-        landed = state.landed | matches
-        state = eqx.tree_at(lambda item: item.landed, state, landed)
+        state = eqx.tree_at(lambda item: item.landed, state, state.landed | matches)
         state = jax.lax.cond(
             landed_any,
             lambda current: self._append_constant_children(
-                current,
-                time,
-                generation,
+                current, clock_time, generation
             ),
             lambda current: current,
             state,
@@ -471,177 +743,38 @@ class StateDependentDiscontinuityTracker(StrictModule):
         active: Array,
         /,
     ) -> Array:
-        forward = (low_values < 0.0) & (high_values >= 0.0)
-        reverse = (low_values > 0.0) & (high_values <= 0.0)
-        monotone = jnp.asarray(tuple(delay.monotone_argument for delay in self.delays))[
-            None, :
-        ]
-        return active & jnp.where(monotone, forward, forward | reverse)
+        zero = jnp.asarray(0.0, dtype=low_values.dtype)
+        forward = (low_values < zero) & (high_values >= zero)
+        reverse = (low_values > zero) & (high_values <= zero)
+        return active & jnp.where(self._monotone_mask(), forward, forward | reverse)
 
-    def start_bracket(
+    def insert_root(
         self,
         state: DynamicDiscontinuityState,
-        t0: Array,
-        t1: Array,
-        y0: Array,
-        y1: Array,
-        args: Any,
+        root_time: Array,
+        generation: Array,
+        triggered_mask: Array,
         /,
-    ) -> tuple[DynamicDiscontinuityState, Array, Array]:
-        values0, active0 = self._values(state, t0, y0, args)
-        values1, active1 = self._values(state, t1, y1, args)
-        active = active0 & active1
-        crossings = self._crossings(values0, values1, active)
-        has_crossing = jnp.any(crossings)
-        flat_index = jnp.argmax(crossings.reshape((-1,))).astype(jnp.int32)
-        delay_count = len(self.delays)
-        source_index = flat_index // delay_count
-        delay_index = flat_index % delay_count
-        state = eqx.tree_at(
-            lambda item: (
-                item.bracket_active,
-                item.bracket_source,
-                item.bracket_delay,
-                item.bracket_low_time,
-                item.bracket_low_value,
-                item.bracket_high_time,
-                item.bracket_high_value,
-                item.bracket_iterations,
-            ),
-            state,
-            (
-                has_crossing,
-                source_index,
-                delay_index,
-                t0,
-                values0,
-                t1,
-                values1,
-                jnp.asarray(0, dtype=jnp.int32),
-            ),
-        )
-        return state, 0.5 * (t0 + t1), has_crossing
-
-    def refine_bracket(
-        self,
-        state: DynamicDiscontinuityState,
-        time: Array,
-        value: Array,
-        args: Any,
-        /,
-    ) -> tuple[DynamicDiscontinuityState, Array, Array, Array]:
-        values, active = self._values(state, time, value, args)
-        left_crossings = self._crossings(
-            state.bracket_low_value,
-            values,
-            active,
-        )
-        crosses_left = jnp.any(left_crossings)
-        flat_index = jnp.argmax(left_crossings.reshape((-1,))).astype(jnp.int32)
-        source_index = jnp.where(
-            crosses_left,
-            flat_index // len(self.delays),
-            state.bracket_source,
-        )
-        delay_index = jnp.where(
-            crosses_left,
-            flat_index % len(self.delays),
-            state.bracket_delay,
-        )
-        low_time = jnp.where(crosses_left, state.bracket_low_time, time)
-        low_values = jnp.where(
-            crosses_left,
-            state.bracket_low_value,
-            values,
-        )
-        high_time = jnp.where(crosses_left, time, state.bracket_high_time)
-        high_values = jnp.where(
-            crosses_left,
-            values,
-            state.bracket_high_value,
-        )
-        iterations = state.bracket_iterations + 1
-        checked_high = eqx.error_if(
-            high_time,
-            iterations > self.max_root_iterations,
-            "State-dependent discontinuity root finder exceeded max_root_iterations.",
-        )
-        converged = (checked_high - low_time) <= self._time_tolerance(checked_high)
-        accept_root = crosses_left & converged
-        next_time = jnp.where(
-            converged,
-            checked_high,
-            0.5 * (low_time + checked_high),
-        )
-        state = eqx.tree_at(
-            lambda item: (
-                item.bracket_source,
-                item.bracket_delay,
-                item.bracket_low_time,
-                item.bracket_low_value,
-                item.bracket_high_time,
-                item.bracket_high_value,
-                item.bracket_iterations,
-            ),
-            state,
-            (
-                source_index,
-                delay_index,
-                low_time,
-                low_values,
-                checked_high,
-                high_values,
-                iterations,
-            ),
-        )
-        return state, next_time, accept_root, ~crosses_left
-
-    def accept_root(
-        self,
-        state: DynamicDiscontinuityState,
-        time: Array,
-        value: Array,
-        args: Any,
-        /,
+        *,
+        check_capacity: Array | None = None,
     ) -> DynamicDiscontinuityState:
-        _, active = self._values(state, time, value, args)
-        simultaneous = self._crossings(
-            state.bracket_low_value,
-            state.bracket_high_value,
-            active,
+        """Record a localized root ``t*`` and propagate its constant-lag children."""
+        enforce = (
+            jnp.asarray(True, dtype=jnp.bool_)
+            if check_capacity is None
+            else check_capacity
         )
-        simultaneous = simultaneous.at[
-            state.bracket_source,
-            state.bracket_delay,
-        ].set(True)
-        monotone = jnp.asarray(tuple(delay.monotone_argument for delay in self.delays))[
-            None, :
-        ]
-        processed = state.processed | (simultaneous & monotone)
-        parent_generations = jnp.broadcast_to(
-            state.generations[:, None],
-            simultaneous.shape,
-        )
-        generation = (
-            jnp.min(
-                jnp.where(
-                    simultaneous,
-                    parent_generations,
-                    jnp.asarray(self.depth, dtype=jnp.int32),
-                )
-            )
-            + 1
-        )
+        processed = state.processed | (triggered_mask & self._monotone_mask())
         checked_time = eqx.error_if(
-            time,
-            state.num_roots >= self.capacity,
+            root_time,
+            enforce & (state.num_roots >= jnp.int32(self.capacity)),
             "Dynamic delay discontinuity roots exceed max_discontinuities.",
         )
-        root_times = state.root_times.at[state.num_roots].set(checked_time)
+        safe_slot = jnp.minimum(state.num_roots, jnp.int32(self.capacity - 1))
+        root_times = state.root_times.at[safe_slot].set(checked_time)
         state = eqx.tree_at(
             lambda item: (
                 item.processed,
-                item.bracket_active,
                 item.root_times,
                 item.num_roots,
                 item.num_restarts,
@@ -649,332 +782,293 @@ class StateDependentDiscontinuityTracker(StrictModule):
             state,
             (
                 processed,
-                jnp.asarray(False),
                 root_times,
-                state.num_roots + 1,
-                state.num_restarts + 1,
+                state.num_roots + jnp.int32(1),
+                state.num_restarts + jnp.int32(1),
             ),
         )
         state, _ = self._insert_source(
             state,
             checked_time,
             generation,
-            jnp.asarray(True),
+            jnp.asarray(True, dtype=jnp.bool_),
+            check_capacity=enforce,
         )
-        return self._append_constant_children(state, checked_time, generation)
+        return self._append_constant_children(
+            state, checked_time, generation, check_capacity=enforce
+        )
 
-
-def _dynamic_adapt(
-    tracker: StateDependentDiscontinuityTracker,
-    t0: Array,
-    t1: Array,
-    y0: Array,
-    y1: Array,
-    args: Any,
-    base_output: tuple[Any, ...],
-    old_state: DynamicControllerState,
-) -> _AdaptOutput:
-    base_keep, base_t0, base_t1, base_jump, new_inner, base_result = base_output
-    discontinuities = old_state.discontinuities
-
-    def bracket_branch(_: object) -> _AdaptOutput:
-        def rejected_by_error(_: object) -> _AdaptOutput:
-            next_time = tracker.cap_next(discontinuities, t0, base_t1)
-            return (
-                base_keep,
-                base_t0,
-                next_time,
-                base_jump,
-                DynamicControllerState(new_inner, discontinuities),
-                base_result,
-            )
-
-        def refine(_: object) -> _AdaptOutput:
-            refined, next_time, accept_root, below_root = tracker.refine_bracket(
-                discontinuities,
-                t1,
-                y1,
-                args,
-            )
-
-            def accept(_: object) -> _AdaptOutput:
-                accepted = tracker.accept_root(refined, t1, y1, args)
-                next_end = tracker.cap_next(accepted, base_t0, base_t1)
-                return (
-                    jnp.asarray(True),
-                    base_t0,
-                    next_end,
-                    jnp.asarray(True),
-                    DynamicControllerState(new_inner, accepted),
-                    base_result,
-                )
-
-            def accept_before_root(_: object) -> _AdaptOutput:
-                next_end = tracker.cap_next(refined, base_t0, next_time)
-                return (
-                    jnp.asarray(True),
-                    base_t0,
-                    next_end,
-                    base_jump,
-                    DynamicControllerState(new_inner, refined),
-                    base_result,
-                )
-
-            def reject(_: object) -> _AdaptOutput:
-                return (
-                    jnp.asarray(False),
-                    t0,
-                    jax.lax.stop_gradient(next_time),
-                    jnp.asarray(False),
-                    DynamicControllerState(old_state.inner_state, refined),
-                    dfx.RESULTS.successful,
-                )
-
-            return jax.lax.cond(
-                accept_root,
-                accept,
-                lambda _: jax.lax.cond(
-                    below_root,
-                    accept_before_root,
-                    reject,
-                    operand=None,
-                ),
-                operand=None,
-            )
-
-        return jax.lax.cond(base_keep, refine, rejected_by_error, operand=None)
-
-    def ordinary_branch(_: object) -> _AdaptOutput:
-        bracketed, next_time, has_crossing = tracker.start_bracket(
-            discontinuities,
-            t0,
-            t1,
-            y0,
-            y1,
+    def localize(
+        self,
+        state: DynamicDiscontinuityState,
+        local_interp: AbstractLocalInterpolation,
+        args: Any = None,
+        /,
+        *,
+        method: AbstractScalarRootMethod | None = None,
+        termination: NonlinearTermination | None = None,
+        minimum_separation: ArrayLike | None = None,
+    ) -> tuple[Array, Array, DynamicDiscontinuityState]:
+        """Localize the earliest state-dependent crossing directly on ``local_interp``."""
+        return localize_state_dependent_discontinuity(
+            self,
+            state,
+            local_interp,
             args,
+            method=method,
+            termination=termination,
+            minimum_separation=minimum_separation,
         )
 
-        def start(_: object) -> _AdaptOutput:
-            return (
-                jnp.asarray(False),
-                t0,
-                jax.lax.stop_gradient(next_time),
-                jnp.asarray(False),
-                DynamicControllerState(old_state.inner_state, bracketed),
-                dfx.RESULTS.successful,
-            )
 
-        def no_root(_: object) -> _AdaptOutput:
-            landed, landed_any = jax.lax.cond(
-                base_keep,
-                lambda current: tracker.mark_pending_landed(current, t1),
-                lambda current: (current, jnp.asarray(False)),
-                discontinuities,
-            )
-            use_landed = base_keep & landed_any
-            selected = landed
-            next_end = tracker.cap_next(selected, base_t0, base_t1)
-            return (
-                base_keep,
-                base_t0,
-                next_end,
-                base_jump | use_landed,
-                DynamicControllerState(new_inner, selected),
-                base_result,
-            )
-
-        return jax.lax.cond(base_keep & has_crossing, start, no_root, operand=None)
-
-    return jax.lax.cond(
-        discontinuities.bracket_active,
-        bracket_branch,
-        ordinary_branch,
-        operand=None,
+def _default_discontinuity_termination(
+    tracker: StateDependentDiscontinuityTracker, /
+) -> NonlinearTermination:
+    res_atol = min(1e-12, tracker.root_atol_value)
+    res_rtol = min(1e-12, tracker.root_rtol_value)
+    step_atol = min(1e-13, tracker.root_atol_value)
+    step_rtol = min(1e-13, tracker.root_rtol_value)
+    return NonlinearTermination(
+        absolute_residual=res_atol,
+        relative_residual=res_rtol,
+        absolute_step=step_atol,
+        relative_step=step_rtol,
+        maximum_steps=max(tracker.max_root_iterations, 64),
     )
 
 
-class StateDependentAdaptiveController(dfx.AbstractAdaptiveStepSizeController):
-    """Adaptive controller adding certified internal root/restart handling."""
+def _localize_one_delay(
+    delay: StateDependentDelay,
+    cross_col: Array,
+    arg_left: Array,
+    arg_right: Array,
+    knot_times: Array,
+    t0: Array,
+    t_left: Array,
+    t1: Array,
+    local_interp: AbstractLocalInterpolation,
+    args: Any,
+    method: AbstractScalarRootMethod,
+    termination: NonlinearTermination,
+    /,
+) -> tuple[Array, Array, Array]:
+    """Localize the earliest crossing knot for one state-dependent delay on ``[t_left, t1]``."""
+    clock_dtype = knot_times.dtype
+    capacity = knot_times.shape[0]
+    has_crossing = jnp.any(cross_col)
+    first_idx = jnp.argmax(cross_col).astype(jnp.int32)
+    last_idx = jnp.int32(capacity - 1) - jnp.argmax(cross_col[::-1]).astype(jnp.int32)
+    knot_idx = jnp.where(arg_left <= arg_right, first_idx, last_idx)
+    xi_raw = knot_times[knot_idx]
+    xi_safe = jnp.where(jnp.isfinite(xi_raw), xi_raw, t0)
 
-    controller: dfx.AbstractAdaptiveStepSizeController
-    tracker: StateDependentDiscontinuityTracker
+    safe_lo = jnp.where(has_crossing, t_left, t0)
+    fallback_hi = jnp.where(t1 > t0, t1, t0 + jnp.asarray(1.0, dtype=clock_dtype))
+    safe_hi = jnp.where(has_crossing, t1, fallback_hi)
 
-    def __init__(
-        self,
-        controller: dfx.AbstractAdaptiveStepSizeController,
-        tracker: StateDependentDiscontinuityTracker,
-    ) -> None:
-        self.controller = controller
-        self.tracker = tracker
+    def residual(t_val: Array, _unused: Any) -> Array:
+        t_q = jnp.clip(t_val.astype(clock_dtype), t0, t1)
+        y_q = _require_array_state(local_interp.evaluate(t_q, left=True))
+        real_val = (t_q - delay.value(t_q, y_q, args).astype(clock_dtype)) - xi_safe
+        dummy_val = t_val.astype(clock_dtype) - jnp.asarray(0.5, dtype=clock_dtype) * (
+            safe_lo + safe_hi
+        )
+        return jnp.where(has_crossing, real_val, dummy_val)
 
-    @property
-    def rtol(self) -> RealScalarLike:  # ty: ignore[incompatible-property-override]
-        return self.controller.rtol
+    def run_root(_: None) -> tuple[Array, Array]:
+        problem = ScalarRootProblem(
+            residual,
+            bracket=(safe_lo, safe_hi),
+            problem_id=f"delay-discontinuity:{delay.name}",
+        )
+        res = scalar_root(problem, method=method, termination=termination)
+        ok = res.successful | (
+            (res.status == jnp.int32(NonlinearStatus.RESIDUAL_STAGNATION))
+            & res.bracket_valid
+        )
+        root_val = eqx.error_if(
+            res.root.astype(clock_dtype),
+            has_crossing & (~ok),
+            "State-dependent discontinuity root localization failed to converge.",
+        )
+        return root_val, jnp.asarray(True, dtype=jnp.bool_)
 
-    @property
-    def atol(self) -> RealScalarLike:  # ty: ignore[incompatible-property-override]
-        return self.controller.atol
-
-    @property
-    def norm(  # ty: ignore[incompatible-property-override]
-        self,
-    ) -> Callable[[PyTree], RealScalarLike]:
-        return self.controller.norm
-
-    def wrap(self, direction: IntScalarLike) -> StateDependentAdaptiveController:
-        return StateDependentAdaptiveController(
-            cast(
-                dfx.AbstractAdaptiveStepSizeController,
-                self.controller.wrap(direction),
-            ),
-            self.tracker,
+    def skip_root(_: None) -> tuple[Array, Array]:
+        return jnp.asarray(jnp.inf, dtype=clock_dtype), jnp.asarray(
+            False, dtype=jnp.bool_
         )
 
-    def init(
-        self,
-        terms: PyTree[dfx.AbstractTerm],
-        t0: RealScalarLike,
-        t1: RealScalarLike,
-        y0: Y,
-        dt0: RealScalarLike | None,
-        args: Args,
-        func: _StepSizeFunc,
-        error_order: RealScalarLike | None,
-    ) -> tuple[RealScalarLike, DynamicControllerState]:
-        next_time, inner_state = self.controller.init(
-            terms,
+    root_time, crossed = jax.lax.cond(has_crossing, run_root, skip_root, None)
+    return crossed, root_time, knot_idx
+
+
+def _simultaneous_trigger_mask(
+    crossings: Array,
+    knot_times: Array,
+    candidate_crossed: Array,
+    candidate_times: Array,
+    candidate_knots: Array,
+    winner_delay: Array,
+    earliest_time: Array,
+    tolerance: Array,
+    /,
+) -> Array:
+    """Identify all ``(knot, delay)`` pairs crossing simultaneously at ``earliest_time``."""
+    capacity, num_delays = crossings.shape
+    row_indices = jnp.arange(capacity, dtype=jnp.int32)
+    columns = []
+    for j in range(num_delays):
+        delay_wins = candidate_crossed[j] & (
+            (winner_delay == jnp.int32(j))
+            | (jnp.abs(candidate_times[j] - earliest_time) <= tolerance)
+        )
+        target_xi = knot_times[candidate_knots[j]]
+        same_knot = (row_indices == candidate_knots[j]) | (
+            jnp.isfinite(knot_times) & (jnp.abs(knot_times - target_xi) <= tolerance)
+        )
+        columns.append(delay_wins & crossings[:, j] & same_knot)
+    return jnp.stack(columns, axis=1)
+
+
+def _validate_localization_inputs(
+    tracker: StateDependentDiscontinuityTracker,
+    state: DynamicDiscontinuityState,
+    local_interp: AbstractLocalInterpolation,
+    method: AbstractScalarRootMethod | None,
+    termination: NonlinearTermination | None,
+    /,
+) -> tuple[AbstractScalarRootMethod, NonlinearTermination]:
+    if not isinstance(tracker, StateDependentDiscontinuityTracker):
+        raise TypeError("tracker must be a StateDependentDiscontinuityTracker.")
+    if not isinstance(state, DynamicDiscontinuityState):
+        raise TypeError("state must be a DynamicDiscontinuityState.")
+    if not isinstance(local_interp, AbstractLocalInterpolation):
+        raise TypeError("local_interp must be an AbstractLocalInterpolation.")
+    resolved_method = TOMS748() if method is None else method
+    if not isinstance(resolved_method, AbstractScalarRootMethod):
+        raise TypeError("method must be an AbstractScalarRootMethod or None.")
+    resolved_term = (
+        _default_discontinuity_termination(tracker)
+        if termination is None
+        else termination
+    )
+    if not isinstance(resolved_term, NonlinearTermination):
+        raise TypeError("termination must be a NonlinearTermination or None.")
+    return resolved_method, resolved_term
+
+
+def localize_state_dependent_discontinuity(
+    tracker: StateDependentDiscontinuityTracker,
+    state: DynamicDiscontinuityState,
+    local_interp: AbstractLocalInterpolation,
+    args: Any = None,
+    /,
+    *,
+    method: AbstractScalarRootMethod | None = None,
+    termination: NonlinearTermination | None = None,
+    minimum_separation: ArrayLike | None = None,
+) -> tuple[Array, Array, DynamicDiscontinuityState]:
+    """Localize the earliest state-dependent discontinuity on ``local_interp``."""
+    resolved_method, resolved_term = _validate_localization_inputs(
+        tracker, state, local_interp, method, termination
+    )
+
+    clock_dtype = state.times.dtype
+    t0 = local_interp.t0.astype(clock_dtype)
+    t1 = local_interp.t1.astype(clock_dtype)
+    sep = (
+        tracker._time_tolerance(t0)
+        if minimum_separation is None
+        else jnp.asarray(minimum_separation, dtype=clock_dtype)
+    )
+    sep = eqx.error_if(
+        sep,
+        (~jnp.isfinite(sep)) | (sep < jnp.asarray(0.0, dtype=clock_dtype)),
+        "minimum_separation must be finite and nonnegative.",
+    )
+    t_sep = t0 + sep
+    has_span = t1 > t_sep
+    t_left = jnp.where(has_span, t_sep, t0)
+
+    y_left = _require_array_state(local_interp.evaluate(t_left, left=False))
+    y_right = _require_array_state(local_interp.evaluate(t1, left=True))
+    args_left, g_left, active_left = tracker._evaluate_predicates(
+        state, t_left, y_left, args
+    )
+    args_right, g_right, active_right = tracker._evaluate_predicates(
+        state, t1, y_right, args
+    )
+    crossings = tracker._crossings(g_left, g_right, active_left & active_right & has_span)
+
+    crossed_list: list[Array] = []
+    time_list: list[Array] = []
+    knot_list: list[Array] = []
+    for j, delay in enumerate(tracker.delays):
+        crossed_j, root_j, knot_j = _localize_one_delay(
+            delay,
+            crossings[:, j],
+            args_left[j],
+            args_right[j],
+            state.times,
             t0,
+            t_left,
             t1,
-            y0,
-            dt0,
+            local_interp,
             args,
-            func,
-            error_order,
+            resolved_method,
+            resolved_term,
         )
-        # diffeqsolve always hands step-size controllers array-valued times.
-        start = cast(Array, t0)
-        discontinuities = self.tracker.initial_state(start, y0, args)
-        next_time = self.tracker.cap_next(discontinuities, start, next_time)
-        return next_time, DynamicControllerState(inner_state, discontinuities)
+        crossed_list.append(crossed_j)
+        time_list.append(root_j)
+        knot_list.append(knot_j)
 
-    def adapt_step_size(
-        self,
-        t0: RealScalarLike,
-        t1: RealScalarLike,
-        y0: Y,
-        y1_candidate: Y,
-        args: Args,
-        y_error: Y | None,
-        error_order: RealScalarLike,
-        controller_state: DynamicControllerState,
-    ) -> _AdaptOutput:
-        base_output = self.controller.adapt_step_size(
-            t0,
-            t1,
-            y0,
-            y1_candidate,
-            args,
-            y_error,
-            error_order,
-            controller_state.inner_state,
-        )
-        # diffeqsolve always hands step-size controllers array-valued times.
-        return _dynamic_adapt(
-            self.tracker,
-            cast(Array, t0),
-            cast(Array, t1),
-            y0,
-            y1_candidate,
-            args,
-            base_output,
-            controller_state,
-        )
+    candidate_crossed = jnp.stack(crossed_list)
+    candidate_times = jnp.stack(time_list)
+    candidate_knots = jnp.stack(knot_list)
+    effective_times = jnp.where(
+        candidate_crossed,
+        candidate_times,
+        jnp.asarray(jnp.inf, dtype=clock_dtype),
+    )
+    crossed_any = jnp.any(candidate_crossed)
+    winner_delay = jnp.argmin(effective_times).astype(jnp.int32)
+    earliest_time = effective_times[winner_delay]
+    root_time = jnp.where(crossed_any, earliest_time, t1)
 
-
-class StateDependentFixedController(dfx.AbstractStepSizeController):
-    """Fixed controller with low-allocation dynamic root/restart handling."""
-
-    controller: dfx.AbstractStepSizeController
-    tracker: StateDependentDiscontinuityTracker
-
-    def __init__(
-        self,
-        controller: dfx.AbstractStepSizeController,
-        tracker: StateDependentDiscontinuityTracker,
-    ) -> None:
-        self.controller = controller
-        self.tracker = tracker
-
-    def wrap(self, direction: IntScalarLike) -> StateDependentFixedController:
-        return StateDependentFixedController(
-            self.controller.wrap(direction), self.tracker
-        )
-
-    def init(
-        self,
-        terms: PyTree[dfx.AbstractTerm],
-        t0: RealScalarLike,
-        t1: RealScalarLike,
-        y0: Y,
-        dt0: RealScalarLike | None,
-        args: Args,
-        func: _StepSizeFunc,
-        error_order: RealScalarLike | None,
-    ) -> tuple[RealScalarLike, DynamicControllerState]:
-        next_time, inner_state = self.controller.init(
-            terms,
-            t0,
-            t1,
-            y0,
-            dt0,
-            args,
-            func,
-            error_order,
-        )
-        # diffeqsolve always hands step-size controllers array-valued times.
-        start = cast(Array, t0)
-        discontinuities = self.tracker.initial_state(start, y0, args)
-        next_time = self.tracker.cap_next(discontinuities, start, next_time)
-        return next_time, DynamicControllerState(inner_state, discontinuities)
-
-    def adapt_step_size(
-        self,
-        t0: RealScalarLike,
-        t1: RealScalarLike,
-        y0: Y,
-        y1_candidate: Y,
-        args: Args,
-        y_error: Y | None,
-        error_order: RealScalarLike,
-        controller_state: DynamicControllerState,
-    ) -> _AdaptOutput:
-        base_output = self.controller.adapt_step_size(
-            t0,
-            t1,
-            y0,
-            y1_candidate,
-            args,
-            y_error,
-            error_order,
-            controller_state.inner_state,
-        )
-        # diffeqsolve always hands step-size controllers array-valued times.
-        return _dynamic_adapt(
-            self.tracker,
-            cast(Array, t0),
-            cast(Array, t1),
-            y0,
-            y1_candidate,
-            args,
-            base_output,
-            controller_state,
-        )
+    triggered = _simultaneous_trigger_mask(
+        crossings,
+        state.times,
+        candidate_crossed,
+        candidate_times,
+        candidate_knots,
+        winner_delay,
+        earliest_time,
+        tracker._time_tolerance(root_time),
+    )
+    parent_gens = jnp.broadcast_to(state.generations[:, None], triggered.shape)
+    child_generation = jnp.min(
+        jnp.where(triggered, parent_gens, jnp.asarray(tracker.depth, dtype=jnp.int32))
+    ) + jnp.int32(1)
+    next_state = jax.lax.cond(
+        crossed_any,
+        lambda current: tracker.insert_root(
+            current,
+            root_time,
+            child_generation,
+            triggered,
+            check_capacity=crossed_any,
+        ),
+        lambda current: current,
+        state,
+    )
+    return crossed_any, root_time, next_state
 
 
 __all__ = [
-    "DynamicControllerState",
-    "StateDependentAdaptiveController",
+    "DiscontinuitySchedule",
+    "DynamicDiscontinuityState",
     "StateDependentDiscontinuityTracker",
-    "StateDependentFixedController",
     "constant_discontinuity_schedule",
+    "localize_state_dependent_discontinuity",
+    "neutral_discontinuity_times",
 ]

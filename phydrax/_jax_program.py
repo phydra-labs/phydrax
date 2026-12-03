@@ -14,6 +14,7 @@ derivative, batching and effect rules are not visible in the program.
 from __future__ import annotations
 
 import functools
+from types import FunctionType
 from typing import Any, Literal, TypeAlias
 
 import jax
@@ -155,9 +156,76 @@ def custom_jvp_rule_owner(thunk: Any, /) -> Any | None:
     return owner
 
 
+def _custom_vjp_thunk_step(thunk: Any, /) -> tuple[Literal["fwd", "dce"], Any] | None:
+    """Unwrap one layer of JAX's memoized ``custom_vjp_call`` forward thunk.
+
+    Returns ``("fwd", wrapped_fwd)`` for ``fwd_jaxpr_from_zeros``,
+    ``("dce", (inner_thunk, used_outs))`` for ``dce_fwd_jaxpr_thunk``, or
+    ``None`` for any foreign or unrecognized thunk.
+    """
+    function = getattr(thunk, "f", None)
+    if (
+        not isinstance(function, FunctionType)
+        or function.__module__ != "jax._src.interpreters.partial_eval"
+        or function.__qualname__ != "_memoize.<locals>.memoized"
+    ):
+        return None
+    memoized = _closure_value(function, "fn")
+    if not isinstance(memoized, FunctionType):
+        return None
+    if (
+        memoized.__module__ == "jax._src.interpreters.partial_eval"
+        and memoized.__qualname__
+        == "DynamicJaxprTrace.process_custom_vjp_call.<locals>.fwd_jaxpr_from_zeros"
+    ):
+        return ("fwd", _closure_value(memoized, "fwd"))
+    if (
+        memoized.__module__ == "jax._src.custom_derivatives"
+        and memoized.__qualname__ == "_custom_vjp_call_dce.<locals>.dce_fwd_jaxpr_thunk"
+    ):
+        return (
+            "dce",
+            (
+                _closure_value(memoized, "fwd_jaxpr_thunk"),
+                tuple(_closure_value(memoized, "used_outs")),
+            ),
+        )
+    return None
+
+
+def custom_vjp_rule_owner(thunk: Any, /) -> Any | None:
+    """Rule owner (a wrapped function) of a staged ``custom_vjp_call`` thunk.
+
+    Unwraps only JAX's own memoized ``fwd_jaxpr_thunk`` protocol; the owner's
+    ``f`` is the declared forward rule and ``transforms`` its applied wrappers.
+    A call re-bound from a staged equation (for example inside a traced
+    ``jit`` or ``cond`` body under ``vmap``) wraps the staged thunk in JAX's
+    ``lift_fwd`` rule, and dead-code elimination wraps it in
+    ``dce_fwd_jaxpr_thunk``; both are followed to the declared rule. Returns
+    ``None`` for any other thunk.
+    """
+    step = _custom_vjp_thunk_step(thunk)
+    if step is None:
+        return None
+    kind, payload = step
+    if kind == "dce":
+        inner_thunk, _ = payload
+        return custom_vjp_rule_owner(inner_thunk)
+    owner = payload
+    rule = getattr(owner, "f", None)
+    if (
+        isinstance(rule, FunctionType)
+        and rule.__module__ == "jax._src.custom_derivatives"
+        and rule.__qualname__ == "lift_fwd.<locals>.fwd"
+    ):
+        return custom_vjp_rule_owner(_closure_value(rule, "fwd_jaxpr_thunk"))
+    return owner
+
+
 __all__ = [
     "StockHighOperation",
     "custom_jvp_rule_owner",
+    "custom_vjp_rule_owner",
     "is_opaque_high_operation",
     "lowered_expansion",
     "stock_high_expansion",

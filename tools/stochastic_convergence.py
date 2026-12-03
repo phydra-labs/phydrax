@@ -2,9 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import sqrt
-from typing import Any, cast
+from typing import Any
 
-import diffrax as dfx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
@@ -103,7 +102,7 @@ def run_stochastic_heat_convergence_benchmark(
         label="heat-time-convergence",
     )
     reference_dt = 3.125e-4
-    reference = phx.solver.solve_diffrax_ensemble(
+    reference = phx.solver.solve_differential_ensemble(
         spde.problem,
         save_times=jnp.asarray([duration]),
         realization=realization,
@@ -112,7 +111,7 @@ def run_stochastic_heat_convergence_benchmark(
     reference_energy = float(jnp.mean(jnp.mean(reference**2, axis=-1)))
     temporal_levels: list[phx.solver.SPDEConvergenceLevel] = []
     for step in (2.5e-3, 1.25e-3, 6.25e-4):
-        solution = phx.solver.solve_diffrax_ensemble(
+        solution = phx.solver.solve_differential_ensemble(
             spde.problem,
             save_times=jnp.asarray([duration]),
             realization=realization,
@@ -159,7 +158,7 @@ def run_stochastic_heat_convergence_benchmark(
     temporal = phx.solver.SPDEConvergenceStudy(
         "time",
         temporal_levels,
-        reference_id=f"diffrax-euler:{reference_dt}",
+        reference_id=f"native-euler:{reference_dt}",
     )
 
     spatial_study = _periodic_heat_spatial_study()
@@ -440,21 +439,7 @@ def _brownian_terminal_values(
     duration: float,
     /,
 ) -> Array:
-    keys = realization.path_keys.reshape((-1,))
-    signs = realization.path_signs.reshape((-1,))
-
-    def one(path_key: Any, sign: Any) -> Any:
-        tree = dfx.VirtualBrownianTree(
-            t0=realization.support[0],
-            t1=realization.support[1],
-            tol=realization.tolerance,
-            shape=jax.ShapeDtypeStruct(realization.noise_shape, jnp.float64),
-            key=path_key,
-            levy_area=dfx.BrownianIncrement,
-        )
-        return sign * cast(Array, tree.evaluate(0.0, duration))[0]
-
-    return jax.vmap(one)(keys, signs).reshape(realization.sample_shape)
+    return realization.increments(0.0, duration)[..., 0]
 
 
 def run_multiplicative_reaction_diffusion_benchmark(
@@ -520,7 +505,7 @@ def run_multiplicative_reaction_diffusion_benchmark(
     levels: list[phx.solver.SPDEConvergenceLevel] = []
     terminal = None
     for step in (0.02, 0.01, 0.005):
-        solution = phx.solver.solve_diffrax_ensemble(
+        solution = phx.solver.solve_differential_ensemble(
             spde.problem,
             save_times=jnp.asarray([duration]),
             realization=realization,

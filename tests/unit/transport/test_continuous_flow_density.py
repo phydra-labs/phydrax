@@ -14,11 +14,11 @@ class _LinearField(eqx.Module):
     shift: jnp.ndarray
 
     def __init__(self, matrix: Any, shift: Any = None) -> None:
-        self.matrix = jnp.asarray(matrix, dtype="float64")
+        self.matrix = jnp.asarray(matrix, dtype=jnp.float64)
         self.shift = (
             jnp.zeros((self.matrix.shape[0],))
             if shift is None
-            else jnp.asarray(shift, dtype="float64")
+            else jnp.asarray(shift, dtype=jnp.float64)
         )
 
     def __call__(self, time: Any, state: Any, args: Any) -> Any:
@@ -27,20 +27,20 @@ class _LinearField(eqx.Module):
 
 
 def _normal(location: Any, covariance: Any) -> Any:
-    location = jnp.asarray(location, dtype="float64")
+    location = jnp.asarray(location, dtype=jnp.float64)
     family = phx.uq.MultivariateNormalFamily(location.shape[0])
     return family.law_from_location_covariance(location, covariance)
 
 
 def _flow(matrix: Any, *, shift: Any = None, max_exact_dimension: Any = 32) -> Any:
-    matrix = jnp.asarray(matrix, dtype="float64")
+    matrix = jnp.asarray(matrix, dtype=jnp.float64)
     dimension = matrix.shape[0]
     system = phx.dynamics.ContinuousSystem(
         _LinearField(matrix, shift),
         state_layout=phx.dynamics.StateLayout((dimension,)),
         system_id="continuous-flow-density-test-system",
     )
-    evolution = phx.solver.DiffraxEvolution(
+    evolution = phx.solver.ContinuousEvolution(
         system,
         rtol=2e-9,
         atol=2e-11,
@@ -143,7 +143,7 @@ def test_continuous_flow_density_rejects_unsupported_contracts() -> None:
     )
     transport = phx.transport.ContinuousTransport(
         phx.uq.EmpiricalDistribution(jnp.asarray([0.0, 1.0])),
-        phx.solver.DiffraxEvolution(system),
+        phx.solver.ContinuousEvolution(system),
     )
     with pytest.raises(ValueError, match="Lebesgue"):
         phx.transport.ContinuousFlowLaw(transport)

@@ -4,7 +4,6 @@
 
 from typing import Any
 
-import diffrax as dfx
 import equinox as eqx
 import jax.numpy as jnp
 import jax.random as jr
@@ -44,18 +43,18 @@ def test_functional_delay_contracts() -> None:
     problem = _functional_problem()
     common: dict[str, Any] = {
         "save_times": jnp.linspace(0.0, 1.0, 6),
-        "solver": dfx.Euler(),
+        "solver": phx.solver.Euler(),
         "dt0": 0.01,
         "dense": True,
     }
-    full = phx.solver.solve_diffrax_delay(problem, max_steps=256, **common)
-    rolling = phx.solver.solve_diffrax_delay(
+    full = phx.solver.solve_delay(problem, max_steps=256, **common)
+    rolling = phx.solver.solve_delay(
         problem,
         history_mode="rolling",
         max_steps=None,
         **common,
     )
-    segmented = phx.solver.solve_diffrax_delay_segmented(
+    segmented = phx.solver.solve_delay_segmented(
         problem,
         max_steps_per_segment=11,
         **common,
@@ -74,13 +73,15 @@ def test_functional_delay_contracts() -> None:
     assert contract["name"] == "window"
     assert contract["output_kind"] == "ambient"
     assert jnp.array_equal(contract["discontinuity_lags"], jnp.asarray([0.2, 0.5]))
-    assert rolling.stats["history_capacity"] > rolling.stats["history_max_occupancy"]
+    assert int(rolling.stats["history_capacity"]) > int(
+        rolling.stats["history_max_occupancy"]
+    )
+
     term = phx.solver.FunctionalDelay(
         "invalid-window",
         lambda time, state, history, args: history(0.1),
         (0.2, 0.5),
     )
-
     with pytest.raises(
         (ValueError, eqx.EquinoxRuntimeError),
         match="outside its declared lag interval",
@@ -92,6 +93,7 @@ def test_functional_delay_contracts() -> None:
             t0=0.0,
             t1=0.5,
         )
+
     lags = jnp.asarray([0.1, 0.15, 0.2])
     functional = phx.solver.FunctionalDelay(
         "window",
@@ -121,28 +123,28 @@ def test_functional_delay_contracts() -> None:
         tolerance=1e-5,
         noise_id=problem.noise_id,
     )
-    common: dict[str, Any] = {
+    common_stoch: dict[str, Any] = {
         "save_times": jnp.linspace(0.0, 0.4, 5),
         "realization": realization,
         "dt0": 0.025,
         "dense": True,
     }
-    full = phx.solver.solve_diffrax_delay(problem, max_steps=64, **common)
-    rolling = phx.solver.solve_diffrax_delay(
+    full = phx.solver.solve_delay(problem, max_steps=64, **common_stoch)
+    rolling = phx.solver.solve_delay(
         problem,
         history_mode="rolling",
         max_steps=None,
-        **common,
+        **common_stoch,
     )
-    segmented = phx.solver.solve_diffrax_delay_segmented(
+    segmented = phx.solver.solve_delay_segmented(
         problem,
         max_steps_per_segment=5,
-        **common,
+        **common_stoch,
     )
 
     assert jnp.array_equal(rolling.states, full.states)
     assert jnp.allclose(segmented.states, full.states, rtol=0.0, atol=5e-10)
-    assert full.metadata["delay_mode"] == ("declared-functional-retarded-stochastic")
+    assert full.metadata["delay_mode"] == "declared-functional-retarded-stochastic"
     assert segmented.metadata["delay_mode"] == "segmented-functional-retarded"
     assert full.stats["functional_tracking"] == "declared-lag-translations"
     assert full.realization is realization

@@ -36,7 +36,7 @@ def _transport(field: Any, *, dimension: Any = 2) -> Any:
         state_layout=layout,
         system_id="continuous-transport-test-system",
     )
-    evolution = phx.solver.DiffraxEvolution(
+    evolution = phx.solver.ContinuousEvolution(
         system,
         rtol=1e-8,
         atol=1e-10,
@@ -63,7 +63,7 @@ def test_continuous_transport_contracts() -> None:
         state_layout=layout,
         system_id="mismatch-system",
     )
-    evolution = phx.solver.DiffraxEvolution(system)
+    evolution = phx.solver.ContinuousEvolution(system)
 
     with pytest.raises(ValueError, match="event shape"):
         phx.transport.ContinuousTransport(phx.uq.Normal(0.0, 1.0), evolution)

@@ -18,8 +18,8 @@ boundary; such a candidate retains its evidence and rolls the whole bundle back.
 Motor-unit firing rates are not converted to current.
 
 The original prepared runtime is the retained **dense small-case oracle**. It
-solves the coupled reaction-diffusion system with Phydrax's Diffrax backend and
-Kvaerno5, including a full-bundle Jacobian. It exposes membrane/t-tubule potential, cytosolic
+solves the coupled reaction-diffusion system with Phydrax's native temporal backend
+(`solve_differential`) and `Kvaerno5`, including a full-bundle Jacobian. It exposes membrane/t-tubule potential, cytosolic
 calcium, the Shorten force-bearing `A_2` crossbridge concentration, and the applied
 stimulus field. `A_2` is a biochemical concentration, not physical force or stress.
 

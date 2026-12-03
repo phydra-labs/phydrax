@@ -1,6 +1,9 @@
+#
+# Copyright © 2026 PHYDRA, Inc. All rights reserved.
+#
+
 from typing import Any
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -72,11 +75,11 @@ def test_fixed_geometric_delay_solvers_preserve_so_and_dense_history() -> None:
     ):
         problem = _so_delay_problem()
         solver = _geometric_solver(solver_name, problem.state_geometry)
-        solution = phx.solver.solve_diffrax_delay(
+        solution = phx.solver.solve_delay(
             problem,
             save_times=jnp.linspace(0.0, 0.8, 9),
             solver=solver,
-            stepsize_controller=dfx.ConstantStepSize(),
+            stepsize_controller=phx.solver.ConstantStepSize(),
             dt0=0.04,
             dense=True,
             max_steps=128,
@@ -115,7 +118,7 @@ def test_geometric_stage_contract_is_static_explicit_and_causal_bound_is_closed(
         assert max(solver.stage_abscissae) <= solver.causal_stage_extent
 
     problem = _so_delay_problem(delay=0.2, t1=0.4)
-    causal = phx.solver.solve_diffrax_delay(
+    causal = phx.solver.solve_delay(
         problem,
         save_times=jnp.asarray([0.4]),
         solver=phx.solver.RKMK(problem.state_geometry, method="midpoint"),
@@ -130,7 +133,7 @@ def test_geometric_stage_contract_is_static_explicit_and_causal_bound_is_closed(
         (ValueError, eqx.EquinoxRuntimeError),
         match="causal delay step bound",
     ):
-        phx.solver.solve_diffrax_delay(
+        phx.solver.solve_delay(
             problem,
             save_times=jnp.asarray([0.4]),
             solver=phx.solver.RKMK(problem.state_geometry, method="midpoint"),
@@ -160,7 +163,7 @@ def test_geometric_delay_rejects_stochastic_ito_geometry() -> None:
         state_geometry=geometry,
     )
     with pytest.raises(ValueError, match="Itô geometry"):
-        phx.solver.solve_diffrax_delay(
+        phx.solver.solve_delay(
             problem,
             save_times=jnp.asarray([0.4]),
             realization=phx.stochastic.WienerRealization(
@@ -238,7 +241,7 @@ def test_non_euclidean_distributed_and_neutral_delays_require_geometry_maps() ->
         history_derivative=lambda time, args: jnp.zeros((2, 2)),
         state_geometry=euclidean,
     )
-    solution = phx.solver.solve_diffrax_delay(
+    solution = phx.solver.solve_delay(
         euclidean_problem,
         save_times=jnp.asarray([0.2]),
         solver=phx.solver.GeometricEuler(euclidean),
@@ -270,18 +273,18 @@ def test_euclidean_matrix_geometric_delay_matches_euler_and_rkmk_converges() -> 
         args=rate,
         state_geometry=geometry,
     )
-    geometric_euler = phx.solver.solve_diffrax_delay(
+    geometric_euler = phx.solver.solve_delay(
         problem,
         save_times=jnp.linspace(0.0, 0.4, 5),
         solver=phx.solver.GeometricEuler(geometry),
         dt0=0.1,
         max_steps=16,
     )
-    ordinary_euler = phx.solver.solve_diffrax_delay(
+    ordinary_euler = phx.solver.solve_delay(
         problem,
         save_times=jnp.linspace(0.0, 0.4, 5),
-        solver=dfx.Euler(),
-        stepsize_controller=dfx.ConstantStepSize(),
+        solver=phx.solver.Euler(),
+        stepsize_controller=phx.solver.ConstantStepSize(),
         dt0=0.1,
         max_steps=16,
     )
@@ -291,7 +294,7 @@ def test_euclidean_matrix_geometric_delay_matches_euler_and_rkmk_converges() -> 
     exact = jnp.exp(rate * 0.4) * base
 
     def error(dt: Any) -> Any:
-        terminal = phx.solver.solve_diffrax_delay(
+        terminal = phx.solver.solve_delay(
             problem,
             save_times=jnp.asarray([0.4]),
             solver=phx.solver.RKMK(geometry),
@@ -326,7 +329,7 @@ def test_spd_geometric_delay_keeps_embedded_state_and_off_grid_history_positive(
         t1=0.75,
         state_geometry=geometry,
     )
-    solution = phx.solver.solve_diffrax_delay(
+    solution = phx.solver.solve_delay(
         problem,
         save_times=jnp.asarray([0.0, 0.25, 0.5, 0.75]),
         solver=phx.solver.RKMK(geometry),
@@ -346,7 +349,7 @@ def test_geometric_delay_is_jittable_vectorizable_and_differentiable() -> None:
 
     def terminal(rate: Any) -> Any:
         problem = _so_delay_problem(rate=rate, delay=0.2, t1=0.4)
-        return phx.solver.solve_diffrax_delay(
+        return phx.solver.solve_delay(
             problem,
             save_times=jnp.asarray([0.4]),
             solver=phx.solver.RKMK(geometry),
@@ -375,14 +378,14 @@ def test_geometric_delay_rejects_solver_geometry_drift_history_and_controller_mi
     times = jnp.asarray([0.4])
 
     with pytest.raises(ValueError, match="nontrivial state_geometry"):
-        phx.solver.solve_diffrax_delay(
+        phx.solver.solve_delay(
             problem,
             save_times=times,
-            solver=dfx.Euler(),
+            solver=phx.solver.Euler(),
             dt0=0.05,
         )
     with pytest.raises(ValueError, match="same state_geometry_id"):
-        phx.solver.solve_diffrax_delay(
+        phx.solver.solve_delay(
             problem,
             save_times=times,
             solver=phx.solver.GeometricEuler(
@@ -399,24 +402,24 @@ def test_geometric_delay_rejects_solver_geometry_drift_history_and_controller_mi
         t1=0.4,
     )
     with pytest.raises(ValueError, match="declare state_geometry"):
-        phx.solver.solve_diffrax_delay(
+        phx.solver.solve_delay(
             no_geometry,
             save_times=times,
             solver=phx.solver.GeometricEuler(phx.metrix.EuclideanStateGeometry()),
             dt0=0.05,
         )
     with pytest.raises(ValueError, match="explicit fixed dt0"):
-        phx.solver.solve_diffrax_delay(
+        phx.solver.solve_delay(
             problem,
             save_times=times,
             solver=phx.solver.RKMK(problem.state_geometry),
         )
     with pytest.raises(ValueError, match="ConstantStepSize"):
-        phx.solver.solve_diffrax_delay(
+        phx.solver.solve_delay(
             problem,
             save_times=times,
             solver=phx.solver.RKMK(problem.state_geometry),
-            stepsize_controller=dfx.PIDController(rtol=1e-4, atol=1e-6),
+            stepsize_controller=phx.solver.PIDController(rtol=1e-4, atol=1e-6),
             dt0=0.05,
         )
 
@@ -500,13 +503,13 @@ def test_stratonovich_geometric_delay_preserves_manifold_and_replays_path() -> N
         "max_steps": 32,
     }
 
-    solution = phx.solver.solve_diffrax_delay(problem, **common)
-    replay = phx.solver.solve_diffrax_delay(
+    solution = phx.solver.solve_delay(problem, **common)
+    replay = phx.solver.solve_delay(
         problem,
         solver=phx.solver.SRKMK(geometry),
         **common,
     )
-    segmented = phx.solver.solve_diffrax_delay_segmented(
+    segmented = phx.solver.solve_delay_segmented(
         problem,
         save_times=common["save_times"],
         realization=realization,
@@ -523,7 +526,7 @@ def test_stratonovich_geometric_delay_preserves_manifold_and_replays_path() -> N
     assert jnp.array_equal(solution.states, replay.states)
     assert jnp.array_equal(solution.states, segmented.states)
     assert jnp.array_equal(off_grid, segmented_off_grid)
-    assert segmented.stats["num_segments"] > 1
+    assert int(segmented.stats["num_segments"]) > 1
     assert solution.solver_name == "SRKMK"
     assert solution.solver_id == replay.solver_id
     assert solution.stats["continuous_extension"] == "srkmk-wiener-path"
@@ -559,7 +562,7 @@ def test_stratonovich_geometric_delay_rejects_normal_diffusion() -> None:
         (ValueError, eqx.EquinoxRuntimeError),
         match="diffusion must be tangent-compatible",
     ):
-        phx.solver.solve_diffrax_delay(
+        phx.solver.solve_delay(
             problem,
             save_times=jnp.asarray([0.1]),
             realization=realization,
@@ -592,7 +595,7 @@ def test_quaternion_delay_uses_physical_tangent_and_local_spaces() -> None:
         state_geometry=geometry,
     )
 
-    solution = phx.solver.solve_diffrax_delay(
+    solution = phx.solver.solve_delay(
         problem,
         save_times=jnp.asarray([0.0, 0.1, 0.2]),
         solver=phx.solver.RKMK(geometry, method="midpoint"),
@@ -607,7 +610,7 @@ def test_quaternion_delay_uses_physical_tangent_and_local_spaces() -> None:
     assert problem.local_shape == (3,)
     assert jnp.allclose(solution.states[-1], expected, atol=2e-7)
     assert jnp.all(jax.vmap(geometry.contains)(solution.states))
-    # ty: ignore[missing-union-attribute]
+    assert solution.interpolation is not None
     assert solution.interpolation.derivative(jnp.asarray(0.15)).shape == (3,)
 
 
@@ -694,14 +697,14 @@ def test_stratonovich_geometric_advanced_memory_replays_all_history_modes() -> N
         "dt0": 0.02,
         "dense": True,
     }
-    full = phx.solver.solve_diffrax_delay(problem, max_steps=128, **common)
-    rolling = phx.solver.solve_diffrax_delay(
+    full = phx.solver.solve_delay(problem, max_steps=128, **common)
+    rolling = phx.solver.solve_delay(
         problem,
         history_mode="rolling",
         max_steps=None,
         **common,
     )
-    segmented = phx.solver.solve_diffrax_delay_segmented(
+    segmented = phx.solver.solve_delay_segmented(
         problem,
         max_steps_per_segment=6,
         **common,

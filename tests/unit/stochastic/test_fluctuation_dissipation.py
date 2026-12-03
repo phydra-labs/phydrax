@@ -268,7 +268,7 @@ def test_thermodynamic_kernel_and_solver_preserve_process_contracts() -> None:
         tolerance=1e-3,
         noise_id="thermal-basis",
     )
-    solution = phx.solver.solve_diffrax(
+    solution = phx.solver.solve_differential(
         problem,
         save_times=jnp.asarray([0.0, 0.05]),
         realization=realization,

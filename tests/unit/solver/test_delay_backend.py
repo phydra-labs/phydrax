@@ -1,14 +1,16 @@
+#
+# Copyright © 2026 PHYDRA, Inc. All rights reserved.
+#
+
 from typing import Any
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import optimistix as optx
 import pytest
 
 import phydrax as phx
-from phydrax.solver._diffrax_delay_backend import _delay_discontinuity_times
+from phydrax.solver._delay_discontinuity import constant_discontinuity_schedule
 
 
 def _constant_delay_problem(
@@ -65,9 +67,9 @@ def _piecewise_exact(times: Any) -> Any:
     return 1.0 + times + 0.5 * jnp.maximum(times - 1.0, 0.0) ** 2
 
 
-def test_diffrax_delay_contracts() -> None:
+def test_delay_contracts() -> None:
     times = jnp.linspace(0.0, 2.0, 21)
-    solution = phx.solver.solve_diffrax_delay(
+    solution = phx.solver.solve_delay(
         _piecewise_problem(),
         save_times=times,
         dense=True,
@@ -77,11 +79,12 @@ def test_diffrax_delay_contracts() -> None:
     assert bool(solution.successful)
     assert solution.has_dense_interpolation
     assert solution.solver_name == "Tsit5"
-    assert solution.solver_id == "solver:diffrax-delay:Tsit5:retarded"
+    assert solution.solver_id == "solver:native:Tsit5"
     assert solution.resolved_method == "Tsit5:causal-retarded-method-of-steps"
-    assert solution.metadata["backend"] == "diffrax"
+    assert solution.metadata["backend"] == "backend:native"
+    assert solution.backend_result == phx.solver.TemporalStatus.SUCCESS
     assert solution.stats["num_delays"] == 1
-    assert solution.stats["num_tracked_discontinuities"] == 6
+    assert int(solution.stats["num_tracked_discontinuities"]) == 6
     assert jnp.allclose(solution.states[:, 0], _piecewise_exact(times), atol=2e-7)
 
     query = jnp.asarray([[0.25, 0.75], [1.25, 1.75]])
@@ -93,7 +96,7 @@ def test_diffrax_delay_contracts() -> None:
 
     invalid_problem: Any = object()
     with pytest.raises(TypeError, match="DelayDifferentialProblem"):
-        phx.solver.solve_diffrax_delay(invalid_problem, save_times=times)
+        phx.solver.solve_delay(invalid_problem, save_times=times)
     stochastic = _constant_delay_problem(
         lambda time, state, delayed, args: delayed[0],
         lambda time, args: jnp.ones((1,)),
@@ -104,54 +107,55 @@ def test_diffrax_delay_contracts() -> None:
         noise_shape=(1,),
     )
     with pytest.raises(ValueError, match="WienerRealization"):
-        phx.solver.solve_diffrax_delay(stochastic, save_times=times)
+        phx.solver.solve_delay(stochastic, save_times=times)
     with pytest.raises(ValueError, match="dt0"):
-        phx.solver.solve_diffrax_delay(problem, save_times=times, solver=dfx.Euler())
+        phx.solver.solve_delay(problem, save_times=times, solver=phx.solver.Euler())
     with pytest.raises(ValueError, match="state_geometry"):
-        phx.solver.solve_diffrax_delay(
+        phx.solver.solve_delay(
             problem,
             save_times=times,
             solver=phx.solver.GeometricEuler(phx.metrix.EuclideanStateGeometry()),
         )
     with pytest.raises(ValueError, match="BacksolveAdjoint"):
-        phx.solver.solve_diffrax_delay(
+        phx.solver.solve_delay(
             problem,
             save_times=times,
-            adjoint=dfx.BacksolveAdjoint(),
+            adjoint=phx.solver.BacksolveAdjoint(),
         )
     with pytest.raises(ValueError, match="finite max_steps"):
-        phx.solver.solve_diffrax_delay(problem, save_times=times, max_steps=None)
-    with pytest.raises(ValueError, match="positive integer"):
-        phx.solver.solve_diffrax_delay(problem, save_times=times, max_steps=0)
+        phx.solver.solve_delay(problem, save_times=times, max_steps=None)
+    with pytest.raises(ValueError, match="positive"):
+        phx.solver.solve_delay(problem, save_times=times, max_steps=0)
     with pytest.raises(ValueError, match="rank-1"):
-        phx.solver.solve_diffrax_delay(
+        phx.solver.solve_delay(
             problem,
             save_times=times,
             initial_discontinuities=jnp.zeros((1, 1)),
         )
-    with pytest.raises(ValueError, match="nonnegative integer"):
-        phx.solver.solve_diffrax_delay(
+    with pytest.raises(ValueError, match="nonnegative"):
+        phx.solver.solve_delay(
             problem,
             save_times=times,
             discontinuity_depth=-1,
         )
     with pytest.raises(ValueError, match="exceeds max_discontinuities"):
-        phx.solver.solve_diffrax_delay(
+        phx.solver.solve_delay(
             problem,
             save_times=times,
             max_discontinuities=1,
         )
 
-    no_schedule = phx.solver.solve_diffrax_delay(
+    no_schedule = phx.solver.solve_delay(
         problem,
         save_times=times,
         initial_discontinuities=(),
         max_steps=128,
     )
-    assert no_schedule.stats["num_tracked_discontinuities"] == 0
+    assert int(no_schedule.stats["num_tracked_discontinuities"]) == 0
     assert not no_schedule.has_dense_interpolation
     with pytest.raises(ValueError, match="no dense interpolation"):
         no_schedule.evaluate(jnp.asarray(0.25))
+
     problem = _constant_delay_problem(
         lambda time, state, delayed, args: 0.2 * state,
         lambda time, args: jnp.ones((1,)),
@@ -159,13 +163,14 @@ def test_diffrax_delay_contracts() -> None:
         t0=0.0,
         t1=0.3,
     )
-    solution = phx.solver.solve_diffrax_delay(
+    solution = phx.solver.solve_delay(
         problem,
         save_times=jnp.asarray([0.3]),
-        adjoint=dfx.DirectAdjoint(),
+        adjoint=phx.solver.FrozenScheduleReplayAdjoint(),
         max_steps=64,
     )
     assert jnp.allclose(solution.states[0, 0], jnp.exp(0.06), atol=2e-7)
+
     problem = _constant_delay_problem(
         lambda time, state, delayed, args: jnp.ones_like(state),
         lambda time, args: jnp.asarray([0.0]),
@@ -173,17 +178,17 @@ def test_diffrax_delay_contracts() -> None:
         t0=0.0,
         t1=1.0,
     )
-    event = dfx.Event(
-        lambda t, y, args, **kwargs: y[0] - 0.3,
-        root_finder=optx.Newton(rtol=1e-9, atol=1e-9),
+    event = phx.solver.DifferentialEvent(
+        phx.solver.DifferentialEventCondition(lambda t, y, args: y[0] - 0.3)
     )
-    solution = phx.solver.solve_diffrax_delay(
+    solution = phx.solver.solve_delay(
         problem,
         save_times=jnp.asarray([0.0, 0.2, 0.4, 0.8]),
         event=event,
         dense=True,
     )
 
+    assert solution.backend_result == phx.solver.TemporalStatus.EVENT_OCCURRED
     assert jnp.array_equal(solution.valid, jnp.asarray([True, True, False, False]))
     assert bool(solution.event_mask)
     assert jnp.allclose(
@@ -197,7 +202,7 @@ def test_diffrax_delay_contracts() -> None:
         solution.evaluate(jnp.asarray(0.31))
 
 
-def test_diffrax_delay_preserves_matrix_state_and_multiple_delay_ordering() -> None:
+def test_delay_preserves_matrix_state_and_multiple_delay_ordering() -> None:
     rate = 0.3
     delays = jnp.asarray([0.35, 0.6])
     weights = jnp.asarray([0.4, 0.6])
@@ -219,7 +224,7 @@ def test_diffrax_delay_preserves_matrix_state_and_multiple_delay_ordering() -> N
         t1=1.2,
     )
     times = jnp.linspace(0.0, 1.2, 13)
-    solution = phx.solver.solve_diffrax_delay(
+    solution = phx.solver.solve_delay(
         problem,
         save_times=times,
         dense=True,
@@ -233,7 +238,7 @@ def test_diffrax_delay_preserves_matrix_state_and_multiple_delay_ordering() -> N
     assert jnp.allclose(dense, dense_expected, rtol=2e-6, atol=2e-7)
 
 
-def test_diffrax_delay_supports_stiff_implicit_solver_and_stage_time_bound() -> None:
+def test_delay_supports_stiff_implicit_solver_and_stage_time_bound() -> None:
     delay = 0.2
 
     def history(time: Any, args: Any) -> Any:
@@ -250,37 +255,40 @@ def test_diffrax_delay_supports_stiff_implicit_solver_and_stage_time_bound() -> 
         t0=0.0,
         t1=0.5,
     )
-    solution = phx.solver.solve_diffrax_delay(
+    solution = phx.solver.solve_delay(
         problem,
         save_times=jnp.linspace(0.0, 0.5, 6),
-        solver=dfx.Kvaerno5(),
+        solver=phx.solver.Kvaerno5(),
+        rtol=1e-7,
+        atol=1e-9,
         dense=True,
         max_steps=1024,
     )
 
     assert bool(solution.successful)
     assert jnp.allclose(solution.states[-1, 0], jnp.exp(-0.5), atol=3e-6)
-    assert solution.stats["stage_time_extent"] > 1.0
+    assert float(solution.stats["stage_time_extent"]) > 1.0
     interpolation = solution.interpolation
     assert interpolation is not None
     history_buffer = interpolation.computed_history
-    used = history_buffer.size
+    used = int(history_buffer.size)
     lengths = history_buffer.ends[:used] - history_buffer.starts[:used]
     assert used == int(solution.stats["num_accepted_steps"])
-    assert jnp.max(lengths) <= solution.stats["maximum_causal_step"] + 1e-14
+    assert jnp.max(lengths) <= float(solution.stats["maximum_causal_step"]) + 1e-14
 
 
 def test_rejected_steps_never_enter_accepted_delay_history() -> None:
-    solution = phx.solver.solve_diffrax_delay(
+    solution = phx.solver.solve_delay(
         _piecewise_problem(),
         save_times=jnp.asarray([2.0]),
-        solver=dfx.Kvaerno5(),
+        solver=phx.solver.Kvaerno5(),
+        dt0=0.8,
         dense=True,
     )
     interpolation = solution.interpolation
     assert interpolation is not None
     history_buffer = interpolation.computed_history
-    used = history_buffer.size
+    used = int(history_buffer.size)
 
     assert int(solution.stats["num_rejected_steps"]) > 0
     assert used == int(solution.stats["num_accepted_steps"])
@@ -292,7 +300,7 @@ def test_rejected_steps_never_enter_accepted_delay_history() -> None:
 def test_delay_discontinuity_schedule_generates_additive_descendants() -> None:
     delays = jnp.asarray([1.0, jnp.sqrt(2.0)])
     sources = jnp.asarray([-0.25, 0.0])
-    schedule = _delay_discontinuity_times(
+    schedule, _ = constant_discontinuity_schedule(
         delays,
         sources,
         depth=2,
@@ -305,7 +313,7 @@ def test_delay_discontinuity_schedule_generates_additive_descendants() -> None:
 
     assert schedule.shape == (12,)
     assert jnp.allclose(schedule, expected)
-    empty = _delay_discontinuity_times(
+    empty, _ = constant_discontinuity_schedule(
         delays,
         jnp.asarray([]),
         depth=2,
@@ -313,7 +321,7 @@ def test_delay_discontinuity_schedule_generates_additive_descendants() -> None:
     )
     assert empty.shape == (0,)
     with pytest.raises(ValueError, match="exceeds max_discontinuities"):
-        _delay_discontinuity_times(
+        constant_discontinuity_schedule(
             delays,
             sources,
             depth=2,
@@ -321,7 +329,9 @@ def test_delay_discontinuity_schedule_generates_additive_descendants() -> None:
         )
 
 
-def test_complex_delay_and_fixed_capacity_segmented_route_use_real_coordinates() -> None:
+def test_complex_delay_and_fixed_capacity_segmented_route_preserve_complex_layout() -> (
+    None
+):
     problem = _constant_delay_problem(
         lambda time, state, delayed, args: jnp.conj(delayed[0]),
         lambda time, args: jnp.asarray([1.0 + 0.25j]),
@@ -330,12 +340,12 @@ def test_complex_delay_and_fixed_capacity_segmented_route_use_real_coordinates()
         t1=0.2,
     )
     times = jnp.asarray([0.0, 0.1, 0.2])
-    whole = phx.solver.solve_diffrax_delay(
+    whole = phx.solver.solve_delay(
         problem,
         save_times=times,
         dense=True,
     )
-    segmented = phx.solver.solve_diffrax_delay_segmented(
+    segmented = phx.solver.solve_delay_segmented(
         problem,
         save_times=times,
         segment_policy=phx.solver.FixedCapacitySegmentPolicy(4, 128),
@@ -347,9 +357,10 @@ def test_complex_delay_and_fixed_capacity_segmented_route_use_real_coordinates()
     assert jnp.all(jnp.isfinite(whole.evaluate(jnp.asarray([0.05, 0.15]))))
     assert segmented.states.dtype == jnp.complex128
     assert jnp.all(jnp.isfinite(segmented.states))
+    assert jnp.allclose(segmented.states, whole.states, rtol=1e-6, atol=1e-8)
 
 
-def test_diffrax_delay_is_jittable_vectorizable_and_differentiable() -> None:
+def test_delay_is_jittable_vectorizable_and_differentiable() -> None:
     def terminal(rate: Any) -> Any:
         problem = _constant_delay_problem(
             lambda time, state, delayed, args: rate * state,
@@ -358,7 +369,7 @@ def test_diffrax_delay_is_jittable_vectorizable_and_differentiable() -> None:
             t0=0.0,
             t1=0.5,
         )
-        return phx.solver.solve_diffrax_delay(
+        return phx.solver.solve_delay(
             problem,
             save_times=jnp.asarray([0.5]),
             max_steps=128,
@@ -380,7 +391,7 @@ def test_diffrax_delay_is_jittable_vectorizable_and_differentiable() -> None:
             t0=0.0,
             t1=0.5,
         )
-        solution = phx.solver.solve_diffrax_delay(
+        solution = phx.solver.solve_delay(
             problem,
             save_times=jnp.asarray([0.5]),
             dense=True,
@@ -397,7 +408,7 @@ def test_diffrax_delay_is_jittable_vectorizable_and_differentiable() -> None:
     )
 
 
-def test_diffrax_delay_differentiates_constant_delay_away_from_schedule_changes() -> None:
+def test_delay_differentiates_constant_delay_away_from_schedule_changes() -> None:
     terminal_time = 0.25
 
     def terminal(delay: Any) -> Any:
@@ -408,7 +419,7 @@ def test_diffrax_delay_differentiates_constant_delay_away_from_schedule_changes(
             t0=0.0,
             t1=terminal_time,
         )
-        return phx.solver.solve_diffrax_delay(
+        return phx.solver.solve_delay(
             problem,
             save_times=jnp.asarray([terminal_time]),
             dt0=0.02,

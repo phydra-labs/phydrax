@@ -5,7 +5,6 @@
 
 from typing import Any
 
-import diffrax as dfx
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
@@ -343,8 +342,8 @@ def test_differential_search_rollouts_respect_piecewise_constant_jumps() -> None
         key=jr.key(20260807),
         coefficient_bounds=(lower, upper),
         initial_coefficients=jnp.asarray([[0.0], [1.0]]),
-        solver=dfx.Euler(),
-        stepsize_controller=dfx.ConstantStepSize(),
+        solver=phx.solver.Euler(),
+        stepsize_controller=phx.solver.ConstantStepSize(),
         dt0=2.0,
     )
 

@@ -36,7 +36,7 @@ realization = phx.stochastic.WienerRealization(
     noise_id="brownian",
 )
 times = jnp.linspace(0.0, 1.0, 17)
-forward_solution = phx.solver.solve_diffrax_ensemble(
+forward_solution = phx.solver.solve_differential_ensemble(
     forward_problem,
     save_times=times,
     realization=realization,

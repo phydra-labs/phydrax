@@ -22,8 +22,10 @@ from ..metrix import (
     SphereManifold,
 )
 from ..solver._differential import DifferentialProblem, WienerTerm
-from ..solver._diffrax_backend import solve_diffrax
+from ..solver._differential_solve import solve_differential
 from ..solver._geometric import RKMK, SRKMK
+from ..solver._temporal_controllers import ConstantStepSize
+from ..solver._temporal_status import TemporalStatus
 from ..stochastic import WienerRealization
 from ..typing import checked
 from ._spin import (
@@ -522,24 +524,12 @@ def _llg_problem(
     )
 
 
-def solve_llg_dynamics(
+def _validate_llg_solve_times(
     prepared: PreparedLandauLifshitzGilbert,
     state: ClassicalSpinDynamicsState,
     save_times: ArrayLike,
     /,
-    *,
-    realization: WienerRealization | None = None,
-) -> AtomisticSpinTrajectory:
-    """Run deterministic RKMK or thermal Stratonovich SRKMK without projection."""
-
-    if not isinstance(prepared, PreparedLandauLifshitzGilbert):
-        raise TypeError("prepared must be PreparedLandauLifshitzGilbert.")
-    if not isinstance(state, ClassicalSpinDynamicsState):
-        raise TypeError("state must be ClassicalSpinDynamicsState.")
-    if state.prepared_dynamics_id != prepared.prepared_id:
-        raise ValueError("Spin dynamics state belongs to another prepared runtime.")
-    if not bool(np.asarray(state.successful)):
-        raise ValueError("Cannot continue an unsuccessful spin dynamics state.")
+) -> tuple[np.ndarray, int]:
     times_host = np.asarray(save_times)
     if times_host.ndim != 1 or times_host.size == 0:
         raise ValueError("save_times must be a nonempty vector.")
@@ -553,44 +543,47 @@ def solve_llg_dynamics(
         raise ValueError("Final save time must lie on the fixed LLG step grid.")
     if rounded_steps > prepared.plan.maximum_steps:
         raise ValueError("Requested LLG interval exceeds maximum_steps.")
-    if prepared.plan.thermal:
+    return times_host, rounded_steps
+
+
+def _validate_llg_realization(
+    problem: DifferentialProblem,
+    state: ClassicalSpinDynamicsState,
+    final_time: float,
+    realization: WienerRealization | None,
+    thermal: bool,
+    /,
+) -> None:
+    if thermal:
         if realization is None:
             raise ValueError("Thermal Stratonovich LLG requires a WienerRealization.")
     elif realization is not None:
         raise ValueError("Deterministic LLG does not accept a WienerRealization.")
-    problem = _llg_problem(prepared, state, float(times_host[-1]))
-    if realization is not None:
-        if realization.noise_shape != problem.noise_shape:
-            raise ValueError(
-                f"LLG Wiener noise shape must be {problem.noise_shape}; got {realization.noise_shape}."
-            )
-        if realization.noise_id != problem.noise_id:
-            raise ValueError("LLG Wiener realization has the wrong noise identity.")
-        if (
-            state.wiener_realization_id is not None
-            and state.wiener_realization_id != realization.realization_id
-        ):
-            raise ValueError("Thermal LLG restart state belongs to another Wiener path.")
-        if realization.support[0] > float(state.time) or realization.support[1] < float(
-            times_host[-1]
-        ):
-            raise ValueError("LLG Wiener support does not cover the solve interval.")
-    state_coordinates = (
-        prepare_real_coordinate_tree(state.directions, None)
-        if prepared.plan.thermal
-        else None
-    )
-    solution = solve_diffrax(
-        problem,
-        save_times=jnp.asarray(times_host),
-        realization=realization,
-        solver=prepared.solver,
-        dt0=prepared.plan.step_size,
-        max_steps=prepared.plan.maximum_steps,
-        throw=False,
-        state_coordinates=state_coordinates,
-    )
-    directions = jnp.asarray(solution.states)
+    if realization is None:
+        return
+    if realization.noise_shape != problem.noise_shape:
+        raise ValueError(
+            f"LLG Wiener noise shape must be {problem.noise_shape}; got {realization.noise_shape}."
+        )
+    if realization.noise_id != problem.noise_id:
+        raise ValueError("LLG Wiener realization has the wrong noise identity.")
+    if (
+        state.wiener_realization_id is not None
+        and state.wiener_realization_id != realization.realization_id
+    ):
+        raise ValueError("Thermal LLG restart state belongs to another Wiener path.")
+    if realization.support[0] > float(state.time) or realization.support[1] < final_time:
+        raise ValueError("LLG Wiener support does not cover the solve interval.")
+
+
+def _llg_dynamics_evidence(
+    prepared: PreparedLandauLifshitzGilbert,
+    directions: Array,
+    backend_successful: Array,
+    realization_id: str | None,
+    coordinate_map_id: str | None,
+    /,
+) -> LLGDynamicsEvidence:
     mask = prepared.plan.hamiltonian.plan.site_mask
     norms = jnp.sqrt(jnp.sum(directions * directions, axis=-1))
     norm_residual = jnp.max(
@@ -629,23 +622,76 @@ def solve_llg_dynamics(
         fdt_residual = jnp.max(
             jnp.where(mask, jnp.abs(reconstructed - 1.0), 0.0), initial=0.0
         )
-    realization_id = None if realization is None else realization.realization_id
-    evidence = LLGDynamicsEvidence(
+    return LLGDynamicsEvidence(
         norm_residual,
         jnp.max(tangent_residuals, initial=0.0),
         energy_drift,
         dissipative_violation,
         fdt_residual,
-        jnp.asarray(solution.backend_successful),
+        backend_successful,
         jnp.all(jnp.isfinite(directions)),
         prepared.solver.solver_id,
         "stratonovich" if prepared.plan.thermal else "deterministic",
+        realization_id,
+        coordinate_map_id,
+    )
+
+
+def solve_llg_dynamics(
+    prepared: PreparedLandauLifshitzGilbert,
+    state: ClassicalSpinDynamicsState,
+    save_times: ArrayLike,
+    /,
+    *,
+    realization: WienerRealization | None = None,
+) -> AtomisticSpinTrajectory:
+    """Run deterministic RKMK or thermal Stratonovich SRKMK without projection."""
+
+    if not isinstance(prepared, PreparedLandauLifshitzGilbert):
+        raise TypeError("prepared must be PreparedLandauLifshitzGilbert.")
+    if not isinstance(state, ClassicalSpinDynamicsState):
+        raise TypeError("state must be ClassicalSpinDynamicsState.")
+    if state.prepared_dynamics_id != prepared.prepared_id:
+        raise ValueError("Spin dynamics state belongs to another prepared runtime.")
+    if not bool(np.asarray(state.successful)):
+        raise ValueError("Cannot continue an unsuccessful spin dynamics state.")
+    times_host, rounded_steps = _validate_llg_solve_times(prepared, state, save_times)
+    final_time = float(times_host[-1])
+    problem = _llg_problem(prepared, state, final_time)
+    _validate_llg_realization(
+        problem, state, final_time, realization, prepared.plan.thermal
+    )
+    state_coordinates = (
+        prepare_real_coordinate_tree(state.directions, None)
+        if prepared.plan.thermal
+        else None
+    )
+    solution = solve_differential(
+        problem,
+        save_times=jnp.asarray(times_host),
+        realization=realization,
+        solver=prepared.solver,
+        stepsize_controller=ConstantStepSize(),
+        dt0=prepared.plan.step_size,
+        max_steps=prepared.plan.maximum_steps,
+        throw=False,
+        state_coordinates=state_coordinates,
+    )
+    directions = jnp.asarray(solution.states)
+    backend_ok = (
+        solution.backend_result == jnp.int32(TemporalStatus.SUCCESS)
+    ) & jnp.asarray(solution.backend_successful)
+    realization_id = None if realization is None else realization.realization_id
+    evidence = _llg_dynamics_evidence(
+        prepared,
+        directions,
+        backend_ok,
         realization_id,
         None if state_coordinates is None else state_coordinates.coordinate_id,
     )
     trajectory_successful = (
         state.successful
-        & jnp.asarray(solution.backend_successful)
+        & backend_ok
         & jnp.all(solution.valid)
         & jnp.all(jnp.isfinite(directions))
     )

@@ -1260,6 +1260,6 @@ standard-normal reference rules must match that object exactly; empirical,
 discrete, mixed, or undeclared dependent laws require weighted/discrete targets
 or an explicit certified transport.
 
-Per-collocation temporal solves use `DiffraxCollocationQuadraturePlan`, which
+Per-collocation temporal solves use `TemporalCollocationQuadraturePlan`, which
 keeps static capacity, active masks, solver identity, and failure evidence in
 the ordinary integration lifecycle.

@@ -180,6 +180,19 @@ class PiecewiseConstantControlParameterization(AbstractControlParameterization):
         state: ArrayLike | None = None,
     ) -> Array:
         del state
+        return self._evaluate_sided(
+            coefficients, time, case_shape=case_shape, right=jnp.asarray(True)
+        )
+
+    def _evaluate_sided(
+        self,
+        coefficients: ArrayLike,
+        time: ArrayLike,
+        /,
+        *,
+        case_shape: tuple[int, ...],
+        right: Array,
+    ) -> Array:
         cases = _case_shape(case_shape)
         values = _coefficient_array(coefficients, cases, self.parameter_shape)
         query = _query(time)
@@ -190,8 +203,12 @@ class PiecewiseConstantControlParameterization(AbstractControlParameterization):
             | jnp.any(query > self.time_grid.t1),
             "Piecewise-constant control time lies outside its physical grid.",
         )
-        indices = jnp.searchsorted(self.time_grid.times, query, side="right") - 1
-        indices = jnp.minimum(indices, self.time_grid.num_steps - 1)
+        grid = self.time_grid.times
+        upper = jnp.searchsorted(grid, query, side="left")
+        use_right = right & (query == grid[upper])
+        indices = jnp.clip(
+            upper - (~use_right).astype(jnp.int32), 0, self.time_grid.num_steps - 1
+        )
         return jnp.take(values, indices, axis=len(cases))
 
     def sample(

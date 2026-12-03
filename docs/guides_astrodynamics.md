@@ -38,9 +38,9 @@ derivatives rather than differentiating the rollback branch.
 ## Numerical and geometric propagation
 
 `AstrodynamicsPropagationPlan` lowers a pure force to `ContinuousSystem` and
-`DifferentialProblem`. It delegates adaptive execution to `solve_diffrax` and canonical
-fixed-step Hamiltonian execution to `StormerVerlet`. The result retains the native
-`DifferentialSolution` plus context and energy/angular-momentum diagnostics.
+`DifferentialProblem`. It delegates adaptive execution to `solve_differential` and
+canonical fixed-step Hamiltonian execution to `StormerVerlet`. The result retains the
+native `DifferentialSolution` plus context and energy/angular-momentum diagnostics.
 
 ## Elements, Lambert, and events
 

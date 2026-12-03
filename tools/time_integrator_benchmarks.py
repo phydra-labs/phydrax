@@ -12,7 +12,6 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-import diffrax as dfx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -100,11 +99,12 @@ def run_time_integrator_benchmarks(*, steps: int, repeats: int) -> dict[str, Any
 
     explicit_problem = _ode(1.0, problem_id="benchmark:time:explicit")
     tsit = _measure(
-        lambda: phx.solver.solve_diffrax(explicit_problem, save_times=times), repeats
+        lambda: phx.solver.solve_differential(explicit_problem, save_times=times),
+        repeats,
     )
     records.append(
         _record(
-            "diffrax-tsit5", tsit, tsit.value.states[-1, 0], exact, tsit.value.successful
+            "native-tsit5", tsit, tsit.value.states[-1, 0], exact, tsit.value.successful
         )
     )
 
@@ -118,14 +118,14 @@ def run_time_integrator_benchmarks(*, steps: int, repeats: int) -> dict[str, Any
         problem_id="benchmark:time:imex",
     )
     imex = _measure(
-        lambda: phx.solver.solve_diffrax(
+        lambda: phx.solver.solve_differential(
             split_problem, save_times=times, dt0=1.0 / steps
         ),
         repeats,
     )
     records.append(
         _record(
-            "diffrax-kencarp4",
+            "native-kencarp4",
             imex,
             imex.value.states[-1, 0],
             exact,
@@ -337,11 +337,11 @@ def _fixed_case(
                 args=parameter,
                 problem_id="benchmark:time:heun-fixed",
             )
-            solution = phx.solver.solve_diffrax(
+            solution = phx.solver.solve_differential(
                 problem,
                 save_times=jnp.asarray([0.5, 1.0], dtype=dtype),
-                solver=dfx.Heun(),
-                stepsize_controller=dfx.ConstantStepSize(),
+                solver=phx.solver.Heun(),
+                stepsize_controller=phx.solver.ConstantStepSize(),
                 dt0=1.0 / steps,
                 max_steps=max_steps,
                 precision=precision,
@@ -569,7 +569,7 @@ def run_fixed_time_integrator_benchmarks(
             "state_sizes": state_sizes,
             "max_steps": max_steps,
             "repeats": repeats,
-            "control_flow": "compiled Diffrax fixed recurrence and reverse differentiation",
+            "control_flow": "compiled native fixed recurrence and reverse differentiation",
         },
         "cases": records,
         "passed": all(record["passed"] for record in records),

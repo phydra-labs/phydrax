@@ -7,7 +7,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Mapping, Sequence
 from numbers import Integral, Real
-from typing import Any, Literal, TypeAlias
+from typing import Any, final, Literal, TypeAlias
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -127,8 +127,9 @@ class ControlVariateEstimator(StrictModule):
         self.regularization = regularization_
 
 
-class DiffraxCollocationQuadraturePlan(StrictModule, NonTrainableState):
-    """Fixed-capacity quadrature nodes paired with one Diffrax solve identity."""
+@final
+class TemporalCollocationQuadraturePlan(StrictModule, NonTrainableState):
+    """Fixed-capacity quadrature nodes paired with one temporal solve identity."""
 
     nodes: Array
     weights: Array
@@ -153,9 +154,9 @@ class DiffraxCollocationQuadraturePlan(StrictModule, NonTrainableState):
         nodes_ = jnp.asarray(nodes)
         weights_ = jnp.asarray(weights)
         if nodes_.ndim != 1 or weights_.shape != nodes_.shape or nodes_.size == 0:
-            raise ValueError("Diffrax collocation nodes and weights must align.")
+            raise ValueError("Temporal collocation nodes and weights must align.")
         if not jnp.issubdtype(nodes_.dtype, jnp.floating):
-            raise TypeError("Diffrax collocation nodes must be real floating values.")
+            raise TypeError("Temporal collocation nodes must be real floating values.")
         active_ = (
             jnp.ones(nodes_.shape, dtype=jnp.bool_)
             if active is None
@@ -831,7 +832,7 @@ IntegrationPlan: TypeAlias = (
     | MultilevelMonteCarloPlan
     | SparseGridPlan
     | CellQuadraturePlan
-    | DiffraxCollocationQuadraturePlan
+    | TemporalCollocationQuadraturePlan
     | AdaptiveSparseGridPlan
     | ProductIntegrationPlan
 )
@@ -850,7 +851,7 @@ __all__ = [
     "FixedQuadraturePlan",
     "IIDDesign",
     "ImportanceSamplingPlan",
-    "DiffraxCollocationQuadraturePlan",
+    "TemporalCollocationQuadraturePlan",
     "IntegrationPlan",
     "LatinHypercubeDesign",
     "MultilevelMonteCarloPlan",

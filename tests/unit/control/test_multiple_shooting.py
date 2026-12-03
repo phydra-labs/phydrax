@@ -4,7 +4,6 @@
 
 from typing import Any
 
-import diffrax as dfx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
@@ -218,7 +217,7 @@ def _linear_problem(
     *, num_steps: Any = 2, path_constraints: Any = (), terminal_constraints: Any = ()
 ) -> Any:
     grid = phx.dynamics.TimeGrid(
-        jnp.arange(num_steps + 1, dtype="float64"),
+        jnp.arange(num_steps + 1, dtype=jnp.float64),
         time_id=f"multiple-shooting-linear-{num_steps}",
     )
     dynamics = make_discrete_control_dynamics(
@@ -434,14 +433,14 @@ def test_differential_segments_use_canonical_solver_and_report_failed_integratio
     )
     assert result.successful
     np.testing.assert_allclose(result.control_nodes, 0.5, rtol=1e-5, atol=1e-6)
-    assert result.trajectory.backend_id == "backend:diffrax"
+    assert result.trajectory.backend_id == "backend:native"
 
     failed = phx.control.solve_multiple_shooting(
         problem,
         jnp.zeros((3, 1)),
         jnp.zeros((2, 1)),
-        solver=dfx.Euler(),
-        stepsize_controller=dfx.ConstantStepSize(),
+        solver=phx.solver.Euler(),
+        stepsize_controller=phx.solver.ConstantStepSize(),
         dt0=0.01,
         integration_max_steps=1,
     )
@@ -473,8 +472,8 @@ def test_differential_rollout_audit_matches_segments_at_control_jumps() -> None:
         problem,
         states,
         controls,
-        solver=dfx.Euler(),
-        stepsize_controller=dfx.ConstantStepSize(),
+        solver=phx.solver.Euler(),
+        stepsize_controller=phx.solver.ConstantStepSize(),
         dt0=2.0,
         max_iterations=1,
     )

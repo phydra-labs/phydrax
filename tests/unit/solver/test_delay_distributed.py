@@ -1,6 +1,9 @@
+#
+# Copyright © 2026 PHYDRA, Inc. All rights reserved.
+#
+
 from typing import Any
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -59,7 +62,7 @@ def _polynomial_problem(order: Any) -> Any:
 
 def test_gauss_legendre_distributed_delay_is_polynomially_exact() -> None:
     times = jnp.linspace(0.0, 0.4, 9)
-    solution = phx.solver.solve_diffrax_delay(
+    solution = phx.solver.solve_delay(
         _polynomial_problem(2),
         save_times=times,
         rtol=1e-10,
@@ -92,7 +95,7 @@ def test_existing_fixed_interval_rule_materializes_without_parallel_rule_path() 
         t0=0.0,
         t1=0.35,
     )
-    solution = phx.solver.solve_diffrax_delay(
+    solution = phx.solver.solve_delay(
         problem,
         save_times=jnp.asarray([0.0, 0.35]),
         max_steps=256,
@@ -214,7 +217,7 @@ def test_distributed_delay_recovers_exponential_matrix_trajectory() -> None:
         t1=0.9,
     )
     times = jnp.linspace(0.0, 0.9, 10)
-    solution = phx.solver.solve_diffrax_delay(
+    solution = phx.solver.solve_delay(
         problem,
         save_times=times,
         rtol=2e-8,
@@ -259,7 +262,7 @@ def test_mixed_point_and_distributed_terms_preserve_names_and_provenance() -> No
         t1=0.8,
     )
     times = jnp.linspace(0.0, 0.8, 9)
-    solution = phx.solver.solve_diffrax_delay(
+    solution = phx.solver.solve_delay(
         problem,
         save_times=times,
         rtol=2e-8,
@@ -288,11 +291,11 @@ def test_temporal_convergence_is_independent_of_quadrature_refinement() -> None:
     def errors(order: Any) -> Any:
         values = []
         for step in step_sizes:
-            solution = phx.solver.solve_diffrax_delay(
+            solution = phx.solver.solve_delay(
                 _polynomial_problem(order),
                 save_times=terminal,
-                solver=dfx.Euler(),
-                stepsize_controller=dfx.ConstantStepSize(),
+                solver=phx.solver.Euler(),
+                stepsize_controller=phx.solver.ConstantStepSize(),
                 dt0=step,
                 max_steps=128,
             )
@@ -325,11 +328,11 @@ def test_kernel_and_interval_endpoints_support_jit_vmap_and_grad() -> None:
             t0=0.0,
             t1=final_time,
         )
-        return phx.solver.solve_diffrax_delay(
+        return phx.solver.solve_delay(
             problem,
             save_times=jnp.asarray([final_time]),
-            solver=dfx.Euler(),
-            stepsize_controller=dfx.ConstantStepSize(),
+            solver=phx.solver.Euler(),
+            stepsize_controller=phx.solver.ConstantStepSize(),
             dt0=0.025,
             max_steps=32,
         ).states[0, 0]

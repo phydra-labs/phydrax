@@ -10,7 +10,6 @@ from enum import IntFlag
 from math import isfinite
 from typing import TypeAlias
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -23,7 +22,14 @@ from ...._identity import NumericRevision, SemanticProvenance, strict_module_pay
 from ...._strict import StrictModule
 from ...._trainable import NonTrainableState
 from ....linalg import solve_tridiagonal_lines
-from ....solver import DifferentialProblem, solve_diffrax
+from ....solver import (
+    DifferentialProblem,
+    FrozenScheduleReplayAdjoint,
+    ImplicitStagePolicy,
+    Kvaerno5,
+    solve_differential,
+    TemporalStatus,
+)
 from ....typing import checked
 from ._bundle import PrescribedFiberStimulusSchedule
 from ._reaction import AbstractFiberReaction
@@ -54,7 +60,9 @@ def _real_array(value: ArrayLike, /, *, dtype: DTypeLike | None = None) -> Array
     if dtype is not None:
         return result.astype(dtype)
     return (
-        result if jnp.issubdtype(result.dtype, jnp.floating) else result.astype("float64")
+        result
+        if jnp.issubdtype(result.dtype, jnp.floating)
+        else result.astype(jnp.float64)
     )
 
 
@@ -327,7 +335,7 @@ class StructuredFiberResponsePlan(StrictModule, NonTrainableState):
                 "stimulus": stimulus.schedule_id,
                 "policy": policy,
                 "maximum_reaction_steps": maximum_reaction_steps,
-                "reaction": "independent-local-kvaerno5-direct-adjoint",
+                "reaction": "independent-local-kvaerno5-frozen-replay-adjoint",
                 "split": "strang-reaction-diffusion-reaction",
                 "diffusion": "no-flux-lumped-linear-fem-crank-nicolson-native-tridiagonal",
                 "metric": "midpoint-current-arclength-spatial-diffusivity",
@@ -504,17 +512,23 @@ class PreparedStructuredFiberResponse(StrictModule):
                 t1=end,
                 problem_id=f"structured-fiber-local-reaction:{self.prepared_id}",
             )
-            solution = solve_diffrax(
+            solver = Kvaerno5(
+                ImplicitStagePolicy(
+                    rtol=self.plan.relative_tolerance,
+                    atol=self.plan.absolute_tolerance,
+                )
+            )
+            solution = solve_differential(
                 problem,
                 save_times=end[None],
-                solver=dfx.Kvaerno5(),
-                adjoint=dfx.DirectAdjoint(),
+                solver=solver,
+                adjoint=FrozenScheduleReplayAdjoint(),
                 dt0=jnp.minimum(self.plan.initial_reaction_step_ms, end - start),
                 rtol=self.plan.relative_tolerance,
                 atol=self.plan.absolute_tolerance,
                 max_steps=self.plan.maximum_reaction_steps,
                 throw=False,
-                solver_configuration_id="structured-fiber-local-kvaerno5-direct-adjoint",
+                solver_configuration_id="structured-fiber-local-kvaerno5-frozen-replay-adjoint",
             )
             value = solution.states[-1]
             admissible = self.reaction.admissible(
@@ -526,7 +540,9 @@ class PreparedStructuredFiberResponse(StrictModule):
             )
             return (
                 value,
-                solution.backend_successful & jnp.all(solution.valid),
+                (solution.backend_result == jnp.int32(TemporalStatus.SUCCESS))
+                & solution.backend_successful
+                & jnp.all(solution.valid),
                 admissible,
                 solution.stats["num_steps"],
             )

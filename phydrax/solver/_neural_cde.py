@@ -7,7 +7,6 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any, TypeAlias
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -41,9 +40,10 @@ from ..optim._transformation import (
     require_gradient_transformation,
 )
 from ..typing import checked
-from ._diffrax_cde import solve_diffrax_cde
+from ._controlled_differential import solve_controlled_differential
 from ._driving_path import AbstractDifferentiableDrivingPath
 from ._rough import RoughDifferentialProblem
+from ._temporal_status import TemporalStatus
 
 
 class NeuralCDEVectorField(StrictModule):
@@ -85,6 +85,69 @@ class NeuralCDEVectorField(StrictModule):
         del time, args
         value = jnp.asarray(self.model(jnp.asarray(state).reshape((-1,))))
         return value.reshape(self.state_shape + (self.control_dimension,))
+
+
+def _validate_cde_case_observations(
+    path_values: tuple[AbstractDifferentiableDrivingPath, ...],
+    host_times: np.ndarray,
+    host_targets: np.ndarray,
+    host_mask: np.ndarray,
+    time_dtype: jnp.dtype,
+    channel: int,
+    /,
+) -> tuple[tuple[int, ...], ...]:
+    selected_indices: list[tuple[int, ...]] = []
+    for case_index, path in enumerate(path_values):
+        indices = tuple(int(index) for index in np.flatnonzero(host_mask[case_index]))
+        if not indices:
+            raise ValueError("Every case must contain at least one valid observation.")
+        selected_times = host_times[case_index, np.asarray(indices, dtype=np.int32)]
+        selected_targets = host_targets[case_index, np.asarray(indices, dtype=np.int32)]
+        if not np.all(np.isfinite(selected_times)) or not np.all(
+            np.isfinite(selected_targets)
+        ):
+            raise ValueError("Valid observations and their times must be finite.")
+        if len(indices) > 1 and not np.all(np.diff(selected_times) > 0.0):
+            raise ValueError(
+                "Valid observation times must be strictly increasing per case."
+            )
+        support = np.asarray(jax.device_get(jnp.stack(path.support)))
+        if selected_times[0] < support[0] or selected_times[-1] > support[1]:
+            raise ValueError("Valid observation times must lie within path support.")
+        declared_time = np.asarray(
+            [
+                jax.device_get(
+                    path.evaluate(jnp.asarray(time, dtype=time_dtype), "right")[channel]
+                )
+                for time in selected_times
+            ]
+        )
+        if not np.allclose(
+            declared_time,
+            selected_times,
+            rtol=1e-7,
+            atol=10.0 * np.finfo(selected_times.dtype).eps,
+        ):
+            raise ValueError(
+                "The declared time_channel must equal physical observation time."
+            )
+        selected_indices.append(indices)
+    return tuple(selected_indices)
+
+
+def _resolve_cde_case_ids(
+    case_ids: Sequence[str] | None, num_cases: int, /
+) -> tuple[str, ...]:
+    resolved = (
+        tuple(f"case:{index}" for index in range(num_cases))
+        if case_ids is None
+        else tuple(str(value) for value in case_ids)
+    )
+    if len(resolved) != num_cases or any(not value for value in resolved):
+        raise ValueError("case_ids must contain one non-empty ID per path.")
+    if len(set(resolved)) != len(resolved):
+        raise ValueError("case_ids must be unique.")
+    return resolved
 
 
 class NeuralCDETrainingData(StrictModule):
@@ -145,7 +208,7 @@ class NeuralCDETrainingData(StrictModule):
             tuple(path.value_shape) != value_shape for path in path_values
         ):
             raise ValueError("All paths must share one vector-valued control shape.")
-        dimension = int(value_shape[0])
+        dimension = value_shape[0]
         channel = int(time_channel)
         if channel < 0 or channel >= dimension:
             raise ValueError("time_channel must index the path control dimension.")
@@ -156,60 +219,10 @@ class NeuralCDETrainingData(StrictModule):
         host_mask = np.asarray(jax.device_get(mask))
         if not np.all(np.isfinite(host_initial)):
             raise ValueError("initial_states must be finite.")
-        selected_indices: list[tuple[int, ...]] = []
-        for case_index, path in enumerate(path_values):
-            indices = tuple(int(index) for index in np.flatnonzero(host_mask[case_index]))
-            if not indices:
-                raise ValueError(
-                    "Every case must contain at least one valid observation."
-                )
-            selected_times = host_times[case_index, np.asarray(indices, dtype=np.int32)]
-            selected_targets = host_targets[
-                case_index, np.asarray(indices, dtype=np.int32)
-            ]
-            if not np.all(np.isfinite(selected_times)) or not np.all(
-                np.isfinite(selected_targets)
-            ):
-                raise ValueError("Valid observations and their times must be finite.")
-            if len(indices) > 1 and not np.all(np.diff(selected_times) > 0.0):
-                raise ValueError(
-                    "Valid observation times must be strictly increasing per case."
-                )
-            support = np.asarray(jax.device_get(jnp.stack(path.support)))
-            if selected_times[0] < support[0] or selected_times[-1] > support[1]:
-                raise ValueError("Valid observation times must lie within path support.")
-            declared_time = np.asarray(
-                [
-                    jax.device_get(
-                        path.evaluate(jnp.asarray(time, dtype=times.dtype), "right")[
-                            channel
-                        ]
-                    )
-                    for time in selected_times
-                ]
-            )
-            if not np.allclose(
-                declared_time,
-                selected_times,
-                rtol=1e-7,
-                atol=10.0 * np.finfo(selected_times.dtype).eps,
-            ):
-                raise ValueError(
-                    "The declared time_channel must equal physical observation time."
-                )
-            selected_indices.append(indices)
-
-        resolved_case_ids = (
-            tuple(f"case:{index}" for index in range(num_cases))
-            if case_ids is None
-            else tuple(str(value) for value in case_ids)
+        selected_indices = _validate_cde_case_observations(
+            path_values, host_times, host_targets, host_mask, times.dtype, channel
         )
-        if len(resolved_case_ids) != num_cases or any(
-            not value for value in resolved_case_ids
-        ):
-            raise ValueError("case_ids must contain one non-empty ID per path.")
-        if len(set(resolved_case_ids)) != len(resolved_case_ids):
-            raise ValueError("case_ids must be unique.")
+        resolved_case_ids = _resolve_cde_case_ids(case_ids, num_cases)
         if data_id is None:
             array_fingerprint = array_tree_fingerprint((initial, times, targets, mask))
             identifier = canonical_fingerprint(
@@ -231,7 +244,7 @@ class NeuralCDETrainingData(StrictModule):
         self.observation_times = times
         self.observations = targets
         self.valid = mask
-        self.observation_indices = tuple(selected_indices)
+        self.observation_indices = selected_indices
         self.case_ids = resolved_case_ids
         self.state_shape = state_shape
         self.control_dimension = dimension
@@ -360,7 +373,7 @@ def neural_cde_loss(
             args=args,
             problem_id=f"neural-cde:{data.case_ids[case_index]}",
         )
-        solution = solve_diffrax_cde(
+        solution = solve_controlled_differential(
             problem,
             data.paths[case_index],
             save_times=times,
@@ -370,10 +383,8 @@ def neural_cde_loss(
             jnp.all(jnp.asarray(solution.valid, dtype=jnp.bool_))
             & jnp.all(jnp.asarray(solution.successful, dtype=jnp.bool_))
             & jnp.all(
-                jnp.asarray(
-                    solution.backend_result == dfx.RESULTS.successful,
-                    dtype=jnp.bool_,
-                )
+                jnp.asarray(solution.backend_result, dtype=jnp.int32)
+                == jnp.int32(TemporalStatus.SUCCESS)
             )
         )
         prediction = eqx.error_if(
@@ -423,7 +434,7 @@ def train_neural_cde(
     vector_field: Any | None = None,
     state: NeuralCDETrainingState | None = None,
     optimizer_id: str,
-    solver_configuration_id: str = "diffrax-cde-default",
+    solver_configuration_id: str = "controlled-differential-default",
     dynamics_id: str = "neural-cde-dynamics",
     seed: int = 0,
     shuffle: bool = True,

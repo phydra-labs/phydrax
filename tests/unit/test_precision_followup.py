@@ -73,7 +73,7 @@ def test_newton_mixed_precision_preserves_state_and_certifies_in_float64() -> No
     assert jnp.allclose(result.state, jnp.sqrt(2.0), rtol=1e-5)
 
 
-def test_ssprk_precision_survives_diffrax_time_promotion_and_dense_output() -> None:
+def test_ssprk_precision_survives_differential_time_promotion_and_dense_output() -> None:
     precision = phx.solver.TemporalPrecisionPolicy(
         state_dtype="float32",
         stage_dtype="float32",
@@ -89,7 +89,7 @@ def test_ssprk_precision_survives_diffrax_time_promotion_and_dense_output() -> N
         t1=1.0,
         problem_id="mixed-precision-decay",
     )
-    solution = phx.solver.solve_diffrax(
+    solution = phx.solver.solve_differential(
         problem,
         save_times=jnp.asarray([0.0, 1.0]),
         solver=phx.solver.SSPRK33(precision=precision),
@@ -108,17 +108,29 @@ def test_ssprk_precision_survives_diffrax_time_promotion_and_dense_output() -> N
     assert observed["checkpoint"] == "float32"
     assert observed["output"] == "float32"
 
-    unsupported = phx.solver.SSPRK33(
+    mixed_clock = phx.solver.SSPRK33(
         precision=phx.solver.TemporalPrecisionPolicy(
             state_dtype="float32",
             coefficient_dtype="float64",
+            output_dtype="float32",
         )
     )
-    with pytest.raises(ValueError, match="Diffrax requires coefficient precision"):
-        phx.solver.solve_diffrax(
+    mixed_solution = phx.solver.solve_differential(
+        problem,
+        save_times=jnp.asarray([0.0, 1.0]),
+        solver=mixed_clock,
+        dt0=0.125,
+        max_steps=9,
+    )
+    assert mixed_solution.states.dtype == jnp.float32
+    assert mixed_solution.times.dtype == jnp.float64
+
+    with pytest.raises(ValueError, match="must match the precision embedded in SSPRK"):
+        phx.solver.solve_differential(
             problem,
             save_times=jnp.asarray([0.0, 1.0]),
-            solver=unsupported,
+            solver=mixed_clock,
+            precision=precision,
             dt0=0.125,
             max_steps=9,
         )

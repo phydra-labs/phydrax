@@ -5,7 +5,6 @@
 
 from typing import Any
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -13,8 +12,8 @@ import numpy as np
 import pytest
 
 from phydrax.applications.battery._experiment import (
-    BatteryDiffraxSolvePlan,
     BatteryExperimentPlan,
+    BatteryODESolvePlan,
     BatteryOutputPlan,
     BatteryRuntimeInputs,
 )
@@ -42,6 +41,7 @@ from phydrax.applications.battery._spm import (
     SpmParameters,
     SpmState,
 )
+from phydrax.solver import StepTo
 
 
 FARADAY = 96485.33212
@@ -661,8 +661,8 @@ def test_protocol_orchestration_conserves_lithium_charge_and_current() -> None:
         adapter,
         protocol,
         BatteryOutputPlan(("voltage_v", "current_a", "negative_soc", "positive_soc")),
-        BatteryDiffraxSolvePlan(
-            stepsize_controller=dfx.StepTo(ts=save_times),
+        BatteryODESolvePlan(
+            stepsize_controller=StepTo(ts=save_times),
             relative_tolerance=1.0e-7,
             absolute_tolerance=1.0e-9,
         ),

@@ -117,7 +117,6 @@ _DEFERRED_EXPORTS = {
     "integrate_boundary": "._batch_ops",
     "integrate_interior": "._batch_ops",
     "mean": "._batch_ops",
-    "DiffraxCollocationIntegralOperator": "._diffrax_collocation",
     "ACAFactorizationResult": "._h2_bbfmm",
     "ChebyshevBBFMMBuildEvidence": "._h2_bbfmm",
     "ChebyshevBBFMMPlan": "._h2_bbfmm",
@@ -140,6 +139,7 @@ _DEFERRED_EXPORTS = {
     "local_integral_ball": "._local_ops",
     "nonlocal_integral": "._spatial_ops",
     "spatial_integral": "._spatial_ops",
+    "TemporalCollocationIntegralOperator": "._temporal_collocation",
     "time_convolution": "._time_convolution",
 }
 
@@ -152,7 +152,6 @@ __getattr__, __dir__ = deferred_exports(
 if TYPE_CHECKING:
     from . import layer_potential, multipole as multipole, vortex as vortex
     from ._batch_ops import integral, integrate_boundary, integrate_interior, mean
-    from ._diffrax_collocation import DiffraxCollocationIntegralOperator
     from ._h2_bbfmm import (
         ACAFactorizationResult,
         ChebyshevBBFMMBuildEvidence,
@@ -177,6 +176,7 @@ if TYPE_CHECKING:
     )
     from ._local_ops import local_integral, local_integral_ball
     from ._spatial_ops import nonlocal_integral, spatial_integral
+    from ._temporal_collocation import TemporalCollocationIntegralOperator
     from ._time_convolution import time_convolution
 
 
@@ -184,7 +184,7 @@ __all__ = [
     "AbstractLayerKernel",
     "BoundaryPanelization2D",
     "double_layer_principal_value_matrix",
-    "DiffraxCollocationIntegralOperator",
+    "TemporalCollocationIntegralOperator",
     "ACAFactorizationResult",
     "ChebyshevBBFMMBuildEvidence",
     "ChebyshevBBFMMPlan",

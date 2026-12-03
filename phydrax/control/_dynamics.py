@@ -4,9 +4,9 @@
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Callable
+from typing import Any, final
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -23,11 +23,13 @@ from ..dynamics import (
 )
 from ..dynamics._system import DiscreteTransitionEvidence, DiscreteTransitionResult
 from ..solver._differential import DifferentialProblem, DifferentialSolution
-from ..solver._diffrax_backend import solve_diffrax
+from ..solver._differential_solve import solve_differential
+from ..solver._temporal_status import is_temporal_okay
 from ..typing import checked
 from ._parameterization import (
     _validate_parameterization_grid,
     AbstractControlParameterization,
+    PiecewiseConstantControlParameterization,
 )
 from ._problem import _identifier
 from ._trajectory import CONTROL_DYNAMICS_FAILED, CONTROL_SUCCESS, ControlTrajectory
@@ -56,7 +58,7 @@ def _case_and_state(
     if any(size <= 0 for size in cases):
         raise ValueError("Control rollout case dimensions must be positive.")
     if not jnp.issubdtype(state.dtype, jnp.inexact):
-        state = state.astype("float64")
+        state = state.astype(jnp.float64)
     return state, cases
 
 
@@ -108,6 +110,7 @@ def _batched_transition(
     )
 
 
+@final
 class DiscreteControlDynamics(StrictModule):
     """Explicit discrete transition applied independently over declared cases."""
 
@@ -353,6 +356,20 @@ class DiscreteControlDynamics(StrictModule):
         )
 
 
+@final
+class _SidedControlledField(StrictModule):
+    field: Callable[[Array, Array, Any, Array], Array]
+
+    def __call__(self, time: Array, state: Array, args: Any, /) -> Array:
+        return self.field(time, state, args, jnp.asarray(True))
+
+    def evaluate_sided(
+        self, time: Array, state: Array, args: Any, /, *, right: Array
+    ) -> Array:
+        return self.field(time, state, args, right)
+
+
+@final
 class DifferentialControlDynamics(StrictModule):
     """Controlled vector field lowered to the canonical differential solver path."""
 
@@ -421,7 +438,9 @@ class DifferentialControlDynamics(StrictModule):
         ).reshape((case_count,) + self.state_shape)
 
         def solve_case(case_index: Array, case_state: Array) -> DifferentialSolution:
-            def controlled_field(time: Array, current: Array, field_args: Any) -> Array:
+            def controlled_field(
+                time: Array, current: Array, field_args: Any, right: Array
+            ) -> Array:
                 current_finite = _event_finite(current, self.state_shape)
                 safe_current = _event_where(
                     current_finite,
@@ -429,36 +448,30 @@ class DifferentialControlDynamics(StrictModule):
                     parameter_state_template[case_index],
                     self.state_shape,
                 )
-                if cases:
+                if isinstance(parameterization, PiecewiseConstantControlParameterization):
+                    all_controls = parameterization._evaluate_sided(
+                        coefficients, time, case_shape=cases, right=right
+                    )
+                else:
                     parameter_states = (
                         parameter_state_template.at[case_index]
                         .set(safe_current)
                         .reshape(cases + self.state_shape)
+                        if cases
+                        else safe_current
                     )
                     all_controls = parameterization.evaluate(
-                        coefficients,
-                        time,
-                        case_shape=cases,
-                        state=parameter_states,
+                        coefficients, time, case_shape=cases, state=parameter_states
                     )
-                    if tuple(all_controls.shape) != cases + self.control_shape:
-                        raise ValueError(
-                            "Control parameterization returned the wrong case/control shape."
-                        )
-                    control = all_controls.reshape((case_count,) + self.control_shape)[
-                        case_index
-                    ]
-                else:
-                    control = parameterization.evaluate(
-                        coefficients,
-                        time,
-                        case_shape=(),
-                        state=safe_current,
+                if tuple(all_controls.shape) != cases + self.control_shape:
+                    raise ValueError(
+                        "Control parameterization returned the wrong case/control shape."
                     )
-                    if tuple(control.shape) != self.control_shape:
-                        raise ValueError(
-                            "Control parameterization returned the wrong case/control shape."
-                        )
+                control = (
+                    all_controls.reshape((case_count,) + self.control_shape)[case_index]
+                    if cases
+                    else all_controls
+                )
                 control_finite = _event_finite(control, self.control_shape)
                 safe_control = _event_where(
                     control_finite,
@@ -481,13 +494,13 @@ class DifferentialControlDynamics(StrictModule):
                 )
 
             differential = DifferentialProblem(
-                controlled_field,
+                _SidedControlledField(controlled_field),
                 case_state,
                 t0=time_grid.t0,
                 t1=time_grid.t1,
                 args=args,
             )
-            return solve_diffrax(
+            return solve_differential(
                 differential,
                 save_times=time_grid.times,
                 solver=solver,
@@ -577,14 +590,12 @@ class DifferentialControlDynamics(StrictModule):
         causal_control_valid = jnp.concatenate(
             (
                 jnp.ones(cases + (1,), dtype=jnp.bool_),
-                jnp.cumprod(control_finite.astype(jnp.int32), axis=-1).astype("bool"),
+                jnp.cumprod(control_finite.astype(jnp.int32), axis=-1).astype(jnp.bool_),
             ),
             axis=-1,
         )
         valid = state_finite & causal_control_valid & solution_valid
-        backend_success = jnp.asarray(
-            backend_status == dfx.RESULTS.successful, dtype=jnp.bool_
-        )
+        backend_success = is_temporal_okay(backend_status)
         status = jnp.where(
             backend_success & jnp.all(valid, axis=-1),
             CONTROL_SUCCESS,
@@ -604,7 +615,11 @@ class DifferentialControlDynamics(StrictModule):
             problem_id=problem_id,
             dynamics_id=self.dynamics_id,
             control_id=parameterization.parameterization_id,
-            backend_id="backend:diffrax",
+            backend_id=(
+                "backend:native"
+                if solution.temporal_evidence is None
+                else solution.temporal_evidence.backend_id
+            ),
             method_id=(
                 solution.solver_id
                 if solution.temporal_evidence is None

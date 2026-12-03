@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import argparse
 
-import diffrax as dfx
 import jax.numpy as jnp
 import numpy as np
 
+import phydrax as phx
 from examples._battery_admission import add_admission_arguments, resolve_example_admission
 from phydrax.applications import battery
 from tools._battery_spme_references import native_parameters, SyntheticSpmeData
@@ -48,9 +48,9 @@ def main() -> None:
         battery.BatteryOutputPlan(
             ("voltage_v", "current_a", "total_lithium_mol", "eq49:error_estimate")
         ),
-        battery.BatteryDiffraxSolvePlan(
-            stepsize_controller=dfx.StepTo(ts=jnp.linspace(0.0, 1.0, 129)),
-            adjoint=dfx.DirectAdjoint(),
+        battery.BatteryODESolvePlan(
+            stepsize_controller=phx.solver.StepTo(ts=jnp.linspace(0.0, 1.0, 129)),
+            adjoint=phx.solver.FrozenScheduleReplayAdjoint(),
             maximum_steps=136,
             relative_tolerance=1e-10,
             absolute_tolerance=1e-12,

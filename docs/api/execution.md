@@ -704,7 +704,8 @@ Iteration granularity is capability-checked before execution:
 | direct or opaque linear providers | `terminal` |
 | Newton and native scalar optimization | `attempt`, `step`, `terminal` |
 | fixed-step rollout and Markov/Hamiltonian scans | `step`, `terminal` |
-| Diffrax | requested saved `output`, `terminal` |
+| native temporal (`solve_differential`) | `attempt`, `step`, requested saved `output`, `terminal` |
+| optional `DiffraxMethod` interop | requested saved `output`, `terminal` |
 | host-batched finite search, production, continuation, decomposition | `segment` or owner-defined `step`, `terminal` |
 
 Opaque backends never synthesize unavailable internal histories. A request for

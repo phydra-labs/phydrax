@@ -107,10 +107,11 @@ proof.
 ## Differential solvers
 
 Pass prepared algebra coordinates directly as `state_coordinates` to the ordinary
-Diffrax solve APIs. Public callbacks receive the declared algebra layout; the backend
-integrates the canonical real coordinates and records the common
-`RealCoordinateEvidence`. No algebra-specific solver policy or packing evidence is
-maintained.
+native differential solve APIs (`solve_differential`, `solve_differential_ensemble`,
+`solve_controlled_differential`, and `solve_delay`). Public callbacks receive the
+declared algebra layout; the backend integrates the canonical real coordinates and
+records the common `RealCoordinateEvidence`. No algebra-specific solver policy or
+packing evidence is maintained.
 
 Continuation uses the same maps through
 `phydrax.continuation.ContinuationRepresentationPolicy`. Native-complex and explicit

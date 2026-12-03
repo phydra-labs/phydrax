@@ -80,7 +80,7 @@ problem = compiled.as_differential_problem(
     t0=0.0,
     t1=1.0,
 )
-solution = phx.solver.solve_diffrax(
+solution = phx.solver.solve_differential(
     problem,
     save_times=save_times,
     solver=phx.solver.SSPRK33(),

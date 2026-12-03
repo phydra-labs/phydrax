@@ -982,7 +982,7 @@ scalar, nodal, or SPD tensor fields times an optional constitutive factor
 `g(c)`; a non-positive factor makes the rate nonfinite rather than clipped.
 The prepared evolution owns no time loop. It publishes `rate`,
 `explicit_rate`/`implicit_rate`, `differential_problem` (SSP-RK, Rosenbrock,
-adaptive Diffrax), `split_problem`, `dae_problem` (BDF residual
+adaptive `solve_differential`), `split_problem`, `dae_problem` (BDF residual
 `y' - f(t, y)`), `ssprk_method` (`MeshfreeEvolutionSSPMethod`: accepted step
 gated by `admission`, publishing `MeshfreeEvolutionStepEvidence` — the
 candidate's admission and, on the graph route, the attempt's transport CFL — for

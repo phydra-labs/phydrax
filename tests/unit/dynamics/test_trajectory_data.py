@@ -124,7 +124,7 @@ def test_memory_solution_adapter_preserves_delay_masks_and_solver_identity() -> 
         state_shape=(1,),
         solver_name="method-of-steps",
         solver_id="delay:retarded",
-        resolved_method="diffrax-method-of-steps",
+        resolved_method="native-method-of-steps",
     )
 
     data = phx.dynamics.identification.trajectory_data_from_differential_solution(
@@ -132,7 +132,7 @@ def test_memory_solution_adapter_preserves_delay_masks_and_solver_identity() -> 
         state_layout=phx.dynamics.StateLayout((1,), component_names=("population",)),
     )
 
-    assert data.source_id == ("memory:delay:retarded:diffrax-method-of-steps")
+    assert data.source_id == ("memory:delay:retarded:native-method-of-steps")
     np.testing.assert_array_equal(
         np.asarray(data.sample_valid), [True, True, True, False]
     )

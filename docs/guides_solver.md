@@ -16,23 +16,35 @@ uses an explicit resource-only restart relation with the same physical draws.
 | Path | Computes | Typical use |
 | --- | --- | --- |
 | `FunctionalSolver` | Parameters minimizing residual, data, integral, and model-loss terms | PINNs, inverse problems, variational objectives |
-| `solve_diffrax` | One finite-dimensional ODE/SDE trajectory | Numerical reference solves, differentiable simulation |
+| `solve_differential` | One finite-dimensional ODE/SDE trajectory (`backend:native`) | Numerical reference solves, differentiable simulation |
 | `solve_markov_cubature` | One deterministic positive weighted approximation of an SDE law | Weak moments, distribution propagation, deterministic objectives |
-| `solve_diffrax_ensemble` | Coupled SDE trajectories with retained realization provenance | Process uncertainty, stochastic transition data |
+| `solve_differential_ensemble` | Coupled SDE trajectories with retained realization provenance | Process uncertainty, stochastic transition data |
 | `solve_projector_monte_carlo` | Bounded sparse signed/complex ground-state coefficient projection | Native self-adjoint lattice columns, complete annihilation, physical ratio estimators |
 
 An SDE is specified by `DifferentialProblem` with one or more named `WienerTerm`
-objects and an explicit `phx.stochastic.WienerRealization`. The problem declares
-coefficient shapes and Itô/Stratonovich semantics. The realization owns a global
-support interval, Brownian root key, sample shape, approximation tolerance,
-Lévy-area level, and optional noise-basis identity. Reusing it over subintervals,
-models, or discretizations queries the same global paths.
+objects and an explicit `phx.stochastic.WienerRealization` (backed by Phydrax's
+native `VirtualBrownianTree`). The problem declares coefficient shapes and
+Itô/Stratonovich semantics. The realization owns a global support interval,
+Brownian root key, sample shape, approximation tolerance, Lévy-area level, and
+optional noise-basis identity. Reusing it over subintervals, models, or
+discretizations queries the same global paths.
 
-The default Itô and Stratonovich methods are fixed-step Euler--Maruyama and
-Euler--Heun, so `dt0` is required. Phydrax rejects interpretation, basis, support,
-fixed-step tolerance, and Lévy-area mismatches before entering Diffrax. Pass native
-Diffrax solver, controller, event, and adjoint objects when a different method is
-needed.
+The default deterministic solver is native `phx.solver.Tsit5()` with
+`phx.solver.PIDController` and `OnlineBinomialAdjoint()` (supporting both bounded
+`max_steps` and unbounded `max_steps=None` with `checkpoints >= 1`). The default
+Itô and Stratonovich methods are fixed-step `phx.solver.Euler()` and
+`phx.solver.EulerHeun()`, so `dt0` is required. Phydrax validates interpretation,
+basis, support, fixed-step tolerance, and Lévy-area contracts before integration.
+Pass native `phx.solver` solvers (`Heun`, `Bosh3`, `Dopri5`, `Dopri8`,
+`ReversibleHeun`, `ImplicitEuler`, `Kvaerno3`--`Kvaerno5`, `KenCarp3`--`KenCarp5`,
+`Sil3`, `SemiImplicitEuler`, `LeapfrogMidpoint`, `SSPRK33`, `SSPRK54`,
+`ItoMilstein`, `StratonovichMilstein`, `SRA1`, `ShARK`), controllers
+(`ConstantStepSize`, `StepTo`, `PIDController`, `ClipStepSizeController`),
+events (`DifferentialEvent`, `DifferentialEventCondition`,
+`SteadyStateCondition`), and adjoints (`OnlineBinomialAdjoint`,
+`FrozenScheduleReplayAdjoint`, `ForwardModeAdjoint`, `BacksolveAdjoint`,
+`ImplicitAdjoint`) directly. Optional external Diffrax solvers remain available
+via `pip install "phydrax[diffrax]"` and `solver=phx.solver.DiffraxMethod(...)`.
 
 Pass `dense=True` to either integration function when states must be evaluated between
 saved times. `DifferentialSolution.evaluate(query_times)` accepts arbitrarily shaped
@@ -124,7 +136,7 @@ problem = phx.solver.DifferentialProblem(
     t1=2.0,
     state_geometry=geometry,
 )
-solution = phx.solver.solve_diffrax(
+solution = phx.solver.solve_differential(
     problem,
     save_times=jnp.linspace(0.0, 2.0, 21),
     solver=phx.solver.RKMK(geometry),
@@ -173,22 +185,24 @@ for the complete shape, replay, and result contract.
 ## Neural Galerkin field evolution
 
 `solve_neural_galerkin` evolves a finite parameter subspace while measuring its
-induced fields on fixed physical integration realizations. At each Diffrax vector-field
-evaluation it projects the requested physical field rate onto the model tangent space.
+induced fields on fixed physical integration realizations. At each vector-field
+evaluation inside `solve_differential`, it projects the requested physical field
+rate onto the model tangent space.
 `NeuralTangentSolvePolicy("rectangular")` uses direct weighted least squares;
 `"gram"` solves the damped empirical Gram system and may use a prepared positive
 preconditioner. The certified implicit adjoint solves the self-adjoint damped normal
 system with `adjoint_linear_policy`: by default the Gram policy, or for the
 rectangular formulation PCG with positive damping and MINRES without damping.
 
-The metric realization is frozen for the complete Diffrax solve. Resampling at
-internal Runge--Kutta stages would make the parameter vector field stochastic and
-invalidate ordinary adaptive-step error semantics. Diffrax owns temporal stepping,
-save times, dense parameter interpolation, outer status, and adjoints. Phydrax audits
-the tangent solve independently at every saved node; hidden Diffrax stages do not
+The metric realization is frozen for the complete `solve_differential` solve.
+Resampling at internal Runge--Kutta stages would make the parameter vector field
+stochastic and invalidate ordinary adaptive-step error semantics. The native
+temporal solver owns stepping, save times, dense parameter interpolation
+(`NativeDenseInterpolation`), outer `TemporalStatus`, and adjoints. Phydrax audits
+the tangent solve independently at every saved node; internal RK stages do not
 expose their inner linear diagnostics.
 
-```text
+```python
 problem = phx.solver.NeuralGalerkinProblem(
     {"u": field},
     rate,
@@ -203,17 +217,17 @@ result = phx.solver.solve_neural_galerkin(
 ```
 
 `result.functions_at(i)` reconstructs one valid saved node.
-`functions_at_time(t)` is available only with `dense=True`; it is Diffrax
-interpolation of the parameter ODE and therefore retains the declared parameterization.
-Backsolve adjoints, changing collocation populations, and soft essential-boundary
-penalties are not supported in the initial contract. Use exact enforcement when an
-essential condition must hold throughout the tangent evolution.
+`functions_at_time(t)` is available only with `dense=True`; it uses native dense
+interpolation of the parameter ODE and therefore retains the declared
+parameterization. Backsolve adjoints, changing collocation populations, and soft
+essential-boundary penalties are not supported in the initial contract. Use exact
+enforcement when an essential condition must hold throughout the tangent evolution.
 
-`trace_characteristics` likewise delegates backward feet to Diffrax through increasing
-pseudo-time. `solve_characteristic_projection` samples query points, traces their
-feet, freezes the pulled-back prior field values, and projects each macro time slice
-with `FunctionalSolver`. A user-supplied wrap owns periodic coordinates; invalid feet
-are never clipped silently.
+`trace_characteristics` likewise delegates backward feet to `solve_differential`
+through increasing pseudo-time. `solve_characteristic_projection` samples query
+points, traces their feet, freezes the pulled-back prior field values, and projects
+each macro time slice with `FunctionalSolver`. A user-supplied wrap owns periodic
+coordinates; invalid feet are never clipped silently.
 
 ## What `FunctionalSolver` does
 

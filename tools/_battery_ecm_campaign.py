@@ -23,8 +23,8 @@ from phydrax.applications.battery._ecm import (
     ThermalEquivalentCircuitPlan,
 )
 from phydrax.applications.battery._experiment import (
-    BatteryDiffraxSolvePlan,
     BatteryExperimentPlan,
+    BatteryODESolvePlan,
     BatteryOutputPlan,
 )
 from phydrax.applications.battery._properties import ConstantPropertyLaw
@@ -108,7 +108,7 @@ def prepare_campaign(sample_times_s: Sequence[float], /) -> PreparedCampaign:
         adapter,
         protocol,
         BatteryOutputPlan(output_names),
-        BatteryDiffraxSolvePlan(
+        BatteryODESolvePlan(
             dt0=min(0.001, duration / 1000.0),
             relative_tolerance=1.0e-11,
             absolute_tolerance=1.0e-13,

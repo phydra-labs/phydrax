@@ -749,16 +749,23 @@ when they cannot faithfully expose internal iterations.
 ## Temporal backend state representation
 
 `DifferentialProblem` owns the public state dtype and shape independently of the
-temporal backend representation. Standard Diffrax solves use the default
-`DiffraxComplexStatePolicy("real_coordinates")`: real states remain native, while
-complex states lower to a real-coordinate backend representation with componentwise
-adaptive tolerance geometry and explicit `RealCoordinateEvidence`.
+temporal backend representation. Native Phydrax temporal solves (`backend:native`,
+`solve_differential`, `solve_differential_ensemble`, `solve_controlled_differential`,
+and `solve_delay`) integrate both real and complex states directly under the default
+`ComplexStatePolicy("native")`. Selecting `ComplexStatePolicy("real_coordinates")`
+(or supplying an explicit `AbstractRealCoordinateMap` via `state_coordinates`)
+lowers complex states to isometric real coordinates with componentwise adaptive
+tolerance geometry and explicit `RealCoordinateEvidence`; `ComplexStatePolicy("reject")`
+refuses complex states.
 
 Vector fields, stochastic coefficients, complex argument leaves, events, dense
-interpolation, and saved trajectories cross this boundary through one prepared
-adapter. Diffusion control axes remain trailing, so both real components contract
-against the same declared Wiener controls. Nontrivial state geometry and the separate
-delay/jump Diffrax backends are not assigned an inferred packing contract.
+interpolation, and saved trajectories cross the real-coordinate boundary through one
+prepared adapter. Diffusion control axes remain trailing, so both real components
+contract against the same declared Wiener controls. Nontrivial state geometry
+requires an explicit linear map rather than an inferred packing contract. Optional
+third-party Diffrax solvers (`pip install "phydrax[diffrax]"`, passed via
+`DiffraxMethod`) reuse the same `ComplexStatePolicy` and `state_coordinates`
+boundary.
 
 ## Batched jump paths and deterministic guards
 
@@ -783,14 +790,15 @@ not inherit a pathwise derivative claim from the continuous backend.
 `NeuralGalerkinProblem` lowers selected model leaves to one array-valued parameter
 ODE. Each vector-field call rebuilds the enforced named fields, evaluates the
 physical rate on fixed integration realizations, and solves a weighted tangent
-projection with the ordinary linear runtime. Diffrax remains the sole temporal
-backend. Saved-node audits report the tangent status and physical projection defect
-without presenting hidden-stage work as measured evidence.
+projection with the ordinary linear runtime. Native `solve_differential` remains the
+sole temporal backend. Saved-node audits report the tangent status and physical
+projection defect without presenting internal stage work as measured evidence.
 
 `trace_characteristics` converts backward physical time to increasing pseudo-time
-and reuses `DifferentialProblem` plus `solve_diffrax`. The optional
+and reuses `DifferentialProblem` plus `solve_differential`. The optional
 `solve_characteristic_projection` layer is deliberately macro-step orchestration:
-Diffrax computes feet, while `FunctionalSolver` fits fixed pulled-back targets.
+`solve_differential` computes feet, while `FunctionalSolver` fits fixed pulled-back
+targets.
 
 ## Execution, distribution, and production lifecycle
 

@@ -1,4 +1,7 @@
-import diffrax as dfx
+#
+# Copyright © 2026 PHYDRA, Inc. All rights reserved.
+#
+
 import jax.numpy as jnp
 import jax.random as jr
 
@@ -71,11 +74,11 @@ def test_delay_solver_interpolates_causal_history_and_resolved_states() -> None:
         t0=0.0,
         t1=0.8,
     )
-    solution = phx.solver.solve_diffrax_delay(
+    solution = phx.solver.solve_delay(
         problem,
         save_times=times,
-        solver=dfx.Euler(),
-        stepsize_controller=dfx.ConstantStepSize(),
+        solver=phx.solver.Euler(),
+        stepsize_controller=phx.solver.ConstantStepSize(),
         dt0=0.01,
         max_steps=96,
     )
@@ -84,7 +87,7 @@ def test_delay_solver_interpolates_causal_history_and_resolved_states() -> None:
     assert solution.states.shape == (81, 1)
     assert jnp.all(solution.successful)
     assert jnp.max(jnp.abs(solution.states[:, 0] - exact)) < 2.1e-3
-    assert solution.solver_id == "solver:diffrax-delay:Euler:retarded"
+    assert solution.solver_id == "solver:native:Euler"
     assert solution.resolved_method == "Euler:causal-retarded-method-of-steps"
     assert solution.stats["num_rejected_steps"] == 0
 
@@ -119,11 +122,11 @@ def test_multi_delay_sde_uses_one_global_wiener_increment() -> None:
         tolerance=1e-5,
         noise_id=problem.noise_id,
     )
-    solution = phx.solver.solve_diffrax_delay(
+    solution = phx.solver.solve_delay(
         problem,
         save_times=times,
         realization=realization,
-        solver=dfx.Euler(),
+        solver=phx.solver.Euler(),
         dt0=0.1,
         max_steps=8,
     )

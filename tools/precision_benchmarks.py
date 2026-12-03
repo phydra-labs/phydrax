@@ -256,7 +256,7 @@ def _predictive_case(draws: int, width: int, repeats: int, /) -> dict[str, Any]:
         value, seconds = _timed(summarize, repeats)
         results[name] = {
             "seconds": seconds,
-            "storage_bytes": int(
+            "storage_bytes": (
                 predictive.samples.data.size * predictive.samples.data.dtype.itemsize
             ),
             "maximum_mean_error": float(
@@ -376,7 +376,7 @@ def _temporal_case(steps: int, repeats: int, /) -> dict[str, Any]:
         )
         solver = phx.solver.SSPRK33(precision=precision)
         solve = eqx.filter_jit(
-            lambda problem=problem, solver=solver: phx.solver.solve_diffrax(
+            lambda problem=problem, solver=solver: phx.solver.solve_differential(
                 problem,
                 save_times=save_times,
                 solver=solver,
@@ -802,8 +802,8 @@ def _tensor_network_case(sites: int, repeats: int, /) -> dict[str, Any]:
         _, truncation = execute()
         results[name] = {
             "seconds": seconds,
-            "state_bytes": int(
-                sum(tensor.size * tensor.dtype.itemsize for tensor in state.tensors)
+            "state_bytes": sum(
+                tensor.size * tensor.dtype.itemsize for tensor in state.tensors
             ),
             "dense_norm_error": float(
                 jnp.abs(jnp.linalg.norm(value.astype(jnp.complex128)) - 1.0)

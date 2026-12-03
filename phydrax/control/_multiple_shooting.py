@@ -6,9 +6,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from math import isfinite, prod
-from typing import Any, NamedTuple
+from typing import Any, final, NamedTuple
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -35,7 +34,9 @@ from ..optim import (
     StructuredMinimizationResult,
 )
 from ..solver._differential import DifferentialProblem
-from ..solver._diffrax_backend import solve_diffrax
+from ..solver._differential_solve import solve_differential
+from ..solver._temporal_adjoint import FrozenScheduleReplayAdjoint
+from ..solver._temporal_status import is_temporal_okay
 from ..typing import checked
 from ._constraints import evaluate_sampled_feasibility
 from ._cost import evaluate_sampled_cost
@@ -59,6 +60,7 @@ MULTIPLE_SHOOTING_ROLLOUT_FAILED = 5
 MULTIPLE_SHOOTING_NONFINITE = 6
 
 
+@final
 class MultipleShootingDecisionLayout(StrictModule):
     """Immutable retraction-local layout for one shooting decision vector."""
 
@@ -190,6 +192,7 @@ class MultipleShootingDecisionLayout(StrictModule):
         return states, controls
 
 
+@final
 class MultipleShootingLinearization(StrictModule):
     """Exact residuals and local derivatives defining one dense SQP subproblem.
 
@@ -257,6 +260,7 @@ class MultipleShootingLinearization(StrictModule):
         self.hessian_regularization = float(hessian_regularization)
 
 
+@final
 class MultipleShootingHistory(StrictModule):
     """One deterministic record per dense QP attempted by multiple shooting."""
 
@@ -320,6 +324,7 @@ class MultipleShootingHistory(StrictModule):
         return self.objective.shape[0]
 
 
+@final
 class MultipleShootingResult(StrictModule):
     """Multiple-shooting nodes, exact defects, rollout audit, and solver status."""
 
@@ -409,6 +414,7 @@ class MultipleShootingResult(StrictModule):
         return self.control_nodes
 
 
+@final
 class _NonlinearValues(StrictModule):
     objective: Array
     boundary_defect: Array
@@ -496,6 +502,7 @@ def _evaluate_held_control(
     controls = []
     validity = [jnp.ones(problem.case_shape, dtype=jnp.bool_)]
     backend_statuses = []
+    backend_id = "backend:native"
     method_id = ""
     current = problem.initial_state
     for segment in range(problem.time_grid.num_steps):
@@ -527,6 +534,7 @@ def _evaluate_held_control(
             jnp.take(trajectory.valid, 1, axis=time_axis) & trajectory.successful
         )
         backend_statuses.append(trajectory.backend_status)
+        backend_id = trajectory.backend_id
         method_id = trajectory.method_id
 
     state_values = jnp.stack(states, axis=time_axis)
@@ -552,7 +560,7 @@ def _evaluate_held_control(
         problem_id=problem.problem_id,
         dynamics_id=problem.dynamics.dynamics_id,
         control_id=parameterization.parameterization_id,
-        backend_id="backend:diffrax",
+        backend_id=backend_id,
         method_id=method_id,
         discretization_id=problem.time_grid.time_id,
         approximation_id=parameterization.approximation_id,
@@ -621,7 +629,7 @@ def _segment_state(
         t1=time1,
         args=problem.args,
     )
-    solution = solve_diffrax(
+    solution = solve_differential(
         differential,
         save_times=jnp.stack((time0, time1)),
         dense=False,
@@ -675,7 +683,7 @@ def _segment_state_and_validity(
         t1=time1,
         args=problem.args,
     )
-    solution = solve_diffrax(
+    solution = solve_differential(
         differential,
         save_times=jnp.stack((time0, time1)),
         dense=False,
@@ -684,7 +692,7 @@ def _segment_state_and_validity(
     next_state = solution.states[-1]
     valid = (
         jnp.all(jnp.asarray(solution.valid, dtype=jnp.bool_))
-        & jnp.asarray(solution.backend_result == dfx.RESULTS.successful, dtype=jnp.bool_)
+        & is_temporal_okay(solution.backend_result)
         & jnp.all(jnp.isfinite(next_state))
     )
     return next_state, valid
@@ -1161,6 +1169,44 @@ def _history(
     )
 
 
+def _extract_seed_inputs(
+    problem: ControlProblem,
+    initial_states: ArrayLike | ControlTrajectory | None,
+    initial_controls: ArrayLike | None,
+    initial_trajectory: ControlTrajectory | None,
+    /,
+) -> tuple[ArrayLike | None, ArrayLike | None]:
+    trajectory = initial_trajectory
+    states_input: ArrayLike | None
+    controls_input = initial_controls
+    if isinstance(initial_states, ControlTrajectory):
+        if trajectory is not None or controls_input is not None:
+            raise ValueError(
+                "A positional ControlTrajectory seed cannot be combined with other seeds."
+            )
+        trajectory = initial_states
+        states_input = None
+    else:
+        states_input = initial_states
+    if trajectory is None:
+        return states_input, controls_input
+    if states_input is not None or controls_input is not None:
+        raise ValueError(
+            "initial_trajectory cannot be combined with initial state/control nodes."
+        )
+    if not isinstance(trajectory, ControlTrajectory):
+        raise TypeError("initial_trajectory must be a ControlTrajectory.")
+    if trajectory.problem_id != problem.problem_id:
+        raise ValueError("initial_trajectory problem_id does not match problem.")
+    if trajectory.discretization_id != problem.time_grid.time_id:
+        raise ValueError("initial_trajectory discretization_id does not match problem.")
+    if trajectory.dynamics_id != problem.dynamics.dynamics_id:
+        raise ValueError("initial_trajectory dynamics_id does not match problem.")
+    if trajectory.case_shape:
+        raise ValueError("A multiple-shooting seed trajectory cannot be batched.")
+    return trajectory.states, trajectory.controls
+
+
 def _seed_nodes(
     problem: ControlProblem,
     initial_states: ArrayLike | ControlTrajectory | None,
@@ -1170,36 +1216,9 @@ def _seed_nodes(
     *,
     solver_options: dict[str, Any],
 ) -> tuple[Array, Array]:
-    trajectory = initial_trajectory
-    states_input = initial_states
-    controls_input = initial_controls
-    if isinstance(states_input, ControlTrajectory):
-        if trajectory is not None or controls_input is not None:
-            raise ValueError(
-                "A positional ControlTrajectory seed cannot be combined with other seeds."
-            )
-        trajectory = states_input
-        states_input = None
-    if trajectory is not None:
-        if states_input is not None or controls_input is not None:
-            raise ValueError(
-                "initial_trajectory cannot be combined with initial state/control nodes."
-            )
-        if not isinstance(trajectory, ControlTrajectory):
-            raise TypeError("initial_trajectory must be a ControlTrajectory.")
-        if trajectory.problem_id != problem.problem_id:
-            raise ValueError("initial_trajectory problem_id does not match problem.")
-        if trajectory.discretization_id != problem.time_grid.time_id:
-            raise ValueError(
-                "initial_trajectory discretization_id does not match problem."
-            )
-        if trajectory.dynamics_id != problem.dynamics.dynamics_id:
-            raise ValueError("initial_trajectory dynamics_id does not match problem.")
-        if trajectory.case_shape:
-            raise ValueError("A multiple-shooting seed trajectory cannot be batched.")
-        states_input = trajectory.states
-        controls_input = trajectory.controls
-
+    states_input, controls_input = _extract_seed_inputs(
+        problem, initial_states, initial_controls, initial_trajectory
+    )
     num_steps = problem.time_grid.num_steps
     if controls_input is None:
         controls = jnp.zeros(
@@ -1214,7 +1233,7 @@ def _seed_nodes(
             f"initial_controls must have shape {expected_controls}; got {controls.shape}."
         )
     if not jnp.issubdtype(controls.dtype, jnp.inexact):
-        controls = controls.astype("float64")
+        controls = controls.astype(jnp.float64)
 
     if states_input is None:
         parameterization = PiecewiseConstantControlParameterization(
@@ -1236,7 +1255,7 @@ def _seed_nodes(
             f"initial_states must have shape {expected_states}; got {states.shape}."
         )
     if not jnp.issubdtype(states.dtype, jnp.inexact):
-        states = states.astype("float64")
+        states = states.astype(jnp.float64)
     return states, controls
 
 
@@ -1747,6 +1766,7 @@ def solve_multiple_shooting(
     )
 
 
+@final
 class StructuredMultipleShootingCompilation(StrictModule):
     """Multiple-shooting layout paired with one structured NLP compilation."""
 
@@ -1756,6 +1776,7 @@ class StructuredMultipleShootingCompilation(StrictModule):
     solver_options: dict[str, Any] = eqx.field(static=True)
 
 
+@final
 class StructuredMultipleShootingResult(StrictModule):
     """Structured optimizer output plus original multiple-shooting residuals."""
 
@@ -1805,6 +1826,12 @@ def compile_structured_multiple_shooting(
     )
     initial = layout.pack(anchors, initial_controls)
     options = {} if solver_options is None else dict(solver_options)
+    if (
+        exact_hessian
+        and isinstance(problem.dynamics, DifferentialControlDynamics)
+        and options.get("adjoint") is None
+    ):
+        options["adjoint"] = FrozenScheduleReplayAdjoint()
     equality_size = (layout.num_steps + 1) * layout.state_size
     inequality_size = layout.num_steps * len(problem.path_constraints) + len(
         problem.terminal_constraints

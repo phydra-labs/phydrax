@@ -5,8 +5,8 @@
 
 from typing import Any
 
-import diffrax as dfx
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -353,14 +353,14 @@ def test_evolve_skips_backend_after_first_failed_segment() -> None:
     assert int(result.transition_evidence.first_failure_status) == 77
 
 
-def test_diffrax_evolution_contracts() -> None:
+def test_continuous_evolution_contracts() -> None:
     layout = phx.dynamics.StateLayout((1,))
     system = phx.dynamics.ContinuousSystem(
         lambda time, state, args: -args * state,
         state_layout=layout,
         system_id="exponential-decay",
     )
-    evolution = phx.solver.DiffraxEvolution(system)
+    evolution = phx.solver.ContinuousEvolution(system)
     grid = phx.dynamics.TimeGrid(jnp.linspace(0.0, 1.0, 6), time_id="decay-save-times")
 
     trajectory = eqx.filter_jit(phx.dynamics.evolve)(
@@ -392,20 +392,18 @@ def test_diffrax_evolution_contracts() -> None:
     )
     assert bool(tangent.valid)
 
-    assert isinstance(evolution.reverse_adjoint, dfx.RecursiveCheckpointAdjoint)
-    assert isinstance(evolution.forward_adjoint, dfx.ForwardMode)
-    assert isinstance(evolution.composite_adjoint, dfx.DirectAdjoint)
-    assert evolution.reverse_differentiation.orientations == ("reverse",)
-    assert evolution.reverse_differentiation.checkpointing == "online-binomial"
-    assert evolution.forward_differentiation.orientations == ("forward",)
-    assert evolution.forward_differentiation.checkpointing == "none"
-    assert evolution.composite_differentiation.orientations == (
-        "forward",
-        "reverse",
-    )
-    assert (
-        evolution.forward_differentiation.decision_semantics == "frozen-adaptive-schedule"
-    )
+    assert evolution.backend_id == "backend:native"
+    assert isinstance(evolution.adjoint, phx.solver.FrozenScheduleReplayAdjoint)
+    assert evolution.differentiation.orientations == ("forward", "reverse")
+    assert evolution.differentiation.checkpointing == "chunked-replay"
+    assert evolution.differentiation.decision_semantics == "frozen-adaptive-schedule"
+
+    unbounded = phx.solver.ContinuousEvolution(system, max_steps=None)
+    assert isinstance(unbounded.adjoint, phx.solver.OnlineBinomialAdjoint)
+    assert unbounded.adjoint.checkpoints is not None
+    assert unbounded.differentiation.checkpointing == "online-binomial"
+    assert unbounded.differentiation.verified
+
     state_action = phx.dynamics.EvolutionJacobianAction(
         evolution,
         jnp.asarray([2.0]),
@@ -413,12 +411,22 @@ def test_diffrax_evolution_contracts() -> None:
         1.0,
         args=jnp.asarray(0.7),
     )
+    v = jnp.asarray([1.3])
+    w = jnp.asarray([-0.9])
     np.testing.assert_allclose(
         state_action.transpose_mv(jnp.asarray([1.0])),
         jnp.asarray([jnp.exp(-0.7)]),
         rtol=2.0e-6,
         atol=2.0e-7,
     )
+    # Exact algebraic transpose identity from single-solve prepare_linearization.
+    np.testing.assert_allclose(
+        jnp.vdot(state_action.mv(v), w),
+        jnp.vdot(v, state_action.transpose_mv(w)),
+        rtol=1.0e-13,
+        atol=1.0e-14,
+    )
+
     argument_action = phx.dynamics.EvolutionArgumentJacobianAction(
         evolution,
         jnp.asarray([2.0]),
@@ -439,40 +447,165 @@ def test_diffrax_evolution_contracts() -> None:
         rtol=2.0e-6,
         atol=2.0e-7,
     )
-    system = phx.dynamics.ContinuousSystem(
+    arg_v = jnp.asarray(0.8)
+    np.testing.assert_allclose(
+        jnp.vdot(argument_action.mv(arg_v), w),
+        jnp.vdot(arg_v, argument_action.transpose_mv(w)),
+        rtol=1.0e-13,
+        atol=1.0e-14,
+    )
+
+    misoriented = phx.dynamics.ContinuousSystem(
         lambda time, state, args: -state,
         state_layout=phx.dynamics.StateLayout((1,)),
         system_id="misoriented-differentiation-flow",
     )
+    forward_only = phx.solver.ContinuousEvolution(
+        misoriented,
+        adjoint=phx.solver.ForwardModeAdjoint(),
+    )
+    with pytest.raises(ValueError, match="state_linearization"):
+        forward_only.state_linearization(jnp.asarray([1.0]), 0.0, 1.0)
+    reverse_only = phx.solver.ContinuousEvolution(
+        misoriented,
+        adjoint=phx.solver.BacksolveAdjoint(),
+    )
+    with pytest.raises(ValueError, match="tangent_action"):
+        reverse_only.tangent_action(jnp.asarray([1.0]), jnp.asarray([1.0]), 0.0, 1.0)
+    with pytest.raises(ValueError, match="bounded max_steps"):
+        phx.solver.ContinuousEvolution(
+            misoriented,
+            adjoint=phx.solver.FrozenScheduleReplayAdjoint(),
+            max_steps=None,
+        )
 
-    with pytest.raises(ValueError, match="reverse_adjoint"):
-        phx.solver.DiffraxEvolution(
-            system,
-            reverse_adjoint=dfx.ForwardMode(),
-        )
-    with pytest.raises(ValueError, match="forward_adjoint"):
-        phx.solver.DiffraxEvolution(
-            system,
-            forward_adjoint=dfx.RecursiveCheckpointAdjoint(),
-        )
-    layout = phx.dynamics.StateLayout((1,))
-    system = phx.dynamics.ContinuousSystem(
+    step_limited_system = phx.dynamics.ContinuousSystem(
         lambda time, state, args: state,
-        state_layout=layout,
+        state_layout=phx.dynamics.StateLayout((1,)),
         system_id="step-limited-flow",
     )
-    evolution = phx.solver.DiffraxEvolution(
-        system,
-        solver=dfx.Euler(),
-        stepsize_controller=dfx.ConstantStepSize(),
+    step_limited = phx.solver.ContinuousEvolution(
+        step_limited_system,
+        solver=phx.solver.Euler(),
+        stepsize_controller=phx.solver.ConstantStepSize(),
         dt0=0.01,
         max_steps=1,
     )
 
-    result = evolution.advance(jnp.asarray([1.0]), 0.0, 1.0)
+    result = step_limited.advance(jnp.asarray([1.0]), 0.0, 1.0)
 
     assert not bool(result.valid)
     assert int(result.status) == phx.dynamics.EVOLUTION_BACKEND_FAILED
+
+    # Endpoint-time differentiation flows accurately through unit-interval rescaling.
+    nonautonomous = phx.dynamics.ContinuousSystem(
+        lambda time, state, args: jnp.asarray([time]),
+        state_layout=phx.dynamics.StateLayout((1,)),
+        system_id="nonautonomous-time-derivative",
+    )
+    timed_evolution = phx.solver.ContinuousEvolution(
+        nonautonomous, rtol=1.0e-9, atol=1.0e-11
+    )
+    t0_val = jnp.asarray(0.3)
+    t1_val = jnp.asarray(1.4)
+    grad_t0, grad_t1 = jax.grad(
+        lambda start, end: timed_evolution.advance(
+            jnp.asarray([0.5]), start, end
+        ).final_state[0],
+        argnums=(0, 1),
+    )(t0_val, t1_val)
+    np.testing.assert_allclose(grad_t0, -t0_val, rtol=1.0e-7, atol=1.0e-8)
+    np.testing.assert_allclose(grad_t1, t1_val, rtol=1.0e-7, atol=1.0e-8)
+
+    # Integer endpoints and backward integration with negative dt0 preserve exact integration.
+    integer_step = timed_evolution.advance(jnp.asarray([0.5]), 0, 2)
+    assert bool(integer_step.valid)
+    np.testing.assert_allclose(
+        integer_step.final_state, jnp.asarray([2.5]), rtol=1.0e-7, atol=1.0e-8
+    )
+    backward_evolution = phx.solver.ContinuousEvolution(
+        nonautonomous,
+        solver=phx.solver.Tsit5(),
+        stepsize_controller=phx.solver.ConstantStepSize(),
+        dt0=-0.1,
+    )
+    backward_step = backward_evolution.advance(jnp.asarray([2.5]), 2.0, 0.0)
+    assert bool(backward_step.valid)
+    np.testing.assert_allclose(
+        backward_step.final_state, jnp.asarray([0.5]), rtol=1.0e-7, atol=1.0e-8
+    )
+
+
+def test_continuous_evolution_physical_clock_supports_backward_integration() -> None:
+    nonautonomous = phx.dynamics.ContinuousSystem(
+        lambda time, state, args: jnp.asarray([time]),
+        state_layout=phx.dynamics.StateLayout((1,)),
+        system_id="physical-clock-backward-nonautonomous",
+    )
+    pid_evolution = phx.solver.ContinuousEvolution(
+        nonautonomous,
+        solver=phx.solver.Tsit5(),
+        stepsize_controller=phx.solver.PIDController(
+            rtol=1.0e-9, atol=1.0e-11, dtmin=1.0e-4
+        ),
+    )
+    pid_step = eqx.filter_jit(pid_evolution.advance)(jnp.asarray([1.5]), 1.0, 0.0)
+    assert bool(pid_step.valid)
+    np.testing.assert_allclose(
+        pid_step.final_state, jnp.asarray([1.0]), rtol=1.0e-8, atol=1.0e-9
+    )
+
+    step_to_evolution = phx.solver.ContinuousEvolution(
+        nonautonomous,
+        solver=phx.solver.Tsit5(),
+        stepsize_controller=phx.solver.StepTo(jnp.asarray([0.0, 0.2, 0.7, 1.0])),
+    )
+    step_to_back = eqx.filter_jit(step_to_evolution.advance)(jnp.asarray([1.5]), 1.0, 0.0)
+    assert bool(step_to_back.valid)
+    np.testing.assert_allclose(
+        step_to_back.final_state, jnp.asarray([1.0]), rtol=1.0e-8, atol=1.0e-9
+    )
+
+    scheduled_evolution = phx.solver.ContinuousEvolution(
+        nonautonomous,
+        solver=phx.solver.Tsit5(),
+        stepsize_controller=phx.solver.ConstantStepSize(
+            step_ts=jnp.asarray([0.3, 0.8]),
+            jump_ts=jnp.asarray([0.5]),
+        ),
+        dt0=0.4,
+    )
+    scheduled_back = scheduled_evolution.advance(jnp.asarray([1.5]), 1.0, 0.0)
+    assert bool(scheduled_back.valid)
+    np.testing.assert_allclose(
+        scheduled_back.final_state, jnp.asarray([1.0]), rtol=1.0e-8, atol=1.0e-9
+    )
+
+    decay = phx.dynamics.ContinuousSystem(
+        lambda time, state, args: -args * state,
+        state_layout=phx.dynamics.StateLayout((1,)),
+        system_id="physical-clock-backward-decay",
+    )
+    decay_evolution = phx.solver.ContinuousEvolution(
+        decay,
+        stepsize_controller=phx.solver.PIDController(
+            rtol=1.0e-9, atol=1.0e-11, dtmin=1.0e-4
+        ),
+    )
+    back_decay = decay_evolution.advance(
+        jnp.asarray([jnp.exp(-0.7)]), 1.0, 0.0, jnp.asarray(0.7)
+    )
+    assert bool(back_decay.valid)
+    np.testing.assert_allclose(
+        back_decay.final_state, jnp.asarray([1.0]), rtol=1.0e-7, atol=1.0e-8
+    )
+    tangent = decay_evolution.tangent_action(
+        jnp.asarray([1.0]), jnp.asarray([1.0]), 1.0, 0.0, jnp.asarray(0.7)
+    )
+    assert bool(tangent.valid)
+    np.testing.assert_allclose(
+        tangent.tangent, jnp.asarray([jnp.exp(0.7)]), rtol=1.0e-7, atol=1.0e-8
+    )
 
 
 def test_declared_discrete_step_rejects_mismatched_and_nonfinite_intervals() -> None:

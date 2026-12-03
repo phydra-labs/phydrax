@@ -29,7 +29,6 @@ from enum import IntFlag
 from math import isfinite
 from typing import ClassVar
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -40,7 +39,13 @@ from jax.typing import ArrayLike, DTypeLike
 from ...._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ...._strict import StrictModule
 from ...._trainable import NonTrainableState
-from ....solver import DifferentialProblem, solve_diffrax
+from ....solver import (
+    DifferentialProblem,
+    ImplicitStagePolicy,
+    Kvaerno5,
+    solve_differential,
+    TemporalStatus,
+)
 from ....typing import checked
 from ...electrophysiology._reaction import (
     _ExactFirstOrderGates,
@@ -1986,15 +1991,20 @@ class PreparedShortenIntegrator(StrictModule):
     """Prepared Kvaerno5 route; exact gates remain available on the model."""
 
     plan: ShortenIntegrationPlan
-    solver: dfx.Kvaerno5
+    solver: Kvaerno5
     method_id: str = eqx.field(static=True)
     plan_id: str = eqx.field(static=True)
 
     @checked
     def __init__(self, plan: ShortenIntegrationPlan, /) -> None:
         self.plan = plan
-        self.solver = dfx.Kvaerno5()
-        self.method_id = "diffrax-kvaerno5-stiff-adaptive-source-complete"
+        self.solver = Kvaerno5(
+            ImplicitStagePolicy(
+                rtol=plan.relative_tolerance,
+                atol=plan.absolute_tolerance,
+            )
+        )
+        self.method_id = "native-kvaerno5-stiff-adaptive-source-complete"
         self.plan_id = plan.plan_id
 
     def initialize(self, *, dtype: DTypeLike | None = None) -> ShortenCellState:
@@ -2024,11 +2034,14 @@ class PreparedShortenIntegrator(StrictModule):
             t1=end,
             problem_id=f"shorten-cell-step:{self.plan_id}",
         )
-        solution = solve_diffrax(
+        solution = solve_differential(
             problem,
             save_times=jnp.reshape(end, (1,)),
             solver=self.solver,
-            dt0=self.plan.initial_step_ms,
+            dt0=jnp.minimum(
+                jnp.asarray(self.plan.initial_step_ms, dtype=state.values.dtype),
+                end - start,
+            ),
             rtol=self.plan.relative_tolerance,
             atol=self.plan.absolute_tolerance,
             max_steps=self.plan.maximum_steps,
@@ -2042,7 +2055,11 @@ class PreparedShortenIntegrator(StrictModule):
         finite = jnp.all(jnp.isfinite(proposed_values)) & jnp.all(
             jnp.isfinite(evaluation.state_rate_per_ms)
         )
-        solver_ok = jnp.asarray(solution.backend_successful) & jnp.all(solution.valid)
+        solver_ok = (
+            (solution.backend_result == jnp.int32(TemporalStatus.SUCCESS))
+            & jnp.asarray(solution.backend_successful)
+            & jnp.all(solution.valid)
+        )
         admissible = jnp.all(evaluation.valid)
         successful = valid_index & aligned & solver_ok & finite & admissible
         status = (

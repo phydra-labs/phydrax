@@ -6,9 +6,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from math import prod
-from typing import Any, get_origin, Literal, TypeAlias
+from typing import Any, final, Literal, TypeAlias
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -19,8 +18,21 @@ import phydrax.ein as ein
 from phydrax.typing import PyTree
 
 from .._strict import StrictModule
-from ..solver import AbstractGeometricSolver, DifferentialProblem, solve_diffrax
-from ..stochastic._solver_transition import DifferentialTransitionKernel
+from ..solver._differential import DifferentialProblem
+from ..solver._differential_solve import solve_differential
+from ..solver._geometric import AbstractGeometricSolver
+from ..solver._temporal_adjoint import FrozenScheduleReplayAdjoint
+from ..solver._temporal_controllers import ConstantStepSize
+from ..solver._temporal_solvers import (
+    AbstractAdaptiveTemporalSolver,
+    AbstractTemporalSolver,
+    Tsit5,
+)
+from ..solver._temporal_status import TemporalStatus
+from ..stochastic._solver_transition import (
+    _sided_step_context,
+    DifferentialTransitionKernel,
+)
 from ..stochastic._state_space import (
     GaussianObservationModel,
     GaussianStatePrior,
@@ -77,6 +89,7 @@ def continuous_discrete_gaussian_status_name(
     raise ValueError(f"Unknown continuous-discrete Gaussian status code {code}.")
 
 
+@final
 class ContinuousDiscreteGaussianFilterResult(StrictModule):
     """Gaussian continuous-discrete history with physical-axis provenance."""
 
@@ -138,6 +151,7 @@ class ContinuousDiscreteGaussianFilterResult(StrictModule):
         return jnp.all(self.valid | ~self.step_valid, axis=-1)
 
 
+@final
 class ContinuousDiscreteGaussianSmootherResult(StrictModule):
     """Fixed-interval Gaussian marginals from stored transition cross-moments."""
 
@@ -205,7 +219,7 @@ def _validate_configuration(
         if not _moment_solver_supports_ode(solver):
             raise ValueError(
                 "Continuous-discrete augmented moments require a deterministic "
-                f"ODE-compatible Diffrax solver; got {type(solver).__name__}."
+                f"ODE-compatible temporal solver; got {type(solver).__name__}."
             )
     method = parse(method, ContinuousDiscreteGaussianMethod, "method")
     regularization = float(covariance_regularization)
@@ -261,12 +275,14 @@ def _diffusion_covariance(
 def _resolved_moment_solver(transition: DifferentialTransitionKernel, /) -> Any:
     if transition.solver is not None:
         return transition.solver
-    return dfx.Tsit5()
+    return Tsit5()
 
 
 def _moment_solver_supports_ode(solver: Any, /) -> bool:
-    structure = get_origin(solver.term_structure) or solver.term_structure
-    return isinstance(structure, type) and issubclass(dfx.ODETerm, structure)
+    return (
+        isinstance(solver, AbstractTemporalSolver)
+        and "explicit-ode" in solver.capabilities.equation_forms
+    )
 
 
 def _resolved_moment_controller(transition: DifferentialTransitionKernel, /) -> Any:
@@ -274,8 +290,53 @@ def _resolved_moment_controller(transition: DifferentialTransitionKernel, /) -> 
         return transition.stepsize_controller
     solver = _resolved_moment_solver(transition)
     return (
-        None if isinstance(solver, dfx.AbstractAdaptiveSolver) else dfx.ConstantStepSize()
+        None if isinstance(solver, AbstractAdaptiveTemporalSolver) else ConstantStepSize()
     )
+
+
+@final
+class _AugmentedMomentDrift(StrictModule):
+    transition: DifferentialTransitionKernel
+    size: int = eqx.field(static=True)
+
+    def _evaluate(
+        self, time: Array, augmented: Array, args: StateSpaceStepContext
+    ) -> Array:
+        state_shape = self.transition.state_shape
+        size = self.size
+        state_flat = augmented[:size]
+        state = state_flat.reshape(state_shape)
+        covariance = augmented[size:].reshape((size, size))
+
+        def flat_drift(value: Array) -> Array:
+            return jnp.asarray(
+                self.transition.drift(time, value.reshape(state_shape), args)
+            ).reshape((size,))
+
+        drift = flat_drift(state_flat)
+        jacobian = jax.jacfwd(flat_drift)(state_flat)
+        covariance_rate = (
+            jacobian @ covariance
+            + covariance @ jnp.conj(jacobian.T)
+            + _diffusion_covariance(self.transition, time, state, args)
+        )
+        return jnp.concatenate((drift, covariance_rate.reshape((-1,))))
+
+    def __call__(
+        self, time: Array, augmented: Array, args: StateSpaceStepContext
+    ) -> Array:
+        return self._evaluate(time, augmented, args)
+
+    def evaluate_sided(
+        self,
+        time: Array,
+        augmented: Array,
+        args: StateSpaceStepContext,
+        /,
+        *,
+        right: Array,
+    ) -> Array:
+        return self._evaluate(time, augmented, _sided_step_context(args, right))
 
 
 def _solve_differential_flow(
@@ -292,27 +353,7 @@ def _solve_differential_flow(
     augmented_initial = jnp.concatenate(
         (flat_initial, jnp.zeros((size * size,), dtype=flat_initial.dtype))
     )
-
-    def augmented_drift(
-        time: Array, augmented: Array, args: StateSpaceStepContext
-    ) -> Array:
-        state_flat = augmented[:size]
-        state = state_flat.reshape(state_shape)
-        covariance = augmented[size:].reshape((size, size))
-
-        def flat_drift(value: Array) -> Array:
-            return jnp.asarray(
-                transition.drift(time, value.reshape(state_shape), args)
-            ).reshape((size,))
-
-        drift = flat_drift(state_flat)
-        jacobian = jax.jacfwd(flat_drift)(state_flat)
-        covariance_rate = (
-            jacobian @ covariance
-            + covariance @ jnp.conj(jacobian.T)
-            + _diffusion_covariance(transition, time, state, args)
-        )
-        return jnp.concatenate((drift, covariance_rate.reshape((-1,))))
+    augmented_drift = _AugmentedMomentDrift(transition, size)
 
     def solve_segment(
         augmented: Array, bounds: tuple[Array, Array]
@@ -325,13 +366,15 @@ def _solve_differential_flow(
             t1=right,
             args=context,
         )
-        solution = solve_diffrax(
+        solution = solve_differential(
             differential,
             save_times=jnp.asarray([right]),
             solver=_resolved_moment_solver(transition),
             stepsize_controller=_resolved_moment_controller(transition),
             adjoint=(
-                dfx.DirectAdjoint() if transition.adjoint is None else transition.adjoint
+                FrozenScheduleReplayAdjoint()
+                if transition.adjoint is None
+                else transition.adjoint
             ),
             dt0=transition.dt0,
             rtol=transition.rtol,
@@ -340,8 +383,8 @@ def _solve_differential_flow(
             throw=False,
         )
         solved = solution.states[-1]
-        backend_status = solution.backend_result._value.astype(jnp.int32)
-        solver_valid = solution.backend_result == dfx.RESULTS.successful
+        backend_status = jnp.asarray(solution.backend_result, dtype=jnp.int32)
+        solver_valid = backend_status == jnp.int32(TemporalStatus.SUCCESS)
         finite = solution.valid[-1] & jnp.all(jnp.isfinite(solved))
         return solved, solver_valid, finite, backend_status
 
@@ -369,9 +412,13 @@ def _solve_differential_flow(
 
         def apply(values: _SegmentCarry) -> _SegmentCarry:
             state, lower, previous_solver_valid, previous_finite, previous_status = values
-            safe_right = jnp.where(candidate > lower, candidate, lower + padding_step)
+            safe_state = jnp.where(jnp.isfinite(state), state, augmented_initial)
+            safe_lower = jnp.where(jnp.isfinite(lower), lower, start)
+            safe_right = jnp.where(
+                candidate > safe_lower, candidate, safe_lower + padding_step
+            )
             solved, segment_solver_valid, segment_finite, segment_status = solve_segment(
-                state, (lower, safe_right)
+                safe_state, (safe_lower, safe_right)
             )
             first_status = jnp.where(
                 (previous_status == 0) & (segment_status != 0),
@@ -914,8 +961,7 @@ def _solver_provenance(
         )
     solver = _resolved_moment_solver(transition)
     solver_name = type(solver).__name__
-    solver_id = f"solver:diffrax:{solver_name}"
-    return solver_id, solver_name, "differential-flow-moment-propagation"
+    return solver.solver_id, solver_name, "differential-flow-moment-propagation"
 
 
 def continuous_discrete_gaussian_filter(
@@ -932,7 +978,7 @@ def continuous_discrete_gaussian_filter(
 ) -> ContinuousDiscreteGaussianFilterResult:
     """Filter irregular discrete observations of affine or differential dynamics.
 
-    Differential transitions are propagated through the canonical Diffrax-backed
+    Differential transitions are propagated through the canonical differential
     transition configuration. Declared affine Gaussian transitions bypass the
     numerical flow and use their exact interval discretization.
     """
@@ -1283,13 +1329,13 @@ def continuous_discrete_gaussian_filter(
         backend_id=(
             "analytic-linear-gaussian"
             if isinstance(transition, LinearGaussianTransitionKernel)
-            else "diffrax"
+            else "backend:native"
         ),
         adjoint_method=(
             "not-applicable"
             if isinstance(transition, LinearGaussianTransitionKernel)
             else (
-                "DirectAdjoint"
+                "FrozenScheduleReplayAdjoint"
                 if transition.adjoint is None
                 else type(transition.adjoint).__name__
             )

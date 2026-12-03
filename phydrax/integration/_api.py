@@ -32,11 +32,6 @@ from ._bayesian_quadrature import (
     integrate_bayesian_quadrature,
     materialize_bayesian_quadrature,
 )
-from ._diffrax_collocation import (
-    DiffraxCollocationQuadraturePlan,
-    integrate_diffrax_collocation,
-    materialize_diffrax_collocation,
-)
 from ._estimates import IntegrationEstimate
 from ._external import (
     integrate_discrete_measure,
@@ -86,6 +81,11 @@ from ._targets import (
     MultilevelTarget,
     ProbabilityTarget,
     WeightedSampleTarget,
+)
+from ._temporal_collocation import (
+    integrate_temporal_collocation,
+    materialize_temporal_collocation,
+    TemporalCollocationQuadraturePlan,
 )
 from ._transformations import (
     MeasureTransformationRecord,
@@ -281,7 +281,7 @@ def _is_deterministic_plan(plan: Any, /) -> bool:
             FixedQuadraturePlan,
             AdaptiveQuadraturePlan,
             AdaptiveCubaturePlan,
-            DiffraxCollocationQuadraturePlan,
+            TemporalCollocationQuadraturePlan,
             AdaptiveTrianglePlan,
             CellQuadraturePlan,
             SparseGridPlan,
@@ -382,10 +382,10 @@ def materialize(
             raise TypeError(
                 "Fixed quadrature requires a component or probability target."
             )
-    elif isinstance(plan, DiffraxCollocationQuadraturePlan):
+    elif isinstance(plan, TemporalCollocationQuadraturePlan):
         if not isinstance(base, ComponentTarget):
-            raise TypeError("Diffrax collocation requires a component target.")
-        batch = materialize_diffrax_collocation(target, plan)
+            raise TypeError("Temporal collocation requires a component target.")
+        batch = materialize_temporal_collocation(target, plan)
     elif isinstance(plan, AdaptiveQuadraturePlan):
         if not isinstance(base, ComponentTarget):
             raise TypeError("Adaptive quadrature requires a component target.")
@@ -665,9 +665,9 @@ def reduce(
                 precision=realization.precision,
             )
         )
-    if isinstance(plan, DiffraxCollocationQuadraturePlan):
+    if isinstance(plan, TemporalCollocationQuadraturePlan):
         return finish(
-            integrate_diffrax_collocation(
+            integrate_temporal_collocation(
                 integrand,
                 target,
                 realization.batch,

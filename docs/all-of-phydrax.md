@@ -1052,12 +1052,13 @@ basis and moment state participates in exact resume. See
 [Neural tangent kernels](api/nn/neural_tangent.md), and
 [API → Optimization → SOAP](api/optim.md#stateful-orthogonal-adaptive-preconditioning-soap).
 
-`NeuralGalerkinProblem` evolves a selected model subspace as a Diffrax parameter
-ODE. Fixed physical integration realizations define the field metric; rectangular
-least squares or a damped empirical Gram solve supplies the tangent rate. The result
-retains ordinary Diffrax evidence plus independent saved-node projection audits and
-reconstructs valid parameter states as named fields. Backward characteristic maps
-reuse the same Diffrax substrate before optional macro-step field projection.
+`NeuralGalerkinProblem` evolves a selected model subspace as a native temporal
+parameter ODE (`solve_differential`). Fixed physical integration realizations
+define the field metric; rectangular least squares or a damped empirical Gram
+solve supplies the tangent rate. The result retains ordinary native temporal
+evidence plus independent saved-node projection audits and reconstructs valid
+parameter states as named fields. Backward characteristic maps reuse the same
+native temporal substrate before optional macro-step field projection.
 
 Exact native `Linear` paths can instead carry factorized low-rank updates over
 a shared dense base. The factor-only `ParameterSubspace` is the complete
@@ -1326,10 +1327,12 @@ exact skew and semidefinite geometry; solver-owned isothermal dynamics add the
 matching thermal diffusion without creating a second dynamics hierarchy.
 
 Evolution linearizations expose separate matrix-free state and argument
-pushforwards/pullbacks. Diffrax-backed evolution distinguishes its bidirectional
-composition route from forward-mode actions and checkpointed reverse actions,
-and temporal evidence records derivative form, orientation, checkpointing,
-adaptive decisions, events, and stochastic semantics.
+pushforwards/pullbacks. `ContinuousEvolution` distinguishes its bidirectional
+composition route from forward-mode actions (`ForwardModeAdjoint`), online
+binomial checkpointing (`OnlineBinomialAdjoint`), and frozen-schedule replay
+(`FrozenScheduleReplayAdjoint`), and temporal evidence records derivative form,
+orientation, checkpointing, adaptive decisions, events, and stochastic
+semantics.
 
 Identification includes mask-safe DMD/DMDc and EDMD; strong, discrete, integral,
 and weak SINDy; polynomial, Fourier, tensor-product, transformed, symmetry, and
@@ -1353,10 +1356,11 @@ See [Nonlinear-dynamics cookbook](cookbook/nonlinear_dynamics.md) and
 
 ### Controlled dynamics, estimation, and optimization
 
-Differentiable driving-path classes and `solve_diffrax_cde` cover controlled
-differential equations; `NeuralCDEVectorField` and `train_neural_cde` provide the
-corresponding learned vector-field workflow. Path interpolation is explicit, so
-causal, offline, piecewise-linear, and B-spline approximations are not conflated.
+Differentiable driving-path classes and `solve_controlled_differential` cover
+controlled differential equations; `NeuralCDEVectorField` and `train_neural_cde`
+provide the corresponding learned vector-field workflow. Path interpolation is
+explicit, so causal, offline, piecewise-linear, and B-spline approximations are
+not conflated.
 `solve_probabilistic_ode` returns calibrated Gaussian numerical uncertainty with
 declared factorization, update, status, validity, and method provenance; it is a
 probabilistic numerical ODE solver, not posterior uncertainty about an unknown
@@ -1729,9 +1733,10 @@ trajectory blocks are dependent views rather than fabricated independent
 paths. Kernel documentation covers `SHOKernel`, `CARMAKernel`, and
 `SignaturePDEKernel` regularity inheritance.
 
-Fixed-capacity per-collocation Diffrax quadrature participates in the canonical
+Fixed-capacity per-collocation temporal quadrature
+(`TemporalCollocationQuadraturePlan`) participates in the canonical
 `IntegrationPlan`/`materialize`/`reduce` lifecycle with solver identity and
-failure evidence.
+failure evidence (`IntegrationStatus.COLLOCATION_SOLVE_FAILED`).
 
 SNM-01–SNM-17 includes arbitrary-query wavelets and directional scattering,
 point O(d) CNO, multi-source frames and coefficient flows, checksummed
@@ -2012,25 +2017,42 @@ Below are the common SciML regimes expressed in Phydrax’s primitives.
 - **ODEs, SDEs, Lévy/rough/memory equations, interacting particles, and
   semidiscrete SPDEs**: either learn a trajectory by enforcing
   \(\dot u-f(u,t)=0\), or integrate an explicit finite-dimensional problem.
-  Brownian, Poisson, stable Lévy, and fractional Gaussian realizations own
+  Brownian (`VirtualBrownianTree` with exact space-time and space-time-time Lévy
+  areas), Poisson, stable Lévy, and fractional Gaussian realizations own
   replayable global randomness rather than acting as local seed wrappers.
-  Native solvers cover Itô/Stratonovich SDEs, finite-activity jump and hybrid
-  systems, truncated or Gaussian-closed stable Lévy equations, step-two rough
-  equations, stochastic Volterra and delay equations, and empirical
-  McKean--Vlasov particles with idiosyncratic and common noise. Spatial systems
-  combine a tensor or spectral discretization with finite-rank noise.
-  Semilinear splits support exact compatible modal convolution, exponential
-  Euler, and commutative exponential Milstein; general systems retain the
-  Diffrax backend. Stochastic collocation provides a separate deterministic
-  quadrature path for finite-dimensional random inputs.
+  Native solvers cover deterministic ODEs, Itô/Stratonovich SDEs (`Euler`,
+  `EulerHeun`, `ItoMilstein`, `StratonovichMilstein`, `SRA1`, `ShARK`,
+  `ReversibleHeun`), finite-activity jump and hybrid systems, truncated or
+  Gaussian-closed stable Lévy equations, step-two rough equations, stochastic
+  Volterra and delay equations (`solve_delay`, `solve_delay_segmented`), and
+  empirical McKean--Vlasov particles with idiosyncratic and common noise.
+  Spatial systems combine a tensor or spectral discretization with finite-rank
+  noise. Semilinear splits support exact compatible modal convolution,
+  exponential Euler, and commutative exponential Milstein; general systems use
+  the native differential backend (`solve_differential`,
+  `solve_differential_ensemble`, provenance `backend:native`), while optional
+  external Diffrax solver interop remains available via
+  `pip install phydrax[diffrax]` and `DiffraxMethod`. Stochastic collocation
+  provides a separate deterministic quadrature path for finite-dimensional random
+  inputs.
   See [API → Solver → Differential equations](api/solver/differential.md).
 - **Time integration and differential-algebraic equations**: preserve explicit,
   additive IMEX, implicit residual, second-order, partitioned, stochastic, and
-  geometric equation forms. Capability-checked methods include Diffrax ERK/ESDIRK/ARK,
-  native SSPRK, endpoint theta, BDF1--BDF5, matrix-free Rosenbrock-W,
-  generalized-alpha, partitioned RK, Gauss--Legendre IRK, and geometric/exponential
-  families. Native residual solves retain consistent initialization, implicit
-  derivatives, replay, continuation, local regularity, and complete attempt evidence.
+  geometric equation forms. Capability-checked native methods include ERK
+  (`Euler`, `Heun`, `ExplicitMidpoint`, `Ralston`, `Bosh3`, `Tsit5`, `Dopri5`,
+  `Dopri8`), ESDIRK (`ImplicitEuler`, `Kvaerno3`--`Kvaerno5`), ARK/IMEX
+  (`KenCarp3`--`KenCarp5`, `Sil3`), partitioned (`SemiImplicitEuler`,
+  `LeapfrogMidpoint`), SSPRK (`SSPRK33`, `SSPRK54`), endpoint theta,
+  BDF1--BDF5, matrix-free Rosenbrock-W, generalized-alpha, partitioned RK,
+  Gauss--Legendre IRK, and geometric/exponential families (`GeometricEuler`,
+  `StormerVerlet`, `RKMK`, `CommutatorFreeSolver`, `SRKMK`), paired with native
+  step-size controllers (`ConstantStepSize`, `StepTo`, `PIDController`,
+  `ClipStepSizeController`), continuous events (`DifferentialEvent`,
+  `DifferentialEventCondition`, `SteadyStateCondition`), and adjoint policies
+  (`OnlineBinomialAdjoint`, `FrozenScheduleReplayAdjoint`, `ForwardModeAdjoint`,
+  `BacksolveAdjoint`, `ImplicitAdjoint`). Native residual solves retain
+  consistent initialization, implicit derivatives, replay, continuation, local
+  regularity, and complete attempt evidence.
   See [API → Solver → Time integrators](api/solver/time_integrators.md) and
   [API → Solver → Differential-algebraic equations](api/solver/differential_algebraic.md).
 - **System identification and equation discovery**: normalize canonical
@@ -2055,10 +2077,11 @@ Below are the common SciML regimes expressed in Phydrax’s primitives.
   See [Nonlinear-dynamics cookbook](cookbook/nonlinear_dynamics.md) and
   [API → Dynamical systems, identification, and chaos](api/dynamics.md).
 - **Controlled differential equations and Neural CDEs**: select an explicit
-  differentiable driving path, integrate with `solve_diffrax_cde`, or train a
-  `NeuralCDEVectorField` with `train_neural_cde`. Offline cubic interpolation is
-  noncausal; causal backward-Hermite, piecewise-linear, fixed B-spline, and
-  callable paths declare distinct interpolation and derivative contracts.
+  differentiable driving path, integrate with `solve_controlled_differential`,
+  or train a `NeuralCDEVectorField` with `train_neural_cde`. Offline cubic
+  interpolation is noncausal; causal backward-Hermite, piecewise-linear, fixed
+  B-spline, and callable paths declare distinct interpolation and derivative
+  contracts.
   See [Controlled-dynamics cookbook](cookbook/controlled_dynamics.md) and
   [API → Solver → Differential equations](api/solver/differential.md).
 - **Probabilistic numerical ODEs**: use `solve_probabilistic_ode` when numerical
@@ -2193,7 +2216,7 @@ Below are the common SciML regimes expressed in Phydrax’s primitives.
 - **Continuous learned transport and flow matching**: sample independent or native
   balanced endpoint couplings, construct explicit endpoint interpolants, train a
   state-shaped conditional velocity with `FlowMatchingTerm`, and advance source-law
-  samples through `ContinuousTransport` and an existing `DiffraxEvolution`.
+  samples through `ContinuousTransport` and an existing `ContinuousEvolution`.
   `ContinuousFlowLaw` adds exact finite-dimensional Euclidean density evaluation;
   keyed Hutchinson log-density estimates remain separate uncertainty-bearing
   diagnostics. Fixed-query field objectives can retain masks, physical quadrature,

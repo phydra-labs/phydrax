@@ -39,13 +39,16 @@ from ..stochastic import (
 from ..terms import ResidualPenalty
 from ..typing import checked, parse, PRNGKey
 from ._differential import DifferentialProblem, DifferentialSolution
-from ._diffrax_backend import solve_diffrax
+from ._differential_solve import solve_differential
 from ._functional_solver import FunctionalSolver
 from ._hybrid_schedule import (
     execute_hybrid_schedule,
     PreparedHybridSchedule,
 )
+from ._temporal_adjoint import AbstractTemporalAdjoint
+from ._temporal_controllers import AbstractDifferentialStepController
 from ._temporal_precision import TemporalPrecisionPolicy
+from ._temporal_solvers import AbstractTemporalSolver
 
 
 CharacteristicVelocity: TypeAlias = Callable[[Array, Array, Any], ArrayLike]
@@ -193,7 +196,7 @@ class _BackwardCharacteristicDrift(StrictModule):
 
 
 class CharacteristicTraceResult(StrictModule):
-    """Backward characteristic feet and complete Diffrax evidence."""
+    """Backward characteristic feet and complete differential-solve evidence."""
 
     foot_points: Array
     solution: DifferentialSolution
@@ -223,9 +226,9 @@ def trace_characteristics(
     args: Any = None,
     wrap: CharacteristicWrap | None = None,
     boundary_policy: CharacteristicBoundaryPolicy | None = None,
-    solver: Any | None = None,
-    stepsize_controller: Any | None = None,
-    adjoint: Any | None = None,
+    solver: AbstractTemporalSolver | None = None,
+    stepsize_controller: AbstractDifferentialStepController | None = None,
+    adjoint: AbstractTemporalAdjoint | None = None,
     dt0: ArrayLike | None = None,
     rtol: float = 1e-7,
     atol: float = 1e-9,
@@ -234,7 +237,7 @@ def trace_characteristics(
     precision: TemporalPrecisionPolicy | None = None,
     problem_id: str | None = None,
 ) -> CharacteristicTraceResult:
-    """Trace terminal points backward using a forward pseudo-time Diffrax solve."""
+    """Trace terminal points backward using a forward pseudo-time native solve."""
     if not callable(velocity):
         raise TypeError("velocity must be callable.")
     if wrap is not None and not callable(wrap):
@@ -274,7 +277,7 @@ def trace_characteristics(
         args=None,
         problem_id=identifier,
     )
-    solution = solve_diffrax(
+    solution = solve_differential(
         differential,
         save_times=jnp.asarray([duration]),
         solver=solver,
@@ -574,16 +577,16 @@ def solve_characteristic_projection(
     keep_best: bool = True,
     log_every: int = 0,
     maximum_projection_loss: float = float("inf"),
-    characteristic_solver: Any | None = None,
-    characteristic_stepsize_controller: Any | None = None,
-    characteristic_adjoint: Any | None = None,
+    characteristic_solver: AbstractTemporalSolver | None = None,
+    characteristic_stepsize_controller: AbstractDifferentialStepController | None = None,
+    characteristic_adjoint: AbstractTemporalAdjoint | None = None,
     characteristic_dt0: ArrayLike | None = None,
     characteristic_rtol: float = 1e-7,
     characteristic_atol: float = 1e-9,
     characteristic_max_steps: int | None = 4096,
     characteristic_precision: TemporalPrecisionPolicy | None = None,
 ) -> CharacteristicProjectionResult:
-    """Advance one learned field by Diffrax characteristics and fixed projections."""
+    """Advance one learned field by native characteristics and fixed projections."""
     if not isinstance(solver, FunctionalSolver):
         raise TypeError("solver must be a FunctionalSolver.")
     if not isinstance(problem, CharacteristicProjectionProblem):

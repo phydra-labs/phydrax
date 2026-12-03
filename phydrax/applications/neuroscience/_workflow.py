@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, final
 
 import equinox as eqx
 import jax
@@ -27,14 +27,15 @@ from ...solver import (
     DifferentialSolution,
     FunctionalDelay,
     MemoryEquationSolution,
-    solve_diffrax,
-    solve_diffrax_delay,
-    solve_diffrax_delay_segmented,
+    solve_delay,
+    solve_delay_segmented,
+    solve_differential,
 )
 from ._bold import _balloon_valid, balloon_equilibrium, BalloonWindkessel, NeuralBOLDDrive
 from ._regional import _delayed_coupling, Hopf, RegionalConnectivity, WilsonCowan
 
 
+@final
 class _RegionalDynamics(StrictModule):
     connectivity: RegionalConnectivity
     model: WilsonCowan | Hopf
@@ -156,7 +157,9 @@ def _problem(
             "regional_coupling",
             _functional_coupling,
             (connectivity.minimum_delay_s, connectivity.maximum_delay_s),
-            discontinuity_lags=jnp.asarray(connectivity.propagation_lags_s),
+            discontinuity_lags=jnp.asarray(
+                connectivity.propagation_lags_s, dtype=jnp.float64
+            ),
         )
         return DelayDifferentialProblem(
             _delay_rhs,
@@ -169,7 +172,7 @@ def _problem(
         )
     return DifferentialProblem(
         _ordinary_rhs,
-        _regional_history(jnp.asarray(t0), context),
+        _regional_history(jnp.asarray(t0, dtype=jnp.float64), context),
         t0=t0,
         t1=t1,
         args=context,
@@ -268,6 +271,7 @@ def regional_bold_problem(
     )
 
 
+@final
 class RegionalSolution(StrictModule):
     """Native solver evidence plus time-major labeled sampled neural/BOLD data."""
 
@@ -300,8 +304,8 @@ def solve_regional(
     positive delays, ``segmented=True`` enables bounded native history and
     ``continuation=previous.continuation``. Supply the same original problem
     when resuming; a restarted neural initial state is not a delay continuation.
-    Ordinary all-zero-delay problems use ``solve_diffrax`` and reject segmented
-    options, rather than introducing a fictitious lag.
+    Ordinary all-zero-delay problems use ``solve_differential`` and reject
+    segmented options, rather than introducing a fictitious lag.
     """
     if not isinstance(
         problem, (DifferentialProblem, DelayDifferentialProblem)
@@ -313,14 +317,14 @@ def solve_regional(
         raise TypeError("segmented must be a bool.")
     native: DifferentialSolution | MemoryEquationSolution
     if isinstance(problem, DelayDifferentialProblem):
-        solve_delay = solve_diffrax_delay_segmented if segmented else solve_diffrax_delay
-        native = solve_delay(problem, save_times=save_times, **solver_options)
+        delay_solver = solve_delay_segmented if segmented else solve_delay
+        native = delay_solver(problem, save_times=save_times, **solver_options)
     else:
         if segmented:
             raise ValueError(
                 "All-zero-delay regional dynamics use the native ordinary solver, not segmented delay execution."
             )
-        native = solve_diffrax(problem, save_times=save_times, **solver_options)
+        native = solve_differential(problem, save_times=save_times, **solver_options)
     context = problem.args
     support = SeriesSupport(
         native.times,

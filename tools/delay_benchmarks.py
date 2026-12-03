@@ -10,7 +10,6 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-import diffrax as dfx
 import jax
 import jax.numpy as jnp
 
@@ -25,8 +24,8 @@ from benchmarks._runtime import (
 
 def _constant_delay_problem(
     drift: Any, history: Any, delays: Any, /, **kwargs: Any
-) -> Any:
-    delay_values = jnp.asarray(delays).reshape((-1,))
+) -> phx.solver.DelayDifferentialProblem:
+    delay_values = jnp.asarray(delays, dtype=jnp.float64).reshape((-1,))
     delay_terms = tuple(
         phx.solver.ConstantDelay(f"delay_{index}", delay_values[index])
         for index in range(delay_values.size)
@@ -57,13 +56,15 @@ def _measure(
         warmup=0,
         repeats=repeats,
     )
+    mean_seconds = distribution.mean_seconds
+    if mean_seconds is None:
+        raise RuntimeError("Duration distribution returned no samples.")
     return output, {
         "execution_mode": "jit",
         "compile_ms": 1_000.0
         * (compilation.lowering_seconds + compilation.compilation_seconds),
         "first_execution_ms": 1_000.0 * first_execution_seconds,
-        # ty: ignore[invalid-argument-type]
-        "steady_ms": 1_000.0 * float(distribution.mean_seconds),
+        "steady_ms": 1_000.0 * mean_seconds,
     }
 
 
@@ -80,12 +81,14 @@ def _measure_eager(
         warmup=0,
         repeats=repeats,
     )
+    mean_seconds = distribution.mean_seconds
+    if mean_seconds is None:
+        raise RuntimeError("Duration distribution returned no samples.")
     return output, {
         "execution_mode": "eager-host-orchestrated",
         "compile_ms": None,
         "first_execution_ms": 1_000.0 * first_execution_seconds,
-        # ty: ignore[invalid-argument-type]
-        "steady_ms": 1_000.0 * float(distribution.mean_seconds),
+        "steady_ms": 1_000.0 * mean_seconds,
     }
 
 
@@ -122,10 +125,10 @@ def run_benchmarks(
     if family_steps < 10:
         raise ValueError("family_steps must be at least ten.")
 
-    base = jnp.linspace(0.5, 1.5, state_dim)
-    delays = jnp.asarray([0.2, 0.37, 0.5])
-    weights = jnp.asarray([0.2, 0.3, 0.5])
-    smooth_rate = jnp.asarray(0.4)
+    base = jnp.linspace(0.5, 1.5, state_dim, dtype=jnp.float64)
+    delays = jnp.asarray([0.2, 0.37, 0.5], dtype=jnp.float64)
+    weights = jnp.asarray([0.2, 0.3, 0.5], dtype=jnp.float64)
+    smooth_rate = jnp.asarray(0.4, dtype=jnp.float64)
     ordinary_smooth, delay_smooth, fixed_delay_smooth, smooth_expected = (
         _prepare_smooth_delay_cases(base, delays, weights, smooth_rate, fixed_steps)
     )
@@ -194,25 +197,27 @@ def _prepare_smooth_delay_cases(
     smooth_t1 = 2.0
     smooth_expected = jnp.exp(smooth_rate * smooth_t1) * base
 
-    def ordinary_smooth(rate: Any) -> Any:
-        solution = dfx.diffeqsolve(
-            dfx.ODETerm(lambda time, state, args: args * state),
-            dfx.Tsit5(),
+    def ordinary_smooth(rate: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+        problem = phx.solver.DifferentialProblem(
+            lambda time, state, args: args * state,
+            base,
             t0=0.0,
             t1=smooth_t1,
-            dt0=None,
-            y0=base,
             args=rate,
-            saveat=dfx.SaveAt(t1=True),
-            stepsize_controller=dfx.PIDController(rtol=1e-6, atol=1e-8),
+        )
+        solution = phx.solver.solve_differential(
+            problem,
+            save_times=jnp.asarray([smooth_t1], dtype=jnp.float64),
+            solver=phx.solver.Tsit5(),
+            stepsize_controller=phx.solver.PIDController(rtol=1e-6, atol=1e-8),
         )
         return (
-            solution.ys[0],
+            jnp.asarray(solution.states)[0],
             solution.stats["num_accepted_steps"],
             solution.stats["num_rejected_steps"],
         )
 
-    def delay_smooth(rate: Any) -> Any:
+    def delay_smooth(rate: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
         problem = _constant_delay_problem(
             lambda time, state, delayed, args: jnp.tensordot(
                 args * weights * jnp.exp(args * delays),
@@ -225,9 +230,9 @@ def _prepare_smooth_delay_cases(
             t1=smooth_t1,
             args=rate,
         )
-        solution = phx.solver.solve_diffrax_delay(
+        solution = phx.solver.solve_delay(
             problem,
-            save_times=jnp.asarray([smooth_t1]),
+            save_times=jnp.asarray([smooth_t1], dtype=jnp.float64),
             max_steps=4096,
         )
         return (
@@ -236,7 +241,7 @@ def _prepare_smooth_delay_cases(
             solution.stats["num_rejected_steps"],
         )
 
-    def fixed_delay_smooth(rate: Any) -> Any:
+    def fixed_delay_smooth(rate: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
         problem = _constant_delay_problem(
             lambda time, state, delayed, args: jnp.tensordot(
                 args * weights * jnp.exp(args * delays),
@@ -249,11 +254,11 @@ def _prepare_smooth_delay_cases(
             t1=smooth_t1,
             args=rate,
         )
-        solution = phx.solver.solve_diffrax_delay(
+        solution = phx.solver.solve_delay(
             problem,
-            save_times=jnp.asarray([smooth_t1]),
-            solver=dfx.Euler(),
-            stepsize_controller=dfx.ConstantStepSize(),
+            save_times=jnp.asarray([smooth_t1], dtype=jnp.float64),
+            solver=phx.solver.Euler(),
+            stepsize_controller=phx.solver.ConstantStepSize(),
             dt0=smooth_t1 / fixed_steps,
             max_steps=fixed_steps + 16,
         )
@@ -273,21 +278,21 @@ def _prepare_stiff_delay_cases(
     stiff_t1 = 0.5
     stiff_expected = jnp.exp(-stiff_t1) * base
 
-    def implicit_stiff(scale: Any) -> Any:
+    def implicit_stiff(scale: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
         problem = _constant_delay_problem(
             lambda time, state, delayed, args: (
                 -1000.0 * state + 999.0 * jnp.exp(-stiff_delay) * delayed[0]
             ),
             lambda time, args: jnp.exp(-time) * base * args,
-            jnp.asarray([stiff_delay]),
+            jnp.asarray([stiff_delay], dtype=jnp.float64),
             t0=0.0,
             t1=stiff_t1,
             args=scale,
         )
-        solution = phx.solver.solve_diffrax_delay(
+        solution = phx.solver.solve_delay(
             problem,
-            save_times=jnp.asarray([stiff_t1]),
-            solver=dfx.Kvaerno5(),
+            save_times=jnp.asarray([stiff_t1], dtype=jnp.float64),
+            solver=phx.solver.Kvaerno5(),
             max_steps=4096,
         )
         return (
@@ -296,22 +301,22 @@ def _prepare_stiff_delay_cases(
             solution.stats["num_rejected_steps"],
         )
 
-    def fixed_stiff(scale: Any) -> Any:
+    def fixed_stiff(scale: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
         problem = _constant_delay_problem(
             lambda time, state, delayed, args: (
                 -1000.0 * state + 999.0 * jnp.exp(-stiff_delay) * delayed[0]
             ),
             lambda time, args: jnp.exp(-time) * base * args,
-            jnp.asarray([stiff_delay]),
+            jnp.asarray([stiff_delay], dtype=jnp.float64),
             t0=0.0,
             t1=stiff_t1,
             args=scale,
         )
-        solution = phx.solver.solve_diffrax_delay(
+        solution = phx.solver.solve_delay(
             problem,
-            save_times=jnp.asarray([stiff_t1]),
-            solver=dfx.Euler(),
-            stepsize_controller=dfx.ConstantStepSize(),
+            save_times=jnp.asarray([stiff_t1], dtype=jnp.float64),
+            solver=phx.solver.Euler(),
+            stepsize_controller=phx.solver.ConstantStepSize(),
             dt0=stiff_t1 / fixed_steps,
             max_steps=fixed_steps + 16,
         )
@@ -330,12 +335,12 @@ def _prepare_functional_and_neutral_cases(
     family_steps: int,
 ) -> tuple[float, jax.Array, jax.Array, _DelayOperation, _DelayOperation]:
     family_t1 = 1.0
-    family_times = jnp.linspace(0.0, family_t1, family_steps + 1)
+    family_times = jnp.linspace(0.0, family_t1, family_steps + 1, dtype=jnp.float64)
     family_expected = jnp.exp(smooth_rate * family_t1) * base
-    family_lags = jnp.asarray([0.1, 0.2, 0.3])
-    family_weights = jnp.asarray([0.2, 0.3, 0.5])
+    family_lags = jnp.asarray([0.1, 0.2, 0.3], dtype=jnp.float64)
+    family_weights = jnp.asarray([0.2, 0.3, 0.5], dtype=jnp.float64)
 
-    def functional_delay(rate: Any) -> Any:
+    def functional_delay(rate: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
         functional = phx.solver.FunctionalDelay(
             "window",
             lambda time, state, history, args: (
@@ -357,11 +362,11 @@ def _prepare_functional_and_neutral_cases(
             t1=family_t1,
             args=rate,
         )
-        solution = phx.solver.solve_diffrax_delay(
+        solution = phx.solver.solve_delay(
             problem,
-            save_times=jnp.asarray([family_t1]),
-            solver=dfx.Euler(),
-            stepsize_controller=dfx.ConstantStepSize(),
+            save_times=jnp.asarray([family_t1], dtype=jnp.float64),
+            solver=phx.solver.Euler(),
+            stepsize_controller=phx.solver.ConstantStepSize(),
             dt0=family_t1 / family_steps,
             max_steps=family_steps + 16,
         )
@@ -374,7 +379,7 @@ def _prepare_functional_and_neutral_cases(
     neutral_delay = 0.2
     neutral_weight = 0.2
 
-    def transformed_neutral(rate: Any) -> Any:
+    def transformed_neutral(rate: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
         coefficient = rate * (1.0 - neutral_weight * jnp.exp(-rate * neutral_delay))
         problem = phx.solver.NeutralDelayProblem(
             lambda time, memory, args: neutral_weight * memory["past"],
@@ -385,11 +390,11 @@ def _prepare_functional_and_neutral_cases(
             t1=family_t1,
             args=rate,
         )
-        solution = phx.solver.solve_diffrax_delay(
+        solution = phx.solver.solve_delay(
             problem,
-            save_times=jnp.asarray([family_t1]),
-            solver=dfx.Euler(),
-            stepsize_controller=dfx.ConstantStepSize(),
+            save_times=jnp.asarray([family_t1], dtype=jnp.float64),
+            solver=phx.solver.Euler(),
+            stepsize_controller=phx.solver.ConstantStepSize(),
             dt0=family_t1 / family_steps,
             max_steps=family_steps + 16,
         )
@@ -415,7 +420,7 @@ def _prepare_driven_delay_cases(
         family_times[:, None],
     )
 
-    def rough_delay_davie(rate: Any) -> Any:
+    def rough_delay_davie(rate: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
         problem = phx.solver.RoughDelayDifferentialProblem(
             lambda time, state, memory, args: (
                 args * jnp.exp(args * rough_delay) * memory["past"]
@@ -433,15 +438,15 @@ def _prepare_driven_delay_cases(
         )
         return (
             solution.states[-1],
-            jnp.asarray(solution.control.num_steps),
-            jnp.asarray(0),
+            jnp.asarray(solution.control.num_steps, dtype=jnp.int32),
+            jnp.asarray(0, dtype=jnp.int32),
         )
 
     jump_events = phx.stochastic.JumpEventBatch(
-        jnp.asarray([0.25, 0.75]),
+        jnp.asarray([0.25, 0.75], dtype=jnp.float64),
         jnp.zeros((2,), dtype=jnp.int32),
-        jnp.ones((2, 1)),
-        jnp.ones((2,), dtype="bool"),
+        jnp.ones((2, 1), dtype=jnp.float64),
+        jnp.ones((2,), dtype=jnp.bool_),
         jnp.asarray(0, dtype=jnp.int32),
         mark_shape=(1,),
     )
@@ -460,12 +465,12 @@ def _prepare_driven_delay_cases(
         mark_shape=(1,),
     )
 
-    def prescribed_jump_delay(_rate: Any) -> Any:
+    def prescribed_jump_delay(_rate: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
         solution = phx.solver.solve_jump_delay(
             jump_problem,
             jump_events,
-            save_times=jnp.asarray([family_t1]),
-            solver=dfx.Euler(),
+            save_times=jnp.asarray([family_t1], dtype=jnp.float64),
+            solver=phx.solver.Euler(),
             dt0=family_t1 / family_steps,
             max_steps=family_steps + 16,
         )
@@ -483,7 +488,7 @@ def _prepare_volterra_and_caputo_cases(
     family_times: jax.Array,
     family_t1: float,
 ) -> tuple[_DelayOperation, _DelayOperation]:
-    def convolution_volterra(rate: Any) -> Any:
+    def convolution_volterra(rate: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
         problem = phx.solver.ConvolutionVolterraProblem(
             lambda time, state, args: args * state,
             base,
@@ -501,7 +506,7 @@ def _prepare_volterra_and_caputo_cases(
             solution.stats["num_rejected_steps"],
         )
 
-    def caputo_order_one(rate: Any) -> Any:
+    def caputo_order_one(rate: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
         problem = phx.solver.CaputoFractionalProblem(
             lambda time, state, args: args * state,
             base,
@@ -537,36 +542,36 @@ def _measure_canonical_delay_cases(
     records = {}
     observed, timings = _measure(ordinary_smooth, smooth_rate, repeats=repeats)
     records["ordinary_tsit5_smooth"] = _record(
-        "diffrax.Tsit5",
+        "solve_differential(Tsit5)",
         observed,
         smooth_expected,
         timings,
     )
     observed, timings = _measure(delay_smooth, smooth_rate, repeats=repeats)
     records["retarded_tsit5_smooth"] = _record(
-        "solve_diffrax_delay(Tsit5)",
+        "solve_delay(Tsit5)",
         observed,
         smooth_expected,
         timings,
     )
     observed, timings = _measure(fixed_delay_smooth, smooth_rate, repeats=repeats)
     records["fixed_euler_smooth"] = _record(
-        "solve_diffrax_delay(Euler)",
+        "solve_delay(Euler)",
         observed,
         smooth_expected,
         timings,
     )
-    scale = jnp.asarray(1.0)
+    scale = jnp.asarray(1.0, dtype=jnp.float64)
     observed, timings = _measure(implicit_stiff, scale, repeats=repeats)
     records["retarded_kvaerno5_stiff"] = _record(
-        "solve_diffrax_delay(Kvaerno5)",
+        "solve_delay(Kvaerno5)",
         observed,
         stiff_expected,
         timings,
     )
     observed, timings = _measure(fixed_stiff, scale, repeats=repeats)
     records["fixed_euler_stiff"] = _record(
-        "solve_diffrax_delay(Euler)",
+        "solve_delay(Euler)",
         observed,
         stiff_expected,
         timings,
@@ -589,14 +594,14 @@ def _measure_delay_family_cases(
     family_records = {}
     observed, timings = _measure(functional_delay, smooth_rate, repeats=repeats)
     family_records["functional_delay_euler"] = _record(
-        "solve_diffrax_delay(FunctionalDelay, Euler)",
+        "solve_delay(FunctionalDelay, Euler)",
         observed,
         family_expected,
         timings,
     )
     observed, timings = _measure(transformed_neutral, smooth_rate, repeats=repeats)
     family_records["transformed_neutral_euler"] = _record(
-        "solve_diffrax_delay(NeutralDelayProblem, Euler)",
+        "solve_delay(NeutralDelayProblem, Euler)",
         observed,
         family_expected,
         timings,
@@ -612,7 +617,7 @@ def _measure_delay_family_cases(
         family_expected,
         timings,
     )
-    observed, timings = _measure_eager(
+    observed, timings = _measure(
         prescribed_jump_delay,
         smooth_rate,
         repeats=repeats,
@@ -646,7 +651,7 @@ def _measure_history_storage(
     weights: jax.Array,
     smooth_rate: jax.Array,
 ) -> dict[str, Any]:
-    def rolling_memory(horizon: Any) -> Any:
+    def rolling_memory(horizon: float) -> dict[str, Any]:
         problem = _constant_delay_problem(
             lambda time, state, delayed, args: jnp.tensordot(
                 args * weights * jnp.exp(args * delays),
@@ -664,11 +669,11 @@ def _measure_history_storage(
             0.01,
         )
         started = time.perf_counter()
-        solution = phx.solver.solve_diffrax_delay(
+        solution = phx.solver.solve_delay(
             problem,
-            save_times=jnp.asarray([horizon]),
-            solver=dfx.Euler(),
-            stepsize_controller=dfx.ConstantStepSize(),
+            save_times=jnp.asarray([horizon], dtype=jnp.float64),
+            solver=phx.solver.Euler(),
+            stepsize_controller=phx.solver.ConstantStepSize(),
             dt0=0.01,
             history_mode="rolling",
             history_capacity=capacity,
@@ -690,7 +695,7 @@ def _measure_history_storage(
             "active_history_bytes": int(solution.stats["active_history_bytes"]),
         }
 
-    def segmented_memory(horizon: Any) -> Any:
+    def segmented_memory(horizon: float) -> dict[str, Any]:
         problem = _constant_delay_problem(
             lambda time, state, delayed, args: jnp.tensordot(
                 args * weights * jnp.exp(args * delays),
@@ -704,11 +709,11 @@ def _measure_history_storage(
             args=smooth_rate,
         )
         started = time.perf_counter()
-        solution = phx.solver.solve_diffrax_delay_segmented(
+        solution = phx.solver.solve_delay_segmented(
             problem,
-            save_times=jnp.asarray([horizon]),
-            solver=dfx.Euler(),
-            stepsize_controller=dfx.ConstantStepSize(),
+            save_times=jnp.asarray([horizon], dtype=jnp.float64),
+            solver=phx.solver.Euler(),
+            stepsize_controller=phx.solver.ConstantStepSize(),
             dt0=0.01,
             max_steps_per_segment=64,
             throw=True,
@@ -716,6 +721,9 @@ def _measure_history_storage(
         synchronize(solution.states)
         wall_ms = 1e3 * (time.perf_counter() - started)
         expected = jnp.exp(smooth_rate * horizon) * base
+        continuation = solution.continuation
+        if continuation is None:
+            raise RuntimeError("Segmented delay solve did not return a continuation.")
         return {
             "horizon": horizon,
             "wall_ms": wall_ms,
@@ -725,7 +733,7 @@ def _measure_history_storage(
             "num_segments": int(solution.stats["num_segments"]),
             "num_accepted_steps": int(solution.stats["num_accepted_steps"]),
             "history_capacity": int(solution.stats["history_capacity"]),
-            "active_history_entries": solution.continuation.active_history.size,
+            "active_history_entries": int(continuation.active_history.size),
             "active_history_bytes": int(solution.stats["active_history_bytes"]),
         }
 
@@ -734,8 +742,8 @@ def _measure_history_storage(
     short_rolling_memory = rolling_memory(2.0)
     long_rolling_memory = rolling_memory(8.0)
     return {
-        "method": "solve_diffrax_delay_segmented(Euler)",
-        "execution_mode": "host-segmented",
+        "method": "solve_delay_segmented(Euler)",
+        "execution_mode": "device-segmented",
         "short": short_memory,
         "long": long_memory,
         "capacity_independent_of_horizon": (
@@ -745,7 +753,7 @@ def _measure_history_storage(
             short_memory["active_history_bytes"] == long_memory["active_history_bytes"]
         ),
         "whole_solve_rolling": {
-            "method": "solve_diffrax_delay(Euler, history_mode='rolling')",
+            "method": "solve_delay(Euler, history_mode='rolling')",
             "execution_mode": "jit-whole-solve",
             "short": short_rolling_memory,
             "long": long_rolling_memory,
@@ -763,7 +771,7 @@ def _measure_history_storage(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Benchmark fixed/adaptive Diffrax delay solves and bounded history."
+        description="Benchmark fixed/adaptive native delay solves and bounded history."
     )
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--state-dim", type=int, default=32)

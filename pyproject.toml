@@ -75,7 +75,6 @@ license-files = [
 
 dependencies = [
   "cryptography>=51.0.0,<52",
-  "diffrax>=0.7.2,<0.8",
   "equinox>=0.13.8,<0.14",
   "h5py>=3.16.0,<4",
   "jax>=0.12.0,<0.12.1",
@@ -172,6 +171,9 @@ uq = [
 ]
 
 # Isolated toolchains and system-library bridges
+diffrax = [
+  "diffrax>=0.7.2,<0.8",
+]
 grib = [
   "cfgrib>=0.9.15.1,<0.10",
   "eccodes>=2.50.1,<3",
@@ -391,11 +393,13 @@ replace-imports-with-any = [
   "cvxpy.**",
   "dafoam.**",
   "design.**",
+  "diffrax.**",
   "e3nn.**",
   "gpt.**",
   # Imported only by the docs-build hook mkdocstrings_setup.py (docs extra).
   "griffe.**",
   "h5py.h5o",
+  "lineax.**",
   "mace.**",
   "marimo.**",
   # Imported only by the marimo examples (notebooks extra).
@@ -413,6 +417,7 @@ replace-imports-with-any = [
   "mujoco.**",
   "openmdao.**",
   "optax.**",
+  "optimistix.**",
   "parameter_targets.**",
   "petsc4py.**",
   "PIL.**",

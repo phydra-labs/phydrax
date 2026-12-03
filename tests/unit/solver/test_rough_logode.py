@@ -1,6 +1,5 @@
 from typing import Any
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -41,12 +40,14 @@ def test_recursive_lift_uses_davie_bracket_orientation_and_explicit_fields() -> 
 def test_rough_solver_ids_are_stable_and_resolve_numerical_configuration() -> None:
     default = phx.solver.LogODE()
     repeated = phx.solver.LogODE()
-    loose = phx.solver.LogODE(stepsize_controller=dfx.PIDController(rtol=1e-4, atol=1e-6))
+    loose = phx.solver.LogODE(
+        stepsize_controller=phx.solver.PIDController(rtol=1e-4, atol=1e-6)
+    )
     stepped = phx.solver.LogODE(dt0=0.05)
     limited = phx.solver.LogODE(max_steps=32)
     inner_euler = phx.solver.LogODE(
-        ode_solver=dfx.Euler(),
-        stepsize_controller=dfx.ConstantStepSize(),
+        ode_solver=phx.solver.Euler(),
+        stepsize_controller=phx.solver.ConstantStepSize(),
         dt0=0.1,
     )
     linear_default = phx.solver.LinearLogODE((jnp.eye(2),))
@@ -283,7 +284,7 @@ def test_general_and_linear_logode_agree_for_noncommuting_linear_system() -> Non
     assert int(general.statistics["num_accepted_steps"][0]) > 0
 
 
-def test_logode_exposes_failed_inner_diffrax_status() -> None:
+def test_logode_exposes_failed_inner_solver_status() -> None:
     control = phx.stochastic.LogSignatureControl.from_values(
         jnp.asarray([0.0, 1.0]),
         jnp.asarray([[0.0], [1.0]]),

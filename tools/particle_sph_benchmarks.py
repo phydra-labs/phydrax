@@ -146,7 +146,7 @@ def _relation_bytes(state: phx.discretization.ParticleNeighborhoodState) -> int:
 
 def _solve(compiled: Any, position: Any, final_time: Any) -> Any:
     velocity = jnp.zeros_like(position)
-    return phx.solver.solve_diffrax(
+    return phx.solver.solve_differential(
         compiled.as_differential_problem(
             position,
             velocity,

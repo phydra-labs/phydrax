@@ -18,7 +18,7 @@ def bubble_dynamics_candidate_profiles() -> tuple[CapabilityProfile, ...]:
                 "equations": "rayleigh-plesset,radiation,gas-radiation,keller-miksis,gilmore",
                 "gas": "polytropic,hard-core",
                 "interface": "clean",
-                "integration": "native-diffrax-events",
+                "integration": "native-hybrid-events",
             },
             (
                 "rayleigh-collapse",

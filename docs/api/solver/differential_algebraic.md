@@ -8,8 +8,8 @@ F(t, y, \dot y, a) = 0
 
 on a declared `TimeGrid`. The implementation is native Phydrax: consistency and every
 implicit stage use the prepared nonlinear and linear-solve lifecycles from
-`phydrax.nonlinear` and `phydrax.linalg`. It does not route through Optimistix or
-Diffrax.
+`phydrax.nonlinear` and `phydrax.linalg`, separate from the explicit/IMEX
+`solve_differential` path.
 
 This path covers regular index-one problems on either a declared fixed grid or an
 adaptive accepted-step grid. It does not infer a differentiation index, reduce a

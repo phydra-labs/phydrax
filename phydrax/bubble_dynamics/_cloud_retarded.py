@@ -7,13 +7,13 @@
 The instantaneous near field `Σ_j Q̇_j(t)/d_ij` is replaced by the retarded
 source `Σ_j Q̇_j(t − τ_ij)/d_ij` with `τ_ij = d_ij/c` and `Q̇ = R²R̈ + 2RṘ²`,
 so every bubble obeys `a_i R̈_i = f_i − Σ_{j≠i} Q̇_j(t − τ_ij)/d_ij`. Delayed
-accelerations make this a neutral delay equation. It is solved in the
-derivative-delay form of the native delay substrate (`DerivativeDelay` terms,
-one constant lag per unordered pair, `solve_diffrax_delay`).
-`NeutralDelayProblem`'s transformed-state form `d(y − N(y_t))/dt = F` needs a
-state-independent neutral coefficient, whereas here the coefficient `1/a_i`
-of the delayed accelerations depends on the current state, so the
-derivative-delay form is the exact representation.
+accelerations make this a neutral delay equation. It is solved through a single
+vectorized `FunctionalDelay` over the pair-lag window with native `solve_delay`
+so trace size stays O(1) in cloud size. `NeutralDelayProblem`'s transformed-state
+form `d(y − N(y_t))/dt = F` needs a state-independent neutral coefficient,
+whereas here the coefficient `1/a_i` of the delayed accelerations depends on the
+current state, so the direct retarded-derivative functional is the exact
+representation.
 
 The neutral part `R̈_i ≈ −Σ_j (R_j²/(a_i d_ij)) R̈_j(t − τ_ij)` is stable for every
 delay iff `ρ(W) < 1` with the symmetric `W = D^{-1/2} G D^{-1/2}`; the plan
@@ -26,21 +26,22 @@ propagated along the combinatorial set of pair-lag sums.
 
 from __future__ import annotations
 
-from typing import Protocol
+from typing import final, Protocol
 
-import diffrax as dfx
-import equinox as eqx
 import jax
 import jax.numpy as jnp
 from jax import Array
 
 from .._strict import StrictModule
 from ..solver import (
-    ConstantDelay,
     DelayDifferentialProblem,
+    DelayHistoryWindow,
     DelayValues,
-    DerivativeDelay,
-    solve_diffrax_delay,
+    FunctionalDelay,
+    is_temporal_event,
+    is_temporal_okay,
+    solve_delay,
+    TemporalStatus,
 )
 from ._cloud import BubbleCloudState, cloud_radius, PreparedBubbleCloud
 from ._cloud_integration import (
@@ -119,42 +120,39 @@ def _neighbor_field(
     return potential, gradient
 
 
-def _delay_terms(delays: Array, /) -> tuple[ConstantDelay | DerivativeDelay, ...]:
-    terms: list[ConstantDelay | DerivativeDelay] = []
-    for pair in range(delays.shape[0]):
-        terms.append(ConstantDelay(f"state-{pair}", delays[pair]))
-        terms.append(
-            DerivativeDelay(
-                f"rate-{pair}", ConstantDelay(f"rate-lag-{pair}", delays[pair])
-            )
-        )
-    return tuple(terms)
-
-
-class _RetardedDrift(StrictModule):
-    """Delay vector field of the retarded cloud in nondimensional form."""
+@final
+class _RetardedFunctional(StrictModule):
+    """Vectorized pair-lag history functional returning the nondimensional drift."""
 
     context: CloudContext
-    pair_count: int = eqx.field(static=True)
-
-    def __init__(self, context: CloudContext, pair_count: int, /) -> None:
-        self.context = context
-        self.pair_count = pair_count
+    delays: Array
 
     def __call__(
-        self, time: Array, flat: Array, memory: DelayValues, args: None, /
+        self,
+        time: Array,
+        flat: Array,
+        window: DelayHistoryWindow,
+        args: None,
+        /,
     ) -> Array:
         del args
         context = self.context
         prepared = context.prepared
-        values = jnp.stack([memory[f"state-{pair}"] for pair in range(self.pair_count)])
-        rates = jnp.stack([memory[f"rate-{pair}"] for pair in range(self.pair_count)])
+        values = window.values(self.delays)
+        rates = window.derivatives(self.delays)
         potential, gradient = _retarded_field(context, values, rates)
         state, _ = context.physical(flat)
         derivative = prepared.retarded_rates(
             state, time * prepared.time_scale, potential, gradient
         )
         return context.flatten(derivative)
+
+
+def _retarded_drift(
+    time: Array, flat: Array, memory: DelayValues, args: None, /
+) -> Array:
+    del time, flat, args
+    return memory["retarded-field"]
 
 
 def _retarded_field(
@@ -174,23 +172,30 @@ def integrate_retarded(context: CloudContext, flat: Array, /) -> CloudIntegratio
     plan = prepared.plan
     time_scale = prepared.time_scale
     delays = pair_delays(prepared) / time_scale
-    pair_count = delays.shape[0]
-    drift = _RetardedDrift(context, pair_count)
     save_times = plan.save_times / time_scale
+    delay_term = FunctionalDelay(
+        "retarded-field",
+        _RetardedFunctional(context, delays),
+        (jnp.min(delays), jnp.max(delays)),
+    )
     problem = DelayDifferentialProblem(
-        drift,
+        _retarded_drift,
         lambda time, args: flat,
-        _delay_terms(delays),
+        (delay_term,),
         t0=jnp.zeros(()),
         t1=save_times[-1],
         history_derivative=lambda time, args: jnp.zeros_like(flat),
         problem_id=f"{plan.plan_id}:retarded-cloud",
     )
     event, kinds = cloud_event(context)
-    solution = solve_diffrax_delay(
+    solution = solve_delay(
         problem,
         save_times=save_times,
-        solver=native_solver(plan.integrator),
+        solver=native_solver(
+            plan.integrator,
+            rtol=plan.relative_tolerance,
+            atol=plan.absolute_tolerance,
+        ),
         event=event,
         rtol=plan.relative_tolerance,
         atol=plan.absolute_tolerance,
@@ -200,13 +205,16 @@ def integrate_retarded(context: CloudContext, flat: Array, /) -> CloudIntegratio
         throw=False,
     )
     stats = solution.stats
-    exhausted = solution.backend_result == dfx.RESULTS.max_steps_reached
-    event_terminated = solution.backend_result == dfx.RESULTS.event_occurred
-    solver_ok = (solution.backend_result == dfx.RESULTS.successful) | event_terminated
+    backend_status = jnp.asarray(solution.backend_result, dtype=jnp.int32)
+    exhausted = backend_status == jnp.int32(TemporalStatus.MAX_STEPS_REACHED)
+    history_exhausted = (
+        backend_status == jnp.int32(TemporalStatus.HISTORY_OVERFLOW)
+    ) | jnp.asarray(stats["history_capacity_exhausted"], dtype=jnp.bool_)
+    event_terminated = is_temporal_event(backend_status)
+    solver_ok = is_temporal_okay(backend_status)
     status, kind = terminal_status(
         solver_ok, exhausted, event_terminated, solution.event_mask, kinds
     )
-    history_exhausted = jnp.asarray(stats["history_capacity_exhausted"], dtype=jnp.bool_)
     status = jnp.where(
         history_exhausted, int(BubbleDynamicsStatus.HISTORY_CAPACITY), status
     ).astype(jnp.int32)
@@ -217,8 +225,10 @@ def integrate_retarded(context: CloudContext, flat: Array, /) -> CloudIntegratio
     covered = solution.valid & (save_times <= end_time)
     end_state = interpolation.evaluate(end_time)
     saved = jnp.where(covered[:, None], solution.states, end_state[None, :])
-    row_times = jnp.concatenate((save_times, end_time[None]))
-    potential, gradient = _row_fields(context, interpolation, flat, row_times, delays)
+    row_times = jnp.concatenate((jnp.minimum(save_times, end_time), end_time[None]))
+    potential, gradient = _row_fields(
+        context, interpolation, flat, row_times, delays, end_time
+    )
     maximum_radius = saved_maximum_radius(context, saved, covered, end_state)
     return CloudIntegration(
         end_time,
@@ -243,6 +253,7 @@ def _row_fields(
     flat: Array,
     row_times: Array,
     delays: Array,
+    end_time: Array,
     /,
 ) -> tuple[Array, Array]:
     """Retarded neighbour field at every saved row from the dense delay output.
@@ -253,7 +264,7 @@ def _row_fields(
     def row(time: Array) -> tuple[Array, Array]:
         query = time - delays
         before = query < 0.0
-        clipped = jnp.maximum(query, 0.0)
+        clipped = jnp.clip(query, 0.0, end_time)
         values = jnp.where(
             before[:, None], flat[None, :], interpolation.evaluate(clipped)
         )

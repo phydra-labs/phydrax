@@ -28,7 +28,7 @@ class IntegrationStatus(IntEnum):
     MAXIMUM_INDICES_REACHED = 17
     MAXIMUM_NODES_REACHED = 18
     MAXIMUM_ROUNDS_REACHED = 19
-    DIFFRAX_SOLVE_FAILED = 20
+    COLLOCATION_SOLVE_FAILED = 20
 
 
 _STATUS_MESSAGES = {
@@ -56,7 +56,7 @@ _STATUS_MESSAGES = {
     IntegrationStatus.MAXIMUM_INDICES_REACHED: "maximum sparse indices reached",
     IntegrationStatus.MAXIMUM_NODES_REACHED: "maximum sparse nodes reached",
     IntegrationStatus.MAXIMUM_ROUNDS_REACHED: "maximum adaptive rounds reached",
-    IntegrationStatus.DIFFRAX_SOLVE_FAILED: "Diffrax collocation solve failed",
+    IntegrationStatus.COLLOCATION_SOLVE_FAILED: "Temporal collocation solve failed",
 }
 
 

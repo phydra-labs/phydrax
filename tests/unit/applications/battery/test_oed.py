@@ -5,7 +5,6 @@
 
 from typing import Any
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -30,8 +29,8 @@ from phydrax.applications.battery._data import (
     preprocess_battery_time_series,
 )
 from phydrax.applications.battery._experiment import (
-    BatteryDiffraxSolvePlan,
     BatteryExperimentPlan,
+    BatteryODESolvePlan,
     BatteryOutputPlan,
 )
 from phydrax.applications.battery._observations import BatterySourceUnits
@@ -64,7 +63,7 @@ from phydrax.qualification import (
     ReleaseIndex,
     SupportTuple,
 )
-from phydrax.solver import DifferentialProblem
+from phydrax.solver import DifferentialProblem, FrozenScheduleReplayAdjoint, Tsit5
 from phydrax.uq import IdentityBijector, ParameterSpace
 
 
@@ -268,9 +267,9 @@ def _prepared_calibration(
                 "stoichiometry:positive",
             )
         ),
-        BatteryDiffraxSolvePlan(
-            solver=dfx.Tsit5(),
-            adjoint=dfx.DirectAdjoint(),
+        BatteryODESolvePlan(
+            solver=Tsit5(),
+            adjoint=FrozenScheduleReplayAdjoint(),
             dt0=0.1,
             relative_tolerance=1.0e-9,
             absolute_tolerance=1.0e-11,

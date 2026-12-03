@@ -7,11 +7,12 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Callable, Sequence
 from math import prod
-from typing import Any, Literal, TypeAlias
+from typing import Any, Literal, Protocol, runtime_checkable, TypeAlias
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import Array
 from jax.typing import ArrayLike, DTypeLike
 
@@ -257,24 +258,6 @@ def _problem_identifier(
     return f"differential-problem:{canonical_fingerprint(payload)}"
 
 
-_SINGLE_PRECISION_STATE = (jnp.dtype(jnp.float32), jnp.dtype(jnp.complex64))
-
-
-def _time_bound_dtype(initial_state: Any, /) -> DTypeLike:
-    """Real dtype of the time bounds: float32 for a single-precision state.
-
-    Diffrax promotes state against time, so a state whose every leaf is
-    float32/complex64 keeps float32 bounds rather than float64 device values;
-    every other state retains the float64 time contract.
-    """
-    leaves = jax.tree.leaves(initial_state)
-    single = bool(leaves) and all(
-        eqx.is_array_like(leaf) and jnp.result_type(leaf) in _SINGLE_PRECISION_STATE
-        for leaf in leaves
-    )
-    return jnp.float32 if single else jnp.float64
-
-
 def _solution_clock_dtype(times: Array, /) -> DTypeLike:
     """Real clock dtype of saved times: float32 times stay float32.
 
@@ -283,6 +266,160 @@ def _solution_clock_dtype(times: Array, /) -> DTypeLike:
     """
     single = canonical_dtype(times.dtype) == jnp.dtype(jnp.float32)
     return jnp.float32 if single else jnp.float64
+
+
+def _validate_problem_geometry(
+    state: Any,
+    state_is_array: bool,
+    state_geometry: AbstractStateGeometry | None,
+    /,
+) -> tuple[Any, tuple[int, ...] | None, tuple[int, ...] | None, tuple[int, ...] | None]:
+    if not state_is_array and state_geometry is not None:
+        raise ValueError(
+            "PyTree differential states require explicit real-coordinate maps rather than one array state_geometry."
+        )
+    point_shape = None if not state_is_array else tuple(state.shape)
+    if state_geometry is None:
+        return state, point_shape, point_shape, point_shape
+    if not isinstance(state_geometry, AbstractStateGeometry):
+        raise TypeError("state_geometry must be an AbstractStateGeometry or None.")
+    membership = jnp.asarray(state_geometry.contains(state), dtype=jnp.bool_)
+    if membership.shape != ():
+        raise ValueError("State geometry contains() must return a scalar boolean.")
+    checked_state = eqx.error_if(
+        state,
+        ~membership,
+        "DifferentialProblem initial_state is outside state_geometry.",
+    )
+    if not state_geometry.supports_exact_differential:
+        raise ValueError(
+            "DifferentialProblem state_geometry must provide exact retraction differentials."
+        )
+    tangent_zero = jnp.asarray(
+        state_geometry.project_tangent(checked_state, jnp.zeros_like(checked_state))
+    )
+    tangent_shape = tuple(tangent_zero.shape)
+    local_zero = jnp.asarray(
+        state_geometry.retraction_inverse_jvp(checked_state, checked_state, tangent_zero)
+    )
+    local_shape = tuple(local_zero.shape)
+    retracted_zero = jnp.asarray(state_geometry.retract(checked_state, local_zero))
+    if retracted_zero.shape != checked_state.shape:
+        raise ValueError(
+            "DifferentialProblem state_geometry retraction must return "
+            f"point shape {checked_state.shape}; got {retracted_zero.shape}."
+        )
+    reconstructed_zero = jnp.asarray(
+        state_geometry.retraction_jvp(
+            checked_state,
+            local_zero,
+            jnp.zeros_like(local_zero),
+        )
+    )
+    if reconstructed_zero.shape != tangent_shape:
+        raise ValueError(
+            "DifferentialProblem state_geometry differential must return "
+            f"physical tangent shape {tangent_shape}; "
+            f"got {reconstructed_zero.shape}."
+        )
+    return checked_state, point_shape, tangent_shape, local_shape
+
+
+def _validate_single_wiener_term(
+    term: WienerTerm,
+    start: Array,
+    state: Any,
+    args: Any,
+    point_shape: tuple[int, ...] | None,
+    tangent_shape: tuple[int, ...] | None,
+    state_is_complex: bool,
+    /,
+) -> None:
+    if term.representation == "diagonal" and (
+        tangent_shape != point_shape or term.noise_shape != point_shape
+    ):
+        raise ValueError(
+            "Diagonal Wiener terms require equal point, tangent, and noise shapes."
+        )
+    if tangent_shape is None:
+        raise RuntimeError("Prepared Wiener terms require an array tangent shape.")
+    if term.representation == "operator":
+        op = term.coefficient_operator(start, state, args, output_shape=tangent_shape)
+        if (
+            not state_is_complex
+            and isinstance(op.target, ArraySpace)
+            and jnp.issubdtype(op.target.dtype, jnp.complexfloating)
+        ):
+            raise TypeError(
+                f"WienerTerm {term.name!r} cannot return complex diffusion for a real-valued state."
+            )
+        return
+    coeff = term.coefficient_array(start, state, args, output_shape=tangent_shape)
+    if not state_is_complex and jnp.iscomplexobj(coeff):
+        raise TypeError(
+            f"WienerTerm {term.name!r} cannot return complex diffusion for a real-valued state."
+        )
+
+
+def _validate_problem_wiener_terms(
+    wiener_terms: Sequence[WienerTerm],
+    state_is_array: bool,
+    start: Array,
+    state: Any,
+    args: Any,
+    point_shape: tuple[int, ...] | None,
+    tangent_shape: tuple[int, ...] | None,
+    /,
+) -> tuple[
+    tuple[WienerTerm, ...],
+    frozendict[str, tuple[int, int]],
+    tuple[int, ...],
+    WienerNoiseLayout | None,
+]:
+    terms = tuple(wiener_terms)
+    if not terms:
+        return terms, frozendict(), (), None
+    if any(not isinstance(term, WienerTerm) for term in terms):
+        raise TypeError("wiener_terms must contain only WienerTerm objects.")
+    names = tuple(term.name for term in terms)
+    if len(set(names)) != len(names):
+        raise ValueError("WienerTerm names must be unique within a problem.")
+    if not state_is_array:
+        raise ValueError(
+            "PyTree DifferentialProblem stochastic terms require an explicit tree-valued noise layout."
+        )
+    offset = 0
+    slices: dict[str, tuple[int, int]] = {}
+    state_is_complex = any(
+        jnp.iscomplexobj(leaf)
+        for leaf in jax.tree_util.tree_leaves(state)
+        if isinstance(leaf, (jax.Array, np.ndarray))
+    )
+    for term in terms:
+        _validate_single_wiener_term(
+            term, start, state, args, point_shape, tangent_shape, state_is_complex
+        )
+        slices[term.name] = (offset, offset + term.noise_size)
+        offset += term.noise_size
+    noise_layout = WienerNoiseLayout(
+        tuple((term.name, term.noise_shape, term.basis_id) for term in terms)
+    )
+    return terms, frozendict(slices), (offset,), noise_layout
+
+
+def _problem_time_bounds(t0: ArrayLike, t1: ArrayLike, /) -> tuple[Array, Array]:
+    start_raw = jnp.asarray(t0)
+    end_raw = jnp.asarray(t1)
+    if jnp.iscomplexobj(start_raw) or jnp.iscomplexobj(end_raw):
+        raise TypeError("DifferentialProblem t0 and t1 must be real-valued.")
+    if start_raw.shape != () or end_raw.shape != ():
+        raise ValueError("DifferentialProblem t0 and t1 must be scalar.")
+    if not jnp.issubdtype(start_raw.dtype, jnp.floating):
+        start_raw = start_raw.astype(jnp.float64)
+    if not jnp.issubdtype(end_raw.dtype, jnp.floating):
+        end_raw = end_raw.astype(jnp.float64)
+    bound_dtype = np.result_type(start_raw.dtype, end_raw.dtype)
+    return start_raw.astype(bound_dtype), end_raw.astype(bound_dtype)
 
 
 class DifferentialProblem(StrictModule):
@@ -324,11 +461,7 @@ class DifferentialProblem(StrictModule):
     ) -> None:
         if not callable(drift):
             raise TypeError("DifferentialProblem drift must be callable.")
-        time_dtype = _time_bound_dtype(initial_state)
-        start = jnp.asarray(t0, dtype=time_dtype)
-        end = jnp.asarray(t1, dtype=time_dtype)
-        if start.shape != () or end.shape != ():
-            raise ValueError("DifferentialProblem t0 and t1 must be scalar.")
+        start, end = _problem_time_bounds(t0, t1)
         start = eqx.error_if(
             start,
             ~(jnp.isfinite(start) & jnp.isfinite(end)),
@@ -351,107 +484,17 @@ class DifferentialProblem(StrictModule):
         )
         if not state_is_array and not jax.tree.leaves(state):
             raise ValueError("DifferentialProblem PyTree state must contain leaves.")
-        if not state_is_array and state_geometry is not None:
-            raise ValueError(
-                "PyTree differential states require explicit real-coordinate maps rather than one array state_geometry."
-            )
-        if state_geometry is not None:
-            if not isinstance(state_geometry, AbstractStateGeometry):
-                raise TypeError(
-                    "state_geometry must be an AbstractStateGeometry or None."
-                )
-            membership = jnp.asarray(state_geometry.contains(state), dtype=jnp.bool_)
-            if membership.shape != ():
-                raise ValueError(
-                    "State geometry contains() must return a scalar boolean."
-                )
-            state = eqx.error_if(
-                state,
-                ~membership,
-                "DifferentialProblem initial_state is outside state_geometry.",
-            )
-        point_shape = None if not state_is_array else tuple(state.shape)
-        tangent_shape = point_shape
-        local_shape = point_shape
-        if state_geometry is not None:
-            if not state_geometry.supports_exact_differential:
-                raise ValueError(
-                    "DifferentialProblem state_geometry must provide exact retraction differentials."
-                )
-            tangent_zero = jnp.asarray(
-                state_geometry.project_tangent(state, jnp.zeros_like(state))
-            )
-            tangent_shape = tuple(tangent_zero.shape)
-            local_zero = jnp.asarray(
-                state_geometry.retraction_inverse_jvp(state, state, tangent_zero)
-            )
-            local_shape = tuple(local_zero.shape)
-            retracted_zero = jnp.asarray(state_geometry.retract(state, local_zero))
-            if retracted_zero.shape != state.shape:
-                raise ValueError(
-                    "DifferentialProblem state_geometry retraction must return "
-                    f"point shape {state.shape}; got {retracted_zero.shape}."
-                )
-            reconstructed_zero = jnp.asarray(
-                state_geometry.retraction_jvp(
-                    state,
-                    local_zero,
-                    jnp.zeros_like(local_zero),
-                )
-            )
-            if reconstructed_zero.shape != tangent_shape:
-                raise ValueError(
-                    "DifferentialProblem state_geometry differential must return "
-                    f"physical tangent shape {tangent_shape}; "
-                    f"got {reconstructed_zero.shape}."
-                )
-        terms = tuple(wiener_terms)
-        if any(not isinstance(term, WienerTerm) for term in terms):
-            raise TypeError("wiener_terms must contain only WienerTerm objects.")
-        names = tuple(term.name for term in terms)
-        if len(set(names)) != len(names):
-            raise ValueError("WienerTerm names must be unique within a problem.")
-        if not state_is_array and terms:
-            raise ValueError(
-                "PyTree DifferentialProblem stochastic terms require an explicit tree-valued noise layout."
-            )
-        for term in terms:
-            if term.representation == "diagonal" and (
-                tangent_shape != point_shape or term.noise_shape != point_shape
-            ):
-                raise ValueError(
-                    "Diagonal Wiener terms require equal point, tangent, and noise shapes."
-                )
-
-        offset = 0
-        slices: dict[str, tuple[int, int]] = {}
-        for term in terms:
-            if tangent_shape is None:
-                raise RuntimeError(
-                    "Prepared Wiener terms require an array tangent shape."
-                )
-            if term.representation == "operator":
-                term.coefficient_operator(
-                    start,
-                    state,
-                    args,
-                    output_shape=tangent_shape,
-                )
-            else:
-                term.coefficient_array(
-                    start,
-                    state,
-                    args,
-                    output_shape=tangent_shape,
-                )
-            slices[term.name] = (offset, offset + term.noise_size)
-            offset += term.noise_size
-        noise_layout = (
-            None
-            if not terms
-            else WienerNoiseLayout(
-                tuple((term.name, term.noise_shape, term.basis_id) for term in terms)
-            )
+        state, point_shape, tangent_shape, local_shape = _validate_problem_geometry(
+            state, state_is_array, state_geometry
+        )
+        terms, term_slices, noise_shape, noise_layout = _validate_problem_wiener_terms(
+            wiener_terms,
+            state_is_array,
+            start,
+            state,
+            args,
+            point_shape,
+            tangent_shape,
         )
 
         if discretization_bundle is not None and not isinstance(
@@ -470,8 +513,8 @@ class DifferentialProblem(StrictModule):
         self.t1 = end
         self.args = args
         self.wiener_terms = terms
-        self.wiener_term_slices = frozendict(slices)
-        self.noise_shape = (offset,) if terms else ()
+        self.wiener_term_slices = term_slices
+        self.noise_shape = noise_shape
         self.noise_layout = noise_layout
         self.noise_id = _noise_identity(terms)
         self.interpretation = interpretation
@@ -598,6 +641,110 @@ def _validated_differential_solution_state(
     )
 
 
+def _validate_solution_identities(
+    solver_name: str,
+    solver_id: str | None,
+    resolved_method: str | None,
+    state_geometry_id: str | None,
+    problem_id: str | None,
+    /,
+) -> tuple[str, str]:
+    if not isinstance(solver_name, str) or not solver_name:
+        raise ValueError("DifferentialSolution solver_name must be non-empty.")
+    resolved_solver_id = f"solver:{solver_name}" if solver_id is None else solver_id
+    resolved_solver_method = solver_name if resolved_method is None else resolved_method
+    if not isinstance(resolved_solver_id, str) or not resolved_solver_id:
+        raise ValueError("DifferentialSolution solver_id must be non-empty.")
+    if not isinstance(resolved_solver_method, str) or not resolved_solver_method:
+        raise ValueError("DifferentialSolution resolved_method must be non-empty.")
+    if state_geometry_id is not None and (
+        not isinstance(state_geometry_id, str) or not state_geometry_id
+    ):
+        raise ValueError("state_geometry_id must be a non-empty string or None.")
+    if problem_id is not None and (not isinstance(problem_id, str) or not problem_id):
+        raise ValueError("problem_id must be non-empty or None.")
+    return resolved_solver_id, resolved_solver_method
+
+
+@runtime_checkable
+class _EvaluableInterpolation(Protocol):
+    def evaluate(self, *args: Any, **kwargs: Any) -> Any: ...
+
+
+def _validate_solution_attachments(
+    *,
+    realization: WienerRealization | None,
+    samples: tuple[int, ...],
+    interpolation: Any | None,
+    discretization_bundle: DiscretizationBundle | None,
+    temporal_mesh: RealizedTemporalMesh | None,
+    temporal_evidence: TemporalSolveEvidence | None,
+    iteration_evidence: IterationEvidence | None,
+) -> None:
+    if realization is not None:
+        if not isinstance(realization, WienerRealization):
+            raise TypeError("realization must be a WienerRealization or None.")
+        if realization.sample_shape != samples:
+            raise ValueError(
+                "DifferentialSolution realization sample_shape must match the "
+                f"solution; got {realization.sample_shape} and {samples}."
+            )
+    if interpolation is not None and not (
+        isinstance(interpolation, _EvaluableInterpolation)
+        and callable(interpolation.evaluate)
+    ):
+        raise TypeError("DifferentialSolution interpolation must define evaluate().")
+    if discretization_bundle is not None and not isinstance(
+        discretization_bundle, DiscretizationBundle
+    ):
+        raise TypeError("discretization_bundle must be a DiscretizationBundle or None.")
+    if temporal_mesh is not None:
+        if not isinstance(temporal_mesh, RealizedTemporalMesh):
+            raise TypeError("temporal_mesh must be a RealizedTemporalMesh or None.")
+        if samples:
+            raise ValueError(
+                "Realized temporal meshes currently require scalar sample shape."
+            )
+    if temporal_evidence is not None and not isinstance(
+        temporal_evidence, TemporalSolveEvidence
+    ):
+        raise TypeError("temporal_evidence must be TemporalSolveEvidence or None.")
+    if iteration_evidence is not None and not isinstance(
+        iteration_evidence, IterationEvidence
+    ):
+        raise TypeError("iteration_evidence must be IterationEvidence or None.")
+
+
+def _validate_solution_metadata(
+    *,
+    solver_name: str,
+    solver_id: str | None,
+    resolved_method: str | None,
+    state_geometry_id: str | None,
+    realization: WienerRealization | None,
+    samples: tuple[int, ...],
+    interpolation: Any | None,
+    discretization_bundle: DiscretizationBundle | None,
+    temporal_mesh: RealizedTemporalMesh | None,
+    temporal_evidence: TemporalSolveEvidence | None,
+    problem_id: str | None,
+    iteration_evidence: IterationEvidence | None,
+) -> tuple[str, str]:
+    ids = _validate_solution_identities(
+        solver_name, solver_id, resolved_method, state_geometry_id, problem_id
+    )
+    _validate_solution_attachments(
+        realization=realization,
+        samples=samples,
+        interpolation=interpolation,
+        discretization_bundle=discretization_bundle,
+        temporal_mesh=temporal_mesh,
+        temporal_evidence=temporal_evidence,
+        iteration_evidence=iteration_evidence,
+    )
+    return ids
+
+
 class DifferentialSolution(StrictModule):
     """Requested history plus the exact backend terminal state and provenance."""
 
@@ -669,50 +816,23 @@ class DifferentialSolution(StrictModule):
         ) = _validated_differential_solution_state(
             times, states, valid, terminal_time, terminal_state, sample_shape
         )
-        if not isinstance(solver_name, str) or not solver_name:
-            raise ValueError("DifferentialSolution solver_name must be non-empty.")
-        resolved_solver_id = f"solver:{solver_name}" if solver_id is None else solver_id
-        resolved_solver_method = (
-            solver_name if resolved_method is None else resolved_method
+        resolved_solver_id, resolved_solver_method = _validate_solution_metadata(
+            solver_name=solver_name,
+            solver_id=solver_id,
+            resolved_method=resolved_method,
+            state_geometry_id=state_geometry_id,
+            realization=realization,
+            samples=samples,
+            interpolation=interpolation,
+            discretization_bundle=discretization_bundle,
+            temporal_mesh=temporal_mesh,
+            temporal_evidence=temporal_evidence,
+            problem_id=problem_id,
+            iteration_evidence=iteration_evidence,
         )
-        if not isinstance(resolved_solver_id, str) or not resolved_solver_id:
-            raise ValueError("DifferentialSolution solver_id must be non-empty.")
-        if not isinstance(resolved_solver_method, str) or not resolved_solver_method:
-            raise ValueError("DifferentialSolution resolved_method must be non-empty.")
         interpretation = parse(
             interpretation, DifferentialInterpretation, "interpretation"
         )
-        if state_geometry_id is not None and (
-            not isinstance(state_geometry_id, str) or not state_geometry_id
-        ):
-            raise ValueError("state_geometry_id must be a non-empty string or None.")
-        if realization is not None:
-            if not isinstance(realization, WienerRealization):
-                raise TypeError("realization must be a WienerRealization or None.")
-            if realization.sample_shape != samples:
-                raise ValueError(
-                    "DifferentialSolution realization sample_shape must match the "
-                    f"solution; got {realization.sample_shape} and {samples}."
-                )
-        if interpolation is not None and not callable(
-            getattr(interpolation, "evaluate", None)
-        ):
-            raise TypeError("DifferentialSolution interpolation must define evaluate().")
-        if discretization_bundle is not None and not isinstance(
-            discretization_bundle,
-            DiscretizationBundle,
-        ):
-            raise TypeError(
-                "discretization_bundle must be a DiscretizationBundle or None."
-            )
-        if temporal_mesh is not None and not isinstance(
-            temporal_mesh, RealizedTemporalMesh
-        ):
-            raise TypeError("temporal_mesh must be a RealizedTemporalMesh or None.")
-        if temporal_mesh is not None and samples:
-            raise ValueError(
-                "Realized temporal meshes currently require scalar sample shape."
-            )
         backend_ok = jnp.asarray(backend_successful, dtype=jnp.bool_)
         event_stop = jnp.asarray(event_terminated, dtype=jnp.bool_)
         if backend_ok.shape not in ((), samples) or event_stop.shape not in ((), samples):
@@ -721,16 +841,6 @@ class DifferentialSolution(StrictModule):
             )
         backend_ok = jnp.broadcast_to(backend_ok, samples)
         event_stop = jnp.broadcast_to(event_stop, samples)
-        if temporal_evidence is not None and not isinstance(
-            temporal_evidence, TemporalSolveEvidence
-        ):
-            raise TypeError("temporal_evidence must be TemporalSolveEvidence or None.")
-        if problem_id is not None and (not isinstance(problem_id, str) or not problem_id):
-            raise ValueError("problem_id must be non-empty or None.")
-        if iteration_evidence is not None and not isinstance(
-            iteration_evidence, IterationEvidence
-        ):
-            raise TypeError("iteration_evidence must be IterationEvidence or None.")
         self.times = times_array
         self.states = states_array
         self.valid = valid_array
@@ -792,12 +902,12 @@ class DifferentialSolution(StrictModule):
         /,
         *,
         left: bool = True,
-    ) -> Array:
+    ) -> Any:
         """Evaluate dense output with shape sample_shape + query_shape + state_shape."""
         if self.interpolation is None:
             raise ValueError(
                 "DifferentialSolution has no dense interpolation; "
-                "call solve_diffrax or solve_diffrax_ensemble with dense=True."
+                "call solve_differential or solve_differential_ensemble with dense=True."
             )
         return self.interpolation.evaluate(query_times, left=left)
 

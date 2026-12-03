@@ -30,7 +30,6 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -877,7 +876,14 @@ def test_float32_nonfinite_rhs_reports_status_and_invalid_evidence(
 
 def _temporal_precision() -> Any:
     return phx.solver.TemporalPrecisionPolicy(
-        state_dtype="float32", output_dtype="float32"
+        coefficient_dtype="float32",
+        state_dtype="float32",
+        stage_dtype="float32",
+        accumulation_dtype="float32",
+        residual_dtype="float32",
+        decision_dtype="float32",
+        checkpoint_dtype="float32",
+        output_dtype="float32",
     )
 
 
@@ -893,19 +899,19 @@ def _heun(
     problem = phx.solver.DifferentialProblem(
         drift,
         jnp.asarray(initial, dtype=jnp.float32),
-        t0=0.0,
-        t1=1.0,
+        t0=jnp.asarray(0.0, dtype=jnp.float32),
+        t1=jnp.asarray(1.0, dtype=jnp.float32),
         args=parameter,
         problem_id="metal-heun-recurrence",
     )
-    return phx.solver.solve_diffrax(
+    return phx.solver.solve_differential(
         problem,
         save_times=jnp.asarray([0.5, 1.0], dtype=jnp.float32),
-        solver=dfx.Heun(),
+        solver=phx.solver.Heun(),
         # Heun carries an embedded error estimate, so the fixed recurrence the
         # closed-form oracle describes must be selected explicitly.
-        stepsize_controller=dfx.ConstantStepSize(),
-        dt0=1.0 / steps,
+        stepsize_controller=phx.solver.ConstantStepSize(),
+        dt0=jnp.asarray(1.0 / steps, dtype=jnp.float32),
         max_steps=max_steps,
         precision=_temporal_precision(),
     )

@@ -26,7 +26,10 @@ from ..linalg import (
 )
 from ..typing import checked
 from ._differential import DifferentialProblem, DifferentialSolution
-from ._diffrax_backend import solve_diffrax
+from ._differential_solve import solve_differential
+from ._temporal_adjoint import AbstractTemporalAdjoint
+from ._temporal_controllers import AbstractDifferentialStepController
+from ._temporal_solvers import AbstractTemporalSolver
 
 
 class DeterministicEnsembleStatus(IntEnum):
@@ -411,20 +414,20 @@ def execute_deterministic_ensemble(
     prepared: PreparedDeterministicEnsemble,
     /,
     *,
-    solver: Any | None = None,
-    stepsize_controller: Any | None = None,
-    adjoint: Any | None = None,
+    solver: AbstractTemporalSolver | None = None,
+    stepsize_controller: AbstractDifferentialStepController | None = None,
+    adjoint: AbstractTemporalAdjoint | None = None,
     dt0: ArrayLike | None = None,
     rtol: float = 1e-6,
     atol: float = 1e-8,
     max_steps: int | None = 4096,
 ) -> DeterministicEnsembleResult:
-    """Execute every explicit path through the existing Diffrax backend."""
+    """Execute every explicit path through the native differential solver."""
 
     if not isinstance(prepared, PreparedDeterministicEnsemble):
         raise TypeError("prepared must be a PreparedDeterministicEnsemble.")
     solutions = tuple(
-        solve_diffrax(
+        solve_differential(
             problem,
             save_times=prepared.save_times,
             solver=solver,

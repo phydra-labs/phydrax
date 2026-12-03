@@ -54,7 +54,7 @@ from ...dynamics import ContinuousSystem, StateLayout
 from ...ml.artifacts import read_ml_artifact, save_ml_artifact
 from ...nn.models import MLP
 from ...qualification import ReferenceArtifactManifest
-from ...solver import DiffraxEvolution, FunctionalSolver
+from ...solver import ContinuousEvolution, FunctionalSolver
 from ...terms import FlowMatchingTerm
 from ...transport import EndpointCouplingSample, LinearEndpointInterpolant
 from ...typing import ConvertibleToArray, PRNGKey
@@ -620,7 +620,7 @@ def _decoder_layout(
 class PreparedCoordinateSampler(AbstractPreparedAtomisticSampler):
     """One-shot, idempotent conditional flow sampler on a fixed coordinate support.
 
-    Each lane integrates the fitted velocity with the native `DiffraxEvolution`
+    Each lane integrates the fitted velocity with the native `ContinuousEvolution`
     from the standard Gaussian source drawn from ``role_keys(lane_keys,
     "source-noise")``; ordinals enter only through the caller's lane keys.
     The emitted block carries the decoded Cartesian proposal and, as payload,
@@ -630,7 +630,7 @@ class PreparedCoordinateSampler(AbstractPreparedAtomisticSampler):
     canonical gauge and invalid conditions; nothing is repaired or resampled.
     """
 
-    evolution: DiffraxEvolution
+    evolution: ContinuousEvolution
     model: ConditionalCoordinateVelocity
     coordinate_support: PreparedCoordinateSupport
     support: AtomisticGenerationSupport
@@ -694,7 +694,7 @@ class PreparedCoordinateSampler(AbstractPreparedAtomisticSampler):
             state_layout=StateLayout((model.coordinate_size,)),
             system_id=fit_id,
         )
-        self.evolution = DiffraxEvolution(
+        self.evolution = ContinuousEvolution(
             system, rtol=tolerances[0], atol=tolerances[1], max_steps=max_steps
         )
         self.model = model

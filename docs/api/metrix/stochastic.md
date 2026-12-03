@@ -111,10 +111,50 @@ Their contracts are:
 - With `interpretation="stratonovich"`, Phydrax first applies the coordinate
   Stratonovich-to-Itô correction. A diffusion factor is required because a
   covariance alone does not identify the diffusion vector fields.
-- Time integration, path simulation, adaptive stepping, and Brownian-tree
-  construction remain in Diffrax and Phydrax solver infrastructure. Metrix owns
-  only the geometric kernels.
+- Time integration, path simulation, adaptive stepping, and stateless dyadic
+  Brownian-tree construction remain in Phydrax's native temporal and stochastic
+  infrastructure (`phydrax.solver` and `phydrax.stochastic`). Metrix owns only
+  the geometric kernels.
 
 This boundary also keeps ordinary coordinate SDEs, constrained embedded SDEs,
 and Riemannian Brownian motion distinct instead of hiding them behind one
 ambiguous `manifold=True` switch.
+
+## Native Brownian paths and Lévy areas (`phydrax.stochastic`)
+
+Pathwise SDE integration consumes Phydrax's native stateless dyadic
+`VirtualBrownianTree` and typed increment containers without external
+Brownian-path dependencies:
+
+- `AbstractBrownianIncrement`: base contract carrying interval width `dt` and
+  Brownian increment `W`.
+- `BrownianIncrement`: standard Brownian increment `(dt, W)` (`levy_area="brownian"`).
+- `SpaceTimeLevyArea`: Foster (2020) space-time Lévy area `(dt, W, H)`
+  (`levy_area="space_time"`, required by `SRA1` and `ShARK`).
+- `SpaceTimeTimeLevyArea`: higher-order space-time-time Lévy area `(dt, W, H, K)`
+  (`levy_area="space_time_time"`).
+- `VirtualBrownianTree`: deterministic dyadic Brownian bridge tree supporting
+  arbitrary interval queries, exact Chen composition across subintervals, and
+  JIT/vmap execution.
+
+`VirtualBrownianTree` and `WienerRealization` accept scalar typed JAX keys,
+including Threefry and `rbg`. They reject `unsafe_rbg`: its `fold_in` can reuse
+keys at distinct tree addresses, incorrectly correlating Brownian bridge draws.
+
+::: phydrax.stochastic.AbstractBrownianIncrement
+
+---
+
+::: phydrax.stochastic.BrownianIncrement
+
+---
+
+::: phydrax.stochastic.SpaceTimeLevyArea
+
+---
+
+::: phydrax.stochastic.SpaceTimeTimeLevyArea
+
+---
+
+::: phydrax.stochastic.VirtualBrownianTree

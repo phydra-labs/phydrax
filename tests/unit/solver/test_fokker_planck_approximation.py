@@ -1,6 +1,5 @@
 from typing import Any
 
-import diffrax as dfx
 import jax.numpy as jnp
 import jax.random as jr
 import pytest
@@ -56,12 +55,15 @@ def _ensemble_plan(path_count: Any = 8) -> Any:
 
 
 def _small_spde() -> Any:
-    # ty: ignore[invalid-argument-type]
-    axis = phx.discretization.FourierAxisSpec(4).materialize(0.0, 1.0)
+    axis = phx.discretization.FourierAxisSpec(4).materialize(
+        jnp.float64(0.0), jnp.float64(1.0)
+    )
     discretization = phx.discretization.TensorSpectralDiscretization.from_axes((axis,))
+    modal_vs = discretization.modal_space.vector_space
+    assert isinstance(modal_vs, phx.linalg.ArraySpace)
     basis = phx.stochastic.SpatialNoiseBasis.from_spectrum(discretization, 0.02, rank=1)
     return phx.solver.semidiscretize_reaction_diffusion(
-        jnp.zeros(discretization.state_shape),
+        jnp.zeros(discretization.state_shape, dtype=modal_vs.dtype),
         discretization,
         t0=0.0,
         t1=0.1,
@@ -92,7 +94,9 @@ def test_path_ensemble_requires_identity_for_opaque_execution_objects() -> None:
     grid = phx.dynamics.TimeGrid(
         jnp.asarray([0.0, 0.05, 0.1]), time_id="opaque-event-grid"
     )
-    event = dfx.Event(_path_ensemble_stop_condition)
+    event = phx.solver.DifferentialEvent(
+        phx.solver.DifferentialEventCondition(_path_ensemble_stop_condition)
+    )
     with pytest.raises(ValueError, match="event_id"):
         StochasticPathEnsemblePlan(grid, path_count=2, dt0=0.01, event=event)
 
@@ -107,7 +111,9 @@ def test_path_ensemble_requires_identity_for_opaque_execution_objects() -> None:
         grid,
         path_count=2,
         dt0=jnp.asarray(0.01),
-        event=dfx.Event(_path_ensemble_stop_condition),
+        event=phx.solver.DifferentialEvent(
+            phx.solver.DifferentialEventCondition(_path_ensemble_stop_condition)
+        ),
         event_id="path-ensemble-event",
     )
     changed = StochasticPathEnsemblePlan(
@@ -306,14 +312,14 @@ def test_path_ensemble_default_identity_binds_all_solve_settings() -> None:
         )
 
     first = configured_plan(
-        solver=dfx.Euler(),
-        stepsize_controller=dfx.ConstantStepSize(),
-        adjoint=dfx.RecursiveCheckpointAdjoint(),
+        solver=phx.solver.Euler(),
+        stepsize_controller=phx.solver.ConstantStepSize(),
+        adjoint=phx.solver.OnlineBinomialAdjoint(),
     )
     replay = configured_plan(
-        solver=dfx.Euler(),
-        stepsize_controller=dfx.ConstantStepSize(),
-        adjoint=dfx.RecursiveCheckpointAdjoint(),
+        solver=phx.solver.Euler(),
+        stepsize_controller=phx.solver.ConstantStepSize(),
+        adjoint=phx.solver.OnlineBinomialAdjoint(),
     )
     assert first.plan_id == replay.plan_id
     assert first.configuration_id == replay.configuration_id
@@ -321,86 +327,88 @@ def test_path_ensemble_default_identity_binds_all_solve_settings() -> None:
     changed = (
         configured_plan(
             dt0=0.02,
-            solver=dfx.Euler(),
-            stepsize_controller=dfx.ConstantStepSize(),
-            adjoint=dfx.RecursiveCheckpointAdjoint(),
+            solver=phx.solver.Euler(),
+            stepsize_controller=phx.solver.ConstantStepSize(),
+            adjoint=phx.solver.OnlineBinomialAdjoint(),
         ),
         configured_plan(
-            solver=dfx.EulerHeun(),
-            stepsize_controller=dfx.ConstantStepSize(),
-            adjoint=dfx.RecursiveCheckpointAdjoint(),
+            solver=phx.solver.EulerHeun(),
+            stepsize_controller=phx.solver.ConstantStepSize(),
+            adjoint=phx.solver.OnlineBinomialAdjoint(),
         ),
         configured_plan(
-            solver=dfx.Euler(),
-            stepsize_controller=dfx.PIDController(rtol=1.0e-6, atol=1.0e-8),
-            adjoint=dfx.RecursiveCheckpointAdjoint(),
+            solver=phx.solver.Euler(),
+            stepsize_controller=phx.solver.PIDController(rtol=1.0e-6, atol=1.0e-8),
+            adjoint=phx.solver.OnlineBinomialAdjoint(),
         ),
         configured_plan(
-            solver=dfx.Euler(),
-            stepsize_controller=dfx.ConstantStepSize(),
-            adjoint=dfx.ImplicitAdjoint(),
+            solver=phx.solver.Euler(),
+            stepsize_controller=phx.solver.ConstantStepSize(),
+            adjoint=phx.solver.ImplicitAdjoint(),
         ),
         configured_plan(
-            solver=dfx.Euler(),
-            stepsize_controller=dfx.ConstantStepSize(),
-            adjoint=dfx.RecursiveCheckpointAdjoint(),
-            event=dfx.Event(_path_ensemble_stop_condition),
+            solver=phx.solver.Euler(),
+            stepsize_controller=phx.solver.ConstantStepSize(),
+            adjoint=phx.solver.OnlineBinomialAdjoint(),
+            event=phx.solver.DifferentialEvent(
+                phx.solver.DifferentialEventCondition(_path_ensemble_stop_condition)
+            ),
             event_id="path-ensemble-event",
         ),
         configured_plan(
             time_grid=phx.dynamics.TimeGrid(
                 jnp.asarray([0.0, 0.04, 0.1]), time_id="configuration-grid"
             ),
-            solver=dfx.Euler(),
-            stepsize_controller=dfx.ConstantStepSize(),
-            adjoint=dfx.RecursiveCheckpointAdjoint(),
+            solver=phx.solver.Euler(),
+            stepsize_controller=phx.solver.ConstantStepSize(),
+            adjoint=phx.solver.OnlineBinomialAdjoint(),
         ),
         configured_plan(
             path_count=3,
-            solver=dfx.Euler(),
-            stepsize_controller=dfx.ConstantStepSize(),
-            adjoint=dfx.RecursiveCheckpointAdjoint(),
+            solver=phx.solver.Euler(),
+            stepsize_controller=phx.solver.ConstantStepSize(),
+            adjoint=phx.solver.OnlineBinomialAdjoint(),
         ),
         configured_plan(
-            solver=dfx.Euler(),
-            stepsize_controller=dfx.ConstantStepSize(),
-            adjoint=dfx.RecursiveCheckpointAdjoint(),
+            solver=phx.solver.Euler(),
+            stepsize_controller=phx.solver.ConstantStepSize(),
+            adjoint=phx.solver.OnlineBinomialAdjoint(),
             max_steps=65,
         ),
         configured_plan(
-            solver=dfx.Euler(),
-            stepsize_controller=dfx.ConstantStepSize(),
-            adjoint=dfx.RecursiveCheckpointAdjoint(),
+            solver=phx.solver.Euler(),
+            stepsize_controller=phx.solver.ConstantStepSize(),
+            adjoint=phx.solver.OnlineBinomialAdjoint(),
             rtol=2.0e-6,
         ),
         configured_plan(
-            solver=dfx.Euler(),
-            stepsize_controller=dfx.ConstantStepSize(),
-            adjoint=dfx.RecursiveCheckpointAdjoint(),
+            solver=phx.solver.Euler(),
+            stepsize_controller=phx.solver.ConstantStepSize(),
+            adjoint=phx.solver.OnlineBinomialAdjoint(),
             atol=2.0e-8,
         ),
         configured_plan(
-            solver=dfx.Euler(),
-            stepsize_controller=dfx.ConstantStepSize(),
-            adjoint=dfx.RecursiveCheckpointAdjoint(),
+            solver=phx.solver.Euler(),
+            stepsize_controller=phx.solver.ConstantStepSize(),
+            adjoint=phx.solver.OnlineBinomialAdjoint(),
             wiener_tolerance=2.0e-3,
         ),
         configured_plan(
-            solver=dfx.Euler(),
-            stepsize_controller=dfx.ConstantStepSize(),
-            adjoint=dfx.RecursiveCheckpointAdjoint(),
+            solver=phx.solver.Euler(),
+            stepsize_controller=phx.solver.ConstantStepSize(),
+            adjoint=phx.solver.OnlineBinomialAdjoint(),
             levy_area="space_time",
         ),
         configured_plan(
-            solver=dfx.Euler(),
-            stepsize_controller=dfx.ConstantStepSize(),
-            adjoint=dfx.RecursiveCheckpointAdjoint(),
+            solver=phx.solver.Euler(),
+            stepsize_controller=phx.solver.ConstantStepSize(),
+            adjoint=phx.solver.OnlineBinomialAdjoint(),
             dense=True,
         ),
         configured_plan(
-            solver=dfx.Euler(),
-            stepsize_controller=dfx.ConstantStepSize(),
-            adjoint=dfx.RecursiveCheckpointAdjoint(),
+            solver=phx.solver.Euler(),
+            stepsize_controller=phx.solver.ConstantStepSize(),
+            adjoint=phx.solver.OnlineBinomialAdjoint(),
             throw=True,
         ),
     )
@@ -419,9 +427,9 @@ def test_path_ensemble_execution_identity_propagates_to_prepared_and_result() ->
             grid,
             path_count=2,
             dt0=dt0,
-            solver=dfx.Euler(),
-            stepsize_controller=dfx.ConstantStepSize(),
-            adjoint=dfx.RecursiveCheckpointAdjoint(),
+            solver=phx.solver.Euler(),
+            stepsize_controller=phx.solver.ConstantStepSize(),
+            adjoint=phx.solver.OnlineBinomialAdjoint(),
             max_steps=64,
         )
 
@@ -459,3 +467,30 @@ def test_path_ensemble_execution_identity_propagates_to_prepared_and_result() ->
     assert first_result.result_id == replay_result.result_id
     assert first_result.result_id != changed_result.result_id
     assert first_result.temporal_evidence.configuration_id == first_plan.configuration_id
+
+
+def test_complex_fourier_spde_rejects_real_initial_state() -> None:
+    axis = phx.discretization.FourierAxisSpec(4).materialize(
+        jnp.float64(0.0), jnp.float64(1.0)
+    )
+    discretization = phx.discretization.TensorSpectralDiscretization.from_axes((axis,))
+    basis = phx.stochastic.SpatialNoiseBasis.from_spectrum(discretization, 0.02, rank=1)
+    real_initial = jnp.zeros(discretization.state_shape, dtype=jnp.float64)
+    with pytest.raises(TypeError, match="complex-valued"):
+        phx.solver.semidiscretize_reaction_diffusion(
+            real_initial,
+            discretization,
+            t0=0.0,
+            t1=0.1,
+            kappa=0.1,
+            noise_basis=basis,
+        )
+    with pytest.raises(TypeError, match="complex-valued"):
+        phx.solver.semidiscretize_spde(
+            lambda _time, state, _args: jnp.zeros_like(state),
+            real_initial,
+            discretization,
+            t0=0.0,
+            t1=0.1,
+            noise_basis=basis,
+        )

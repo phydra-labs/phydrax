@@ -39,7 +39,7 @@ from ..dynamics import StateLayout
 from ..ein import contract
 from ..linalg import determinant_small_linear, SmallLinearSolvePlan
 from ..metrix._flat_torus import FlatTorusManifold
-from ..solver._dynamics_evolution import DiffraxEvolution
+from ..solver._dynamics_evolution import ContinuousEvolution
 from ..solver._temporal_method import configuration_id
 from ..stochastic._categorical_diffusion import (
     CategoricalDiffusionSchedule,
@@ -963,23 +963,13 @@ class _SpeciesStage(StrictModule):
         return None if self.chain is None else self.chain.sampler_id
 
 
-def _validated_periodic(
+def _validate_periodic_support_and_cell(
     support: AtomisticGenerationSupport,
     diffusion: AtomisticPeriodicCoordinateDiffusion,
     score: DomainFunction,
-    species: AtomisticSpeciesDiffusion | None,
-    species_predictor: Callable[..., Any] | None,
-    species_terminal_probabilities: ArrayLike | None,
-    species_terminal_relationship: CategoricalTerminalRelationship,
-    /,
-    *,
-    species_predictor_semantic_id: str | None,
-    species_predictor_numeric_id: str | None,
     score_id: str,
-    state_label: str,
-    time_label: str,
-) -> tuple[_SpeciesStage, tuple[str, ...]]:
-    """Admission of a periodic sampler; returns its species stage and score context."""
+    /,
+) -> None:
     if not isinstance(support, AtomisticGenerationSupport):
         raise TypeError("support must be an AtomisticGenerationSupport.")
     if not isinstance(diffusion, AtomisticPeriodicCoordinateDiffusion):
@@ -1006,7 +996,18 @@ def _validated_periodic(
             raise ValueError("The cell chart must declare the support cell bounds.")
     elif chart is not None:
         raise ValueError("A fixed-cell support takes a diffusion without cell chart.")
-    stage = _SpeciesStage(None, None, None)
+
+
+def _validate_periodic_species_stage(
+    support: AtomisticGenerationSupport,
+    species: AtomisticSpeciesDiffusion | None,
+    species_predictor: Callable[..., Any] | None,
+    species_terminal_probabilities: ArrayLike | None,
+    species_terminal_relationship: CategoricalTerminalRelationship,
+    species_predictor_semantic_id: str | None,
+    species_predictor_numeric_id: str | None,
+    /,
+) -> _SpeciesStage:
     if support.chemistry is AtomisticChemistryAdmission.VARIABLE_COMPOSITION:
         if not isinstance(species, AtomisticSpeciesDiffusion):
             raise ValueError(
@@ -1031,8 +1032,8 @@ def _validated_periodic(
             terminal_probabilities=species_terminal_probabilities,
             terminal_relationship=species_terminal_relationship,
         )
-        stage = _SpeciesStage(chain, declared, predictor_id)
-    elif (
+        return _SpeciesStage(chain, declared, predictor_id)
+    if (
         species is not None
         or species_predictor is not None
         or species_terminal_probabilities is not None
@@ -1040,6 +1041,16 @@ def _validated_periodic(
         or species_predictor_numeric_id is not None
     ):
         raise ValueError("Fixed chemistry takes no species diffusion or denoiser.")
+    return _SpeciesStage(None, None, None)
+
+
+def _validate_periodic_score_labels(
+    support: AtomisticGenerationSupport,
+    score: DomainFunction,
+    state_label: str,
+    time_label: str,
+    /,
+) -> tuple[str, ...]:
     names = support.conditioning.names
     reserved = {_SPECIES_CONTEXT, _MASK_CONTEXT, *names}
     if (
@@ -1061,9 +1072,37 @@ def _validated_periodic(
         )
     if time_label not in score.domain.labels:
         raise ValueError("The score domain must declare the time label.")
-    context = tuple(
-        label for label in score.deps if label not in (state_label, time_label)
+    return tuple(label for label in score.deps if label not in (state_label, time_label))
+
+
+def _validated_periodic(
+    support: AtomisticGenerationSupport,
+    diffusion: AtomisticPeriodicCoordinateDiffusion,
+    score: DomainFunction,
+    species: AtomisticSpeciesDiffusion | None,
+    species_predictor: Callable[..., Any] | None,
+    species_terminal_probabilities: ArrayLike | None,
+    species_terminal_relationship: CategoricalTerminalRelationship,
+    /,
+    *,
+    species_predictor_semantic_id: str | None,
+    species_predictor_numeric_id: str | None,
+    score_id: str,
+    state_label: str,
+    time_label: str,
+) -> tuple[_SpeciesStage, tuple[str, ...]]:
+    """Admission of a periodic sampler; returns its species stage and score context."""
+    _validate_periodic_support_and_cell(support, diffusion, score, score_id)
+    stage = _validate_periodic_species_stage(
+        support,
+        species,
+        species_predictor,
+        species_terminal_probabilities,
+        species_terminal_relationship,
+        species_predictor_semantic_id,
+        species_predictor_numeric_id,
     )
+    context = _validate_periodic_score_labels(support, score, state_label, time_label)
     return stage, context
 
 
@@ -1316,7 +1355,7 @@ class _AbstractPeriodicGenerationSampler(AbstractPreparedAtomisticSampler):
         selected: Array,
         /,
     ) -> AtomisticPeriodicSamplerMethod:
-        lanes = int(keys.shape[0])
+        lanes = keys.shape[0]
         rows = _condition_rows(conditioning, lanes, self.support.atom_capacity)
         names = tuple(rows)
 
@@ -1586,7 +1625,7 @@ class PreparedPeriodicFlowSampler(_AbstractPeriodicGenerationSampler):
 
     One `ContinuousTransport` is prepared: the process's asymptotic terminal
     reference pushed through `probability_flow_system` (argument mode) evolved
-    by the native `DiffraxEvolution`.  Each admitted lane binds its own score key
+    by the native `ContinuousEvolution`.  Each admitted lane binds its own score key
     and score context as the transport arguments and pushes one draw from its
     own coordinate key; the vector field uses the lifted periodic score, so the
     lifted flow is a flow on `FlatTorusManifold`.  Species stage, score context,
@@ -1683,7 +1722,7 @@ class PreparedPeriodicFlowSampler(_AbstractPeriodicGenerationSampler):
             state_label=state_label,
             time_label=time_label,
         )
-        evolution = DiffraxEvolution(
+        evolution = ContinuousEvolution(
             system,
             solver=solver,
             stepsize_controller=stepsize_controller,
@@ -1750,8 +1789,8 @@ class PreparedPeriodicFlowSampler(_AbstractPeriodicGenerationSampler):
 
     def signature_facts(self) -> dict[str, str | int]:
         evolution = self.transport.evolution
-        if not isinstance(evolution, DiffraxEvolution):
-            raise TypeError("Periodic flow transport requires a DiffraxEvolution.")
+        if not isinstance(evolution, ContinuousEvolution):
+            raise TypeError("Periodic flow transport requires a ContinuousEvolution.")
         if evolution.max_steps is None:
             raise ValueError("Periodic flow transport requires a finite step budget.")
         return {

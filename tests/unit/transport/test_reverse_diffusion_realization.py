@@ -244,7 +244,7 @@ def test_probability_flow_reads_score_key_and_context_through_args() -> None:
     def transport(system: Any, args: Any) -> Any:
         return phx.transport.ContinuousTransport(
             terminal.law,
-            phx.solver.DiffraxEvolution(system, rtol=1e-8, atol=1e-10),
+            phx.solver.ContinuousEvolution(system, rtol=1e-8, atol=1e-10),
             source_coordinate=0.0,
             target_coordinate=process.terminal_time,
             args=args,

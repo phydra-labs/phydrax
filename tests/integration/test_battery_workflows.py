@@ -31,8 +31,8 @@ from phydrax.applications.battery._ecm import (
 )
 from phydrax.applications.battery._estimation import ExactAffineECMEstimationPlan
 from phydrax.applications.battery._experiment import (
-    BatteryDiffraxSolvePlan,
     BatteryExperimentPlan,
+    BatteryODESolvePlan,
     BatteryOutputPlan,
     BatteryRuntimeInputs,
 )
@@ -240,7 +240,7 @@ def test_ecm_run_identity_and_native_transition_states_bind_concrete_execution()
         model,
         protocol,
         BatteryOutputPlan(("voltage_v", "current_a")),
-        BatteryDiffraxSolvePlan(dt0=0.2),
+        BatteryODESolvePlan(dt0=0.2),
         jnp.asarray((0.0, 2.0)),
         THERMAL_ECM_CANDIDATE,
         THERMAL_ECM_SUPPORT,

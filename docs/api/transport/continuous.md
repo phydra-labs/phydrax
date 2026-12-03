@@ -63,7 +63,7 @@ stochastic-process realization, cocycle, or exact inverse.
 
 `ContinuousFlowLaw` is intentionally narrow. It supports only finite-dimensional,
 real, full-dimensional Lebesgue events on trivial Euclidean state geometry, using an
-autonomous `DiffraxEvolution`. Exact Jacobian traces are capped explicitly because
+autonomous `ContinuousEvolution`. Exact Jacobian traces are capped explicitly because
 their cost grows quadratically with event dimension.
 
 The inverse solve evaluates

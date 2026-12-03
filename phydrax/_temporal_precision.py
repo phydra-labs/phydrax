@@ -201,6 +201,19 @@ class TemporalPrecisionPolicy(StrictModule, NonTrainableState):
             )
         return observed
 
+    def validate_temporal_state(self, state: Any, /) -> None:
+        observed = self.validate_state(state)
+        state_real = _real_component(observed)
+        if (
+            observed != state_real
+            and self.output_dtype is not None
+            and _real_component(self.output_dtype) == self.output_dtype
+        ):
+            raise ValueError(
+                "Complex temporal state requires a complex output dtype; explicit "
+                "real/imaginary projection belongs outside the temporal backend."
+            )
+
     def validate_implicit_state(self, state: Any, /) -> None:
         observed = self.validate_state(state)
         state_real = _real_component(observed)
@@ -214,56 +227,6 @@ class TemporalPrecisionPolicy(StrictModule, NonTrainableState):
                 "Native implicit temporal methods require coefficient, stage, and "
                 "residual dtypes to match the stored state; accumulation and decision "
                 "precision may be wider."
-            )
-
-    def validate_diffrax_state(
-        self,
-        state: Any,
-        /,
-        *,
-        internal_precision: bool = False,
-    ) -> None:
-        observed = self.validate_state(state)
-        state_real = _real_component(observed)
-        if (
-            observed != state_real
-            and self.output_dtype is not None
-            and _real_component(self.output_dtype) == self.output_dtype
-        ):
-            raise ValueError(
-                "Complex Diffrax state requires a complex output dtype; explicit "
-                "real/imaginary projection belongs outside the temporal backend."
-            )
-        coefficient = (
-            state_real if self.coefficient_dtype is None else self.coefficient_dtype
-        )
-        if coefficient != state_real:
-            raise ValueError(
-                "Diffrax requires coefficient precision to match the real component "
-                "of state precision because it promotes state against time."
-            )
-        if internal_precision:
-            return
-        stage = _effective_dtype(self.stage_dtype, observed)
-        residual = _effective_dtype(self.residual_dtype, observed)
-        accumulation = _effective_dtype(self.accumulation_dtype, stage)
-        decision = (
-            _real_component(accumulation)
-            if self.decision_dtype is None
-            else self.decision_dtype
-        )
-        checkpoint = _effective_dtype(self.checkpoint_dtype, observed)
-        if (
-            stage != observed
-            or residual != observed
-            or accumulation != observed
-            or decision != state_real
-            or checkpoint != observed
-        ):
-            raise ValueError(
-                "Generic Diffrax solvers do not expose internal stage, residual, "
-                "accumulation, decision, or checkpoint placement; only matching "
-                "internal precision and an independent output dtype are supported."
             )
 
     def coefficient(self, value: ArrayLike, /) -> Array:
@@ -353,6 +316,18 @@ class TemporalPrecisionPolicy(StrictModule, NonTrainableState):
             if self.decision_dtype is None
             else self.decision_dtype
         )
+        if precision_itemsize(_real_component(accumulation)) < precision_itemsize(
+            _real_component(compute)
+        ):
+            raise ValueError(
+                "Temporal accumulation precision cannot be narrower than stages."
+            )
+        if precision_itemsize(decision) < precision_itemsize(
+            _real_component(accumulation)
+        ):
+            raise ValueError(
+                "Temporal decision precision cannot be narrower than accumulation."
+            )
         checkpoint = _effective_dtype(self.checkpoint_dtype, storage)
         output = _effective_dtype(self.output_dtype, storage)
         request = self.request

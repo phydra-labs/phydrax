@@ -569,8 +569,8 @@ Entry gate: a real finite-factor density workload, pinned upstream JAX extension
 | NEW `phydrax/solver/_lindblad_action.py` | Local jump definitions, native factor-action reference, explicit provider policy, preparation/refresh and existing IVP composition. |
 | NEW `phydrax/backends/cudensitymat.py` | Lazy pinned upstream extension, capability/resource/lifetime admission and native-to-provider operator lowering. |
 | `phydrax/solver/_differential.py` | Compose the action with `DifferentialProblem`, not a new integrator. |
-| `phydrax/solver/_diffrax_backend.py` | Admit only integrator/adjoint transformations supported by the selected action. |
-| `phydrax/solver/_diffrax_state_packing.py` | Reuse complex real-coordinate packing and validate its derivative requirements. |
+| `phydrax/solver/_differential_solve.py` | Admit only integrator/adjoint transformations supported by the selected action. |
+| `phydrax/solver/_state_packing.py` | Reuse complex real-coordinate packing and validate its derivative requirements. |
 | `phydrax/solver/__init__.py` | Export completed scientific action preparation only. |
 | NEW `tests/unit/backends/test_cudensitymat_backend.py` | Version/import/resource/transform/lifetime refusal. |
 | NEW `tests/unit/solver/test_lindblad_action.py` | Analytic damping, unequal/reordered factor dimensions, empty/zero-rate jumps, changed coefficients, supported gradients and integration refinement. |

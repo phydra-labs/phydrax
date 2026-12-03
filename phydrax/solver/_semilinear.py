@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from math import ceil, isfinite
-from typing import Any, Literal, TypeAlias
+from typing import Literal, TypeAlias
 
 import jax
 import jax.numpy as jnp
@@ -37,9 +37,12 @@ from ..typing import parse
 from ._differential import DifferentialProblem, DifferentialSolution
 from ._semilinear_drift import SemilinearDrift
 from ._spde import _ConstantBasisDiffusion, _ValidatedVectorField, SemidiscreteSPDE
+from ._temporal_adjoint import AbstractTemporalAdjoint
+from ._temporal_controllers import AbstractDifferentialStepController
+from ._temporal_solvers import AbstractTemporalSolver
 
 
-SemilinearFallback: TypeAlias = Literal["diffrax", "error"]
+SemilinearFallback: TypeAlias = Literal["native", "error"]
 SemilinearSPDEScheme: TypeAlias = Literal[
     "auto",
     "exponential_euler",
@@ -380,25 +383,25 @@ def _milstein_increment(
     return (0.5 * ein.contract("ksj,kj->s", flattened, iterated)).reshape(state.shape)
 
 
-def _solve_diffrax_fallback(
+def _solve_native_fallback(
     spde: SemidiscreteSPDE,
     save_times: ArrayLike,
     realization: WienerRealization | None,
     /,
     *,
     dt: float,
-    solver: Any | None,
-    stepsize_controller: Any | None,
-    adjoint: Any | None,
+    solver: AbstractTemporalSolver | None,
+    stepsize_controller: AbstractDifferentialStepController | None,
+    adjoint: AbstractTemporalAdjoint | None,
     rtol: float,
     atol: float,
     max_steps: int | None,
     throw: bool,
 ) -> DifferentialSolution:
-    from ._diffrax_backend import solve_diffrax, solve_diffrax_ensemble
+    from ._differential_solve import solve_differential, solve_differential_ensemble
 
     if realization is not None and realization.sample_shape:
-        return solve_diffrax_ensemble(
+        return solve_differential_ensemble(
             spde.problem,
             save_times=save_times,
             realization=realization,
@@ -411,7 +414,7 @@ def _solve_diffrax_fallback(
             max_steps=max_steps,
             throw=throw,
         )
-    return solve_diffrax(
+    return solve_differential(
         spde.problem,
         save_times=save_times,
         realization=realization,
@@ -466,10 +469,10 @@ def solve_semilinear_spde(
     dt: float,
     scheme: SemilinearSPDEScheme = "auto",
     matrix_function_policy: MatrixFunctionPolicy | TaylorExponentialPolicy | None = None,
-    fallback: SemilinearFallback = "diffrax",
-    diffrax_solver: Any | None = None,
-    diffrax_stepsize_controller: Any | None = None,
-    diffrax_adjoint: Any | None = None,
+    fallback: SemilinearFallback = "native",
+    solver: AbstractTemporalSolver | None = None,
+    stepsize_controller: AbstractDifferentialStepController | None = None,
+    adjoint: AbstractTemporalAdjoint | None = None,
     rtol: float = 1e-6,
     atol: float = 1e-8,
     max_steps: int | None = 4096,
@@ -480,7 +483,7 @@ def solve_semilinear_spde(
     ``"auto"`` preserves exact modal stochastic convolution for compatible
     additive noise and otherwise selects exponential Euler. Exponential Milstein
     uses factor JVPs and requires explicitly declared commutative Itô noise.
-    Unsupported problems lower to Diffrax by default.
+    Unsupported problems lower to the native temporal solver by default.
     """
     if not isinstance(spde, SemidiscreteSPDE):
         raise TypeError("solve_semilinear_spde requires a SemidiscreteSPDE.")
@@ -512,14 +515,14 @@ def solve_semilinear_spde(
             raise ValueError(
                 f"Specialized semilinear integration is unavailable: {specialization}."
             )
-        return _solve_diffrax_fallback(
+        return _solve_native_fallback(
             spde,
             save_times,
             realization,
             dt=step_limit,
-            solver=diffrax_solver,
-            stepsize_controller=diffrax_stepsize_controller,
-            adjoint=diffrax_adjoint,
+            solver=solver,
+            stepsize_controller=stepsize_controller,
+            adjoint=adjoint,
             rtol=rtol,
             atol=atol,
             max_steps=max_steps,

@@ -9,20 +9,20 @@ internal steps.
 
 | Form | Public problem | Backend |
 | --- | --- | --- |
-| Explicit ODE | `DifferentialProblem` | Diffrax, Rosenbrock-W, or Gauss IRK |
-| Additive ODE | `SplitDifferentialProblem` | Diffrax ARK/IMEX |
+| Explicit ODE | `DifferentialProblem` | Native `solve_differential`, Rosenbrock-W, or Gauss IRK |
+| Additive ODE | `SplitDifferentialProblem` | Native `solve_differential` ARK/IMEX (`KenCarp3`--`KenCarp5`, `Sil3`) |
 | Implicit residual | `DifferentialAlgebraicProblem` | Native BDF or endpoint theta |
 | Second order | `SecondOrderDifferentialProblem` | Native generalized-alpha |
 | Slow/fast partition | `PartitionedDifferentialProblem` | Native fixed-ratio partitioned RK |
-| SDE | `DifferentialProblem` plus `WienerTerm` | Diffrax |
-| Manifold ODE/SDE | `DifferentialProblem` plus state geometry | Phydrax Diffrax solvers |
-| Neural field manifold | `NeuralGalerkinProblem` lowered to a parameter `DifferentialProblem` | Diffrax with fixed field metric |
+| SDE | `DifferentialProblem` plus `WienerTerm` | Native `solve_differential` (`Euler`, `EulerHeun`, Milstein, `SRA1`, `ShARK`, `ReversibleHeun`) |
+| Manifold ODE/SDE | `DifferentialProblem` plus state geometry | Native geometric solvers (`GeometricEuler`, `StormerVerlet`, `RKMK`, `CommutatorFreeSolver`, `SRKMK`) |
+| Neural field manifold | `NeuralGalerkinProblem` lowered to a parameter `DifferentialProblem` | Native `solve_differential` with fixed field metric |
 
 Phydrax never inverts a mass matrix or discards an additive split implicitly.
 
-Neural Galerkin accepts the ordinary deterministic Diffrax catalog after lowering
-selected model leaves to one parameter vector. Its integration realization and
-evaluation key remain fixed for the complete solve so embedded error estimates see
+Neural Galerkin accepts the ordinary deterministic native temporal catalog after
+lowering selected model leaves to one parameter vector. Its integration realization
+and evaluation key remain fixed for the complete solve so embedded error estimates see
 one deterministic vector field. Saved-node audits, not hidden RK stages, retain the
 tangent linear status and projection defect.
 Unsupported problem/method/controller combinations fail before numerical execution.
@@ -31,9 +31,12 @@ Unsupported problem/method/controller combinations fail before numerical executi
 
 | Method | Order | Adaptive | Principal properties |
 | --- | ---: | --- | --- |
-| Diffrax ERK | 1--8 | Method-dependent | Nonstiff explicit ODE |
-| Diffrax Kvaerno | 3--5 | Yes | A/L-stable ESDIRK |
-| KenCarp | 3--5 | Yes | Additive ERK/ESDIRK IMEX |
+| Native ERK (`Euler`, `Heun`, `ExplicitMidpoint`, `Ralston`, `Bosh3`, `Tsit5`, `Dopri5`, `Dopri8`) | 1--8 | Method-dependent | Nonstiff explicit ODE (`solver:native:{Name}`) |
+| `ReversibleHeun` | 2 | Yes | Time-reversible explicit ODE/Stratonovich SDE |
+| Native ESDIRK (`ImplicitEuler`, `Kvaerno3`--`Kvaerno5`) | 1, 3--5 | Yes | A/L-stable ESDIRK (`ImplicitStagePolicy`) |
+| Native ARK/IMEX (`KenCarp3`--`KenCarp5`, `Sil3`) | 3--5 | Yes | Additive ERK/ESDIRK IMEX |
+| Native partitioned (`SemiImplicitEuler`, `LeapfrogMidpoint`) | 1--2 | No | Symplectic/reversible partitioned ODE |
+| Native SRK (`Euler`, `EulerHeun`, `ItoMilstein`, `StratonovichMilstein`, `SRA1`, `ShARK`) | 0.5--1.5 (strong) | Method-dependent | Itô/Stratonovich SDE with `VirtualBrownianTree` |
 | `SSPRK33` | 3 | No | SSP coefficient 1 |
 | `SSPRK54` | 4 | No | Five-stage low-storage SSP |
 | `BDFMethod(1..5)` | 1--5 | Yes | Residual ODE/regular index-one DAE |
@@ -51,9 +54,10 @@ Unsupported problem/method/controller combinations fail before numerical executi
 | `MACSBDF2Method` | 2 | No | Backward-Euler startup and projected-extrapolated frozen algebraic LES |
 | `ChannelSBDF2Method` | 2 | No | Backward-Euler startup and restartable channel history |
 | `GaussLegendreIRK(1..3)` | 2, 4, or 6 | No | A-stable, symplectic collocation |
-| Geometric Euler/RKMK/CF | 1--4 | No | Retraction-based manifold integration |
-| Störmer--Verlet | 2 | No | Separable canonical Hamiltonians |
+| Geometric (`GeometricEuler`, `RKMK`, `CommutatorFreeSolver`, `SRKMK`) | 1--4 | No | Retraction-based manifold integration |
+| `StormerVerlet` | 2 | No | Separable canonical Hamiltonians |
 | Exponential Euler/Milstein | 1 | No | Matrix-free semilinear PDE/SPDE |
+| `DiffraxMethod(...)` *(optional `phydrax[diffrax]`)* | Solver-defined | Solver-defined | Optional external `diffrax.AbstractSolver` interop |
 
 `multirate_amr_schedule_plan(method, hierarchy)` binds a compatible third-order
 multirate identity to the complete `AMRTimeSchedulePlan`; solver-owned
@@ -66,7 +70,7 @@ whether each claim is verified.
 
 ## Additive IMEX
 
-```text
+```python
 problem = phx.solver.SplitDifferentialProblem(
     explicit_drift,
     implicit_drift,
@@ -75,10 +79,10 @@ problem = phx.solver.SplitDifferentialProblem(
     t1=1.0,
     problem_id="reaction-diffusion-split",
 )
-solution = phx.solver.solve_diffrax(
+solution = phx.solver.solve_differential(
     problem,
     save_times=jnp.linspace(0.0, 1.0, 101),
-    solver=dfx.KenCarp4(),
+    solver=phx.solver.KenCarp4(),
 )
 ```
 
@@ -243,10 +247,11 @@ selected receipt, stacked evidence, and ordered effects retain their ownership.
 
 ::: phydrax.solver.FixedStepReplayPolicy
 
-`solve_diffrax` and `solve_diffrax_ensemble` support terminal evidence and
-`granularity="output"` for explicitly requested save times. They do not present
-Diffrax's internal adaptive steps or progress callbacks as audited Phydrax
-iterations.
+Native `solve_differential` and `solve_differential_ensemble` support audited
+`IterationPlan` telemetry across `"terminal"`, `"output"`, `"step"`, and `"attempt"`
+granularities via `DifferentialIterationMetrics`, including device stop and host
+streaming. Optional `DiffraxMethod` interop restricts iteration telemetry to
+`"terminal"` and `"output"`.
 
 ## Fixed-step deterministic ensembles
 
@@ -542,7 +547,11 @@ run/resume/step/checkpoint lifecycle and an instantaneous statistics snapshot.
 
 ## Differentiation
 
-- Diffrax paths use the selected Diffrax adjoint.
+- Native `solve_differential` paths use the selected `AbstractTemporalAdjoint`:
+  `OnlineBinomialAdjoint` (default; supports bounded `max_steps` and unbounded
+  `max_steps=None` with `checkpoints >= 1`), `FrozenScheduleReplayAdjoint`,
+  `ForwardModeAdjoint`, `BacksolveAdjoint`, or `ImplicitAdjoint`. Optional
+  `DiffraxMethod` paths use the Diffrax adjoint supplied on the adapter.
 - Fixed native implicit methods differentiate every converged root implicitly.
 - Adaptive native BDF first realizes a mesh, then replays the accepted times, orders,
   and steps with those discrete choices stopped from differentiation.

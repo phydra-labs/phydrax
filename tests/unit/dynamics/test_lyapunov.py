@@ -32,7 +32,7 @@ def _flow_evolution(drift: Any, *, state_dimension: Any, system_id: Any) -> Any:
         state_layout=phx.dynamics.StateLayout((state_dimension,)),
         system_id=system_id,
     )
-    return phx.solver.DiffraxEvolution(system, rtol=1.0e-9, atol=1.0e-11)
+    return phx.solver.ContinuousEvolution(system, rtol=1.0e-9, atol=1.0e-11)
 
 
 def _time_grid(start: Any, end: Any, num_steps: Any, *, grid_id: Any) -> Any:
@@ -289,7 +289,7 @@ def test_linear_flow_and_resume_match_analytic_spectrum() -> None:
     np.testing.assert_allclose(whole.exponents, jnp.diag(matrix), atol=2.0e-8)
     np.testing.assert_allclose(resumed.exponents, whole.exponents, atol=2.0e-8)
     np.testing.assert_allclose(resumed.final_state, whole.final_state, atol=2.0e-8)
-    assert resumed.backend == "backend:diffrax"
+    assert resumed.backend == "backend:native"
     assert resumed.tangent_method == "jax-jvp:numerical-differential-flow"
 
 

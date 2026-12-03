@@ -24,7 +24,11 @@ from jax import core as jax_public_core
 from jax.extend import core as jax_core
 
 from ._fingerprint import canonical_fingerprint, canonical_json
-from ._jax_program import custom_jvp_rule_owner, stock_high_operation
+from ._jax_program import (
+    _custom_vjp_thunk_step,
+    custom_jvp_rule_owner,
+    stock_high_operation,
+)
 from ._strict import StrictModule
 from ._trainable import _global_reads, _hidden_arrays, NonTrainableState
 
@@ -203,11 +207,18 @@ def _abstract_array_payload(value: Any, path: str, /) -> dict[str, Any]:
         raise TypeError(
             f"Symbolic compiler dimensions at {path} need an explicit identity."
         )
+    raw_dtype = value.dtype
+    dtype_payload = (
+        str(raw_dtype)
+        if not isinstance(raw_dtype, np.dtype)
+        or jax.dtypes.issubdtype(raw_dtype, jax.dtypes.prng_key)
+        else raw_dtype.str
+    )
     return {
         "kind": "abstract-array",
         "type": _type_id(value),
         "shape": list(value.shape),
-        "dtype": np.dtype(value.dtype).str,
+        "dtype": dtype_payload,
         "weak_type": bool(value.weak_type),
         "sharding": _compiler_sharding_payload(value.sharding, f"{path}.sharding"),
         **extra,
@@ -247,11 +258,15 @@ class _CompilerPayload:
             )
         from jax._src.callback import pure_callback_p
         from jax._src.hijax import call_hi_primitive_p
+        from jax._src.lax import lax as jax_lax_src
         from jax._src.lax.control_flow.conditionals import platform_index_p
 
         self.primitives[pure_callback_p] = "jax.pure_callback"
         # Admitted only with an exact stock operation payload; see program().
         self.primitives[call_hi_primitive_p] = "jax._src.hijax.call_hi_primitive_p"
+        empty_p = getattr(jax_lax_src, "empty_p", None)
+        if isinstance(empty_p, jax_core.Primitive):
+            self.primitives[empty_p] = "jax.lax.empty_p"
         from equinox.internal import unvmap_all_p, unvmap_any_p, unvmap_max_p
 
         self.primitives.update(
@@ -478,6 +493,8 @@ class _CompilerPayload:
             return self.equinox_closure_payload(value, path)
         if isinstance(value, (eqx.filter_custom_jvp, jax.custom_jvp)):
             return self.custom_jvp_payload(value, path)
+        if isinstance(value, (eqx.filter_custom_vjp, jax.custom_vjp)):
+            return self.custom_vjp_payload(value, path)
         if isinstance(value, _TrivialClosureConvert):
             return {
                 "kind": "equinox-function-partition"
@@ -658,6 +675,41 @@ class _CompilerPayload:
         finally:
             self.callback_scope.pop()
 
+    def custom_vjp_payload(
+        self, value: eqx.filter_custom_vjp | jax.custom_vjp, path: str, /
+    ) -> dict[str, Any]:
+        if type(value) not in (eqx.filter_custom_vjp, jax.custom_vjp):
+            raise TypeError(
+                f"Unsupported custom-VJP owner subclass at {path}: {_type_id(value)}."
+            )
+        self.callback_scope.append(value)
+        try:
+            if isinstance(value, eqx.filter_custom_vjp):
+                return {
+                    "kind": "filtered-custom-vjp",
+                    "binding_scope": "lexical-callback",
+                    "function": self.parameter(value.fn, f"{path}.fn"),
+                    "forward": self.parameter(value.fn_fwd, f"{path}.fn_fwd"),
+                    "backward": self.parameter(value.fn_bwd, f"{path}.fn_bwd"),
+                }
+            return {
+                "kind": "custom-vjp",
+                "binding_scope": "lexical-callback",
+                "function": self.parameter(value.fun, f"{path}.fun"),
+                "forward": self.parameter(value.fwd, f"{path}.fwd"),
+                "backward": self.parameter(value.bwd, f"{path}.bwd"),
+                "nondiff_argnums": self.parameter(
+                    value.nondiff_argnums, f"{path}.nondiff_argnums"
+                ),
+                "symbolic_zeros": value.symbolic_zeros,
+                "optimize_remat": value.optimize_remat,
+                "with_logs": value.with_logs,
+                "with_accums": value.with_accums,
+                "generic_batching": value.generic_batching,
+            }
+        finally:
+            self.callback_scope.pop()
+
     def bound_callable(self, value: Any, path: str, /) -> Any:
         recursive = self.callback_reference(value)
         if recursive is not None:
@@ -782,6 +834,262 @@ class _CompilerPayload:
             }
         )
 
+    @staticmethod
+    def _unwrap_static_wrapper(item: Any, /) -> Any:
+        from jax._src.api_util import _HashableWithStrictTypeEquality
+        from jax._src.util import Unhashable
+
+        if isinstance(item, (Unhashable, _HashableWithStrictTypeEquality)):
+            return item.val
+        return item
+
+    @staticmethod
+    def _vjp_flatten_fwd_args(
+        arguments: tuple[Any, ...], path: str, /
+    ) -> tuple[Any, ...]:
+        from jax._src.linear_util import DebugInfo
+
+        if len(arguments) != 5:
+            raise TypeError(f"Unsupported custom-VJP flatten_fwd signature at {path}.")
+        symbolic_zeros, debug_primal, debug_fwd, in_tree, maybe_out_type = arguments
+        if (
+            not isinstance(debug_primal, DebugInfo)
+            or not isinstance(debug_fwd, DebugInfo)
+            or not callable(maybe_out_type)
+        ):
+            raise TypeError(f"Unsupported custom-VJP flatten_fwd metadata at {path}.")
+        return (symbolic_zeros, in_tree)
+
+    @staticmethod
+    def _vjp_flatten_bwd_args(
+        arguments: tuple[Any, ...], path: str, /
+    ) -> tuple[Any, ...]:
+        if len(arguments) != 6:
+            raise TypeError(f"Unsupported custom-VJP flatten_bwd signature at {path}.")
+        in_tree, in_avals, out_trees, primal_fun, symbolic_zeros, with_logs = arguments
+        if not callable(out_trees) or not callable(primal_fun):
+            raise TypeError(f"Unsupported custom-VJP flatten_bwd metadata at {path}.")
+        return (in_tree, in_avals, symbolic_zeros, with_logs)
+
+    @staticmethod
+    def _vjp_batch_subtrace_args(
+        arguments: tuple[Any, ...], path: str, /
+    ) -> tuple[Any, ...]:
+        if len(arguments) != 3:
+            raise TypeError(f"Unsupported custom-VJP batch_subtrace signature at {path}.")
+        tag, axis_data, input_dimensions = arguments
+        if not isinstance(tag, jax_core.TraceTag) or not isinstance(
+            input_dimensions, (list, tuple)
+        ):
+            raise TypeError(f"Unsupported custom-VJP batching metadata at {path}.")
+        return (axis_data, tuple(input_dimensions))
+
+    def vjp_transform_arguments(
+        self, generator: Any, arguments: tuple[Any, ...], path: str, /
+    ) -> Any:
+        from jax._src.api_util import _argnums_partial, _prepend_static_args
+        from jax._src.custom_derivatives import (
+            _flatten_bwd,
+            _flatten_fwd,
+            _handle_consts_in_bwd,
+        )
+        from jax._src.interpreters.batching import batch_subtrace
+
+        if generator is _flatten_fwd.args[0]:
+            return self._vjp_flatten_fwd_args(arguments, path)
+        if generator is _flatten_bwd.args[0]:
+            return self._vjp_flatten_bwd_args(arguments, path)
+        if generator is _argnums_partial.args[0]:
+            if len(arguments) != 2:
+                raise TypeError(
+                    f"Unsupported custom-VJP argnums_partial signature at {path}."
+                )
+            dyn_argnums, fixed_args = arguments
+            return (
+                dyn_argnums,
+                tuple(self._unwrap_static_wrapper(item) for item in fixed_args),
+            )
+        if generator is _prepend_static_args.args[0]:
+            return tuple(
+                tuple(self._unwrap_static_wrapper(item) for item in group)
+                for group in arguments
+            )
+        if generator is batch_subtrace.args[0]:
+            return self._vjp_batch_subtrace_args(arguments, path)
+        if generator is _handle_consts_in_bwd.args[0]:
+            if len(arguments) != 1:
+                raise TypeError(
+                    f"Unsupported custom-VJP const-handler signature at {path}."
+                )
+            (const_avals,) = arguments
+            return (tuple(const_avals),)
+        raise TypeError(f"Unsupported custom-VJP transformation at {path}.")
+
+    def vjp_transforms_payload(
+        self, owner: Any, path: str, /
+    ) -> list[tuple[str, str, Any]]:
+        return [
+            (
+                generator.__module__,
+                generator.__qualname__,
+                self.parameter(
+                    self.vjp_transform_arguments(generator, arguments, path), path
+                ),
+            )
+            for generator, arguments in owner.transforms
+        ]
+
+    def vjp_fwd_thunk_selector(self, thunk: Any, path: str, /) -> tuple[Any, str]:
+        step = _custom_vjp_thunk_step(thunk)
+        if step is None:
+            raise TypeError(f"Unsupported custom-VJP thunk at {path}.")
+        kind, payload = step
+        if kind == "dce":
+            inner_thunk, used_outs = payload
+            source, inner_selector = self.vjp_fwd_thunk_selector(inner_thunk, path)
+            return source, _compiler_fingerprint(
+                {"dce_used_outs": list(used_outs), "inner": inner_selector}
+            )
+        return self.vjp_fwd_owner_selector(payload, path)
+
+    def vjp_fwd_owner_selector(self, owner: Any, path: str, /) -> tuple[Any, str]:
+        transformations = self.vjp_transforms_payload(owner, path)
+        source = owner.f
+        lifted: dict[str, Any] | None = None
+        if isinstance(source, FunctionType):
+            if (
+                source.__module__ == "jax._src.custom_derivatives"
+                and source.__qualname__ == "lift_fwd.<locals>.fwd"
+            ):
+                captures = getclosurevars(source).nonlocals
+                source, selector = self.vjp_fwd_thunk_selector(
+                    captures["fwd_jaxpr_thunk"], path
+                )
+                lifted = {"num_consts": captures["num_consts"], "selector": selector}
+            elif (
+                source.__module__ == "equinox._ad"
+                and source.__qualname__
+                == "filter_custom_vjp._defvjp.<locals>.fn_fwd_wrapped"
+            ):
+                owner_vjp = getclosurevars(source).nonlocals["self"]
+                if (
+                    type(owner_vjp) is not eqx.filter_custom_vjp
+                    or owner_vjp.fn_fwd is None
+                ):
+                    raise TypeError(
+                        f"Unsupported filtered custom-VJP forward owner at {path}."
+                    )
+                source = owner_vjp.fn_fwd
+                lifted = {"kind": "filtered-custom-vjp-fwd"}
+        return source, _compiler_fingerprint(
+            {
+                "transformations": transformations,
+                "parameters": self.parameter(owner.params, path),
+                "input_type": self.parameter(owner.in_type, path),
+                "lifted": lifted,
+            }
+        )
+
+    def _batch_vjp_bwd_payload(
+        self, source: FunctionType, path: str, /
+    ) -> tuple[Any, dict[str, Any]]:
+        captures = getclosurevars(source).nonlocals
+        if not isinstance(captures["tag"], jax_core.TraceTag):
+            raise TypeError(f"Unsupported custom-VJP backward batching tag at {path}.")
+        in_dims_capture = captures["in_dims"]
+        if (
+            isinstance(in_dims_capture, FunctionType)
+            and in_dims_capture.__module__ == "jax._src.interpreters.batching"
+            and in_dims_capture.__qualname__
+            == "BatchTrace.process_custom_vjp_call.<locals>.bwd_in_dims"
+        ):
+            in_dims_value = getclosurevars(in_dims_capture).nonlocals["in_dims"]
+        elif isinstance(in_dims_capture, (list, tuple)):
+            in_dims_value = tuple(in_dims_capture)
+        else:
+            raise TypeError(f"Unsupported custom-VJP backward batching dims at {path}.")
+        inner_source, inner_selector = self.vjp_bwd_selector(captures["bwd"], path)
+        return inner_source, {
+            "kind": "batch-custom-vjp-bwd",
+            "axis_data": self.parameter(captures["axis_data"], f"{path}.axis_data"),
+            "in_dims": self.parameter(in_dims_value, f"{path}.in_dims"),
+            "out_dim_dests": self.parameter(
+                captures["out_dim_dests"], f"{path}.out_dim_dests"
+            ),
+            "selector": inner_selector,
+        }
+
+    def vjp_bwd_selector(self, owner: Any, path: str, /) -> tuple[Any, str]:
+        transformations = self.vjp_transforms_payload(owner, path)
+        source = owner.f
+        wrapped: dict[str, Any] | None = None
+        if isinstance(source, FunctionType):
+            if (
+                source.__module__ == "jax._src.interpreters.batching"
+                and source.__qualname__ == "batch_custom_vjp_bwd.<locals>.new_bwd"
+            ):
+                source, wrapped = self._batch_vjp_bwd_payload(source, path)
+            elif (
+                source.__module__ == "jax._src.custom_derivatives"
+                and source.__qualname__ == "_custom_vjp_call_dce.<locals>.dce_bwd"
+            ):
+                captures = getclosurevars(source).nonlocals
+                source, inner_selector = self.vjp_bwd_selector(captures["bwd"], path)
+                wrapped = {
+                    "kind": "dce-custom-vjp-bwd",
+                    "used_outs": self.parameter(
+                        tuple(captures["used_outs"]), f"{path}.used_outs"
+                    ),
+                    "out_avals": self.parameter(
+                        tuple(captures["call_jaxpr"].out_avals), f"{path}.out_avals"
+                    ),
+                    "selector": inner_selector,
+                }
+            elif (
+                source.__module__ == "equinox._ad"
+                and source.__qualname__
+                == "filter_custom_vjp._defvjp.<locals>.fn_bwd_wrapped"
+            ):
+                owner_vjp = getclosurevars(source).nonlocals["self"]
+                if (
+                    type(owner_vjp) is not eqx.filter_custom_vjp
+                    or owner_vjp.fn_bwd is None
+                ):
+                    raise TypeError(
+                        f"Unsupported filtered custom-VJP backward owner at {path}."
+                    )
+                source = owner_vjp.fn_bwd
+                wrapped = {"kind": "filtered-custom-vjp-bwd"}
+        return source, _compiler_fingerprint(
+            {
+                "transformations": transformations,
+                "parameters": self.parameter(owner.params, path),
+                "input_type": self.parameter(owner.in_type, path),
+                "wrapped": wrapped,
+            }
+        )
+
+    def custom_vjp_equation_params(
+        self, raw_params: Mapping[str, Any], path: str, /
+    ) -> dict[str, Any]:
+        params = dict(raw_params)
+        fwd_thunk = params.pop("fwd_jaxpr_thunk")
+        bwd_owner = params.pop("bwd")
+        params.pop("out_trees")
+        fwd_source, fwd_selector = self.vjp_fwd_thunk_selector(fwd_thunk, f"{path}.fwd")
+        bwd_source, bwd_selector = self.vjp_bwd_selector(bwd_owner, f"{path}.bwd")
+        declaration = {
+            "kind": "bound-custom-vjp",
+            "fwd_source": self.bound_callable(fwd_source, f"{path}.fwd"),
+            "fwd_selector": fwd_selector,
+            "bwd_source": self.bound_callable(bwd_source, f"{path}.bwd"),
+            "bwd_selector": bwd_selector,
+        }
+        declaration_id = _compiler_fingerprint(declaration)
+        self.rules.setdefault(declaration_id, declaration)
+        params["vjp_rule"] = {"declaration_id": declaration_id}
+        return params
+
     def program(self, value: Any, path: str, /, *, dynamic_captures: bool) -> Any:
         key = (value, dynamic_captures, self.callback_scope_key())
         if key in self.memo:
@@ -842,6 +1150,8 @@ class _CompilerPayload:
                 declaration_id = _compiler_fingerprint(declaration)
                 self.rules.setdefault(declaration_id, declaration)
                 params["jvp_rule"] = {"declaration_id": declaration_id}
+            elif primitive is jax_core.primitives.custom_vjp_call_p:
+                params = self.custom_vjp_equation_params(params, equation_path)
             elif (operation := stock_high_operation(equation)) is not None:
                 # Stock operation objects are identified by their exact
                 # operation, static parameters and input/output type trees.

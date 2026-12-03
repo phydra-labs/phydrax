@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, final
 
 import equinox as eqx
 import jax
@@ -259,7 +259,12 @@ class HybridEventActionResult(StrictModule):
 
 
 class HybridEventTape(StrictModule, NonTrainableState):
-    """Canonical fixed-capacity event/reset/saltation replay record."""
+    """Fixed-capacity event/reset record with separately qualified saltation evidence.
+
+    A recorded event may lack a numerical residual or physical transversality.
+    Unavailable diagnostics may be NaN; ``active`` does not certify saltation
+    or a usable log Jacobian.
+    """
 
     event_indices: Array
     event_times: Array
@@ -667,10 +672,14 @@ def localize_hybrid_event_root(
 
 
 def _event_differentials(
-    plan: HybridEventPlan, time: Array, state_before: Array, args: Any, /
-) -> tuple[Array, Array, Array, Array, Array, Array]:
+    plan: HybridEventPlan,
+    time: Array,
+    state_before: Array,
+    state_after: Array,
+    args: Any,
+    /,
+) -> tuple[Array, Array, Array]:
     guard = plan.guard_plan.guard
-    state_after = jnp.asarray(plan.reset(time, state_before, args))
     guard_time = jax.jvp(
         lambda value: guard(value, state_before, args),
         (time,),
@@ -691,7 +700,79 @@ def _event_differentials(
     )[1]
     denominator = guard_time + jnp.vdot(normal, before)
     jump = after - reset_time - reset_before
-    return state_after, normal, before, jump, denominator, guard_time
+    return normal, jump, denominator
+
+
+@final
+class _SaltationDiagnostics(StrictModule):
+    matrix: Array
+    transversality: Array
+    successful: Array
+    determinant_sign: Array
+    log_abs_determinant: Array
+    log_jacobian_valid: Array
+
+
+def _saltation_at_root(
+    plan: HybridEventPlan,
+    time: Array,
+    state: Array,
+    state_after: Array,
+    args: Any,
+    root_successful: Array,
+    /,
+) -> _SaltationDiagnostics:
+    """Evaluate physical saltation for the already selected root."""
+    normal, jump, denominator = _event_differentials(plan, time, state, state_after, args)
+    if plan.dense_diagnostics:
+        if state.size > plan.max_dense_dimension:
+            raise ValueError(
+                "Explicit-ODE dense event diagnostics exceed max_dense_dimension."
+            )
+        transverse = jnp.isfinite(denominator) & (
+            jnp.abs(denominator) > plan.grazing_tolerance
+        )
+        root_successful = root_successful & transverse
+        reset_jacobian = jax.jacfwd(lambda value: plan.reset(time, value, args))(state)
+        saltation = reset_jacobian + ein.contract(
+            "...i,...j->...ij", jump, normal
+        ) / jnp.where(root_successful, denominator, jnp.nan)
+    else:
+        saltation = jnp.zeros((0, 0), dtype=state.dtype)
+    successful = root_successful & _tree_finite(saltation)
+    saltation = jnp.where(successful, saltation, jnp.nan)
+    square = (
+        plan.dense_diagnostics
+        and saltation.ndim == 2
+        and saltation.shape[0] == saltation.shape[1]
+    )
+    if square:
+        factorization = factorize(
+            DenseLinearOperator(
+                saltation, operator_id=f"{plan.plan_id}:saltation-matrix"
+            ),
+            FactorizationPolicy("lu"),
+        )
+        determinant_sign = factorization.determinant_sign()
+        log_abs_determinant = factorization.log_abs_determinant()
+        log_valid = (
+            successful
+            & jnp.isfinite(log_abs_determinant)
+            & jnp.isfinite(determinant_sign)
+            & (determinant_sign != 0)
+        )
+    else:
+        determinant_sign = jnp.asarray(jnp.nan, dtype=state.real.dtype)
+        log_abs_determinant = jnp.asarray(jnp.nan, dtype=state.real.dtype)
+        log_valid = jnp.asarray(False)
+    return _SaltationDiagnostics(
+        saltation,
+        denominator,
+        successful,
+        determinant_sign,
+        log_abs_determinant,
+        log_valid,
+    )
 
 
 def localize_hybrid_event(
@@ -713,55 +794,22 @@ def localize_hybrid_event(
     root = localize_hybrid_event_root(
         plan, state_at_time, left_time, right_time, args=args
     )
-    time, state = root.event_time, root.state_before
-    _, normal, _, jump, denominator, _ = _event_differentials(plan, time, state, args)
-    if plan.dense_diagnostics:
-        if state.size > plan.max_dense_dimension:
-            raise ValueError(
-                "Explicit-ODE dense event diagnostics exceed max_dense_dimension."
-            )
-        reset_jacobian = jax.jacfwd(lambda value: plan.reset(time, value, args))(state)
-        saltation = reset_jacobian + ein.contract(
-            "...i,...j->...ij", jump, normal
-        ) / jnp.where(root.successful, denominator, jnp.nan)
-    else:
-        saltation = jnp.zeros((0, 0), dtype=state.dtype)
-    successful = root.successful & _tree_finite(saltation)
-    saltation = jnp.where(successful, saltation, jnp.nan)
-    square = (
-        plan.dense_diagnostics
-        and saltation.ndim == 2
-        and saltation.shape[0] == saltation.shape[1]
+    diagnostics = _saltation_at_root(
+        plan, root.event_time, root.state_before, root.state_after, args, root.successful
     )
-    if square:
-        factorization = factorize(
-            DenseLinearOperator(
-                saltation, operator_id=f"{plan.plan_id}:saltation-matrix"
-            ),
-            FactorizationPolicy("lu"),
-        )
-        determinant_sign = factorization.determinant_sign()
-        log_abs_determinant = factorization.log_abs_determinant()
-        log_valid = (
-            successful & jnp.isfinite(log_abs_determinant) & (determinant_sign != 0)
-        )
-    else:
-        determinant_sign = jnp.asarray(jnp.nan, dtype=state.real.dtype)
-        log_abs_determinant = jnp.asarray(jnp.nan, dtype=state.real.dtype)
-        log_valid = jnp.asarray(False)
     return HybridEventSensitivityResult(
-        time,
-        state,
+        root.event_time,
+        root.state_before,
         root.state_after,
-        saltation,
+        diagnostics.matrix,
         root.guard_residual,
-        denominator,
+        diagnostics.transversality,
         root.grazing,
         root.simultaneous,
-        successful,
-        determinant_sign,
-        log_abs_determinant,
-        log_valid,
+        diagnostics.successful,
+        diagnostics.determinant_sign,
+        diagnostics.log_abs_determinant,
+        diagnostics.log_jacobian_valid,
         plan.plan_id,
     )
 

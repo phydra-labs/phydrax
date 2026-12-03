@@ -1,6 +1,5 @@
 from typing import Any
 
-import diffrax as dfx
 import jax.numpy as jnp
 
 import phydrax as phx
@@ -101,7 +100,7 @@ def test_unknown_or_unsupported_temporal_derivatives_are_stopped() -> None:
         assert contract.supported_surfaces == ()
 
 
-def test_adaptive_diffrax_solve_exposes_its_frozen_schedule_contract() -> None:
+def test_adaptive_differential_solve_exposes_its_frozen_schedule_contract() -> None:
     problem = phx.solver.DifferentialProblem(
         lambda time, state, rate: -rate * state,
         jnp.asarray([1.0]),
@@ -110,12 +109,12 @@ def test_adaptive_diffrax_solve_exposes_its_frozen_schedule_contract() -> None:
         args=jnp.asarray(1.0),
         problem_id="temporal-contract-decay",
     )
-    solution = phx.solver.solve_diffrax(
+    solution = phx.solver.solve_differential(
         problem,
         save_times=jnp.asarray([0.0, 1.0]),
-        adjoint=dfx.RecursiveCheckpointAdjoint(checkpoints=8),
+        adjoint=phx.solver.OnlineBinomialAdjoint(checkpoints=8),
     )
-    # ty: ignore[missing-union-attribute]
+    assert solution.temporal_evidence is not None
     contract = solution.temporal_evidence.differentiation.derivative_contract
 
     assert contract.route is DerivativeRoute.UNROLLED

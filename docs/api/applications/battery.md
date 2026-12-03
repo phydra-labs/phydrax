@@ -124,7 +124,7 @@ safety, lifetime, fast-charge, or arbitrary-cell predictive claim is made.
 
 ---
 
-::: phydrax.applications.battery.BatteryDiffraxSolvePlan
+::: phydrax.applications.battery.BatteryODESolvePlan
 
 ::: phydrax.applications.battery.BatteryDAESolvePlan
 

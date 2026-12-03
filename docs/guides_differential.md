@@ -465,12 +465,39 @@ solution = phx.solver.solve_rough_differential(
 
 Solver selection is object-based. `RoughEuler()` consumes level one,
 `Davie()` consumes levels one and two, and `LogODE()` integrates the primitive
-logarithmic vector field on every control interval with Diffrax. The result
-retains the solver object, stable `solver_name` and resolved-configuration
-`solver_id`, canonical `state_geometry_id`, interval `statuses`, and Diffrax
-step `statistics`. These identifiers also propagate into stochastic-trajectory
-metadata. The classical Euler and Davie solvers retain their direct
-fixed-partition updates.
+logarithmic vector field on every control interval with Phydrax's native
+`solve_differential` engine (`Tsit5`, `PIDController` or `ConstantStepSize`, and
+`OnlineBinomialAdjoint`). The result retains the solver object, stable
+`solver_name` and resolved-configuration `solver_id`, canonical
+`state_geometry_id`, interval `statuses`, and native temporal step `statistics`.
+These identifiers also propagate into stochastic-trajectory metadata. The
+classical Euler and Davie solvers retain their direct fixed-partition updates.
+
+### Native temporal integration and optional Diffrax interop
+
+Outside rough paths, ordinary, additive IMEX, stochastic, controlled, and delay
+differential equations execute natively in JAX via `solve_differential`,
+`solve_differential_ensemble`, `solve_controlled_differential`, `solve_delay`,
+and `solve_delay_segmented` (`backend:native`, provenance
+`solver:native:{Name}` and `temporal:native:{Name}`). Built-in native components
+cover ERK (`Euler`, `Heun`, `ExplicitMidpoint`, `Ralston`, `Bosh3`, `Tsit5`,
+`Dopri5`, `Dopri8`, `ReversibleHeun`), ESDIRK (`ImplicitEuler`,
+`Kvaerno3`--`Kvaerno5`), ARK/IMEX (`KenCarp3`--`KenCarp5`, `Sil3`), partitioned
+(`SemiImplicitEuler`, `LeapfrogMidpoint`), SSPRK (`SSPRK33`, `SSPRK54`),
+geometric (`GeometricEuler`, `StormerVerlet`, `RKMK`, `CommutatorFreeSolver`,
+`SRKMK`), and stochastic Runge--Kutta (`Euler`, `EulerHeun`, `ItoMilstein`,
+`StratonovichMilstein`, `SRA1`, `ShARK`) solvers paired with
+`ImplicitStagePolicy`/`StageJacobianReusePolicy`, native controllers
+(`ConstantStepSize`, `StepTo`, `PIDController`, `ClipStepSizeController`),
+continuous events (`DifferentialEvent`, `DifferentialEventCondition`,
+`SteadyStateCondition`, `TemporalStatus`), adjoints (`OnlineBinomialAdjoint`
+including unbounded `max_steps=None` with `checkpoints >= 1`,
+`FrozenScheduleReplayAdjoint`, `ForwardModeAdjoint`, `BacksolveAdjoint`,
+`ImplicitAdjoint`), local/dense interpolations, and `VirtualBrownianTree`.
+`diffrax` (with transitive `lineax` and `optimistix`) is no longer a core
+dependency; install `pip install "phydrax[diffrax]"` only when delegating to an
+external `diffrax.AbstractSolver` via `solver=phx.solver.DiffraxMethod(...)`. See
+[API → Solver → Differential equations](api/solver/differential.md).
 
 The standard primitive bracket uses the Davie word convention:
 

@@ -1,6 +1,9 @@
+#
+# Copyright © 2026 PHYDRA, Inc. All rights reserved.
+#
+
 from typing import Any
 
-import diffrax as dfx
 import jax.numpy as jnp
 import jax.random as jr
 import pytest
@@ -18,7 +21,7 @@ def _quaternion_coordinates(base_shape: Any = (1,)) -> Any:
     return algebra, coordinates
 
 
-def test_diffrax_coordinates_preserve_quaternion_public_layout() -> None:
+def test_differential_coordinates_preserve_quaternion_public_layout() -> None:
     algebra, coordinates = _quaternion_coordinates()
     product = algebra.prepare_product()
     imaginary = jnp.asarray([0.0, 1.0, 0.0, 0.0])
@@ -28,14 +31,14 @@ def test_diffrax_coordinates_preserve_quaternion_public_layout() -> None:
         t0=0.0,
         t1=0.2,
     )
-    solution = phx.solver.solve_diffrax(
+    solution = phx.solver.solve_differential(
         problem,
         save_times=jnp.asarray([0.2]),
         state_coordinates=coordinates,
         rtol=1e-9,
         atol=1e-11,
     )
-    # ty: ignore[missing-union-attribute]
+    assert solution.temporal_evidence is not None
     evidence = solution.temporal_evidence.state_coordinates
 
     assert solution.states.shape == (1, 1, 4)
@@ -59,18 +62,18 @@ def test_delay_and_segmented_delay_accept_real_algebra_coordinates() -> None:
         t1=0.2,
     )
     times = jnp.asarray([0.0, 0.1, 0.2])
-    whole = phx.solver.solve_diffrax_delay(
+    whole = phx.solver.solve_delay(
         problem,
         save_times=times,
-        solver=dfx.Euler(),
-        stepsize_controller=dfx.ConstantStepSize(),
+        solver=phx.solver.Euler(),
+        stepsize_controller=phx.solver.ConstantStepSize(),
         dt0=0.05,
     )
-    segmented = phx.solver.solve_diffrax_delay_segmented(
+    segmented = phx.solver.solve_delay_segmented(
         problem,
         save_times=times,
-        solver=dfx.Euler(),
-        stepsize_controller=dfx.ConstantStepSize(),
+        solver=phx.solver.Euler(),
+        stepsize_controller=phx.solver.ConstantStepSize(),
         dt0=0.05,
         max_segments=8,
     )

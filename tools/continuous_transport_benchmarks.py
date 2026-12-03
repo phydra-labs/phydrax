@@ -30,11 +30,11 @@ class _LinearField(eqx.Module):
     shift: jnp.ndarray
 
     def __init__(self, matrix: Any, shift: Any = None) -> None:
-        self.matrix = jnp.asarray(matrix, dtype="float64")
+        self.matrix = jnp.asarray(matrix, dtype=jnp.float64)
         self.shift = (
             jnp.zeros((self.matrix.shape[0],))
             if shift is None
-            else jnp.asarray(shift, dtype="float64")
+            else jnp.asarray(shift, dtype=jnp.float64)
         )
 
     def __call__(self, time: Any, state: Any, args: Any) -> Any:
@@ -49,15 +49,19 @@ class _EndpointVelocity(eqx.Module):
 
 
 def _timings(function: Any, arguments: Any, *, repetitions: int) -> Any:
-    jitted = eqx.filter_jit(function)
+    dynamic, static = eqx.partition(arguments, eqx.is_array)
+
+    def _entry(leaves: Any) -> Any:
+        return function(*eqx.combine(leaves, static))
+
+    jitted = jax.jit(_entry)
     compiled, compilation = measure_lower_and_compile(
-        # ty: ignore[missing-attribute]
-        lambda: jitted.lower(*arguments),
+        lambda: jitted.lower(dynamic),
         lambda lowered: lowered.compile(),
     )
-    result, first_execution_seconds = measure_synchronized(lambda: compiled(*arguments))
+    result, first_execution_seconds = measure_synchronized(lambda: compiled(dynamic))
     _, steady = measure_repeated(
-        lambda: compiled(*arguments),
+        lambda: compiled(dynamic),
         warmup=0,
         repeats=int(repetitions),
     )
@@ -81,14 +85,14 @@ def _normal(dimension: int, *, location: Any = None, covariance: Any = None) -> 
 
 
 def _flow(matrix: Any, *, shift: Any = None) -> Any:
-    matrix = jnp.asarray(matrix, dtype="float64")
+    matrix = jnp.asarray(matrix, dtype=jnp.float64)
     dimension = matrix.shape[0]
     system = phx.dynamics.ContinuousSystem(
         _LinearField(matrix, shift),
         state_layout=phx.dynamics.StateLayout((dimension,)),
         system_id=f"benchmark-linear-flow-{dimension}",
     )
-    evolution = phx.solver.DiffraxEvolution(
+    evolution = phx.solver.ContinuousEvolution(
         system,
         rtol=2e-8,
         atol=2e-10,
@@ -204,7 +208,7 @@ def benchmark_endpoint_physics_case(*, repetitions: int) -> dict[str, Any]:
         target=jnp.full((1, 1), jnp.e),
         source_indices=jnp.zeros((1,), dtype=jnp.int32),
         target_indices=jnp.zeros((1,), dtype=jnp.int32),
-        valid=jnp.ones((1,), dtype="bool"),
+        valid=jnp.ones((1,), dtype=jnp.bool_),
         log_weights=jnp.zeros((1,)),
         context={"desired": jnp.full((1, 1), jnp.e)},
         coupling_id="benchmark-exponential-endpoint",
@@ -220,7 +224,7 @@ def benchmark_endpoint_physics_case(*, repetitions: int) -> dict[str, Any]:
         state=jnp.ones((1, 1)),
         time=jnp.zeros((1,)),
         target_velocity=jnp.zeros((1, 1)),
-        valid=jnp.ones((1,), dtype="bool"),
+        valid=jnp.ones((1,), dtype=jnp.bool_),
         log_weights=jnp.zeros((1,)),
         context={"desired": jnp.full((1, 1), jnp.e)},
         evaluation_key=jr.key(91),

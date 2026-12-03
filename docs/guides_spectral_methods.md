@@ -941,11 +941,13 @@ weighted-orthonormal Laplacian modes and then projects them into full complex
 storage. Its complex modal columns preserve conjugate symmetry under real Wiener
 coefficients; independent one-sided Fourier modes are never substituted.
 
-Diffrax solves keep this public modal state complex but execute it as one coupled
-real system with backend shape `(2,) + modal_shape`. The adapter applies the same
-real Wiener controls to both components and reconstructs complex states before every
-spectral callback, event, dense query, and saved output. Explicit native-complex and
-reject policies remain available through `DiffraxComplexStatePolicy`.
+Native `solve_differential` and `solve_differential_ensemble` calls integrate this
+public complex modal state directly under the default `ComplexStatePolicy("native")`.
+Selecting `ComplexStatePolicy("real_coordinates")` instead executes it as one coupled
+real system in isometric real coordinates, applying the same real Wiener controls to
+both components and reconstructing complex states before every spectral callback,
+event, dense query, and saved output; `ComplexStatePolicy("reject")` refuses complex
+states.
 
 The compiled state is modal. Use `compiled.project_state` for initial data and
 `compiled.reconstruct_state` for observables and output. Constant-coefficient scalar

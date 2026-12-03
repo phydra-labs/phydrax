@@ -10,6 +10,7 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import Array
 
 from phydrax.typing import PyTree
@@ -51,9 +52,10 @@ def _matching_arrays(
 def _sum_scalars(values: list[Array], /) -> Array:
     if not values:
         raise ValueError("A pairing requires at least one array leaf.")
-    total = values[0]
+    out_dtype = np.result_type(*(value.dtype for value in values))
+    total = values[0].astype(out_dtype)
     for value in values[1:]:
-        total = total + value
+        total = total + value.astype(out_dtype)
     return total
 
 

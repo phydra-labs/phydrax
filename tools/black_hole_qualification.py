@@ -370,14 +370,11 @@ _PROFILE_METADATA: dict[str, dict[str, object]] = {
 
 PROFILE_NAMES = tuple(_PROFILE_METADATA)
 _RUNTIME_DEPENDENCIES = (
-    "diffrax",
     "equinox",
     "jax",
     "jaxlib",
     "jaxtyping",
-    "lineax",
     "numpy",
-    "optimistix",
 )
 
 

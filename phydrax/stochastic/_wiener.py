@@ -9,33 +9,20 @@ from collections.abc import Sequence
 from math import isfinite, prod
 from typing import Literal, TypeAlias
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
 from jax import Array, core as jax_core
-from jax.typing import DTypeLike
+from jax.typing import ArrayLike, DTypeLike
 
 from .._strict import StrictModule
 from ..typing import parse, PRNGKey
+from ._brownian_tree import _validate_brownian_key, LevyAreaKind, VirtualBrownianTree
 
 
-LevyAreaKind: TypeAlias = Literal["brownian", "space_time", "space_time_time"]
 WienerAlgorithm: TypeAlias = Literal["virtual_tree"]
-
-
-def _validated_key(key: PRNGKey, /) -> Array:
-    try:
-        key_data = jr.key_data(key)
-    except (TypeError, ValueError) as exc:
-        raise TypeError(
-            "WienerRealization root_key must be a scalar JAX PRNG key."
-        ) from exc
-    if key_data.shape != (2,):
-        raise ValueError("WienerRealization root_key must be one scalar JAX PRNG key.")
-    return key
 
 
 def _digest_array(digest: hashlib._Hash, value: Array, /) -> None:
@@ -170,7 +157,7 @@ class WienerRealization(StrictModule):
         _path_indices: Array | None = None,
         _path_signs: Array | None = None,
     ) -> None:
-        key = _validated_key(root_key)
+        key = _validate_brownian_key(root_key, "root_key")
         if len(support) != 2:
             raise ValueError("WienerRealization support must contain exactly two bounds.")
         start, end = (float(value) for value in support)
@@ -223,7 +210,7 @@ class WienerRealization(StrictModule):
                 )
             signs = eqx.error_if(
                 signs,
-                ~jnp.all((signs == 1.0) | (signs == -1.0)),
+                ~jnp.all((signs == jnp.float64(1.0)) | (signs == jnp.float64(-1.0))),
                 "WienerRealization path signs must be +1 or -1.",
             )
 
@@ -340,7 +327,7 @@ class WienerRealization(StrictModule):
         if pairs <= 0:
             raise ValueError("num_pairs must be positive.")
         indices = jnp.repeat(jnp.arange(pairs, dtype=jnp.uint32), 2)
-        signs = jnp.tile(jnp.asarray([1.0, -1.0]), pairs)
+        signs = jnp.tile(jnp.asarray([1.0, -1.0], dtype=jnp.float64), pairs)
         return cls(
             root_key,
             noise_shape,
@@ -369,10 +356,51 @@ class WienerRealization(StrictModule):
         keys = jax.vmap(lambda index: jr.fold_in(self.root_key, index))(flat_indices)
         return keys.reshape(self.sample_shape + tuple(self.root_key.shape))
 
+    def brownian_tree(
+        self,
+        path_key: PRNGKey | None = None,
+        *,
+        dtype: DTypeLike = jnp.float64,
+        levy_area: LevyAreaKind | None = None,
+    ) -> VirtualBrownianTree:
+        """Construct a native :class:`VirtualBrownianTree` on this realization's support.
+
+        When ``path_key`` is omitted, ``sample_shape`` must be empty and the single
+        canonical path key is used. Pass one scalar key from :attr:`path_keys` when
+        constructing a tree for a specific path inside a batched realization.
+        """
+        if path_key is None:
+            if self.sample_shape:
+                raise ValueError(
+                    "WienerRealization.brownian_tree requires an explicit scalar "
+                    "path_key when sample_shape is non-empty."
+                )
+            resolved_key = self.path_keys
+            resolved_sign: ArrayLike = self.path_signs
+        else:
+            resolved_key = parse(path_key, PRNGKey, "path_key")
+            resolved_sign = 1.0
+        resolved_levy = (
+            self.levy_area
+            if levy_area is None
+            else parse(levy_area, LevyAreaKind, "levy_area")
+        )
+        support_start, support_end = self.support
+        return VirtualBrownianTree(
+            t0=support_start,
+            t1=support_end,
+            tol=self.tolerance,
+            shape=self.noise_shape,
+            key=resolved_key,
+            dtype=dtype,
+            levy_area=resolved_levy,
+            sign=resolved_sign,
+        )
+
     def increments(
         self,
-        starts: Array,
-        ends: Array,
+        starts: ArrayLike,
+        ends: ArrayLike,
         /,
         *,
         dtype: DTypeLike = jnp.float64,
@@ -388,16 +416,18 @@ class WienerRealization(StrictModule):
             raise ValueError(
                 "WienerRealization.increments requires levy_area='brownian'."
             )
-        start = jnp.asarray(starts)
-        end = jnp.asarray(ends, dtype=start.dtype)
+        start = jnp.asarray(starts, dtype=jnp.float64)
+        end = jnp.asarray(ends, dtype=jnp.float64)
         if start.shape != end.shape:
             raise ValueError("Wiener increment bounds must have matching shapes.")
         support_start, support_end = self.support
+        span = jnp.float64(support_end - support_start)
+        margin = jnp.float64(64.0) * jnp.finfo(jnp.float64).eps * span
         invalid_interval = (
             jnp.any(~jnp.isfinite(start))
             | jnp.any(~jnp.isfinite(end))
-            | jnp.any(start < support_start)
-            | jnp.any(end > support_end)
+            | jnp.any(start < jnp.float64(support_start) - margin)
+            | jnp.any(end > jnp.float64(support_end) + margin)
             | jnp.any(end < start)
         )
         start = eqx.error_if(
@@ -412,15 +442,8 @@ class WienerRealization(StrictModule):
         signs = self.path_signs.reshape((-1,))
 
         def evaluate_path(path_key: Array, sign: Array) -> Array:
-            path = dfx.VirtualBrownianTree(
-                t0=support_start,
-                t1=support_end,
-                tol=self.tolerance,
-                shape=jax.ShapeDtypeStruct(self.noise_shape, resolved_dtype),
-                key=path_key,
-                levy_area=dfx.BrownianIncrement,
-            )
-            values = jnp.asarray(jax.vmap(path.evaluate)(flat_starts, flat_ends))
+            path = self.brownian_tree(path_key, dtype=resolved_dtype)
+            values = jax.vmap(path.evaluate_increment)(flat_starts, flat_ends)
             return jnp.asarray(sign, dtype=resolved_dtype) * values
 
         values = jax.vmap(evaluate_path)(keys, signs)

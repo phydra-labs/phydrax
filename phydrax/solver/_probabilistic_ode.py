@@ -1910,7 +1910,7 @@ def solve_probabilistic_ode(
 ) -> ProbabilisticODESolution:
     """Solve a deterministic ``DifferentialProblem`` by Gaussian ODE filtering.
 
-    The implementation is native JAX and never dispatches to Diffrax. Numerical
+    The implementation is a standalone native JAX Gaussian filter. Numerical
     IWP diffusion, process discrepancy, residual observation noise, initial
     condition uncertainty, and parameter uncertainty remain separate covariance
     components through filtering and Rauch--Tung--Striebel smoothing.
@@ -1942,7 +1942,7 @@ def solve_probabilistic_ode(
     requested_times = validate_save_times(problem.t0, problem.t1, save_times)
     state = jnp.asarray(problem.initial_state)
     if not jnp.issubdtype(state.dtype, jnp.inexact):
-        state = state.astype("float64")
+        state = state.astype(jnp.float64)
     if jnp.iscomplexobj(state):
         raise TypeError("Probabilistic ODE integration requires a real-valued state.")
     state_size = state.size

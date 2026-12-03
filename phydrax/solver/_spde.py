@@ -458,6 +458,82 @@ class SemidiscreteSPDE(StrictModule):
         )
 
 
+def _validate_spde_noise_and_state(
+    state: Array,
+    spatial_discretization: SpatialDiscretization,
+    diffusion: Callable[[Array, Array, Any], ArrayLike] | None,
+    noise_basis: SpatialNoiseBasis | None,
+    noise_shape: Sequence[int] | None,
+    basis_id: str | None,
+    noise_structure: NoiseStructure | None,
+    /,
+) -> tuple[
+    tuple[int, ...],
+    str | None,
+    NoiseStructure,
+    Callable[[Array, Array, Any], ArrayLike] | None,
+]:
+    state_shape = tuple(state.shape)
+    if noise_basis is not None:
+        if not isinstance(noise_basis, SpatialNoiseBasis):
+            raise TypeError("noise_basis must be a SpatialNoiseBasis or None.")
+        if (
+            jnp.iscomplexobj(noise_basis.diffusion) or jnp.iscomplexobj(noise_basis.modes)
+        ) and not jnp.iscomplexobj(state):
+            raise TypeError(
+                "Complex spatial noise_basis requires a complex-valued initial_state."
+            )
+        if noise_basis.state_shape != state_shape:
+            raise ValueError(
+                "noise basis state shape must match initial_state exactly; "
+                f"got {noise_basis.state_shape} and {state_shape}."
+            )
+        expected_field_space_id = spatial_discretization.field_spaces[0].field_space_id
+        if noise_basis.field_space_id != expected_field_space_id:
+            raise ValueError(
+                "noise basis field_space_id must match the spatial state field space."
+            )
+        resolved_noise_shape = noise_basis.noise_shape
+        if noise_shape is not None and tuple(noise_shape) != resolved_noise_shape:
+            raise ValueError("noise_shape must agree with noise_basis.rank.")
+        if basis_id is not None and str(basis_id) != noise_basis.basis_id:
+            raise ValueError("basis_id must agree with noise_basis.basis_id.")
+        effective_diffusion: Callable[[Array, Array, Any], ArrayLike] = (
+            _ConstantBasisDiffusion(noise_basis)
+            if diffusion is None
+            else _BasisAmplitudeDiffusion(diffusion, noise_basis)
+        )
+        resolved_structure: NoiseStructure = (
+            ("additive" if diffusion is None else "general")
+            if noise_structure is None
+            else noise_structure
+        )
+        return (
+            resolved_noise_shape,
+            noise_basis.basis_id,
+            resolved_structure,
+            effective_diffusion,
+        )
+    if diffusion is not None:
+        if noise_shape is None:
+            raise ValueError(
+                "noise_shape is required for stochastic problems without a noise basis."
+            )
+        resolved_noise_shape = tuple(noise_shape)
+        if not resolved_noise_shape or any(size <= 0 for size in resolved_noise_shape):
+            raise ValueError("noise_shape must contain positive dimensions.")
+        resolved_basis_id = None if basis_id is None else str(basis_id)
+        if resolved_basis_id == "":
+            raise ValueError("basis_id must be non-empty or None.")
+        resolved_structure = "general" if noise_structure is None else noise_structure
+        return resolved_noise_shape, resolved_basis_id, resolved_structure, diffusion
+    if noise_shape is not None or basis_id is not None or noise_structure is not None:
+        raise ValueError(
+            "noise_shape, basis_id, and noise_structure are only valid for stochastic problems."
+        )
+    return (), None, "general", None
+
+
 def semidiscretize_spde(
     drift: Callable[[Array, Array, Any], ArrayLike],
     initial_state: ArrayLike,
@@ -508,57 +584,20 @@ def semidiscretize_spde(
             raise TypeError("semilinear_drift must be a SemilinearDrift or None.")
         if semilinear_drift.state_shape != state_shape:
             raise ValueError("semilinear_drift state_shape must match initial_state.")
-    if noise_basis is not None:
-        if not isinstance(noise_basis, SpatialNoiseBasis):
-            raise TypeError("noise_basis must be a SpatialNoiseBasis or None.")
-        if noise_basis.state_shape != state_shape:
-            raise ValueError(
-                "noise basis state shape must match initial_state exactly; "
-                f"got {noise_basis.state_shape} and {state_shape}."
-            )
-        expected_field_space_id = spatial_discretization.field_spaces[0].field_space_id
-        if noise_basis.field_space_id != expected_field_space_id:
-            raise ValueError(
-                "noise basis field_space_id must match the spatial state field space."
-            )
-        resolved_noise_shape = noise_basis.noise_shape
-        if noise_shape is not None and tuple(noise_shape) != resolved_noise_shape:
-            raise ValueError("noise_shape must agree with noise_basis.rank.")
-        if basis_id is not None and str(basis_id) != noise_basis.basis_id:
-            raise ValueError("basis_id must agree with noise_basis.basis_id.")
-        resolved_basis_id = noise_basis.basis_id
-        effective_diffusion: Callable[[Array, Array, Any], ArrayLike] = (
-            _ConstantBasisDiffusion(noise_basis)
-            if diffusion is None
-            else _BasisAmplitudeDiffusion(diffusion, noise_basis)
-        )
-        resolved_structure: NoiseStructure = (
-            ("additive" if diffusion is None else "general")
-            if noise_structure is None
-            else noise_structure
-        )
-    elif diffusion is not None:
-        if noise_shape is None:
-            raise ValueError(
-                "noise_shape is required for stochastic problems without a noise basis."
-            )
-        resolved_noise_shape = tuple(noise_shape)
-        if not resolved_noise_shape or any(size <= 0 for size in resolved_noise_shape):
-            raise ValueError("noise_shape must contain positive dimensions.")
-        resolved_basis_id = None if basis_id is None else str(basis_id)
-        if resolved_basis_id == "":
-            raise ValueError("basis_id must be non-empty or None.")
-        effective_diffusion = diffusion
-        resolved_structure = "general" if noise_structure is None else noise_structure
-    else:
-        if noise_shape is not None or basis_id is not None or noise_structure is not None:
-            raise ValueError(
-                "noise_shape, basis_id, and noise_structure are only valid for stochastic problems."
-            )
-        resolved_noise_shape = ()
-        resolved_basis_id = None
-        resolved_structure = "general"
-        effective_diffusion = None
+    (
+        resolved_noise_shape,
+        resolved_basis_id,
+        resolved_structure,
+        effective_diffusion,
+    ) = _validate_spde_noise_and_state(
+        state,
+        spatial_discretization,
+        diffusion,
+        noise_basis,
+        noise_shape,
+        basis_id,
+        noise_structure,
+    )
 
     validated_drift = _ValidatedVectorField(drift, state_shape, "drift")
     validated_diffusion = (
@@ -570,10 +609,17 @@ def semidiscretize_spde(
             "diffusion",
         )
     )
-    # Fail before entering Diffrax, while callback shapes are still easy to diagnose.
-    validated_drift(jnp.asarray(t0, dtype=jnp.float64), state, args)
+    # Fail before entering the temporal solver, while callback shapes and dtypes are easy to diagnose.
+    t0_arr = jnp.asarray(t0, dtype=jnp.float64)
+    drift_sample = validated_drift(t0_arr, state, args)
+    if jnp.iscomplexobj(drift_sample) and not jnp.iscomplexobj(state):
+        raise TypeError("Complex SPDE drift requires a complex-valued initial_state.")
     if validated_diffusion is not None:
-        validated_diffusion(jnp.asarray(t0, dtype=jnp.float64), state, args)
+        diffusion_sample = validated_diffusion(t0_arr, state, args)
+        if jnp.iscomplexobj(diffusion_sample) and not jnp.iscomplexobj(state):
+            raise TypeError(
+                "Complex SPDE diffusion requires a complex-valued initial_state."
+            )
     wiener_terms = (
         ()
         if validated_diffusion is None
@@ -761,7 +807,19 @@ def semidiscretize_reaction_diffusion(
         identifier_name="reaction_id",
         zero_identifier=_NO_REACTION_ID,
     )
-    state_shape = tuple(jnp.asarray(initial_state).shape)
+    initial_arr = jnp.asarray(initial_state)
+    if (
+        isinstance(spatial_discretization, TensorSpectralDiscretization)
+        and isinstance(
+            modal_vs := spatial_discretization.modal_space.vector_space, ArraySpace
+        )
+        and jnp.issubdtype(jnp.dtype(modal_vs.dtype), jnp.complexfloating)
+        and not jnp.iscomplexobj(initial_arr)
+    ):
+        raise TypeError(
+            "Complex TensorSpectralDiscretization modal space requires a complex-valued initial_state."
+        )
+    state_shape = tuple(initial_arr.shape)
     semilinear: SemilinearDrift | None
     if callable(kappa):
         drift: Callable[[Array, Array, Any], ArrayLike] = _ReactionDiffusionDrift(

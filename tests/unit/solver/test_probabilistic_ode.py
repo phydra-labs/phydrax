@@ -106,7 +106,7 @@ def test_higher_order_prior_converges_on_coupled_vector_ode() -> None:
     assert error(16) < 2e-4
 
 
-def test_work_precision_is_sane_against_canonical_diffrax_solution() -> None:
+def test_work_precision_is_sane_against_canonical_differential_solution() -> None:
     problem = phx.solver.DifferentialProblem(
         _scaled_state,
         jnp.asarray([1.0]),
@@ -120,7 +120,7 @@ def test_work_precision_is_sane_against_canonical_diffrax_solution() -> None:
         save_times=times,
         method=phx.solver.ProbabilisticODEMethod(num_steps=32),
     )
-    canonical = phx.solver.solve_diffrax(problem, save_times=times)
+    canonical = phx.solver.solve_differential(problem, save_times=times)
 
     assert jnp.max(jnp.abs(probabilistic.means - canonical.states)) < 1e-3
     assert probabilistic.stats["num_steps"] == 32

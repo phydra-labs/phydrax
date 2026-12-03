@@ -59,7 +59,7 @@ def test_wcsph_solves_through_native_ssprk_methods() -> None:
         compiled = _compiled(viscosity=0.01)
         position, velocity = _initial()
         problem = compiled.as_differential_problem(position, velocity, t0=0.0, t1=0.002)
-        solution = phx.solver.solve_diffrax(
+        solution = phx.solver.solve_differential(
             problem,
             save_times=jnp.asarray([0.0, 0.001, 0.002]),
             solver=solver,
@@ -82,7 +82,7 @@ def test_dense_and_cell_wcsph_trajectories_match() -> None:
     position, velocity = _initial()
 
     def solve(compiled: Any) -> Any:
-        return phx.solver.solve_diffrax(
+        return phx.solver.solve_differential(
             compiled.as_differential_problem(position, velocity, t0=0.0, t1=0.002),
             save_times=jnp.asarray([0.0, 0.001, 0.002]),
             solver=phx.solver.SSPRK33(),
@@ -105,7 +105,7 @@ def test_short_wcsph_trajectory_has_fixed_discrete_gradient() -> None:
 
     def terminal(amplitude: Any) -> Any:
         position, velocity = _initial(amplitude)
-        solution = phx.solver.solve_diffrax(
+        solution = phx.solver.solve_differential(
             compiled.as_differential_problem(position, velocity, t0=0.0, t1=0.001),
             save_times=jnp.asarray([0.001]),
             solver=phx.solver.SSPRK33(),

@@ -96,7 +96,7 @@ def _prepared_experiment(
                 "terminal_power_w",
             )
         ),
-        battery.BatteryDiffraxSolvePlan(
+        battery.BatteryODESolvePlan(
             dt0=0.05,
             relative_tolerance=1.0e-7,
             absolute_tolerance=1.0e-9,

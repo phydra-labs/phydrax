@@ -10,7 +10,7 @@ coordinates, reference measures, stochastic kernels, and density semantics.
 stable real coordinates without inferring event axes from rank. `WienerNoiseLayout`
 records ordered named Brownian blocks. A `WienerTerm` may be dense, diagonal, or an
 explicit `phydrax.linalg.AbstractLinearOperator`; mixed blocks lower to one
-matrix-free block-column action in the canonical Diffrax backend.
+matrix-free block-column action in the native differential backend (`solve_differential`).
 
 ## Matrix and state-dependent Itô diffusion
 

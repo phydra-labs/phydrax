@@ -270,7 +270,7 @@ an empirical plan pair states belonging to different observations, controls,
 geometries, or parameter cases.
 
 After training, bind the velocity field into a `ContinuousSystem`, choose a
-`DiffraxEvolution`, and construct `ContinuousTransport`. Sampling exposes every
+`ContinuousEvolution`, and construct `ContinuousTransport`. Sampling exposes every
 evolution status. It does not assert an exact inverse or normalized density.
 
 `ContinuousFlowLaw` is a separate exact-density adapter for small real Euclidean
@@ -581,7 +581,7 @@ marginal residual, convergence, and reference-process provenance.
 physical time carried in endpoint context. One endpoint/time realization feeds
 both velocity regression and terminal physics. A fixed Euler rollout with
 optional rematerialization reconstructs the terminal estimate; inference
-transport remains owned by `ContinuousTransport` and `DiffraxEvolution`.
+transport remains owned by `ContinuousTransport` and `ContinuousEvolution`.
 
 The endpoint functional owns its physical quadrature and reduction. It must
 return one finite nonnegative energy per valid pair. Report the velocity loss,

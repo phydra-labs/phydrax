@@ -33,8 +33,8 @@ A `PredictiveField` may contain several source axes. `mean`, `variance`, `std`,
 the five meanings separate. Total variance reduces every declared sample source and
 adds mean conditional observation variance when supplied; it never silently labels
 or merges unidentified axes. The source is a provenance statement, not an estimator:
-a Diffrax path ensemble supplies `process` draws but does not estimate `numerical`
-error automatically.
+a `solve_differential_ensemble` path ensemble supplies `process` draws but does not
+estimate `numerical` error automatically.
 
 `PredictivePrecisionPolicy` can retain large sample ensembles in float32 while
 performing moments and quantiles in float64. The cast applies only to sample
@@ -60,7 +60,7 @@ variance = prediction.epistemic_variance()
 
 ## SDE and semidiscrete SPDE path ensembles
 
-`DifferentialProblem` and `solve_diffrax_ensemble` generate finite-dimensional
+`DifferentialProblem` and `solve_differential_ensemble` generate finite-dimensional
 Itô or Stratonovich path ensembles. For spatial stochastic dynamics, first
 choose an `AbstractStrongFormDiscretization`, then a finite-rank
 `phydrax.stochastic.SpatialNoiseBasis`, and compose a `SemidiscreteSPDE`. The
@@ -92,7 +92,7 @@ realization = spde.wiener_realization(
     tolerance=1e-4,
     label="heat-0",
 )
-solution = phx.solver.solve_diffrax_ensemble(
+solution = phx.solver.solve_differential_ensemble(
     spde.problem,
     save_times=jnp.linspace(0.0, 0.2, 21),
     realization=realization,
@@ -179,8 +179,8 @@ fixed-step exponential-Euler path when all of the following are declared:
 Exact tensor/spectral action is used when supplied. Otherwise the matrix-function
 policy selects Chebyshev for bounded self-adjoint operators, Lanczos for
 mass-self-adjoint operators, or Arnoldi for general operators. Unsupported
-specializations lower to the validated Diffrax path by default; set
-`fallback="error"` when silent lowering would invalidate an experiment.
+specializations lower to the native `solve_differential` path (`fallback="native"`)
+by default; set `fallback="error"` when silent lowering would invalidate an experiment.
 
 `DifferentialSolution.to_stochastic_trajectory()` converts solver output into
 `StochasticTrajectory`, whose array contract is

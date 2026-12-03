@@ -28,7 +28,11 @@ from ...linalg import (
     PreparedRealCoordinateTree,
 )
 from ...solver._differential import DifferentialProblem, DifferentialSolution
-from ...solver._diffrax_backend import solve_diffrax
+from ...solver._differential_solve import solve_differential
+from ...solver._temporal_adjoint import AbstractTemporalAdjoint
+from ...solver._temporal_controllers import AbstractDifferentialStepController
+from ...solver._temporal_solvers import AbstractTemporalSolver
+from ...solver._temporal_status import TemporalStatus
 from ...typing import checked
 
 
@@ -359,7 +363,7 @@ def negative_energy_spinor_modes(
     potential = jnp.asarray(vector_potential)
     kinetic = momentum - q * potential
     omega = jnp.sqrt(kinetic * kinetic + m * m)
-    candidate = jnp.stack((-kinetic, m + omega), axis=-1).astype("complex128")
+    candidate = jnp.stack((-kinetic, m + omega), axis=-1).astype(jnp.complex128)
     degenerate = omega == 0.0
     convention = jnp.broadcast_to(
         jnp.asarray((1.0, 0.0), dtype=candidate.dtype), candidate.shape
@@ -375,7 +379,6 @@ class PreparedHomogeneousSpinorQED(StrictModule, NonTrainableState):
     plan: HomogeneousSpinorQEDPlan
     initial_state: HomogeneousSpinorQEDState
     problem: DifferentialProblem
-    state_coordinates: PreparedRealCoordinateTree
     prepared_id: str = eqx.field(static=True)
 
     @checked
@@ -407,7 +410,6 @@ class PreparedHomogeneousSpinorQED(StrictModule, NonTrainableState):
             raise ValueError("Every initial spinor mode must have finite positive norm.")
         modes = modes / jnp.sqrt(jnp.sum(jnp.abs(modes) ** 2, axis=-1, keepdims=True))
         state = HomogeneousSpinorQEDState(vector_potential, electric_field, modes)
-        state_coordinates = _qed_state_coordinates(state)
         prepared_id = canonical_fingerprint(
             {
                 "kind": "prepared-homogeneous-spinor-qed",
@@ -429,7 +431,6 @@ class PreparedHomogeneousSpinorQED(StrictModule, NonTrainableState):
         self.plan = plan
         self.initial_state = state
         self.problem = problem
-        self.state_coordinates = state_coordinates
         self.prepared_id = prepared_id
 
 
@@ -490,8 +491,11 @@ def _trajectory_evidence(
         & jnp.all(jnp.isfinite(total_energy))
     )
     status = jnp.asarray(int(SemiclassicalQEDEvidenceStatus.SUCCESS), dtype=jnp.int32)
+    solver_ok = (
+        solution.backend_result == jnp.int32(TemporalStatus.SUCCESS)
+    ) & solution.successful
     status = status | jnp.where(
-        solution.successful,
+        solver_ok,
         0,
         int(SemiclassicalQEDEvidenceStatus.SOLVER_FAILURE),
     ).astype(jnp.int32)
@@ -538,26 +542,25 @@ def solve_homogeneous_spinor_qed(
     /,
     *,
     save_times: ArrayLike,
-    solver: Any | None = None,
-    stepsize_controller: Any | None = None,
-    adjoint: Any | None = None,
+    solver: AbstractTemporalSolver | None = None,
+    stepsize_controller: AbstractDifferentialStepController | None = None,
+    adjoint: AbstractTemporalAdjoint | None = None,
     dt0: ArrayLike | None = None,
     rtol: float = 1e-7,
     atol: float = 1e-9,
     max_steps: int | None = 4096,
 ) -> HomogeneousSpinorQEDResult:
-    """Run the prepared finite model with the existing differential backend."""
+    """Run the prepared finite model with the native differential engine."""
 
     if not isinstance(prepared, PreparedHomogeneousSpinorQED):
         raise TypeError("prepared must be PreparedHomogeneousSpinorQED.")
-    solution = solve_diffrax(
+    solution = solve_differential(
         prepared.problem,
         save_times=save_times,
         solver=solver,
         stepsize_controller=stepsize_controller,
         adjoint=adjoint,
         dt0=dt0,
-        state_coordinates=prepared.state_coordinates,
         rtol=rtol,
         atol=atol,
         max_steps=max_steps,

@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, final
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -31,13 +31,14 @@ from ._batches import PointIntegrationBatch
 from ._estimates import IntegrationEstimate, IntegrationProvenance
 from ._fixed import integrate_fixed_component, integrate_fixed_density
 from ._lowering import _component_base_mass
-from ._plans import DiffraxCollocationQuadraturePlan
+from ._plans import TemporalCollocationQuadraturePlan
 from ._precision import IntegrationPrecisionPolicy
 from ._status import IntegrationStatus
 from ._targets import ComponentTarget, DensityTarget
 
 
-class DiffraxCollocationDiagnostics(StrictModule):
+@final
+class TemporalCollocationDiagnostics(StrictModule):
     status: Array
     num_evaluations: Array
     active_collocation: Array
@@ -51,7 +52,9 @@ def _fixed_field(factor: Any, selector: Any, /) -> cx.AxisArray:
             raise TypeError("A non-collocated Interval1d factor must select Fixed().")
         return cx.AxisArray(jnp.asarray(selector.value).reshape((1,)), dims=(None,))
     if not isinstance(factor, AbstractScalarDomain):
-        raise TypeError("Fixed Diffrax collocation factors must be scalar or Interval1d.")
+        raise TypeError(
+            "Fixed temporal collocation factors must be scalar or Interval1d."
+        )
     if isinstance(selector, FixedStart):
         value = factor.fixed("start")
     elif isinstance(selector, FixedEnd):
@@ -63,14 +66,14 @@ def _fixed_field(factor: Any, selector: Any, /) -> cx.AxisArray:
     return cx.AxisArray(jnp.asarray(value).reshape(()), dims=())
 
 
-def materialize_diffrax_collocation(
+def materialize_temporal_collocation(
     target: ComponentTarget | DensityTarget,
-    plan: DiffraxCollocationQuadraturePlan,
+    plan: TemporalCollocationQuadraturePlan,
     /,
 ) -> PointIntegrationBatch:
     base = target.base if isinstance(target, DensityTarget) else target
     if not isinstance(base, ComponentTarget) or isinstance(base.component, ComponentSum):
-        raise TypeError("Diffrax collocation requires one component target.")
+        raise TypeError("Temporal collocation requires one component target.")
     component = base.component
     varying = tuple(
         label
@@ -80,14 +83,16 @@ def materialize_diffrax_collocation(
         )
     )
     if len(varying) != 1:
-        raise ValueError("Diffrax collocation requires exactly one varying scalar label.")
+        raise ValueError(
+            "Temporal collocation requires exactly one varying scalar label."
+        )
     label = varying[0]
     factor = component.domain.factor(label)
     if not isinstance(factor, (AbstractScalarDomain, Interval1d)) or not isinstance(
         component.spec.selection_for(label), Interior
     ):
         raise TypeError(
-            "Diffrax collocation varies one scalar or Interval1d Interior factor."
+            "Temporal collocation varies one scalar or Interval1d Interior factor."
         )
     fixed_labels = frozenset(name for name in component.domain.labels if name != label)
     structure = SampleLayout(((label,),)).canonicalize(
@@ -95,7 +100,7 @@ def materialize_diffrax_collocation(
     )
     axis = structure.axis_for(label)
     if axis is None:
-        raise RuntimeError("Diffrax collocation layout has no integration axis.")
+        raise RuntimeError("Temporal collocation layout has no integration axis.")
     first_active = jnp.argmax(plan.active)
     safe_nodes = jnp.where(plan.active, plan.nodes, plan.nodes[first_active])
     point_values = safe_nodes[:, None] if isinstance(factor, Interval1d) else safe_nodes
@@ -116,15 +121,15 @@ def materialize_diffrax_collocation(
         axes=(axis,),
         mask=cx.AxisArray(plan.active, dims=(axis,)),
         target_mass=_component_base_mass(component),
-        provenance=f"diffrax-collocation:{plan.solver_id}",
+        provenance=f"temporal-collocation:{plan.solver_id}",
     )
 
 
-def integrate_diffrax_collocation(
+def integrate_temporal_collocation(
     integrand: Any,
     target: ComponentTarget | DensityTarget,
     batch: PointIntegrationBatch,
-    plan: DiffraxCollocationQuadraturePlan,
+    plan: TemporalCollocationQuadraturePlan,
     /,
     *,
     key: PRNGKey = DOC_KEY0,
@@ -144,17 +149,17 @@ def integrate_diffrax_collocation(
     status = jnp.where(
         plan.solver_successful,
         estimate.status,
-        int(IntegrationStatus.DIFFRAX_SOLVE_FAILED),
+        int(IntegrationStatus.COLLOCATION_SOLVE_FAILED),
     ).astype(jnp.int32)
     value = estimate.value
     if plan.throw:
         data = eqx.error_if(
             value.data,
             status != int(IntegrationStatus.CONVERGED),
-            "Diffrax collocation solve or reduction failed.",
+            "Temporal collocation solve or reduction failed.",
         )
         value = cx.AxisArray(data, dims=value.dims)
-    diagnostics = DiffraxCollocationDiagnostics(
+    diagnostics = TemporalCollocationDiagnostics(
         status=status,
         num_evaluations=jnp.sum(plan.active, dtype=jnp.int32),
         active_collocation=jnp.sum(plan.active, dtype=jnp.int32),
@@ -169,14 +174,14 @@ def integrate_diffrax_collocation(
         error_kind=None,
         diagnostics=diagnostics,
         provenance=IntegrationProvenance(
-            "diffrax-collocation", "component", plan.solver_id
+            "temporal-collocation", "component", plan.solver_id
         ),
     )
 
 
 __all__ = [
-    "DiffraxCollocationDiagnostics",
-    "DiffraxCollocationQuadraturePlan",
-    "integrate_diffrax_collocation",
-    "materialize_diffrax_collocation",
+    "TemporalCollocationDiagnostics",
+    "TemporalCollocationQuadraturePlan",
+    "integrate_temporal_collocation",
+    "materialize_temporal_collocation",
 ]
