@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from math import isfinite, prod
-from typing import Any, TYPE_CHECKING
+from typing import Any, final, TYPE_CHECKING
 
 import equinox as eqx
 import jax
@@ -19,7 +19,21 @@ from jax.typing import ArrayLike
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._score_field import StateTimeScoreField
 from ..._strict import StrictModule
+from ..._temporal_precision import TemporalPrecisionPolicy
 from ...domain import DomainFunction
+from ...solver._differential import (
+    DifferentialProblem,
+    DifferentialSolution,
+    WienerTerm,
+)
+from ...solver._differential_solve import solve_differential_ensemble
+from ...solver._temporal_adjoint import AbstractTemporalAdjoint
+from ...solver._temporal_controllers import AbstractDifferentialStepController
+from ...solver._temporal_solvers import (
+    AbstractStochasticTemporalSolver,
+    AbstractTemporalSolver,
+)
+from ...stochastic._brownian_tree import LevyAreaKind
 from ...stochastic._gaussian_diffusion import (
     AbstractGaussianDiffusion,
     DiffusionTerminalReference,
@@ -39,6 +53,12 @@ _TERMINAL_TAG = 0x7465726D
 _SCORE_TAG = 0x73636F72
 _WIENER_TAG = 0x7769656E
 _WIENER_LABEL = "reverse-score-diffusion"
+
+
+def _required_levy_area(solver: AbstractTemporalSolver | None, /) -> LevyAreaKind:
+    if isinstance(solver, AbstractStochasticTemporalSolver):
+        return solver.minimal_levy_area
+    return "brownian"
 
 
 def _sample_shape(value: Sequence[int], /) -> tuple[int, ...]:
@@ -98,6 +118,7 @@ def _realization_identity(law_id: str, root_key: Array, /) -> str:
     )
 
 
+@final
 class _ReverseScoreDrift(StrictModule):
     process: AbstractGaussianDiffusion
     score: StateTimeScoreField
@@ -117,6 +138,7 @@ class _ReverseScoreDrift(StrictModule):
         return -self.process.drift(forward_time, state) + scale**2 * score
 
 
+@final
 class _ReverseDiffusionCoefficient(StrictModule):
     process: AbstractGaussianDiffusion
 
@@ -127,6 +149,7 @@ class _ReverseDiffusionCoefficient(StrictModule):
         return jnp.broadcast_to(scale, state.shape)
 
 
+@final
 class ReverseDiffusionRealization(StrictModule):
     """Key-addressed terminal states, score key and global Wiener paths for exact replay.
 
@@ -175,7 +198,7 @@ class ReverseDiffusionRealization(StrictModule):
             support=(0.0, process.terminal_time),
             sample_shape=samples,
             tolerance=transport.wiener_tolerance,
-            levy_area="brownian",
+            levy_area=_required_levy_area(transport.solver),
             noise_id=process.process_id,
             label=_WIENER_LABEL,
         )
@@ -196,6 +219,7 @@ class ReverseDiffusionRealization(StrictModule):
         return _realization_identity(self.law_id, self.root_key)
 
 
+@final
 class ReverseDiffusionResult(StrictModule):
     """Reverse-diffusion terminal states and canonical differential solution evidence.
 
@@ -205,7 +229,7 @@ class ReverseDiffusionResult(StrictModule):
     """
 
     terminal_states: Array
-    solution: Any
+    solution: DifferentialSolution
     residual_signal_scale: Array
     root_key: Array
     process_id: str = eqx.field(static=True)
@@ -271,6 +295,7 @@ class ReverseDiffusionResult(StrictModule):
         )
 
 
+@final
 class PreparedReverseDiffusion(StrictModule):
     """Immutable solve layout of one reverse diffusion over a fixed sample shape.
 
@@ -304,6 +329,7 @@ class PreparedReverseDiffusion(StrictModule):
         samples = _sample_shape(sample_shape)
         process = transport.process
         times = _host_save_times(save_times, process.terminal_time)
+        levy_area = _required_levy_area(transport.solver)
         law_id = canonical_fingerprint(
             {
                 "kind": "reverse-diffusion-realization-law",
@@ -315,7 +341,7 @@ class PreparedReverseDiffusion(StrictModule):
                 "wiener": {
                     "support": [0.0, process.terminal_time],
                     "tolerance": transport.wiener_tolerance,
-                    "levy_area": "brownian",
+                    "levy_area": levy_area,
                     "noise_id": process.process_id,
                     "label": _WIENER_LABEL,
                 },
@@ -381,9 +407,6 @@ class PreparedReverseDiffusion(StrictModule):
                 "Reverse-diffusion realization does not match the prepared sample shape."
             )
         resolved = bound_score_context(transport.score, context)
-        from ...solver._differential import DifferentialProblem, WienerTerm
-        from ...solver._diffrax_backend import solve_diffrax_ensemble
-
         dtype = realization.terminal_states.dtype
         term = WienerTerm(
             "reverse-diffusion-noise",
@@ -403,7 +426,7 @@ class PreparedReverseDiffusion(StrictModule):
             interpretation="ito",
             problem_id=self.problem_id,
         )
-        solution = solve_diffrax_ensemble(
+        solution = solve_differential_ensemble(
             problem,
             save_times=jnp.asarray(self.save_times, dtype=dtype),
             realization=realization.wiener,
@@ -439,6 +462,7 @@ class PreparedReverseDiffusion(StrictModule):
         return self.solve(self.realize(key), context=context)
 
 
+@final
 class ReverseDiffusion(StrictModule):
     """Sample a learned score law through the canonical reverse-time Itô SDE.
 
@@ -449,10 +473,10 @@ class ReverseDiffusion(StrictModule):
     process: AbstractGaussianDiffusion
     score: StateTimeScoreField
     terminal_reference: DiffusionTerminalReference
-    solver: Any
-    stepsize_controller: Any
-    adjoint: Any
-    precision: Any
+    solver: AbstractTemporalSolver | None
+    stepsize_controller: AbstractDifferentialStepController | None
+    adjoint: AbstractTemporalAdjoint | None
+    precision: TemporalPrecisionPolicy | None
     dt0: float = eqx.field(static=True)
     wiener_tolerance: float = eqx.field(static=True)
     rtol: float = eqx.field(static=True)
@@ -475,13 +499,13 @@ class ReverseDiffusion(StrictModule):
         state_label: str = "x",
         time_label: str = "t",
         context_labels: Sequence[str] = (),
-        solver: Any = None,
-        stepsize_controller: Any = None,
-        adjoint: Any = None,
+        solver: AbstractTemporalSolver | None = None,
+        stepsize_controller: AbstractDifferentialStepController | None = None,
+        adjoint: AbstractTemporalAdjoint | None = None,
         rtol: float = 1e-6,
         atol: float = 1e-8,
         max_steps: int = 4096,
-        precision: Any = None,
+        precision: TemporalPrecisionPolicy | None = None,
         transport_id: str | None = None,
     ) -> None:
         if terminal_reference.process_id != process.process_id:
@@ -510,11 +534,6 @@ class ReverseDiffusion(StrictModule):
         limit = int(max_steps)
         if limit <= 0:
             raise ValueError("max_steps must be positive.")
-        if precision is not None:
-            from ...solver._temporal_precision import TemporalPrecisionPolicy
-
-            if not isinstance(precision, TemporalPrecisionPolicy):
-                raise TypeError("precision must be a TemporalPrecisionPolicy or None.")
         score_field = StateTimeScoreField(
             score,
             state_label=state_label,

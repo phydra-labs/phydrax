@@ -2,32 +2,45 @@
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
 
-"""Nondimensional cloud state, native Diffrax events and the incompressible integration.
+"""Nondimensional cloud state, native hybrid events and the incompressible integration.
 
 The cloud state is flattened per group with each member's inertial state
 scales (as for a single bubble) and one global time scale, the fastest member
 inertial time. Terminal conditions (overlap, overlap-certificate growth,
 minimum radius, hard core, Mach, coupling conditioning or neutral stability,
-invalid state, drive support and coupled-solve failure) are native Diffrax
-events localized by Newton root finding.
+invalid state, drive support and coupled-solve failure) are native hybrid
+guard events localized by TOMS748 scalar root finding.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import assert_never, Literal, TypeAlias
+from typing import assert_never, final, Literal, TypeAlias
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import optimistix as optx
 from jax import Array
 from jax.flatten_util import ravel_pytree
 
 from .._strict import StrictModule
-from ..solver import DifferentialProblem, solve_diffrax
+from ..nonlinear import NonlinearTermination, TOMS748
+from ..solver import (
+    AbstractTemporalAdjoint,
+    AbstractTemporalSolver,
+    DifferentialEvent,
+    DifferentialEventCondition,
+    DifferentialProblem,
+    ForwardModeAdjoint,
+    HybridGuardPlan,
+    Kvaerno5,
+    OnlineBinomialAdjoint,
+    solve_differential,
+    TemporalStatus,
+    Tsit5,
+)
 from ._cloud import (
+    BubbleCloudPlan,
     BubbleCloudRates,
     BubbleCloudState,
     cloud_radius,
@@ -150,14 +163,15 @@ def cloud_context(prepared: PreparedBubbleCloud, /) -> tuple[CloudContext, Array
     return CloudContext(prepared, template), flat
 
 
+@final
 class _CloudEventCondition(StrictModule):
-    """One native Diffrax event condition on the nondimensional flat state."""
+    """One native terminal event guard on the nondimensional flat state."""
 
     context: CloudContext
     kind: _CloudCondition = eqx.field(static=True)
 
-    def __call__(self, t: Array, y: Array, args: object, **kwargs: object) -> Array:
-        del args, kwargs
+    def __call__(self, t: Array, y: Array, args: object) -> Array:
+        del args
         prepared = self.context.prepared
         plan = prepared.plan
         policy = plan.events
@@ -225,36 +239,55 @@ class _CloudEventCondition(StrictModule):
                 assert_never(self.kind)
 
 
-def cloud_event(context: CloudContext, /) -> tuple[dfx.Event, tuple[int, ...]]:
+def cloud_event(context: CloudContext, /) -> tuple[DifferentialEvent, tuple[int, ...]]:
     """Native terminal event of one cloud solve and the kind of each condition."""
     plan = context.prepared.plan
     policy = plan.events
-    entries: list[tuple[_CloudCondition, bool | None, BubbleEventKind]] = [
-        ("overlap", False, BubbleEventKind.OVERLAP)
+    entries: list[tuple[_CloudCondition, int, BubbleEventKind]] = [
+        ("overlap", -1, BubbleEventKind.OVERLAP)
     ]
     if plan.route == "fmm":
-        entries.append(("growth", False, BubbleEventKind.SUPPORT_GROWTH))
+        entries.append(("growth", -1, BubbleEventKind.SUPPORT_GROWTH))
     if policy.minimum_radius_ratio is not None:
-        entries.append(("minimum_radius", False, BubbleEventKind.MINIMUM_RADIUS))
-    entries.append(("hard_core", False, BubbleEventKind.HARD_CORE))
+        entries.append(("minimum_radius", -1, BubbleEventKind.MINIMUM_RADIUS))
+    entries.append(("hard_core", -1, BubbleEventKind.HARD_CORE))
     if policy.mach_limit is not None:
-        entries.append(("mach", False, BubbleEventKind.MACH_LIMIT))
+        entries.append(("mach", -1, BubbleEventKind.MACH_LIMIT))
     if plan.route == "dense":
-        entries.append(("conditioning", False, BubbleEventKind.ILL_CONDITIONED))
-    entries.append(("invalid", None, BubbleEventKind.INVALID_STATE))
-    entries.append(("support", None, BubbleEventKind.SUPPORT_EXIT))
+        entries.append(("conditioning", -1, BubbleEventKind.ILL_CONDITIONED))
+    entries.append(("invalid", 1, BubbleEventKind.INVALID_STATE))
+    entries.append(("support", 1, BubbleEventKind.SUPPORT_EXIT))
     match plan.coupling:
         case "incompressible":
-            entries.append(("coupling", None, BubbleEventKind.COUPLING_FAILURE))
+            entries.append(("coupling", 1, BubbleEventKind.COUPLING_FAILURE))
         case "retarded":
-            entries.append(("neutral", False, BubbleEventKind.NEUTRAL_UNSTABLE))
+            entries.append(("neutral", -1, BubbleEventKind.NEUTRAL_UNSTABLE))
         case _:
             assert_never(plan.coupling)
     tolerance = policy.event_tolerance
-    event = dfx.Event(
-        tuple(_CloudEventCondition(context, kind) for kind, _, _ in entries),
-        root_finder=optx.Newton(rtol=tolerance, atol=tolerance),
-        direction=tuple(direction for _, direction, _ in entries),
+    conditions = tuple(
+        DifferentialEventCondition.from_guard_plan(
+            HybridGuardPlan(
+                _CloudEventCondition(context, kind),
+                direction=direction,
+                terminal=True,
+                guard_id=f"{plan.plan_id}:cloud-{kind}",
+            )
+        )
+        for kind, direction, _ in entries
+    )
+    step_tol = min(1.0e-15, tolerance)
+    event = DifferentialEvent(
+        conditions,
+        root_method=TOMS748(),
+        root_termination=NonlinearTermination(
+            absolute_residual=tolerance,
+            relative_residual=tolerance,
+            absolute_step=step_tol,
+            relative_step=step_tol,
+            maximum_steps=100,
+        ),
+        maximum_events=1,
     )
     return event, tuple(int(event_kind) for _, _, event_kind in entries)
 
@@ -277,24 +310,30 @@ class CloudIntegration(StrictModule):
     history_occupancy: Array
 
 
-def native_solver(integrator: CloudIntegrator, /) -> dfx.AbstractSolver:
-    """Tsit5 (explicit) or Kvaerno5 (stiff) native Diffrax solver."""
+def native_solver(
+    integrator: CloudIntegrator,
+    /,
+    *,
+    rtol: float = 1.0e-8,
+    atol: float = 1.0e-10,
+) -> AbstractTemporalSolver:
+    """Tsit5 (explicit) or Kvaerno5 (stiff) native temporal solver."""
     match integrator:
         case "explicit":
-            return dfx.Tsit5()
+            return Tsit5()
         case "stiff":
-            return dfx.Kvaerno5()
+            return Kvaerno5(rtol=rtol, atol=atol)
         case _:
             assert_never(integrator)
 
 
-def native_adjoint(mode: BubbleDifferentiation, /) -> dfx.AbstractAdjoint:
-    """Recursive-checkpoint (reverse) or forward-mode Diffrax adjoint."""
+def native_adjoint(mode: BubbleDifferentiation, /) -> AbstractTemporalAdjoint:
+    """Online-binomial (reverse) or forward-mode native temporal adjoint."""
     match mode:
         case "reverse":
-            return dfx.RecursiveCheckpointAdjoint()
+            return OnlineBinomialAdjoint()
         case "forward":
-            return dfx.ForwardMode()
+            return ForwardModeAdjoint()
         case _:
             assert_never(mode)
 
@@ -345,6 +384,27 @@ def saved_maximum_radius(
     )
 
 
+def _empty_emission(plan: BubbleCloudPlan, /) -> FarFieldEmissionResult | None:
+    emission = plan.emission
+    if emission is None:
+        return None
+    shape = (emission.times.shape[0], emission.observers.shape[0])
+    return FarFieldEmissionResult(
+        emission.times,
+        emission.observers,
+        jnp.full(shape, jnp.nan),
+        FarFieldEmissionEvidence(
+            jnp.zeros(shape, dtype=jnp.bool_),
+            jnp.zeros(()),
+            jnp.full((), jnp.nan),
+            jnp.asarray(False),
+            jnp.asarray(False),
+            evaluation_count=shape[0] * shape[1] * plan.bubble_count,
+        ),
+        plan_id=emission.plan_id,
+    )
+
+
 def cloud_emission(
     context: CloudContext,
     evaluate: Callable[[Array], Array],
@@ -358,9 +418,14 @@ def cloud_emission(
     if plan.emission is None:
         return None
     time_scale = prepared.time_scale
+    zero = jnp.zeros_like(end_time)
 
     def volume_rate(time: Array) -> Array:
-        state, _ = context.physical(evaluate(time / time_scale))
+        scaled = time / time_scale
+        bounded = jnp.where(
+            scaled > end_time, end_time, jnp.where(scaled < zero, zero, scaled)
+        )
+        state, _ = context.physical(evaluate(bounded))
         return (
             4.0
             * jnp.pi
@@ -381,7 +446,7 @@ def cloud_emission(
 
 
 def integrate_incompressible(context: CloudContext, flat: Array, /) -> CloudIntegration:
-    """One native Diffrax solve of the implicitly coupled incompressible cloud."""
+    """One native differential solve of the implicitly coupled incompressible cloud."""
     prepared = context.prepared
     plan = prepared.plan
     event, kinds = cloud_event(context)
@@ -394,15 +459,20 @@ def integrate_incompressible(context: CloudContext, flat: Array, /) -> CloudInte
         args=None,
         problem_id=f"{plan.plan_id}:cloud",
     )
-    solution = solve_diffrax(
+    need_dense = plan.emission is not None
+    solution = solve_differential(
         problem,
-        save_times=save_times[-1:],
-        solver=native_solver(plan.integrator),
+        save_times=save_times,
+        solver=native_solver(
+            plan.integrator,
+            rtol=plan.relative_tolerance,
+            atol=plan.absolute_tolerance,
+        ),
         adjoint=native_adjoint(plan.differentiation),
         event=event,
         rtol=plan.relative_tolerance,
         atol=plan.absolute_tolerance,
-        dense=True,
+        dense=need_dense,
         max_steps=plan.maximum_steps,
         throw=False,
         solver_configuration_id=f"{plan.plan_id}:{plan.integrator}",
@@ -410,7 +480,9 @@ def integrate_incompressible(context: CloudContext, flat: Array, /) -> CloudInte
     terminal_ok = solution.terminal_valid & jnp.all(jnp.isfinite(solution.terminal_state))
     end_time = jnp.where(terminal_ok, solution.terminal_time, 0.0)
     end_state = jnp.where(terminal_ok, solution.terminal_state, flat)
-    exhausted = solution.backend_result == dfx.RESULTS.max_steps_reached
+    exhausted = jnp.asarray(solution.backend_result, dtype=jnp.int32) == jnp.int32(
+        TemporalStatus.MAX_STEPS_REACHED
+    )
     status, kind = terminal_status(
         solution.backend_successful,
         exhausted,
@@ -418,9 +490,21 @@ def integrate_incompressible(context: CloudContext, flat: Array, /) -> CloudInte
         solution.event_mask,
         kinds,
     )
-    covered = save_times <= end_time
-    saved = solution.evaluate(jnp.clip(save_times, 0.0, end_time))
+    covered = solution.valid & (save_times <= end_time)
+    saved = jnp.where(covered[:, None], solution.states, flat[None, :])
     maximum_radius = saved_maximum_radius(context, saved, covered, end_state)
+    accepted = jnp.asarray(solution.stats["num_accepted_steps"], dtype=jnp.int32)
+    if need_dense:
+        emission = jax.lax.cond(
+            accepted > jnp.int32(0),
+            lambda _: cloud_emission(
+                context, solution.evaluate, end_time, maximum_radius
+            ),
+            lambda _: _empty_emission(plan),
+            None,
+        )
+    else:
+        emission = None
     return CloudIntegration(
         end_time,
         end_state,
@@ -428,10 +512,10 @@ def integrate_incompressible(context: CloudContext, flat: Array, /) -> CloudInte
         covered,
         status,
         kind,
-        jnp.asarray(solution.stats["num_accepted_steps"], dtype=jnp.int32),
+        accepted,
         jnp.asarray(solution.stats["num_rejected_steps"], dtype=jnp.int32),
         solution.backend_successful,
-        cloud_emission(context, solution.evaluate, end_time, maximum_radius),
+        emission,
         None,
         None,
         jnp.zeros((), dtype=jnp.int32),
@@ -445,25 +529,6 @@ def refused_integration(
     plan = context.prepared.plan
     rows = plan.save_times.shape[0]
     count = plan.bubble_count
-    emission = plan.emission
-    if emission is None:
-        refused_emission = None
-    else:
-        shape = (emission.times.shape[0], emission.observers.shape[0])
-        refused_emission = FarFieldEmissionResult(
-            emission.times,
-            emission.observers,
-            jnp.full(shape, jnp.nan),
-            FarFieldEmissionEvidence(
-                jnp.zeros(shape, dtype=jnp.bool_),
-                jnp.zeros(()),
-                jnp.full((), jnp.nan),
-                jnp.asarray(False),
-                jnp.asarray(False),
-                evaluation_count=shape[0] * shape[1] * count,
-            ),
-            plan_id=emission.plan_id,
-        )
     return CloudIntegration(
         jnp.zeros(()),
         flat,
@@ -474,7 +539,7 @@ def refused_integration(
         jnp.zeros((), dtype=jnp.int32),
         jnp.zeros((), dtype=jnp.int32),
         jnp.asarray(True),
-        refused_emission,
+        _empty_emission(plan),
         jnp.full((rows + 1, count), jnp.nan) if retarded else None,
         jnp.full((rows + 1, count, 3), jnp.nan) if retarded else None,
         jnp.zeros((), dtype=jnp.int32),

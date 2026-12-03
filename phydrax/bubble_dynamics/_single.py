@@ -4,26 +4,21 @@
 
 """Single radial bubble: plan, preparation, native integration and evidence.
 
-The state is nondimensionalized with inertial scales and integrated with
-`solver.solve_diffrax`. Terminal events and interface regime guards are native
-Diffrax events localized by Newton root finding. A piecewise interface law is
-integrated as a fixed-capacity sequence of smooth segments: each segment ends at
-a localized guard crossing, the regime switches, and the next segment restarts
-from the exact event state. `solver.solve_jump_differential` is the stochastic
-jump owner and requires Poisson clocks, which a deterministic shell regime does
-not have, so the deterministic segment sequence is owned here.
+The state is nondimensionalized with inertial scales and integrated in a single
+pass with `solver.solve_differential`. Terminal guards are native
+`HybridGuardPlan` events and piecewise interface regime switches (Marmottant)
+are non-terminal `HybridEventPlan` transitions localized by TOMS748 root
+finding with exact implicit event-time differentiation.
 """
 
 from __future__ import annotations
 
-from typing import assert_never, Literal, TypeAlias
+from typing import assert_never, final, Literal, TypeAlias
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optimistix as optx
 from jax import Array
 from jax.flatten_util import ravel_pytree
 from jax.typing import ArrayLike
@@ -31,7 +26,24 @@ from jax.typing import ArrayLike
 from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import fixed_field
-from ..solver import DifferentialProblem, DifferentialSolution, solve_diffrax
+from ..nonlinear import NonlinearTermination, TOMS748
+from ..solver import (
+    AbstractTemporalAdjoint,
+    AbstractTemporalSolver,
+    DifferentialEvent,
+    DifferentialEventCondition,
+    DifferentialProblem,
+    DifferentialSolution,
+    ForwardModeAdjoint,
+    HybridEventPlan,
+    HybridEventTape,
+    HybridGuardPlan,
+    Kvaerno5,
+    OnlineBinomialAdjoint,
+    solve_differential,
+    TemporalStatus,
+    Tsit5,
+)
 from ..typing import checked, parse
 from ._contracts import AbstractBubblePressureDrive, BubbleScales
 from ._events import BubbleEventPolicy, BubbleRegimeTape
@@ -100,8 +112,8 @@ class SingleBubblePlan(StrictModule):
     the stiff implicit route (Kvaerno5) when a composed law declares stiff
     internal dynamics and Tsit5 otherwise. The model and drive carry the
     trainable coefficients; replace them with `eqx.tree_at` to differentiate.
-    `differentiation="reverse"` (recursive checkpointing) supports gradients
-    and VJPs; `"forward"` supports JVPs and `jax.linearize`.
+    `differentiation="reverse"` (online binomial checkpointing) supports
+    gradients and VJPs; `"forward"` supports JVPs and `jax.linearize`.
     """
 
     model: RadialBubbleModel
@@ -208,7 +220,9 @@ class SingleBubblePlan(StrictModule):
             equilibrium, self.drive.characteristic_pressure(), velocity
         )
         state_scale = model.state_scale(equilibrium.state.gas, scales)
-        initial_wall = model.wall_pressure(state, regime, jnp.zeros_like(radius), self.drive)
+        initial_wall = model.wall_pressure(
+            state, regime, jnp.zeros_like(radius), self.drive
+        )
         admissible = (
             equilibrium.admissible
             & initial_wall.admissible
@@ -216,7 +230,9 @@ class SingleBubblePlan(StrictModule):
             & jnp.isfinite(velocity)
             & (scales.pressure > 0.0)
         )
-        return PreparedSingleBubble(self, equilibrium, state, regime, scales, state_scale, admissible)
+        return PreparedSingleBubble(
+            self, equilibrium, state, regime, scales, state_scale, admissible
+        )
 
 
 class PreparedSingleBubble(StrictModule):
@@ -235,7 +251,9 @@ class PreparedSingleBubble(StrictModule):
 
         This is an explicit host boundary; call it outside traced code.
         """
-        leaves = jax.tree.leaves(eqx.filter((self.plan.model, self.plan.drive), eqx.is_array))
+        leaves = jax.tree.leaves(
+            eqx.filter((self.plan.model, self.plan.drive), eqx.is_array)
+        )
         return canonical_fingerprint(
             {
                 "kind": "single-bubble-parameters",
@@ -329,23 +347,14 @@ class SingleBubbleResult(StrictModule):
         )
 
 
-class _SegmentCarry(StrictModule):
+@final
+class _SolveOutcome(StrictModule):
     time: Array
     state: Array
-    regime: Array
-    done: Array
     status: Array
     event_kind: Array
-    event_time: Array
-    count: Array
-    tape_times: Array
-    tape_from: Array
-    tape_to: Array
-    tape_guard: Array
-    tape_radius: Array
-    tape_transversality: Array
+    tape: BubbleRegimeTape
     saved: Array
-    saved_regime: Array
     saved_valid: Array
     accepted: Array
     rejected: Array
@@ -353,27 +362,37 @@ class _SegmentCarry(StrictModule):
     solver_ok: Array
 
 
+@final
 class _SolveContext(StrictModule):
     """Nondimensional maps shared by the vector field, events and evidence."""
 
     prepared: PreparedSingleBubble
     template: tuple[BubbleState, Array]
+    has_regimes: bool = eqx.field(static=True)
+
+    def split(self, flat: Array, /) -> tuple[Array, Array]:
+        if self.has_regimes:
+            return flat[:-1], jnp.rint(jax.lax.stop_gradient(flat[-1])).astype(jnp.int32)
+        return flat, self.prepared.initial_regime.astype(jnp.int32)
 
     def physical(self, flat: Array, /) -> tuple[BubbleState, Array]:
+        body, _ = self.split(flat)
         _, unravel = ravel_pytree(self.template)
-        scaled, ledger = unravel(flat)
+        scaled, ledger = unravel(body)
         state = jax.tree.map(jnp.multiply, scaled, self.prepared.state_scale)
         return state, ledger * self.prepared.scales.energy
 
-    def rates(self, time: Array, flat: Array, regime: Array, /) -> RadialBubbleRates:
+    def rates(self, time: Array, flat: Array, /) -> RadialBubbleRates:
         state, _ = self.physical(flat)
+        _, regime = self.split(flat)
         prepared = self.prepared
         return prepared.plan.model.rates(
             state, regime, time * prepared.scales.time, prepared.plan.drive
         )
 
-    def vector_field(self, time: Array, flat: Array, regime: Array, /) -> Array:
-        rates = self.rates(time, flat, regime)
+    def vector_field(self, time: Array, flat: Array, args: None, /) -> Array:
+        del args
+        rates = self.rates(time, flat)
         scales = self.prepared.scales
         derivative = jax.tree.map(
             lambda rate, scale: rate * scales.time / scale,
@@ -385,30 +404,39 @@ class _SolveContext(StrictModule):
             * scales.time
             / scales.energy
         )
-        return ravel_pytree((derivative, ledger))[0]
+        body = ravel_pytree((derivative, ledger))[0]
+        if self.has_regimes:
+            return jnp.concatenate((body, jnp.zeros((1,), dtype=body.dtype)))
+        return body
 
 
+@final
 class _BubbleEventCondition(StrictModule):
-    """One native Diffrax event condition on the nondimensional flat state."""
+    """One native hybrid guard on the nondimensional flat bubble state."""
 
     context: _SolveContext
     kind: _ConditionKind = eqx.field(static=True)
     guard: int = eqx.field(static=True)
 
-    def __call__(self, t: Array, y: Array, args: Array, **kwargs: object) -> Array:
-        del kwargs
+    def __call__(self, t: Array, y: Array, args: None) -> Array:
+        del args
         prepared = self.context.prepared
         plan = prepared.plan
         model = plan.model
         policy = plan.events
         state, _ = self.context.physical(y)
+        _, regime = self.context.split(y)
         match self.kind:
             case "regime":
-                guards = model.interface.regime_guards(state.radius, state.interface, args)
+                guards = model.interface.regime_guards(
+                    state.radius, state.interface, regime
+                )
                 return guards[self.guard] + policy.regime_hysteresis
             case "minimum_radius":
                 if policy.minimum_radius_ratio is None:
-                    raise ValueError("Minimum-radius event requires minimum_radius_ratio.")
+                    raise ValueError(
+                        "Minimum-radius event requires minimum_radius_ratio."
+                    )
                 ratio = state.radius / prepared.equilibrium.state.radius
                 return ratio - policy.minimum_radius_ratio
             case "hard_core":
@@ -422,228 +450,294 @@ class _BubbleEventCondition(StrictModule):
             case "mach":
                 if policy.mach_limit is None:
                     raise ValueError("Mach event requires mach_limit.")
-                rates = self.context.rates(t, y, args)
-                return 1.0 - (state.wall_velocity / (policy.mach_limit * rates.wall_sound_speed)) ** 2
+                rates = self.context.rates(t, y)
+                return (
+                    1.0
+                    - (state.wall_velocity / (policy.mach_limit * rates.wall_sound_speed))
+                    ** 2
+                )
             case "invalid":
-                wall = model.wall_pressure(state, args, t * prepared.scales.time, plan.drive)
+                wall = model.wall_pressure(
+                    state, regime, t * prepared.scales.time, plan.drive
+                )
                 return ~wall.admissible
             case "support":
-                wall = model.wall_pressure(state, args, t * prepared.scales.time, plan.drive)
+                wall = model.wall_pressure(
+                    state, regime, t * prepared.scales.time, plan.drive
+                )
                 return ~wall.drive.in_support
             case _:
                 assert_never(self.kind)
 
 
-def _event_conditions(
-    context: _SolveContext, /
-) -> tuple[tuple[_BubbleEventCondition, ...], tuple[bool | None, ...], tuple[int, ...]]:
-    policy = context.prepared.plan.events
-    guard_count = context.prepared.plan.model.interface.guard_count
-    entries: list[tuple[_ConditionKind, int, bool | None, BubbleEventKind]] = [
-        ("regime", guard, False, BubbleEventKind.REGIME_TRANSITION)
-        for guard in range(guard_count)
-    ]
+@final
+class _BubbleRegimeReset(StrictModule):
+    """Non-terminal hybrid reset advancing the piecewise interface regime."""
+
+    context: _SolveContext
+    guard: int = eqx.field(static=True)
+
+    def __call__(self, t: Array, y: Array, args: None) -> Array:
+        del t, args
+        state, _ = self.context.physical(y)
+        _, regime = self.context.split(y)
+        next_regime = self.context.prepared.plan.model.interface.regime_after_crossing(
+            state.radius,
+            state.wall_velocity,
+            state.interface,
+            regime,
+            jnp.asarray(self.guard, dtype=jnp.int32),
+        )
+        return y.at[-1].set(next_regime.astype(y.dtype))
+
+
+def _bubble_event(context: _SolveContext, /) -> tuple[DifferentialEvent, tuple[int, ...]]:
+    plan = context.prepared.plan
+    policy = plan.events
+    guard_count = plan.model.interface.guard_count
+    tolerance = policy.event_tolerance
+    grazing = min(1.0e-8, policy.transversality_tolerance)
+    conditions: list[DifferentialEventCondition] = []
+    for guard in range(guard_count):
+        guard_plan = HybridGuardPlan(
+            _BubbleEventCondition(context, "regime", guard),
+            direction=-1,
+            terminal=False,
+            guard_id=f"{plan.plan_id}:regime-{guard}",
+        )
+        hybrid_plan = HybridEventPlan(
+            guard_plan,
+            _BubbleRegimeReset(context, guard),
+            context.vector_field,
+            context.vector_field,
+            grazing_tolerance=grazing,
+            event_tolerance=tolerance,
+            dense_diagnostics=False,
+            plan_id=f"{plan.plan_id}:regime-hybrid-{guard}",
+        )
+        conditions.append(
+            DifferentialEventCondition.from_guard_plan(
+                guard_plan, hybrid_plan=hybrid_plan
+            )
+        )
+    terminal_entries: list[tuple[_ConditionKind, int, BubbleEventKind]] = []
     if policy.minimum_radius_ratio is not None:
-        entries.append(("minimum_radius", 0, False, BubbleEventKind.MINIMUM_RADIUS))
-    entries.append(("hard_core", 0, False, BubbleEventKind.HARD_CORE))
+        terminal_entries.append(("minimum_radius", -1, BubbleEventKind.MINIMUM_RADIUS))
+    terminal_entries.append(("hard_core", -1, BubbleEventKind.HARD_CORE))
     if policy.mach_limit is not None:
-        entries.append(("mach", 0, False, BubbleEventKind.MACH_LIMIT))
-    entries.append(("invalid", 0, None, BubbleEventKind.INVALID_STATE))
-    entries.append(("support", 0, None, BubbleEventKind.SUPPORT_EXIT))
-    conditions = tuple(
-        _BubbleEventCondition(context, kind, guard) for kind, guard, _, _ in entries
+        terminal_entries.append(("mach", -1, BubbleEventKind.MACH_LIMIT))
+    terminal_entries.append(("invalid", 1, BubbleEventKind.INVALID_STATE))
+    terminal_entries.append(("support", 1, BubbleEventKind.SUPPORT_EXIT))
+    for kind, direction, _ in terminal_entries:
+        guard_plan = HybridGuardPlan(
+            _BubbleEventCondition(context, kind, 0),
+            direction=direction,
+            terminal=True,
+            guard_id=f"{plan.plan_id}:{kind}",
+        )
+        conditions.append(DifferentialEventCondition.from_guard_plan(guard_plan))
+    step_tol = min(1.0e-15, tolerance)
+    event = DifferentialEvent(
+        tuple(conditions),
+        root_method=TOMS748(),
+        root_termination=NonlinearTermination(
+            absolute_residual=tolerance,
+            relative_residual=tolerance,
+            absolute_step=step_tol,
+            relative_step=step_tol,
+            maximum_steps=100,
+        ),
+        grazing_tolerance=grazing,
+        maximum_events=policy.regime_capacity if guard_count > 0 else 1,
     )
-    directions = tuple(direction for _, _, direction, _ in entries)
-    kinds = tuple(int(kind) for _, _, _, kind in entries)
-    return conditions, directions, kinds
+    return event, tuple(int(event_kind) for _, _, event_kind in terminal_entries)
 
 
-def _native_solver(integrator: ResolvedBubbleIntegrator, /) -> dfx.AbstractSolver:
+def _native_solver(
+    integrator: ResolvedBubbleIntegrator, rtol: float, atol: float, /
+) -> AbstractTemporalSolver:
     match integrator:
         case "explicit":
-            return dfx.Tsit5()
+            return Tsit5()
         case "stiff":
-            return dfx.Kvaerno5()
+            return Kvaerno5(rtol=rtol, atol=atol)
         case _:
             assert_never(integrator)
 
 
-def _native_adjoint(mode: BubbleDifferentiation, /) -> dfx.AbstractAdjoint:
+def _native_adjoint(mode: BubbleDifferentiation, /) -> AbstractTemporalAdjoint:
     match mode:
         case "reverse":
-            return dfx.RecursiveCheckpointAdjoint()
+            return OnlineBinomialAdjoint()
         case "forward":
-            return dfx.ForwardMode()
+            return ForwardModeAdjoint()
         case _:
             assert_never(mode)
 
 
-def _segment(
-    context: _SolveContext,
-    event: dfx.Event,
-    carry: _SegmentCarry,
-    save_times: Array,
-    /,
-) -> DifferentialSolution:
-    plan = context.prepared.plan
-    problem = DifferentialProblem(
-        context.vector_field,
-        carry.state,
-        t0=carry.time,
-        t1=save_times[-1],
-        args=carry.regime,
-        problem_id=f"{plan.plan_id}:segment",
-    )
-    return solve_diffrax(
-        problem,
-        save_times=save_times[-1:],
-        solver=_native_solver(plan.integrator),
-        adjoint=_native_adjoint(plan.differentiation),
-        event=event,
-        rtol=plan.relative_tolerance,
-        atol=plan.absolute_tolerance,
-        dense=True,
-        max_steps=plan.maximum_steps,
-        throw=False,
-        solver_configuration_id=f"{plan.plan_id}:{plan.integrator}",
-    )
-
-
-def _advance(
-    context: _SolveContext,
-    event: dfx.Event,
-    kinds: tuple[int, ...],
-    save_times: Array,
-    carry: _SegmentCarry,
-    /,
-) -> _SegmentCarry:
-    prepared = context.prepared
-    plan = prepared.plan
-    interface = plan.model.interface
-    guard_count = interface.guard_count
-    solution = _segment(context, event, carry, save_times)
-    terminal_ok = solution.terminal_valid & jnp.all(jnp.isfinite(solution.terminal_state))
-    end_time = jnp.where(terminal_ok, solution.terminal_time, carry.time)
-    end_state = jnp.where(terminal_ok, solution.terminal_state, carry.state)
-    failed = ~solution.backend_successful
-    exhausted = solution.backend_result == dfx.RESULTS.max_steps_reached
-    mask = jnp.stack(tuple(jnp.asarray(value, dtype=jnp.bool_) for value in solution.event_mask))
-    hit = solution.event_terminated & jnp.any(mask)
-    kind = jnp.where(
-        hit & ~failed,
-        jnp.asarray(kinds, dtype=jnp.int32)[jnp.argmax(mask)],
-        int(BubbleEventKind.NONE),
-    )
-    transition = kind == int(BubbleEventKind.REGIME_TRANSITION)
-    kind_status = jnp.asarray([int(value) for value in _KIND_STATUS], dtype=jnp.int32)[kind]
-    status = jnp.where(
-        failed,
-        jnp.where(
-            exhausted,
-            int(BubbleDynamicsStatus.MAX_STEPS),
-            int(BubbleDynamicsStatus.SOLVER_FAILURE),
-        ),
-        kind_status,
-    ).astype(jnp.int32)
-
-    values = solution.evaluate(jnp.clip(save_times, carry.time, end_time))
-    covered = (save_times >= carry.time) & (save_times <= end_time)
-    saved = jnp.where(covered[:, None], values, carry.saved)
-    saved_regime = jnp.where(covered, carry.regime, carry.saved_regime)
-    saved_valid = carry.saved_valid | covered
-
-    regime = carry.regime
-    count = carry.count
-    tape = (
-        carry.tape_times,
-        carry.tape_from,
-        carry.tape_to,
-        carry.tape_guard,
-        carry.tape_radius,
-        carry.tape_transversality,
-    )
-    exceeded = jnp.asarray(False)
-    if guard_count > 0:
-        state, _ = context.physical(end_state)
-        guard = jnp.argmax(mask[:guard_count]).astype(jnp.int32)
-        new_regime = interface.regime_after_crossing(
-            state.radius, state.wall_velocity, state.interface, regime, guard
-        )
-        capacity = plan.events.regime_capacity
-        exceeded = transition & (count >= capacity)
-        record = transition & ~exceeded
-        slot = jnp.minimum(count, capacity - 1)
-        entries = (
-            end_time * prepared.scales.time,
-            regime,
-            new_regime,
-            guard,
-            state.radius,
-            jnp.abs(state.wall_velocity) / prepared.scales.velocity,
-        )
-        tape = tuple(
-            column.at[slot].set(jnp.where(record, entry.astype(column.dtype), column[slot]))
-            for column, entry in zip(tape, entries, strict=True)
-        )
-        regime = jnp.where(record, new_regime, regime).astype(jnp.int32)
-        count = count + record.astype(jnp.int32)
-    status = jnp.where(
-        exceeded, int(BubbleDynamicsStatus.REGIME_CAPACITY), status
-    ).astype(jnp.int32)
-    done = failed | ~transition | exceeded
-    return _SegmentCarry(
-        end_time,
-        end_state,
-        regime,
-        done,
-        status,
-        jnp.where(transition & ~exceeded, carry.event_kind, kind).astype(jnp.int32),
-        jnp.where(transition & ~exceeded, carry.event_time, end_time * prepared.scales.time),
-        count,
-        tape[0],
-        tape[1],
-        tape[2],
-        tape[3],
-        tape[4],
-        tape[5],
-        saved,
-        saved_regime,
-        saved_valid,
-        carry.accepted + jnp.asarray(solution.stats["num_accepted_steps"], dtype=jnp.int32),
-        carry.rejected + jnp.asarray(solution.stats["num_rejected_steps"], dtype=jnp.int32),
-        carry.segments + 1,
-        carry.solver_ok & ~failed,
-    )
-
-
-def _initial_carry(
-    prepared: PreparedSingleBubble, flat: Array, save_count: int, /
-) -> _SegmentCarry:
-    guard_count = prepared.plan.model.interface.guard_count
-    capacity = prepared.plan.events.regime_capacity if guard_count > 0 else 0
-    zero_int = jnp.asarray(0, dtype=jnp.int32)
-    regime = prepared.initial_regime.astype(jnp.int32)
-    return _SegmentCarry(
-        jnp.asarray(0.0, dtype=jnp.float64),
-        flat,
-        regime,
-        ~prepared.admissible,
-        jnp.where(
-            prepared.admissible,
-            int(BubbleDynamicsStatus.SUCCESS),
-            int(BubbleDynamicsStatus.INVALID_EQUILIBRIUM),
-        ).astype(jnp.int32),
-        jnp.asarray(int(BubbleEventKind.NONE), dtype=jnp.int32),
-        jnp.asarray(0.0, dtype=jnp.float64),
-        zero_int,
+def _empty_regime_tape(initial_regime: Array, capacity: int, /) -> BubbleRegimeTape:
+    regime = initial_regime.astype(jnp.int32)
+    return BubbleRegimeTape(
         jnp.zeros((capacity,), dtype=jnp.float64),
         jnp.full((capacity,), regime, dtype=jnp.int32),
         jnp.full((capacity,), regime, dtype=jnp.int32),
         jnp.zeros((capacity,), dtype=jnp.int32),
         jnp.zeros((capacity,), dtype=jnp.float64),
         jnp.zeros((capacity,), dtype=jnp.float64),
+        jnp.zeros((capacity,), dtype=jnp.bool_),
+        jnp.asarray(0, dtype=jnp.int32),
+        jnp.asarray(False, dtype=jnp.bool_),
+    )
+
+
+def _regime_tape(
+    context: _SolveContext,
+    solution: DifferentialSolution,
+    initial_flat: Array,
+    cap_exceeded: Array,
+    /,
+) -> BubbleRegimeTape:
+    prepared = context.prepared
+    if not context.has_regimes:
+        return _empty_regime_tape(prepared.initial_regime, 0)
+    raw = solution.stats.get("event_tape")
+    if not isinstance(raw, HybridEventTape):
+        raise TypeError("Piecewise interface solve requires a native HybridEventTape.")
+    guard_count = prepared.plan.model.interface.guard_count
+    initial_regime = prepared.initial_regime.astype(jnp.int32)
+    active = (
+        raw.active
+        & (raw.event_indices >= jnp.int32(0))
+        & (raw.event_indices < jnp.int32(guard_count))
+    )
+    safe_before = jnp.where(active[:, None], raw.states_before, initial_flat[None, :])
+    before_states, _ = jax.vmap(context.physical)(safe_before)
+    zero_f = jnp.asarray(0.0, dtype=jnp.float64)
+    return BubbleRegimeTape(
+        jnp.where(active, raw.event_times * prepared.scales.time, zero_f),
+        jnp.where(
+            active, jnp.rint(raw.states_before[:, -1]).astype(jnp.int32), initial_regime
+        ),
+        jnp.where(
+            active, jnp.rint(raw.states_after[:, -1]).astype(jnp.int32), initial_regime
+        ),
+        jnp.where(active, raw.event_indices, jnp.int32(0)).astype(jnp.int32),
+        jnp.where(active, before_states.radius, zero_f),
+        jnp.where(
+            active,
+            jnp.abs(before_states.wall_velocity) / prepared.scales.velocity,
+            zero_f,
+        ),
+        active,
+        jnp.sum(active, dtype=jnp.int32),
+        cap_exceeded,
+    )
+
+
+def _run_single_pass(
+    context: _SolveContext,
+    event: DifferentialEvent,
+    terminal_kinds: tuple[int, ...],
+    save_times: Array,
+    flat: Array,
+    /,
+) -> _SolveOutcome:
+    prepared = context.prepared
+    plan = prepared.plan
+    guard_count = plan.model.interface.guard_count
+    problem = DifferentialProblem(
+        context.vector_field,
+        flat,
+        t0=jnp.asarray(0.0, dtype=jnp.float64),
+        t1=save_times[-1],
+        args=None,
+        problem_id=f"{plan.plan_id}:single",
+    )
+    solution = solve_differential(
+        problem,
+        save_times=save_times,
+        solver=_native_solver(
+            plan.integrator, plan.relative_tolerance, plan.absolute_tolerance
+        ),
+        adjoint=_native_adjoint(plan.differentiation),
+        event=event,
+        rtol=plan.relative_tolerance,
+        atol=plan.absolute_tolerance,
+        dense=False,
+        max_steps=plan.maximum_steps,
+        throw=False,
+        solver_configuration_id=f"{plan.plan_id}:{plan.integrator}",
+    )
+    backend_status = jnp.asarray(solution.backend_result, dtype=jnp.int32)
+    cap_exceeded = backend_status == jnp.int32(TemporalStatus.EVENT_CAPACITY_EXCEEDED)
+    exhausted = backend_status == jnp.int32(TemporalStatus.MAX_STEPS_REACHED)
+    failed = (~solution.backend_successful) & (~cap_exceeded)
+    mask = jnp.stack(
+        tuple(jnp.asarray(value, dtype=jnp.bool_) for value in solution.event_mask)
+    )
+    terminal_mask = mask[guard_count:]
+    terminal_hit = (
+        solution.event_terminated & jnp.any(terminal_mask) & (~failed) & (~cap_exceeded)
+    )
+    terminal_kind = jnp.where(
+        terminal_hit,
+        jnp.asarray(terminal_kinds, dtype=jnp.int32)[jnp.argmax(terminal_mask)],
+        int(BubbleEventKind.NONE),
+    ).astype(jnp.int32)
+    kind_status = jnp.asarray([int(value) for value in _KIND_STATUS], dtype=jnp.int32)[
+        terminal_kind
+    ]
+    status = jnp.where(
+        cap_exceeded,
+        int(BubbleDynamicsStatus.REGIME_CAPACITY),
+        jnp.where(
+            failed,
+            jnp.where(
+                exhausted,
+                int(BubbleDynamicsStatus.MAX_STEPS),
+                int(BubbleDynamicsStatus.SOLVER_FAILURE),
+            ),
+            kind_status,
+        ),
+    ).astype(jnp.int32)
+    event_kind = jnp.where(
+        cap_exceeded, int(BubbleEventKind.REGIME_TRANSITION), terminal_kind
+    ).astype(jnp.int32)
+    terminal_ok = solution.terminal_valid & jnp.all(jnp.isfinite(solution.terminal_state))
+    end_time = jnp.where(terminal_ok, solution.terminal_time, 0.0)
+    end_state = jnp.where(terminal_ok, solution.terminal_state, flat)
+    saved_valid = solution.valid
+    saved = jnp.where(saved_valid[:, None], solution.states, flat[None, :])
+    tape = _regime_tape(context, solution, flat, cap_exceeded)
+    return _SolveOutcome(
+        end_time,
+        end_state,
+        status,
+        event_kind,
+        tape,
+        saved,
+        saved_valid,
+        jnp.asarray(solution.stats["num_accepted_steps"], dtype=jnp.int32),
+        jnp.asarray(solution.stats["num_rejected_steps"], dtype=jnp.int32),
+        tape.count + jnp.int32(1),
+        solution.backend_successful | cap_exceeded,
+    )
+
+
+def _refused_outcome(
+    prepared: PreparedSingleBubble, flat: Array, save_count: int, /
+) -> _SolveOutcome:
+    guard_count = prepared.plan.model.interface.guard_count
+    capacity = prepared.plan.events.regime_capacity if guard_count > 0 else 0
+    zero_int = jnp.asarray(0, dtype=jnp.int32)
+    regime = prepared.initial_regime.astype(jnp.int32)
+    return _SolveOutcome(
+        jnp.asarray(0.0, dtype=jnp.float64),
+        flat,
+        jnp.asarray(int(BubbleDynamicsStatus.INVALID_EQUILIBRIUM), dtype=jnp.int32),
+        jnp.asarray(int(BubbleEventKind.NONE), dtype=jnp.int32),
+        _empty_regime_tape(regime, capacity),
         jnp.broadcast_to(flat, (save_count, flat.shape[0])),
-        jnp.full((save_count,), regime, dtype=jnp.int32),
         jnp.zeros((save_count,), dtype=jnp.bool_),
         zero_int,
         zero_int,
@@ -652,35 +746,30 @@ def _initial_carry(
     )
 
 
-def _integrate(prepared: PreparedSingleBubble, /) -> tuple[_SolveContext, _SegmentCarry]:
+def _integrate(prepared: PreparedSingleBubble, /) -> tuple[_SolveContext, _SolveOutcome]:
     plan = prepared.plan
+    has_regimes = plan.model.interface.guard_count > 0
     initial_scaled = (
         jax.tree.map(jnp.divide, prepared.initial_state, prepared.state_scale),
         jnp.zeros((3,), dtype=jnp.float64),
     )
-    flat, _ = ravel_pytree(initial_scaled)
-    context = _SolveContext(prepared, initial_scaled)
-    conditions, directions, kinds = _event_conditions(context)
-    tolerance = plan.events.event_tolerance
-    event = dfx.Event(
-        conditions,
-        root_finder=optx.Newton(rtol=tolerance, atol=tolerance),
-        direction=directions,
+    body, _ = ravel_pytree(initial_scaled)
+    flat = (
+        jnp.concatenate((body, prepared.initial_regime.astype(jnp.float64)[None]))
+        if has_regimes
+        else body
     )
-    save_times = plan.save_times / prepared.scales.time
-    initial = _initial_carry(prepared, flat, save_times.shape[0])
-
-    def advance(carry: _SegmentCarry) -> _SegmentCarry:
-        return _advance(context, event, kinds, save_times, carry)
-
-    def step(carry: _SegmentCarry, _: None) -> tuple[_SegmentCarry, None]:
-        return jax.lax.cond(carry.done, lambda value: value, advance, carry), None
-
-    segments = (
-        plan.events.regime_capacity + 1 if plan.model.interface.guard_count > 0 else 1
+    context = _SolveContext(prepared, initial_scaled, has_regimes=has_regimes)
+    event, terminal_kinds = _bubble_event(context)
+    safe_time_scale = jnp.where(prepared.admissible, prepared.scales.time, 1.0)
+    save_times = plan.save_times / safe_time_scale
+    outcome = jax.lax.cond(
+        prepared.admissible,
+        lambda value: _run_single_pass(context, event, terminal_kinds, save_times, value),
+        lambda value: _refused_outcome(prepared, value, save_times.shape[0]),
+        flat,
     )
-    final, _ = jax.lax.scan(step, initial, None, length=segments)
-    return context, final
+    return context, outcome
 
 
 def _masked(values: Array, valid: Array, /) -> Array:
@@ -715,7 +804,9 @@ def _validity_evidence(
     knudsen = policy.knudsen_number(wall.gas.temperature, wall.gas.pressure, radius)
     tolman = policy.tolman_ratio(radius)
     max_mach = _masked_extreme(mach, valid, maximum=True)
-    max_knudsen = None if knudsen is None else _masked_extreme(knudsen, valid, maximum=True)
+    max_knudsen = (
+        None if knudsen is None else _masked_extreme(knudsen, valid, maximum=True)
+    )
     max_tolman = None if tolman is None else _masked_extreme(tolman, valid, maximum=True)
     within = max_mach <= policy.mach_limit
     if max_knudsen is not None:
@@ -742,17 +833,29 @@ def solve_single_bubble(prepared: PreparedSingleBubble, /) -> SingleBubbleResult
     """Integrate one prepared bubble and return its trajectory and evidence."""
     if not isinstance(prepared, PreparedSingleBubble):
         raise TypeError("prepared must be a PreparedSingleBubble.")
+    # Nondimensionalization scales are a coordinate preconditioning choice; the
+    # physical trajectory is invariant to them, so freezing their tangents avoids
+    # spurious parameter dependence on the nondimensional end time across events.
+    prepared = eqx.tree_at(
+        lambda current: (current.scales, current.state_scale),
+        prepared,
+        (
+            jax.lax.stop_gradient(prepared.scales),
+            jax.lax.stop_gradient(prepared.state_scale),
+        ),
+    )
     plan = prepared.plan
     model = plan.model
     context, final = _integrate(prepared)
     rows = jnp.concatenate((final.saved, final.state[None]), axis=0)
-    row_regimes = jnp.concatenate((final.saved_regime, final.regime[None]))
-    row_times = jnp.concatenate((plan.save_times, (final.time * prepared.scales.time)[None]))
+    row_regimes = jax.vmap(lambda row: context.split(row)[1])(rows)
+    terminal_time = final.time * prepared.scales.time
+    row_times = jnp.concatenate((plan.save_times, terminal_time[None]))
     row_valid = jnp.concatenate((final.saved_valid, jnp.asarray([True])))
     states, ledgers = jax.vmap(context.physical)(rows)
-    rates = jax.vmap(lambda state, regime, time: model.rates(state, regime, time, plan.drive))(
-        states, row_regimes, row_times
-    )
+    rates = jax.vmap(
+        lambda state, regime, time: model.rates(state, regime, time, plan.drive)
+    )(states, row_regimes, row_times)
     count = plan.save_times.shape[0]
     saved_valid = row_valid[:count]
     saved_states = jax.tree.map(lambda leaf: _masked(leaf[:count], saved_valid), states)
@@ -782,21 +885,11 @@ def solve_single_bubble(prepared: PreparedSingleBubble, /) -> SingleBubbleResult
         * prepared.initial_state.wall_velocity**2
     )
     kinetic_change = kinetic[-1] - initial_kinetic
-    capacity = final.tape_times.shape[0]
-    active = jnp.arange(capacity) < final.count
-    tape = BubbleRegimeTape(
-        final.tape_times,
-        final.tape_from,
-        final.tape_to,
-        final.tape_guard,
-        final.tape_radius,
-        final.tape_transversality,
-        active,
-        final.count,
-        final.status == int(BubbleDynamicsStatus.REGIME_CAPACITY),
-    )
+    tape = final.tape
     transversal = jnp.all(
-        jnp.where(active, final.tape_transversality >= plan.events.transversality_tolerance, True)
+        jnp.where(
+            tape.active, tape.transversality >= plan.events.transversality_tolerance, True
+        )
     )
     validity = _validity_evidence(
         plan, prepared.equilibrium.state.radius, states, rates, row_valid
@@ -808,7 +901,7 @@ def solve_single_bubble(prepared: PreparedSingleBubble, /) -> SingleBubbleResult
         final.rejected,
         final.segments,
         final.event_kind,
-        final.event_time,
+        terminal_time,
         tape,
         terminal_ledger[0],
         kinetic_change,
@@ -825,8 +918,8 @@ def solve_single_bubble(prepared: PreparedSingleBubble, /) -> SingleBubbleResult
     return SingleBubbleResult(
         trajectory,
         terminal_state,
-        final.time * prepared.scales.time,
-        final.regime,
+        terminal_time,
+        row_regimes[-1],
         final.status,
         evidence,
         plan_id=plan.plan_id,

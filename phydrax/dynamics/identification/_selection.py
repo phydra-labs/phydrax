@@ -276,10 +276,10 @@ def _rollout_error(
                 current = advanced.final_state
                 valid = valid & advanced.valid
         else:
-            from ...solver import DiffraxEvolution
+            from ...solver import ContinuousEvolution
 
             # Non-discrete SINDy formulations build a ContinuousSystem.
-            evolution = DiffraxEvolution(
+            evolution = ContinuousEvolution(
                 cast(ContinuousSystem, system), input_policy=policy
             )
             advanced = evolution.advance(

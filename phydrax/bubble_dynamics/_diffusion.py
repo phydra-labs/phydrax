@@ -12,14 +12,12 @@ Bulk-nanobubble stabilization mechanisms are not represented.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import assert_never, Literal, TypeAlias
+from typing import assert_never, final, Literal, TypeAlias
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optimistix as optx
 from jax import Array
 from jax.typing import ArrayLike
 
@@ -27,7 +25,20 @@ from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import fixed_field, parameter_field
 from .._validation import positive_integer
-from ..solver import DifferentialProblem, DifferentialSolution, solve_diffrax
+from ..nonlinear import NonlinearTermination, TOMS748
+from ..solver import (
+    AbstractTemporalSolver,
+    DifferentialEvent,
+    DifferentialEventCondition,
+    DifferentialProblem,
+    DifferentialSolution,
+    HybridGuardPlan,
+    Kvaerno5,
+    PIDController,
+    solve_differential,
+    TemporalStatus,
+    Tsit5,
+)
 from ..typing import checked, parse
 from ._contracts import MOLAR_GAS_CONSTANT, scalar_parameter
 from ._interface import TolmanCorrectionPolicy
@@ -92,7 +103,9 @@ class GasSolutionProperties(StrictModule):
         self.surface_tension = scalar_parameter(
             surface_tension, "surface_tension", lower=0.0, inclusive=True
         )
-        self.ambient_pressure = scalar_parameter(ambient_pressure, "ambient_pressure", lower=0.0)
+        self.ambient_pressure = scalar_parameter(
+            ambient_pressure, "ambient_pressure", lower=0.0
+        )
         self.temperature = scalar_parameter(temperature, "temperature", lower=0.0)
 
     def gas_molar_density(self) -> Array:
@@ -286,7 +299,7 @@ class EpsteinPlessetPlan(StrictModule):
                 "tolman": tolman is not None,
                 "validity": support.policy_id,
                 "dissolution_radius_ratio": ratio,
-                "history_terms": int(rates.shape[0]),
+                "history_terms": rates.shape[0],
                 "history_lag_ratio": lag_ratio,
                 "relative_tolerance": self.relative_tolerance,
                 "absolute_tolerance": self.absolute_tolerance,
@@ -299,7 +312,13 @@ class EpsteinPlessetPlan(StrictModule):
         properties = self.properties
         sigma = _surface_tension(properties, self.tolman, radius)
         pressure = properties.ambient_pressure + 2.0 * sigma / radius
-        return pressure * 4.0 * jnp.pi * radius**3 / (3.0 * MOLAR_GAS_CONSTANT * properties.temperature)
+        return (
+            pressure
+            * 4.0
+            * jnp.pi
+            * radius**3
+            / (3.0 * MOLAR_GAS_CONSTANT * properties.temperature)
+        )
 
     def interface_concentration(self, radius: Array, /) -> Array:
         """Henry's-law concentration at the Laplace-pressurized interface."""
@@ -347,7 +366,9 @@ def _dissolution_field(
     concentration_slope = jax.grad(plan.interface_concentration)(radius)
     far_field = properties.saturation_ratio * saturation
     excess = (plan.interface_concentration(radius) - far_field) / saturation
-    initial_excess = (plan.interface_concentration(initial_radius) - far_field) / saturation
+    initial_excess = (
+        plan.interface_concentration(initial_radius) - far_field
+    ) / saturation
     # s·J̃ with J = (D c_s/R₀) J̃; the start-up term Δc₀/√(π t̃) times s is finite.
     quasi_static = root_time * excess * initial_radius / radius
     match plan.route:
@@ -376,66 +397,115 @@ def _dissolution_field(
     )
 
 
+@final
 class _RadiusFloor(StrictModule):
     ratio: float = eqx.field(static=True)
 
-    def __call__(self, t: Array, y: Array, args: object, **kwargs: object) -> Array:
-        del t, args, kwargs
+    def __call__(self, t: Array, y: Array, args: object) -> Array:
+        del t, args
         return y[0] - self.ratio
 
 
+@final
 class _NonfiniteState(StrictModule):
-    def __call__(self, t: Array, y: Array, args: object, **kwargs: object) -> Array:
-        del t, args, kwargs
+    def __call__(self, t: Array, y: Array, args: object) -> Array:
+        del t, args
         return ~jnp.all(jnp.isfinite(y)) | (y[0] <= 0.0)
 
 
 def _terminal_solve(
     field: Callable[[Array, Array, object], Array],
     initial: Array,
-    end: Array,
-    conditions: tuple[StrictModule, ...],
-    directions: tuple[bool | None, ...],
+    save_times: Array,
+    conditions: tuple[tuple[str, Callable[[Array, Array, object], Array], int], ...],
     *,
-    solver: dfx.AbstractSolver,
+    solver: AbstractTemporalSolver,
     relative_tolerance: float,
     absolute_tolerance: float,
     maximum_steps: int,
     problem_id: str,
+    pcoeff: float = 0.0,
+    icoeff: float = 1.0,
 ) -> DifferentialSolution:
-    problem = DifferentialProblem(field, initial, t0=0.0, t1=end, problem_id=problem_id)
-    return solve_diffrax(
-        problem,
-        save_times=end[None],
-        solver=solver,
-        event=dfx.Event(
-            conditions,
-            root_finder=optx.Newton(rtol=1.0e-10, atol=1.0e-10),
-            direction=directions,
+    problem = DifferentialProblem(
+        field, initial, t0=0.0, t1=save_times[-1], problem_id=problem_id
+    )
+    event_conditions = tuple(
+        DifferentialEventCondition.from_guard_plan(
+            HybridGuardPlan(
+                guard,
+                direction=direction,
+                terminal=True,
+                guard_id=f"{problem_id}:{name}",
+            )
+        )
+        for name, guard, direction in conditions
+    )
+    event = DifferentialEvent(
+        event_conditions,
+        root_method=TOMS748(),
+        root_termination=NonlinearTermination(
+            absolute_residual=1.0e-10,
+            relative_residual=1.0e-10,
+            absolute_step=1.0e-15,
+            relative_step=1.0e-15,
+            maximum_steps=100,
         ),
+        maximum_events=1,
+    )
+    with jax.ensure_compile_time_eval():
+        # Max norm prevents zero history modes from diluting the radius error scale.
+        controller = PIDController(
+            rtol=relative_tolerance,
+            atol=absolute_tolerance,
+            pcoeff=pcoeff,
+            icoeff=icoeff,
+            norm="max",
+        )
+    return solve_differential(
+        problem,
+        save_times=save_times,
+        solver=solver,
+        stepsize_controller=controller,
+        event=event,
         rtol=relative_tolerance,
         atol=absolute_tolerance,
-        dense=True,
+        dense=False,
         max_steps=maximum_steps,
         throw=False,
         solver_configuration_id=problem_id,
     )
 
 
-def _dissolution_solver(route: EpsteinPlessetRoute, /) -> dfx.AbstractSolver:
+def _dissolution_solver(
+    route: EpsteinPlessetRoute, rtol: float, atol: float, /
+) -> AbstractTemporalSolver:
     match route:
         case "quasi_static":
-            return dfx.Tsit5()
+            return Tsit5()
         case "full_history":
             # The sum-of-exponentials history modes span many decades of rates.
-            return dfx.Kvaerno5()
+            return Kvaerno5(rtol=rtol, atol=atol)
+        case _:
+            assert_never(route)
+
+
+def _dissolution_controller_gains(route: EpsteinPlessetRoute, /) -> tuple[float, float]:
+    match route:
+        case "quasi_static":
+            return 0.0, 1.0
+        case "full_history":
+            # Gustafsson PI gains damp stiff Kvaerno5 step-size oscillations.
+            return 0.4, 0.3
         case _:
             assert_never(route)
 
 
 def _terminal_status(solution: DifferentialSolution, dissolved: Array, /) -> Array:
     failed = ~solution.backend_successful
-    exhausted = solution.backend_result == dfx.RESULTS.max_steps_reached
+    exhausted = jnp.asarray(solution.backend_result, dtype=jnp.int32) == jnp.int32(
+        TemporalStatus.MAX_STEPS_REACHED
+    )
     return jnp.where(
         failed,
         jnp.where(
@@ -473,39 +543,52 @@ def solve_epstein_plesset(prepared: PreparedEpsteinPlesset, /) -> GasDissolution
             prepared.initial_state.history / properties.saturation_concentration,
         )
     )
-    root_times = jnp.sqrt(plan.save_times / prepared.diffusion_time)
+    safe_diffusion = jnp.where(prepared.admissible, prepared.diffusion_time, 1.0)
+    root_times = jnp.sqrt(plan.save_times / safe_diffusion)
 
     def field(time: Array, flat: Array, args: object) -> Array:
         del args
         return _dissolution_field(prepared, time, flat)
 
+    pcoeff, icoeff = _dissolution_controller_gains(plan.route)
     solution = _terminal_solve(
         field,
         initial,
-        root_times[-1],
-        (_RadiusFloor(plan.dissolution_radius_ratio), _NonfiniteState()),
-        (False, None),
-        solver=_dissolution_solver(plan.route),
+        root_times,
+        (
+            ("radius-floor", _RadiusFloor(plan.dissolution_radius_ratio), -1),
+            ("nonfinite", _NonfiniteState(), 1),
+        ),
+        solver=_dissolution_solver(
+            plan.route, plan.relative_tolerance, plan.absolute_tolerance
+        ),
         relative_tolerance=plan.relative_tolerance,
         absolute_tolerance=plan.absolute_tolerance,
         maximum_steps=plan.maximum_steps,
         problem_id=f"{plan.plan_id}:dissolution",
+        pcoeff=pcoeff,
+        icoeff=icoeff,
     )
-    mask = jnp.stack(tuple(jnp.asarray(value, dtype=jnp.bool_) for value in solution.event_mask))
+    mask = jnp.stack(
+        tuple(jnp.asarray(value, dtype=jnp.bool_) for value in solution.event_mask)
+    )
     dissolved = solution.event_terminated & mask[0] & solution.backend_successful
     status = jnp.where(
         prepared.admissible,
         _terminal_status(solution, dissolved),
         int(BubbleDynamicsStatus.INVALID_EQUILIBRIUM),
     ).astype(jnp.int32)
-    terminal_root = solution.terminal_time
-    valid = (root_times <= terminal_root) & prepared.admissible
-    values = solution.evaluate(jnp.clip(root_times, 0.0, terminal_root))
+    terminal_ok = solution.terminal_valid & jnp.all(jnp.isfinite(solution.terminal_state))
+    terminal_root = jnp.where(terminal_ok, solution.terminal_time, 0.0)
+    valid = solution.valid & prepared.admissible
+    values = jnp.where(valid[:, None], solution.states, initial[None, :])
     radius = jnp.where(valid, values[:, 0] * initial_radius, jnp.nan)
     safe_radius = jnp.where(valid, radius, initial_radius)
     amount = jnp.where(valid, jax.vmap(plan.gas_amount)(safe_radius), jnp.nan)
-    concentration = jnp.where(valid, jax.vmap(plan.interface_concentration)(safe_radius), jnp.nan)
-    terminal = solution.terminal_state
+    concentration = jnp.where(
+        valid, jax.vmap(plan.interface_concentration)(safe_radius), jnp.nan
+    )
+    terminal = jnp.where(terminal_ok, solution.terminal_state, initial)
     terminal_radius = terminal[0] * initial_radius
     initial_amount = plan.gas_amount(initial_radius)
     amount_residual = (
@@ -557,7 +640,9 @@ def solve_epstein_plesset(prepared: PreparedEpsteinPlesset, /) -> GasDissolution
         concentration,
         valid,
         GasDissolutionState(
-            terminal_radius, terminal[1] * initial_amount, terminal[2:] * properties.saturation_concentration
+            terminal_radius,
+            terminal[1] * initial_amount,
+            terminal[2:] * properties.saturation_concentration,
         ),
         terminal_time,
         status,
@@ -603,11 +688,14 @@ def popov_flux_factor(gas_contact_angle: ArrayLike, /, *, nodes: int = 64) -> Ar
     angle_ = angle[..., None]
     # (1 + cosh 2θτ)/sinh 2πτ written with decaying exponentials for large τ.
     numerator = jnp.exp(-2.0 * jnp.pi * tau) + 0.5 * (
-        jnp.exp((2.0 * angle_ - 2.0 * jnp.pi) * tau) + jnp.exp((-2.0 * angle_ - 2.0 * jnp.pi) * tau)
+        jnp.exp((2.0 * angle_ - 2.0 * jnp.pi) * tau)
+        + jnp.exp((-2.0 * angle_ - 2.0 * jnp.pi) * tau)
     )
     denominator = 0.5 * (1.0 - jnp.exp(-4.0 * jnp.pi * tau))
     integrand = numerator / denominator * jnp.tanh((jnp.pi - angle_) * tau)
-    return jnp.sin(angle) / (1.0 + jnp.cos(angle)) + 4.0 * jnp.sum(jacobian * integrand, axis=-1)
+    return jnp.sin(angle) / (1.0 + jnp.cos(angle)) + 4.0 * jnp.sum(
+        jacobian * integrand, axis=-1
+    )
 
 
 class SurfaceBubbleState(StrictModule):
@@ -706,7 +794,9 @@ class PinnedSurfaceBubblePlan(StrictModule):
         if ratio >= 1.0:
             raise ValueError("dissolution_ratio must be below 1.")
         self.properties = properties
-        self.oversaturation = scalar_parameter(oversaturation, "oversaturation", lower=-1.0)
+        self.oversaturation = scalar_parameter(
+            oversaturation, "oversaturation", lower=-1.0
+        )
         self.tolman = tolman
         self.validity = support
         self.save_times = jnp.asarray(times, dtype=jnp.float64)
@@ -742,11 +832,14 @@ class PinnedSurfaceBubblePlan(StrictModule):
         curvature = footprint_diameter / (2.0 * jnp.sin(gas_angle))
         pressure = properties.ambient_pressure + self.laplace_pressure(curvature)
         return (
-            pressure * _cap_volume(curvature, gas_angle)
+            pressure
+            * _cap_volume(curvature, gas_angle)
             / (MOLAR_GAS_CONSTANT * properties.temperature)
         )
 
-    def concentration_excess(self, footprint_diameter: Array, gas_angle: Array, /) -> Array:
+    def concentration_excess(
+        self, footprint_diameter: Array, gas_angle: Array, /
+    ) -> Array:
         """`(c_interface − c_∞)/c_s = Δp_L/p0 − ζ`."""
         curvature = footprint_diameter / (2.0 * jnp.sin(gas_angle))
         return (
@@ -780,11 +873,15 @@ class PinnedSurfaceBubblePlan(StrictModule):
             jnp.zeros_like(diameter) if self.tolman is None else self.tolman.tolman_length
         )
         curvature = (
-            2.0 * properties.surface_tension / (self.oversaturation * properties.ambient_pressure)
+            2.0
+            * properties.surface_tension
+            / (self.oversaturation * properties.ambient_pressure)
             - 2.0 * tolman_length
         )
         sine = diameter / (2.0 * curvature)
-        exists = (self.oversaturation > 0.0) & (curvature > 0.0) & (sine > 0.0) & (sine <= 1.0)
+        exists = (
+            (self.oversaturation > 0.0) & (curvature > 0.0) & (sine > 0.0) & (sine <= 1.0)
+        )
         angle = jnp.arcsin(jnp.clip(sine, 0.0, 1.0))
         derivative = jax.grad(self.angle_rate, argnums=1)(diameter, angle)
         return SurfaceBubbleEquilibrium(
@@ -866,20 +963,22 @@ class SurfaceBubbleResult(StrictModule):
         ) & self.evidence.solver_successful
 
 
+@final
 class _CapFloor(StrictModule):
     ratio: float = eqx.field(static=True)
     index: int = eqx.field(static=True)
 
-    def __call__(self, t: Array, y: Array, args: object, **kwargs: object) -> Array:
-        del t, args, kwargs
+    def __call__(self, t: Array, y: Array, args: object) -> Array:
+        del t, args
         return y[self.index] - self.ratio
 
 
+@final
 class _Hemisphere(StrictModule):
     initial_angle: Array
 
-    def __call__(self, t: Array, y: Array, args: object, **kwargs: object) -> Array:
-        del t, args, kwargs
+    def __call__(self, t: Array, y: Array, args: object) -> Array:
+        del t, args
         return jnp.pi / 2.0 - y[1] * self.initial_angle
 
 
@@ -901,7 +1000,9 @@ def _surface_field(prepared: PreparedSurfaceBubble, flat: Array, /) -> Array:
             angle_rate = jnp.zeros_like(angle)
         case _:
             assert_never(plan.contact)
-    initial_amount = plan.gas_amount(initial.footprint_diameter, initial.gas_contact_angle)
+    initial_amount = plan.gas_amount(
+        initial.footprint_diameter, initial.gas_contact_angle
+    )
     return prepared.diffusion_time * jnp.stack(
         (
             diameter_rate / initial.footprint_diameter,
@@ -919,7 +1020,8 @@ def solve_surface_bubble(prepared: PreparedSurfaceBubble, /) -> SurfaceBubbleRes
     plan = prepared.plan
     properties = plan.properties
     initial = prepared.initial_state
-    scaled_times = plan.save_times / prepared.diffusion_time
+    safe_diffusion = jnp.where(prepared.admissible, prepared.diffusion_time, 1.0)
+    scaled_times = plan.save_times / safe_diffusion
 
     def field(time: Array, flat: Array, args: object) -> Array:
         del time, args
@@ -932,24 +1034,32 @@ def solve_surface_bubble(prepared: PreparedSurfaceBubble, /) -> SurfaceBubbleRes
             shrinking_index = 0
         case _:
             assert_never(plan.contact)
-    conditions: tuple[StrictModule, ...] = (
-        _CapFloor(plan.dissolution_ratio, shrinking_index),
-        _Hemisphere(initial.gas_contact_angle),
-        _NonfiniteState(),
+    initial_flat = jnp.stack(
+        (
+            jnp.ones_like(initial.footprint_diameter),
+            jnp.ones_like(initial.footprint_diameter),
+            jnp.zeros_like(initial.footprint_diameter),
+        )
+    )
+    conditions: tuple[tuple[str, Callable[[Array, Array, object], Array], int], ...] = (
+        ("cap-floor", _CapFloor(plan.dissolution_ratio, shrinking_index), -1),
+        ("hemisphere", _Hemisphere(initial.gas_contact_angle), -1),
+        ("nonfinite", _NonfiniteState(), 1),
     )
     solution = _terminal_solve(
         field,
-        jnp.stack((jnp.ones_like(initial.footprint_diameter), jnp.ones_like(initial.footprint_diameter), jnp.zeros_like(initial.footprint_diameter))),
-        scaled_times[-1],
+        initial_flat,
+        scaled_times,
         conditions,
-        (False, False, None),
-        solver=dfx.Tsit5(),
+        solver=Tsit5(),
         relative_tolerance=plan.relative_tolerance,
         absolute_tolerance=plan.absolute_tolerance,
         maximum_steps=plan.maximum_steps,
         problem_id=f"{plan.plan_id}:surface",
     )
-    mask = jnp.stack(tuple(jnp.asarray(value, dtype=jnp.bool_) for value in solution.event_mask))
+    mask = jnp.stack(
+        tuple(jnp.asarray(value, dtype=jnp.bool_) for value in solution.event_mask)
+    )
     event = solution.event_terminated & solution.backend_successful
     dissolved = event & mask[0]
     hemisphere = event & mask[1]
@@ -961,36 +1071,46 @@ def solve_surface_bubble(prepared: PreparedSurfaceBubble, /) -> SurfaceBubbleRes
     status = jnp.where(
         prepared.admissible, status, int(BubbleDynamicsStatus.INVALID_EQUILIBRIUM)
     ).astype(jnp.int32)
-    terminal_scaled = solution.terminal_time
-    valid = (scaled_times <= terminal_scaled) & prepared.admissible
-    values = solution.evaluate(jnp.clip(scaled_times, 0.0, terminal_scaled))
+    terminal_ok = solution.terminal_valid & jnp.all(jnp.isfinite(solution.terminal_state))
+    terminal_scaled = jnp.where(terminal_ok, solution.terminal_time, 0.0)
+    valid = solution.valid & prepared.admissible
+    values = jnp.where(valid[:, None], solution.states, initial_flat[None, :])
     diameter = values[:, 0] * initial.footprint_diameter
     angle = values[:, 1] * initial.gas_contact_angle
     safe_diameter = jnp.where(valid, diameter, initial.footprint_diameter)
     safe_angle = jnp.where(valid, angle, initial.gas_contact_angle)
     curvature = safe_diameter / (2.0 * jnp.sin(safe_angle))
     amount = jax.vmap(plan.gas_amount)(safe_diameter, safe_angle)
-    terminal = solution.terminal_state
+    terminal = jnp.where(terminal_ok, solution.terminal_state, initial_flat)
     terminal_state = SurfaceBubbleState(
         terminal[0] * initial.footprint_diameter,
         terminal[1] * initial.gas_contact_angle,
         terminal[2]
         * plan.gas_amount(initial.footprint_diameter, initial.gas_contact_angle),
     )
-    initial_amount = plan.gas_amount(initial.footprint_diameter, initial.gas_contact_angle)
+    initial_amount = plan.gas_amount(
+        initial.footprint_diameter, initial.gas_contact_angle
+    )
     amount_residual = (
-        plan.gas_amount(terminal_state.footprint_diameter, terminal_state.gas_contact_angle)
+        plan.gas_amount(
+            terminal_state.footprint_diameter, terminal_state.gas_contact_angle
+        )
         - initial_amount
         - terminal_state.amount_change
     ) / initial_amount
     rows_curvature = jnp.concatenate(
         (
             curvature,
-            (terminal_state.footprint_diameter / (2.0 * jnp.sin(terminal_state.gas_contact_angle)))[None],
+            (
+                terminal_state.footprint_diameter
+                / (2.0 * jnp.sin(terminal_state.gas_contact_angle))
+            )[None],
         )
     )
     row_valid = jnp.concatenate((valid, jnp.asarray([True])))
-    laplace = jax.vmap(plan.laplace_pressure)(rows_curvature) / properties.ambient_pressure
+    laplace = (
+        jax.vmap(plan.laplace_pressure)(rows_curvature) / properties.ambient_pressure
+    )
     knudsen = plan.validity.knudsen_number(
         properties.temperature,
         properties.ambient_pressure * (1.0 + laplace),

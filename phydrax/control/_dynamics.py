@@ -4,9 +4,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, final
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -23,7 +22,8 @@ from ..dynamics import (
 )
 from ..dynamics._system import DiscreteTransitionEvidence, DiscreteTransitionResult
 from ..solver._differential import DifferentialProblem, DifferentialSolution
-from ..solver._diffrax_backend import solve_diffrax
+from ..solver._differential_solve import solve_differential
+from ..solver._temporal_status import is_temporal_okay
 from ..typing import checked
 from ._parameterization import (
     _validate_parameterization_grid,
@@ -56,7 +56,7 @@ def _case_and_state(
     if any(size <= 0 for size in cases):
         raise ValueError("Control rollout case dimensions must be positive.")
     if not jnp.issubdtype(state.dtype, jnp.inexact):
-        state = state.astype("float64")
+        state = state.astype(jnp.float64)
     return state, cases
 
 
@@ -108,6 +108,7 @@ def _batched_transition(
     )
 
 
+@final
 class DiscreteControlDynamics(StrictModule):
     """Explicit discrete transition applied independently over declared cases."""
 
@@ -353,6 +354,7 @@ class DiscreteControlDynamics(StrictModule):
         )
 
 
+@final
 class DifferentialControlDynamics(StrictModule):
     """Controlled vector field lowered to the canonical differential solver path."""
 
@@ -487,7 +489,7 @@ class DifferentialControlDynamics(StrictModule):
                 t1=time_grid.t1,
                 args=args,
             )
-            return solve_diffrax(
+            return solve_differential(
                 differential,
                 save_times=time_grid.times,
                 solver=solver,
@@ -577,14 +579,12 @@ class DifferentialControlDynamics(StrictModule):
         causal_control_valid = jnp.concatenate(
             (
                 jnp.ones(cases + (1,), dtype=jnp.bool_),
-                jnp.cumprod(control_finite.astype(jnp.int32), axis=-1).astype("bool"),
+                jnp.cumprod(control_finite.astype(jnp.int32), axis=-1).astype(jnp.bool_),
             ),
             axis=-1,
         )
         valid = state_finite & causal_control_valid & solution_valid
-        backend_success = jnp.asarray(
-            backend_status == dfx.RESULTS.successful, dtype=jnp.bool_
-        )
+        backend_success = is_temporal_okay(backend_status)
         status = jnp.where(
             backend_success & jnp.all(valid, axis=-1),
             CONTROL_SUCCESS,
@@ -604,7 +604,11 @@ class DifferentialControlDynamics(StrictModule):
             problem_id=problem_id,
             dynamics_id=self.dynamics_id,
             control_id=parameterization.parameterization_id,
-            backend_id="backend:diffrax",
+            backend_id=(
+                "backend:native"
+                if solution.temporal_evidence is None
+                else solution.temporal_evidence.backend_id
+            ),
             method_id=(
                 solution.solver_id
                 if solution.temporal_evidence is None

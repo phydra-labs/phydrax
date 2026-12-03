@@ -41,8 +41,8 @@ from ._ecm import (
 )
 from ._experiment import (
     BatteryDAESolvePlan,
-    BatteryDiffraxSolvePlan,
     BatteryExperimentPlan,
+    BatteryODESolvePlan,
     BatteryOutputPlan,
     prepare_battery_experiment,
     PreparedBatteryExperiment,
@@ -169,9 +169,9 @@ __all__ = [
     "PASSIVE_TERMINAL_CONVENTION",
     "THERMAL_ECM_CANDIDATE",
     "THERMAL_ECM_SUPPORT",
-    "BatteryDiffraxSolvePlan",
     "BatteryExperimentPlan",
     "BatteryExperimentResult",
+    "BatteryODESolvePlan",
     "BatteryOutputPlan",
     "BatteryProtocolPlan",
     "BatteryProtocolValues",

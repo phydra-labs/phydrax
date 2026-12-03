@@ -84,10 +84,6 @@ _DEFERRED_EXPORTS = {
     "DeformedMeasureKind": "._deformed_measure",
     "DeformedMeasurePlan": "._deformed_measure",
     "DeformedMeasureState": "._deformed_measure",
-    "DiffraxCollocationDiagnostics": "._diffrax_collocation",
-    "DiffraxCollocationQuadraturePlan": "._diffrax_collocation",
-    "integrate_diffrax_collocation": "._diffrax_collocation",
-    "materialize_diffrax_collocation": "._diffrax_collocation",
     "spatial_measure": "._discrete_support",
     "empirical_cubature": "._empirical_cubature",
     "EmpiricalCubatureDiagnostics": "._empirical_cubature",
@@ -255,6 +251,10 @@ _DEFERRED_EXPORTS = {
     "ProbabilityTarget": "._targets",
     "weighted": "._targets",
     "WeightedSampleTarget": "._targets",
+    "integrate_temporal_collocation": "._temporal_collocation",
+    "materialize_temporal_collocation": "._temporal_collocation",
+    "TemporalCollocationDiagnostics": "._temporal_collocation",
+    "TemporalCollocationQuadraturePlan": "._temporal_collocation",
     "MeasureTransformationRecord": "._transformations",
     "TransformedIntegrationDiagnostics": "._transformations",
 }
@@ -328,12 +328,6 @@ if TYPE_CHECKING:
         DeformedMeasureKind,
         DeformedMeasurePlan,
         DeformedMeasureState,
-    )
-    from ._diffrax_collocation import (
-        DiffraxCollocationDiagnostics,
-        DiffraxCollocationQuadraturePlan,
-        integrate_diffrax_collocation,
-        materialize_diffrax_collocation,
     )
     from ._discrete_support import spatial_measure
     from ._empirical_cubature import (
@@ -535,6 +529,12 @@ if TYPE_CHECKING:
         weighted,
         WeightedSampleTarget,
     )
+    from ._temporal_collocation import (
+        integrate_temporal_collocation,
+        materialize_temporal_collocation,
+        TemporalCollocationDiagnostics,
+        TemporalCollocationQuadraturePlan,
+    )
     from ._transformations import (
         MeasureTransformationRecord,
         TransformedIntegrationDiagnostics,
@@ -610,8 +610,6 @@ __all__ = [
     "DensityTarget",
     "DiscreteMeasureTarget",
     "DiscoveredBreakpoints",
-    "DiffraxCollocationDiagnostics",
-    "DiffraxCollocationQuadraturePlan",
     "FactorizedBilinearEvaluation",
     "FactorizedBilinearTerm",
     "FixedQuadratureDiagnostics",
@@ -714,6 +712,8 @@ __all__ = [
     "StratifiedDiagnostics",
     "StratifiedMonteCarloPlan",
     "TanhSinhRule",
+    "TemporalCollocationDiagnostics",
+    "TemporalCollocationQuadraturePlan",
     "TransformedIntegrationDiagnostics",
     "WeightedSampleBatch",
     "WeightedSampleTarget",
@@ -733,7 +733,7 @@ __all__ = [
     "replicate_adaptive_multilevel_splitting",
     "integrate",
     "integrate_adaptive_cubature",
-    "integrate_diffrax_collocation",
+    "integrate_temporal_collocation",
     "interval_rule_data",
     "markov_chain_measure",
     "mapped",
@@ -742,7 +742,7 @@ __all__ = [
     "per_step",
     "resolve_integration",
     "prepare_adaptive_sparse_grid",
-    "materialize_diffrax_collocation",
+    "materialize_temporal_collocation",
     "normalized_density",
     "over",
     "reduce",

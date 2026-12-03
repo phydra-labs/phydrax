@@ -10,7 +10,6 @@ from enum import IntFlag
 from math import isfinite
 from numbers import Integral
 
-import diffrax as dfx
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
@@ -20,7 +19,13 @@ from jax.typing import ArrayLike
 from ...._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ...._strict import StrictModule
 from ...._trainable import NonTrainableState
-from ....solver import DifferentialProblem, solve_diffrax
+from ....solver import (
+    DifferentialProblem,
+    ImplicitStagePolicy,
+    Kvaerno5,
+    solve_differential,
+    TemporalStatus,
+)
 from ....typing import checked
 from ..cellular import ShortenFastTwitchModel
 from ._territories import MotorUnitEndplateStimulus
@@ -40,7 +45,7 @@ def _array(value: ArrayLike, name: str, ndim: int, /) -> Array:
     if result.ndim != ndim:
         raise ValueError(f"{name} must have rank {ndim}.")
     if not jnp.issubdtype(result.dtype, jnp.inexact):
-        result = result.astype("float64")
+        result = result.astype(jnp.float64)
     return result
 
 
@@ -316,7 +321,7 @@ class _FiberBundleDrift(StrictModule):
 class PreparedSkeletalFiberBundle(StrictModule):
     plan: SkeletalFiberBundlePlan
     model: ShortenFastTwitchModel
-    solver: dfx.Kvaerno5
+    solver: Kvaerno5
     prepared_id: str = eqx.field(static=True)
 
     @checked
@@ -325,7 +330,12 @@ class PreparedSkeletalFiberBundle(StrictModule):
     ) -> None:
         self.plan = plan
         self.model = model
-        self.solver = dfx.Kvaerno5()
+        self.solver = Kvaerno5(
+            ImplicitStagePolicy(
+                rtol=plan.relative_tolerance,
+                atol=plan.absolute_tolerance,
+            )
+        )
         self.prepared_id = canonical_fingerprint(
             {
                 "kind": "prepared-skeletal-fiber-bundle",
@@ -383,11 +393,14 @@ class PreparedSkeletalFiberBundle(StrictModule):
             t1=end,
             problem_id=f"skeletal-fiber-bundle-step:{self.prepared_id}",
         )
-        solution = solve_diffrax(
+        solution = solve_differential(
             problem,
             save_times=jnp.reshape(end, (1,)),
             solver=self.solver,
-            dt0=self.plan.initial_step_ms,
+            dt0=jnp.minimum(
+                jnp.asarray(self.plan.initial_step_ms, dtype=state.values.dtype),
+                safe_step,
+            ),
             rtol=self.plan.relative_tolerance,
             atol=self.plan.absolute_tolerance,
             max_steps=self.plan.maximum_solver_steps,
@@ -411,7 +424,11 @@ class PreparedSkeletalFiberBundle(StrictModule):
                 t0=end,
             )
         )
-        solver_ok = jnp.asarray(solution.backend_successful) & jnp.all(solution.valid)
+        solver_ok = (
+            (solution.backend_result == jnp.int32(TemporalStatus.SUCCESS))
+            & jnp.asarray(solution.backend_successful)
+            & jnp.all(solution.valid)
+        )
         event_aligned = ~event_crossed
         status = (
             jnp.where(finite, 0, int(SkeletalFiberBundleStatus.NONFINITE))

@@ -6,9 +6,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from math import prod
-from typing import Any, cast
+from typing import Any, final
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -25,17 +24,75 @@ from ...dynamics._evolution import (
     EVOLUTION_NONFINITE,
     EVOLUTION_SUCCESS,
 )
-from ...dynamics._system import ContinuousSystem
 from ...operators.differential._stochastic_estimators import (
     exact_state_divergence,
     stochastic_divergence_samples,
     StochasticTracePolicy,
 )
+from ...solver._differential import DifferentialProblem
+from ...solver._differential_solve import solve_differential
+from ...solver._dynamics_evolution import ContinuousEvolution
+from ...solver._temporal_controllers import (
+    AbstractDifferentialStepController,
+    ClipStepSizeController,
+    ConstantStepSize,
+    PIDController,
+    StepTo,
+)
+from ...solver._temporal_status import TemporalStatus
 from ...typing import PRNGKey
 from ._transport import ContinuousTransport, ContinuousTransportSample
 
 
-_DIFFRAX_SUCCESS = jax.tree.leaves(dfx.RESULTS.successful)[0]
+def _uses_physical_clock(
+    controller: AbstractDifferentialStepController | None, /
+) -> bool:
+    if controller is None:
+        return False
+    if isinstance(controller, (StepTo, ClipStepSizeController)):
+        return True
+    if isinstance(controller, ConstantStepSize):
+        return controller.step_ts is not None or controller.jump_ts is not None
+    if isinstance(controller, PIDController):
+        return (
+            controller.step_ts is not None
+            or controller.jump_ts is not None
+            or controller.dtmin is not None
+            or controller.dtmax is not None
+        )
+    return True
+
+
+def _rescaled_initial_step(dt0: Array | None, span: Array, /) -> Array | None:
+    if dt0 is None:
+        return None
+    abs_span = jnp.abs(span)
+    zero = jnp.asarray(0.0, dtype=abs_span.dtype)
+    one = jnp.asarray(1.0, dtype=abs_span.dtype)
+    nonzero = abs_span > zero
+    safe_span = jnp.where(nonzero, abs_span, one)
+    dt0_mag = jnp.abs(dt0.astype(abs_span.dtype))
+    return jax.lax.stop_gradient(jnp.where(nonzero, dt0_mag / safe_span, one))
+
+
+def _coordinate_and_scale(
+    transport: ContinuousTransport,
+    coordinate: Array,
+    /,
+    *,
+    reverse: bool,
+    unit_interval: bool,
+) -> tuple[Array, Array]:
+    source = transport.source_coordinate
+    target = transport.target_coordinate
+    if unit_interval:
+        span = target - source
+        unit = coordinate.astype(span.dtype)
+        physical = target - unit * span if reverse else source + unit * span
+        return physical, -span if reverse else span
+    physical = source + target - coordinate if reverse else coordinate
+    sign = -1.0 if reverse else 1.0
+    return physical, jnp.asarray(sign, dtype=source.dtype)
 
 
 def _event_shape(value: Array, event_shape: tuple[int, ...], /) -> tuple[int, ...]:
@@ -47,14 +104,12 @@ def _event_shape(value: Array, event_shape: tuple[int, ...], /) -> tuple[int, ..
     return tuple(value.shape[:-rank]) if rank else tuple(value.shape)
 
 
-def _validate_density_transport(transport: ContinuousTransport, /) -> Any:
-    from ...solver._dynamics_evolution import DiffraxEvolution
-
+def _validate_density_transport(transport: ContinuousTransport, /) -> ContinuousEvolution:
     if not isinstance(transport, ContinuousTransport):
         raise TypeError("transport must be ContinuousTransport.")
     evolution = transport.evolution
-    if not isinstance(evolution, DiffraxEvolution):
-        raise TypeError("Continuous flow density currently requires DiffraxEvolution.")
+    if not isinstance(evolution, ContinuousEvolution):
+        raise TypeError("Continuous flow density requires ContinuousEvolution.")
     if transport.source_law.density_measure_kind != "lebesgue":
         raise ValueError("Continuous flow density requires a Lebesgue source law.")
     if not evolution.state_layout.geometry.trivial:
@@ -70,31 +125,41 @@ def _validate_density_transport(transport: ContinuousTransport, /) -> Any:
     return evolution
 
 
+@final
 class _ExactAugmentedField(StrictModule):
     transport: ContinuousTransport
     reverse: bool = eqx.field(static=True)
+    unit_interval: bool = eqx.field(static=True)
     event_shape: tuple[int, ...] = eqx.field(static=True)
     event_size: int = eqx.field(static=True)
 
-    def __init__(self, transport: ContinuousTransport, /, *, reverse: bool) -> None:
+    def __init__(
+        self,
+        transport: ContinuousTransport,
+        /,
+        *,
+        reverse: bool,
+        unit_interval: bool,
+    ) -> None:
         self.transport = transport
         self.reverse = bool(reverse)
+        self.unit_interval = bool(unit_interval)
         self.event_shape = transport.event_shape
         self.event_size = max(prod(self.event_shape), 1)
 
     def __call__(self, coordinate: Array, augmented: Array, args: Any, /) -> Array:
         del args
         state = augmented[: self.event_size].reshape(self.event_shape)
-        physical_coordinate = (
-            self.transport.source_coordinate
-            + self.transport.target_coordinate
-            - coordinate
-            if self.reverse
-            else coordinate
+        physical_coordinate, factor = _coordinate_and_scale(
+            self.transport,
+            coordinate,
+            reverse=self.reverse,
+            unit_interval=self.unit_interval,
         )
-
-        # `_validate_density_transport` admits only DiffraxEvolution systems.
-        system = cast(ContinuousSystem, self.transport.evolution.system)
+        evolution = self.transport.evolution
+        if not isinstance(evolution, ContinuousEvolution):
+            raise TypeError("Continuous flow density requires ContinuousEvolution.")
+        system = evolution.system
 
         def vector_field(current: Array) -> Array:
             return system.evaluate(
@@ -105,16 +170,18 @@ class _ExactAugmentedField(StrictModule):
 
         velocity = vector_field(state)
         divergence = exact_state_divergence(vector_field, state)
-        sign = -1.0 if self.reverse else 1.0
+        scale = factor.astype(velocity.dtype)
         return jnp.concatenate(
-            (sign * velocity.reshape((-1,)), (sign * divergence).reshape((1,)))
+            (scale * velocity.reshape((-1,)), (scale * divergence).reshape((1,)))
         )
 
 
+@final
 class _StochasticAugmentedField(StrictModule):
     transport: ContinuousTransport
     probe_key: Array
     policy: StochasticTracePolicy
+    unit_interval: bool = eqx.field(static=True)
     event_shape: tuple[int, ...] = eqx.field(static=True)
     event_size: int = eqx.field(static=True)
 
@@ -124,24 +191,29 @@ class _StochasticAugmentedField(StrictModule):
         probe_key: PRNGKey,
         policy: StochasticTracePolicy,
         /,
+        *,
+        unit_interval: bool,
     ) -> None:
         self.transport = transport
         self.probe_key = jnp.asarray(probe_key)
         self.policy = policy
+        self.unit_interval = bool(unit_interval)
         self.event_shape = transport.event_shape
         self.event_size = max(prod(self.event_shape), 1)
 
     def __call__(self, coordinate: Array, augmented: Array, args: Any, /) -> Array:
         del args
         state = augmented[: self.event_size].reshape(self.event_shape)
-        physical_coordinate = (
-            self.transport.source_coordinate
-            + self.transport.target_coordinate
-            - coordinate
+        physical_coordinate, factor = _coordinate_and_scale(
+            self.transport,
+            coordinate,
+            reverse=True,
+            unit_interval=self.unit_interval,
         )
-
-        # `_validate_density_transport` admits only DiffraxEvolution systems.
-        system = cast(ContinuousSystem, self.transport.evolution.system)
+        evolution = self.transport.evolution
+        if not isinstance(evolution, ContinuousEvolution):
+            raise TypeError("Continuous flow density requires ContinuousEvolution.")
+        system = evolution.system
 
         def vector_field(current: Array) -> Array:
             return system.evaluate(
@@ -157,8 +229,9 @@ class _StochasticAugmentedField(StrictModule):
             self.probe_key,
             policy=self.policy,
         )
+        scale = factor.astype(velocity.dtype)
         return jnp.concatenate(
-            (-velocity.reshape((-1,)), -divergence.values.reshape((-1,)))
+            (scale * velocity.reshape((-1,)), scale * divergence.values.reshape((-1,)))
         )
 
 
@@ -169,27 +242,36 @@ def _solve_augmented(
     accumulator_count: int,
     /,
 ) -> tuple[Array, Array, Array, Array, Array, Array, Array]:
-    from ...solver._differential import DifferentialProblem
-    from ...solver._diffrax_backend import solve_diffrax
-
     evolution = _validate_density_transport(transport)
     flat = jnp.asarray(initial_state).reshape((-1,))
     if jnp.issubdtype(flat.dtype, jnp.complexfloating):
         raise TypeError("Continuous flow density requires explicit real coordinates.")
     augmented = jnp.concatenate((flat, jnp.zeros((accumulator_count,), dtype=flat.dtype)))
+    if field.unit_interval:
+        time_dtype = transport.source_coordinate.dtype
+        span = transport.target_coordinate - transport.source_coordinate
+        t0 = jnp.asarray(0.0, dtype=time_dtype)
+        t1 = jnp.asarray(1.0, dtype=time_dtype)
+        save_times = jnp.asarray([1.0], dtype=time_dtype)
+        dt0 = _rescaled_initial_step(evolution.dt0, span)
+    else:
+        t0 = transport.source_coordinate
+        t1 = transport.target_coordinate
+        save_times = jnp.asarray([transport.target_coordinate])
+        dt0 = evolution.dt0
     problem = DifferentialProblem(
         field,
         augmented,
-        t0=transport.source_coordinate,
-        t1=transport.target_coordinate,
+        t0=t0,
+        t1=t1,
     )
-    solution = solve_diffrax(
+    solution = solve_differential(
         problem,
-        save_times=jnp.asarray([transport.target_coordinate]),
+        save_times=save_times,
         solver=evolution.solver,
         stepsize_controller=evolution.stepsize_controller,
-        adjoint=evolution.reverse_adjoint,
-        dt0=evolution.dt0,
+        adjoint=evolution.adjoint,
+        dt0=dt0,
         event=None,
         rtol=evolution.rtol,
         atol=evolution.atol,
@@ -201,9 +283,9 @@ def _solve_augmented(
     event_size = max(prod(transport.event_shape), 1)
     transformed = final[:event_size].reshape(transport.event_shape)
     accumulators = final[event_size:]
-    backend = jax.tree.leaves(solution.backend_result)[0]
+    backend = jnp.asarray(solution.backend_result, dtype=jnp.int32)
     finite = solution.successful & jnp.all(jnp.isfinite(final))
-    backend_valid = backend == _DIFFRAX_SUCCESS
+    backend_valid = backend == jnp.int32(TemporalStatus.SUCCESS)
     valid = finite & backend_valid
     status = jnp.where(
         ~backend_valid,
@@ -221,6 +303,7 @@ def _solve_augmented(
     )
 
 
+@final
 class ContinuousFlowDensityResult(StrictModule):
     """Density value with numerical and optional probe evidence."""
 
@@ -359,18 +442,27 @@ def _exact_density_batch(
     reverse: bool,
     flow_id: str,
 ) -> ContinuousFlowDensityResult:
+    evolution = _validate_density_transport(transport)
     event_shape = transport.event_shape
     leading = _event_shape(states, event_shape)
-    count = prod(leading) if leading else 1
-    flat = states.reshape((count,) + event_shape)
-    field = _ExactAugmentedField(transport, reverse=reverse)
+    unit_interval = not _uses_physical_clock(evolution.stepsize_controller)
+    field = _ExactAugmentedField(
+        transport,
+        reverse=reverse,
+        unit_interval=unit_interval,
+    )
 
     def one(state: Array) -> tuple[Array, Array, Array, Array, Array, Array, Array]:
         return _solve_augmented(transport, state, field, 1)
 
-    transformed, raw_volume, valid, status, backend, accepted, rejected = jax.vmap(one)(
-        flat
-    )
+    if leading:
+        count = prod(leading)
+        flat = states.reshape((count,) + event_shape)
+        transformed, raw_volume, valid, status, backend, accepted, rejected = jax.vmap(
+            one
+        )(flat)
+    else:
+        transformed, raw_volume, valid, status, backend, accepted, rejected = one(states)
     transformed = transformed.reshape(leading + event_shape)
     raw_volume = raw_volume.reshape(leading + (1,))
     correction = raw_volume[..., 0]
@@ -408,6 +500,7 @@ def _exact_density_batch(
     )
 
 
+@final
 class ContinuousFlowLaw(AbstractProbabilityLaw):
     """Exact finite-dimensional Lebesgue law induced by continuous transport."""
 
@@ -543,21 +636,24 @@ def estimate_continuous_flow_log_prob(
     policy: StochasticTracePolicy | None = None,
 ) -> ContinuousFlowDensityResult:
     """Estimate inverse-flow log density with fixed Hutchinson probes and error."""
-    _validate_density_transport(transport)
+    evolution = _validate_density_transport(transport)
     resolved = StochasticTracePolicy() if policy is None else policy
     if not isinstance(resolved, StochasticTracePolicy):
         raise TypeError("policy must be StochasticTracePolicy or None.")
     states = jnp.asarray(value)
     event_shape = transport.event_shape
     leading = _event_shape(states, event_shape)
-    count = prod(leading) if leading else 1
-    flat = states.reshape((count,) + event_shape)
-    keys = jr.split(key, count)
+    unit_interval = not _uses_physical_clock(evolution.stepsize_controller)
 
     def one(
         state: Array, probe_key: Array
     ) -> tuple[Array, Array, Array, Array, Array, Array, Array]:
-        field = _StochasticAugmentedField(transport, probe_key, resolved)
+        field = _StochasticAugmentedField(
+            transport,
+            probe_key,
+            resolved,
+            unit_interval=unit_interval,
+        )
         return _solve_augmented(
             transport,
             state,
@@ -565,7 +661,14 @@ def estimate_continuous_flow_log_prob(
             resolved.num_probes,
         )
 
-    base, raw, valid, status, backend, accepted, rejected = jax.vmap(one)(flat, keys)
+    if leading:
+        count = prod(leading)
+        flat = states.reshape((count,) + event_shape)
+        keys = jr.split(key, count)
+        base, raw, valid, status, backend, accepted, rejected = jax.vmap(one)(flat, keys)
+    else:
+        probe_key = jr.split(key, 1)[0]
+        base, raw, valid, status, backend, accepted, rejected = one(states, probe_key)
     base = base.reshape(leading + event_shape)
     raw = raw.reshape(leading + (resolved.num_probes,))
     correction = jnp.mean(raw, axis=-1)

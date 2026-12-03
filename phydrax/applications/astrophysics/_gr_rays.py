@@ -8,11 +8,9 @@ from collections.abc import Sequence
 from math import isfinite
 from typing import Any, Literal, TypeAlias
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import optimistix as optx
 from jax import Array
 from jax.typing import ArrayLike
 
@@ -29,8 +27,14 @@ from ...metrix._connection import (
 from ...metrix._metric import LorentzianMetric
 from ...metrix._metric_domain import MetricDomainEvidence
 from ...metrix._spacetime_conventions import RelativityConvention
+from ...nonlinear import NonlinearTermination, TOMS748
 from ...solver._differential import DifferentialProblem
-from ...solver._diffrax_backend import solve_diffrax
+from ...solver._differential_solve import solve_differential
+from ...solver._temporal_adjoint import AbstractTemporalAdjoint
+from ...solver._temporal_controllers import AbstractDifferentialStepController
+from ...solver._temporal_events import DifferentialEvent, DifferentialEventCondition
+from ...solver._temporal_solvers import AbstractTemporalSolver
+from ...solver._temporal_status import TemporalStatus
 from ...typing import checked, parse
 from ...units import UnitDefinition
 from ._gr_bundles import (
@@ -79,8 +83,8 @@ class GRRayState(StrictModule):
                 "GR ray coordinates and tangents must have shape (num_rays, 4)."
             )
         if not jnp.issubdtype(points.dtype, jnp.inexact):
-            points = points.astype("float64")
-            velocities = velocities.astype("float64")
+            points = points.astype(jnp.float64)
+            velocities = velocities.astype(jnp.float64)
         basis = (
             None
             if screen_basis is None
@@ -117,9 +121,9 @@ class GRRayPlan(StrictModule):
     affine_parameter: Array
     events: GRRayEventSurfaces
     constants_of_motion: tuple[AbstractGRConstantOfMotion, ...]
-    solver: Any | None
-    stepsize_controller: Any | None
-    adjoint: Any | None
+    solver: AbstractTemporalSolver | None
+    stepsize_controller: AbstractDifferentialStepController | None
+    adjoint: AbstractTemporalAdjoint | None
     dt0: Array | None
     ray_kind: GRRayKind = eqx.field(static=True)
     transport_screen_basis: bool = eqx.field(static=True)
@@ -161,9 +165,9 @@ class GRRayPlan(StrictModule):
         track_jacobi: bool = False,
         constants_of_motion: Sequence[AbstractGRConstantOfMotion] = (),
         affine_budget_is_event: bool = True,
-        solver: Any | None = None,
-        stepsize_controller: Any | None = None,
-        adjoint: Any | None = None,
+        solver: AbstractTemporalSolver | None = None,
+        stepsize_controller: AbstractDifferentialStepController | None = None,
+        adjoint: AbstractTemporalAdjoint | None = None,
         dt0: ArrayLike | None = None,
         relative_tolerance: float = 1.0e-7,
         absolute_tolerance: float = 1.0e-9,
@@ -411,9 +415,9 @@ class _GREventCondition(StrictModule):
         t: Array,
         y: Array,
         args: Any,
-        **kwargs: Any,
+        /,
     ) -> Array:
-        del args, kwargs
+        del args
         if self.margin is None:
             return jnp.ones((), dtype=y.dtype)
         return jnp.asarray(self.margin(t, y[:4], y[4:8]))
@@ -654,22 +658,45 @@ def _initial_validity(plan: GRRayPlan, /) -> tuple[Array, Array, Array]:
     return valid, residual, finite_input
 
 
-def _diffrax_event(plan: GRRayPlan, /) -> dfx.Event | None:
+def _native_event(plan: GRRayPlan, /) -> DifferentialEvent | None:
     if not plan.events.enabled:
         return None
     conditions = (
-        _GREventCondition(plan.events.capture_margin),
-        _GREventCondition(plan.events.escape_margin),
-        _GREventCondition(plan.events.domain_margin),
+        DifferentialEventCondition(
+            _GREventCondition(plan.events.capture_margin),
+            direction=-1,
+            priority=2,
+            terminal=True,
+            condition_id=f"{plan.events.event_id}:capture",
+        ),
+        DifferentialEventCondition(
+            _GREventCondition(plan.events.escape_margin),
+            direction=-1,
+            priority=1,
+            terminal=True,
+            condition_id=f"{plan.events.event_id}:escape",
+        ),
+        DifferentialEventCondition(
+            _GREventCondition(plan.events.domain_margin),
+            direction=-1,
+            priority=0,
+            terminal=True,
+            condition_id=f"{plan.events.event_id}:domain",
+        ),
     )
-    root_finder = optx.Newton(
-        rtol=plan.event_tolerance,
-        atol=plan.event_tolerance,
+    termination = NonlinearTermination(
+        absolute_residual=plan.event_tolerance,
+        relative_residual=plan.event_tolerance,
+        absolute_step=plan.event_tolerance,
+        relative_step=plan.event_tolerance,
+        maximum_steps=100,
     )
-    return dfx.Event(
+    return DifferentialEvent(
         conditions,
-        root_finder=root_finder,
-        direction=(False, False, False),
+        root_method=TOMS748(),
+        root_termination=termination,
+        simultaneous_tolerance=plan.event_tolerance,
+        maximum_events=1,
     )
 
 
@@ -678,18 +705,18 @@ def _solve_batched(
     packed_initial: Array,
     initial_valid: Array,
     /,
-) -> tuple[Array, Array, Array, Array, Array, Array, Array, Array]:
+) -> tuple[Array, Array, Array, Array, Array, Array, Array, Array, Array]:
     drift = _GRGeodesicDrift(
         plan.metric,
         transport_screen_basis=plan.transport_screen_basis,
         track_jacobi=plan.track_jacobi,
     )
-    event = _diffrax_event(plan)
+    event = _native_event(plan)
     history_size = plan.affine_parameter.shape[0]
 
     def solve_one(
         initial: Array,
-    ) -> tuple[Array, Array, Array, Array, Array, Array, Array, Array]:
+    ) -> tuple[Array, Array, Array, Array, Array, Array, Array, Array, Array]:
         problem = DifferentialProblem(
             drift,
             initial,
@@ -697,7 +724,7 @@ def _solve_batched(
             t1=plan.affine_parameter[-1],
             problem_id=f"{plan.plan_id}:lane",
         )
-        solution = solve_diffrax(
+        solution = solve_differential(
             problem,
             save_times=plan.affine_parameter,
             solver=plan.solver,
@@ -724,6 +751,7 @@ def _solve_batched(
             solution.states,
             solution.valid,
             solution.backend_successful,
+            jnp.asarray(solution.backend_result, dtype=jnp.int32),
             triggered,
             jnp.asarray(solution.stats["num_steps"], dtype=jnp.int32),
             solution.terminal_time,
@@ -733,11 +761,12 @@ def _solve_batched(
 
     def inactive_one(
         initial: Array,
-    ) -> tuple[Array, Array, Array, Array, Array, Array, Array, Array]:
+    ) -> tuple[Array, Array, Array, Array, Array, Array, Array, Array, Array]:
         return (
             jnp.broadcast_to(initial, (history_size, initial.shape[0])),
             jnp.zeros((history_size,), dtype=jnp.bool_),
             jnp.asarray(False),
+            jnp.asarray(int(TemporalStatus.NONFINITE_STATE), dtype=jnp.int32),
             jnp.zeros((3,), dtype=jnp.bool_),
             jnp.asarray(0, dtype=jnp.int32),
             plan.affine_parameter[0],
@@ -753,6 +782,31 @@ def _solve_batched(
             initial,
         )
     )(packed_initial, initial_valid)
+
+
+def _terminal_event_multiplicity(
+    plan: GRRayPlan,
+    terminal_time: Array,
+    terminal_state: Array,
+    has_event: Array,
+    /,
+) -> Array:
+    def count_one(affine_t: Array, state_t: Array, active_event: Array) -> Array:
+        def evaluate(operands: tuple[Array, Array]) -> Array:
+            margins = plan.events.margins(operands[0], operands[1][:4], operands[1][4:8])
+            return jnp.sum(
+                jnp.isfinite(margins) & (jnp.abs(margins) <= plan.event_tolerance),
+                dtype=jnp.int32,
+            )
+
+        return jax.lax.cond(
+            active_event,
+            evaluate,
+            lambda _: jnp.int32(0),
+            (affine_t, state_t),
+        )
+
+    return jax.vmap(count_one)(terminal_time, terminal_state, has_event)
 
 
 def _fill_inactive_history(states: Array, active: Array, initial: Array, /) -> Array:
@@ -905,6 +959,7 @@ def trace_gr_rays(plan: GRRayPlan, /) -> GRRayResult:
         raw_states,
         solver_valid,
         backend_successful,
+        backend_status,
         triggered,
         steps,
         terminal_time,
@@ -950,11 +1005,15 @@ def trace_gr_rays(plan: GRRayPlan, /) -> GRRayResult:
         & (residual <= plan.constraint_tolerance)
     )
     has_event = jnp.any(triggered, axis=-1)
-    maximum_step_work = (~backend_successful) & (steps >= plan.maximum_steps)
+    maximum_step_work = (
+        backend_status == jnp.int32(TemporalStatus.MAX_STEPS_REACHED)
+    ) | ((~backend_successful) & (steps >= plan.maximum_steps))
     planned_work = backend_successful & ~has_event & plan.affine_budget_is_event
     work = initial_valid & ~has_event & (maximum_step_work | planned_work)
     event_code = ordered_gr_ray_event_code(triggered, work)
-    simultaneous = jnp.sum(triggered.astype(jnp.int32), axis=-1) > 1
+    simultaneous = (jnp.sum(triggered.astype(jnp.int32), axis=-1) > 1) | (
+        _terminal_event_multiplicity(plan, terminal_time, terminal_state, has_event) > 1
+    )
     history_before_terminal = plan.affine_parameter[None, :] <= terminal_time[:, None]
     preceding_index = jnp.clip(
         jnp.sum(history_before_terminal, axis=1, dtype=jnp.int32) - 1,

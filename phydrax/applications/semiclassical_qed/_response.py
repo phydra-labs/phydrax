@@ -19,12 +19,14 @@ import phydrax.ein as ein
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
-from ...linalg import PreparedRealCoordinateTree
 from ...solver._differential import DifferentialProblem, DifferentialSolution
-from ...solver._diffrax_backend import solve_diffrax
+from ...solver._differential_solve import solve_differential
+from ...solver._temporal_adjoint import AbstractTemporalAdjoint
+from ...solver._temporal_controllers import AbstractDifferentialStepController
+from ...solver._temporal_solvers import AbstractTemporalSolver
+from ...solver._temporal_status import TemporalStatus
 from ...typing import checked
 from ._homogeneous import (
-    _qed_state_coordinates,
     HomogeneousSpinorQEDPlan,
     HomogeneousSpinorQEDState,
     HomogeneousSpinorQEDVectorField,
@@ -143,7 +145,6 @@ class PreparedHomogeneousSpinorQEDTangent(StrictModule, NonTrainableState):
     vector_field: HomogeneousSpinorQEDTangentVectorField
     initial_state: HomogeneousSpinorQEDTangentState
     problem: DifferentialProblem
-    state_coordinates: PreparedRealCoordinateTree
     perturbation_source_id: str = eqx.field(static=True)
     prepared_id: str = eqx.field(static=True)
 
@@ -178,7 +179,6 @@ class PreparedHomogeneousSpinorQEDTangent(StrictModule, NonTrainableState):
             electric_field_tangent,
             mode_tangent,
         )
-        state_coordinates = _qed_state_coordinates(state)
         vector_field = HomogeneousSpinorQEDTangentVectorField(
             base.plan, perturbation_current, source_id
         )
@@ -212,7 +212,6 @@ class PreparedHomogeneousSpinorQEDTangent(StrictModule, NonTrainableState):
         self.vector_field = vector_field
         self.initial_state = state
         self.problem = problem
-        self.state_coordinates = state_coordinates
         self.perturbation_source_id = source_id
         self.prepared_id = prepared_id
 
@@ -238,9 +237,9 @@ def solve_homogeneous_spinor_qed_tangent(
     /,
     *,
     save_times: ArrayLike,
-    solver: Any | None = None,
-    stepsize_controller: Any | None = None,
-    adjoint: Any | None = None,
+    solver: AbstractTemporalSolver | None = None,
+    stepsize_controller: AbstractDifferentialStepController | None = None,
+    adjoint: AbstractTemporalAdjoint | None = None,
     dt0: ArrayLike | None = None,
     rtol: float = 1e-7,
     atol: float = 1e-9,
@@ -248,14 +247,13 @@ def solve_homogeneous_spinor_qed_tangent(
 ) -> HomogeneousSpinorQEDTangentResult:
     if not isinstance(prepared, PreparedHomogeneousSpinorQEDTangent):
         raise TypeError("prepared must be PreparedHomogeneousSpinorQEDTangent.")
-    solution = solve_diffrax(
+    solution = solve_differential(
         prepared.problem,
         save_times=save_times,
         solver=solver,
         stepsize_controller=stepsize_controller,
         adjoint=adjoint,
         dt0=dt0,
-        state_coordinates=prepared.state_coordinates,
         rtol=rtol,
         atol=atol,
         max_steps=max_steps,
@@ -296,12 +294,15 @@ def solve_homogeneous_spinor_qed_tangent(
             prepared.initial_state.mode_spinor_tangent,
         )
     )
+    solver_ok = (
+        solution.backend_result == jnp.int32(TemporalStatus.SUCCESS)
+    ) & solution.successful
     evidence = HomogeneousSpinorQEDTangentEvidence(
         current_tangent,
         sources,
         finite,
         initial,
-        solution.successful & finite & initial,
+        solver_ok & finite & initial,
     )
     return HomogeneousSpinorQEDTangentResult(solution, evidence, prepared.prepared_id)
 

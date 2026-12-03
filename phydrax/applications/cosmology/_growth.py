@@ -14,7 +14,7 @@ from ..._differentiation import DerivativeContract, DerivativeSurface
 from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
-from ...solver import DifferentialProblem, solve_diffrax
+from ...solver import DifferentialProblem, solve_differential, TemporalStatus
 from ...typing import checked
 from ._background import FLRWBackground
 from ._products import (
@@ -162,7 +162,7 @@ class FLRWGrowthPlan(StrictModule, NonTrainableState):
             args=background,
             problem_id=f"flrw-lagrangian-growth:{self.plan_id}",
         )
-        solution = solve_diffrax(
+        solution = solve_differential(
             problem,
             save_times=log_nodes,
             rtol=self.relative_tolerance,
@@ -173,7 +173,9 @@ class FLRWGrowthPlan(StrictModule, NonTrainableState):
         )
         states = eqx.error_if(
             solution.states,
-            ~solution.backend_successful | jnp.any(~jnp.isfinite(solution.states)),
+            (solution.backend_result != jnp.int32(TemporalStatus.SUCCESS))
+            | ~solution.backend_successful
+            | jnp.any(~jnp.isfinite(solution.states)),
             "FLRW Lagrangian growth solve failed.",
         )
         first_normalization = states[-1, 0]

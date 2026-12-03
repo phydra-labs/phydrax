@@ -1176,7 +1176,7 @@ class PreparedMeshfreeEvolution(StrictModule, NonTrainableState):
         t1: ArrayLike,
         args: Any = None,
     ) -> DifferentialProblem:
-        """Explicit ODE contract (SSP-RK, Rosenbrock, adaptive Diffrax)."""
+        """Explicit ODE contract (SSP-RK, Rosenbrock, adaptive native temporal solvers)."""
         return DifferentialProblem(
             self._drift(),
             self._state(initial_state),

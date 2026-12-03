@@ -17,11 +17,15 @@ from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
 from ...dynamics import ContinuousSystem
 from ...solver import (
+    AbstractDifferentialStepController,
+    AbstractTemporalAdjoint,
+    AbstractTemporalSolver,
     DifferentialProblem,
     DifferentialSolution,
     SeparableHamiltonianVectorField,
-    solve_diffrax,
+    solve_differential,
     StormerVerlet,
+    TemporalStatus,
 )
 from ...typing import checked
 from ._forces import (
@@ -73,9 +77,9 @@ class AstrodynamicsPropagationPlan(StrictModule):
 
     force: AbstractAstrodynamicsForce
     save_times: Array
-    solver: Any
-    stepsize_controller: Any
-    adjoint: Any
+    solver: AbstractTemporalSolver | None
+    stepsize_controller: AbstractDifferentialStepController | None
+    adjoint: AbstractTemporalAdjoint | None
     dt0: Array | None
     relative_tolerance: float = eqx.field(static=True)
     absolute_tolerance: float = eqx.field(static=True)
@@ -90,9 +94,9 @@ class AstrodynamicsPropagationPlan(StrictModule):
         save_times: ArrayLike,
         /,
         *,
-        solver: Any = None,
-        stepsize_controller: Any = None,
-        adjoint: Any = None,
+        solver: AbstractTemporalSolver | None = None,
+        stepsize_controller: AbstractDifferentialStepController | None = None,
+        adjoint: AbstractTemporalAdjoint | None = None,
         dt0: ArrayLike | None = None,
         relative_tolerance: float = 1.0e-9,
         absolute_tolerance: float = 1.0e-11,
@@ -219,7 +223,7 @@ class AstrodynamicsPropagationPlan(StrictModule):
             ),
             problem_id=f"astrodynamics-problem:{self.plan_id}",
         )
-        solution = solve_diffrax(
+        solution = solve_differential(
             problem,
             save_times=self.save_times,
             solver=self.solver,
@@ -234,8 +238,11 @@ class AstrodynamicsPropagationPlan(StrictModule):
             solver_configuration_id=self.plan_id,
         )
         valid = solution.valid
+        solver_ok = (
+            solution.backend_result == jnp.int32(TemporalStatus.SUCCESS)
+        ) & solution.backend_successful
         status = jnp.where(
-            valid,
+            valid & solver_ok,
             int(AstrodynamicsStatus.SUCCESS),
             int(AstrodynamicsStatus.NONCONVERGED),
         ).astype(jnp.int32)

@@ -34,7 +34,7 @@ from ...dynamics import ContinuousSystem, HeldInputPolicy, StateLayout, TimeGrid
 from ...solver import DifferentialProblem
 from ...typing import checked
 from ._experiment import (
-    BatteryDiffraxSolvePlan,
+    BatteryODESolvePlan,
     BatteryRuntimeInputs,
     PreparedBatteryExperiment,
 )
@@ -68,7 +68,9 @@ def _real_scalar(value: ArrayLike, owner: str, /) -> Array:
     array = jnp.asarray(value)
     if array.shape != () or jnp.issubdtype(array.dtype, jnp.complexfloating):
         raise ValueError(f"{owner} must be one real scalar.")
-    return array if jnp.issubdtype(array.dtype, jnp.inexact) else array.astype("float64")
+    return (
+        array if jnp.issubdtype(array.dtype, jnp.inexact) else array.astype(jnp.float64)
+    )
 
 
 def _ordered_bounds(lower: float, upper: float, owner: str, /) -> tuple[float, float]:
@@ -288,7 +290,7 @@ class BatteryPiecewiseCurrent(StrictModule):
         amplitudes = (
             amplitudes
             if jnp.issubdtype(amplitudes.dtype, jnp.inexact)
-            else amplitudes.astype("float64")
+            else amplitudes.astype(jnp.float64)
         )
         expected = (len(knot_times_s) - 1,)
         if amplitudes.shape != expected:
@@ -563,7 +565,7 @@ class BatteryCurrentControlPlan(StrictModule, NonTrainableState):
                 "Every fixed current-control phase must be a CurrentStepPlan."
             )
         if experiment.plan.model.equation_form != "ode" or not isinstance(
-            experiment.plan.native_solve_plan, BatteryDiffraxSolvePlan
+            experiment.plan.native_solve_plan, BatteryODESolvePlan
         ):
             raise TypeError(
                 "Battery ControlProblem lowering requires a prepared smooth ODE experiment."
@@ -710,7 +712,7 @@ class PreparedBatteryCurrentControl(StrictModule):
     def evaluate(self, amplitudes_a: ArrayLike, /) -> ControlResult:
         current = self.lower(amplitudes_a)
         solve_plan = self.plan.experiment.plan.native_solve_plan
-        if not isinstance(solve_plan, BatteryDiffraxSolvePlan):
+        if not isinstance(solve_plan, BatteryODESolvePlan):
             raise RuntimeError(
                 "Prepared battery current control lost its ODE solve plan."
             )
@@ -780,7 +782,7 @@ def prepare_battery_current_control(
     if jnp.issubdtype(initial_state.dtype, jnp.complexfloating):
         raise TypeError("Battery current-control state must be real-valued.")
     if not jnp.issubdtype(initial_state.dtype, jnp.inexact):
-        initial_state = initial_state.astype("float64")
+        initial_state = initial_state.astype(jnp.float64)
     if not bool(np.all(np.isfinite(np.asarray(initial_state)))):
         raise ValueError("Battery current-control initial state must be finite.")
     if plan.terminal_target.state_index >= initial_state.size:
