@@ -1,6 +1,13 @@
 """Native differentiable manifold learning with explicit hard topology contracts."""
 
 from ._common import build_neighbor_graph, ManifoldDiagnostics, NeighborhoodGraph
+from ._diffusion import (
+    ConnectionFrameMode,
+    ConnectionSpectralEmbeddingModel,
+    ConnectionSpectralEmbeddingRecipe,
+    DiffusionMapModel,
+    DiffusionMapRecipe,
+)
 from ._lle import (
     LLEVariant,
     LocallyLinearEmbeddingModel,
@@ -24,6 +31,11 @@ from ._stochastic import (
 
 
 __all__ = [
+    "ConnectionFrameMode",
+    "ConnectionSpectralEmbeddingModel",
+    "ConnectionSpectralEmbeddingRecipe",
+    "DiffusionMapModel",
+    "DiffusionMapRecipe",
     "FuzzyGraphEmbeddingModel",
     "FuzzyGraphEmbeddingRecipe",
     "IsomapModel",

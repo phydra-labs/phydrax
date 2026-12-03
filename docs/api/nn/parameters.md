@@ -12,7 +12,10 @@ A transform is pure: raw leaves remain ordinary trainable arrays and the physica
 - Shape-changing transforms: `SimplexTransform`, which maps `k - 1` additive
   log-ratio coordinates to an interior `k`-simplex point;
   `PackedSkewSymmetricTransform`, which consumes exactly the independent strict
-  lower triangle; `PositiveSemidefiniteTransform`, which maps packed lower-triangular
+  lower triangle; `OrthogonalTransform`, which maps packed strict-lower
+  coordinates onto `SO(d)` or `O(d)` via `OrthogonalParameterization`
+  (`"cayley"` or `"exponential"`, with optional `reflect_first_axis=True` for
+  `det(Q) = -1`); `PositiveSemidefiniteTransform`, which maps packed lower-triangular
   factors to `L @ L.T` without a diagonal floor; `PositiveDefiniteTransform`,
   which adds a strictly positive diagonal; and the tuple-valued `HurwitzTransform`
   and `SchurStableTransform`.
@@ -96,6 +99,14 @@ spd = phx.nn.parameters.PositiveDefiniteTransform()(raw)
 ---
 
 ::: phydrax.nn.parameters.StiefelTransform
+
+---
+
+::: phydrax.nn.parameters.OrthogonalParameterization
+
+---
+
+::: phydrax.nn.parameters.OrthogonalTransform
 
 ## Transformed parameters
 

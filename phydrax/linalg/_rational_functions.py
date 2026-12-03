@@ -17,6 +17,7 @@ from jax.typing import ArrayLike
 from phydrax.typing import PyTree
 
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
+from .._model import register_artifact_value
 from .._strict import StrictModule
 from ._certificates import SpectralInterval
 from ._operators import AbstractLinearOperator
@@ -29,6 +30,7 @@ from ._shifted import (
     ShiftedLinearSystemFamily,
     ShiftedSolvePlan,
     ShiftedSolvePolicy,
+    ShiftedSolveResourcePolicy,
     ShiftedSolveStatus,
     solve_shifted,
 )
@@ -713,6 +715,21 @@ def _optional_nonnegative_int(value: int | None, name: str, /) -> int | None:
     if integer < 0:
         raise ValueError(f"{name} must be non-negative or None.")
     return integer
+
+
+for _artifact_value in (
+    PartialFractionRationalFunction,
+    RationalFunctionPolicy,
+    RationalFunctionResourcePolicy,
+    ShiftedSolvePolicy,
+    ShiftedSolveResourcePolicy,
+):
+    register_artifact_value(
+        f"phydrax.linalg:{_artifact_value.__name__}",
+        _artifact_value,
+    )
+
+del _artifact_value
 
 
 __all__ = [

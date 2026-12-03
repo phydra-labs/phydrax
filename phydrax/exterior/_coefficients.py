@@ -5,7 +5,8 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import final
+from dataclasses import dataclass
+from typing import Any, assert_never, final, Literal, TypeAlias
 
 import equinox as eqx
 import jax
@@ -15,23 +16,57 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike, DTypeLike
 
+from .. import ein
+from .._dtype_names import join_precision_dtype
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._strict import StrictModule
+from .._validation import finite_real_scalar
 from ..discretization._cell_complex import CubicalCellComplex
-from ..discretization._topology import CellComplexTopology
+from ..discretization._topology import CellComplexTopology, EntitySet, OrientedIncidence
+from ..graph._cochain import (
+    _graph_edge_weight,
+    GraphEdgeSemantics,
+    GraphNodeMeasure,
+)
+from ..graph._ir import GraphIR
 from ..linalg import (
     AbstractLinearOperator,
     AbstractVectorSpace,
     adjoint,
     ArraySpace,
     ComposedLinearOperator,
+    DiagonalPairing,
+    EuclideanPairing,
+    hermitian_inverse_sqrt,
+    hermitian_sqrt,
+    HermitianSpectrum,
     IdentityLinearOperator,
+    LinearSolvePolicy,
+    LinearSystem,
+    LocalBlockDiagonalLinearOperator,
+    LocalBlockFactorization,
+    OperatorCapabilities,
+    OperatorPairing,
+    OperatorProperties,
+    prepare,
+    prepare_local_block_factorization,
     ScaledLinearOperator,
+    solve_local_blocks_detailed,
+    StructuredDirect,
     SumLinearOperator,
 )
-from ..linalg._spaces import _coordinate_dtype
+from ..linalg._operators import _generic_adjoint
+from ..linalg._spaces import (
+    _coordinate_dtype,
+    _coordinate_pairing_weights,
+    _has_diagonal_pairing,
+    _has_euclidean_pairing,
+)
 from ..sparse import EdgeRelation, route_reduce, SparseCoordinateOperator
-from ..typing import Bool, checked, Dim, Float, Scalar
+from ..typing import Bool, checked, Dim, Float, parse, PyTree, Scalar
+
+
+SheafNormalization: TypeAlias = Literal["none", "symmetric", "random_walk"]
 
 
 class CurvatureDegreeDim(Dim):
@@ -407,6 +442,1258 @@ def sheaf_laplacian(system: CoefficientSystem, degree: int, /) -> AbstractLinear
     return terms[0] if len(terms) == 1 else SumLinearOperator(terms[0], terms[1])
 
 
+@dataclass(frozen=True, slots=True)
+class _CellMetric:
+    """Cell-local Riesz metric representation for one coefficient degree."""
+
+    kind: Literal["euclidean", "diagonal", "block"]
+    diagonal: Array | None = None
+    blocks: Array | None = None
+
+
+def _hermitian_part(blocks: Array, /) -> Array:
+    half = jnp.asarray(0.5, dtype=blocks.dtype)
+    return half * (blocks + jnp.conj(jnp.swapaxes(blocks, -1, -2)))
+
+
+def _guard_valid(value: Array, invalid: Array, message: str, /) -> Array:
+    if isinstance(invalid, jax.core.Tracer):
+        return eqx.error_if(value, invalid, message)
+    if bool(invalid):
+        raise ValueError(message)
+    return value
+
+
+def _guard_factorization(
+    factorization: LocalBlockFactorization,
+    message: str,
+    /,
+) -> LocalBlockFactorization:
+    failed = jnp.any(factorization.failed_blocks)
+    if isinstance(failed, jax.core.Tracer):
+        return eqx.tree_at(
+            lambda fac: fac.factors,
+            factorization,
+            eqx.error_if(factorization.factors, failed, message),
+        )
+    if bool(failed):
+        raise ValueError(message)
+    return factorization
+
+
+def _metric_spd_tolerance(dtype: np.dtype, /) -> float:
+    real_dtype = np.dtype(jnp.empty((), dtype=dtype).real.dtype)
+    return max(1e-12, 16.0 * float(np.finfo(real_dtype).eps))
+
+
+def _extract_cell_metric(
+    space: AbstractVectorSpace,
+    num_cells: int,
+    rank: int,
+    /,
+) -> _CellMetric:
+    if _has_euclidean_pairing(space):
+        return _CellMetric("euclidean")
+    if _has_diagonal_pairing(space):
+        weights = jnp.real(_coordinate_pairing_weights(space)).reshape((num_cells, rank))
+        return _CellMetric("diagonal", diagonal=weights)
+    if isinstance(space, ArraySpace) and isinstance(space.pairing, OperatorPairing):
+        operator = space.pairing.operator
+        if (
+            isinstance(operator, LocalBlockDiagonalLinearOperator)
+            and operator.num_blocks == num_cells
+            and operator.input_block_size == rank
+            and operator.output_block_size == rank
+        ):
+            if _has_euclidean_pairing(operator.source):
+                return _CellMetric("block", blocks=operator.blocks)
+            if _has_diagonal_pairing(operator.source):
+                weights = jnp.real(_coordinate_pairing_weights(operator.source)).reshape(
+                    (num_cells, rank)
+                )
+                scaled = (
+                    weights.astype(operator.blocks.dtype)[:, :, None] * operator.blocks
+                )
+                return _CellMetric("block", blocks=scaled)
+    raise ValueError(
+        "Normalized sheaf Laplacian requires Euclidean, diagonal, or cell-block-diagonal OperatorPairing spaces."
+    )
+
+
+def _coalesce_incidence_routes(
+    operator: SparseCoordinateOperator,
+    dtype: np.dtype,
+    /,
+) -> tuple[Array, Array, Array, Array]:
+    """Sum duplicate ``(source, target)`` routes in pure JAX without host sync."""
+    relation = (
+        operator.relation
+        if isinstance(operator.relation, EdgeRelation)
+        else operator.relation.as_edge_relation()
+    )
+    route_count = relation.route_shape[0]
+    coefficients = operator.coefficients.astype(dtype)
+    if route_count == 0:
+        return (
+            relation.source_indices.astype(jnp.int32),
+            relation.target_indices.astype(jnp.int32),
+            relation.valid,
+            coefficients,
+        )
+    valid = relation.valid
+    safe_source = jnp.where(valid, relation.source_indices, 0).astype(jnp.int32)
+    safe_target = jnp.where(valid, relation.target_indices, 0).astype(jnp.int32)
+    masked = jnp.where(
+        valid[:, None, None],
+        coefficients,
+        jnp.zeros((), dtype=dtype),
+    )
+    order = jnp.lexsort((safe_target, safe_source, ~valid))
+    ordered_source = safe_source[order]
+    ordered_target = safe_target[order]
+    ordered_valid = valid[order]
+    ordered_coeff = masked[order]
+    is_new = jnp.concatenate(
+        (
+            jnp.asarray([True], dtype=jnp.bool_),
+            (ordered_source[1:] != ordered_source[:-1])
+            | (ordered_target[1:] != ordered_target[:-1])
+            | (ordered_valid[1:] != ordered_valid[:-1]),
+        )
+    )
+    group_id = jnp.cumsum(is_new, dtype=jnp.int32) - 1
+    coalesced = jax.ops.segment_sum(ordered_coeff, group_id, num_segments=route_count)
+    group_valid = (
+        jax.ops.segment_sum(
+            ordered_valid.astype(jnp.int32), group_id, num_segments=route_count
+        )
+        > 0
+    )
+    group_source = (
+        jnp.zeros((route_count,), dtype=jnp.int32).at[group_id].set(ordered_source)
+    )
+    group_target = (
+        jnp.zeros((route_count,), dtype=jnp.int32).at[group_id].set(ordered_target)
+    )
+    return group_source, group_target, group_valid, coalesced
+
+
+def _upper_weak_degree_blocks(
+    operator: SparseCoordinateOperator,
+    target_metric: _CellMetric,
+    num_cells: int,
+    rank: int,
+    dtype: np.dtype,
+    /,
+) -> Array:
+    """Assemble cell-diagonal blocks of ``d_k^H M_{k+1} d_k``."""
+    if operator.relation.valid.size == 0 or operator.target.size == 0:
+        return jnp.zeros((num_cells, rank, rank), dtype=dtype)
+    sources, targets, valid, coeffs = _coalesce_incidence_routes(operator, dtype)
+    if target_metric.kind == "euclidean":
+        weighted = coeffs
+    elif target_metric.kind == "diagonal":
+        if target_metric.diagonal is None:
+            raise ValueError("Diagonal cell metric is missing weights.")
+        weights = target_metric.diagonal.astype(dtype)[targets]
+        weighted = weights[:, :, None] * coeffs
+    else:
+        if target_metric.blocks is None:
+            raise ValueError("Block cell metric is missing blocks.")
+        blocks = target_metric.blocks.astype(dtype)[targets]
+        weighted = ein.contract("rij,rjk->rik", blocks, coeffs)
+    route_blocks = ein.contract("rji,rjk->rik", jnp.conj(coeffs), weighted)
+    route_blocks = jnp.where(
+        valid[:, None, None], route_blocks, jnp.zeros((), dtype=dtype)
+    )
+    return jax.ops.segment_sum(route_blocks, sources, num_segments=num_cells)
+
+
+def _lower_weak_degree_blocks(
+    operator: SparseCoordinateOperator,
+    source_metric: _CellMetric,
+    cell_metric: _CellMetric,
+    num_cells: int,
+    rank: int,
+    dtype: np.dtype,
+    /,
+) -> Array:
+    """Assemble cell-diagonal blocks of ``M_k d_{k-1} M_{k-1}^{-1} d_{k-1}^H M_k``."""
+    if operator.relation.valid.size == 0 or operator.source.size == 0:
+        return jnp.zeros((num_cells, rank, rank), dtype=dtype)
+    sources, targets, valid, coeffs = _coalesce_incidence_routes(operator, dtype)
+    if source_metric.kind == "euclidean":
+        route_blocks = ein.contract("rij,rkj->rik", coeffs, jnp.conj(coeffs))
+    elif source_metric.kind == "diagonal":
+        if source_metric.diagonal is None:
+            raise ValueError("Diagonal cell metric is missing weights.")
+        inv_weights = jnp.reciprocal(source_metric.diagonal).astype(dtype)[sources]
+        scaled = coeffs * inv_weights[:, None, :]
+        route_blocks = ein.contract("rij,rkj->rik", scaled, jnp.conj(coeffs))
+    else:
+        if source_metric.blocks is None:
+            raise ValueError("Block cell metric is missing blocks.")
+        source_blocks = source_metric.blocks.astype(dtype)
+        source_factor = prepare_local_block_factorization(
+            source_blocks,
+            positive_definite=True,
+            relative_pivot_tolerance=0.0,
+        )
+        source_factor = _guard_factorization(
+            source_factor,
+            "Source cell metric blocks must be finite, Hermitian, and positive definite.",
+        )
+        route_factor = LocalBlockFactorization(
+            source_factor.factors[sources],
+            source_factor.pivots[sources],
+            source_factor.metric_sqrt[sources],
+            source_factor.failed_blocks[sources],
+            kind=source_factor.kind,
+        )
+        rhs = jnp.conj(jnp.swapaxes(coeffs, -1, -2))
+        solved = solve_local_blocks_detailed(route_factor, rhs)
+        x_blocks = _guard_valid(
+            solved.value,
+            jnp.any(solved.failed_blocks),
+            "Source cell metric block solve failed.",
+        )
+        route_blocks = ein.contract("rij,rjk->rik", coeffs, x_blocks)
+    route_blocks = jnp.where(
+        valid[:, None, None], route_blocks, jnp.zeros((), dtype=dtype)
+    )
+    boundary = jax.ops.segment_sum(route_blocks, targets, num_segments=num_cells)
+    if cell_metric.kind == "euclidean":
+        return boundary
+    if cell_metric.kind == "diagonal":
+        if cell_metric.diagonal is None:
+            raise ValueError("Diagonal cell metric is missing weights.")
+        weights = cell_metric.diagonal.astype(dtype)
+        return weights[:, :, None] * boundary * weights[:, None, :]
+    if cell_metric.blocks is None:
+        raise ValueError("Block cell metric is missing blocks.")
+    metric = cell_metric.blocks.astype(dtype)
+    return metric @ boundary @ metric
+
+
+def _weak_degree_blocks(
+    system: CoefficientSystem,
+    degree: int,
+    cell_metric: _CellMetric,
+    dtype: np.dtype,
+    /,
+) -> Array:
+    """Assemble ``(num_cells, d, d)`` Hermitian PSD weak degree blocks."""
+    num_cells = system.topology.entity_sets[degree].count
+    rank = system.fiber_ranks[degree]
+    total = jnp.zeros((num_cells, rank, rank), dtype=dtype)
+    if degree > 0:
+        source_metric = _extract_cell_metric(
+            system.spaces[degree - 1],
+            system.topology.entity_sets[degree - 1].count,
+            system.fiber_ranks[degree - 1],
+        )
+        total = total + _lower_weak_degree_blocks(
+            system.differentials[degree - 1],
+            source_metric,
+            cell_metric,
+            num_cells,
+            rank,
+            dtype,
+        )
+    if degree < system.dimension:
+        target_metric = _extract_cell_metric(
+            system.spaces[degree + 1],
+            system.topology.entity_sets[degree + 1].count,
+            system.fiber_ranks[degree + 1],
+        )
+        total = total + _upper_weak_degree_blocks(
+            system.differentials[degree],
+            target_metric,
+            num_cells,
+            rank,
+            dtype,
+        )
+    return _hermitian_part(total)
+
+
+def _metric_square_roots(
+    cell_metric: _CellMetric,
+    dtype: np.dtype,
+    /,
+) -> tuple[Array | None, Array | None, Array | None]:
+    """Return diagonal or matrix square roots of a cell-local metric."""
+    if cell_metric.kind == "euclidean":
+        return None, None, None
+    if cell_metric.kind == "diagonal":
+        if cell_metric.diagonal is None:
+            raise ValueError("Diagonal cell metric is missing weights.")
+        diag = cell_metric.diagonal.astype(dtype)
+        diag_real = jnp.real(diag)
+        diag = _guard_valid(
+            diag,
+            jnp.any(~jnp.isfinite(diag_real) | (diag_real <= 0.0)),
+            "Diagonal cell metric weights must be finite and strictly positive.",
+        )
+        return jnp.sqrt(diag).astype(dtype), None, None
+    if cell_metric.blocks is None:
+        raise ValueError("Block cell metric is missing blocks.")
+    blocks = cell_metric.blocks.astype(dtype)
+    metric_tol = _metric_spd_tolerance(dtype)
+    sqrt_result = hermitian_sqrt(blocks, tolerance=metric_tol)
+    inv_sqrt_result = hermitian_inverse_sqrt(blocks, tolerance=metric_tol)
+    invalid = jnp.any(~sqrt_result.valid | ~inv_sqrt_result.valid)
+    metric_sqrt = _guard_valid(
+        sqrt_result.value,
+        invalid,
+        "Cell metric blocks must be finite, Hermitian, and positive definite.",
+    )
+    metric_inv_sqrt = _guard_valid(
+        inv_sqrt_result.value,
+        invalid,
+        "Cell metric blocks must be finite, Hermitian, and positive definite.",
+    )
+    return None, metric_sqrt, metric_inv_sqrt
+
+
+def _regularized_spectral_degree(
+    metric_degree: Array,
+    tolerance: float,
+    /,
+) -> tuple[Array, Array]:
+    """Project out eigenmodes ``<= tolerance`` and shift the nullspace to SPD."""
+    hermitian = _hermitian_part(metric_degree)
+    spectrum = HermitianSpectrum(
+        jax.lax.stop_gradient(hermitian),
+        tolerance=tolerance,
+    )
+    eigenvalues = _guard_valid(
+        spectrum.eigenvalues,
+        jnp.any(~spectrum.valid),
+        "Sheaf degree spectrum computation failed.",
+    )
+    eigenvectors = spectrum.eigenvectors
+    active = eigenvalues > tolerance
+    all_active = jnp.all(active, axis=-1)
+    none_active = ~jnp.any(active, axis=-1)
+    rank = hermitian.shape[-1]
+    eye = jnp.broadcast_to(jnp.eye(rank, dtype=hermitian.dtype), hermitian.shape)
+    projector = (
+        eigenvectors * active.astype(eigenvectors.dtype)[..., None, :]
+    ) @ jnp.conj(jnp.swapaxes(eigenvectors, -1, -2))
+    projector = _hermitian_part(projector)
+    projector = jnp.where(all_active[:, None, None], eye, projector)
+    projector = jnp.where(none_active[:, None, None], jnp.zeros_like(eye), projector)
+    projector = jax.lax.stop_gradient(projector)
+    null_projector = eye - projector
+    shift = jnp.asarray(max(1.0, 2.0 * tolerance), dtype=hermitian.dtype)
+    regularized = _hermitian_part(
+        projector @ hermitian @ projector + shift * null_projector
+    )
+    return regularized, projector
+
+
+@final
+class _SpaceBlockDiagonalOperator(AbstractLinearOperator):
+    """Adapt a ``(num_cells, d, d)`` local block operator to any space layout."""
+
+    local: LocalBlockDiagonalLinearOperator
+
+    def __init__(
+        self,
+        local: LocalBlockDiagonalLinearOperator,
+        space: AbstractVectorSpace,
+        /,
+        *,
+        properties: OperatorProperties,
+        operator_id: str,
+    ) -> None:
+        self.local = local
+        self.source = space
+        self.target = space
+        self.properties = properties
+        self.capabilities = OperatorCapabilities(
+            transpose=True,
+            adjoint=True,
+            materialize=True,
+            diagonal_assembly=True,
+        )
+        self.batch_shape = ()
+        self.operator_id = operator_id
+
+    def mv(self, vector: PyTree[Any], /) -> PyTree[Array]:
+        grouped = self.source.flatten(vector).reshape(
+            (self.local.num_blocks, self.local.input_block_size)
+        )
+        image = self.local.mv(grouped).reshape((-1,))
+        return self.target.unflatten(image)
+
+    def transpose_mv(self, vector: PyTree[Any], /) -> PyTree[Array]:
+        grouped = self.target.flatten(vector).reshape(
+            (self.local.num_blocks, self.local.output_block_size)
+        )
+        image = self.local.transpose_mv(grouped).reshape((-1,))
+        return self.source.unflatten(image)
+
+    def adjoint_mv(self, vector: PyTree[Any], /) -> PyTree[Array]:
+        if self.properties.certifies("self_adjoint"):
+            return self.mv(vector)
+        return _generic_adjoint(self, vector)
+
+    def _materialize(self, /) -> Array:
+        return self.local._materialize()
+
+    def _assemble_diagonal(self, /) -> Array:
+        return self.local._assemble_diagonal()
+
+
+@final
+class _LocalBlockInverseActionOperator(AbstractLinearOperator):
+    """Cell-block pseudoinverse action via prepared local Cholesky factors."""
+
+    factorization: LocalBlockFactorization
+    active_projector: Array
+    metric_scale: Array | None
+    metric_sqrt: Array | None
+    metric_inv_sqrt: Array | None
+    num_cells: int = eqx.field(static=True)
+    fiber_rank: int = eqx.field(static=True)
+
+    def __init__(
+        self,
+        factorization: LocalBlockFactorization,
+        active_projector: Array,
+        space: AbstractVectorSpace,
+        /,
+        *,
+        metric_scale: Array | None,
+        metric_sqrt: Array | None,
+        metric_inv_sqrt: Array | None,
+        operator_id: str,
+    ) -> None:
+        rank = factorization.block_size
+        self.factorization = factorization
+        self.active_projector = active_projector
+        self.metric_scale = metric_scale
+        self.metric_sqrt = metric_sqrt
+        self.metric_inv_sqrt = metric_inv_sqrt
+        self.num_cells = factorization.num_blocks
+        self.fiber_rank = rank
+        self.source = space
+        self.target = space
+        self.properties = OperatorProperties(
+            diagonal=rank == 1,
+            self_adjoint=True,
+            positive_semidefinite=True,
+            block_diagonal=True,
+            evidence={
+                **({"diagonal": "construction"} if rank == 1 else {}),
+                "self_adjoint": "construction",
+                "positive_semidefinite": "construction",
+                "block_diagonal": "construction",
+            },
+        )
+        self.capabilities = OperatorCapabilities(
+            transpose=True,
+            adjoint=True,
+            materialize=True,
+            diagonal_assembly=True,
+        )
+        self.batch_shape = ()
+        self.operator_id = operator_id
+
+    def _apply_grouped(self, values: Array, /) -> Array:
+        if self.metric_sqrt is not None:
+            lifted = ein.contract("nij,nj->ni", self.metric_sqrt, values)
+        elif self.metric_scale is not None:
+            lifted = self.metric_scale * values
+        else:
+            lifted = values
+        projected = ein.contract("nij,nj->ni", self.active_projector, lifted)
+        solved_result = solve_local_blocks_detailed(
+            self.factorization, projected[..., None]
+        )
+        solved = eqx.error_if(
+            solved_result.value,
+            jnp.any(solved_result.failed_blocks),
+            "Random-walk sheaf degree block solve failed.",
+        )
+        active_out = ein.contract("nij,nj->ni", self.active_projector, solved[..., 0])
+        if self.metric_inv_sqrt is not None:
+            return ein.contract("nij,nj->ni", self.metric_inv_sqrt, active_out)
+        if self.metric_scale is not None:
+            return active_out / self.metric_scale
+        return active_out
+
+    def _inverse_blocks(self, /) -> Array:
+        solved_result = solve_local_blocks_detailed(
+            self.factorization, self.active_projector
+        )
+        solved = eqx.error_if(
+            solved_result.value,
+            jnp.any(solved_result.failed_blocks),
+            "Random-walk sheaf degree block solve failed.",
+        )
+        tilde = self.active_projector @ solved
+        if self.metric_inv_sqrt is not None and self.metric_sqrt is not None:
+            return self.metric_inv_sqrt @ tilde @ self.metric_sqrt
+        if self.metric_scale is not None:
+            return (
+                jnp.reciprocal(self.metric_scale)[:, :, None]
+                * tilde
+                * self.metric_scale[:, None, :]
+            )
+        return tilde
+
+    def mv(self, vector: PyTree[Any], /) -> PyTree[Array]:
+        grouped = self.source.flatten(vector).reshape((self.num_cells, self.fiber_rank))
+        return self.target.unflatten(self._apply_grouped(grouped).reshape((-1,)))
+
+    def adjoint_mv(self, vector: PyTree[Any], /) -> PyTree[Array]:
+        return self.mv(vector)
+
+    def transpose_mv(self, vector: PyTree[Any], /) -> PyTree[Array]:
+        conjugate = jax.tree.map(jnp.conj, self.target.validate(vector))
+        result = self.source.riesz(self.mv(self.target.inverse_riesz(conjugate)))
+        return jax.tree.map(jnp.conj, result)
+
+    def _materialize(self, /) -> Array:
+        blocks = self._inverse_blocks()
+        identity = jnp.eye(self.num_cells, dtype=blocks.dtype)
+        assembled = identity[:, :, None, None] * blocks[:, None, :, :]
+        size = self.num_cells * self.fiber_rank
+        return jnp.swapaxes(assembled, 1, 2).reshape((size, size))
+
+    def _assemble_diagonal(self, /) -> Array:
+        return jnp.diagonal(self._inverse_blocks(), axis1=-2, axis2=-1).reshape((-1,))
+
+
+@final
+class _SymmetricNormalizedSheafLaplacian(AbstractLinearOperator):
+    """Symmetric normalized sheaf Laplacian with certified self-adjoint PSD claims."""
+
+    operator: AbstractLinearOperator
+
+    def __init__(
+        self,
+        operator: AbstractLinearOperator,
+        /,
+        *,
+        operator_id: str,
+    ) -> None:
+        self.operator = operator
+        self.source = operator.source
+        self.target = operator.target
+        self.properties = OperatorProperties(
+            self_adjoint=True,
+            positive_semidefinite=True,
+            evidence={
+                "self_adjoint": "construction",
+                "positive_semidefinite": "construction",
+            },
+        )
+        self.capabilities = OperatorCapabilities(
+            transpose=operator.capabilities.transpose,
+            adjoint=operator.capabilities.adjoint,
+            materialize=operator.capabilities.materialize,
+        )
+        self.batch_shape = operator.batch_shape
+        self.operator_id = operator_id
+
+    def mv(self, vector: PyTree[Any], /) -> PyTree[Array]:
+        return self.operator.mv(vector)
+
+    def transpose_mv(self, vector: PyTree[Any], /) -> PyTree[Array]:
+        return self.operator.transpose_mv(vector)
+
+    def adjoint_mv(self, vector: PyTree[Any], /) -> PyTree[Array]:
+        return self.operator.adjoint_mv(vector)
+
+    def _materialize(self, /) -> Array:
+        return self.operator._materialize()
+
+
+def _cell_block_operator(
+    blocks: Array,
+    space: AbstractVectorSpace,
+    /,
+    *,
+    properties: OperatorProperties,
+    operator_id: str,
+) -> AbstractLinearOperator:
+    num_cells, rank, _ = blocks.shape
+    if isinstance(space, ArraySpace) and space.shape == (num_cells, rank):
+        return LocalBlockDiagonalLinearOperator(
+            blocks,
+            source=space,
+            target=space,
+            properties=properties,
+            operator_id=operator_id,
+        )
+    local_space = ArraySpace(
+        (num_cells, rank),
+        dtype=_coordinate_dtype(space),
+        space_id=canonical_fingerprint(
+            {"kind": "sheaf-local-block-space", "space": space.space_id}
+        ),
+    )
+    local = LocalBlockDiagonalLinearOperator(
+        blocks,
+        source=local_space,
+        target=local_space,
+        operator_id=f"{operator_id}:local",
+    )
+    return _SpaceBlockDiagonalOperator(
+        local,
+        space,
+        properties=properties,
+        operator_id=operator_id,
+    )
+
+
+def _symmetric_scaling_operator(
+    regularized: Array,
+    active_projector: Array,
+    space: AbstractVectorSpace,
+    /,
+    *,
+    metric_scale: Array | None,
+    metric_sqrt: Array | None,
+    metric_inv_sqrt: Array | None,
+    rank: int,
+    dtype: np.dtype,
+    tolerance: float,
+    operator_id: str,
+) -> AbstractLinearOperator:
+    real_dtype = np.dtype(jnp.empty((), dtype=dtype).real.dtype)
+    inv_sqrt_tol = max(0.5 * tolerance, float(np.finfo(real_dtype).tiny))
+    inv_sqrt_result = hermitian_inverse_sqrt(regularized, tolerance=inv_sqrt_tol)
+    inv_sqrt_reg = _guard_valid(
+        inv_sqrt_result.value,
+        jnp.any(~inv_sqrt_result.valid),
+        "Symmetric sheaf degree inverse square root failed.",
+    )
+    tilde_inv_sqrt = _hermitian_part(active_projector @ inv_sqrt_reg @ active_projector)
+    if metric_inv_sqrt is not None and metric_sqrt is not None:
+        scaling_blocks = metric_inv_sqrt @ tilde_inv_sqrt @ metric_sqrt
+    elif metric_scale is not None:
+        scaling_blocks = (
+            jnp.reciprocal(metric_scale)[:, :, None]
+            * tilde_inv_sqrt
+            * metric_scale[:, None, :]
+        )
+    else:
+        scaling_blocks = tilde_inv_sqrt
+    scaling_properties = OperatorProperties(
+        diagonal=rank == 1,
+        self_adjoint=True,
+        positive_semidefinite=True,
+        block_diagonal=True,
+        evidence={
+            **({"diagonal": "construction"} if rank == 1 else {}),
+            "self_adjoint": "construction",
+            "positive_semidefinite": "construction",
+            "block_diagonal": "construction",
+        },
+    )
+    return _cell_block_operator(
+        scaling_blocks.astype(dtype),
+        space,
+        properties=scaling_properties,
+        operator_id=operator_id,
+    )
+
+
+def normalized_sheaf_laplacian(
+    system: CoefficientSystem,
+    degree: int,
+    /,
+    *,
+    normalization: SheafNormalization = "symmetric",
+    tolerance: float = 1e-10,
+) -> AbstractLinearOperator:
+    """Return the unnormalized, symmetric, or random-walk normalized sheaf Laplacian.
+
+    Degree blocks are assembled directly from local incidence routes and cell
+    pairings without materializing the global Laplacian. Modes with degree
+    eigenvalue ``<= tolerance`` (including isolated zero-degree cells) map to
+    zero cleanly without division by zero.
+    """
+    if not isinstance(system, CoefficientSystem):
+        raise TypeError("system must be CoefficientSystem.")
+    if degree < 0 or degree > system.dimension:
+        raise ValueError("Laplacian degree must lie in the coefficient system.")
+    normalization_ = parse(normalization, SheafNormalization, "normalization")
+    tolerance_ = finite_real_scalar(tolerance, "tolerance")
+    if tolerance_ <= 0.0:
+        raise ValueError("tolerance must be positive.")
+    base = sheaf_laplacian(system, degree)
+    if normalization_ == "none":
+        return base
+
+    space = system.spaces[degree]
+    num_cells = system.topology.entity_sets[degree].count
+    rank = system.fiber_ranks[degree]
+    operator_id = canonical_fingerprint(
+        {
+            "kind": "normalized-sheaf-laplacian",
+            "normalization": normalization_,
+            "system": system.system_id,
+            "degree": degree,
+            "tolerance": tolerance_,
+        }
+    )
+    if num_cells == 0:
+        return (
+            _SymmetricNormalizedSheafLaplacian(base, operator_id=operator_id)
+            if normalization_ == "symmetric"
+            else base
+        )
+
+    dtype = _coordinate_dtype(space)
+    cell_metric = _extract_cell_metric(space, num_cells, rank)
+    weak_degree = _weak_degree_blocks(system, degree, cell_metric, dtype)
+    metric_scale, metric_sqrt, metric_inv_sqrt = _metric_square_roots(cell_metric, dtype)
+    if metric_inv_sqrt is not None:
+        metric_degree = _hermitian_part(metric_inv_sqrt @ weak_degree @ metric_inv_sqrt)
+    elif metric_scale is not None:
+        inv_scale = jnp.reciprocal(metric_scale)
+        metric_degree = _hermitian_part(
+            inv_scale[:, :, None] * weak_degree * inv_scale[:, None, :]
+        )
+    else:
+        metric_degree = weak_degree
+    regularized, active_projector = _regularized_spectral_degree(
+        metric_degree, tolerance_
+    )
+
+    match normalization_:
+        case "symmetric":
+            scaling = _symmetric_scaling_operator(
+                regularized,
+                active_projector,
+                space,
+                metric_scale=metric_scale,
+                metric_sqrt=metric_sqrt,
+                metric_inv_sqrt=metric_inv_sqrt,
+                rank=rank,
+                dtype=dtype,
+                tolerance=tolerance_,
+                operator_id=f"{operator_id}:inv-sqrt",
+            )
+            return _SymmetricNormalizedSheafLaplacian(
+                scaling @ base @ scaling, operator_id=operator_id
+            )
+        case "random_walk":
+            factorization = prepare_local_block_factorization(
+                regularized,
+                positive_definite=True,
+                relative_pivot_tolerance=0.0,
+            )
+            factorization = _guard_factorization(
+                factorization,
+                "Random-walk sheaf degree Cholesky factorization failed.",
+            )
+            inverse_degree = _LocalBlockInverseActionOperator(
+                factorization,
+                active_projector,
+                space,
+                metric_scale=metric_scale,
+                metric_sqrt=metric_sqrt,
+                metric_inv_sqrt=metric_inv_sqrt,
+                operator_id=f"{operator_id}:inv",
+            )
+            return inverse_degree @ base
+        case _:
+            assert_never(normalization_)
+
+
+def _validate_positive_real(values: ArrayLike, name: str, /) -> Array:
+    array = jnp.asarray(values)
+    if jnp.issubdtype(array.dtype, jnp.bool_) or jnp.issubdtype(
+        array.dtype, jnp.complexfloating
+    ):
+        raise TypeError(f"{name} must contain real numeric values.")
+    if not jnp.issubdtype(array.dtype, jnp.inexact):
+        array = array.astype(jnp.float64)
+    invalid = jnp.any(~jnp.isfinite(array) | (array <= 0.0))
+    if isinstance(invalid, jax.core.Tracer):
+        return eqx.error_if(
+            array,
+            invalid,
+            f"{name} must be finite and strictly positive.",
+        )
+    if bool(invalid):
+        raise ValueError(f"{name} must be finite and strictly positive.")
+    return array
+
+
+def _extract_directed_graph_edges(
+    graph: GraphIR,
+    edge_weights: ArrayLike | None,
+    edge_weight_key: str | None,
+    /,
+) -> tuple[int, np.ndarray, np.ndarray, np.ndarray]:
+    """Validate one unpadded ``GraphIR`` and return active directed edges."""
+    if not isinstance(graph, GraphIR):
+        raise TypeError("graph_to_coefficient_system requires a GraphIR.")
+    if edge_weights is not None and edge_weight_key is not None:
+        raise ValueError("Supply at most one of edge_weights or edge_weight_key.")
+    graph.validate()
+    if graph.num_graphs != 1:
+        raise ValueError("Graph-to-coefficient conversion requires exactly one graph.")
+    if graph.node_mask is not None or graph.graph_mask is not None:
+        raise ValueError("Padded node or graph masks are not supported.")
+    node_count = graph.num_nodes
+    if node_count <= 0:
+        raise ValueError("Graph-to-coefficient conversion requires at least one node.")
+    if graph.senders is None or graph.receivers is None:
+        senders = np.zeros((0,), dtype=np.int32)
+        receivers = np.zeros((0,), dtype=np.int32)
+    else:
+        senders = np.asarray(graph.senders, dtype=np.int32)
+        receivers = np.asarray(graph.receivers, dtype=np.int32)
+    raw_weights = (
+        np.ones((senders.shape[0],), dtype=np.float64)
+        if edge_weights is not None
+        else _graph_edge_weight(graph, edge_weight_key)
+    )
+    if graph.edge_mask is not None:
+        valid = np.asarray(graph.edge_mask, dtype=np.bool_)
+        if valid.shape != senders.shape:
+            raise ValueError("edge_mask must align with stored graph edges.")
+        senders = senders[valid]
+        receivers = receivers[valid]
+        raw_weights = raw_weights[valid]
+    if np.any(senders == receivers):
+        raise ValueError("Self-loops do not define one-dimensional cochain cells.")
+    if np.any(raw_weights <= 0.0):
+        raise ValueError("Graph conductances must be finite and strictly positive.")
+    return node_count, senders, receivers, raw_weights
+
+
+def _canonical_graph_edges(
+    graph: GraphIR,
+    edge_weights: ArrayLike | None,
+    edge_weight_key: str | None,
+    edge_semantics: GraphEdgeSemantics,
+    /,
+) -> tuple[int, np.ndarray, np.ndarray, np.ndarray]:
+    """Validate one unpadded graph and return canonical ``u < v`` undirected edges."""
+    node_count, senders, receivers, raw_weights = _extract_directed_graph_edges(
+        graph, edge_weights, edge_weight_key
+    )
+    edge_semantics_ = parse(edge_semantics, GraphEdgeSemantics, "edge_semantics")
+    oriented: dict[tuple[int, int], float] = {}
+    for source, target, weight in zip(senders, receivers, raw_weights, strict=True):
+        pair = (int(source), int(target))
+        oriented[pair] = oriented.get(pair, 0.0) + float(weight)
+    canonical: dict[tuple[int, int], float] = {}
+    match edge_semantics_:
+        case "reciprocal":
+            for (source, target), forward in oriented.items():
+                reverse_pair = (target, source)
+                if reverse_pair not in oriented:
+                    raise ValueError(
+                        "Reciprocal edge semantics require every reverse edge."
+                    )
+                reverse = oriented[reverse_pair]
+                if not np.isclose(forward, reverse, rtol=1e-8, atol=1e-12):
+                    raise ValueError(
+                        "Reciprocal aggregate conductances are inconsistent."
+                    )
+                pair = (min(source, target), max(source, target))
+                canonical[pair] = 0.5 * (forward + reverse)
+        case "undirected_once":
+            for (source, target), weight in oriented.items():
+                pair = (min(source, target), max(source, target))
+                canonical[pair] = canonical.get(pair, 0.0) + weight
+        case _:
+            assert_never(edge_semantics_)
+    ordered = tuple(sorted(canonical))
+    canonical_senders = np.asarray([pair[0] for pair in ordered], dtype=np.int32)
+    canonical_receivers = np.asarray([pair[1] for pair in ordered], dtype=np.int32)
+    conductances = np.asarray([canonical[pair] for pair in ordered], dtype=np.float64)
+    return node_count, canonical_senders, canonical_receivers, conductances
+
+
+def _canonical_graph_one_complex(
+    graph: GraphIR,
+    edge_weights: ArrayLike | None,
+    edge_weight_key: str | None,
+    edge_semantics: GraphEdgeSemantics,
+    /,
+) -> tuple[CellComplexTopology, Array, bool]:
+    """Build the canonical ``u < v`` 1-complex topology matching ``graph_to_cochain_complex``."""
+    node_count, senders, receivers, host_conductances = _canonical_graph_edges(
+        graph, edge_weights, edge_weight_key, edge_semantics
+    )
+    edge_count = senders.shape[0]
+    # Static topology lowering runs on concrete host arrays even when transports,
+    # edge weights, or fiber metrics are traced inside jit/grad.
+    with jax.ensure_compile_time_eval():
+        vertices = EntitySet("vertices", 0, np.arange(node_count, dtype=np.int32))
+        edges = EntitySet("edges", 1, np.arange(edge_count, dtype=np.int32))
+        relation = EdgeRelation(
+            np.stack((senders, receivers), axis=1).reshape((-1,)),
+            np.repeat(np.arange(edge_count, dtype=np.int32), 2),
+            source_size=node_count,
+            target_size=edge_count,
+        )
+        incidence = OrientedIncidence(
+            1,
+            vertices,
+            edges,
+            relation,
+            np.tile(np.asarray((-1.0, 1.0), dtype=np.float64), edge_count),
+        )
+        topology = CellComplexTopology((vertices, edges), (incidence,))
+    if edge_weights is not None:
+        conductances = _validate_positive_real(edge_weights, "edge_weights")
+        if conductances.shape != (edge_count,):
+            raise ValueError(
+                f"edge_weights must have shape {(edge_count,)}; got {conductances.shape}."
+            )
+        return topology, conductances, False
+    conductances = jnp.asarray(host_conductances, dtype=jnp.float64)
+    unit_edges = edge_count == 0 or (edge_weight_key is None and graph.edges is None)
+    return topology, conductances, unit_edges
+
+
+def _as_numeric_inexact(values: ArrayLike, name: str, /) -> Array:
+    array = jnp.asarray(values)
+    if jnp.issubdtype(array.dtype, jnp.bool_) or not jnp.issubdtype(
+        array.dtype, jnp.number
+    ):
+        raise TypeError(f"{name} must contain numeric values; got {array.dtype!r}.")
+    if not jnp.issubdtype(array.dtype, jnp.inexact):
+        array = array.astype(jnp.float64)
+    return array
+
+
+def _expand_graph_transports(transports: ArrayLike, edge_count: int, /) -> Array:
+    """Expand ``(E, d, d)`` endpoint transports or accept ``(2E, d_e, d_v)`` routes."""
+    array = _as_numeric_inexact(transports, "transports")
+    if array.ndim != 3 or min(array.shape[1:]) < 1:
+        raise ValueError(
+            "transports must have shape (edges, d, d) or (2 * edges, d_e, d_v) with positive fiber ranks."
+        )
+    if edge_count == 0:
+        if array.shape[0] != 0:
+            raise ValueError("Edgeless graph transports must have leading size 0.")
+        return array
+    if array.shape[0] == edge_count:
+        if array.shape[1] != array.shape[2]:
+            raise ValueError(
+                "Per-edge endpoint transports (E, d, d) must be square matrices."
+            )
+        rank = array.shape[1]
+        identity = jnp.broadcast_to(
+            jnp.eye(rank, dtype=array.dtype), (edge_count, rank, rank)
+        )
+        return jnp.stack((identity, array), axis=1).reshape((2 * edge_count, rank, rank))
+    if array.shape[0] == 2 * edge_count:
+        return array
+    raise ValueError(
+        f"transports leading axis must be {edge_count} or {2 * edge_count}; got {array.shape[0]}."
+    )
+
+
+def _resolve_graph_node_measure(
+    node_measure: GraphNodeMeasure | ArrayLike,
+    topology: CellComplexTopology,
+    conductances: Array,
+    /,
+) -> tuple[Array, bool]:
+    node_count = topology.entity_sets[0].count
+    if isinstance(node_measure, str):
+        measure_kind = parse(node_measure, GraphNodeMeasure, "node_measure")
+        match measure_kind:
+            case "uniform":
+                return jnp.ones((node_count,), dtype=jnp.float64), True
+            case "degree":
+                relation = topology.incidences[0].relation
+                if relation.valid.size == 0:
+                    measure = jnp.zeros((node_count,), dtype=conductances.dtype)
+                else:
+                    measure = jax.ops.segment_sum(
+                        conductances[relation.target_indices],
+                        relation.source_indices,
+                        num_segments=node_count,
+                    )
+                return _validate_positive_real(measure, "node_measure"), False
+            case _:
+                assert_never(measure_kind)
+    measure = _validate_positive_real(node_measure, "node_measure")
+    if measure.shape != (node_count,):
+        raise ValueError(
+            f"node_measure must have shape {(node_count,)}; got {measure.shape}."
+        )
+    return measure, False
+
+
+def _build_fiber_metric_pairing(
+    fiber_metrics: Array,
+    measure: Array,
+    node_count: int,
+    vertex_rank: int,
+    dtype: np.dtype,
+    binding: str | dict[str, object],
+    topology_id: str,
+    /,
+) -> OperatorPairing:
+    effective = measure.astype(dtype)[:, None, None] * fiber_metrics.astype(dtype)
+    check = prepare_local_block_factorization(effective, positive_definite=True)
+    failed = jnp.any(check.failed_blocks)
+    if isinstance(failed, jax.core.Tracer):
+        effective = eqx.error_if(
+            effective,
+            failed,
+            "fiber_metrics must be finite, Hermitian, and positive definite.",
+        )
+    elif bool(failed):
+        raise ValueError(
+            "fiber_metrics must be finite, Hermitian, and positive definite."
+        )
+    base_space = ArraySpace(
+        (node_count, vertex_rank),
+        dtype=dtype,
+        space_id=canonical_fingerprint(
+            {
+                "kind": "graph-sheaf-metric-base",
+                "topology": topology_id,
+                "rank": vertex_rank,
+                "dtype": dtype.str,
+            }
+        ),
+    )
+    metric_operator = LocalBlockDiagonalLinearOperator(
+        effective,
+        source=base_space,
+        target=base_space,
+        properties=OperatorProperties(
+            diagonal=vertex_rank == 1,
+            self_adjoint=True,
+            positive_definite=True,
+            block_diagonal=True,
+            evidence={
+                **({"diagonal": "construction"} if vertex_rank == 1 else {}),
+                "self_adjoint": "construction",
+                "positive_definite": "construction",
+                "block_diagonal": "construction",
+            },
+        ),
+        operator_id=canonical_fingerprint(
+            {
+                "kind": "graph-sheaf-fiber-metric",
+                "topology": topology_id,
+                "binding": binding,
+            }
+        ),
+    )
+    prepared_inverse = prepare(
+        LinearSystem(metric_operator),
+        LinearSolvePolicy(StructuredDirect()),
+    )
+    return OperatorPairing(
+        metric_operator,
+        prepared_inverse=prepared_inverse,
+        pairing_id=canonical_fingerprint(
+            {
+                "kind": "graph-sheaf-vertex-pairing",
+                "topology": topology_id,
+                "binding": binding,
+            }
+        ),
+    )
+
+
+def _graph_sheaf_spaces(
+    topology: CellComplexTopology,
+    measure: Array,
+    conductances: Array,
+    metrics: Array | None,
+    /,
+    *,
+    vertex_rank: int,
+    edge_rank: int,
+    uniform_measure: bool,
+    unit_edges: bool,
+    dtype: np.dtype,
+    vertex_binding: str | dict[str, object],
+    edge_binding: str | dict[str, object],
+) -> tuple[ArraySpace, ArraySpace]:
+    node_count = topology.entity_sets[0].count
+    edge_count = topology.entity_sets[1].count
+    real_dtype = np.dtype(jnp.empty((), dtype=dtype).real.dtype)
+
+    if metrics is not None:
+        vertex_pairing = _build_fiber_metric_pairing(
+            metrics,
+            measure,
+            node_count,
+            vertex_rank,
+            dtype,
+            vertex_binding,
+            topology.topology_id,
+        )
+    elif uniform_measure:
+        vertex_pairing = EuclideanPairing()
+    else:
+        vertex_weights = jnp.broadcast_to(
+            measure.astype(real_dtype)[:, None], (node_count, vertex_rank)
+        )
+        vertex_pairing = DiagonalPairing(
+            vertex_weights,
+            pairing_id=canonical_fingerprint(
+                {
+                    "kind": "graph-sheaf-vertex-pairing",
+                    "topology": topology.topology_id,
+                    "binding": vertex_binding,
+                }
+            ),
+        )
+
+    if edge_count == 0 or unit_edges:
+        edge_pairing = EuclideanPairing()
+    else:
+        edge_diag = jnp.broadcast_to(
+            conductances.astype(real_dtype)[:, None], (edge_count, edge_rank)
+        )
+        edge_pairing = DiagonalPairing(
+            edge_diag,
+            pairing_id=canonical_fingerprint(
+                {
+                    "kind": "graph-sheaf-edge-pairing",
+                    "topology": topology.topology_id,
+                    "binding": edge_binding,
+                }
+            ),
+        )
+
+    vertex_space = ArraySpace(
+        (node_count, vertex_rank),
+        dtype=dtype,
+        pairing=vertex_pairing,
+        space_id=canonical_fingerprint(
+            {
+                "kind": "graph-sheaf-space",
+                "degree": 0,
+                "topology": topology.topology_id,
+                "rank": vertex_rank,
+                "dtype": dtype.str,
+                "pairing": vertex_pairing.pairing_id,
+            }
+        ),
+    )
+    edge_space = ArraySpace(
+        (edge_count, edge_rank),
+        dtype=dtype,
+        pairing=edge_pairing,
+        space_id=canonical_fingerprint(
+            {
+                "kind": "graph-sheaf-space",
+                "degree": 1,
+                "topology": topology.topology_id,
+                "rank": edge_rank,
+                "dtype": dtype.str,
+                "pairing": edge_pairing.pairing_id,
+            }
+        ),
+    )
+    return vertex_space, edge_space
+
+
+def graph_to_coefficient_system(
+    graph: GraphIR,
+    transports: ArrayLike,
+    /,
+    *,
+    edge_weights: ArrayLike | None = None,
+    edge_weight_key: str | None = None,
+    node_measure: GraphNodeMeasure | ArrayLike = "uniform",
+    fiber_metrics: ArrayLike | None = None,
+    edge_semantics: GraphEdgeSemantics = "reciprocal",
+    key: str | None = None,
+) -> CoefficientSystem:
+    """Build a cellular sheaf ``CoefficientSystem`` over a ``GraphIR``.
+
+    Canonical undirected edges follow ``graph_to_cochain_complex`` ordering
+    (``u < v``). ``transports`` accepts either ``(E, d, d)`` endpoint parallel
+    transports ``P_{v -> u}`` (mapping ``F_{u <= e} = I_d``,
+    ``F_{v <= e} = P_{v -> u}``) or ``(2E, d_e, d_v)`` explicit per-incidence
+    restriction maps. Supply ``key`` for traced / JIT construction.
+    """
+    if key is not None:
+        if not isinstance(key, str):
+            raise TypeError("key must be a string or None.")
+        if not key:
+            raise ValueError("key must be nonempty.")
+    topology, conductances, unit_edges = _canonical_graph_one_complex(
+        graph, edge_weights, edge_weight_key, edge_semantics
+    )
+    node_count = topology.entity_sets[0].count
+    edge_count = topology.entity_sets[1].count
+    routes = _expand_graph_transports(transports, edge_count)
+    edge_rank, vertex_rank = routes.shape[1], routes.shape[2]
+    measure, uniform_measure = _resolve_graph_node_measure(
+        node_measure, topology, conductances
+    )
+    metrics: Array | None = None
+    dtype_inputs: list[DTypeLike] = [
+        routes.dtype,
+        conductances.dtype,
+        measure.dtype,
+        jnp.float64,
+    ]
+    if fiber_metrics is not None:
+        metrics = _as_numeric_inexact(fiber_metrics, "fiber_metrics")
+        if metrics.shape != (node_count, vertex_rank, vertex_rank):
+            raise ValueError(
+                f"fiber_metrics must have shape {(node_count, vertex_rank, vertex_rank)}; "
+                f"got {metrics.shape}."
+            )
+        dtype_inputs.append(metrics.dtype)
+    dtype = np.dtype(join_precision_dtype(*dtype_inputs))
+    routes = routes.astype(dtype)
+
+    traced = any(
+        isinstance(leaf, jax.core.Tracer)
+        for leaf in jax.tree.leaves((routes, conductances, measure, metrics))
+    )
+    if key is None:
+        if traced:
+            raise ValueError(
+                "Traced coefficient construction requires an explicit stable key."
+            )
+        vertex_binding: str | dict[str, object] = array_tree_fingerprint(
+            (measure, metrics)
+        )
+        edge_binding: str | dict[str, object] = array_tree_fingerprint(conductances)
+    else:
+        vertex_binding = key
+        edge_binding = key
+
+    vertex_space, edge_space = _graph_sheaf_spaces(
+        topology,
+        measure,
+        conductances,
+        metrics,
+        vertex_rank=vertex_rank,
+        edge_rank=edge_rank,
+        uniform_measure=uniform_measure,
+        unit_edges=unit_edges,
+        dtype=dtype,
+        vertex_binding=vertex_binding,
+        edge_binding=edge_binding,
+    )
+    return CoefficientSystem(
+        topology,
+        (routes,),
+        spaces=(vertex_space, edge_space),
+        key=key,
+    )
+
+
 def _cubical_wrap_routes(cubical: CubicalCellComplex, /) -> tuple[np.ndarray, ...]:
     offsets = cubical.orientation_offsets
     wraps: list[np.ndarray] = []
@@ -668,9 +1955,12 @@ def orientation_coefficient_system(topology: CellComplexTopology, /) -> Coeffici
 __all__ = [
     "CoefficientSystem",
     "CurvatureEvidence",
+    "SheafNormalization",
     "twisted_differential",
     "curvature_evidence",
     "bloch_coefficient_system",
     "orientation_coefficient_system",
     "sheaf_laplacian",
+    "normalized_sheaf_laplacian",
+    "graph_to_coefficient_system",
 ]

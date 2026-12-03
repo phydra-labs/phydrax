@@ -519,6 +519,7 @@ nav:
         - Omniphysics implementation program: "guides_omniphysics_program.md"
         - Differential operators: "guides_differential.md"
         - Exterior calculus: "guides_exterior_calculus.md"
+        - Hilbert bundles and cellular sheaves: "guides_hilbert_bundles.md"
         - Exact PDE trial spaces: "guides_exact_trial_spaces.md"
         - Clifford fields and monogenic trial spaces: "guides_clifford_fields.md"
         - Holomorphic potential fields: "guides_holomorphic_potentials.md"

@@ -66,6 +66,7 @@ _FACADE_EXPORT_MODULES: dict[str, str] = {
     "trace_map": "._traces",
     "CoefficientSystem": "._coefficients",
     "CurvatureEvidence": "._coefficients",
+    "SheafNormalization": "._coefficients",
     "WhitneyProductPlan": "._products",
     "LieDerivativeMethod": "._products",
     "ProductVectorField": "._products",
@@ -78,6 +79,8 @@ _FACADE_EXPORT_MODULES: dict[str, str] = {
     "bloch_coefficient_system": "._coefficients",
     "orientation_coefficient_system": "._coefficients",
     "sheaf_laplacian": "._coefficients",
+    "normalized_sheaf_laplacian": "._coefficients",
+    "graph_to_coefficient_system": "._coefficients",
 }
 
 __all__ = list(_FACADE_EXPORT_MODULES)
@@ -118,8 +121,11 @@ if TYPE_CHECKING:
         CoefficientSystem as CoefficientSystem,
         curvature_evidence as curvature_evidence,
         CurvatureEvidence as CurvatureEvidence,
+        graph_to_coefficient_system as graph_to_coefficient_system,
+        normalized_sheaf_laplacian as normalized_sheaf_laplacian,
         orientation_coefficient_system as orientation_coefficient_system,
         sheaf_laplacian as sheaf_laplacian,
+        SheafNormalization as SheafNormalization,
         twisted_differential as twisted_differential,
     )
     from ._cohomology import (

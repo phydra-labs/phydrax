@@ -17,6 +17,7 @@ from jax.typing import ArrayLike
 from phydrax.typing import PyTree
 
 from .._admissibility import guard_derivative_validity
+from .._model import register_artifact_value
 from ..typing import PRNGKey
 from ._exponential_taylor_planning import (
     plan_taylor_exponential_action,
@@ -378,6 +379,18 @@ def execute_taylor_exponential_action(
             numeric_version=prepared.numeric_version,
         ),
     )
+
+
+for _artifact_value in (
+    TaylorExponentialPolicy,
+    TaylorExponentialResourcePolicy,
+):
+    register_artifact_value(
+        f"phydrax.linalg:{_artifact_value.__name__}",
+        _artifact_value,
+    )
+
+del _artifact_value
 
 
 __all__ = [

@@ -133,3 +133,25 @@ GraphIR is a diagonal-Hodge lowering, not another scientific complex. MAC expose
 its existing face/cell Hilbert slice. SBP remains a separate collocated stack.
 Generic directed multigraphs, negative-cotan metric Hodges, discrete Lorentzian
 pairings and SUSY lattice p-forms are not admitted by these contracts.
+
+## Cellular sheaf operators
+
+`graph_to_coefficient_system` builds a cellular sheaf `CoefficientSystem` over a
+`GraphIR` using canonical undirected edge ordering (`u < v`). `transports`
+accepts either `(E, d, d)` endpoint parallel transports `P_{v -> u}` or
+`(2E, d_e, d_v)` explicit per-incidence restriction maps, with optional edge
+weights, node measures, and per-node fiber metrics; pass `key` for traced or
+JIT construction.
+
+`normalized_sheaf_laplacian` returns the unnormalized (`"none"`), symmetric
+(`"symmetric"`), or random-walk (`"random_walk"`) sheaf Laplacian selected by
+`SheafNormalization`. Degree blocks are assembled directly from local incidence
+routes and cell pairings without materializing the global Laplacian, and modes
+with degree eigenvalue at most `tolerance` (including isolated zero-degree
+cells) map cleanly to zero without division by zero.
+
+::: phydrax.exterior.SheafNormalization
+
+::: phydrax.exterior.graph_to_coefficient_system
+
+::: phydrax.exterior.normalized_sheaf_laplacian

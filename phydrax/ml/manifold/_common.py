@@ -178,7 +178,11 @@ def _prepare_queries(
     if x.ndim == 0 or x.shape[-1] != int(feature_count):
         raise ValueError(f"Input must end in feature axis of size {feature_count}.")
     point = x.ndim == 1
-    if case_shape and tuple(x.shape[: len(case_shape)]) == case_shape:
+    if (
+        case_shape
+        and x.ndim > len(case_shape)
+        and tuple(x.shape[: len(case_shape)]) == case_shape
+    ):
         query_shape = tuple(x.shape[len(case_shape) : -1])
         shaped = x.reshape(
             (
@@ -267,7 +271,7 @@ def build_neighbor_graph(
         if metric == "euclidean"
         else pairwise_distances(x, metric=metric)
     )
-    eye = jnp.eye(n, dtype=jnp.bool_)
+    eye = jnp.eye(n, dtype=jnp.bool_).reshape((1,) * (included.ndim - 1) + (n, n))
     eligible = included[..., :, None] & included[..., None, :] & ~eye
     ranked = jnp.where(eligible, distances, jnp.inf)
     _negative, indices = jax.lax.top_k(-ranked, k)
@@ -319,7 +323,7 @@ def _stable_hermitian_eigh(
     spacing = jnp.finfo(real_dtype).eps * magnitude
     offsets = jnp.arange(n, dtype=real_dtype)
     identity = jnp.eye(n, dtype=hermitian.dtype)
-    tie_breaker = identity * offsets
+    tie_breaker = identity * offsets[None, :]
     if protected is not None:
         vector = jnp.asarray(protected, dtype=hermitian.dtype)
         norm = jnp.sqrt(jnp.sum(jnp.real(vector * jnp.conj(vector)), axis=-1))

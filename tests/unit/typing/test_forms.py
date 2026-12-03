@@ -14,6 +14,11 @@ from jax import export
 
 import phydrax.typing as pt
 from phydrax import config as pxconfig
+from phydrax._typing_plan import (
+    compile_form,
+    compile_input_form,
+    contains_vocabulary,
+)
 from tests._support.strategies import finite_arrays
 
 
@@ -333,3 +338,55 @@ def test_exact_forms_resolve_backend_width(enabled: bool) -> None:
         assert pt.parse(array, pt.Float64[NodeDim], "array") is array
         with pytest.raises(TypeError, match=np.dtype(effective).name):
             pt.parse(jnp.ones(2, dtype=np.int32), pt.Float64[NodeDim], "array")
+
+
+type MyVec = pt.Float64[NodeDim]
+type GenVec[T] = tuple[pt.Float64[NodeDim], T]
+type GenWrap[T] = list[T]
+type RecTree = int | list[RecTree]
+
+
+def test_type_alias_vocabulary_detection_and_mixed_tuple_compilation() -> None:
+    assert contains_vocabulary(MyVec)
+    assert contains_vocabulary(MyVec | int)
+    assert contains_vocabulary(GenVec[int])
+    assert contains_vocabulary(GenWrap[MyVec])
+    assert not contains_vocabulary(GenWrap[int])
+    assert not contains_vocabulary(RecTree)
+
+    # Aliases wrapping Phydrax vocabulary must never be silently dropped in unions.
+    for form in (
+        MyVec | int,
+        tuple[pt.Float64[NodeDim], int],
+        tuple[MyVec, int],
+        GenVec[int],
+        GenWrap[MyVec],
+    ):
+        with pytest.raises(TypeError):
+            compile_form(form)
+        with pytest.raises(TypeError):
+            compile_input_form(form)
+
+    @pt.checked
+    def bad_union(value: MyVec | int) -> object:
+        return value
+
+    with pytest.raises(TypeError, match="bad_union argument 'value'"):
+        bad_union(1)
+
+    # Pure non-vocabulary fixed tuples (including Literal/Enum + scalar) are static-only.
+    assert compile_form(tuple[Literal["a"], int]) is None
+    assert compile_input_form(tuple[Literal["a"], int]) is None
+    assert compile_form(tuple[Mode, int]) is None
+    assert compile_input_form(tuple[Mode, int]) is None
+    assert compile_form(GenWrap[int]) is None
+    assert compile_input_form(GenWrap[int]) is None
+
+    @pt.checked
+    def accept_static_tuple(
+        pair: tuple[Literal["a"], int], values: pt.Float64[NodeDim]
+    ) -> tuple[tuple[Literal["a"], int], jax.Array]:
+        return pair, values
+
+    vec = jnp.ones((2,), dtype=jnp.float64)
+    assert accept_static_tuple(("a", 3), vec) == (("a", 3), vec)

@@ -1,6 +1,6 @@
 from typing import Any
 
-import jax
+import equinox as eqx
 import jax.numpy as jnp
 import jax.random as jr
 import pytest
@@ -114,9 +114,9 @@ def test_diffusion_bridge_contracts() -> None:
     assert result.approximation_kind == "exact-prepared-chain-diffusion-approximation"
     problem, plan = _problem_and_plan()
     prepared = prepare_diffusion_bridge(problem, plan, key=jr.key(14))
-    marginals = jax.jit(lambda value: solve_diffusion_bridge(value).physical_marginals)(
-        prepared
-    )
+    marginals = eqx.filter_jit(
+        lambda value: solve_diffusion_bridge(value).physical_marginals
+    )(prepared)
 
     assert marginals.shape == (3, 9)
     assert jnp.all(jnp.isfinite(marginals))

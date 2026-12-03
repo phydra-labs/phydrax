@@ -53,7 +53,6 @@ class ContactParticipantEvaluation(StrictModule):
     status_code: Array
     diagnostics: Mapping[str, Array]
 
-    @checked
     def __init__(
         self,
         residual: PyTree[Array],

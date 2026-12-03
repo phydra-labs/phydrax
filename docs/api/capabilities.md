@@ -4,7 +4,7 @@ This page is generated from `phydrax.qualification` declarations. It is an
 inventory, not a release index. Only a trusted signed release index can
 authorize a released support tuple.
 
-Catalog ID: `6c9de80de021f073e24d6af5e0b215cd34f337fb2e0192624b4b80d247eb1793`
+Catalog ID: `d9388ed5e858c22ead60116b45d467f7157199ff3a9d4ac96661aa8408f14a70`
 
 ## Dispositions
 
@@ -12,7 +12,7 @@ Catalog ID: `6c9de80de021f073e24d6af5e0b215cd34f337fb2e0192624b4b80d247eb1793`
 | --- | ---: |
 | released | 0 |
 | candidate | 354 |
-| research | 183 |
+| research | 184 |
 | internal | 5 |
 | retired | 0 |
 
@@ -373,6 +373,7 @@ Catalog ID: `6c9de80de021f073e24d6af5e0b215cd34f337fb2e0192624b4b80d247eb1793`
 | `nn.operator.gnot` | `phydrax.nn.operator` | research | research | 0 |
 | `nn.operator.graphneuraloperator` | `phydrax.nn.operator` | research | experimental | 0 |
 | `nn.operator.greenkerneloperator` | `phydrax.nn.operator` | research | research | 0 |
+| `nn.operator.hilbertbundleoperator` | `phydrax.nn.operator` | research | research | 0 |
 | `nn.operator.hofno` | `phydrax.nn.operator` | research | experimental | 0 |
 | `nn.operator.ifno` | `phydrax.nn.operator` | research | experimental | 0 |
 | `nn.operator.incontextoperator` | `phydrax.nn.operator` | research | research | 0 |

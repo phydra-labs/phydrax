@@ -22,7 +22,16 @@ from phydrax._strict import Strict
 _VOCABULARY_NAMES = frozenset(
     name
     for name in phx.typing.__all__
-    if name not in ("Scope", "as_array", "as_host_array", "checked", "parse", "validate")
+    if name
+    not in (
+        "PyTree",
+        "Scope",
+        "as_array",
+        "as_host_array",
+        "checked",
+        "parse",
+        "validate",
+    )
 )
 
 
