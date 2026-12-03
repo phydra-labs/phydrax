@@ -10,18 +10,23 @@ import json
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
-from typing import Any, ClassVar, Literal, TYPE_CHECKING
+from dataclasses import dataclass, is_dataclass
+from typing import Any, assert_never, ClassVar, Literal, TYPE_CHECKING, TypeAlias
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import Array
 
 import phydrax.ein as ein
 
+from ...._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ...._frozendict import frozendict
 from ...._numerics import log_normalize
+from ...._strict import StrictModule
 from ...._training_objective import _ObjectiveContribution
+from ...._validation import finite_real_scalar, nonnegative_integer
 from ....graph import (
     broadcast_operator_topology,
     cochain_metric_reduce,
@@ -29,9 +34,14 @@ from ....graph import (
     CochainResidualProgram,
 )
 from ....graph._cochain_ops import _cochain_riesz
-from ....typing import PRNGKey
+from ....graph._sheaf import _apply_active_mask, SheafLaplacianOperator
+from ....kernels import AbstractPositiveDefiniteKernel
+from ....sparse import EdgeRelation, gather_routes
+from ....typing import parse, PRNGKey
 from ..data import (
+    FunctionSamples,
     OperatorBatch,
+    OperatorFieldBatch,
     OperatorPrediction,
     OperatorTargetBatch,
 )
@@ -79,6 +89,8 @@ class OperatorLossContext:
 
 
 OperatorAccumulationKind = Literal["case_mean", "single_batch"]
+SheafAlignmentMode: TypeAlias = Literal["dirichlet", "kernel"]
+SheafAlignmentSpace: TypeAlias = Literal["execution", "physical"]
 
 
 @dataclass(frozen=True)
@@ -536,10 +548,10 @@ class OperatorLossTerm(AbstractOperatorLossTerm):
             raise TypeError("Operator loss term fn must be callable.")
         if not jnp.isfinite(self.weight):
             raise ValueError("Operator loss term weight must be finite.")
-        if self.space not in ("execution", "physical"):
-            raise ValueError("Loss space must be 'execution' or 'physical'.")
+        parsed_space = parse(self.space, SheafAlignmentSpace, "space")
         if self.case_reduction not in ("scalar", "per_case"):
             raise ValueError("case_reduction must be 'scalar' or 'per_case'.")
+        object.__setattr__(self, "space", parsed_space)
 
     def __call__(
         self,
@@ -642,8 +654,8 @@ class SupervisedOperatorLoss(AbstractOperatorLossTerm):
             raise ValueError("Training loss terms must reduce to a scalar.")
         if self.epsilon <= 0.0:
             raise ValueError("epsilon must be positive.")
-        if self.space not in ("execution", "physical"):
-            raise ValueError("Loss space must be 'execution' or 'physical'.")
+        parsed_space = parse(self.space, SheafAlignmentSpace, "space")
+        object.__setattr__(self, "space", parsed_space)
 
     def __call__(
         self,
@@ -874,6 +886,437 @@ class ResidualOperatorRolloutLoss(AbstractOperatorLossTerm):
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _kernel_alignment_single_case(
+    case_section: Array,
+    sheaf_op: SheafLaplacianOperator,
+    kernel: AbstractPositiveDefiniteKernel,
+    epsilon: float,
+    /,
+) -> Array:
+    senders = sheaf_op.senders
+    receivers = sheaf_op.receivers
+    edge_valid = sheaf_op.edge_valid
+    real_dt = case_section.real.dtype
+    if senders.shape[0] == 0:
+        return jnp.asarray(0.0, dtype=real_dt)
+    masked_section = _apply_active_mask(case_section, sheaf_op._active_mask())
+    rel_uv = EdgeRelation(
+        senders,
+        receivers,
+        source_size=sheaf_op.num_nodes,
+        target_size=sheaf_op.num_nodes,
+        valid=edge_valid,
+    )
+    rel_vu = EdgeRelation(
+        receivers,
+        senders,
+        source_size=sheaf_op.num_nodes,
+        target_size=sheaf_op.num_nodes,
+        valid=edge_valid,
+    )
+    x_u = gather_routes(rel_uv, masked_section)
+    x_v = gather_routes(rel_vu, masked_section)
+    left = sheaf_op.transport.apply_source_restriction(
+        x_u, context=sheaf_op.transport_context
+    )
+    right = sheaf_op.transport.apply_target_restriction(
+        x_v, context=sheaf_op.transport_context
+    )
+    if jnp.issubdtype(left.dtype, jnp.complexfloating) or jnp.issubdtype(
+        right.dtype, jnp.complexfloating
+    ):
+        raise TypeError(
+            "SheafAlignmentLoss(mode='kernel') requires real-valued sections and transports."
+        )
+
+    def pair_discrepancy(u_vec: Array, v_vec: Array) -> Array:
+        k_uv = kernel.pairwise(u_vec, v_vec)
+        k_uu = kernel.pairwise(u_vec, u_vec)
+        k_vv = kernel.pairwise(v_vec, v_vec)
+        eps_arr = jnp.asarray(epsilon, dtype=k_uv.dtype)
+        eps_sq = eps_arr * eps_arr
+        prod = k_uu * k_vv
+        safe_prod = jnp.where(prod > eps_sq, prod, eps_sq)
+        denom = jnp.where(prod > eps_sq, jnp.sqrt(safe_prod), eps_arr)
+        one = jnp.asarray(1.0, dtype=k_uv.dtype)
+        return one - k_uv / denom
+
+    if left.ndim == 2:
+        per_edge = jax.vmap(pair_discrepancy)(left, right)
+    else:
+        left_ec = jnp.swapaxes(left, -2, -1)
+        right_ec = jnp.swapaxes(right, -2, -1)
+        per_edge = jnp.mean(
+            jax.vmap(jax.vmap(pair_discrepancy))(left_ec, right_ec), axis=-1
+        )
+    zero_w = jnp.asarray(0.0, dtype=per_edge.dtype)
+    weights = sheaf_op.edge_weights.astype(per_edge.dtype)
+    active_weights = (
+        weights if edge_valid is None else jnp.where(edge_valid, weights, zero_w)
+    )
+    total_weight = jnp.sum(active_weights)
+    eps_w = jnp.asarray(epsilon, dtype=per_edge.dtype)
+    return jnp.where(
+        total_weight > zero_w,
+        jnp.sum(active_weights * per_edge) / jnp.maximum(total_weight, eps_w),
+        zero_w,
+    )
+
+
+def _mask_sheaf_operator_for_coverage(
+    sheaf_op: SheafLaplacianOperator,
+    covered: Array | None,
+    /,
+) -> SheafLaplacianOperator:
+    if covered is None:
+        return sheaf_op
+    endpoints_covered = covered[sheaf_op.senders] & covered[sheaf_op.receivers]
+    new_edge_valid = (
+        endpoints_covered
+        if sheaf_op.edge_valid is None
+        else (sheaf_op.edge_valid & endpoints_covered)
+    )
+    new_node_mask = (
+        covered
+        if sheaf_op.graph.node_mask is None
+        else (sheaf_op.graph.node_mask.astype(jnp.bool_) & covered)
+    )
+    new_graph = sheaf_op.graph.replace(node_mask=new_node_mask, validate=False)
+    return eqx.tree_at(
+        lambda op: (op.edge_valid, op.graph),
+        sheaf_op,
+        (new_edge_valid, new_graph),
+        is_leaf=lambda leaf: leaf is None,
+    )
+
+
+def _slice_single_prediction(
+    prediction: OperatorPrediction,
+    sliced_batch: OperatorBatch,
+    index: tuple[int, ...],
+    /,
+) -> OperatorPrediction:
+    fields: dict[str, OperatorFieldBatch] = {}
+    queries: dict[str, FunctionSamples] = {}
+    for name, field in prediction.fields.items():
+        fields[name] = OperatorFieldBatch(
+            field.values[index],
+            query_name=field.query_name,
+            spec=field.spec,
+        )
+        queries[field.query_name] = sliced_batch.query(field.query_name)
+    for query_name in prediction.queries:
+        if query_name not in queries:
+            queries[query_name] = sliced_batch.query(query_name)
+    return OperatorPrediction(
+        fields,
+        queries,
+        case_axes=sliced_batch.case_axes,
+        case_shape=sliced_batch.case_shape,
+    )
+
+
+def _extract_prediction_sheaf_section(
+    model: Any,
+    prediction: OperatorPrediction,
+    batch: OperatorBatch,
+    /,
+) -> tuple[Array, Array | None]:
+    if model.flatten_fiber_readout:
+        raise ValueError(
+            "SheafAlignmentLoss(on_prediction=True) requires non-flattened fiber outputs."
+        )
+    if model.out_raw_fiber_dim != model.raw_fiber_dim:
+        raise ValueError(
+            "SheafAlignmentLoss(on_prediction=True) requires matching input and "
+            "output raw fiber dimensions unless fiber_codec decodes into the "
+            "input fiber space."
+        )
+    if len(prediction.fields) != 1:
+        raise ValueError(
+            "SheafAlignmentLoss(on_prediction=True) requires a single prediction field."
+        )
+    pred_field = prediction.field(next(iter(prediction.fields)))
+    query = batch.query(pred_field.query_name)
+    unpacked, raw_d, _ = model._unpack_section_values(
+        jnp.asarray(pred_field.values),
+        batch.case_shape,
+        query.sample_shape,
+        model.out_channels,
+        model.out_raw_fiber_dim,
+    )
+    query_mask = query.mask_array(case_shape=batch.case_shape)
+    masked = jnp.where(
+        query_mask[..., None, None], unpacked, jnp.zeros((), dtype=unpacked.dtype)
+    )
+    case_count = math.prod(batch.case_shape) if batch.case_shape else 1
+    if query.topology is not None:
+        scattered = jnp.asarray(
+            scatter_operator_graph_entities(query, masked, case_shape=batch.case_shape)
+        )
+        num_nodes = scattered.shape[0] // case_count
+        node_pred = scattered.reshape(
+            (*batch.case_shape, num_nodes, raw_d, model.out_channels)
+        )
+        covered_flat = jnp.asarray(
+            scatter_operator_graph_entities(
+                query,
+                query_mask,
+                case_shape=batch.case_shape,
+            ),
+            dtype=jnp.bool_,
+        )
+        covered: Array | None = covered_flat.reshape((case_count, num_nodes))
+    else:
+        node_pred = masked
+        covered = (
+            query_mask.reshape((case_count, node_pred.shape[-3]))
+            if query.mask is not None
+            else None
+        )
+    encoded, _ = model.fiber_codec.encode(node_pred)
+    return encoded, covered
+
+
+def _extract_sheaf_alignment_section(
+    model: Any,
+    prediction: OperatorPrediction,
+    batch: OperatorBatch,
+    *,
+    on_prediction: bool,
+    channel_index: int | None,
+) -> tuple[Array, Array | None]:
+    if not on_prediction:
+        raw_section, _ = model._source_node_sections(batch)
+        encoded, _ = model.fiber_codec.encode(raw_section)
+        covered: Array | None = None
+    else:
+        encoded, covered = _extract_prediction_sheaf_section(model, prediction, batch)
+
+    case_count = math.prod(batch.case_shape) if batch.case_shape else 1
+    section = encoded.reshape((case_count, *encoded.shape[-3:]))
+    if channel_index is not None:
+        if channel_index >= section.shape[-1]:
+            raise ValueError(
+                f"channel_index ({channel_index}) out of bounds for "
+                f"{section.shape[-1]} channels."
+            )
+        return section[..., channel_index], covered
+    return section, covered
+
+
+def _evaluate_sheaf_alignment_group(
+    model: Any,
+    prediction: OperatorPrediction,
+    batch: OperatorBatch,
+    *,
+    mode: SheafAlignmentMode,
+    kernel: AbstractPositiveDefiniteKernel | None,
+    channel_index: int | None,
+    on_prediction: bool,
+    layer_index: int,
+    epsilon: float,
+) -> Array:
+    sheaf_op = model.transport_operator(batch, layer_index=layer_index)
+    section, covered = _extract_sheaf_alignment_section(
+        model,
+        prediction,
+        batch,
+        on_prediction=on_prediction,
+        channel_index=channel_index,
+    )
+
+    def eval_case(case_sec: Array, case_cov: Array | None) -> Array:
+        op = _mask_sheaf_operator_for_coverage(sheaf_op, case_cov)
+        match mode:
+            case "dirichlet":
+                return op.energy(case_sec)
+            case "kernel":
+                if not isinstance(kernel, AbstractPositiveDefiniteKernel):
+                    raise TypeError(
+                        "SheafAlignmentLoss(mode='kernel') requires an AbstractPositiveDefiniteKernel."
+                    )
+                return _kernel_alignment_single_case(case_sec, op, kernel, epsilon)
+            case _:
+                assert_never(mode)
+
+    if covered is None:
+        return jax.vmap(lambda sec: eval_case(sec, None))(section)
+    return jax.vmap(eval_case)(section, covered)
+
+
+def _validate_sheaf_alignment_kernel(
+    mode: SheafAlignmentMode,
+    kernel: AbstractPositiveDefiniteKernel | None,
+    /,
+) -> None:
+    if mode == "kernel":
+        if not isinstance(kernel, AbstractPositiveDefiniteKernel):
+            raise TypeError(
+                "SheafAlignmentLoss(mode='kernel') requires an AbstractPositiveDefiniteKernel."
+            )
+    elif kernel is not None:
+        raise ValueError(
+            "kernel may only be specified when SheafAlignmentLoss mode='kernel'."
+        )
+
+
+def _kernel_static_metadata(value: Any, /) -> Any:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, (tuple, list)):
+        return [_kernel_static_metadata(item) for item in value]
+    if isinstance(value, Mapping):
+        return {
+            str(k): _kernel_static_metadata(v)
+            for k, v in sorted(value.items(), key=lambda pair: str(pair[0]))
+        }
+    if isinstance(value, StrictModule) or (
+        is_dataclass(value) and not isinstance(value, type)
+    ):
+        cls = type(value)
+        return {
+            "__type__": f"{cls.__module__}.{cls.__qualname__}",
+            "fields": {
+                name: _kernel_static_metadata(field_value)
+                for name, field_value in sorted(value.__dict__.items())
+            },
+        }
+    if isinstance(value, type):
+        return f"{value.__module__}.{value.__qualname__}"
+    return repr(value)
+
+
+def _kernel_fingerprint_payload(
+    kernel: AbstractPositiveDefiniteKernel | None,
+    /,
+) -> dict[str, Any] | None:
+    if kernel is None:
+        return None
+    _, static_tree = eqx.partition(kernel, eqx.is_array)
+    return {
+        "kernel_id": kernel.kernel_id,
+        "arrays": array_tree_fingerprint(kernel),
+        "static": _kernel_static_metadata(static_tree),
+    }
+
+
+@dataclass(frozen=True)
+class SheafAlignmentLoss(AbstractOperatorLossTerm):
+    """Sheaf Dirichlet or kernel transport-alignment objective for Hilbert bundles."""
+
+    name: str = "sheaf_alignment"
+    weight: float = 1.0
+    mode: SheafAlignmentMode = "dirichlet"
+    kernel: AbstractPositiveDefiniteKernel | None = None
+    channel_index: int | None = None
+    space: SheafAlignmentSpace = "execution"
+    on_prediction: bool = False
+    layer_index: int = 0
+    epsilon: float = 1e-12
+    accumulation_kind: ClassVar[OperatorAccumulationKind] = "case_mean"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name:
+            raise ValueError("Sheaf alignment loss name must be non-empty.")
+        parsed_weight = finite_real_scalar(self.weight, "weight")
+        if parsed_weight < 0.0:
+            raise ValueError("Sheaf alignment loss weight must be nonnegative.")
+        parsed_mode = parse(self.mode, SheafAlignmentMode, "mode")
+        _validate_sheaf_alignment_kernel(parsed_mode, self.kernel)
+        if self.channel_index is not None:
+            nonnegative_integer(self.channel_index, "channel_index")
+        parsed_space = parse(self.space, SheafAlignmentSpace, "space")
+        if not isinstance(self.on_prediction, bool):
+            raise TypeError("on_prediction must be a bool.")
+        parsed_layer = nonnegative_integer(self.layer_index, "layer_index")
+        parsed_epsilon = finite_real_scalar(self.epsilon, "epsilon")
+        if parsed_epsilon <= 0.0:
+            raise ValueError("epsilon must be finite and strictly positive.")
+        object.__setattr__(self, "mode", parsed_mode)
+        object.__setattr__(self, "space", parsed_space)
+        object.__setattr__(self, "weight", parsed_weight)
+        object.__setattr__(self, "layer_index", parsed_layer)
+        object.__setattr__(self, "epsilon", parsed_epsilon)
+
+    def __call__(
+        self,
+        model: Any,
+        prediction: OperatorPrediction,
+        batch: OperatorBatch,
+        targets: OperatorTargetBatch,
+        /,
+        *,
+        key: PRNGKey,
+        step: Array,
+        training: bool,
+        context: OperatorLossContext,
+    ) -> Array:
+        del prediction, batch, targets, key, step, training
+        from ..architectures.geometric._hilbert_bundle import (
+            _slice_single_case,
+            HilbertBundleOperator,
+        )
+
+        if not isinstance(model, HilbertBundleOperator):
+            raise TypeError("SheafAlignmentLoss requires a HilbertBundleOperator model.")
+        selected_prediction, selected_batch, _ = context.view(self.space)
+        source = model._source(selected_batch)
+        if model._has_per_case_geometry(source, selected_batch.case_shape):
+            per_case: list[Array] = []
+            for index in np.ndindex(selected_batch.case_shape):
+                sliced_batch = _slice_single_case(selected_batch, index)
+                sliced_pred = _slice_single_prediction(
+                    selected_prediction, sliced_batch, index
+                )
+                case_val = _evaluate_sheaf_alignment_group(
+                    model,
+                    sliced_pred,
+                    sliced_batch,
+                    mode=self.mode,
+                    kernel=self.kernel,
+                    channel_index=self.channel_index,
+                    on_prediction=self.on_prediction,
+                    layer_index=self.layer_index,
+                    epsilon=self.epsilon,
+                )
+                per_case.append(case_val[0])
+            case_values = jnp.stack(per_case, axis=0)
+        else:
+            case_values = _evaluate_sheaf_alignment_group(
+                model,
+                selected_prediction,
+                selected_batch,
+                mode=self.mode,
+                kernel=self.kernel,
+                channel_index=self.channel_index,
+                on_prediction=self.on_prediction,
+                layer_index=self.layer_index,
+                epsilon=self.epsilon,
+            )
+        value = _weighted_case_reduction(case_values, context, "mean")
+        return jnp.asarray(self.weight, dtype=value.dtype) * value
+
+    @property
+    def fingerprint(self) -> str:
+        return canonical_fingerprint(
+            {
+                "kind": "sheaf_alignment",
+                "name": self.name,
+                "weight": self.weight,
+                "mode": self.mode,
+                "kernel": _kernel_fingerprint_payload(self.kernel),
+                "channel_index": self.channel_index,
+                "space": self.space,
+                "on_prediction": self.on_prediction,
+                "layer_index": self.layer_index,
+                "epsilon": self.epsilon,
+            }
+        )
+
+
 def _weighted_case_reduction(
     values: Array,
     context: OperatorLossContext,
@@ -916,6 +1359,9 @@ __all__ = [
     "OperatorAccumulationKind",
     "OperatorLossTerm",
     "ResidualOperatorRolloutLoss",
+    "SheafAlignmentLoss",
+    "SheafAlignmentMode",
+    "SheafAlignmentSpace",
     "SupervisedOperatorLoss",
     "SupervisedOperatorRolloutLoss",
 ]

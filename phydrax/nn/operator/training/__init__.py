@@ -102,6 +102,8 @@ from ._losses import (
     OperatorLossContext,
     OperatorLossTerm,
     ResidualOperatorRolloutLoss,
+    SheafAlignmentLoss,
+    SheafAlignmentMode,
     SupervisedOperatorLoss,
     SupervisedOperatorRolloutLoss,
 )
@@ -269,6 +271,8 @@ __all__ = [
     "OperatorRolloutRoute",
     "TargetOperatorConsistencyLoss",
     "ResidualOperatorRolloutLoss",
+    "SheafAlignmentLoss",
+    "SheafAlignmentMode",
     "SupervisedOperatorRolloutLoss",
     "OperatorSplitPolicy",
     "OperatorEpochPlan",

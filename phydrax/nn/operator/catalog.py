@@ -152,6 +152,19 @@ def _capabilities_for(name: str, architecture: str, /) -> OperatorCapabilitySpec
             input_representations=_ALL_REPRESENTATIONS,
             output_representations=_ALL_REPRESENTATIONS,
         )
+    if architecture == "HilbertBundleOperator":
+        return OperatorCapabilitySpec(
+            source_geometries=("graph", "simplicial", "point_cloud", "manifold"),
+            query_geometries=("graph", "simplicial", "point_cloud", "manifold"),
+            spatial_dimensions=(),
+            source_query_relations=("coincident", "shared_topology"),
+            quadrature="optional",
+            masks="supported",
+            topology="optional",
+            resolution_transfer=True,
+            input_representations=_ALL_REPRESENTATIONS,
+            output_representations=_ALL_REPRESENTATIONS,
+        )
     if architecture == "SFNO":
         return OperatorCapabilitySpec(
             source_geometries=("sphere",),
@@ -963,6 +976,14 @@ _OPERATOR_ARCHITECTURE_STATUSES = {
         "Separate volume-forcing and boundary-kernel paths use physical quadrature; "
         "geometry-family and boundary-condition benchmarks remain pending.",
     ),
+    "HilbertBundleOperator": _status(
+        "HilbertBundleOperator",
+        "HilbertBundleOperator",
+        "research",
+        "Matrix-free sheaf and Hilbert-bundle spectral convolutions, orthogonal "
+        "and inductive edge transports, fiber codecs, and alignment losses have "
+        "focused checks; broad scientific benchmark qualification remains pending.",
+    ),
 }
 
 OPERATOR_ARCHITECTURE_STATUSES = MappingProxyType(_OPERATOR_ARCHITECTURE_STATUSES)
@@ -1138,7 +1159,8 @@ def operator_architecture_contract(
     status = operator_architecture_status(name)
     configured = _configured_values(status, configuration)
     capabilities = status.capabilities
-    configured_group = dict(configured).get("symmetry_group")
+    configured_map = dict(configured)
+    configured_group = configured_map.get("symmetry_group")
     if configured_group is not None and capabilities.symmetry_groups:
         group_name = str(configured_group)
         if group_name not in capabilities.symmetry_groups:
@@ -1146,6 +1168,26 @@ def operator_architecture_contract(
                 f"Configured symmetry group {group_name!r} is not supported by {status.architecture!r}."
             )
         capabilities = replace(capabilities, symmetry_groups=(group_name,))
+    if status.architecture == "HilbertBundleOperator":
+        configured_inductive = configured_map.get("inductive_transport")
+        if configured_inductive is not None:
+            if not isinstance(configured_inductive, bool):
+                raise TypeError("inductive_transport configuration must be a bool.")
+            capabilities = replace(
+                capabilities,
+                resolution_transfer=configured_inductive,
+            )
+        configured_pc = configured_map.get("point_cloud_graph")
+        if configured_pc is not None:
+            if not isinstance(configured_pc, bool):
+                raise TypeError("point_cloud_graph configuration must be a bool.")
+            if not configured_pc:
+                capabilities = replace(
+                    capabilities,
+                    topology="required",
+                    source_geometries=("graph", "simplicial", "manifold"),
+                    query_geometries=("graph", "simplicial", "manifold"),
+                )
     return ConfiguredOperatorContract(
         architecture=status.architecture,
         configuration=configured,

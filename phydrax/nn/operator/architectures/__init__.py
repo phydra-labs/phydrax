@@ -104,6 +104,18 @@ from .geometric._geometry_informed_flower import GeometryInformedFlower
 from .geometric._geometry_operator import GeometryOperatorDiagnostics
 from .geometric._gino import GINO
 from .geometric._green_kernel import GreenKernelOperator
+from .geometric._hilbert_bundle import (
+    AbstractFiberCodec,
+    BasisTransformFiberCodec,
+    BundleFilterKind,
+    BundleFilterSpec,
+    BundleInitKind,
+    FourierFiberCodec,
+    FunctionFrameFiberCodec,
+    HilbertBundleConvLayer,
+    HilbertBundleOperator,
+    IdentityFiberCodec,
+)
 from .geometric._lattice_equivariant_cno import LatticeEquivariantCNO
 from .geometric._local_operator import (
     LocalDifferentialOperator,
@@ -187,6 +199,7 @@ _PORTABLE_ARCHITECTURES = (
     ("GINO", GINO),
     ("GNOT", GNOT),
     ("GreenKernelOperator", GreenKernelOperator),
+    ("HilbertBundleOperator", HilbertBundleOperator),
     ("HOFNO", HOFNO),
     ("IFNO", IFNO),
     ("InContextOperator", InContextOperator),
@@ -300,6 +313,16 @@ __all__ = [
     "GINO",
     "GNOT",
     "GreenKernelOperator",
+    "AbstractFiberCodec",
+    "BasisTransformFiberCodec",
+    "BundleFilterKind",
+    "BundleFilterSpec",
+    "BundleInitKind",
+    "FourierFiberCodec",
+    "FunctionFrameFiberCodec",
+    "HilbertBundleConvLayer",
+    "HilbertBundleOperator",
+    "IdentityFiberCodec",
     "HOFNO",
     "InContextOperator",
     "InContextOperatorState",
