@@ -24,13 +24,15 @@ Wiener source: its coefficient, native noise shape, optional basis identity,
 mathematical structure (`additive`, `commutative`, or `general`), and coefficient
 representation.
 
-When every initial-state leaf is float32 or complex64, `DifferentialProblem`
-constructs float32 time bounds and validates save schedules in that clock
-precision. Other initial states retain the float64 clock. Bounds must remain
-finite and strictly ordered after conversion: intervals that collapse in the
-declared precision are refused. Array-valued `DifferentialSolution` histories
-retain float32 saved times rather than promoting them to float64. This does not
-change the clock contracts of DAE, jump, Lévy, memory, or rough solutions.
+`DifferentialProblem` takes its time-bound dtype from the supplied bounds, not
+from the initial state. Save schedules are validated in that dtype. The native
+solver uses the resolved `TemporalPrecisionPolicy` coefficient dtype for step
+times and saved times. This defaults to the real component dtype of the state
+and is independent of the precision used for adaptive error decisions. Bounds
+must remain finite and strictly ordered, and save times must remain strictly
+increasing, in both the supplied bound dtype and the solver's clock dtype.
+This does not change the clock contracts of DAE, jump,
+Lévy, memory, or rough solutions.
 
 For a fixed-step recurrence, explicitly pass
 `stepsize_controller=phx.solver.ConstantStepSize()`. An embedded method such as
@@ -392,6 +394,12 @@ solution = phx.solver.solve_differential(
     solver=phx.solver.DiffraxMethod(dfx.Tsit5()),
 )
 ```
+
+Stochastic interop uses the path from the supplied `WienerRealization`, including
+its Lévy areas and antithetic signs. Switching solver providers does not resample
+the forcing. Diffrax supports breakpoint clipping for adaptive controllers only:
+for fixed steps, supply a complete `StepTo` grid without `jump_ts`, or use a native
+solver when the vector field must restart at a jump.
 
 ::: phydrax.solver.DiffraxMethod
 
@@ -1006,6 +1014,10 @@ or SDE. For an SDE, pass one global `WienerRealization`; the result retains a
 After event localization, the stochastic segment is evaluated at the exact
 located endpoint so restarting at a jump does not replace the global Brownian
 path with a dense-interpolation approximation.
+Scheduled state guards in an SDE use that same shortened stochastic step during
+root localization and at reset. Guard detection requires a crossing bracketed
+by the trial step's endpoints; it does not search for excursions that return to
+the same side of the guard within one step.
 
 Hybrid jump integration currently rejects nontrivial `state_geometry`; jump
 updates and event restarts are not yet geometry-aware.

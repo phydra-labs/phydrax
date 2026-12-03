@@ -1055,6 +1055,133 @@ def test_sde_deterministic_guard_uses_exact_truncated_brownian_increment() -> No
         assert jnp.allclose(sol.states[:, -1, 0], expected_final, atol=1e-10)
 
 
+def test_sde_state_guard_localizes_on_the_truncated_wiener_path() -> None:
+    jumps = _counting_process(rate=0.0, process_id="sde-state-guard")
+    poisson = phx.stochastic.PoissonClockRealization(
+        jr.key(71),
+        1,
+        support=(0.0, 1.0),
+        max_events_per_channel=1,
+        sample_shape=(),
+        process_id=jumps.process_id,
+    )
+    wiener = phx.stochastic.WienerRealization(
+        jr.key(72), (1,), support=(0.0, 1.0), sample_shape=(), tolerance=1e-3
+    )
+    start = jnp.asarray([0.0], dtype=jnp.float64)
+    total = wiener.increments(start, jnp.asarray([1.0]))[0, 0]
+    level = 0.5 * total
+    midpoint = wiener.increments(start, jnp.asarray([0.5]))[0, 0]
+    assert jnp.abs(midpoint - level) > 1e-4
+
+    def drift(time: jax.Array, state: jax.Array, args: Any) -> jax.Array:
+        return jnp.zeros_like(state)
+
+    guard = phx.solver.HybridGuardPlan(
+        lambda time, state, args: state[0] - args,
+        terminal=True,
+        guard_id="wiener-state-threshold",
+    )
+    event = phx.solver.HybridEventPlan(
+        guard,
+        lambda time, state, args: 2.0 * state + 1.0,
+        drift,
+        drift,
+        plan_id="wiener-state-reset",
+    )
+    schedule = phx.solver.HybridSchedulePlan(
+        (phx.solver.ScheduledHybridGuard(guard, event=event),), maximum_events=1
+    )
+    diffusion = phx.solver.WienerTerm(
+        "noise",
+        lambda time, state, args: jnp.ones_like(state),
+        (1,),
+        structure="additive",
+        representation="diagonal",
+    )
+    differential = phx.solver.DifferentialProblem(
+        drift, start, t0=0.0, t1=1.0, args=level, wiener_terms=(diffusion,)
+    )
+    solution = phx.solver.solve_jump_differential(
+        phx.solver.JumpDifferentialProblem(differential, jumps),
+        poisson,
+        wiener_realization=wiener,
+        hybrid_schedule=schedule,
+        save_times=jnp.asarray([0.0, 1.0]),
+        solver=phx.solver.Euler(),
+        dt0=1.0,
+        max_steps=1,
+    )
+
+    det = solution.deterministic_events
+    assert det is not None
+    assert bool(solution.successful)
+    assert int(solution.temporal_status) == int(phx.solver.TemporalStatus.EVENT_OCCURRED)
+    assert int(det.event_count) == 1
+    assert not bool(jnp.any(solution.events.valid))
+    hit = det.event_times[0]
+    assert 0.0 < hit < 1.0
+    expected_before = wiener.increments(start, hit[None])[0, 0]
+    assert jnp.allclose(
+        det.event_states_before[0, 0], expected_before, atol=1e-10, rtol=0
+    )
+    assert jnp.allclose(expected_before, level, atol=1e-10, rtol=0)
+    expected_after = 2.0 * expected_before + 1.0
+    assert jnp.allclose(det.event_states_after[0, 0], expected_after, atol=1e-10, rtol=0)
+    assert jnp.allclose(solution.states[-1, 0], expected_after, atol=1e-10, rtol=0)
+    assert jnp.array_equal(solution.valid, jnp.asarray([True, False]))
+
+
+def test_hybrid_guard_restart_preserves_wrapped_step_targets() -> None:
+    jumps = _counting_process(rate=0.0, process_id="hybrid-wrapped-steps")
+    poisson = phx.stochastic.PoissonClockRealization(
+        jr.key(71),
+        1,
+        support=(0.0, 1.0),
+        max_events_per_channel=1,
+        sample_shape=(),
+        process_id=jumps.process_id,
+    )
+
+    def drift(time: jax.Array, state: jax.Array, args: Any) -> jax.Array:
+        return jnp.full_like(state, time)
+
+    guard = phx.solver.HybridGuardPlan(
+        lambda time, state, args: time - 0.25,
+        direction=1,
+        guard_id="restart-before-wrapped-target",
+    )
+    event = phx.solver.HybridEventPlan(
+        guard,
+        lambda time, state, args: state + 1.0,
+        drift,
+        drift,
+        plan_id="reset-before-wrapped-target",
+    )
+    schedule = phx.solver.HybridSchedulePlan(
+        (phx.solver.ScheduledHybridGuard(guard, event=event),), maximum_events=1
+    )
+    differential = phx.solver.DifferentialProblem(
+        drift, jnp.asarray([0.0]), t0=0.0, t1=1.0
+    )
+    controller = phx.solver.ClipStepSizeController(
+        phx.solver.StepTo([0.0, 0.6, 1.0]), step_ts=[0.4]
+    )
+    solution = phx.solver.solve_jump_differential(
+        phx.solver.JumpDifferentialProblem(differential, jumps),
+        poisson,
+        hybrid_schedule=schedule,
+        save_times=jnp.asarray([0.0, 0.4, 1.0]),
+        solver=phx.solver.Euler(),
+        stepsize_controller=controller,
+        max_steps=4,
+    )
+    assert bool(solution.completed)
+    # Forward Euler on the committed grid [0, .25, .4, .6, 1], with a +1 reset.
+    expected = jnp.asarray([0.0, 1.0375, 1.3575])
+    assert jnp.allclose(solution.states[:, 0], expected, atol=1e-12, rtol=0)
+
+
 def test_exact_jump_solvers_succeed_when_event_count_equals_max_events() -> None:
     process = _counting_process(rate=2.0, process_id="exact-cap-boundary")
     realization = phx.stochastic.PoissonClockRealization(

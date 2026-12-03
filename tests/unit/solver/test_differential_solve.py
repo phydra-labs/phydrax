@@ -34,6 +34,7 @@ from phydrax.solver import (
     DifferentialEventCondition,
     DifferentialIterationMetrics,
     DifferentialProblem,
+    DifferentialSolution,
     Dopri5,
     Dopri8,
     Euler,
@@ -43,6 +44,7 @@ from phydrax.solver import (
     FrozenScheduleReplayAdjoint,
     GeometricEuler,
     Heun,
+    HybridEventPlan,
     HybridGuardPlan,
     ImplicitAdjoint,
     ImplicitEuler,
@@ -926,6 +928,13 @@ def test_bouncing_ball_nonterminal_multi_reset_tape_and_dense_limits() -> None:
         atol=1e-6,
     )
 
+    assert not bool(jnp.any(tape.saltation_valid[:3]))
+    assert not bool(jnp.any(tape.log_jacobian_valid[:3]))
+    assert bool(jnp.all(jnp.isnan(tape.transversality[:3])))
+    assert bool(jnp.all(jnp.isnan(tape.determinant_signs[:3])))
+    assert bool(jnp.all(jnp.isfinite(tape.guard_residuals[:3])))
+    assert np.isnan(tape.total_log_abs_determinant)
+
     # Exact dense left and right limits across the first bounce knot!
     t1_recorded = tape.event_times[0]
     y_left = sol.evaluate(t1_recorded, left=True)
@@ -934,6 +943,262 @@ def test_bouncing_ball_nonterminal_multi_reset_tape_and_dense_limits() -> None:
     np.testing.assert_allclose(
         np.asarray(y_right), np.asarray([0.0, -restitution * v1_in]), atol=1e-6
     )
+
+
+def test_nonterminal_event_preserves_step_to_grid() -> None:
+    # Euler on y'=t exposes any extra unrequested restart step in the endpoint.
+    problem = DifferentialProblem(
+        lambda t, y, _a: jnp.full_like(y, t), jnp.asarray([0.0]), t0=0.0, t1=1.0
+    )
+    solution = solve_differential(
+        problem,
+        save_times=jnp.asarray([1.0]),
+        solver=Euler(),
+        stepsize_controller=StepTo(jnp.asarray([0.0, 0.5, 0.625, 1.0])),
+        event=DifferentialEventCondition(lambda t, _y, _a: t - 0.25, terminal=False),
+        adjoint=ForwardModeAdjoint(),
+        max_steps=8,
+    )
+    assert bool(solution.successful)
+    expected = 0.25 * 0.25 + 0.5 * 0.125 + 0.625 * 0.375
+    np.testing.assert_allclose(solution.terminal_state, [expected], atol=1e-12)
+
+
+@pytest.mark.parametrize("initially_true", [False, True], ids=["root", "initial"])
+def test_packed_tree_state_can_terminate_on_event(initially_true: bool) -> None:
+    problem = DifferentialProblem(
+        lambda _t, y, _a: {"z": jnp.ones_like(y["z"])},
+        {"z": jnp.asarray([0.0j])},
+        t0=0.0,
+        t1=1.0,
+    )
+    condition = DifferentialEventCondition(
+        (lambda _t, y, _a: y["z"][0].real == 0.0)
+        if initially_true
+        else (lambda _t, y, _a: y["z"][0].real - 0.5)
+    )
+    solution = solve_differential(
+        problem,
+        save_times=jnp.asarray([0.0, 1.0]),
+        solver=Euler(),
+        dt0=1.0,
+        event=condition,
+        complex_state_policy=ComplexStatePolicy("real_coordinates"),
+        adjoint=ForwardModeAdjoint(),
+        max_steps=1,
+    )
+    assert bool(solution.event_terminated)
+    expected = 0.0 if initially_true else 0.5
+    np.testing.assert_allclose(solution.terminal_time, expected, atol=1e-12)
+    np.testing.assert_allclose(
+        solution.terminal_state["z"], [expected + 0.0j], atol=1e-12
+    )
+
+
+def test_event_tape_uses_clock_precision_for_dense_queries() -> None:
+    problem = DifferentialProblem(
+        lambda _t, y, _a: jnp.zeros_like(y),
+        jnp.asarray([0.0], dtype=jnp.float32),
+        t0=0.0,
+        t1=1.0,
+    )
+    solution = solve_differential(
+        problem,
+        save_times=jnp.asarray([0.0, 1.0]),
+        solver=Euler(),
+        dt0=1.0,
+        event=DifferentialEventCondition(lambda t, _y, _a: t - 0.3),
+        precision=TemporalPrecisionPolicy(
+            coefficient_dtype="float64", decision_dtype="float64"
+        ),
+        adjoint=ForwardModeAdjoint(),
+        max_steps=1,
+        dense=True,
+    )
+    assert bool(solution.event_terminated)
+    event_time = solution.stats["event_tape"].event_times[0]
+    assert event_time == solution.terminal_time
+    np.testing.assert_array_equal(solution.evaluate(event_time), [0.0])
+
+
+@pytest.mark.parametrize(
+    "adjoint",
+    [ForwardModeAdjoint(), FrozenScheduleReplayAdjoint(), OnlineBinomialAdjoint()],
+    ids=["forward", "replay", "online"],
+)
+def test_initial_terminal_boolean_arbitrates_and_resets(
+    adjoint: ForwardModeAdjoint | FrozenScheduleReplayAdjoint | OnlineBinomialAdjoint,
+) -> None:
+    condition = DifferentialEventCondition(
+        lambda t, _y, _a: t == 0.0,
+        priority=2,
+        reset=lambda _t, y, _a: 3.0 * y,
+    )
+    event = DifferentialEvent(
+        {
+            "ignored": DifferentialEventCondition(
+                lambda t, _y, _a: t == 0.0, priority=100, terminal=False
+            ),
+            "lower": DifferentialEventCondition(lambda t, _y, _a: t == 0.0),
+            "winner": condition,
+            "z_tie": DifferentialEventCondition(
+                lambda t, _y, _a: t == 0.0, priority=2, reset=lambda _t, y, _a: -y
+            ),
+        }
+    )
+
+    def solve(initial: Array) -> DifferentialSolution:
+        problem = DifferentialProblem(
+            lambda _t, y, _a: jnp.ones_like(y), initial, t0=0.0, t1=1.0
+        )
+        return solve_differential(
+            problem,
+            save_times=jnp.asarray([0.0, 0.5, 1.0]),
+            solver=Euler(),
+            dt0=0.5,
+            event=event,
+            adjoint=adjoint,
+            max_steps=2,
+        )
+
+    def observed(initial: Array) -> tuple[Array, Array]:
+        solution = solve(initial)
+        return solution.states[0], solution.terminal_state
+
+    initial = jnp.asarray([2.0])
+    solution = solve(initial)
+    assert bool(solution.event_terminated)
+    assert solution.terminal_time == 0.0
+    assert int(solution.stats["num_steps"]) == 0
+    assert bool(solution.event_mask["winner"])
+    assert not bool(solution.event_mask["z_tie"])
+    np.testing.assert_array_equal(solution.valid, [True, False, False])
+    np.testing.assert_array_equal(solution.states[0], [2.0])
+    np.testing.assert_array_equal(solution.terminal_state, [6.0])
+    if isinstance(adjoint, OnlineBinomialAdjoint):
+        grad = jax.grad(lambda y: jnp.sum(observed(y)[1]))(initial)
+        np.testing.assert_array_equal(grad, [3.0])
+    else:
+        _, (history_tangent, terminal_tangent) = jax.jvp(
+            observed, (initial,), (jnp.ones_like(initial),)
+        )
+        np.testing.assert_array_equal(history_tangent, [1.0])
+        np.testing.assert_array_equal(terminal_tangent, [3.0])
+
+
+def test_initial_steady_state_has_no_steps_or_later_saves() -> None:
+    problem = DifferentialProblem(
+        lambda _t, y, _a: 2.0 - y, jnp.asarray([2.0]), t0=0.0, t1=1.0
+    )
+    solution = solve_differential(
+        problem,
+        save_times=jnp.asarray([0.0, 0.5, 1.0]),
+        solver=Euler(),
+        dt0=0.5,
+        event=SteadyStateCondition(),
+        adjoint=ImplicitAdjoint(),
+        max_steps=2,
+        dense=True,
+    )
+    assert bool(solution.event_terminated)
+    assert solution.terminal_time == 0.0
+    assert int(solution.stats["num_steps"]) == 0
+    np.testing.assert_array_equal(solution.valid, [True, False, False])
+    np.testing.assert_array_equal(solution.evaluate(0.0), [2.0])
+    tape = solution.stats["event_tape"]
+    assert int(tape.event_count) == 1
+    assert tape.event_times[0] == 0.0
+    assert not bool(tape.saltation_valid[0])
+    assert not bool(tape.log_jacobian_valid[0])
+    assert np.isnan(tape.guard_residuals[0])
+    assert np.isnan(tape.determinant_signs[0])
+
+
+def test_ensemble_initial_terminal_boolean_is_pathwise() -> None:
+    problem = DifferentialProblem(
+        lambda _t, y, _a: jnp.ones_like(y),
+        jnp.asarray([0.0]),
+        t0=0.0,
+        t1=1.0,
+        interpretation="ito",
+        wiener_terms=(
+            WienerTerm(
+                "noise",
+                lambda _t, y, _a: jnp.zeros((1, 1), dtype=y.dtype),
+                (1,),
+                structure="additive",
+            ),
+        ),
+    )
+    realization = phx.stochastic.WienerRealization.antithetic(
+        jr.key(11), (1,), support=(0.0, 1.0), num_pairs=1, tolerance=1e-2
+    )
+    solution = solve_differential_ensemble(
+        problem,
+        save_times=jnp.asarray([0.0, 1.0]),
+        realization=realization,
+        initial_states=jnp.asarray([[1.0], [-1.0]]),
+        solver=Euler(),
+        dt0=0.5,
+        event=DifferentialEventCondition(lambda t, y, _a: (t == 0.0) & (y[0] > 0.0)),
+        adjoint=ForwardModeAdjoint(),
+        max_steps=2,
+    )
+    np.testing.assert_array_equal(solution.event_terminated, [True, False])
+    np.testing.assert_array_equal(solution.terminal_time, [0.0, 1.0])
+    np.testing.assert_array_equal(solution.stats["num_steps"], [0, 2])
+    np.testing.assert_array_equal(solution.valid, [[True, False], [True, True]])
+    tape = solution.stats["event_tape"]
+    np.testing.assert_array_equal(tape.event_count, [1, 0])
+    np.testing.assert_array_equal(tape.saltation_valid[:, 0], [False, False])
+
+
+@pytest.mark.parametrize("competing", [False, True], ids=["isolated", "simultaneous"])
+def test_event_tape_qualifies_physical_saltation_at_recorded_root(
+    competing: bool,
+) -> None:
+    def field(_t: Array, y: Array, _args: Any) -> Array:
+        return jnp.ones_like(y)
+
+    plan = HybridGuardPlan(
+        lambda t, _y, _a: 2.5 * (t - 0.25),
+        direction=1,
+        terminal=True,
+        guard_id="cross-clock",
+    )
+    physical = HybridEventPlan(
+        plan,
+        lambda _t, y, _a: -2.0 * y,
+        field,
+        field,
+        competing_guards=(lambda t, _y, _a: t - 0.25,) if competing else (),
+        dense_diagnostics=True,
+        plan_id="reverse-state-at-clock",
+    )
+    problem = DifferentialProblem(field, jnp.asarray([1.0]), t0=0.0, t1=1.0)
+    solution = solve_differential(
+        problem,
+        save_times=jnp.asarray([1.0]),
+        solver=Euler(),
+        dt0=0.5,
+        event=DifferentialEventCondition.from_guard_plan(plan, hybrid_plan=physical),
+        adjoint=ForwardModeAdjoint(),
+        max_steps=2,
+    )
+    assert bool(solution.event_terminated)
+    np.testing.assert_allclose(solution.terminal_state, [-2.5], atol=1e-12)
+    tape = solution.stats["event_tape"]
+    assert tape.event_times[0] == solution.terminal_time
+    np.testing.assert_allclose(tape.guard_residuals[0], 0.0, atol=1e-12)
+    np.testing.assert_allclose(tape.transversality[0], 2.5, atol=1e-12)
+    assert bool(tape.saltation_valid[0]) == (not competing)
+    assert bool(tape.log_jacobian_valid[0]) == (not competing)
+    if competing:
+        assert np.isnan(tape.determinant_signs[0])
+        assert np.isnan(tape.log_abs_determinants[0])
+    else:
+        assert tape.determinant_signs[0] == -1.0
+        np.testing.assert_allclose(tape.log_abs_determinants[0], np.log(2.0), atol=1e-12)
 
 
 def test_steady_state_condition_stops_early() -> None:
@@ -1079,6 +1344,46 @@ def test_forward_mode_adjoint_unbounded_jvp() -> None:
     assert np.isclose(float(tangent), -2.0 * np.exp(-1.0), rtol=1e-6)
 
 
+def test_backsolve_retains_failure_status_and_iteration_evidence() -> None:
+    problem = DifferentialProblem(
+        lambda _t, y, _a: jnp.full_like(y, jnp.nan), jnp.asarray([1.0]), t0=0.0, t1=1.0
+    )
+    solution = solve_differential(
+        problem,
+        save_times=jnp.asarray([1.0]),
+        solver=Euler(),
+        dt0=0.25,
+        max_steps=4,
+        adjoint=BacksolveAdjoint(),
+        iteration=IterationPlan(
+            granularity="attempt", observers=(IterationCountObserver(),)
+        ),
+    )
+    assert int(solution.backend_result) == int(TemporalStatus.NONFINITE_STATE)
+    assert int(solution.stats["num_rejected_steps"]) == 1
+    assert solution.iteration_evidence is not None
+    assert int(solution.iteration_evidence.observer_outputs[0].attempted) == 1
+
+
+def test_backsolve_reverse_budget_cannot_return_partial_gradient() -> None:
+    def loss(initial: Array) -> Array:
+        problem = DifferentialProblem(lambda _t, y, _a: -y, initial, t0=0.0, t1=1.0)
+        solution = solve_differential(
+            problem,
+            save_times=jnp.asarray([1.0]),
+            solver=Euler(),
+            dt0=0.25,
+            max_steps=4,
+            adjoint=BacksolveAdjoint(max_steps=1),
+        )
+        return jnp.sum(solution.terminal_state)
+
+    initial = jnp.asarray([1.0])
+    assert float(loss(initial)) == 0.75**4
+    with pytest.raises(Exception, match="reverse integration did not reach"):
+        jax.grad(loss)(initial).block_until_ready()
+
+
 def test_backsolve_adjoint_multi_subsaveat_gradient() -> None:
     def loss(y0: Array, rate: Array) -> Array:
         prob = DifferentialProblem(
@@ -1204,6 +1509,60 @@ def test_live_iteration_plan_step_attempt_and_device_stop() -> None:
     att_counts = sol_att.iteration_evidence.observer_outputs[0]
     assert int(att_counts.attempted) == int(sol_att.stats["num_steps"])
     assert int(att_counts.committed) == int(sol_att.stats["num_accepted_steps"])
+
+
+def test_frozen_replay_transforms_preserve_output_stop_saves_and_observer() -> None:
+    plan = IterationPlan(
+        granularity="output",
+        observers=(IterationTraceObserver(2),),
+        stop_rule=CallableIterationStopRule(
+            lambda _initial: jnp.int32(0),
+            lambda count, record: (count + jnp.int32(1), record.coordinates.committed),
+            "stop-at-first-output",
+        ),
+    )
+
+    def observed_saves(rate: Array) -> tuple[Array, Array, Array]:
+        problem = DifferentialProblem(
+            lambda _t, _y, r: r**2,
+            jnp.asarray(0.5, dtype=jnp.float64),
+            t0=0.0,
+            t1=2.0,
+            args=rate,
+        )
+        solution = solve_differential(
+            problem,
+            save_times=jnp.asarray([0.25, 0.5], dtype=jnp.float64),
+            solver=Euler(),
+            dt0=1.0,
+            adjoint=FrozenScheduleReplayAdjoint(replay_mode="full"),
+            max_steps=2,
+            iteration=plan,
+        )
+        assert solution.iteration_evidence is not None
+        trace = solution.iteration_evidence.observer_outputs[0]
+        return solution.times, solution.states, trace.records.metrics.time
+
+    def loss(rate: Array) -> tuple[Array, tuple[Array, Array, Array]]:
+        observed = observed_saves(rate)
+        return observed[1][0] ** 2, observed
+
+    rate = jnp.asarray(2.0, dtype=jnp.float64)
+    direction = jnp.ones_like(rate)
+    recorded = observed_saves(rate)
+    np.testing.assert_array_equal(recorded[0], [0.25, np.nan])
+    np.testing.assert_array_equal(recorded[1], [1.5, np.nan])
+    assert recorded[2][0] == 0.25
+
+    forward, tangent = jax.jvp(observed_saves, (rate,), (direction,))
+    (_, reverse), gradient = jax.value_and_grad(loss, has_aux=True)(rate)
+    np.testing.assert_array_equal(forward, recorded)
+    np.testing.assert_array_equal(reverse, recorded)
+    assert tangent[1][0] == 1.0
+    assert gradient == 3.0
+
+    _, curvature = jax.jvp(jax.grad(loss, has_aux=True), (rate,), (direction,))
+    assert curvature[0] == 3.5
 
 
 def test_temporal_method_capability_and_differentiation_helpers() -> None:
@@ -1459,6 +1818,62 @@ def test_zero_segment_dense_interpolation_on_immediate_stop() -> None:
         np.asarray(sol.interpolation.derivative(jnp.asarray(1.5))),
         np.zeros_like(np.asarray(y0)),
     )
+
+
+@pytest.mark.parametrize(
+    ("t1", "save_times", "message"),
+    [
+        (1.0 + 2.0**-26, (1.0,), "bounds must remain finite and distinct"),
+        (2.0, (1.0, 1.0 + 2.0**-26), "save_times must remain strictly increasing"),
+    ],
+    ids=["collapsed-interval", "collapsed-saves"],
+)
+def test_coefficient_precision_rejects_collapsed_clock_values(
+    t1: float, save_times: tuple[float, ...], message: str
+) -> None:
+    problem = DifferentialProblem(
+        lambda _t, y, _a: jnp.ones_like(y),
+        jnp.asarray([0.0], dtype=jnp.float32),
+        t0=jnp.float64(1.0),
+        t1=jnp.float64(t1),
+    )
+    with pytest.raises(eqx.EquinoxRuntimeError, match=message):
+        solve_differential(
+            problem,
+            save_times=jnp.asarray(save_times, dtype=jnp.float64),
+            solver=Euler(),
+            dt0=0.25,
+            max_steps=4,
+        )
+
+
+def test_packed_control_preserves_one_sided_derivative_at_knots() -> None:
+    path = phx.solver.PiecewiseLinearDrivingPath(
+        jnp.asarray([0.0, 0.5, 1.0]),
+        jnp.asarray([[0.0], [0.5], [1.5]]),
+        time_mask=jnp.ones((3,), dtype=jnp.bool_),
+        value_mask=jnp.ones((3, 1), dtype=jnp.bool_),
+        path_id="packed-control-with-knot",
+    )
+    problem = phx.solver.RoughDifferentialProblem(
+        lambda _t, y, _a: jnp.ones(y.shape + (1,), dtype=y.dtype),
+        jnp.asarray([0.0j]),
+        driver_dimension=1,
+    )
+    solution = phx.solver.solve_controlled_differential(
+        problem,
+        path,
+        save_times=jnp.asarray([0.5, 1.0]),
+        solver=Heun(),
+        dt0=1.0,
+        rtol=0.5,
+        atol=0.5,
+        adjoint=ForwardModeAdjoint(),
+        complex_state_policy=ComplexStatePolicy("real_coordinates"),
+        max_steps=4,
+    )
+    assert bool(solution.successful)
+    np.testing.assert_allclose(solution.states[:, 0], [0.5, 1.5], atol=1e-12)
 
 
 def test_many_saves_grad_hvp_checkpoint_dtype_and_compiler_admission() -> None:

@@ -443,13 +443,16 @@ def _step_transition(
     cond_dyn: Any,
     step_dyn: Any,
     /,
-) -> tuple[Any, Any]:
+) -> tuple[Any, Any, Array]:
     state = eqx.combine(state_dyn, state_static)
     buffers = eqx.combine(buffers_dyn, buffers_static)
     cond_fn = eqx.combine(cond_dyn, cond_static)
     step_fn = eqx.combine(step_dyn, step_static)
     active = _validate_pred(
-        cond_fn(jax.lax.stop_gradient(state), jax.lax.stop_gradient(buffers))
+        cond_fn(
+            eqx.combine(jax.lax.stop_gradient(state_dyn), state_static),
+            eqx.combine(jax.lax.stop_gradient(buffers_dyn), buffers_static),
+        )
     )
     cand_state, cand_buffers = step_fn(state, buffers, active)
     cand_state_dyn, _ = eqx.partition(cand_state, eqx.is_array)
@@ -460,7 +463,7 @@ def _step_transition(
         if guard_buffers
         else cand_buffers_dyn
     )
-    return next_state_dyn, next_buffers_dyn
+    return next_state_dyn, next_buffers_dyn, active
 
 
 _SUBJAXPR_PRIMITIVES = frozenset(
@@ -1235,7 +1238,7 @@ def _checkpointed_loop_fwd(
         cast_dyn, _ = _cast_checkpoint_state(cur_s, state_static, checkpoint_cast)
         return cast_dyn
 
-    def _step_fn(s_d: Any, b_d: Any, c_d: Any, p_d: Any) -> tuple[Any, Any]:
+    def _step_fn(s_d: Any, b_d: Any, c_d: Any, p_d: Any) -> tuple[Any, Any, Array]:
         return _step_transition(
             cond_static,
             step_static,
@@ -1256,7 +1259,8 @@ def _checkpointed_loop_fwd(
         )
 
     def _step_once(cur_s: Any, cur_b: Any) -> tuple[Any, Any]:
-        return _step_fn(cur_s, cur_b, cond_dyn, step_dyn)
+        next_s, next_b, _ = _step_fn(cur_s, cur_b, cond_dyn, step_dyn)
+        return next_s, next_b
 
     if max_steps is not None and checkpoints == max_steps:
         final_s, final_b, ckpts, res_steps, num_steps = _run_online_forward_fast(
@@ -1318,7 +1322,7 @@ def _materialize_active_cotangents(
 
 def _treeverse_u_turn(
     carry: tuple[Any, ...],
-    step_fn: Callable[[Any, Any, Any, Any], tuple[Any, Any]],
+    step_fn: Callable[[Any, Any, Any, Any], tuple[Any, Any, Array]],
     restore_ckpt: Callable[[Any], Any],
     final_buffers_dyn: Any,
     cond_dyn: Any,
@@ -1340,19 +1344,26 @@ def _treeverse_u_turn(
 
     def _vjp_target(
         diff_args: tuple[tuple[Array, ...], tuple[Array, ...], tuple[Array, ...]],
-    ) -> tuple[tuple[Array, ...], tuple[Array, ...]]:
+    ) -> tuple[tuple[tuple[Array, ...], tuple[Array, ...]], Array]:
         d_s, d_b, d_p = diff_args
         s_val = _merge_flat(d_s, s_fix, state_def, state_ct_active)
         b_val = _merge_flat(d_b, b_fix, buffers_def, buffers_ct_active)
         p_val = _merge_flat(d_p, p_fix, step_def, step_ct_active)
-        next_s, next_b = step_fn(s_val, b_val, cond_dyn, p_val)
+        next_s, next_b, active = step_fn(s_val, b_val, cond_dyn, p_val)
         next_s_act, _, _ = _split_flat(next_s, state_ct_active)
         next_b_act, _, _ = _split_flat(next_b, buffers_ct_active)
-        return next_s_act, next_b_act
+        return (next_s_act, next_b_act), active
 
-    _, vjp_fun = jax.vjp(_vjp_target, (s_act, b_act, p_act))
+    _, vjp_fun, active = jax.vjp(_vjp_target, (s_act, b_act, p_act), has_aux=True)
     ((new_grad_s, new_grad_b, d_p),) = vjp_fun((grad_s, grad_b))
-    new_grad_p = tuple(acc + delta for acc, delta in zip(grad_p, d_p, strict=True))
+    # A stopped lane is the identity. Mask after the pullback, since a zero
+    # cotangent can still produce NaNs at a singular derivative in the step.
+    new_grad_s = _tree_where(active, new_grad_s, grad_s)
+    new_grad_b = _tree_where(active, new_grad_b, grad_b)
+    new_grad_p = tuple(
+        jnp.where(active, acc + delta, acc)
+        for acc, delta in zip(grad_p, d_p, strict=True)
+    )
 
     int_max = jnp.asarray(_INT32_MAX, dtype=jnp.int32)
     zero = jnp.asarray(0, dtype=jnp.int32)
@@ -1389,7 +1400,7 @@ def _treeverse_u_turn(
 
 def _treeverse_recompute_fwd(
     carry: tuple[Any, ...],
-    step_fn: Callable[[Any, Any, Any, Any], tuple[Any, Any]],
+    step_fn: Callable[[Any, Any, Any, Any], tuple[Any, Any, Array]],
     cast_ckpt: Callable[[Any], Any],
     final_buffers_dyn: Any,
     cond_dyn: Any,
@@ -1410,7 +1421,7 @@ def _treeverse_recompute_fwd(
         next_save,
     ) = carry
     one = jnp.asarray(1, dtype=jnp.int32)
-    next_val_dyn, _ = step_fn(val_dyn, final_buffers_dyn, cond_dyn, step_dyn)
+    next_val_dyn, _, _ = step_fn(val_dyn, final_buffers_dyn, cond_dyn, step_dyn)
     next_step_val = step_val + one
     if checkpoints > 1:
         last_slot = jnp.asarray(checkpoints - 1, dtype=jnp.int32)
@@ -1455,7 +1466,7 @@ def _treeverse_recompute_fwd(
 
 
 def _run_treeverse_backward(
-    step_fn: Callable[[Any, Any, Any, Any], tuple[Any, Any]],
+    step_fn: Callable[[Any, Any, Any, Any], tuple[Any, Any, Array]],
     cast_ckpt: Callable[[Any], Any],
     restore_ckpt: Callable[[Any], Any],
     checkpoints_buf: Any,
@@ -1591,7 +1602,7 @@ def _checkpointed_loop_bwd(
     ):
         return (None, None, None, None)
 
-    def _step_fn(s_d: Any, b_d: Any, c_d: Any, p_d: Any) -> tuple[Any, Any]:
+    def _step_fn(s_d: Any, b_d: Any, c_d: Any, p_d: Any) -> tuple[Any, Any, Array]:
         return _step_transition(
             cond_static,
             step_static,
@@ -1802,7 +1813,10 @@ def online_checkpointed_buffered_loop(
 
     Only ``init_state`` is stored in checkpoint slots; ``init_buffers`` evolves
     in place via ``step_fun(state, buffers, active)`` using ``write_once`` with
-    the per-lane ``active`` predicate, avoiding full-buffer copies.
+    the per-lane ``active`` predicate, avoiding full-buffer copies. A step may
+    use values from previously written slots or from slots that are never
+    overwritten, because reverse replay reads from the final buffers. Put
+    read-before-write or repeatedly updated arrays in ``init_state`` instead.
     """
     if not callable(cond_fun):
         raise TypeError("cond_fun must be callable.")
@@ -1839,6 +1853,9 @@ def online_checkpointed_while_loop(
 
     When ``buffers`` is provided, leaves selected by ``buffers(val)`` are
     excluded from checkpoint slot storage and treated as write-once buffers.
+    Both the condition and body may use values from previously written slots
+    or from slots that are never overwritten; reverse replay reads from the
+    final buffers.
     """
     if not callable(cond_fun):
         raise TypeError("cond_fun must be callable.")

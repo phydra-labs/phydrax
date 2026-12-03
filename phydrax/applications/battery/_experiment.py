@@ -23,6 +23,7 @@ from ..._trainable import NonTrainableState
 from ...dynamics import HeldInputPolicy, TimeGrid
 from ...nonlinear import NonlinearTermination, TOMS748
 from ...qualification import CapabilityProfile, SupportTuple
+from ...series import SampledSeriesReconstruction
 from ...solver import (
     AbstractAdaptiveDifferentialStepController,
     AbstractAdaptiveTemporalSolver,
@@ -227,7 +228,12 @@ def _validate_ode_controller(
         raise ValueError(
             "Battery ODE execution supports adaptive controllers or explicit StepTo."
         )
-    if controller.is_adaptive and not isinstance(solver, AbstractAdaptiveTemporalSolver):
+    adaptive_solver = (
+        solver.capabilities.adaptive
+        if isinstance(solver, DiffraxMethod)
+        else isinstance(solver, AbstractAdaptiveTemporalSolver)
+    )
+    if controller.is_adaptive and not adaptive_solver:
         raise ValueError(
             f"{type(solver).__name__} does not provide an embedded error estimate "
             "required by an adaptive step-size controller."
@@ -581,7 +587,9 @@ def _held_policy_value(policy: HeldInputPolicy, time_s: ArrayLike, /) -> Array:
             values.shape[0] - 1,
         )
         selected = values[index]
-    out_of_bounds = (~jnp.isfinite(time)) | (time < times[0]) | (time > times[-1])
+    out_of_bounds = ~jnp.isfinite(time)
+    if policy.reconstruction.bounds != "clip":
+        out_of_bounds = out_of_bounds | (time < times[0]) | (time > times[-1])
     return jnp.where(
         out_of_bounds,
         jnp.asarray(jnp.nan, dtype=values.dtype),
@@ -593,6 +601,20 @@ def _stop_gradient_policy(policy: HeldInputPolicy, /) -> HeldInputPolicy:
     return jax.tree.map(
         lambda leaf: jax.lax.stop_gradient(leaf) if eqx.is_inexact_array(leaf) else leaf,
         policy,
+    )
+
+
+def _clip_segment_current(policy: HeldInputPolicy, /) -> HeldInputPolicy:
+    # Extrapolating ESDIRK stages use the segment's constant input at their actual time.
+    return eqx.tree_at(
+        lambda value: value.reconstruction,
+        policy,
+        SampledSeriesReconstruction(
+            policy.reconstruction.series,
+            interpolation="interval_hold",
+            bounds="clip",
+            node_side="right",
+        ),
     )
 
 
@@ -642,7 +664,7 @@ def _protocol_policy_templates(
             ),
         )
     )
-    return forcing_template, left_template, segment_template
+    return forcing_template, left_template, _clip_segment_current(segment_template)
 
 
 def _bind_policy_values(policy: HeldInputPolicy, values: Array, /) -> HeldInputPolicy:
@@ -2578,18 +2600,15 @@ def _solve_ode_extrapolating_segments(
     seg_policy_template = (
         prepared.segment_policy_template
         if prepared.segment_policy_template is not None
-        else HeldInputPolicy(
-            jnp.asarray((boundaries[0], boundaries[1]), dtype=time_dtype),
-            runtime.input_policy.values[:1],
-            input_layout=runtime.input_policy.input_layout,
-            node_side="right",
-            policy_id=f"{runtime.input_policy.policy_id}:protocol-segment",
+        else _clip_segment_current(
+            HeldInputPolicy(
+                jnp.asarray((boundaries[0], boundaries[1]), dtype=time_dtype),
+                runtime.input_policy.values[:1],
+                input_layout=runtime.input_policy.input_layout,
+                node_side="right",
+                policy_id=f"{runtime.input_policy.policy_id}:protocol-segment",
+            )
         )
-    )
-    segment_problem_template = eqx.tree_at(
-        lambda value: value.drift,
-        problem,
-        _BatterySideAwareDrift(problem.drift, None),
     )
     event = _scanned_ode_event(prepared, solve_plan, table, margin_dtype)
     controller = solve_plan.stepsize_controller
@@ -2611,7 +2630,7 @@ def _solve_ode_extrapolating_segments(
         ) = seg_row
         local_sol, startup_fired = _solve_scanned_segment(
             seg_policy_template=seg_policy_template,
-            segment_problem_template=segment_problem_template,
+            segment_problem_template=problem,
             runtime=runtime,
             solve_plan=solve_plan,
             controller=controller,
@@ -2677,20 +2696,34 @@ def _solve_ode(
     runtime: BatteryRuntimeInputs,
     /,
 ) -> DifferentialSolution:
-    if len(prepared.plan.protocol.steps) > 1 and isinstance(
-        solve_plan.solver, (Kvaerno4, Kvaerno5)
-    ):
-        return _solve_ode_extrapolating_segments(
-            prepared, problem, initial_state, solve_plan, runtime
+    if isinstance(solve_plan.solver, (Kvaerno4, Kvaerno5)):
+        if len(prepared.plan.protocol.steps) > 1:
+            return _solve_ode_extrapolating_segments(
+                prepared, problem, initial_state, solve_plan, runtime
+            )
+        template = prepared.segment_policy_template
+        forcing = (
+            _clip_segment_current(runtime.input_policy)
+            if template is None
+            else _bind_policy_values(template, runtime.input_policy.values)
         )
-    left_policy_template = (
-        None if len(prepared.plan.protocol.steps) == 1 else prepared.left_policy_template
-    )
-    ode_problem = eqx.tree_at(
-        lambda value: value.drift,
-        problem,
-        _BatterySideAwareDrift(problem.drift, left_policy_template),
-    )
+        local_runtime = eqx.tree_at(
+            lambda value: (value.input_policy, value.observation_input_policy),
+            runtime,
+            (forcing, forcing),
+        )
+        ode_problem = eqx.tree_at(lambda value: value.args, problem, local_runtime)
+    else:
+        left_policy_template = (
+            None
+            if len(prepared.plan.protocol.steps) == 1
+            else prepared.left_policy_template
+        )
+        ode_problem = eqx.tree_at(
+            lambda value: value.drift,
+            problem,
+            _BatterySideAwareDrift(problem.drift, left_policy_template),
+        )
     event = _ode_event(prepared, solve_plan)
     controller = (
         solve_plan.stepsize_controller

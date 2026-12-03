@@ -20,7 +20,7 @@ from phydrax.control import (
     PiecewiseLinearControlParameterization,
 )
 from phydrax.dynamics import TimeGrid
-from phydrax.solver import temporal_status_message, TemporalStatus
+from phydrax.solver import StepTo, temporal_status_message, TemporalStatus, Tsit5
 from tests._control_systems import (
     make_differential_control_dynamics,
     make_discrete_control_dynamics,
@@ -206,6 +206,31 @@ def test_sampled_loss_and_sampled_feasibility_remain_distinct() -> None:
     assert result.feasibility.method_id == "control-constraint:sampled-grid-noncertifying"
     assert int(result.status) == CONTROL_INFEASIBLE
     assert bool(result.valid)
+
+
+def test_differential_rollout_uses_one_sided_held_controls_at_jumps() -> None:
+    grid = _grid()
+    dynamics = make_differential_control_dynamics(
+        lambda time, state, control, args: control,
+        state_shape=(1,),
+        control_shape=(1,),
+        dynamics_id="held-control-ode",
+    )
+    parameterization = PiecewiseConstantControlParameterization(
+        grid, (1,), parameterization_id="held-control"
+    )
+    problem = ControlProblem(
+        dynamics, grid, jnp.zeros((1,)), problem_id="held-control-jump"
+    )
+    trajectory = problem.rollout(
+        parameterization,
+        jnp.asarray([[2.0], [-4.0]]),
+        solver=Tsit5(),
+        stepsize_controller=StepTo(grid.times, jump_ts=grid.times[1:-1]),
+    )
+
+    assert bool(trajectory.successful)
+    np.testing.assert_allclose(trajectory.states[:, 0], (0.0, 1.0, -1.0), atol=1e-12)
 
 
 def test_differential_rollout_is_differentiable_and_propagates_backend_failure() -> None:

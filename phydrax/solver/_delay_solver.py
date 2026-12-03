@@ -124,8 +124,13 @@ from ._temporal_controllers import (
     PIDController,
     StepTo,
 )
-from ._temporal_events import detect_and_resolve_events, DifferentialEvent
+from ._temporal_events import (
+    detect_and_resolve_events,
+    DifferentialEvent,
+    SteadyStateCondition,
+)
 from ._temporal_interpolation import (
+    _PolynomialRKStepData,
     AbstractLocalInterpolation,
     LocalLinearInterpolation,
     PolynomialRKInterpolation,
@@ -133,7 +138,6 @@ from ._temporal_interpolation import (
 )
 from ._temporal_solvers import (
     AbstractAdaptiveTemporalSolver,
-    AbstractStochasticTemporalSolver,
     AbstractTemporalSolver,
     Euler,
     EulerHeun,
@@ -835,9 +839,10 @@ def _validate_stochastic_realization(
             raise ValueError(
                 "WienerRealization support must cover the delay solve interval."
             )
-    if not isinstance(solver, AbstractStochasticTemporalSolver):
+    if not isinstance(solver, (Euler, EulerHeun, SRKMK)):
         raise ValueError(
-            f"{type(solver).__name__} does not support stochastic delay equations."
+            f"{type(solver).__name__} has no certified stochastic delay history "
+            "interpolation; use Euler, EulerHeun, or SRKMK."
         )
     if problem.interpretation == "ito" and not solver.ito:
         raise ValueError(
@@ -1751,6 +1756,10 @@ def _extract_y_dense_info(solver: AbstractTemporalSolver, dense_info: Any, /) ->
         y0_t, y1_t, k0_t, k1_t = dense_info
         return (y0_t[0], y1_t[0], k0_t[0], k1_t[0])
     if cls is PolynomialRKInterpolation:
+        if isinstance(dense_info, _PolynomialRKStepData):
+            return _PolynomialRKStepData(
+                y0=dense_info.y0[0], y1=dense_info.y1[0], terms=dense_info.terms[0]
+            )
         return dense_info[0]
     raise TypeError(
         f"Exponential lifting is not supported with interpolation {cls.__name__}."
@@ -1828,6 +1837,9 @@ def _zero_width_jump_dense_info(config: _DelayLoopConfig, y_post: Array, /) -> A
             config.stochastic_mode,
             config.neutral_high_order,
         )
+        if isinstance(spec, _PolynomialRKStepData):
+            terms = jnp.zeros(spec.terms.shape, dtype=spec.terms.dtype)
+            return _PolynomialRKStepData(y0=y_post, y1=y_post, terms=terms)
         zeros = jnp.zeros((spec.shape[0] - 1,) + y_post.shape, dtype=y_post.dtype)
         return jnp.concatenate((y_post[None, ...], zeros), axis=0)
     if cls is GeometricLocalInterpolation:
@@ -1893,12 +1905,7 @@ def _cap_proposed_end(
             jnp.asarray(jnp.inf, dtype=clock_dtype),
         )
         capped = jnp.minimum(capped, next_jump_t)
-        tol_j = (
-            jnp.asarray(100.0, dtype=clock_dtype)
-            * jnp.finfo(clock_dtype).eps
-            * jnp.maximum(jnp.asarray(1.0, dtype=clock_dtype), jnp.abs(next_jump_t))
-        )
-        hit_jump_event = has_jump & (jnp.abs(capped - next_jump_t) <= tol_j)
+        hit_jump_event = has_jump & (capped == next_jump_t)
 
     tol_k = (
         jnp.asarray(100.0, dtype=clock_dtype)
@@ -2284,12 +2291,14 @@ def _append_delay_history(
     dense_info: Any,
     should_append: Array,
     /,
+    *,
+    committed_end: Array | None = None,
 ) -> tuple[_DelayHistoryBuffer, Array]:
     """Append one accepted step without triggering ``eqx.error_if`` on overflow."""
     if isinstance(history, RollingDelayHistory):
 
         def _do_roll(h: RollingDelayHistory) -> tuple[RollingDelayHistory, Array]:
-            updated = h.append(t_prev, t_next, dense_info)
+            updated = h.append(t_prev, t_next, dense_info, committed_end=committed_end)
             return updated, updated.overflowed
 
         return _filter_cond(
@@ -2945,6 +2954,7 @@ def _delay_step_body(
     /,
     *,
     save_writer: _SaveWriterMode = "custom_vjp",
+    event_limit: Array | None = None,
 ) -> tuple[_DelayLoopState, _DelayLoopBuffers, Array, Array, Array, Array]:
     t_prev = state.t_prev
     t_next, hit_knot, hit_jump_event = _cap_proposed_end(
@@ -2962,6 +2972,8 @@ def _delay_step_body(
     )
     accepted = active & ctrl.keep & (~ev.disc_restart) & (~ev.ev_root_fail)
     max_events = jnp.int32(0 if config.event is None else config.event.maximum_events)
+    if event_limit is not None:
+        max_events = jnp.minimum(max_events, event_limit)
     ev_cap = (
         accepted
         & ev.ev_trig
@@ -2969,20 +2981,28 @@ def _delay_step_body(
         & (state.num_events >= max_events)
     )
     can_commit = accepted & (~ev_cap)
-    next_hist, overflow = _append_delay_history(
-        state.history, t_prev, t_next, cand.phys_dense, can_commit
+    archive = buffers.dense_archive
+    archive_overflow = (
+        jnp.asarray(False, dtype=jnp.bool_)
+        if archive is None
+        else can_commit & (archive.size >= jnp.int32(archive.capacity))
     )
+    t_seg_end = jnp.where(ev.ev_trig, ev.ev_time, t_next)
+    next_hist, history_overflow = _append_delay_history(
+        state.history,
+        t_prev,
+        t_next,
+        cand.phys_dense,
+        can_commit & (~archive_overflow),
+        committed_end=t_seg_end,
+    )
+    overflow = history_overflow | archive_overflow
     accepted_ok = can_commit & (~overflow)
     ev_rec = accepted_ok & ev.ev_trig
-    if isinstance(next_hist, RollingDelayHistory):
-        next_hist = _filter_cond(
-            ev_rec, lambda h: h.with_visible_end(ev.ev_time), lambda h: h, next_hist
-        )
     apply_jump = accepted_ok & hit_jump_event & (~ev_rec)
     y_after_jump, next_hist, next_jump_idx, next_buf, jump_viol = _apply_scheduled_jump(
         config, next_hist, t_next, cand.y_next, state.jump_index, apply_jump, buffers
     )
-    t_seg_end = jnp.where(ev_rec, ev.ev_time, t_next)
     next_s_idx, next_s_ts, next_s_ys = _write_delay_saves(
         cand.phys_interp,
         t_next,
@@ -2998,13 +3018,11 @@ def _delay_step_body(
         y_post_jump=y_after_jump,
         save_writer=save_writer,
     )
-    next_archive = next_buf.dense_archive
-    if next_archive is not None:
-        arch_updated, _ = _append_delay_history(
-            next_archive, t_prev, t_next, cand.phys_dense, accepted_ok
-        )
-        if isinstance(arch_updated, DenseDelayHistory):
-            next_archive = arch_updated
+    next_archive = (
+        None
+        if archive is None
+        else archive._append_conditional(t_prev, t_next, cand.phys_dense, accepted_ok)
+    )
     out_buffers = eqx.tree_at(
         lambda b: (b.save_ts_out, b.save_ys, b.dense_archive),
         next_buf,
@@ -3055,12 +3073,7 @@ def _replay_step_jump_target(
         spec.times[safe_idx].astype(clock_dtype),
         jnp.asarray(jnp.inf, dtype=clock_dtype),
     )
-    tol_j = (
-        jnp.asarray(100.0, dtype=clock_dtype)
-        * jnp.finfo(clock_dtype).eps
-        * jnp.maximum(jnp.asarray(1.0, dtype=clock_dtype), jnp.abs(next_jump_t))
-    )
-    hit_jump = has_jump & (jnp.abs(t1_k - next_jump_t) <= tol_j)
+    hit_jump = has_jump & (t1_k == next_jump_t)
     return jnp.where(hit_jump, next_jump_t, t1_k), hit_jump
 
 
@@ -3235,20 +3248,21 @@ def _delay_replay_step(
         & (state.num_events >= max_events)
     )
     can_commit = active_k & (~ev_root_fail) & (~ev_cap)
+    t_seg_end = jnp.where(ev_trig, ev_time, step_t1)
     next_hist, overflow = _append_delay_history(
-        state.history, step_t0, step_t1, cand.phys_dense, can_commit
+        state.history,
+        step_t0,
+        step_t1,
+        cand.phys_dense,
+        can_commit,
+        committed_end=t_seg_end,
     )
     accepted_ok = can_commit & (~overflow)
     ev_rec = accepted_ok & ev_trig
-    if isinstance(next_hist, RollingDelayHistory):
-        next_hist = _filter_cond(
-            ev_rec, lambda h: h.with_visible_end(ev_time), lambda h: h, next_hist
-        )
     apply_jump = accepted_ok & hit_jump_event & (~ev_rec)
     y_after_jump, next_hist, next_jump_idx, next_buf, jump_viol = _apply_scheduled_jump(
         config, next_hist, step_t1, cand.y_next, state.jump_index, apply_jump, buffers
     )
-    t_seg_end = jnp.where(ev_rec, ev_time, step_t1)
     next_s_idx, next_s_ts, next_s_ys = _write_delay_saves(
         cand.phys_interp,
         step_t1,
@@ -5371,6 +5385,10 @@ def _solve_stochastic_branch(
             "use CheckpointedDelayAdjoint or FrozenScheduleReplayAdjoint."
         )
     if isinstance(stepsize_controller, AdaptiveStochasticDelayPolicy):
+        if event is not None:
+            raise ValueError(
+                "AdaptiveStochasticDelayPolicy does not support delay events."
+            )
         valid_real = _validate_stochastic_realization(
             problem, realization, selected_solver, dt0
         )
@@ -5683,6 +5701,19 @@ def _solve_deterministic_delay(
     )
 
 
+def _normalize_delay_event(event: NativeEventInput, /) -> DifferentialEvent | None:
+    normalized = _normalize_event(event)
+    if normalized is not None and any(
+        isinstance(condition, SteadyStateCondition)
+        for condition in normalized.flat_conditions
+    ):
+        raise ValueError(
+            "SteadyStateCondition is not supported for delay solves: "
+            "it requires a history-bound vector field."
+        )
+    return normalized
+
+
 def solve_delay(
     problem: DelayDifferentialProblem | NeutralDelayProblem,
     /,
@@ -5736,7 +5767,7 @@ def solve_delay(
         exponential_delays=exponential_delays,
         certified_truncated_delays=certified_truncated_delays,
     )
-    normalized_event = _normalize_event(event)
+    normalized_event = _normalize_delay_event(event)
     save_ts = validate_save_times(problem.t0, problem.t1, save_times)
     disc_data = _prepare_discontinuity_data(
         problem,

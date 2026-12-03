@@ -19,14 +19,10 @@ from jax.typing import ArrayLike, DTypeLike
 
 from .._strict import StrictModule
 from ..typing import parse, PRNGKey
-from ._brownian_tree import LevyAreaKind, VirtualBrownianTree
+from ._brownian_tree import _validate_brownian_key, LevyAreaKind, VirtualBrownianTree
 
 
 WienerAlgorithm: TypeAlias = Literal["virtual_tree"]
-
-
-def _validated_key(key: PRNGKey, /) -> Array:
-    return parse(key, PRNGKey, "root_key")
 
 
 def _digest_array(digest: hashlib._Hash, value: Array, /) -> None:
@@ -161,7 +157,7 @@ class WienerRealization(StrictModule):
         _path_indices: Array | None = None,
         _path_signs: Array | None = None,
     ) -> None:
-        key = _validated_key(root_key)
+        key = _validate_brownian_key(root_key, "root_key")
         if len(support) != 2:
             raise ValueError("WienerRealization support must contain exactly two bounds.")
         start, end = (float(value) for value in support)

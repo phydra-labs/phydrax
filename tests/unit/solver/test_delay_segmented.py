@@ -375,6 +375,45 @@ def test_scalar_stochastic_segments_replay_one_realization() -> None:
     assert jnp.array_equal(segmented.states, uninterrupted_rolling.states)
     assert jnp.allclose(segmented.states, one_shot.states, rtol=1e-7, atol=1e-9)
 
+    partial = phx.solver.solve_delay_segmented(
+        problem,
+        save_times=times,
+        realization=realization,
+        solver=phx.solver.Euler(),
+        dt0=0.05,
+        max_steps_per_segment=3,
+        max_segments=1,
+    )
+    assert partial.continuation is not None
+    resumed = phx.solver.solve_delay_segmented(
+        problem,
+        save_times=times[2:],
+        continuation=partial.continuation,
+        solver=phx.solver.Euler(),
+        dt0=0.05,
+        max_steps_per_segment=3,
+    )
+    assert resumed.realization is realization
+    assert jnp.array_equal(resumed.states, segmented.states[2:])
+
+    other_realization = phx.stochastic.WienerRealization(
+        jr.key(42),
+        problem.noise_shape,
+        support=(0.0, 0.8),
+        tolerance=1e-4,
+        noise_id=problem.noise_id,
+    )
+    with pytest.raises(ValueError, match="does not match the continuation"):
+        phx.solver.solve_delay_segmented(
+            problem,
+            save_times=times[2:],
+            continuation=partial.continuation,
+            realization=other_realization,
+            solver=phx.solver.Euler(),
+            dt0=0.05,
+            max_steps_per_segment=3,
+        )
+
 
 def test_continuation_restart_matches_uninterrupted_segments() -> None:
     problem = _problem(t1=2.0, problem_id="restartable")
@@ -425,6 +464,42 @@ def test_adaptive_history_overflow_is_an_explicit_result() -> None:
             max_steps_per_segment=16,
             throw=True,
         )
+
+
+@pytest.mark.parametrize("throw", [False, True], ids=["status", "throw"])
+def test_segmented_dense_archive_overflow_preserves_the_archived_prefix(
+    throw: bool,
+) -> None:
+    problem = _problem(t1=4097.0, delay=2.0, rate=0.0)
+    times = jnp.asarray([4096.0, 4097.0], dtype=jnp.float64)
+
+    def solve() -> phx.solver.MemoryEquationSolution:
+        return phx.solver.solve_delay_segmented(
+            problem,
+            save_times=times,
+            solver=phx.solver.Euler(),
+            stepsize_controller=phx.solver.ConstantStepSize(),
+            adjoint=phx.solver.ForwardModeAdjoint(),
+            dt0=1.0,
+            dense=True,
+            max_steps_per_segment=1,
+            discontinuity_depth=0,
+            max_discontinuities=8,
+            throw=throw,
+        )
+
+    if throw:
+        with pytest.raises(eqx.EquinoxRuntimeError, match="dense archive exhausted"):
+            solve()
+        return
+
+    solution = solve()
+    assert solution.backend_result == phx.solver.TemporalStatus.HISTORY_OVERFLOW
+    assert bool(solution.stats["dense_archive_capacity_exhausted"])
+    assert jnp.array_equal(solution.valid, jnp.asarray([True, False], dtype=jnp.bool_))
+    assert solution.interpolation is not None
+    assert solution.interpolation.end_time == 4096.0
+    assert jnp.array_equal(solution.evaluate(times[:1]), jnp.ones((1, 1)))
 
 
 def test_solve_delay_segmented_is_fully_jittable_and_vectorizable() -> None:
@@ -559,3 +634,65 @@ def test_segmented_delay_grad_supports_unbounded_default_max_segments() -> None:
     # Under jit with traced lag and unbounded segments, missing history_capacity fails closed.
     with pytest.raises(ValueError, match="explicit history_capacity"):
         jax.jit(lambda r: seg_loss(r, adjoint=None, history_capacity=None))(rate)
+
+
+@pytest.mark.parametrize(
+    "adjoint",
+    [phx.solver.CheckpointedDelayAdjoint(), phx.solver.SegmentedDelayAdjoint()],
+    ids=["online", "segmented"],
+)
+def test_segment_policy_event_capacity_is_transactional(adjoint: Any) -> None:
+    problem = phx.solver.DelayDifferentialProblem(
+        lambda t, y, memory, args: jnp.ones_like(y),
+        lambda t, args: jnp.zeros((1,), dtype=jnp.float64),
+        (phx.solver.ConstantDelay("past", 0.5),),
+        t0=0.0,
+        t1=0.75,
+    )
+    event = phx.solver.DifferentialEvent(
+        phx.solver.DifferentialEventCondition(
+            lambda t, y, args: t - 0.5,
+            reset=lambda t, y, args: y + 10.0,
+        )
+    )
+    policy = phx.solver.FixedCapacitySegmentPolicy(2, 1)
+
+    def solve(*, throw: bool) -> Any:
+        return phx.solver.solve_delay_segmented(
+            problem,
+            save_times=jnp.asarray([0.25, 0.5, 0.75]),
+            solver=phx.solver.Euler(),
+            stepsize_controller=phx.solver.ConstantStepSize(),
+            dt0=0.25,
+            event=event,
+            adjoint=adjoint,
+            segment_policy=policy,
+            dense=True,
+            throw=throw,
+        )
+
+    solution = solve(throw=False)
+    assert solution.backend_result == phx.solver.TemporalStatus.EVENT_CAPACITY_EXCEEDED
+    assert jnp.array_equal(solution.valid, jnp.asarray([True, False, False]))
+    assert not bool(solution.event_mask)
+    assert solution.continuation is not None
+    assert not bool(solution.continuation.resumable)
+    assert solution.continuation.time == 0.25
+    assert jnp.array_equal(solution.continuation.state, jnp.asarray([0.25]))
+    assert solution.interpolation.end_time == 0.25
+    segment_evidence = solution.stats["segment_evidence"]
+    assert bool(segment_evidence.capacity_exceeded)
+    assert segment_evidence.terminal_status == policy.failure
+    assert not jnp.any(segment_evidence.event_counts)
+    with pytest.raises(eqx.EquinoxRuntimeError, match="event capacity exceeded"):
+        solve(throw=True)
+
+
+def test_bounded_segmented_delay_rejects_frozen_replay() -> None:
+    with pytest.raises(ValueError, match="FrozenScheduleReplayAdjoint is not supported"):
+        _fixed_segmented(
+            _problem(t1=0.5),
+            jnp.asarray([0.5]),
+            adjoint=phx.solver.FrozenScheduleReplayAdjoint(),
+            max_segments=2,
+        )

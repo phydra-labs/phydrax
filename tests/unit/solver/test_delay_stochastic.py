@@ -401,6 +401,26 @@ def test_adaptive_stochastic_delay_policy_integrates_single_and_batched_paths() 
     assert jnp.all(batched_sol.backend_result == phx.solver.TemporalStatus.SUCCESS)
 
 
+def test_adaptive_stochastic_delay_rejects_event() -> None:
+    problem = _problem(t1=0.5, structure="additive")
+    event = phx.solver.DifferentialEventCondition(
+        lambda t, y, args: t - 0.25, terminal=True
+    )
+    policy = phx.solver.AdaptiveStochasticDelayPolicy(1e-2, 1e-3, 1e-3, 0.125, 8, 8)
+
+    with pytest.raises(ValueError, match="AdaptiveStochasticDelayPolicy.*events"):
+        phx.solver.solve_delay(
+            problem,
+            save_times=jnp.asarray([0.25, 0.5]),
+            realization=_realization(problem),
+            stepsize_controller=policy,
+            dt0=0.125,
+            event=event,
+            max_steps=8,
+            max_discontinuities=8,
+        )
+
+
 def test_stochastic_delay_rejects_wrong_interpretation_solver_and_controller() -> None:
     ito = _problem()
     ito_realization = _realization(ito)
@@ -438,6 +458,46 @@ def test_stochastic_delay_rejects_wrong_interpretation_solver_and_controller() -
             stepsize_controller=phx.solver.PIDController(rtol=1e-3, atol=1e-5),
             dt0=0.2,
         )
+
+
+@pytest.mark.parametrize("route", ["whole", "segmented", "jump"])
+def test_stochastic_delay_rejects_solver_without_certified_history(route: str) -> None:
+    problem = _problem(
+        diffusion=lambda time, state, memory, args: state[..., None],
+        structure="commutative",
+        t1=0.25,
+        delay=0.125,
+    )
+    options: dict[str, Any] = {
+        "save_times": jnp.asarray([0.25]),
+        "realization": _realization(problem),
+        "solver": phx.solver.ItoMilstein(),
+        "dt0": 0.125,
+        "max_discontinuities": 8,
+    }
+
+    with pytest.raises(ValueError, match="ItoMilstein.*certified stochastic delay"):
+        if route == "whole":
+            phx.solver.solve_delay(problem, max_steps=4, **options)
+        elif route == "segmented":
+            phx.solver.solve_delay_segmented(
+                problem, max_steps_per_segment=2, max_segments=2, **options
+            )
+        else:
+            jump_problem = phx.solver.JumpDelayProblem(
+                problem,
+                lambda time, state, memory, channel, mark, args: state + mark,
+                mark_shape=(1,),
+            )
+            schedule = phx.stochastic.JumpEventBatch(
+                jnp.asarray([0.125]),
+                jnp.asarray([0], dtype=jnp.int32),
+                jnp.asarray([[1.0]]),
+                jnp.asarray([True], dtype=jnp.bool_),
+                jnp.asarray(0, dtype=jnp.int32),
+                mark_shape=(1,),
+            )
+            phx.solver.solve_jump_delay(jump_problem, schedule, max_steps=4, **options)
 
 
 def test_stochastic_delay_requires_realization_and_step_and_accepts_advanced_delays() -> (

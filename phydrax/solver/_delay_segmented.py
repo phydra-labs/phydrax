@@ -57,6 +57,7 @@ from ._delay_solver import (
     _distributed_metadata,
     _functional_metadata,
     _initialize_delay_loop,
+    _normalize_delay_event,
     _prepare_delay_core,
     _prepare_discontinuity_data,
     _prepare_single_path_stochastic,
@@ -68,7 +69,7 @@ from ._delay_solver import (
     _valid_values,
     _validate_stochastic_realization,
 )
-from ._differential_solve import _normalize_event, NativeEventInput
+from ._differential_solve import NativeEventInput
 from ._geometric import AbstractGeometricSolver
 from ._memory import MemoryEquationSolution
 from ._save_schedule import validate_save_times
@@ -95,6 +96,7 @@ class SegmentedDelayResult(IntEnum):
     successful = int(TemporalStatus.SUCCESS)
     event_occurred = int(TemporalStatus.EVENT_OCCURRED)
     segment_limit_reached = int(TemporalStatus.SEGMENT_LIMIT_REACHED)
+    event_capacity_exhausted = int(TemporalStatus.EVENT_CAPACITY_EXCEEDED)
     history_capacity_exhausted = int(TemporalStatus.HISTORY_OVERFLOW)
     solver_failure = int(TemporalStatus.NONFINITE_STATE)
 
@@ -196,6 +198,8 @@ def _run_inner_segment(
     adjoint: DelayAdjointPolicy,
     max_steps_per_segment: int,
     /,
+    *,
+    event_limit: Array | None = None,
 ) -> FixedCapacitySegmentStep[tuple[_DelayLoopState, _DelayLoopBuffers]]:
     def cond_fun(st: _DelayLoopState) -> Array:
         return ~st.done
@@ -208,7 +212,9 @@ def _run_inner_segment(
     def step_fun(
         st: _DelayLoopState, buf: _DelayLoopBuffers, active: Array
     ) -> tuple[_DelayLoopState, _DelayLoopBuffers]:
-        ns, nb, _, _, _, _ = _delay_step_body(config, st, buf, active, save_writer=writer)
+        ns, nb, _, _, _, _ = _delay_step_body(
+            config, st, buf, active, save_writer=writer, event_limit=event_limit
+        )
         return ns, nb
 
     if route == "segmented" and isinstance(adjoint, SegmentedDelayAdjoint):
@@ -247,6 +253,7 @@ def _run_checkpointed_segment_scan(
     adjoint: SegmentedDelayAdjoint,
     init_carry: tuple[_DelayLoopState, _DelayLoopBuffers],
     config: _DelayLoopConfig,
+    event_limit: Array | None,
     /,
 ) -> tuple[tuple[_DelayLoopState, _DelayLoopBuffers], FixedCapacitySegmentEvidence]:
     n = policy.maximum_segments
@@ -291,6 +298,7 @@ def _run_checkpointed_segment_scan(
                 full_carry[1],
                 adjoint,
                 policy.maximum_steps_per_segment,
+                event_limit=event_limit,
             )
             next_dyn, _ = eqx.partition(step.carry, eqx.is_array)
             next_ev = total_events + step.event_count
@@ -362,8 +370,6 @@ def _restore_continuation_state(
     save_ts: Array,
     /,
 ) -> tuple[_DelayLoopState, _DelayLoopBuffers]:
-    if not isinstance(continuation, DelaySegmentContinuation):
-        raise TypeError("continuation must be a DelaySegmentContinuation or None.")
     if continuation.problem_id != problem.problem_id:
         raise ValueError(
             "DelaySegmentContinuation problem_id does not match the problem."
@@ -431,6 +437,11 @@ def _restore_continuation_state(
 
 def _classify_segmented_status(state: _DelayLoopState, /) -> Array:
     st = state.status
+    failure = jnp.where(
+        st == jnp.int32(TemporalStatus.EVENT_CAPACITY_EXCEEDED),
+        jnp.int32(SegmentedDelayResult.event_capacity_exhausted),
+        jnp.int32(SegmentedDelayResult.solver_failure),
+    )
     return jnp.where(
         st == jnp.int32(TemporalStatus.HISTORY_OVERFLOW),
         jnp.int32(SegmentedDelayResult.history_capacity_exhausted),
@@ -443,7 +454,7 @@ def _classify_segmented_status(state: _DelayLoopState, /) -> Array:
                 jnp.where(
                     state.done & (st == jnp.int32(TemporalStatus.SUCCESS)),
                     jnp.int32(SegmentedDelayResult.successful),
-                    jnp.int32(SegmentedDelayResult.solver_failure),
+                    failure,
                 ),
             ),
         ),
@@ -476,16 +487,27 @@ def _execute_segments(
                 failure=int(TemporalStatus.SEGMENT_LIMIT_REACHED),
             )
         )
+        # The loop counts lifetime events; the segment policy budgets this run.
+        event_limit = (
+            init_state.num_events + jnp.int32(policy.maximum_events)
+            if segment_policy is not None and config.event is not None
+            else None
+        )
         if isinstance(adjoint, SegmentedDelayAdjoint):
             (final_s, final_b), seg_ev = _run_checkpointed_segment_scan(
-                policy, adjoint, (init_state, init_buffers), config
+                policy, adjoint, (init_state, init_buffers), config, event_limit
             )
         else:
 
             def _step_dyn(dyn_c: Any, _idx: Array) -> FixedCapacitySegmentStep[Any]:
                 full_c = eqx.combine(dyn_c, static_carry)
                 step = _run_inner_segment(
-                    config, full_c[0], full_c[1], adjoint, steps_per_seg
+                    config,
+                    full_c[0],
+                    full_c[1],
+                    adjoint,
+                    steps_per_seg,
+                    event_limit=event_limit,
                 )
                 next_dyn, _ = eqx.partition(step.carry, eqx.is_array)
                 return FixedCapacitySegmentStep(
@@ -500,6 +522,18 @@ def _execute_segments(
 
             final_dyn, seg_ev = run_fixed_capacity_segments(policy, dyn_init, _step_dyn)
             final_s, final_b = eqx.combine(final_dyn, static_carry)
+        if event_limit is not None:
+            exhausted = final_s.event_cap_exceeded & (final_s.num_events >= event_limit)
+            seg_ev = eqx.tree_at(
+                lambda ev: (ev.capacity_exceeded, ev.terminal_status),
+                seg_ev,
+                (
+                    seg_ev.capacity_exceeded | exhausted,
+                    jnp.where(
+                        exhausted, jnp.int32(policy.failure), seg_ev.terminal_status
+                    ),
+                ),
+            )
         return final_s, final_b, prior_segments + seg_ev.segment_count, seg_ev
 
     def _outer_cond(outer_state: tuple[_DelayLoopState, Array]) -> Array:
@@ -549,6 +583,39 @@ def _execute_segments(
         f"adjoint route {route!r}; provide a finite max_segments or use "
         "CheckpointedDelayAdjoint / SegmentedDelayAdjoint / ForwardModeAdjoint."
     )
+
+
+def _resume_wiener_realization(
+    carried: WienerRealization | None,
+    supplied: WienerRealization | None,
+    /,
+) -> WienerRealization | None:
+    """Use the original path, checking path identity without materializing a host ID."""
+    if supplied is None or supplied is carried:
+        return carried
+    if not isinstance(supplied, WienerRealization):
+        raise TypeError("realization must be a WienerRealization.")
+    message = "Supplied WienerRealization does not match the continuation's realization."
+    if (
+        carried is None
+        or carried.law_id != supplied.law_id
+        or carried.root_key.dtype != supplied.root_key.dtype
+    ):
+        raise ValueError(message)
+    mismatch = ~(
+        jnp.array_equal(
+            jax.random.key_data(carried.root_key), jax.random.key_data(supplied.root_key)
+        )
+        & jnp.array_equal(carried.path_indices, supplied.path_indices)
+        & jnp.array_equal(carried.path_signs, supplied.path_signs)
+    )
+    if isinstance(mismatch, jax_core.Tracer):
+        # Keep the runtime check on data consumed by the resumed step context.
+        checked_sign = eqx.error_if(carried.path_signs, mismatch, message)
+        return eqx.tree_at(lambda r: r.path_signs, carried, checked_sign)
+    if bool(mismatch):
+        raise ValueError(message)
+    return carried
 
 
 def _validate_segmented_realization(
@@ -783,6 +850,11 @@ def _assemble_segmented_solution(
     if not isinstance(final_s.history, RollingDelayHistory):
         raise RuntimeError("Segmented delay solve requires RollingDelayHistory.")
     seg_result = _classify_segmented_status(final_s)
+    archive_overflow = (
+        (final_b.dense_archive is not None)
+        & (seg_result == jnp.int32(SegmentedDelayResult.history_capacity_exhausted))
+        & (~final_s.history.overflowed)
+    )
     states = jnp.asarray(evaluator.state_adapter.unpack_values(final_b.save_ys, 1))
     states = eqx.error_if(
         states,
@@ -797,10 +869,18 @@ def _assemble_segmented_solution(
         )
         states = eqx.error_if(
             states,
-            jax.lax.stop_gradient(
-                seg_result == jnp.int32(SegmentedDelayResult.history_capacity_exhausted)
-            ),
+            jax.lax.stop_gradient(final_s.history.overflowed),
             "Segmented delay active history exhausted history_capacity before its lag window could be pruned.",
+        )
+        states = eqx.error_if(
+            states,
+            jax.lax.stop_gradient(archive_overflow),
+            "Segmented delay dense archive exhausted its capacity.",
+        )
+        states = eqx.error_if(
+            states,
+            seg_result == jnp.int32(SegmentedDelayResult.event_capacity_exhausted),
+            "Segmented delay event capacity exceeded.",
         )
         states = _throw_if_failed(
             states,
@@ -826,6 +906,8 @@ def _assemble_segmented_solution(
     roll_stats, _ = _build_rolling_stats(
         final_s.history, final_s.status, "rolling", setup.cap
     )
+    if final_b.dense_archive is not None:
+        roll_stats["dense_archive_capacity_exhausted"] = archive_overflow
     disc_stats, _, root_times = _build_discontinuity_stats(
         final_s.dynamic_discontinuities,
         setup.discontinuities,
@@ -946,6 +1028,8 @@ def _prepare_segmented_schedule(
         maximum_step=prep.maximum_step,
         stochastic=problem.stochastic,
     )
+    if continuation is not None:
+        realization = _resume_wiener_realization(continuation.realization, realization)
     valid_real = _validate_segmented_realization(
         problem, realization, prep.solver, dt_init
     )
@@ -1038,7 +1122,7 @@ def _build_segmented_setup(
     steps_per_seg: int,
     continuation: DelaySegmentContinuation | None,
 ) -> _SegmentedExecutionSetup:
-    normalized_event = _normalize_event(event)
+    normalized_event = _normalize_delay_event(event)
     brownian, path_sign = None, None
     stoch_mode: StochasticDelayInterpolationMode | None = None
     interp_ctx: StochasticDelayInterpolationContext | None = None
@@ -1158,7 +1242,11 @@ def solve_delay_segmented(
     complex_state_policy: ComplexStatePolicy | None = None,
     state_coordinates: AbstractRealCoordinateMap | None = None,
 ) -> MemoryEquationSolution:
-    """Solve a bounded-lag delay equation in device-resident rolling-history segments."""
+    """Solve a bounded-lag delay equation in device-resident rolling-history segments.
+
+    If the dense archive fills, integration stops at the last archived time
+    with ``HISTORY_OVERFLOW``. Set ``throw=True`` to raise instead.
+    """
     prep = _prepare_delay_core(
         problem,
         execution="segmented",
@@ -1184,6 +1272,15 @@ def solve_delay_segmented(
             "BacksolveDelayAdjoint is not supported for segmented delay solves; "
             "use SegmentedDelayAdjoint or CheckpointedDelayAdjoint."
         )
+    if delay_adjoint_route(prep.adjoint) == "frozen-replay":
+        raise ValueError(
+            "FrozenScheduleReplayAdjoint is not supported for segmented delay solves; "
+            "use SegmentedDelayAdjoint or CheckpointedDelayAdjoint."
+        )
+    if continuation is not None and not isinstance(
+        continuation, DelaySegmentContinuation
+    ):
+        raise TypeError("continuation must be a DelaySegmentContinuation or None.")
     resolved_segments, steps_per_seg, validated_policy = _resolve_segment_bounds(
         segment_policy, prep.adjoint, max_segments, max_steps_per_segment
     )

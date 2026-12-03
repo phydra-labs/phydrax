@@ -286,6 +286,14 @@ class BacksolveSaveRecord(StrictModule):
 
 
 @final
+class _BacksolvePrimalOutput(StrictModule):
+    """Differentiated save records alongside nondifferentiated primal evidence."""
+
+    records: dict[str, BacksolveSaveRecord]
+    aux: Any
+
+
+@final
 class SteadyStatePrimalResult(StrictModule):
     """Primal equilibrium output returned by a steady-state temporal solve."""
 
@@ -952,6 +960,21 @@ def _frozen_replay_core(
     return (primal_out, frozen) if config.return_schedule else primal_out
 
 
+@eqx.filter_custom_jvp
+def _merge_recorded(recorded: Any, replayed: Any, /) -> Any:
+    del replayed
+    return recorded
+
+
+@_merge_recorded.def_jvp
+def _merge_recorded_jvp(
+    primals: tuple[Any, Any], tangents: tuple[Any, Any]
+) -> tuple[Any, Any]:
+    # Preserve the recorded values exactly, while keeping replay derivatives live
+    # when an outer transform differentiates a function of the primal output.
+    return _merge_recorded(*primals), tangents[1]
+
+
 @_frozen_replay_core.def_jvp
 def _frozen_replay_core_jvp(
     primals: tuple[Any, Any, Any, Any, Any, Any, Any, Any],
@@ -989,12 +1012,7 @@ def _frozen_replay_core_jvp(
 
     replayed, tangent = eqx.filter_jvp(_replay_only, primals, tangents)
     full_primal = (primal_out, frozen) if config.return_schedule else primal_out
-    merged_primal = jax.tree.map(
-        lambda p_leaf, r_leaf: r_leaf if eqx.is_inexact_array(r_leaf) else p_leaf,
-        full_primal,
-        replayed,
-    )
-    return merged_primal, tangent
+    return _merge_recorded(full_primal, replayed), tangent
 
 
 def _validate_fixed_schedule(
@@ -1826,8 +1844,11 @@ def _backsolve_fwd(
     saved_out = solve_fn(t0, t1, y0_full, args_full)
 
     t_dtype = np.dtype(jnp.result_type(t0.dtype, t1.dtype))
+    records = (
+        saved_out.records if isinstance(saved_out, _BacksolvePrimalOutput) else saved_out
+    )
     ts_all, ys_all, valid_all, rec_info = _flatten_saved_outputs(
-        saved_out, y0_full, t_dtype
+        records, y0_full, t_dtype
     )
     y0_pert = tuple(bool(p.perturbed) for p in jax.tree_util.tree_leaves(y0_p))
     args_pert = tuple(bool(p.perturbed) for p in jax.tree_util.tree_leaves(args_p))
@@ -1924,8 +1945,9 @@ def _backsolve_bwd(
     y0_full = eqx.combine(y0_dyn, y0_static)
     t_dtype = ts_all.dtype
 
+    records = ct_out.records if isinstance(ct_out, _BacksolvePrimalOutput) else ct_out
     grad_ts_all, grad_ys_all, any_active = _extract_cotangent_records(
-        ct_out, rec_treedef, rec_specs, y0_full, t_dtype
+        records, rec_treedef, rec_specs, y0_full, t_dtype
     )
     if not any_active or ts_all.shape[0] == 0:
         return (None, None, None, None, None, None, None)

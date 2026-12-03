@@ -137,6 +137,10 @@ Brownian-path dependencies:
   arbitrary interval queries, exact Chen composition across subintervals, and
   JIT/vmap execution.
 
+`VirtualBrownianTree` and `WienerRealization` accept scalar typed JAX keys,
+including Threefry and `rbg`. They reject `unsafe_rbg`: its `fold_in` can reuse
+keys at distinct tree addresses, incorrectly correlating Brownian bridge draws.
+
 ::: phydrax.stochastic.AbstractBrownianIncrement
 
 ---

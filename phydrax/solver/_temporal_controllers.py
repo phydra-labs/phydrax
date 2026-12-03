@@ -21,6 +21,7 @@ from jax.typing import ArrayLike, DTypeLike
 
 from phydrax.typing import ConvertibleToArray, parse, PyTree
 
+from .._dtype_names import inexact_result_type
 from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
@@ -193,7 +194,8 @@ def select_initial_step(
     """Select an initial positive step magnitude via Hairer-Norsett-Wanner II.4.
 
     PyTree-safe, U(1)-invariant for complex states, and free of host
-    synchronizations. Preserves state leaf dtypes when probing ``rhs``.
+    synchronizations. Error estimates use decision precision; the probe time
+    and returned step magnitude use the input clock precision.
     """
     if not callable(rhs):
         raise TypeError("rhs must be callable.")
@@ -201,16 +203,14 @@ def select_initial_step(
     dtype = np.dtype(jnp.dtype(decision_dtype))
     if not np.issubdtype(dtype, np.floating):
         raise TypeError("decision_dtype must be a real floating dtype.")
-    t0_arr = jnp.asarray(t0, dtype=dtype)
+    clock_dtype = inexact_result_type(t0)
+    t0_arr = jnp.asarray(t0, dtype=clock_dtype)
     y0_tree = validate_inexact_tree(y0, name="y0")
     f0_tree = validate_inexact_tree(f0, name="f0")
-    dir_raw = jnp.asarray(direction, dtype=dtype)
-    dir_sign = jnp.where(
-        dir_raw >= jnp.asarray(0.0, dtype=dtype),
-        jnp.asarray(1.0, dtype=dtype),
-        jnp.asarray(-1.0, dtype=dtype),
+    dir_sign = _clock_direction(
+        jnp.asarray(0.0, dtype=clock_dtype), jnp.asarray(direction, dtype=clock_dtype)
     )
-    max_step_arr = jnp.asarray(max_step, dtype=dtype)
+    max_step_arr = jnp.asarray(max_step, dtype=clock_dtype)
 
     d0 = wrms_norm(y0_tree, y0_tree, y0_tree, rtol, atol, decision_dtype=dtype)
     d1 = wrms_norm(f0_tree, y0_tree, y0_tree, rtol, atol, decision_dtype=dtype)
@@ -220,8 +220,10 @@ def select_initial_step(
         (d0 < tiny_thresh) | (d1 < tiny_thresh) | ~jnp.isfinite(d0) | ~jnp.isfinite(d1)
     )
     safe_d1 = jnp.where(small_norm, jnp.asarray(1.0, dtype=dtype), d1)
-    h0 = jnp.where(small_norm, fallback_h0, jnp.asarray(0.01, dtype=dtype) * d0 / safe_d1)
-    h0 = jnp.minimum(h0, max_step_arr)
+    h0_est = jnp.where(
+        small_norm, fallback_h0, jnp.asarray(0.01, dtype=dtype) * d0 / safe_d1
+    )
+    h0 = jnp.minimum(h0_est.astype(clock_dtype), max_step_arr)
 
     signed_h0 = dir_sign * h0
     y1_tree = jax.tree.map(
@@ -231,8 +233,11 @@ def select_initial_step(
     )
     f1_tree = validate_inexact_tree(rhs(t0_arr + signed_h0, y1_tree, args), name="f1")
     df_tree = jax.tree.map(jnp.subtract, f1_tree, f0_tree)
+    h0_decision = h0.astype(dtype)
     safe_h0 = jnp.where(
-        h0 == jnp.asarray(0.0, dtype=dtype), jnp.asarray(1.0, dtype=dtype), h0
+        h0_decision == jnp.asarray(0.0, dtype=dtype),
+        jnp.asarray(1.0, dtype=dtype),
+        h0_decision,
     )
     d2 = wrms_norm(df_tree, y0_tree, y0_tree, rtol, atol, decision_dtype=dtype) / safe_h0
 
@@ -243,14 +248,32 @@ def select_initial_step(
     h1_est = (jnp.asarray(0.01, dtype=dtype) / safe_max_d) ** exponent
     h1 = jnp.where(
         zero_d,
-        jnp.maximum(fallback_h0, h0 * jnp.asarray(1e-3, dtype=dtype)),
+        jnp.maximum(fallback_h0, h0_decision * jnp.asarray(1e-3, dtype=dtype)),
         h1_est,
     )
-    proposed = jnp.minimum(jnp.asarray(100.0, dtype=dtype) * h0, h1)
-    proposed = jnp.minimum(proposed, max_step_arr)
-    valid = jnp.isfinite(proposed) & (proposed > jnp.asarray(0.0, dtype=dtype))
-    result = jnp.where(valid, proposed, jnp.minimum(fallback_h0, max_step_arr))
+    proposed = jnp.minimum(
+        jnp.asarray(100.0, dtype=clock_dtype) * h0, h1.astype(clock_dtype)
+    )
+    valid = jnp.isfinite(proposed) & (proposed > jnp.asarray(0.0, dtype=clock_dtype))
+    result = jnp.minimum(
+        jnp.where(valid, proposed, fallback_h0.astype(clock_dtype)), max_step_arr
+    )
     return jax.lax.stop_gradient(result)
+
+
+def _clock_direction(t0: Array, t1: Array, /) -> Array:
+    return jnp.where(
+        t1 >= t0, jnp.asarray(1.0, dtype=t0.dtype), jnp.asarray(-1.0, dtype=t0.dtype)
+    )
+
+
+def _explicit_step_magnitude(dt0: ArrayLike, dtype: np.dtype[Any], name: str, /) -> Array:
+    dt_mag = jnp.abs(jnp.asarray(dt0, dtype=dtype))
+    return eqx.error_if(
+        dt_mag,
+        ~jnp.isfinite(dt_mag) | (dt_mag <= jnp.asarray(0.0, dtype=dtype)),
+        f"{name} dt0 must be finite and nonzero.",
+    )
 
 
 def _normalize_target_times(
@@ -464,6 +487,7 @@ class _ConstantControllerState(StrictModule):
     nominal_dt: Array
     direction: Array
     pending_jump: Array
+    decision_dtype: np.dtype[Any] = eqx.field(static=True)
 
 
 @final
@@ -507,25 +531,11 @@ class ConstantStepSize(AbstractDifferentialStepController, NonTrainableState):
         del y0, rhs, f0, args, order
         if dt0 is None:
             raise ValueError("ConstantStepSize requires an explicit dt0.")
-        t0_raw = jnp.asarray(t0)
-        dtype = (
-            np.dtype(jnp.dtype(decision_dtype))
-            if decision_dtype is not None
-            else np.dtype(t0_raw.dtype)
-        )
-        t0_arr = t0_raw.astype(dtype)
-        t1_arr = jnp.asarray(t1, dtype=dtype)
-        direction = jnp.where(
-            t1_arr >= t0_arr,
-            jnp.asarray(1.0, dtype=dtype),
-            jnp.asarray(-1.0, dtype=dtype),
-        )
-        dt_mag = jnp.abs(jnp.asarray(dt0, dtype=dtype))
-        dt_mag = eqx.error_if(
-            dt_mag,
-            ~jnp.isfinite(dt_mag) | (dt_mag <= jnp.asarray(0.0, dtype=dtype)),
-            "ConstantStepSize dt0 must be finite and nonzero.",
-        )
+        clock_dtype = inexact_result_type(t0, t1)
+        t0_arr = jnp.asarray(t0, dtype=clock_dtype)
+        t1_arr = jnp.asarray(t1, dtype=clock_dtype)
+        direction = _clock_direction(t0_arr, t1_arr)
+        dt_mag = _explicit_step_magnitude(dt0, clock_dtype, "ConstantStepSize")
         t_prop = t0_arr + direction * dt_mag
         t_next, hit_jump, _ = _clamp_to_targets(
             t0_arr, t_prop, t1_arr, direction, self.step_ts, self.jump_ts
@@ -534,6 +544,11 @@ class ConstantStepSize(AbstractDifferentialStepController, NonTrainableState):
             nominal_dt=jax.lax.stop_gradient(dt_mag),
             direction=direction,
             pending_jump=hit_jump,
+            decision_dtype=(
+                clock_dtype
+                if decision_dtype is None
+                else np.dtype(jnp.dtype(decision_dtype))
+            ),
         )
         return StepProposal(t1=t_next, hit_jump=hit_jump, controller_state=state)
 
@@ -553,14 +568,15 @@ class ConstantStepSize(AbstractDifferentialStepController, NonTrainableState):
         decision_dtype: DTypeLike | None = None,
     ) -> StepAdaptation:
         del y0, y1, error, error_order
+        clock_dtype = controller_state.direction.dtype
         dtype = (
-            np.dtype(jnp.dtype(decision_dtype))
-            if decision_dtype is not None
-            else controller_state.nominal_dt.dtype
+            controller_state.decision_dtype
+            if decision_dtype is None
+            else np.dtype(jnp.dtype(decision_dtype))
         )
-        t0_arr = jnp.asarray(t0, dtype=dtype)
-        t1_arr = jnp.asarray(t1, dtype=dtype)
-        t_final_arr = jnp.asarray(t_final, dtype=dtype)
+        t0_arr = jnp.asarray(t0, dtype=clock_dtype)
+        t1_arr = jnp.asarray(t1, dtype=clock_dtype)
+        t_final_arr = jnp.asarray(t_final, dtype=clock_dtype)
         failed = jnp.asarray(nonlinear_failed, dtype=jnp.bool_)
         keep_step = ~failed
         t0_next = jnp.where(keep_step, t1_arr, t0_arr)
@@ -580,6 +596,7 @@ class ConstantStepSize(AbstractDifferentialStepController, NonTrainableState):
             nominal_dt=controller_state.nominal_dt,
             direction=controller_state.direction,
             pending_jump=hit_jump,
+            decision_dtype=controller_state.decision_dtype,
         )
         status = jnp.where(
             failed,
@@ -602,6 +619,7 @@ class ConstantStepSize(AbstractDifferentialStepController, NonTrainableState):
 class _StepToState(StrictModule):
     direction: Array
     pending_jump: Array
+    decision_dtype: np.dtype[Any] = eqx.field(static=True)
 
 
 @final
@@ -652,23 +670,22 @@ class StepTo(AbstractDifferentialStepController, NonTrainableState):
         decision_dtype: DTypeLike | None = None,
     ) -> StepProposal:
         del y0, dt0, rhs, f0, args, order
-        t0_raw = jnp.asarray(t0)
-        dtype = (
-            np.dtype(jnp.dtype(decision_dtype))
-            if decision_dtype is not None
-            else np.dtype(t0_raw.dtype)
-        )
-        t0_arr = t0_raw.astype(dtype)
-        t1_arr = jnp.asarray(t1, dtype=dtype)
-        direction = jnp.where(
-            t1_arr >= t0_arr,
-            jnp.asarray(1.0, dtype=dtype),
-            jnp.asarray(-1.0, dtype=dtype),
-        )
+        clock_dtype = inexact_result_type(t0, t1)
+        t0_arr = jnp.asarray(t0, dtype=clock_dtype)
+        t1_arr = jnp.asarray(t1, dtype=clock_dtype)
+        direction = _clock_direction(t0_arr, t1_arr)
         t_next, hit_jump, _ = _clamp_to_targets(
             t0_arr, t1_arr, t1_arr, direction, self.ts, self.jump_ts
         )
-        state = _StepToState(direction=direction, pending_jump=hit_jump)
+        state = _StepToState(
+            direction=direction,
+            pending_jump=hit_jump,
+            decision_dtype=(
+                clock_dtype
+                if decision_dtype is None
+                else np.dtype(jnp.dtype(decision_dtype))
+            ),
+        )
         return StepProposal(t1=t_next, hit_jump=hit_jump, controller_state=state)
 
     def adapt_step_size(
@@ -687,14 +704,15 @@ class StepTo(AbstractDifferentialStepController, NonTrainableState):
         decision_dtype: DTypeLike | None = None,
     ) -> StepAdaptation:
         del y0, y1, error, error_order
+        clock_dtype = controller_state.direction.dtype
         dtype = (
-            np.dtype(jnp.dtype(decision_dtype))
-            if decision_dtype is not None
-            else controller_state.direction.dtype
+            controller_state.decision_dtype
+            if decision_dtype is None
+            else np.dtype(jnp.dtype(decision_dtype))
         )
-        t0_arr = jnp.asarray(t0, dtype=dtype)
-        t1_arr = jnp.asarray(t1, dtype=dtype)
-        t_final_arr = jnp.asarray(t_final, dtype=dtype)
+        t0_arr = jnp.asarray(t0, dtype=clock_dtype)
+        t1_arr = jnp.asarray(t1, dtype=clock_dtype)
+        t_final_arr = jnp.asarray(t_final, dtype=clock_dtype)
         failed = jnp.asarray(nonlinear_failed, dtype=jnp.bool_)
         keep_step = ~failed
         t0_next = jnp.where(keep_step, t1_arr, t0_arr)
@@ -712,6 +730,7 @@ class StepTo(AbstractDifferentialStepController, NonTrainableState):
         next_state = _StepToState(
             direction=controller_state.direction,
             pending_jump=hit_jump,
+            decision_dtype=controller_state.decision_dtype,
         )
         status = jnp.where(
             failed,
@@ -939,21 +958,15 @@ class PIDController(AbstractAdaptiveDifferentialStepController, NonTrainableStat
         order: int | None = None,
         decision_dtype: DTypeLike | None = None,
     ) -> StepProposal:
-        t0_raw = jnp.asarray(t0)
+        clock_dtype = inexact_result_type(t0, t1)
         dtype = (
-            np.dtype(jnp.dtype(decision_dtype))
-            if decision_dtype is not None
-            else np.dtype(t0_raw.dtype)
+            clock_dtype if decision_dtype is None else np.dtype(jnp.dtype(decision_dtype))
         )
-        t0_arr = t0_raw.astype(dtype)
-        t1_arr = jnp.asarray(t1, dtype=dtype)
-        direction = jnp.where(
-            t1_arr >= t0_arr,
-            jnp.asarray(1.0, dtype=dtype),
-            jnp.asarray(-1.0, dtype=dtype),
-        )
+        t0_arr = jnp.asarray(t0, dtype=clock_dtype)
+        t1_arr = jnp.asarray(t1, dtype=clock_dtype)
+        direction = _clock_direction(t0_arr, t1_arr)
         if dt0 is not None:
-            dt_mag = jnp.abs(jnp.asarray(dt0, dtype=dtype))
+            dt_mag = _explicit_step_magnitude(dt0, clock_dtype, "PIDController")
         else:
             if rhs is None or f0 is None or order is None:
                 raise ValueError(
@@ -961,7 +974,9 @@ class PIDController(AbstractAdaptiveDifferentialStepController, NonTrainableStat
                 )
             max_span = jnp.abs(t1_arr - t0_arr)
             if self.dtmax is not None:
-                max_span = jnp.minimum(max_span, jnp.asarray(self.dtmax, dtype=dtype))
+                max_span = jnp.minimum(
+                    max_span, jnp.asarray(self.dtmax, dtype=clock_dtype)
+                )
             dt_mag = select_initial_step(
                 rhs,
                 t0_arr,
@@ -975,7 +990,7 @@ class PIDController(AbstractAdaptiveDifferentialStepController, NonTrainableStat
                 max_step=max_span,
                 decision_dtype=dtype,
             )
-        dt_mag = jax.lax.stop_gradient(self._clamp_dt_bounds(dt_mag, dtype))
+        dt_mag = jax.lax.stop_gradient(self._clamp_dt_bounds(dt_mag, clock_dtype))
         t_prop = t0_arr + direction * dt_mag
         t_next, hit_jump, was_clipped = _clamp_to_targets(
             t0_arr, t_prop, t1_arr, direction, self.step_ts, self.jump_ts
@@ -1034,17 +1049,20 @@ class PIDController(AbstractAdaptiveDifferentialStepController, NonTrainableStat
         if error is None:
             raise ValueError("PIDController requires a non-None error estimate.")
         order_val = positive_integer(error_order, "error_order")
+        clock_dtype = controller_state.direction.dtype
         dtype = (
             np.dtype(jnp.dtype(decision_dtype))
             if decision_dtype is not None
-            else controller_state.nominal_dt.dtype
+            else controller_state.prev_error.dtype
         )
-        t0_arr = jnp.asarray(t0, dtype=dtype)
-        t1_arr = jnp.asarray(t1, dtype=dtype)
-        t_final_arr = jnp.asarray(t_final, dtype=dtype)
+        t0_arr = jnp.asarray(t0, dtype=clock_dtype)
+        t1_arr = jnp.asarray(t1, dtype=clock_dtype)
+        t_final_arr = jnp.asarray(t_final, dtype=clock_dtype)
         failed = jnp.asarray(nonlinear_failed, dtype=jnp.bool_)
         one = jnp.asarray(1.0, dtype=dtype)
         eps_floor = jnp.asarray(1e-30, dtype=dtype)
+        prev_err = controller_state.prev_error.astype(dtype)
+        prev_prev_err = controller_state.prev_prev_error.astype(dtype)
 
         err_norm = self._compute_norm(error, y0, y1, dtype)
         e_curr = jax.lax.stop_gradient(err_norm)
@@ -1054,8 +1072,8 @@ class PIDController(AbstractAdaptiveDifferentialStepController, NonTrainableStat
         keep_step = (~failed) & finite_err & (e_curr <= one)
         factor = self._pid_factor(
             e_curr,
-            controller_state.prev_error,
-            controller_state.prev_prev_error,
+            prev_err,
+            prev_prev_err,
             order_val,
             dtype,
         )
@@ -1068,13 +1086,17 @@ class PIDController(AbstractAdaptiveDifferentialStepController, NonTrainableStat
                 jnp.minimum(factor, jnp.asarray(self.safety, dtype=dtype)),
             ),
         )
+        scale_dtype = np.promote_types(clock_dtype, dtype)
+        scaled_dt = (dt_actual.astype(scale_dtype) * factor.astype(scale_dtype)).astype(
+            clock_dtype
+        )
         raw_next_dt = jnp.where(
             keep_step & controller_state.was_clipped,
-            jnp.maximum(dt_actual * factor, controller_state.nominal_dt),
-            dt_actual * factor,
+            jnp.maximum(scaled_dt, controller_state.nominal_dt),
+            scaled_dt,
         )
         next_dt, keep_step, dtmin_hit = self._apply_dt_bounds(
-            raw_next_dt, dt_actual, keep_step, failed, finite_err, dtype
+            raw_next_dt, dt_actual, keep_step, failed, finite_err, clock_dtype
         )
 
         effective_jump = ((~keep_step) & jnp.asarray(made_jump, dtype=jnp.bool_)) | (
@@ -1094,14 +1116,12 @@ class PIDController(AbstractAdaptiveDifferentialStepController, NonTrainableStat
         new_prev = jnp.where(
             effective_jump,
             one,
-            jnp.where(keep_step, safe_e, controller_state.prev_error),
+            jnp.where(keep_step, safe_e, prev_err),
         )
         new_prev_prev = jnp.where(
             effective_jump,
             one,
-            jnp.where(
-                keep_step, controller_state.prev_error, controller_state.prev_prev_error
-            ),
+            jnp.where(keep_step, prev_err, prev_prev_err),
         )
         next_state = _PIDControllerState(
             prev_error=jax.lax.stop_gradient(new_prev),
@@ -1147,6 +1167,7 @@ def _sync_pid_outer_clamp(
 
 
 def _reset_pid_on_jump(inner_state: Any, effective_jump: Array, /) -> Any:
+    """Clear PID error history without changing the proposed step or clip state."""
     if isinstance(inner_state, _PIDControllerState):
         one = jnp.asarray(1.0, dtype=inner_state.prev_error.dtype)
         return _PIDControllerState(
@@ -1156,6 +1177,12 @@ def _reset_pid_on_jump(inner_state: Any, effective_jump: Array, /) -> Any:
             direction=inner_state.direction,
             pending_jump=inner_state.pending_jump,
             was_clipped=inner_state.was_clipped,
+        )
+    if isinstance(inner_state, (_ClipControllerState, _DynamicBreakpointState)):
+        return type(inner_state)(
+            inner_state=_reset_pid_on_jump(inner_state.inner_state, effective_jump),
+            direction=inner_state.direction,
+            pending_jump=inner_state.pending_jump,
         )
     return inner_state
 
@@ -1236,11 +1263,7 @@ class ClipStepSizeController(AbstractDifferentialStepController, NonTrainableSta
         dtype = inner.t1.dtype
         t0_arr = jnp.asarray(t0, dtype=dtype)
         t1_arr = jnp.asarray(t1, dtype=dtype)
-        direction = jnp.where(
-            t1_arr >= t0_arr,
-            jnp.asarray(1.0, dtype=dtype),
-            jnp.asarray(-1.0, dtype=dtype),
-        )
+        direction = _clock_direction(t0_arr, t1_arr)
         t_next, outer_jump, outer_clipped = _clamp_to_targets(
             t0_arr, inner.t1, t1_arr, direction, self.step_ts, self.jump_ts
         )
@@ -1387,11 +1410,7 @@ class DynamicBreakpointController(AbstractDifferentialStepController, NonTrainab
         dtype = inner.t1.dtype
         t0_arr = jnp.asarray(t0, dtype=dtype)
         t1_arr = jnp.asarray(t1, dtype=dtype)
-        direction = jnp.where(
-            t1_arr >= t0_arr,
-            jnp.asarray(1.0, dtype=dtype),
-            jnp.asarray(-1.0, dtype=dtype),
-        )
+        direction = _clock_direction(t0_arr, t1_arr)
         t_next, outer_jump, outer_clipped = _clamp_to_targets(
             t0_arr, inner.t1, t1_arr, direction, self.step_ts, self.jump_ts
         )

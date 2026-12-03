@@ -57,7 +57,13 @@ SingleBubbleIntegrator: TypeAlias = Literal["auto", "explicit", "stiff"]
 ResolvedBubbleIntegrator: TypeAlias = Literal["explicit", "stiff"]
 BubbleDifferentiation: TypeAlias = Literal["reverse", "forward"]
 _ConditionKind: TypeAlias = Literal[
-    "regime", "minimum_radius", "hard_core", "mach", "invalid", "support"
+    "regime",
+    "regime_capacity",
+    "minimum_radius",
+    "hard_core",
+    "mach",
+    "invalid",
+    "support",
 ]
 
 _KIND_STATUS = (
@@ -372,7 +378,7 @@ class _SolveContext(StrictModule):
 
     def split(self, flat: Array, /) -> tuple[Array, Array]:
         if self.has_regimes:
-            return flat[:-1], jnp.rint(jax.lax.stop_gradient(flat[-1])).astype(jnp.int32)
+            return flat[:-2], jnp.rint(jax.lax.stop_gradient(flat[-1])).astype(jnp.int32)
         return flat, self.prepared.initial_regime.astype(jnp.int32)
 
     def physical(self, flat: Array, /) -> tuple[BubbleState, Array]:
@@ -406,7 +412,7 @@ class _SolveContext(StrictModule):
         )
         body = ravel_pytree((derivative, ledger))[0]
         if self.has_regimes:
-            return jnp.concatenate((body, jnp.zeros((1,), dtype=body.dtype)))
+            return jnp.concatenate((body, jnp.zeros((2,), dtype=body.dtype)))
         return body
 
 
@@ -427,11 +433,15 @@ class _BubbleEventCondition(StrictModule):
         state, _ = self.context.physical(y)
         _, regime = self.context.split(y)
         match self.kind:
-            case "regime":
+            case "regime" | "regime_capacity":
                 guards = model.interface.regime_guards(
                     state.radius, state.interface, regime
                 )
-                return guards[self.guard] + policy.regime_hysteresis
+                count = jax.lax.stop_gradient(y[-2])
+                at_capacity = count >= policy.regime_capacity
+                active = at_capacity if self.kind == "regime_capacity" else ~at_capacity
+                margin = guards[self.guard] + policy.regime_hysteresis
+                return jnp.where(active, margin, jnp.ones_like(margin))
             case "minimum_radius":
                 if policy.minimum_radius_ratio is None:
                     raise ValueError(
@@ -488,7 +498,7 @@ class _BubbleRegimeReset(StrictModule):
             regime,
             jnp.asarray(self.guard, dtype=jnp.int32),
         )
-        return y.at[-1].set(next_regime.astype(y.dtype))
+        return y.at[-2].add(1.0).at[-1].set(next_regime.astype(y.dtype))
 
 
 def _bubble_event(context: _SolveContext, /) -> tuple[DifferentialEvent, tuple[int, ...]]:
@@ -520,6 +530,15 @@ def _bubble_event(context: _SolveContext, /) -> tuple[DifferentialEvent, tuple[i
                 guard_plan, hybrid_plan=hybrid_plan
             )
         )
+    for guard in range(guard_count):
+        conditions.append(
+            DifferentialEventCondition(
+                _BubbleEventCondition(context, "regime_capacity", guard),
+                direction=-1,
+                terminal=True,
+                condition_id=f"{plan.plan_id}:regime-capacity-{guard}",
+            )
+        )
     terminal_entries: list[tuple[_ConditionKind, int, BubbleEventKind]] = []
     if policy.minimum_radius_ratio is not None:
         terminal_entries.append(("minimum_radius", -1, BubbleEventKind.MINIMUM_RADIUS))
@@ -548,9 +567,13 @@ def _bubble_event(context: _SolveContext, /) -> tuple[DifferentialEvent, tuple[i
             maximum_steps=100,
         ),
         grazing_tolerance=grazing,
-        maximum_events=policy.regime_capacity if guard_count > 0 else 1,
+        # Reserve one slot for the terminal event without charging it to the regime budget.
+        maximum_events=policy.regime_capacity + 1 if guard_count > 0 else 1,
     )
-    return event, tuple(int(event_kind) for _, _, event_kind in terminal_entries)
+    terminal_kinds = (int(BubbleEventKind.REGIME_TRANSITION),) * guard_count + tuple(
+        int(event_kind) for _, _, event_kind in terminal_entries
+    )
+    return event, terminal_kinds
 
 
 def _native_solver(
@@ -605,23 +628,23 @@ def _regime_tape(
         raise TypeError("Piecewise interface solve requires a native HybridEventTape.")
     guard_count = prepared.plan.model.interface.guard_count
     initial_regime = prepared.initial_regime.astype(jnp.int32)
-    active = (
-        raw.active
-        & (raw.event_indices >= jnp.int32(0))
-        & (raw.event_indices < jnp.int32(guard_count))
-    )
-    safe_before = jnp.where(active[:, None], raw.states_before, initial_flat[None, :])
+    capacity = prepared.plan.events.regime_capacity
+    indices = raw.event_indices[:capacity]
+    states_before = raw.states_before[:capacity]
+    states_after = raw.states_after[:capacity]
+    active = raw.active[:capacity] & (indices >= 0) & (indices < guard_count)
+    safe_before = jnp.where(active[:, None], states_before, initial_flat[None, :])
     before_states, _ = jax.vmap(context.physical)(safe_before)
     zero_f = jnp.asarray(0.0, dtype=jnp.float64)
     return BubbleRegimeTape(
-        jnp.where(active, raw.event_times * prepared.scales.time, zero_f),
+        jnp.where(active, raw.event_times[:capacity] * prepared.scales.time, zero_f),
         jnp.where(
-            active, jnp.rint(raw.states_before[:, -1]).astype(jnp.int32), initial_regime
+            active, jnp.rint(states_before[:, -1]).astype(jnp.int32), initial_regime
         ),
         jnp.where(
-            active, jnp.rint(raw.states_after[:, -1]).astype(jnp.int32), initial_regime
+            active, jnp.rint(states_after[:, -1]).astype(jnp.int32), initial_regime
         ),
-        jnp.where(active, raw.event_indices, jnp.int32(0)).astype(jnp.int32),
+        jnp.where(active, indices, jnp.int32(0)).astype(jnp.int32),
         jnp.where(active, before_states.radius, zero_f),
         jnp.where(
             active,
@@ -669,21 +692,19 @@ def _run_single_pass(
         solver_configuration_id=f"{plan.plan_id}:{plan.integrator}",
     )
     backend_status = jnp.asarray(solution.backend_result, dtype=jnp.int32)
-    cap_exceeded = backend_status == jnp.int32(TemporalStatus.EVENT_CAPACITY_EXCEEDED)
     exhausted = backend_status == jnp.int32(TemporalStatus.MAX_STEPS_REACHED)
-    failed = (~solution.backend_successful) & (~cap_exceeded)
+    failed = ~solution.backend_successful
     mask = jnp.stack(
         tuple(jnp.asarray(value, dtype=jnp.bool_) for value in solution.event_mask)
     )
     terminal_mask = mask[guard_count:]
-    terminal_hit = (
-        solution.event_terminated & jnp.any(terminal_mask) & (~failed) & (~cap_exceeded)
-    )
+    terminal_hit = solution.event_terminated & jnp.any(terminal_mask) & (~failed)
     terminal_kind = jnp.where(
         terminal_hit,
         jnp.asarray(terminal_kinds, dtype=jnp.int32)[jnp.argmax(terminal_mask)],
         int(BubbleEventKind.NONE),
     ).astype(jnp.int32)
+    cap_exceeded = terminal_kind == int(BubbleEventKind.REGIME_TRANSITION)
     kind_status = jnp.asarray([int(value) for value in _KIND_STATUS], dtype=jnp.int32)[
         terminal_kind
     ]
@@ -700,9 +721,6 @@ def _run_single_pass(
             kind_status,
         ),
     ).astype(jnp.int32)
-    event_kind = jnp.where(
-        cap_exceeded, int(BubbleEventKind.REGIME_TRANSITION), terminal_kind
-    ).astype(jnp.int32)
     terminal_ok = solution.terminal_valid & jnp.all(jnp.isfinite(solution.terminal_state))
     end_time = jnp.where(terminal_ok, solution.terminal_time, 0.0)
     end_state = jnp.where(terminal_ok, solution.terminal_state, flat)
@@ -713,14 +731,14 @@ def _run_single_pass(
         end_time,
         end_state,
         status,
-        event_kind,
+        terminal_kind,
         tape,
         saved,
         saved_valid,
         jnp.asarray(solution.stats["num_accepted_steps"], dtype=jnp.int32),
         jnp.asarray(solution.stats["num_rejected_steps"], dtype=jnp.int32),
         tape.count + jnp.int32(1),
-        solution.backend_successful | cap_exceeded,
+        solution.backend_successful,
     )
 
 
@@ -755,7 +773,17 @@ def _integrate(prepared: PreparedSingleBubble, /) -> tuple[_SolveContext, _Solve
     )
     body, _ = ravel_pytree(initial_scaled)
     flat = (
-        jnp.concatenate((body, prepared.initial_regime.astype(jnp.float64)[None]))
+        jnp.concatenate(
+            (
+                body,
+                jnp.stack(
+                    (
+                        jnp.zeros((), body.dtype),
+                        prepared.initial_regime.astype(body.dtype),
+                    )
+                ),
+            )
+        )
         if has_regimes
         else body
     )

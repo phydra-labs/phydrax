@@ -7,7 +7,8 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from functools import lru_cache
 from typing import assert_never, final, Literal, NamedTuple, TypeAlias
 
 import equinox as eqx
@@ -17,6 +18,7 @@ import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
 from jax import Array
+from jax.custom_batching import sequential_vmap
 from jax.typing import ArrayLike, DTypeLike
 
 from .._strict import StrictModule
@@ -200,6 +202,16 @@ def _resolve_dtype(dtype: DTypeLike, /) -> BrownianDType:
     )
 
 
+def _validate_brownian_key(key: PRNGKey, name: str, /) -> Array:
+    validated = parse(key, PRNGKey, name)
+    if str(jr.key_impl(validated)) == "unsafe_rbg":
+        raise ValueError(
+            f"{name}: unsafe_rbg fold_in collisions are incompatible with "
+            "hierarchical Brownian key addresses."
+        )
+    return validated
+
+
 def _resolve_shape(shape: Sequence[int], /) -> tuple[int, ...]:
     if isinstance(shape, (str, bytes)) or not isinstance(shape, Sequence):
         raise TypeError("VirtualBrownianTree shape must be a sequence of integers.")
@@ -350,6 +362,24 @@ def _chen_compose(
             assert_never(levy_area)
 
 
+@lru_cache(maxsize=32)
+def _sequential_normal_sampler(
+    shape: tuple[int, ...], dtype: jnp.dtype, /
+) -> Callable[[Array], Array]:
+    @sequential_vmap
+    def draw(key: Array) -> Array:
+        return jr.normal(key, shape, dtype)
+
+    return draw
+
+
+def _draw_normal(key: Array, shape: tuple[int, ...], dtype: jnp.dtype, /) -> Array:
+    # JAX's RBG samplers otherwise use only the first key under vmap.
+    if str(jr.key_impl(key)) == "rbg":
+        return _sequential_normal_sampler(shape, dtype)(key)
+    return jr.normal(key, shape, dtype)
+
+
 def _draw_root(
     root_key: Array,
     shape: tuple[int, ...],
@@ -363,15 +393,15 @@ def _draw_root(
     match levy_area:
         case "brownian":
             return tree_key, _TreeValues(
-                w=jr.normal(term_key, shape, dtype), h=None, k=None
+                w=_draw_normal(term_key, shape, dtype), h=None, k=None
             )
         case "space_time":
-            zs = jr.normal(term_key, (2, *shape), dtype)
+            zs = _draw_normal(term_key, (2, *shape), dtype)
             w0 = zs[0]
             h0 = zs[1] * jnp.asarray(1.0 / math.sqrt(12.0), dtype=dtype)
             return tree_key, _TreeValues(w=w0, h=h0, k=None)
         case "space_time_time":
-            zs = jr.normal(term_key, (3, *shape), dtype)
+            zs = _draw_normal(term_key, (3, *shape), dtype)
             w0 = zs[0]
             h0 = zs[1] * jnp.asarray(1.0 / math.sqrt(12.0), dtype=dtype)
             k0 = zs[2] * jnp.asarray(1.0 / math.sqrt(720.0), dtype=dtype)
@@ -460,7 +490,7 @@ def _midpoint_split(
     Jelinčič–Foster–Kidger (2024) Theorem 3.7 for ``space_time_time``.
     """
     mid_key = jr.fold_in(key, jnp.uint32(0))
-    zs = jr.normal(mid_key, _midpoint_normal_shape(shape, levy_area), dtype)
+    zs = _draw_normal(mid_key, _midpoint_normal_shape(shape, levy_area), dtype)
     return _midpoint_from_normals(zs, width, values, dtype, levy_area)
 
 
@@ -503,6 +533,44 @@ def _deterministic_leaf_prefix(
             assert_never(levy_area)
 
 
+def _deterministic_leaf_interval(
+    alpha: Array,
+    span: Array,
+    values: _TreeValues,
+    dtype: jnp.dtype,
+    levy_area: LevyAreaKind,
+    /,
+) -> _TreeValues:
+    """Restrict the terminal polynomial without subtracting large prefixes."""
+    a = jnp.asarray(alpha, dtype=dtype)
+    d = jnp.asarray(span, dtype=dtype)
+    if levy_area == "brownian":
+        return _TreeValues(w=d * values.w, h=None, k=None)
+
+    # For p(x) = x W + 6 x (1-x) H + 120 x (1-x) (1/2-x) K,
+    # integrate the re-centered polynomial p(a+d*x)-p(a) on x in [0, 1].
+    one = jnp.asarray(1.0, dtype=dtype)
+    centered = one - (a + a + d)
+    h = _require_array(values.h, "H")
+    w_slope = values.w + jnp.asarray(6.0, dtype=dtype) * centered * h
+    d2 = d * d
+    if levy_area == "space_time":
+        return _TreeValues(w=d * w_slope, h=d2 * h, k=None)
+    k = _require_array(values.k, "K")
+    quarter = jnp.asarray(0.25, dtype=dtype)
+    w_slope = (
+        w_slope
+        + (jnp.asarray(120.0, dtype=dtype) * quarter)
+        * (jnp.asarray(3.0, dtype=dtype) * centered * centered + d2 - one)
+        * k
+    )
+    return _TreeValues(
+        w=d * w_slope,
+        h=d2 * (h + jnp.asarray(30.0, dtype=dtype) * centered * k),
+        k=d2 * d * k,
+    )
+
+
 def _rescale_increment(
     inc: _ScaledIncrement,
     factor: Array,
@@ -534,6 +602,13 @@ def _rescale_increment(
             assert_never(levy_area)
 
 
+def _leaf_subcell_index(alpha: Array, /) -> Array:
+    return jnp.minimum(
+        jnp.floor(alpha * jnp.float64(1 << _LEAF_SUB_DEPTH)).astype(jnp.uint32),
+        jnp.uint32((1 << _LEAF_SUB_DEPTH) - 1),
+    )
+
+
 def _leaf_prefix_scaled(
     key: Array,
     width: Array,
@@ -544,8 +619,8 @@ def _leaf_prefix_scaled(
     dtype: jnp.dtype,
     levy_area: LevyAreaKind,
     /,
-) -> _ScaledIncrement:
-    """Evaluate exact Chen-consistent sub-dyadic prefix on ``[0, alpha]`` inside a leaf.
+) -> tuple[_ScaledIncrement, _TreeValues]:
+    """Return a Chen-consistent prefix and the terminal subcell's values.
 
     Refines the leaf by ``_LEAF_SUB_DEPTH`` dyadic levels with heap-indexed node
     keys so any two queries in the same leaf share ancestor bridge modes while
@@ -555,15 +630,14 @@ def _leaf_prefix_scaled(
     leaf_key = jr.fold_in(key, jnp.uint32(3))
     sub_scale = jnp.float64(1 << _LEAF_SUB_DEPTH)
     sub_cell_w = jnp.float64(1.0 / (1 << _LEAF_SUB_DEPTH))
-    max_cell = jnp.uint32((1 << _LEAF_SUB_DEPTH) - 1)
-    cell_idx = jnp.minimum(jnp.floor(alpha * sub_scale).astype(jnp.uint32), max_cell)
+    cell_idx = _leaf_subcell_index(alpha)
 
     levels = jnp.arange(_LEAF_SUB_DEPTH, dtype=jnp.uint32)
     shifts = jnp.uint32(_LEAF_SUB_DEPTH) - levels
     node_ids = (jnp.uint32(1) << levels) + (cell_idx >> shifts)
     draw_shape = _midpoint_normal_shape(shape, levy_area)
     node_keys = jax.vmap(lambda nid: jr.fold_in(leaf_key, nid))(node_ids)
-    zs_all = jax.vmap(lambda k: jr.normal(k, draw_shape, dtype))(node_keys)
+    zs_all = jax.vmap(lambda k: _draw_normal(k, draw_shape, dtype))(node_keys)
     bits = ((cell_idx >> (shifts - jnp.uint32(1))) & jnp.uint32(1)) != jnp.uint32(0)
     widths_rel = jnp.float64(0.5) ** jnp.arange(_LEAF_SUB_DEPTH, dtype=jnp.float64)
 
@@ -595,7 +669,7 @@ def _leaf_prefix_scaled(
     rem_pref = _deterministic_leaf_prefix(rem_alpha, cur, dtype, levy_area)
     rem_scaled = _to_scaled(rem_width, rem_pref, dtype, levy_area)
     leaf_inc = _chen_compose(acc, rem_scaled, dtype, levy_area)
-    return _rescale_increment(leaf_inc, leaf_scale, dtype, levy_area)
+    return _rescale_increment(leaf_inc, leaf_scale, dtype, levy_area), cur
 
 
 def _zero_scaled(
@@ -642,7 +716,7 @@ class VirtualBrownianTree(StrictModule, NonTrainableState):
         max_depth: int | None = None,
         sign: ArrayLike = 1.0,
     ) -> None:
-        validated_key = parse(key, PRNGKey, "key")
+        validated_key = _validate_brownian_key(key, "key")
         resolved_shape = _resolve_shape(shape)
         dtype_name = _resolve_dtype(dtype)
         resolved_levy = parse(levy_area, LevyAreaKind, "levy_area")
@@ -857,7 +931,7 @@ class VirtualBrownianTree(StrictModule, NonTrainableState):
                 jnp.float64(0.0),
                 jnp.float64(1.0),
             )
-            scaled_prefix = _leaf_prefix_scaled(
+            scaled_prefix, _ = _leaf_prefix_scaled(
                 final_state.key,
                 final_state.width,
                 alpha,
@@ -964,8 +1038,13 @@ class VirtualBrownianTree(StrictModule, NonTrainableState):
             run_flag, cur_vals = carry
             a_lo = jnp.clip((lo - lca.s) / lca.width, jnp.float64(0.0), jnp.float64(1.0))
             a_hi = jnp.clip((hi - lca.s) / lca.width, jnp.float64(0.0), jnp.float64(1.0))
-            leaf_scale = lca.width * inv_span
-            s_lo = _leaf_prefix_scaled(
+            sub_width = jnp.float64(1.0 / (1 << _LEAF_SUB_DEPTH))
+            sub_start = _leaf_subcell_index(a_lo).astype(jnp.float64) * sub_width
+            same_subcell = a_hi <= sub_start + sub_width
+            # Do not create separately magnified H/K prefixes to cancel when
+            # both endpoints can be evaluated directly in one polynomial piece.
+            leaf_scale = jnp.where(same_subcell, jnp.float64(1.0), lca.width * inv_span)
+            s_lo, cell_values = _leaf_prefix_scaled(
                 lca.key,
                 lca.width,
                 a_lo,
@@ -975,7 +1054,7 @@ class VirtualBrownianTree(StrictModule, NonTrainableState):
                 dtype,
                 self.levy_area,
             )
-            s_hi = _leaf_prefix_scaled(
+            s_hi, _ = _leaf_prefix_scaled(
                 lca.key,
                 lca.width,
                 a_hi,
@@ -986,7 +1065,15 @@ class VirtualBrownianTree(StrictModule, NonTrainableState):
                 self.levy_area,
             )
             diff = _chen_compose(_invert_scaled(s_lo), s_hi, dtype, self.levy_area)
-            sub_vals = _TreeValues(w=diff.w, h=diff.bar_h, k=diff.bar_k)
+            composed = _TreeValues(w=diff.w, h=diff.bar_h, k=diff.bar_k)
+            local = _deterministic_leaf_interval(
+                (a_lo - sub_start) / sub_width,
+                (span / lca.width) / sub_width,
+                cell_values,
+                dtype,
+                self.levy_area,
+            )
+            sub_vals = _select_values(same_subcell, local, composed)
             return jnp.asarray(False, dtype=jnp.bool_), _select_values(
                 run_flag, sub_vals, cur_vals
             )

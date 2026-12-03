@@ -174,6 +174,8 @@ def test_regime_capacity_refusal_is_reported() -> None:
         base.model,
         base.drive,
         np.asarray(base.save_times),
+        relative_tolerance=base.relative_tolerance,
+        absolute_tolerance=base.absolute_tolerance,
         events=bd.BubbleEventPolicy(regime_capacity=2),
     )
     result = bd.solve_single_bubble(plan.prepare(RADIUS))
@@ -181,6 +183,37 @@ def test_regime_capacity_refusal_is_reported() -> None:
     assert bool(result.evidence.regime_tape.capacity_exceeded)
     assert int(result.evidence.regime_tape.count) == 2
     assert not bool(result.successful)
+    reference = bd.solve_single_bubble(base.prepare(RADIUS))
+    assert float(result.terminal_time) == pytest.approx(
+        float(reference.evidence.regime_tape.times[2]), rel=1e-7, abs=0.0
+    )
+    assert float(result.terminal_state.radius) == pytest.approx(
+        float(reference.evidence.regime_tape.radius[2]), rel=1e-7, abs=0.0
+    )
+
+
+def test_physical_terminal_event_does_not_consume_a_regime_slot() -> None:
+    shell = bd.MarmottantShell(0.55, 0.02, 0.072, 1.5e-8)
+    base = _marmottant_plan(shell, 5.0e4)
+    minimum_ratio = 0.9822  # Just below the buckling radius ratio, about 0.9823.
+    plan = bd.SingleBubblePlan(
+        base.model,
+        base.drive,
+        np.asarray(base.save_times),
+        integrator="explicit",
+        events=bd.BubbleEventPolicy(
+            regime_capacity=1, minimum_radius_ratio=minimum_ratio
+        ),
+    )
+    result = bd.solve_single_bubble(plan.prepare(RADIUS))
+
+    assert int(result.status) == bd.BubbleDynamicsStatus.MINIMUM_RADIUS
+    assert bool(result.successful)
+    assert int(result.evidence.regime_tape.count) == 1
+    assert not bool(result.evidence.regime_tape.capacity_exceeded)
+    assert float(result.terminal_state.radius) == pytest.approx(
+        RADIUS * minimum_ratio, rel=5e-7, abs=0.0
+    )
 
 
 def test_marmottant_single_pass_hybrid_forward_and_reverse_ad_agree() -> None:

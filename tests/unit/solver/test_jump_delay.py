@@ -279,3 +279,51 @@ def test_jump_delay_frozen_replay_adjoint_matches_checkpointed_and_fd() -> None:
     assert jnp.allclose(val_rep, val_cp, rtol=1e-9, atol=1e-9)
     assert jnp.allclose(grad_rep, grad_cp, rtol=1e-7, atol=1e-8)
     assert jnp.allclose(grad_rep, fd_grad, rtol=1e-4, atol=1e-5)
+
+
+def test_prescribed_jump_waits_for_exact_time_in_forward_and_replay() -> None:
+    step_time = 0.25
+    gap = 2.0**-50
+    jump_time = step_time + gap
+    times = jnp.asarray([step_time, jump_time], dtype=jnp.float64)
+    events = _events([jump_time], [1.0])
+
+    # The short step contributes to the jump state only if replay starts it
+    # at the same clock time as the forward solve.
+    def loss(rate: jax.Array) -> tuple[jax.Array, jax.Array]:
+        base = phx.solver.DelayDifferentialProblem(
+            lambda time, state, memory, args: jnp.where(
+                time == step_time,
+                jnp.full_like(state, args / gap),
+                jnp.zeros_like(state),
+            ),
+            lambda time, args: jnp.zeros((1,), dtype=jnp.float64),
+            (phx.solver.ConstantDelay("lag", 0.5),),
+            t0=0.0,
+            t1=0.5,
+            args=rate,
+        )
+        problem = phx.solver.JumpDelayProblem(
+            base,
+            lambda time, state, memory, channel, mark, args: state + mark,
+            mark_shape=(1,),
+        )
+        solution = phx.solver.solve_jump_delay(
+            problem,
+            events,
+            save_times=times,
+            solver=phx.solver.Euler(),
+            stepsize_controller=phx.solver.ConstantStepSize(),
+            adjoint=phx.solver.FrozenScheduleReplayAdjoint(),
+            dt0=step_time,
+            discontinuity_depth=0,
+            max_steps=8,
+        )
+        return solution.states[1, 0], solution.states[0, 0]
+
+    (post_jump, before_jump), gradient = jax.value_and_grad(loss, has_aux=True)(
+        jnp.asarray(1.0, dtype=jnp.float64)
+    )
+    assert before_jump == 0.0
+    assert post_jump == 2.0
+    assert gradient == 1.0

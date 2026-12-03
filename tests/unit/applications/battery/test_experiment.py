@@ -41,6 +41,7 @@ from phydrax.solver import (
     DAETerminationStatus,
     DifferentialAlgebraicProblem,
     DifferentialProblem,
+    DiffraxMethod,
     Euler,
     ForwardModeAdjoint,
     FrozenScheduleReplayAdjoint,
@@ -63,6 +64,7 @@ class RampAdapter(StrictModule, NonTrainableState):
     observable_names: tuple[str, ...] = eqx.field(static=True)
     observable_units: tuple[str, ...] = eqx.field(static=True)
     domain_upper: float = eqx.field(static=True)
+    time_gain: float = eqx.field(static=True)
     voltage_current_gain: float = eqx.field(static=True)
     ledger_valid: bool = eqx.field(static=True)
 
@@ -73,6 +75,7 @@ class RampAdapter(StrictModule, NonTrainableState):
         domain_upper: Any = jnp.inf,
         voltage_current_gain: Any = 0.0,
         ledger_valid: Any = True,
+        time_gain: float = 0.0,
     ) -> None:
         self.model_id = f"test:ramp:{equation_form}"
         self.equation_form = equation_form
@@ -85,6 +88,7 @@ class RampAdapter(StrictModule, NonTrainableState):
         self.domain_upper = float(domain_upper)
         self.voltage_current_gain = float(voltage_current_gain)
         self.ledger_valid = bool(ledger_valid)
+        self.time_gain = time_gain
 
     def prepare(self, /) -> Any:
         return self.model_id
@@ -104,7 +108,7 @@ class RampAdapter(StrictModule, NonTrainableState):
         def drift(time: Any, state: Any, runtime: Any) -> Any:
             return {
                 "charge": jnp.asarray(
-                    (runtime.current(time, state["charge"]),),
+                    (runtime.current(time, state["charge"]) + self.time_gain * time,),
                     dtype=state["charge"].dtype,
                 )
             }
@@ -946,6 +950,39 @@ def test_ode_solve_plan_validation_and_implicit_solver_execution() -> None:
         np.asarray((4.0, 4.5, 5.0, 5.0, 5.0)),
         atol=1.0e-6,
     )
+
+
+@pytest.mark.parametrize("currents", [(1.0,), (1.0, -2.0)], ids=["single", "scanned"])
+def test_kvaerno_keeps_physical_stage_time_with_segment_held_current(
+    currents: tuple[float, ...],
+) -> None:
+    protocol = BatteryProtocolPlan(tuple(CurrentStepPlan(1.0) for _ in currents))
+    grid = tuple(float(i) for i in range(len(currents) + 1))
+    solve_plan = BatteryODESolvePlan(solver=Kvaerno5(), stepsize_controller=StepTo(grid))
+    prepared = _experiment(
+        protocol, solve_plan, model=RampAdapter(time_gain=1.0), save_times=grid
+    ).prepare()
+    result = prepared.run(
+        (), jnp.asarray((4.0,)), BatteryProtocolValues(protocol, jnp.asarray(currents))
+    )
+
+    assert bool(result.successful)
+    # q' = I + t: the first interval adds 1.5 C; the second subtracts 0.5 C.
+    expected = (4.0, 5.5, 5.0)[: len(grid)]
+    np.testing.assert_allclose(result.outputs.values[:, 0], expected, atol=1e-10)
+
+
+def test_diffrax_adaptive_battery_preserves_protocol_transitions() -> None:
+    diffrax = pytest.importorskip("diffrax")
+    protocol = BatteryProtocolPlan((CurrentStepPlan(1.0), CurrentStepPlan(1.0)))
+    solve_plan = BatteryODESolvePlan(solver=DiffraxMethod(diffrax.Tsit5()), dt0=0.75)
+    prepared = _experiment(protocol, solve_plan, save_times=(0.0, 1.0, 2.0)).prepare()
+    result = prepared.run(
+        (), jnp.asarray((4.0,)), BatteryProtocolValues(protocol, jnp.asarray((1.0, -2.0)))
+    )
+
+    assert bool(result.successful)
+    np.testing.assert_allclose(result.outputs.values[:, 0], (4.0, 5.0, 3.0), atol=1e-8)
 
 
 class _ParameterizedRampAdapter(StrictModule, NonTrainableState):

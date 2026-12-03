@@ -55,6 +55,29 @@ def test_fixed_delay_solvers_execute_through_unified_api() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    "segmented", [pytest.param(False, id="whole"), pytest.param(True, id="segmented")]
+)
+def test_delay_rejects_steady_state_event(segmented: bool) -> None:
+    event = phx.solver.DifferentialEvent(
+        (
+            phx.solver.DifferentialEventCondition(lambda t, y, args: t - 0.125),
+            {"steady": phx.solver.SteadyStateCondition()},
+        )
+    )
+    solve = phx.solver.solve_delay_segmented if segmented else phx.solver.solve_delay
+
+    with pytest.raises(ValueError, match="SteadyStateCondition.*history-bound"):
+        solve(
+            _piecewise_problem(scale=0.0, t1=0.25),
+            save_times=jnp.asarray([0.25]),
+            solver=phx.solver.Euler(),
+            dt0=0.125,
+            event=event,
+            max_discontinuities=8,
+        )
+
+
 def test_fixed_controller_shortens_a_step_at_propagated_discontinuity() -> None:
     solution = phx.solver.solve_delay(
         _piecewise_problem(),
@@ -293,3 +316,38 @@ def test_event_capacity_exceeded_does_not_commit_rejected_event() -> None:
     assert jnp.allclose(solution.states[1, 0], 10.2, atol=1e-10)
     assert solution.interpolation is not None
     assert float(solution.interpolation.final_time) < 0.45
+
+
+def test_rolling_history_retains_lookback_after_an_interior_event() -> None:
+    event = phx.solver.DifferentialEventCondition(
+        lambda time, state, args: time - 0.8125, terminal=False
+    )
+
+    def terminal(rate: jax.Array) -> jax.Array:
+        problem = phx.solver.DelayDifferentialProblem(
+            lambda time, state, memory, args: args * memory["lag"],
+            lambda time, args: jnp.ones((1,), dtype=jnp.float64),
+            (phx.solver.ConstantDelay("lag", 0.625),),
+            t0=0.0,
+            t1=1.0,
+            args=rate,
+        )
+        solution = phx.solver.solve_delay(
+            problem,
+            save_times=jnp.asarray([1.0], dtype=jnp.float64),
+            solver=phx.solver.Euler(),
+            stepsize_controller=phx.solver.ConstantStepSize(),
+            adjoint=phx.solver.FrozenScheduleReplayAdjoint(),
+            dt0=0.25,
+            history_mode="rolling",
+            history_capacity=5,
+            event=event,
+            discontinuity_depth=0,
+            max_steps=8,
+            throw=True,
+        )
+        return solution.states[0, 0]
+
+    value, gradient = jax.value_and_grad(terminal)(jnp.asarray(1.0, dtype=jnp.float64))
+    assert jnp.isclose(value, 2.04296875, rtol=0.0, atol=1e-10)
+    assert jnp.isclose(gradient, 1.0859375, rtol=0.0, atol=1e-10)

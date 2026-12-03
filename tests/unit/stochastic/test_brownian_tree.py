@@ -298,6 +298,55 @@ def test_strict_jax_jit_vmap_and_determinism(
         np.testing.assert_array_equal(np.asarray(incs[0]), -np.asarray(incs[1]))
 
 
+def test_rbg_path_batch_matches_scalar_key_evaluation() -> None:
+    keys = jr.split(jr.key(7, impl="rbg"), 2)
+
+    def evaluate(key: Array, start: Array, end: Array) -> Array:
+        tree = VirtualBrownianTree(0.0, 1.0, 0.5, (), key)
+        return tree.evaluate_increment(start, end)
+
+    starts = jnp.array([0.0, 0.502], dtype=jnp.float64)
+    ends = jnp.array([1.0, 0.706], dtype=jnp.float64)
+    batched = jax.jit(jax.vmap(evaluate))(keys, starts, ends)
+    expected = jnp.stack(
+        (evaluate(keys[0], starts[0], ends[0]), evaluate(keys[1], starts[1], ends[1]))
+    )
+    np.testing.assert_allclose(np.asarray(batched), np.asarray(expected), rtol=1e-13)
+
+
+@pytest.mark.parametrize("half_width", [2.0**-32, 2.0**-10], ids=["tiny", "wide"])
+def test_float32_tree_preserves_levy_areas_within_one_subcell(half_width: float) -> None:
+    tree = VirtualBrownianTree(
+        0.0, 1.0, 1.0, (), jr.key(7), dtype=jnp.float32, levy_area="space_time_time"
+    )
+    # Use a symmetric subinterval of one terminal cell. The cubic interpolation
+    # preserves scaled H and K under a restriction centered at its midpoint.
+    left, right = 1.0 / 128.0, 2.0 / 128.0
+    midpoint = (left + right) * 0.5
+    full = tree.evaluate(left, right)
+    inner = tree.evaluate(midpoint - half_width, midpoint + half_width)
+    assert isinstance(full, SpaceTimeTimeLevyArea)
+    assert isinstance(inner, SpaceTimeTimeLevyArea)
+    ratio = 2.0 * half_width / (right - left)
+    w, h, k = (float(full.W), float(full.H), float(full.K))
+    np.testing.assert_allclose(
+        np.array([inner.W, inner.H, inner.K], dtype=np.float64),
+        [ratio * (w + 30.0 * (ratio * ratio - 1.0) * k), ratio**2 * h, ratio**3 * k],
+        rtol=2e-6,
+        atol=0.0,
+    )
+
+
+def test_virtual_brownian_tree_rejects_unsafe_rbg_key() -> None:
+    with pytest.raises(ValueError, match="unsafe_rbg fold_in collisions"):
+        VirtualBrownianTree(0.0, 1.0, 1e-3, (), jr.key(0, impl="unsafe_rbg"))
+
+
+def test_wiener_realization_rejects_unsafe_rbg_key() -> None:
+    with pytest.raises(ValueError, match="unsafe_rbg fold_in collisions"):
+        WienerRealization(jr.key(0, impl="unsafe_rbg"), (1,), support=(0.0, 1.0))
+
+
 def test_constructor_contracts_key_refusal_max_depth_and_roles() -> None:
     # Legacy uint32[2] PRNGKey is refused
     with pytest.raises(TypeError, match="typed PRNG key"):

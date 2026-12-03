@@ -37,6 +37,7 @@ from ..linalg import (
     FunctionLinearOperator,
     GMRES,
     LinearSolvePolicy,
+    LinearSolveResult,
     LinearSolveStatus,
     LinearSystem,
     OperatorPreconditioner,
@@ -368,11 +369,12 @@ def _krylov_solve_policy(
     policy: ImplicitStagePolicy,
     *,
     preconditioner: OperatorPreconditioner | None = None,
-    tight_tol: bool = False,
+    derivative_dtype: np.dtype[Any] | None = None,
 ) -> LinearSolvePolicy:
     base = policy.linear_policy
-    if tight_tol:
-        tol = TolerancePolicy(relative=1e-12, absolute=1e-14)
+    if derivative_dtype is not None:
+        roundoff = 10.0 * float(np.finfo(_real_dtype(derivative_dtype)).eps)
+        tol = TolerancePolicy(relative=max(1e-12, roundoff), absolute=1e-14)
     elif base is not None:
         tol = base.tolerance
     else:
@@ -493,9 +495,8 @@ def _run_newton_loop(
         conv_step = (contracting & (est_err <= kappa)) | (
             step_norm <= kappa * jnp.asarray(1e-2, dtype=rdtype)
         )
-        # Skip trailing RHS evaluation when the step-contraction criterion already
-        # certifies convergence or the linear solve / increment is already invalid.
-        need_res = lin_ok & dk_finite & (~conv_step)
+        # A small correction can still enter a region where the RHS is undefined.
+        need_res = lin_ok & dk_finite
         res_next = jax.lax.cond(
             unvmap_any(need_res),
             lambda _: residual_fn(dk_next),
@@ -896,15 +897,15 @@ def _solve_unrolled_newton(
     residual_fn: Callable[[Array], Array],
     f_coords: Callable[[Array], Array],
     y_pred_coords: Array,
+    scale_ref: Array,
     h_gamma: Array,
     space: ArraySpace,
     policy: ImplicitStagePolicy,
     use_dense: bool,
     /,
-) -> tuple[Array, Array]:
-    """Differentiable fixed-step Newton unroll for ``differentiation_mode='unrolled'``."""
+) -> tuple[Array, Array, Array]:
+    """Differentiate the fixed Newton iteration budget, retaining failure evidence."""
     cdtype = space.dtype
-    dk = jnp.zeros_like(y_pred_coords)
     if use_dense:
         eye = jnp.eye(space.size, dtype=cdtype)
         jac = jax.jacfwd(
@@ -912,32 +913,60 @@ def _solve_unrolled_newton(
         )(y_pred_coords)
         w_mat = eye - _scalar_for_leaf(h_gamma, eye) * jac
         fac = _factorize_matrix(w_mat, space, policy)
-        for _ in range(policy.max_newton_steps):
-            res = residual_fn(dk)
-            dk = dk - jnp.asarray(fac.solve(res).value, dtype=cdtype)
+
+        def dense_step(_: Array, res: Array) -> tuple[Array, Array]:
+            linear = fac.solve(res)
+            return jnp.asarray(linear.value, dtype=cdtype), linear.status
+
+        solve_step = dense_step
     else:
         krylov_pol = _krylov_solve_policy(policy)
-        for _ in range(policy.max_newton_steps):
-            res = residual_fn(dk)
 
+        def krylov_step(dk: Array, res: Array) -> tuple[Array, Array]:
             def jvp_action(vec: PyTree[Array]) -> Array:
                 return jax.jvp(residual_fn, (dk,), (jnp.asarray(vec, dtype=cdtype),))[1]
 
             op = FunctionLinearOperator(
                 jvp_action, source=space, target=space, closure_convert=False
             )
-            dk = dk - jnp.asarray(
-                linalg_solve(LinearSystem(op), res, policy=krylov_pol).value,
-                dtype=cdtype,
-            )
-    final_res = residual_fn(dk)
-    ok = jnp.all(jnp.isfinite(dk)) & jnp.all(jnp.isfinite(final_res))
-    status = jnp.where(
-        ok,
-        temporal_status_array(TemporalStatus.SUCCESS),
-        temporal_status_array(TemporalStatus.NONFINITE_STATE),
+            linear = linalg_solve(LinearSystem(op), res, policy=krylov_pol)
+            return jnp.asarray(linear.value, dtype=cdtype), linear.status
+
+        solve_step = krylov_step
+
+    success = temporal_status_array(TemporalStatus.SUCCESS)
+    nonfinite = temporal_status_array(TemporalStatus.NONFINITE_STATE)
+    linear_failed = temporal_status_array(TemporalStatus.LINEAR_SOLVE_FAILED)
+    dk0 = jnp.zeros_like(y_pred_coords)
+    res0 = residual_fn(dk0)
+    status0 = jnp.where(jnp.all(jnp.isfinite(res0)), success, nonfinite)
+    type Carry = tuple[Array, Array, Array, Array]
+
+    def attempt(carry: Carry) -> Carry:
+        dk, res, _, iterations = carry
+        delta, lin_status = solve_step(dk, res)
+        lin_ok = (lin_status == jnp.int32(LinearSolveStatus.SUCCESS)) & jnp.all(
+            jnp.isfinite(delta)
+        )
+        dk_next = dk - jnp.where(lin_ok, delta, jnp.zeros_like(delta))
+        res_next = residual_fn(dk_next)
+        finite = jnp.all(jnp.isfinite(dk_next)) & jnp.all(jnp.isfinite(res_next))
+        status = jnp.where(lin_ok, jnp.where(finite, success, nonfinite), linear_failed)
+        return dk_next, res_next, status, iterations + jnp.int32(1)
+
+    def body(_: Array, carry: Carry) -> Carry:
+        return jax.lax.cond(carry[2] == success, attempt, lambda value: value, carry)
+
+    dk, final_res, status, iterations = jax.lax.fori_loop(
+        0, policy.max_newton_steps, body, (dk0, res0, status0, jnp.int32(0))
     )
-    return dk, status
+    residual_norm = _coord_wrms_norm(final_res, scale_ref, policy.rtol, policy.atol)
+    status = jnp.where(
+        (status == success) & (residual_norm > policy.kappa),
+        temporal_status_array(TemporalStatus.NONLINEAR_SOLVE_FAILED),
+        status,
+    )
+    return dk, status, iterations
 
 
 def _make_lu_preconditioner(
@@ -958,6 +987,11 @@ def _make_lu_preconditioner(
         apply_inverse, source=space, target=space, closure_convert=False
     )
     return OperatorPreconditioner(inv_op)
+
+
+def _checked_derivative_value(result: LinearSolveResult, /) -> Array:
+    value = jnp.asarray(result.value)
+    return jnp.where(result.successful, value, jnp.full_like(value, jnp.nan))
 
 
 def _solve_dense_lu_derivative(
@@ -985,11 +1019,11 @@ def _solve_dense_lu_derivative(
 
         matrix_r = jax.jacfwd(real_action)(jnp.zeros((2 * size,), dtype=rdtype))
         fac_r = _factorize_matrix(matrix_r, real_space, policy)
-        solved_r = jnp.asarray(fac_r.solve(to_real(safe_rhs)).value, dtype=rdtype)
-        return from_real(solved_r).astype(space.dtype)
+        solved_r = _checked_derivative_value(fac_r.solve(to_real(safe_rhs)))
+        return from_real(solved_r.astype(rdtype)).astype(space.dtype)
     matrix = jax.jacfwd(action)(jnp.zeros_like(safe_rhs))
     fac = _factorize_matrix(matrix, space, policy)
-    return jnp.asarray(fac.solve(safe_rhs).value, dtype=space.dtype)
+    return _checked_derivative_value(fac.solve(safe_rhs)).astype(space.dtype)
 
 
 def _solve_derivative_linear_system(
@@ -1006,29 +1040,21 @@ def _solve_derivative_linear_system(
     match policy.derivative_route:
         case "dense-lu":
             solved = _solve_dense_lu_derivative(action, safe_rhs, space, policy)
-        case "lu-preconditioned-gmres":
+        case "lu-preconditioned-gmres" | "krylov":
             prec = (
-                None
-                if cached_factor is None
-                else _make_lu_preconditioner(cached_factor, space, transpose_flag)
+                _make_lu_preconditioner(cached_factor, space, transpose_flag)
+                if policy.derivative_route == "lu-preconditioned-gmres"
+                and cached_factor is not None
+                else None
             )
             op = FunctionLinearOperator(
                 action, source=space, target=space, closure_convert=False
             )
-            gmres_pol = _krylov_solve_policy(policy, preconditioner=prec, tight_tol=True)
-            solved = jnp.asarray(
-                linalg_solve(LinearSystem(op), safe_rhs, policy=gmres_pol).value,
-                dtype=space.dtype,
+            krylov_pol = _krylov_solve_policy(
+                policy, preconditioner=prec, derivative_dtype=space.dtype
             )
-        case "krylov":
-            op = FunctionLinearOperator(
-                action, source=space, target=space, closure_convert=False
-            )
-            gmres_pol = _krylov_solve_policy(policy, preconditioner=None, tight_tol=True)
-            solved = jnp.asarray(
-                linalg_solve(LinearSystem(op), safe_rhs, policy=gmres_pol).value,
-                dtype=space.dtype,
-            )
+            linear = linalg_solve(LinearSystem(op), safe_rhs, policy=krylov_pol)
+            solved = _checked_derivative_value(linear).astype(space.dtype)
         case _:
             assert_never(policy.derivative_route)
     return jnp.where(zero_rhs, jnp.zeros_like(solved), solved)
@@ -1163,6 +1189,7 @@ def _solve_unrolled_branch(
     f_imp_coords_diff: Callable[[Array], Array],
     y_part_coords: Array,
     k_pred_coords: Array,
+    scale_coords: Array,
     aii_arr: Array,
     h_gamma: Array,
     cache: StageLinearizationCache,
@@ -1176,16 +1203,16 @@ def _solve_unrolled_branch(
     y_pred_coords = (
         y_part_coords + _scalar_for_leaf(aii_arr, y_part_coords) * k_pred_coords
     )
-    dk_sol, status = _solve_unrolled_newton(
+    dk_sol, status, iters = _solve_unrolled_newton(
         residual_coords,
         f_imp_coords_diff,
         y_pred_coords,
+        scale_coords,
         h_gamma,
         space,
         policy,
         use_dense,
     )
-    iters = jnp.int32(policy.max_newton_steps)
     return (
         dk_sol,
         cache,
@@ -1246,9 +1273,11 @@ def _prepare_stage_inputs(
     if not isinstance(cache_, StageLinearizationCache):
         raise TypeError("cache must be a StageLinearizationCache or None.")
     t_arr = jnp.asarray(t_stage)
-    h_arr = jnp.asarray(h)
-    aii_arr = jnp.asarray(a_ii, dtype=h_arr.dtype)
     rdtype = _real_dtype(space.dtype)
+    h_arr = jnp.asarray(h)
+    if jnp.issubdtype(h_arr.dtype, jnp.integer):
+        h_arr = h_arr.astype(rdtype)
+    aii_arr = jnp.asarray(a_ii, dtype=h_arr.dtype)
     h_gamma = (h_arr * aii_arr).astype(rdtype)
     return (
         policy_,
@@ -1333,6 +1362,7 @@ def solve_implicit_stage(
                 f_imp_coords_diff,
                 y_part_coords,
                 k_pred_coords,
+                scale_coords,
                 aii_arr,
                 h_gamma,
                 cache_,

@@ -95,6 +95,19 @@ def polynomial_rk_coeffs(
     stage_tree = validate_inexact_tree(stages, name="stages")
     if jax.tree.structure(stage_tree) != jax.tree.structure(base):
         raise ValueError("stages PyTree structure must match y0.")
+    terms = _polynomial_rk_terms(stage_tree, b_dense)
+
+    def combine_leaf(base_leaf: Array, terms_leaf: Array) -> Array:
+        if terms_leaf.shape[1:] != base_leaf.shape:
+            raise ValueError("stages trailing leaf shape must match y0 leaf shape.")
+        if terms_leaf.dtype != base_leaf.dtype:
+            raise TypeError("stages leaf dtype must match y0 leaf dtype.")
+        return jnp.concatenate((base_leaf[None, ...], terms_leaf), axis=0)
+
+    return jax.tree.map(combine_leaf, base, terms)
+
+
+def _polynomial_rk_terms(stages: PyTree[Array], b_dense: ArrayLike, /) -> PyTree[Array]:
     weights = jnp.asarray(b_dense)
     if weights.ndim != 2 or weights.shape[1] < 1 or jnp.iscomplexobj(weights):
         raise ValueError(
@@ -102,20 +115,14 @@ def polynomial_rk_coeffs(
         )
     num_stages, degree = weights.shape
 
-    def combine_leaf(base_leaf: Array, stage_leaf: Array) -> Array:
-        if stage_leaf.shape != (num_stages,) + base_leaf.shape:
-            raise ValueError(
-                "stages leaf shape must be (num_stages, *y0_leaf_shape); "
-                f"got {stage_leaf.shape} vs {(num_stages,) + base_leaf.shape}."
-            )
-        if stage_leaf.dtype != base_leaf.dtype:
-            raise TypeError("stages leaf dtype must match y0 leaf dtype.")
-        w_leaf = _scalar_for_leaf(weights, base_leaf)
-        flat_stages = stage_leaf.reshape((num_stages, -1))
-        poly_terms = (w_leaf.T @ flat_stages).reshape((degree,) + base_leaf.shape)
-        return jnp.concatenate((base_leaf[None, ...], poly_terms), axis=0)
+    def combine_leaf(leaf: Array) -> Array:
+        if leaf.ndim < 1 or leaf.shape[0] != num_stages:
+            raise ValueError("Each stages leaf must have leading dimension num_stages.")
+        w_leaf = _scalar_for_leaf(weights, leaf)
+        flattened = leaf.reshape((num_stages, -1))
+        return (w_leaf.T @ flattened).reshape((degree,) + leaf.shape[1:])
 
-    return jax.tree.map(combine_leaf, base, stage_tree)
+    return jax.tree.map(combine_leaf, stages)
 
 
 class AbstractLocalInterpolation(StrictModule):
@@ -334,16 +341,72 @@ class ThirdOrderHermiteInterpolation(AbstractLocalInterpolation):
 
 
 @final
+class _PolynomialRKStepData(StrictModule):
+    y0: PyTree[Array]
+    y1: PyTree[Array]
+    terms: PyTree[Array]
+
+
+def _rk_step_polynomial(theta: Array, y0: Array, terms: Array, /) -> Array:
+    s = _scalar_for_leaf(theta, terms)
+    acc = terms[-1]
+    for power in range(terms.shape[0] - 2, -1, -1):
+        acc = terms[power] + s * acc
+    return (y0.astype(terms.dtype) + s * acc).astype(y0.dtype)
+
+
+def _rk_step_slope(theta: Array, terms: Array, /) -> Array:
+    s = _scalar_for_leaf(theta, terms)
+    degree = terms.shape[0]
+    acc = _scalar_for_leaf(jnp.asarray(degree, dtype=theta.dtype), terms) * terms[-1]
+    for power in range(degree - 1, 0, -1):
+        factor = _scalar_for_leaf(jnp.asarray(power, dtype=theta.dtype), terms)
+        acc = factor * terms[power - 1] + s * acc
+    return acc
+
+
+@jax.custom_jvp
+def _evaluate_rk_step(theta: Array, y0: Array, y1: Array, terms: Array) -> Array:
+    interior = _rk_step_polynomial(theta, y0, terms)
+    return jnp.where(theta == 0.0, y0, jnp.where(theta == 1.0, y1, interior))
+
+
+@_evaluate_rk_step.defjvp
+def _evaluate_rk_step_jvp(
+    primals: tuple[Array, Array, Array, Array],
+    tangents: tuple[Array, Array, Array, Array],
+) -> tuple[Array, Array]:
+    theta, y0, y1, terms = primals
+    theta_dot, y0_dot, y1_dot, terms_dot = tangents
+    _, interior_dot = jax.jvp(
+        _rk_step_polynomial, (theta, y0, terms), (theta_dot, y0_dot, terms_dot)
+    )
+    clock_dot = (
+        _scalar_for_leaf(theta_dot, terms) * _rk_step_slope(theta, terms)
+    ).astype(y0.dtype)
+    # A saved endpoint owns the state tangent; a moving query still follows
+    # the derivative of the local numerical trajectory.
+    tangent = jnp.where(
+        theta == 0.0,
+        y0_dot + clock_dot,
+        jnp.where(theta == 1.0, y1_dot + clock_dot, interior_dot),
+    )
+    return _evaluate_rk_step(theta, y0, y1, terms), tangent
+
+
+@final
 class PolynomialRKInterpolation(AbstractLocalInterpolation):
     """Horner polynomial interpolant in ``theta = (t - t0) / (t1 - t0)``.
 
     Each leaf of ``coeffs`` has shape ``(degree + 1, *leaf_shape)`` storing
     coefficients in ascending powers ``theta^0, theta^1, ..., theta^degree``.
+    Native RK step data retains the exact endpoints independently of its series.
     """
 
     t0: Array
     t1: Array
     coeffs: PyTree[Array]
+    _step_endpoints: tuple[PyTree[Array], PyTree[Array]] | None
 
     def __init__(
         self,
@@ -353,7 +416,23 @@ class PolynomialRKInterpolation(AbstractLocalInterpolation):
     ) -> None:
         start = _clock_scalar(t0, "t0")
         end = _clock_scalar(t1, "t1").astype(start.dtype)
-        coeff_tree = validate_inexact_tree(coeffs, name="coeffs")
+        if isinstance(coeffs, _PolynomialRKStepData):
+            y0 = validate_inexact_tree(coeffs.y0, name="y0")
+            y1 = _validate_matching_tree(coeffs.y1, y0, "y1")
+            coeff_tree = validate_inexact_tree(coeffs.terms, name="terms")
+            if jax.tree.structure(coeff_tree) != jax.tree.structure(y0):
+                raise ValueError("terms PyTree structure must match y0.")
+            if any(
+                term.shape[1:] != state.shape
+                for term, state in zip(
+                    jax.tree.leaves(coeff_tree), jax.tree.leaves(y0), strict=True
+                )
+            ):
+                raise ValueError("terms trailing leaf shape must match y0 leaf shape.")
+            self._step_endpoints = (y0, y1)
+        else:
+            coeff_tree = validate_inexact_tree(coeffs, name="coeffs")
+            self._step_endpoints = None
         leaves = jax.tree.leaves(coeff_tree)
         if any(leaf.ndim < 1 or leaf.shape[0] < 1 for leaf in leaves):
             raise ValueError(
@@ -369,6 +448,15 @@ class PolynomialRKInterpolation(AbstractLocalInterpolation):
         self.coeffs = coeff_tree
 
     def _eval_at_theta(self, theta: Array, /) -> PyTree[Array]:
+        if self._step_endpoints is not None:
+            y0, y1 = self._step_endpoints
+            return jax.tree.map(
+                lambda start, end, terms: _evaluate_rk_step(theta, start, end, terms),
+                y0,
+                y1,
+                self.coeffs,
+            )
+
         def eval_leaf(leaf: Array) -> Array:
             degree = leaf.shape[0] - 1
             s = _scalar_for_leaf(theta, leaf)
@@ -403,6 +491,15 @@ class PolynomialRKInterpolation(AbstractLocalInterpolation):
     ) -> PyTree[Array]:
         _validate_left(left)
         theta, inv_dt = _normalized_coordinate(t, self.t0, self.t1)
+        if self._step_endpoints is not None:
+            y0, _ = self._step_endpoints
+            return jax.tree.map(
+                lambda start, terms: (
+                    _scalar_for_leaf(inv_dt, terms) * _rk_step_slope(theta, terms)
+                ).astype(start.dtype),
+                y0,
+                self.coeffs,
+            )
 
         def deriv_leaf(leaf: Array) -> Array:
             degree = leaf.shape[0] - 1
@@ -428,6 +525,9 @@ class PolynomialRKInterpolation(AbstractLocalInterpolation):
         return cls(t0, t1, local_data)
 
     def to_local_data(self) -> PyTree[Array]:
+        if self._step_endpoints is not None:
+            y0, y1 = self._step_endpoints
+            return _PolynomialRKStepData(y0=y0, y1=y1, terms=self.coeffs)
         return self.coeffs
 
 

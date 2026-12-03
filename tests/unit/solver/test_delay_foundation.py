@@ -499,12 +499,16 @@ def test_rolling_history_eviction_overflow_and_visible_end() -> None:
         jnp.asarray([0.9, 1.4, 1.9], dtype=jnp.float64),
     )
 
-    # Truncate visible_end without rescaling polynomial on [1.6, 2.0]
-    truncated = rolling.with_visible_end(1.75)
-    assert jnp.isclose(truncated.visible_end, 1.75)
+    truncated = rolling.append(
+        2.0,
+        2.4,
+        (jnp.asarray([2.0]), jnp.asarray([2.4])),
+        committed_end=2.25,
+    )
+    assert jnp.isclose(truncated.retained_interval[1], 2.25)
     assert jnp.allclose(
-        truncated.evaluate(jnp.asarray(1.75, dtype=jnp.float64)),
-        jnp.asarray([1.75], dtype=jnp.float64),
+        truncated.evaluate(jnp.asarray(2.25, dtype=jnp.float64)),
+        jnp.asarray([2.25], dtype=jnp.float64),
     )
 
     # Overflow when lag prevents eviction

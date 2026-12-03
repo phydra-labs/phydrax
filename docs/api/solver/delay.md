@@ -86,6 +86,9 @@ solves through `ImplicitStagePolicy` and `StageJacobianReusePolicy`.
 and is rejected. Use `CheckpointedDelayAdjoint`, `OnlineBinomialAdjoint`,
 `FrozenScheduleReplayAdjoint`, `ForwardModeAdjoint`, or `BacksolveDelayAdjoint`.
 
+Whole and segmented delay solves reject `SteadyStateCondition`: evaluating it
+would require a vector field bound to the accepted delay history.
+
 ## Delay terms
 
 ### Constant point delay
@@ -217,8 +220,9 @@ Constant, distributed, functional, and state-dependent retarded terms share the 
 path-consistent accepted history. State-dependent stochastic lags use the declared
 positive bound but do not propagate random discontinuity roots path by path.
 
-Adaptive stochastic controllers and arbitrary stochastic interpolations are rejected;
-an SDE solver is not accepted merely because it exposes an `interpolation_cls`.
+Other stochastic methods are rejected if they lack a certified delay history
+interpolant, even when `dense=False`. For whole solves, `AdaptiveStochasticDelayPolicy`
+supports step doubling with `Euler` or `EulerHeun`, but does not support `event`.
 
 ## Geometric delay equations
 

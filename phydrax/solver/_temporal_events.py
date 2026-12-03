@@ -38,7 +38,12 @@ from ..nonlinear import (
     ScalarRootProblem,
     TOMS748,
 )
-from ._hybrid_event import HybridEventPlan, HybridGuardPlan, localize_hybrid_event
+from ._hybrid_event import (
+    _saltation_at_root,
+    _simultaneous_event,
+    HybridEventPlan,
+    HybridGuardPlan,
+)
 from ._temporal_controllers import max_norm, StepNormKind, wrms_norm
 from ._temporal_interpolation import AbstractLocalInterpolation
 
@@ -356,7 +361,12 @@ class EventResolution(StrictModule):
     root_failed: Array
     grazing: Array
     simultaneous: Array
+    guard_residual: Array
+    transversality: Array
+    saltation_valid: Array
+    determinant_sign: Array
     saltation_logdet: Array
+    log_jacobian_valid: Array
 
 
 @final
@@ -381,6 +391,7 @@ class _CandidateEvaluation(StrictModule):
     root_ok: Array
     grazing: Array
     t_primal: Array
+    guard_residual: Array
     residual_cc: Any | None
 
 
@@ -437,24 +448,18 @@ def _is_separated(
 
 
 def _evaluate_boolean_candidate(
-    guard_fn: Callable[[Array, PyTree[Any], Any], Array],
+    g_prev: Array,
+    g_next: Array,
     direction: EventDirection,
     priority: int,
     terminal: bool,
     t_prev: Array,
     t_next: Array,
-    y_prev: PyTree[Array],
-    y_next: PyTree[Array],
-    args: Any,
     made_jump: Array,
     last_event_time: Array | None,
     min_separation: float,
     /,
 ) -> _CandidateEvaluation:
-    g_prev = jnp.asarray(guard_fn(t_prev, y_prev, args))
-    g_next = jnp.asarray(guard_fn(t_next, y_next, args))
-    if g_prev.shape != () or g_next.shape != ():
-        raise ValueError("Boolean event guard must return a scalar.")
     triggered = _check_boolean_trigger(g_prev, g_next, direction, made_jump)
     separated = _is_separated(t_next, t_prev, made_jump, last_event_time, min_separation)
     return _CandidateEvaluation(
@@ -466,6 +471,7 @@ def _evaluate_boolean_candidate(
         root_ok=triggered & separated,
         grazing=jnp.asarray(False, dtype=jnp.bool_),
         t_primal=jax.lax.stop_gradient(t_next),
+        guard_residual=jnp.asarray(jnp.nan, dtype=jnp.float64),
         residual_cc=None,
     )
 
@@ -489,15 +495,13 @@ def _evaluate_continuous_candidate(
         raise ValueError("Event guard must return a scalar.")
     if g_prev.dtype == jnp.bool_ or g_next.dtype == jnp.bool_:
         return _evaluate_boolean_candidate(
-            cond.guard,
+            g_prev,
+            g_next,
             cond.direction,
             cond.priority,
             cond.terminal,
             t_prev,
             t_next,
-            y_prev,
-            y_next,
-            args,
             made_jump,
             last_event_time,
             event.minimum_event_separation,
@@ -551,7 +555,7 @@ def _evaluate_continuous_candidate(
         t_primal, t_prev, made_jump, last_event_time, event.minimum_event_separation
     )
     suppressed = crossed & (~separated)
-    slope = jax.jvp(residual_primal, (t_primal,), (jnp.ones_like(t_primal),))[1]
+    guard_value, slope = jax.jvp(residual_primal, (t_primal,), (jnp.ones_like(t_primal),))
     grazing = (
         can_solve
         & root_ok
@@ -570,6 +574,7 @@ def _evaluate_continuous_candidate(
         root_ok=root_ok,
         grazing=grazing,
         t_primal=t_primal,
+        guard_residual=jnp.abs(guard_value),
         residual_cc=residual_cc,
     )
 
@@ -684,87 +689,186 @@ def _differentiated_event_time(
     return event_time
 
 
+def _apply_event_reset(
+    reset: Callable[[Array, PyTree[Any], Any], PyTree[Any]],
+    is_winner: Array,
+    time: Array,
+    pre_state: PyTree[Array],
+    post_state: PyTree[Array],
+    args: Any,
+    /,
+) -> PyTree[Array]:
+    def apply() -> PyTree[Array]:
+        reset_state = validate_inexact_tree(
+            reset(time, pre_state, args), name="post_state"
+        )
+        return tree_where(is_winner, reset_state, post_state)
+
+    return jax.lax.cond(unvmap_any(is_winner), apply, lambda: post_state)
+
+
+def _event_mask(
+    event: DifferentialEvent, triggered: Array, winning_idx: Array, /
+) -> PyTree[Array]:
+    return jax.tree.unflatten(
+        event.condition_treedef,
+        [
+            triggered & (winning_idx == jnp.int32(idx))
+            for idx in range(len(event.flat_conditions))
+        ],
+    )
+
+
+def _resolve_initial_events(
+    event: DifferentialEvent,
+    time: Array,
+    state: PyTree[Array],
+    args: Any,
+    vector_field: Callable[[Array, PyTree[Any], Any], PyTree[Any]],
+    /,
+) -> EventResolution:
+    """Check terminal predicates before any step; edge-only guards need a bracket."""
+    guard_time = _scalar_clock_f64(time, "time")
+    false = jnp.asarray(False, dtype=jnp.bool_)
+    count = jnp.int32(0)
+    winning_idx = jnp.int32(-1)
+    winning_priority = jnp.int32(np.iinfo(np.int32).min)
+    resets: list[tuple[int, Callable[[Array, PyTree[Any], Any], PyTree[Any]]]] = []
+    for idx, cond in enumerate(event.flat_conditions):
+        if isinstance(cond, SteadyStateCondition):
+            active = cond.check(guard_time, state, args, vector_field)
+            priority = 0
+        else:
+            if not cond.terminal or cond.direction == -1:
+                continue
+            value = jnp.asarray(cond.guard(guard_time, state, args))
+            if value.shape != ():
+                raise ValueError("Event guard must return a scalar.")
+            if value.dtype != jnp.bool_:
+                continue
+            active = value
+            priority = cond.priority
+            if cond.reset is not None:
+                resets.append((idx, cond.reset))
+        priority_arr = jnp.int32(priority)
+        choose = active & ((count == jnp.int32(0)) | (priority_arr > winning_priority))
+        winning_idx = jnp.where(choose, jnp.int32(idx), winning_idx)
+        winning_priority = jnp.where(choose, priority_arr, winning_priority)
+        count = count + active.astype(jnp.int32)
+
+    triggered = count > jnp.int32(0)
+    post_state = state
+    for idx, reset in resets:
+        post_state = _apply_event_reset(
+            reset, winning_idx == jnp.int32(idx), guard_time, state, post_state, args
+        )
+    unavailable = jnp.asarray(jnp.nan, dtype=jnp.float64)
+    return EventResolution(
+        triggered=triggered,
+        terminal=triggered,
+        event_time=time,
+        pre_state=state,
+        post_state=post_state,
+        winning_index=winning_idx,
+        event_mask=_event_mask(event, triggered, winning_idx),
+        root_failed=false,
+        grazing=false,
+        simultaneous=count > jnp.int32(1),
+        guard_residual=unavailable,
+        transversality=unavailable,
+        saltation_valid=false,
+        determinant_sign=unavailable,
+        saltation_logdet=unavailable,
+        log_jacobian_valid=false,
+    )
+
+
+@final
+class _EventTapeDiagnostics(StrictModule):
+    guard_residual: Array
+    transversality: Array
+    saltation_valid: Array
+    determinant_sign: Array
+    saltation_logdet: Array
+    log_jacobian_valid: Array
+
+
 def _apply_winner_reset_and_saltation(
     flat_conditions: tuple[EventConditionLeaf, ...],
-    interp: AbstractLocalInterpolation,
+    candidates: tuple[_CandidateEvaluation, ...],
     triggered: Array,
     winning_idx: Array,
     event_time: Array,
     pre_state: PyTree[Array],
-    t_prev: Array,
-    t_next: Array,
     args: Any,
     simultaneous: Array,
     /,
-) -> tuple[PyTree[Array], Array, Array]:
-    """Apply the winning condition's reset and optional hybrid-plan saltation logdet."""
+) -> tuple[PyTree[Array], _EventTapeDiagnostics, Array]:
+    """Apply the winning reset and qualify only diagnostics for that root."""
+    unavailable = jnp.asarray(jnp.nan, dtype=jnp.float64)
+    false = jnp.asarray(False, dtype=jnp.bool_)
+    guard_residual = unavailable
+    physical = (unavailable, false, unavailable, unavailable, false)
     post_state = pre_state
-    saltation_logdet = jnp.asarray(0.0, dtype=jnp.float64)
     sim_out = simultaneous
-    lower = jnp.minimum(t_prev, t_next)
-    upper = jnp.maximum(t_prev, t_next)
-    nonzero_span = upper > lower
-
-    for idx, cond in enumerate(flat_conditions):
+    for idx, (cond, candidate) in enumerate(
+        zip(flat_conditions, candidates, strict=True)
+    ):
         if isinstance(cond, SteadyStateCondition):
             continue
         is_winner = triggered & (winning_idx == jnp.int32(idx))
         if cond.reset is not None:
-            reset_fn = cond.reset
-
-            def _do_reset(
-                _: None, fn: Callable[[Array, PyTree[Any], Any], PyTree[Any]] = reset_fn
-            ) -> PyTree[Array]:
-                return validate_inexact_tree(
-                    fn(event_time, pre_state, args), name="post_state"
-                )
-
-            post_state = jax.lax.cond(
-                unvmap_any(is_winner),
-                lambda _: tree_where(is_winner, _do_reset(None), post_state),
-                lambda _: post_state,
-                None,
+            post_state = _apply_event_reset(
+                cond.reset, is_winner, event_time, pre_state, post_state, args
             )
-        if cond.hybrid_plan is not None:
-            h_plan = cond.hybrid_plan
-            for competing in h_plan.competing_guards:
-                comp_val = jnp.asarray(competing(event_time, pre_state, args))
-                sim_out = sim_out | (
-                    is_winner
-                    & (
-                        jnp.abs(comp_val)
-                        <= jnp.asarray(h_plan.event_tolerance, dtype=jnp.float64)
-                    )
-                )
-            if h_plan.dense_diagnostics:
-                run_salt = is_winner & nonzero_span
-                safe_lo = jnp.where(run_salt, lower, jnp.asarray(0.0, dtype=jnp.float64))
-                safe_hi = jnp.where(run_salt, upper, jnp.asarray(1.0, dtype=jnp.float64))
+        if not candidate.is_continuous:
+            continue
+        guard_residual = jnp.where(is_winner, candidate.guard_residual, guard_residual)
+        plan = cond.hybrid_plan
+        if plan is None or not eqx.is_array(pre_state):
+            continue
+        sim_out = sim_out | (
+            is_winner & _simultaneous_event(plan, event_time, pre_state, args)
+        )
+        # The declared physical fields qualify only the plan's own guard and reset.
+        if (
+            not plan.dense_diagnostics
+            or cond.guard is not plan.guard_plan.guard
+            or cond.reset is not plan.reset
+            or pre_state.ndim != 1
+            or jnp.iscomplexobj(pre_state)
+        ):
+            continue
+        root_ok = (
+            (~sim_out)
+            & (~candidate.grazing)
+            & (candidate.guard_residual <= plan.event_tolerance)
+            & jnp.all(jnp.isfinite(pre_state))
+            & jnp.all(jnp.isfinite(post_state))
+        )
 
-                def _compute_logdet(_: None, plan: HybridEventPlan = h_plan) -> Array:
-                    res = localize_hybrid_event(
-                        plan,
-                        lambda t_v, _a: jnp.asarray(interp.evaluate(t_v)),
-                        safe_lo,
-                        safe_hi,
-                        args=args,
-                    )
-                    return jnp.where(
-                        res.log_jacobian_valid,
-                        res.log_abs_determinant,
-                        jnp.asarray(jnp.nan, dtype=jnp.float64),
-                    ).astype(jnp.float64)
+        def compute() -> tuple[Array, Array, Array, Array, Array]:
+            salt = _saltation_at_root(
+                plan, event_time, pre_state, jnp.asarray(post_state), args, root_ok
+            )
+            computed = (
+                salt.transversality.astype(jnp.float64),
+                salt.successful,
+                jnp.where(salt.successful, salt.determinant_sign, unavailable).astype(
+                    jnp.float64
+                ),
+                jnp.where(
+                    salt.log_jacobian_valid, salt.log_abs_determinant, unavailable
+                ).astype(jnp.float64),
+                salt.log_jacobian_valid,
+            )
+            return jax.tree.map(
+                lambda new, old: jnp.where(is_winner, new, old), computed, physical
+            )
 
-                saltation_logdet = jax.lax.cond(
-                    unvmap_any(run_salt),
-                    lambda _: jnp.where(
-                        run_salt, _compute_logdet(None), saltation_logdet
-                    ),
-                    lambda _: saltation_logdet,
-                    None,
-                )
+        physical = jax.lax.cond(unvmap_any(is_winner), compute, lambda: physical)
 
-    return post_state, saltation_logdet, sim_out
+    return post_state, _EventTapeDiagnostics(guard_residual, *physical), sim_out
 
 
 def detect_and_resolve_events(
@@ -805,18 +909,15 @@ def detect_and_resolve_events(
                 raise ValueError(
                     "SteadyStateCondition requires vector_field in detect_and_resolve_events."
                 )
-            vf = vector_field
             candidates.append(
                 _evaluate_boolean_candidate(
-                    lambda t_v, y_v, a_v, c=cond, f=vf: c.check(t_v, y_v, a_v, f),
+                    cond.check(t_prev_f64, y_prev_tree, args, vector_field),
+                    cond.check(t_next_f64, y_next_tree, args, vector_field),
                     1,
                     0,
                     True,
                     t_prev_f64,
                     t_next_f64,
-                    y_prev_tree,
-                    y_next_tree,
-                    args,
                     jump_flag,
                     last_t,
                     event.minimum_event_separation,
@@ -858,22 +959,16 @@ def detect_and_resolve_events(
         cand_tuple, triggered, winning_idx, t_next_f64, event.grazing_tolerance
     )
     pre_state = tree_where(triggered, interp.evaluate(event_time), y_next_tree)
-    post_state, saltation_logdet, simultaneous = _apply_winner_reset_and_saltation(
+    post_state, diagnostics, simultaneous = _apply_winner_reset_and_saltation(
         flat_conds,
-        interp,
+        cand_tuple,
         triggered,
         winning_idx,
         event_time,
         pre_state,
-        t_prev_f64,
-        t_next_f64,
         args,
         simultaneous,
     )
-    mask_leaves = [
-        triggered & (winning_idx == jnp.int32(idx)) for idx in range(len(flat_conds))
-    ]
-    event_mask = jax.tree.unflatten(event.condition_treedef, mask_leaves)
     return EventResolution(
         triggered=triggered,
         terminal=terminal,
@@ -881,11 +976,16 @@ def detect_and_resolve_events(
         pre_state=pre_state,
         post_state=post_state,
         winning_index=winning_idx,
-        event_mask=event_mask,
+        event_mask=_event_mask(event, triggered, winning_idx),
         root_failed=root_failed,
         grazing=grazing,
         simultaneous=simultaneous,
-        saltation_logdet=saltation_logdet,
+        guard_residual=diagnostics.guard_residual,
+        transversality=diagnostics.transversality,
+        saltation_valid=diagnostics.saltation_valid,
+        determinant_sign=diagnostics.determinant_sign,
+        saltation_logdet=diagnostics.saltation_logdet,
+        log_jacobian_valid=diagnostics.log_jacobian_valid,
     )
 
 

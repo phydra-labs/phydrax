@@ -12,6 +12,7 @@ from math import prod
 from typing import (
     Any,
     assert_never,
+    cast,
     ClassVar,
     final,
     Protocol,
@@ -41,6 +42,7 @@ from .._tree_math import (
     validate_inexact_tree,
 )
 from .._validation import positive_finite_float
+from ..linalg import ArraySpace
 from ..stochastic._brownian_tree import (
     AbstractBrownianIncrement,
     BrownianIncrement,
@@ -57,9 +59,10 @@ from ._stage_solver import (
     StageLinearizationCache,
 )
 from ._temporal_interpolation import (
+    _polynomial_rk_terms,
+    _PolynomialRKStepData,
     AbstractLocalInterpolation,
     LocalLinearInterpolation,
-    polynomial_rk_coeffs,
     PolynomialRKInterpolation,
     ThirdOrderHermiteInterpolation,
 )
@@ -258,6 +261,33 @@ def _real_dtype(dtype: Any, /) -> np.dtype[Any]:
     return np.empty((), dtype=jnp.dtype(dtype)).real.dtype
 
 
+def _apply_wiener_term(
+    term: WienerTerm,
+    t: Array,
+    state: Array,
+    args: Any,
+    dw_real: Array,
+    output_shape: tuple[int, ...],
+    /,
+) -> Array:
+    representation = term.representation
+    match representation:
+        case "dense" | "diagonal":
+            coeff = term.coefficient_array(t, state, args, output_shape=output_shape)
+            if not jnp.issubdtype(coeff.dtype, jnp.inexact):
+                coeff = coeff.astype(dw_real.dtype)
+            if representation == "dense":
+                mat = coeff.reshape(output_shape + (term.noise_size,))
+                return mat @ dw_real.reshape((term.noise_size,)).astype(coeff.dtype)
+            return coeff * dw_real.astype(coeff.dtype)
+        case "operator":
+            op = term.coefficient_operator(t, state, args, output_shape=output_shape)
+            source = cast(ArraySpace, op.source)  # Validated by coefficient_operator.
+            return jnp.asarray(op.mv(dw_real.astype(source.dtype)))
+        case _:
+            assert_never(representation)
+
+
 def build_wiener_diffusion_apply(
     wiener_terms: Sequence[WienerTerm],
     noise_layout: WienerNoiseLayout | None = None,
@@ -291,21 +321,7 @@ def build_wiener_diffusion_apply(
         for term, block in zip(terms, blocks, strict=True):
             dw_block = dw_flat[block.start : block.stop].reshape(block.shape)
             dw_real = dw_block.astype(real_dtype)
-            match term.representation:
-                case "dense":
-                    coeff = term.coefficient_array(t, state, args)
-                    mat = coeff.reshape(state.shape + (term.noise_size,))
-                    contrib = mat @ dw_real.reshape((term.noise_size,)).astype(
-                        coeff.dtype
-                    )
-                case "diagonal":
-                    coeff = term.coefficient_array(t, state, args)
-                    contrib = coeff * dw_real.astype(coeff.dtype)
-                case "operator":
-                    op = term.coefficient_operator(t, state, args)
-                    contrib = jnp.asarray(op.mv(dw_real))
-                case _:
-                    assert_never(term.representation)
+            contrib = _apply_wiener_term(term, t, state, args, dw_real, state.shape)
             if not jnp.iscomplexobj(state) and jnp.iscomplexobj(contrib):
                 raise TypeError(
                     "Complex Wiener diffusion requires a complex-valued state."
@@ -407,6 +423,11 @@ def _resolve_sides(
         else jnp.asarray(right_at_end, dtype=jnp.bool_)
     )
     return r_start, r_end
+
+
+def _stage_time(c_val: Array, t0: Array, t1: Array, dt: Array, /) -> Array:
+    # Reconstructing t1 as t0 + (t1 - t0) can miss a clipped breakpoint.
+    return jnp.where(c_val == jnp.ones_like(c_val), t1, t0 + c_val * dt)
 
 
 def _stage_side(c_val: Array, right_start: Array, right_end: Array, /) -> Array:
@@ -646,11 +667,23 @@ def _hermite_dense_spec(
     return (spec, spec, spec, spec)
 
 
-def _polynomial_dense_spec(y0: PyTree[Any], degree: int, /) -> PyTree[Any]:
-    return jax.tree.map(
-        lambda leaf: jax.ShapeDtypeStruct((degree + 1,) + leaf.shape, leaf.dtype),
-        validate_inexact_tree(y0, name="y0"),
+def _polynomial_dense_spec(
+    y0: PyTree[Any], degree: int, precision: TemporalPrecisionPolicy, /
+) -> _PolynomialRKStepData:
+    y0_tree = validate_inexact_tree(y0, name="y0")
+    state_spec = jax.tree.map(
+        lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), y0_tree
     )
+    cast_acc = (
+        precision.stage
+        if precision.accumulation_dtype is None
+        else precision.accumulation
+    )
+    accum_spec = jax.eval_shape(lambda tree: _apply_precision(cast_acc, tree), y0_tree)
+    terms_spec = jax.tree.map(
+        lambda leaf: jax.ShapeDtypeStruct((degree,) + leaf.shape, leaf.dtype), accum_spec
+    )
+    return _PolynomialRKStepData(y0=state_spec, y1=state_spec, terms=terms_spec)
 
 
 # ---------------------------------------------------------------------------
@@ -699,8 +732,14 @@ class AbstractTemporalSolver(StrictModule, NonTrainableState):
 
     @abc.abstractmethod
     def dense_info_spec(self, y0: PyTree[Any], /) -> Any:
-        """Statically declare the ``ShapeDtypeStruct`` layout of ``dense_info``."""
+        """Statically declare the default ``ShapeDtypeStruct`` layout of ``dense_info``."""
         raise NotImplementedError
+
+    def _dense_info_spec(
+        self, y0: PyTree[Any], precision: TemporalPrecisionPolicy, /
+    ) -> Any:
+        del precision
+        return self.dense_info_spec(y0)
 
 
 class AbstractAdaptiveTemporalSolver(AbstractTemporalSolver):
@@ -745,6 +784,7 @@ def _explicit_rk_stage0(
     ctx: TemporalStepContext,
     t0: Array,
     y0: PyTree[Array],
+    y0_acc: PyTree[Array],
     args: Any,
     dt: Array,
     dW: Array | None,
@@ -779,7 +819,7 @@ def _explicit_rk_stage0(
         )
     else:
         f0 = eval_f0(None)
-    k0 = _tree_scale_scalar(_apply_precision(prec.accumulation, f0), dt)
+    k0 = _tree_scale_scalar(_cast_like_template(f0, y0_acc), dt)
     return k0, f0
 
 
@@ -789,12 +829,13 @@ def _explicit_rk_dense_info(
     y0: PyTree[Array],
     y1: PyTree[Array],
     stages: PyTree[Array],
+    t_dtype: jnp.dtype,
     /,
 ) -> Any:
-    stages_state = _cast_like_template(stages, y0)
     if interp_cls is LocalLinearInterpolation:
         return (y0, y1)
     if interp_cls is ThirdOrderHermiteInterpolation:
+        stages_state = _cast_like_template(stages, y0)
         end_idx = (
             tableau.fsal_stage
             if tableau.fsal_stage is not None
@@ -812,7 +853,8 @@ def _explicit_rk_dense_info(
             raise RuntimeError(
                 f"Tableau {tableau.tableau_id} lacks b_dense for PolynomialRKInterpolation."
             )
-        return polynomial_rk_coeffs(y0, stages_state, b_dense)
+        terms = _polynomial_rk_terms(stages, jnp.asarray(b_dense, dtype=t_dtype))
+        return _PolynomialRKStepData(y0=y0, y1=y1, terms=terms)
     raise TypeError(f"Unsupported local interpolation class {interp_cls!r}.")
 
 
@@ -820,6 +862,7 @@ def _run_explicit_rk_stages(
     tableau: ButcherTableau,
     ctx: TemporalStepContext,
     t0_c: Array,
+    t1_c: Array,
     dt_c: Array,
     y0_tree: PyTree[Array],
     y0_acc: PyTree[Array],
@@ -848,7 +891,7 @@ def _run_explicit_rk_stages(
         stages_buf, f_fsal = carry
         delta_acc = _tree_lincomb_stages(a_lower[idx], stages_buf)
         y_stage = _stage_cast(tree_add(y0_acc, delta_acc), y0_tree, prec)
-        t_stage = t0_c + c_vec[idx] * dt_c
+        t_stage = _stage_time(c_vec[idx], t0_c, t1_c, dt_c)
         side = _stage_side(c_vec[idx], r_start, r_end)
         if stochastic:
             k_i = _eval_combined_increment(ctx, t_stage, y_stage, args, dt_c, dW, side)
@@ -859,7 +902,7 @@ def _run_explicit_rk_stages(
             f_i = _cast_like_template(
                 _eval_drift_res(ctx.drift, t_stage, y_stage, args, prec, side), f_fsal
             )
-            k_i = _tree_scale_scalar(_apply_precision(prec.accumulation, f_i), dt_c)
+            k_i = _tree_scale_scalar(_cast_like_template(f_i, y0_acc), dt_c)
         next_stages = _set_stage_slot(stages_buf, idx, k_i)
         next_fsal = (
             tree_where(idx == fsal_target, f_i, f_fsal) if tableau.fsal else f_fsal
@@ -923,9 +966,20 @@ def _run_explicit_rk_step(
 
     num_stages = tableau.num_stages
     step_stages = tableau.step_stages
-    y0_acc = _apply_precision(prec.accumulation, y0_tree)
+    cast_acc = prec.stage if prec.accumulation_dtype is None else prec.accumulation
+    y0_acc = _apply_precision(cast_acc, y0_tree)
     k0_acc, f0_val = _explicit_rk_stage0(
-        tableau, ctx, t0_c, y0_tree, args, dt_c, dW, solver_state, made_jump, r_start
+        tableau,
+        ctx,
+        t0_c,
+        y0_tree,
+        y0_acc,
+        args,
+        dt_c,
+        dW,
+        solver_state,
+        made_jump,
+        r_start,
     )
     stages_init = _set_stage_slot(
         _zero_stage_buffer(y0_acc, num_stages), jnp.int32(0), k0_acc
@@ -940,6 +994,7 @@ def _run_explicit_rk_step(
         tableau,
         ctx,
         t0_c,
+        t1_c,
         dt_c,
         y0_tree,
         y0_acc,
@@ -960,6 +1015,7 @@ def _run_explicit_rk_step(
                 tableau,
                 ctx,
                 t0_c,
+                t1_c,
                 dt_c,
                 y0_tree,
                 y0_acc,
@@ -982,7 +1038,9 @@ def _run_explicit_rk_step(
     y1 = _cast_like_template(y1_acc, y0_tree)
     y_error = _explicit_rk_error(tableau, stages_final, y0_tree, t0_c.dtype)
 
-    dense_info = _explicit_rk_dense_info(tableau, interp_cls, y0_tree, y1, stages_final)
+    dense_info = _explicit_rk_dense_info(
+        tableau, interp_cls, y0_tree, y1, stages_final, t0_c.dtype
+    )
     next_state: Any = (
         _ExplicitFSALState(
             fsal_f=f_fsal_out, fsal_valid=jnp.asarray(not stochastic, dtype=jnp.bool_)
@@ -1106,13 +1164,14 @@ def _implicit_dense_info(
     k_exp: PyTree[Array] | None,
     b_dense: np.ndarray | None,
     num_stages: int,
+    t_dtype: jnp.dtype,
     /,
 ) -> Any:
-    k_tot = k_imp if k_exp is None else tree_add(k_imp, k_exp)
-    k_tot_state = _cast_like_template(k_tot, y0)
     if interp_cls is LocalLinearInterpolation:
         return (y0, y1)
+    k_tot = k_imp if k_exp is None else tree_add(k_imp, k_exp)
     if interp_cls is ThirdOrderHermiteInterpolation:
+        k_tot_state = _cast_like_template(k_tot, y0)
         return (
             y0,
             y1,
@@ -1122,7 +1181,8 @@ def _implicit_dense_info(
     if interp_cls is PolynomialRKInterpolation:
         if b_dense is None:
             raise RuntimeError("PolynomialRKInterpolation requires b_dense.")
-        return polynomial_rk_coeffs(y0, k_tot_state, b_dense)
+        terms = _polynomial_rk_terms(k_tot, jnp.asarray(b_dense, dtype=t_dtype))
+        return _PolynomialRKStepData(y0=y0, y1=y1, terms=terms)
     raise TypeError(f"Unsupported local interpolation class {interp_cls!r}.")
 
 
@@ -1144,6 +1204,7 @@ def _finalize_implicit_outcome(
     f_imp_last: PyTree[Array],
     f_exp_last: PyTree[Array] | None,
     fsal: bool,
+    dt: Array,
     stage_status: Array,
     total_nl: Array,
     total_lin: Array,
@@ -1167,7 +1228,7 @@ def _finalize_implicit_outcome(
         y_error = _cast_like_template(err_acc, y0)
 
     dense_info = _implicit_dense_info(
-        interp_cls, y0, y1, k_imp_buf, k_exp_buf, b_dense, num_stages
+        interp_cls, y0, y1, k_imp_buf, k_exp_buf, b_dense, num_stages, t_dtype
     )
     stage_ok = stage_status == jnp.int32(TemporalStatus.SUCCESS)
     finite_status = _check_finite_status(y1, y_error)
@@ -1177,7 +1238,7 @@ def _finalize_implicit_outcome(
         cache=cache_out,
         fsal_f_imp=f_imp_last,
         fsal_f_exp=f_exp_last,
-        fsal_valid=jnp.asarray(fsal, dtype=jnp.bool_) & all_ok,
+        fsal_valid=jnp.asarray(fsal, dtype=jnp.bool_) & all_ok & (dt != 0.0),
     )
     return SolverStepOutcome(
         y1=y1,
@@ -1233,6 +1294,7 @@ def _run_implicit_stage_loop(
     f_imp_raw: VectorFieldLike,
     f_exp_raw: VectorFieldLike | None,
     t0_c: Array,
+    t1_c: Array,
     dt_c: Array,
     y0_tree: PyTree[Array],
     y0_acc: PyTree[Array],
@@ -1273,7 +1335,7 @@ def _run_implicit_stage_loop(
             part_acc = tree_add(part_acc, _tree_lincomb_stages(a_exp_lower[idx], k_exp_b))
         y_part = _cast_like_template(part_acc, y0_tree)
         k_pred = _implicit_stage_predictor(a_pred, idx, k_imp_b, y0_tree)
-        t_stage = t0_c + c_vec[idx] * dt_c
+        t_stage = _stage_time(c_vec[idx], t0_c, t1_c, dt_c)
         side = _stage_side(c_vec[idx], r_start, r_end)
 
         def f_imp_stage(t_v: Array, y_v: PyTree[Array], a_v: Any) -> PyTree[Array]:
@@ -1372,7 +1434,7 @@ def _run_implicit_or_imex_step(
     y0_tree = validate_inexact_tree(y0, name="y0")
     prec = ctx.precision
     prec.validate_implicit_state(y0_tree)
-    t0_c, _, dt_c = _resolve_step_clock(t0, t1, prec)
+    t0_c, t1_c, dt_c = _resolve_step_clock(t0, t1, prec)
     r_start, r_end = _resolve_sides(right_at_start, right_at_end)
     f_imp_raw, f_exp_raw = _resolve_implicit_vector_fields(ctx, exp_tableau)
     if not isinstance(solver_state, _ImplicitRKState):
@@ -1434,6 +1496,7 @@ def _run_implicit_or_imex_step(
         f_imp_raw=f_imp_raw,
         f_exp_raw=f_exp_raw,
         t0_c=t0_c,
+        t1_c=t1_c,
         dt_c=dt_c,
         y0_tree=y0_tree,
         y0_acc=y0_acc,
@@ -1463,6 +1526,7 @@ def _run_implicit_or_imex_step(
         f_imp_last=f_imp_last,
         f_exp_last=f_exp_last,
         fsal=fsal,
+        dt=dt_c,
         stage_status=stage_status,
         total_nl=total_nl,
         total_lin=total_lin,
@@ -1626,7 +1690,12 @@ class _AbstractTwoStageSDESolver(
         )
 
     def dense_info_spec(self, y0: PyTree[Any], /) -> Any:
-        return _polynomial_dense_spec(y0, 2)
+        return self._dense_info_spec(y0, TemporalPrecisionPolicy())
+
+    def _dense_info_spec(
+        self, y0: PyTree[Any], precision: TemporalPrecisionPolicy, /
+    ) -> Any:
+        return _polynomial_dense_spec(y0, 2, precision)
 
 
 @final
@@ -1737,12 +1806,17 @@ class _AbstractFSALExplicitRKSolver(AbstractRungeKuttaSolver):
         )
 
     def dense_info_spec(self, y0: PyTree[Any], /) -> Any:
+        return self._dense_info_spec(y0, TemporalPrecisionPolicy())
+
+    def _dense_info_spec(
+        self, y0: PyTree[Any], precision: TemporalPrecisionPolicy, /
+    ) -> Any:
         if self.interpolation_cls is ThirdOrderHermiteInterpolation:
             return _hermite_dense_spec(y0)
         b_dense = self._tableau.b_dense
         if b_dense is None:
             raise RuntimeError(f"{self._name} tableau lacks b_dense.")
-        return _polynomial_dense_spec(y0, b_dense.shape[1])
+        return _polynomial_dense_spec(y0, b_dense.shape[1], precision)
 
 
 @final
@@ -2184,12 +2258,17 @@ class _AbstractIMEXSolver(AbstractImplicitTemporalSolver):
         )
 
     def dense_info_spec(self, y0: PyTree[Any], /) -> Any:
+        return self._dense_info_spec(y0, TemporalPrecisionPolicy())
+
+    def _dense_info_spec(
+        self, y0: PyTree[Any], precision: TemporalPrecisionPolicy, /
+    ) -> Any:
         if self.interpolation_cls is ThirdOrderHermiteInterpolation:
             return _hermite_dense_spec(y0)
         b_dense = self._imex_tableau.b_dense
         if b_dense is None:
             raise RuntimeError(f"{self._name} tableau lacks b_dense.")
-        return _polynomial_dense_spec(y0, b_dense.shape[1])
+        return _polynomial_dense_spec(y0, b_dense.shape[1], precision)
 
 
 @final

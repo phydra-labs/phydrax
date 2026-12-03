@@ -940,8 +940,8 @@ class RollingDelayHistory(StrictModule):
 
     Physical storage may wrap. ``start`` and ``size`` define the logical oldest-to-
     newest order, and entries are evicted only once their end lies strictly before
-    ``new_end - maximum_lag``. An append that cannot evict enough entries preserves
-    the existing buffer and records ``overflowed`` for the solver driver.
+    ``committed_end - maximum_lag``. An append that cannot evict enough entries
+    preserves the existing buffer and records ``overflowed`` for the solver driver.
     """
 
     starts: Array
@@ -1049,26 +1049,35 @@ class RollingDelayHistory(StrictModule):
         return lower, self.visible_end
 
     def append(
-        self, t0: ArrayLike, t1: ArrayLike, dense_info: Any, /
+        self,
+        t0: ArrayLike,
+        t1: ArrayLike,
+        dense_info: Any,
+        /,
+        *,
+        committed_end: ArrayLike | None = None,
     ) -> RollingDelayHistory:
+        """Append through ``committed_end`` without rescaling the interpolant."""
         start_time = _clock_scalar(t0, "t0").astype(self.starts.dtype)
-        end_time = _clock_scalar(t1, "t1").astype(self.ends.dtype)
+        interpolation_end = _clock_scalar(t1, "t1").astype(self.ends.dtype)
+        end_time = (
+            interpolation_end
+            if committed_end is None
+            else _clock_scalar(committed_end, "committed_end").astype(self.ends.dtype)
+        )
         cutoff = end_time - self.maximum_lag
-        sg_interp_ends = jax.lax.stop_gradient(self.interpolation_ends)
+        sg_ends = jax.lax.stop_gradient(self.ends)
         sg_cutoff = jax.lax.stop_gradient(cutoff)
         cap_i = jnp.int32(self.capacity)
         zero_i = jnp.int32(0)
         one_i = jnp.int32(1)
-        one_c = jnp.asarray(1.0, dtype=sg_interp_ends.dtype)
-        eps_c = (
-            jnp.asarray(100.0, dtype=sg_interp_ends.dtype)
-            * jnp.finfo(sg_interp_ends.dtype).eps
-        )
+        one_c = jnp.asarray(1.0, dtype=sg_ends.dtype)
+        eps_c = jnp.asarray(100.0, dtype=sg_ends.dtype) * jnp.finfo(sg_ends.dtype).eps
         abs_cutoff = jnp.abs(sg_cutoff)
 
         def _prune_cond(carry: tuple[Array, Array, Array]) -> Array:
             cur_start, cur_size, _ = carry
-            end_val = sg_interp_ends[cur_start]
+            end_val = sg_ends[cur_start]
             scale = jnp.maximum(one_c, jnp.maximum(abs_cutoff, jnp.abs(end_val)))
             return (cur_size > zero_i) & (end_val < sg_cutoff - eps_c * scale)
 
@@ -1090,7 +1099,7 @@ class RollingDelayHistory(StrictModule):
         infos = jax.tree.map(write, self.infos, dense_info)
         starts = write(self.starts, start_time)
         ends = write(self.ends, end_time)
-        interp_ends = write(self.interpolation_ends, end_time)
+        interp_ends = write(self.interpolation_ends, interpolation_end)
         next_size = retained_size + can_append.astype(jnp.int32)
         return eqx.tree_at(
             lambda history: (
@@ -1133,18 +1142,6 @@ class RollingDelayHistory(StrictModule):
             )
         return self.append(
             interpolation.t0, interpolation.t1, interpolation.to_local_data()
-        )
-
-    def with_visible_end(self, final_time: ArrayLike, /) -> RollingDelayHistory:
-        """Hide an accepted event-crossing tail without rescaling its interpolant."""
-        visible = jnp.minimum(
-            self.visible_end,
-            _clock_scalar(final_time, "final_time").astype(self.visible_end.dtype),
-        )
-        return eqx.tree_at(
-            lambda history: (history.ends, history.visible_end),
-            self,
-            (jnp.minimum(self.ends, visible), visible),
         )
 
     def latest_info(self) -> Any:

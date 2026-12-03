@@ -295,3 +295,60 @@ def test_diffrax_method_ode_stiff_sde_complex_and_events() -> None:
             solver=DiffraxMethod(dfx.Tsit5()),
             event=nonterm_ev,
         )
+
+
+@pytest.mark.parametrize("levy", ["brownian", "space_time", "space_time_time"])
+def test_diffrax_uses_supplied_wiener_path(levy: phx.stochastic.LevyAreaKind) -> None:
+    dfx = pytest.importorskip("diffrax")
+    realization = phx.stochastic.WienerRealization.antithetic(
+        jr.key(17), (1,), support=(0.0, 1.0), num_pairs=1, levy_area=levy
+    )
+    problem = DifferentialProblem(
+        lambda _t, y, _args: jnp.zeros_like(y),
+        jnp.zeros(1, dtype=jnp.float64),
+        t0=0.25,
+        t1=0.75,
+        wiener_terms=(
+            WienerTerm(
+                "w", lambda _t, _y, _args: jnp.ones((1, 1)), (1,), structure="additive"
+            ),
+        ),
+    )
+    sol = solve_differential_ensemble(
+        problem,
+        save_times=jnp.array([0.75]),
+        solver=DiffraxMethod(dfx.Euler() if levy == "brownian" else dfx.ShARK()),
+        realization=realization,
+        stepsize_controller=phx.solver.ConstantStepSize(),
+        dt0=0.25,
+    )
+    tree = realization.brownian_tree(realization.path_keys[0])
+    expected = tree.evaluate_increment(0.25, 0.75)
+    np.testing.assert_allclose(
+        sol.terminal_state, jnp.stack((expected, -expected)), atol=1e-12
+    )
+
+
+@pytest.mark.parametrize(
+    "controller",
+    [
+        phx.solver.ConstantStepSize(step_ts=(0.25,)),
+        phx.solver.StepTo([0.0, 1.0], jump_ts=(0.25,)),
+    ],
+    ids=["fixed-breakpoint", "scheduled-jump"],
+)
+def test_diffrax_refuses_unrepresentable_fixed_breakpoints(
+    controller: phx.solver.AbstractDifferentialStepController,
+) -> None:
+    dfx = pytest.importorskip("diffrax")
+    problem = DifferentialProblem(
+        lambda t, y, _: jnp.ones_like(y) * (t < 0.25), jnp.zeros(1), t0=0.0, t1=1.0
+    )
+    with pytest.raises(ValueError, match="cannot honor"):
+        solve_differential(
+            problem,
+            save_times=jnp.asarray([1.0]),
+            solver=DiffraxMethod(dfx.Euler()),
+            dt0=1.0,
+            stepsize_controller=controller,
+        )

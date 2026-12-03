@@ -48,7 +48,7 @@ from .._precision import PrecisionEvidenceEnvelope
 from .._strict import StrictModule
 from .._temporal_precision import TemporalPrecisionPolicy
 from .._tree_math import tree_add, tree_where, validate_inexact_tree
-from ..linalg import AbstractLinearOperator, AbstractRealCoordinateMap, ArraySpace
+from ..linalg import AbstractRealCoordinateMap
 from ..metrix import AbstractStateGeometry
 from ..stochastic._brownian_tree import LevyAreaKind
 from ..stochastic._wiener import WienerRealization
@@ -78,6 +78,7 @@ from ._state_packing import (
     validate_real_backend_tree,
 )
 from ._temporal_adjoint import (
+    _BacksolvePrimalOutput,
     AbstractTemporalAdjoint,
     AdaptiveStepOutcome,
     backsolve_augmented_rhs,
@@ -95,19 +96,21 @@ from ._temporal_adjoint import (
     SteadyStatePrimalResult,
 )
 from ._temporal_controllers import (
-    _clamp_to_targets,
-    _PIDControllerState,
+    _reset_pid_on_jump,
     AbstractDifferentialStepController,
     ClipStepSizeController,
     ConstantStepSize,
     DynamicBreakpointController,
     PIDController,
+    StepAdaptation,
     StepTo,
 )
 from ._temporal_events import (
+    _resolve_initial_events,
     detect_and_resolve_events,
     DifferentialEvent,
     DifferentialEventCondition,
+    EventResolution,
     rollback_saves_and_dense,
     SteadyStateCondition,
 )
@@ -123,6 +126,7 @@ from ._temporal_method import (
     TemporalSolveEvidence,
 )
 from ._temporal_solvers import (
+    _apply_wiener_term,
     AbstractAdaptiveTemporalSolver,
     AbstractStochasticTemporalSolver,
     AbstractTemporalSolver,
@@ -133,6 +137,7 @@ from ._temporal_solvers import (
     evaluate_vector_field,
     KenCarp4,
     SemiImplicitEuler,
+    SolverStepOutcome,
     TemporalStepContext,
     Tsit5,
     VectorFieldLike,
@@ -205,6 +210,10 @@ class _EventTapeBuffers(StrictModule):
     event_times: Array
     states_before: Array
     states_after: Array
+    guard_residuals: Array
+    transversality: Array
+    saltation_valid: Array
+    determinant_signs: Array
     log_abs_determinants: Array
     log_jacobian_valid: Array
     active: Array
@@ -778,6 +787,38 @@ def _build_solve_evidence(
 # ---------------------------------------------------------------------------
 
 
+@final
+class _StateAdaptedVectorField(StrictModule):
+    function: DifferentialVectorField
+    state_adapter: _PreparedStateAdapter
+    geometry: AbstractStateGeometry | None
+    tangent_shape: tuple[int, ...] | None = eqx.field(static=True)
+
+    def __call__(self, t: Array, state: PyTree[Any], args: Any) -> PyTree[Any]:
+        return self.evaluate_sided(
+            t, state, args, right=jnp.asarray(True, dtype=jnp.bool_)
+        )
+
+    def evaluate_sided(
+        self, t: Array, state: PyTree[Any], args: Any, /, *, right: Array
+    ) -> PyTree[Any]:
+        public_state = self.state_adapter.unpack_state(state)
+        public_args = self.state_adapter.unpack_args(args)
+        value = evaluate_vector_field(
+            self.function, t, public_state, public_args, right=right
+        )
+        if self.geometry is None:
+            return self.state_adapter.pack_state(value, owner="Vector field")
+        if self.tangent_shape is None:
+            raise RuntimeError("Geometric vector field lacks a prepared tangent shape.")
+        tangent = _physical_tangent(
+            self.geometry, jnp.asarray(public_state), jnp.asarray(value), "Vector field"
+        )
+        return self.state_adapter.pack_tangent(
+            tangent, self.tangent_shape, owner="Vector field"
+        )
+
+
 def _wrap_vector_field(
     function: DifferentialVectorField,
     state_adapter: _PreparedStateAdapter,
@@ -787,24 +828,7 @@ def _wrap_vector_field(
 ) -> VectorFieldLike:
     if not state_adapter.active and geometry is None:
         return function
-
-    def evaluate(t: Array, state: PyTree[Any], args: Any) -> PyTree[Any]:
-        public_state = state_adapter.unpack_state(state)
-        public_args = state_adapter.unpack_args(args)
-        value = evaluate_vector_field(function, t, public_state, public_args)
-        if geometry is None:
-            return state_adapter.pack_state(value, owner="Vector field")
-        if tangent_shape is None:
-            raise RuntimeError("Geometric vector field lacks a prepared tangent shape.")
-        tangent = _physical_tangent(
-            geometry,
-            jnp.asarray(public_state),
-            jnp.asarray(value),
-            "Vector field",
-        )
-        return state_adapter.pack_tangent(tangent, tangent_shape, owner="Vector field")
-
-    return evaluate
+    return _StateAdaptedVectorField(function, state_adapter, geometry, tangent_shape)
 
 
 def _eval_single_wiener_term_action(
@@ -817,28 +841,7 @@ def _eval_single_wiener_term_action(
     state_is_complex: bool,
     /,
 ) -> Array:
-    match term.representation:
-        case "dense":
-            coeff = term.coefficient_array(t, pub_y, pub_args, output_shape=tangent_shape)
-            mat = coeff.reshape(tangent_shape + (term.noise_size,))
-            contrib = mat @ dw_real.reshape((term.noise_size,)).astype(coeff.dtype)
-        case "diagonal":
-            coeff = term.coefficient_array(t, pub_y, pub_args, output_shape=tangent_shape)
-            contrib = coeff * dw_real.astype(coeff.dtype)
-        case "operator":
-            op = term.coefficient_operator(t, pub_y, pub_args, output_shape=tangent_shape)
-            if not isinstance(op, AbstractLinearOperator):
-                raise TypeError(
-                    "Operator Wiener coefficient must return AbstractLinearOperator."
-                )
-            dw_in = (
-                dw_real.astype(op.source.dtype)
-                if isinstance(op.source, ArraySpace) and dw_real.dtype != op.source.dtype
-                else dw_real
-            )
-            contrib = jnp.asarray(op.mv(dw_in))
-        case _:
-            assert_never(term.representation)
+    contrib = _apply_wiener_term(term, t, pub_y, pub_args, dw_real, tangent_shape)
     if not state_is_complex and jnp.iscomplexobj(contrib):
         raise TypeError(
             f"WienerTerm {term.name!r} cannot return complex diffusion for a real-valued state."
@@ -984,65 +987,45 @@ def _build_step_context(
 # ---------------------------------------------------------------------------
 
 
-def _controller_targets(
-    controller: AbstractDifferentialStepController, /
-) -> tuple[Array | None, Array | None]:
-    if isinstance(controller, StepTo):
-        return controller.ts, controller.jump_ts
-    if isinstance(controller, (ConstantStepSize, PIDController)):
-        return controller.step_ts, controller.jump_ts
-    if isinstance(controller, ClipStepSizeController):
-        inner_s, inner_j = _controller_targets(controller.controller)
-        step_ts = controller.step_ts if controller.step_ts is not None else inner_s
-        jump_ts = controller.jump_ts if controller.jump_ts is not None else inner_j
-        return step_ts, jump_ts
-    return None, None
-
-
-def _reset_pid_history(controller_state: Any, trigger: Array, /) -> Any:
-    if isinstance(controller_state, _PIDControllerState):
-        one = jnp.asarray(1.0, dtype=controller_state.prev_error.dtype)
-        return _PIDControllerState(
-            prev_error=jnp.where(trigger, one, controller_state.prev_error),
-            prev_prev_error=jnp.where(trigger, one, controller_state.prev_prev_error),
-            nominal_dt=controller_state.nominal_dt,
-            direction=controller_state.direction,
-            pending_jump=controller_state.pending_jump,
-            was_clipped=controller_state.was_clipped,
-        )
-    return controller_state
-
-
 def _retarget_after_nonterminal_event(
-    controller: AbstractDifferentialStepController,
+    spec: _NativeStepSpec,
+    state: _LoopState,
+    outcome: SolverStepOutcome,
+    adapt: StepAdaptation,
     t_star: Array,
-    t_prev: Array,
-    t_next: Array,
-    adapt_t0_next: Array,
-    adapt_t1_next: Array,
-    t_final: Array,
-    direction: Array,
-    controller_state: Any,
     trigger: Array,
     /,
-) -> tuple[Array, Array, Any]:
-    """Restart next step cleanly from ``t_star`` after a non-terminal reset."""
-    zero = jnp.asarray(0.0, dtype=t_star.dtype)
-    planned_dt = jnp.abs(adapt_t1_next - adapt_t0_next)
-    fallback_dt = jnp.where(planned_dt > zero, planned_dt, jnp.abs(t_next - t_prev))
-    step_ts, jump_ts = _controller_targets(controller)
-    retargeted_t1, _, _ = _clamp_to_targets(
-        t_star,
-        t_star + direction * fallback_dt,
-        t_final,
-        direction,
-        step_ts,
-        jump_ts,
+) -> StepAdaptation:
+    """Ask the controller to propose from the committed rather than trial endpoint."""
+    error_order = (
+        spec.solver.capabilities.embedded_order or spec.solver.capabilities.order or 1
     )
-    out_t0 = jnp.where(trigger, t_star, adapt_t0_next)
-    out_t1 = jnp.where(trigger, retargeted_t1, adapt_t1_next)
-    out_cstate = _reset_pid_history(controller_state, trigger)
-    return out_t0, out_t1, out_cstate
+
+    def retarget() -> StepAdaptation:
+        t_end = jnp.where(trigger, t_star, state.t_next)
+        updated = spec.controller.adapt_step_size(
+            state.t_prev,
+            t_end,
+            state.y,
+            outcome.y1,
+            outcome.y_error,
+            state.controller_state,
+            error_order=error_order,
+            t_final=spec.t1_clock,
+            made_jump=state.made_jump,
+            decision_dtype=spec.decision_dtype,
+        )
+        updated = eqx.tree_at(
+            lambda proposal: proposal.controller_state,
+            updated,
+            _reset_pid_on_jump(updated.controller_state, trigger),
+            is_leaf=lambda value: value is None,
+        )
+        updated_dyn, _ = eqx.partition(updated, eqx.is_array)
+        adapt_dyn, adapt_static = eqx.partition(adapt, eqx.is_array)
+        return eqx.combine(tree_where(trigger, updated_dyn, adapt_dyn), adapt_static)
+
+    return jax.lax.cond(unvmap_any(trigger), retarget, lambda: adapt)
 
 
 def _effective_solve_tolerances(
@@ -1100,6 +1083,7 @@ def _init_dense_buffers(
     solver: AbstractTemporalSolver,
     t0: Array,
     y0_tree: PyTree[Array],
+    precision: TemporalPrecisionPolicy,
     *,
     dense: bool,
     max_steps: int | None,
@@ -1113,7 +1097,7 @@ def _init_dense_buffers(
     knots = jnp.full((cap + 1,), jnp.inf, dtype=clock_dtype).at[0].set(t0)
     s_t0 = jnp.zeros((cap,), dtype=clock_dtype)
     s_t1 = jnp.zeros((cap,), dtype=clock_dtype)
-    spec = solver.dense_info_spec(y0_tree)
+    spec = solver._dense_info_spec(y0_tree, precision)
     local_data = jax.tree.map(
         lambda leaf: jnp.zeros((cap,) + leaf.shape, dtype=leaf.dtype), spec
     )
@@ -1123,29 +1107,27 @@ def _init_dense_buffers(
 def _init_event_buffers(
     event: DifferentialEvent | None,
     y0_tree: PyTree[Array],
+    clock_dtype: np.dtype[Any],
     /,
-) -> tuple[Any, _EventTapeBuffers | None]:
-    if event is None:
-        return None, None
-    event_mask = jax.tree.unflatten(
-        event.condition_treedef,
-        [jnp.asarray(False, dtype=jnp.bool_) for _ in event.flat_conditions],
-    )
-    if not eqx.is_array_like(y0_tree):
-        return event_mask, None
+) -> _EventTapeBuffers | None:
+    if event is None or not eqx.is_array_like(y0_tree):
+        return None
     y0_arr = jnp.asarray(y0_tree)
     cap_ev = event.maximum_events
-    r_dtype = y0_arr.real.dtype
-    tape = _EventTapeBuffers(
+    unavailable = jnp.full((cap_ev,), jnp.nan, dtype=jnp.float64)
+    return _EventTapeBuffers(
         event_indices=jnp.full((cap_ev,), -1, dtype=jnp.int32),
-        event_times=jnp.zeros((cap_ev,), dtype=r_dtype),
+        event_times=jnp.zeros((cap_ev,), dtype=clock_dtype),
         states_before=jnp.zeros((cap_ev,) + y0_arr.shape, dtype=y0_arr.dtype),
         states_after=jnp.zeros((cap_ev,) + y0_arr.shape, dtype=y0_arr.dtype),
-        log_abs_determinants=jnp.zeros((cap_ev,), dtype=r_dtype),
+        guard_residuals=unavailable,
+        transversality=unavailable,
+        saltation_valid=jnp.zeros((cap_ev,), dtype=jnp.bool_),
+        determinant_signs=unavailable,
+        log_abs_determinants=unavailable,
         log_jacobian_valid=jnp.zeros((cap_ev,), dtype=jnp.bool_),
         active=jnp.zeros((cap_ev,), dtype=jnp.bool_),
     )
-    return event_mask, tape
 
 
 def _init_iteration_state(
@@ -1214,32 +1196,51 @@ def _init_loop_state_and_buffers(
         prop = controller.init(t0, t1, y0_tree, dt0_arg, decision_dtype=decision_dtype)
 
     init_save_ts, init_save_ys, init_save_idx = _init_save_buffers(t0, y0_tree, save_ts)
-    dense_buf = _init_dense_buffers(solver, t0, y0_tree, dense=dense, max_steps=max_steps)
-    event_mask, event_tape_buf = _init_event_buffers(event, y0_tree)
+    dense_buf = _init_dense_buffers(
+        solver, t0, y0_tree, ctx.precision, dense=dense, max_steps=max_steps
+    )
+    event_tape_buf = _init_event_buffers(event, y0_tree, clock_dtype)
     iter_state = _init_iteration_state(iteration, t0, decision_dtype)
 
     zero_i = jnp.int32(0)
     false_b = jnp.asarray(False, dtype=jnp.bool_)
+    status = temporal_status_array(TemporalStatus.SUCCESS)
+    event_terminal = false_b
+    event_mask = None
+    last_event_time = jnp.asarray(-jnp.inf, dtype=clock_dtype)
+    initial_state = y0_tree
+    if event is not None:
+        resolved = _resolve_initial_events(event, t0, y0_tree, args, combined_rhs)
+        event_terminal = resolved.triggered
+        event_mask = resolved.event_mask
+        initial_state = resolved.post_state
+        status = jnp.where(
+            event_terminal, temporal_status_array(TemporalStatus.EVENT_OCCURRED), status
+        )
+        last_event_time = jnp.where(event_terminal, t0, last_event_time)
+        event_tape_buf = _record_event_tape_slot(
+            event_tape_buf, zero_i, event_terminal, resolved
+        )
     state = _LoopState(
         t_prev=t0,
         t_next=jnp.asarray(prop.t1, dtype=clock_dtype),
-        y=y0_tree,
+        y=initial_state,
         solver_state=s_state,
         controller_state=prop.controller_state,
         made_jump=false_b,
-        status=temporal_status_array(TemporalStatus.SUCCESS),
-        done=(t0 == t1),
+        status=status,
+        done=(t0 == t1) | event_terminal,
         num_steps=zero_i,
         num_accepted=zero_i,
         num_rejected=zero_i,
         num_nl=zero_i,
         num_lin=zero_i,
-        num_events=zero_i,
+        num_events=event_terminal.astype(jnp.int32),
         save_index=init_save_idx,
         dense_index=zero_i,
-        last_event_time=jnp.asarray(-jnp.inf, dtype=clock_dtype),
+        last_event_time=last_event_time,
         event_mask=event_mask,
-        event_terminal=false_b,
+        event_terminal=event_terminal,
         event_cap_exceeded=false_b,
         iter_state=iter_state,
     )
@@ -1891,44 +1892,57 @@ def _record_event_tape_slot(
     tape_buf: _EventTapeBuffers | None,
     num_events: Array,
     ev_recorded: Array,
-    winning_index: Array,
-    event_time: Array,
-    pre_state: PyTree[Array],
-    post_state: PyTree[Array],
-    saltation_logdet: Array,
+    resolved: EventResolution,
     /,
 ) -> _EventTapeBuffers | None:
     if tape_buf is None:
         return None
     cap = tape_buf.event_indices.shape[0]
     safe_slot = jnp.minimum(num_events, jnp.int32(cap - 1))
-    r_dtype = tape_buf.event_times.dtype
     return _EventTapeBuffers(
         event_indices=write_once(
-            tape_buf.event_indices, safe_slot, winning_index, ev_recorded
+            tape_buf.event_indices, safe_slot, resolved.winning_index, ev_recorded
         ),
         event_times=write_once(
             tape_buf.event_times,
             safe_slot,
-            event_time.astype(r_dtype),
+            resolved.event_time.astype(tape_buf.event_times.dtype),
             ev_recorded,
         ),
         states_before=write_once(
-            tape_buf.states_before, safe_slot, jnp.asarray(pre_state), ev_recorded
+            tape_buf.states_before,
+            safe_slot,
+            jnp.asarray(resolved.pre_state),
+            ev_recorded,
         ),
         states_after=write_once(
-            tape_buf.states_after, safe_slot, jnp.asarray(post_state), ev_recorded
+            tape_buf.states_after,
+            safe_slot,
+            jnp.asarray(resolved.post_state),
+            ev_recorded,
+        ),
+        guard_residuals=write_once(
+            tape_buf.guard_residuals, safe_slot, resolved.guard_residual, ev_recorded
+        ),
+        transversality=write_once(
+            tape_buf.transversality, safe_slot, resolved.transversality, ev_recorded
+        ),
+        saltation_valid=write_once(
+            tape_buf.saltation_valid, safe_slot, resolved.saltation_valid, ev_recorded
+        ),
+        determinant_signs=write_once(
+            tape_buf.determinant_signs, safe_slot, resolved.determinant_sign, ev_recorded
         ),
         log_abs_determinants=write_once(
             tape_buf.log_abs_determinants,
             safe_slot,
-            saltation_logdet.astype(r_dtype),
+            resolved.saltation_logdet,
             ev_recorded,
         ),
         log_jacobian_valid=write_once(
             tape_buf.log_jacobian_valid,
             safe_slot,
-            jnp.isfinite(saltation_logdet),
+            resolved.log_jacobian_valid,
             ev_recorded,
         ),
         active=write_once(
@@ -2061,16 +2075,7 @@ def _resolve_step_event_phase(
         event_mask,
         ev_res.event_mask,
     )
-    next_tape = _record_event_tape_slot(
-        tape_buf,
-        num_events,
-        ev_recorded,
-        ev_res.winning_index,
-        t_star,
-        ev_res.pre_state,
-        ev_res.post_state,
-        ev_res.saltation_logdet,
-    )
+    next_tape = _record_event_tape_slot(tape_buf, num_events, ev_recorded, ev_res)
     return (
         t_seg_end,
         y_after,
@@ -2309,20 +2314,17 @@ def _commit_native_step(
         outcome.dense_info,
         commit_step,
     )
-    next_t_prev, next_t_next, next_cstate = _retarget_after_nonterminal_event(
-        spec.controller,
-        t_seg_end,
-        state.t_prev,
-        state.t_next,
-        jnp.asarray(adapt.t0_next, dtype=clock_dtype),
-        jnp.asarray(adapt.t1_next, dtype=clock_dtype),
-        spec.t1_clock,
-        spec.direction,
-        adapt.controller_state,
-        ev_recorded & (~ev_terminal),
+    next_adapt = (
+        adapt
+        if spec.event is None
+        else _retarget_after_nonterminal_event(
+            spec, state, outcome, adapt, t_seg_end, ev_recorded & (~ev_terminal)
+        )
     )
     next_t_prev = jnp.where(
-        commit_step, jnp.where(ev_terminal, t_seg_end, next_t_prev), state.t_prev
+        commit_step,
+        jnp.where(ev_recorded, t_seg_end, adapt.t0_next.astype(clock_dtype)),
+        state.t_prev,
     )
     step_status, step_done, num_steps_next, num_acc_next, num_rej_next, next_iter = (
         _resolve_commit_status_and_iteration(
@@ -2345,10 +2347,10 @@ def _commit_native_step(
     )
     next_state = _LoopState(
         t_prev=next_t_prev,
-        t_next=next_t_next,
+        t_next=next_adapt.t1_next.astype(clock_dtype),
         y=tree_where(commit_step, y_after, state.y),
         solver_state=tree_where(commit_step, outcome.solver_state, state.solver_state),
-        controller_state=next_cstate,
+        controller_state=next_adapt.controller_state,
         made_jump=adapt.made_jump | ev_recorded,
         status=step_status,
         done=step_done,
@@ -2696,7 +2698,9 @@ def _run_frozen_replay_single(
         save_ts_out, save_ys, dense_buf = _evaluate_saves_from_segments(
             spec.solver.interpolation_cls,
             t0,
-            init_state.y,
+            # At t0 requested history retains the pre-reset state, even if the
+            # initial predicate has already changed the replay's terminal state.
+            jax.tree.map(lambda leaf: leaf[0], init_buffers.save_ys),
             spec.save_ts,
             spec.direction,
             rst.t_curr,
@@ -2817,45 +2821,6 @@ def _run_forward_only_single(
     return _extract_raw_output(final_st, final_bufs, t1, direction)
 
 
-def _assemble_backsolve_output(
-    records: dict[str, BacksolveSaveRecord], /
-) -> _RawSolveOutput:
-    req = records["requested"]
-    term = records["terminal"]
-    term_ok = (
-        jnp.isfinite(term.ts)
-        if term.valid is None
-        else (term.valid & jnp.isfinite(term.ts))
-    )
-    status = jnp.where(
-        term_ok,
-        temporal_status_array(TemporalStatus.SUCCESS),
-        temporal_status_array(TemporalStatus.MAX_STEPS_REACHED),
-    )
-    zero_i = jnp.int32(0)
-    false_b = jnp.asarray(False, dtype=jnp.bool_)
-    return _RawSolveOutput(
-        save_ts_out=req.ts,
-        save_ys=req.ys,
-        terminal_time=term.ts,
-        terminal_state=term.ys,
-        dense_buffers=None,
-        dense_segments=zero_i,
-        status=status,
-        num_steps=zero_i,
-        num_accepted=zero_i,
-        num_rejected=zero_i,
-        num_nl=zero_i,
-        num_lin=zero_i,
-        num_events=zero_i,
-        event_mask=None,
-        event_tape_buffers=None,
-        event_terminal=false_b,
-        event_cap_exceeded=false_b,
-        iter_state=None,
-    )
-
-
 def _run_backsolve_single(
     adjoint: BacksolveAdjoint,
     solver: AbstractTemporalSolver,
@@ -2873,6 +2838,7 @@ def _run_backsolve_single(
     max_steps: int | None,
     decision_dtype: np.dtype[Any],
     precision: TemporalPrecisionPolicy,
+    iteration: IterationPlan | None,
 ) -> _RawSolveOutput:
     stopped_save_ts = jax.lax.stop_gradient(save_ts)
     rev_solver: AbstractTemporalSolver = (
@@ -2888,7 +2854,7 @@ def _run_backsolve_single(
 
     def solve_primal(
         t0_v: Array, t1_v: Array, y0_v: PyTree[Array], args_v: Any
-    ) -> dict[str, BacksolveSaveRecord]:
+    ) -> _BacksolvePrimalOutput:
         raw = _run_forward_only_single(
             solver,
             controller,
@@ -2905,18 +2871,17 @@ def _run_backsolve_single(
             need_dense=need_dense,
             max_steps=max_steps,
             decision_dtype=decision_dtype,
-            iteration=None,
+            iteration=iteration,
         )
-        req_valid = jnp.isfinite(raw.save_ts_out)
-        term_valid = is_temporal_okay(raw.status) & jnp.isfinite(raw.terminal_time)
-        return {
-            "requested": BacksolveSaveRecord(
-                ts=raw.save_ts_out, ys=raw.save_ys, valid=req_valid
-            ),
-            "terminal": BacksolveSaveRecord(
-                ts=raw.terminal_time, ys=raw.terminal_state, valid=term_valid
-            ),
-        }
+        return _BacksolvePrimalOutput(
+            records={
+                "requested": BacksolveSaveRecord(ts=raw.save_ts_out, ys=raw.save_ys),
+                "terminal": BacksolveSaveRecord(
+                    ts=raw.terminal_time, ys=raw.terminal_state
+                ),
+            },
+            aux=raw,
+        )
 
     def integrate_reverse(
         t_hi: Array,
@@ -2942,12 +2907,25 @@ def _run_backsolve_single(
             decision_dtype=decision_dtype,
             iteration=None,
         )
-        return rev_raw.terminal_state
+        return jax.tree.map(
+            lambda leaf: eqx.error_if(
+                leaf,
+                ~is_temporal_okay(rev_raw.status),
+                "BacksolveAdjoint reverse integration did not reach the previous saved time.",
+            ),
+            rev_raw.terminal_state,
+        )
 
-    records = run_backsolve_adjoint(
+    result: _BacksolvePrimalOutput = run_backsolve_adjoint(
         solve_primal, integrate_reverse, t0, t1, y0, args, rhs=combined_rhs
     )
-    return _assemble_backsolve_output(records)
+    requested = result.records["requested"]
+    terminal = result.records["terminal"]
+    return eqx.tree_at(
+        lambda raw: (raw.save_ts_out, raw.save_ys, raw.terminal_time, raw.terminal_state),
+        result.aux,
+        (requested.ts, requested.ys, terminal.ts, terminal.ys),
+    )
 
 
 def _run_implicit_single(
@@ -3177,7 +3155,7 @@ def _integrate_native_single(
     }
     if isinstance(adjoint, BacksolveAdjoint):
         return _run_backsolve_single(
-            adjoint, *base, precision=prepared.precision, **common_kw
+            adjoint, *base, precision=prepared.precision, iteration=iteration, **common_kw
         )
     if isinstance(adjoint, ImplicitAdjoint):
         return _run_implicit_single(
@@ -3287,7 +3265,7 @@ def _assemble_hybrid_event_tape(
     sample_shape: tuple[int, ...],
     /,
 ) -> HybridEventTape | None:
-    if event is None or raw.event_tape_buffers is None:
+    if event is None or raw.event_tape_buffers is None or state_adapter.tree_mode:
         return None
     tb = raw.event_tape_buffers
     rank = len(sample_shape) + 1
@@ -3298,17 +3276,15 @@ def _assemble_hybrid_event_tape(
         grazing_tolerance=event.grazing_tolerance,
         simultaneous_tolerance=event.simultaneous_tolerance,
     )
-    zeros_like_t = jnp.zeros_like(tb.event_times)
-    ones_like_t = jnp.ones_like(tb.event_times)
     return HybridEventTape(
         event_indices=tb.event_indices,
         event_times=tb.event_times,
         states_before=jnp.asarray(before),
         states_after=jnp.asarray(after),
-        guard_residuals=zeros_like_t,
-        transversality=zeros_like_t,
-        saltation_valid=tb.active,
-        determinant_signs=ones_like_t,
+        guard_residuals=tb.guard_residuals,
+        transversality=tb.transversality,
+        saltation_valid=tb.saltation_valid,
+        determinant_signs=tb.determinant_signs,
         log_abs_determinants=tb.log_abs_determinants,
         log_jacobian_valid=tb.log_jacobian_valid,
         active=tb.active,
@@ -3614,7 +3590,19 @@ def _prepare_native_solve(
     decision_dtype = _resolve_evidence_dtype(prec_evidence, "certification")
     t0_clock = jnp.asarray(start_bound, dtype=clock_dtype)
     t1_clock = jnp.asarray(end_bound, dtype=clock_dtype)
+    if t1_clock.dtype != end_bound.dtype:
+        t1_clock = eqx.error_if(
+            t1_clock,
+            ~(jnp.isfinite(t0_clock) & jnp.isfinite(t1_clock)) | (t0_clock >= t1_clock),
+            "Problem time bounds must remain finite and distinct in coefficient precision.",
+        )
     save_ts = jnp.asarray(validated_times, dtype=clock_dtype)
+    if save_ts.shape[0] > 1 and save_ts.dtype != validated_times.dtype:
+        save_ts = eqx.error_if(
+            save_ts,
+            ~jnp.all(save_ts[1:] > save_ts[:-1]),
+            "save_times must remain strictly increasing in coefficient precision.",
+        )
     compute_extra_dense_stages = jnp.asarray(
         dense or (normalized_event is not None), dtype=jnp.bool_
     ) | jnp.any((save_ts != t0_clock) & (save_ts != t1_clock))

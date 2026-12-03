@@ -359,6 +359,40 @@ def test_heterogeneous_vmap_primal_and_grad(
     assert jnp.allclose(got_val, expected_total, atol=1e-5, rtol=1e-5)
 
 
+def test_inactive_batched_lane_preserves_cotangents_at_singular_step() -> None:
+    def loss(x: Array, buffers: Array, scale: Array) -> Array:
+        def lane(x0: Array, buf0: Array, steps: Array) -> Array:
+            def step(
+                state: tuple[Array, Array], buf: Array, active: Array
+            ) -> tuple[tuple[Array, Array], Array]:
+                i, y = state
+                next_y = jnp.sqrt(y * scale * buf[0])
+                return (i + jnp.int32(1), next_y), write_once(
+                    buf, jnp.int32(1), next_y, active
+                )
+
+            (_, y), buf = online_checkpointed_buffered_loop(
+                lambda state: state[0] < steps,
+                step,
+                (jnp.int32(0), x0),
+                buf0,
+                max_steps=1,
+            )
+            return y + buf[1]
+
+        return jnp.sum(jax.vmap(lane)(x, buffers, jnp.asarray([0, 1], dtype=jnp.int32)))
+
+    val, (grad_x, grad_buffers, grad_scale) = jax.value_and_grad(loss, argnums=(0, 1, 2))(
+        jnp.asarray([0.0, 4.0], dtype=jnp.float32),
+        jnp.asarray([[1.0, 3.0], [1.0, 6.0]], dtype=jnp.float32),
+        jnp.float32(1.0),
+    )
+    np.testing.assert_allclose(val, 7.0)
+    np.testing.assert_allclose(grad_x, [1.0, 0.5])
+    np.testing.assert_allclose(grad_buffers, [[0.0, 1.0], [2.0, 0.0]])
+    np.testing.assert_allclose(grad_scale, 2.0)
+
+
 def test_heterogeneous_vmap_all_zero_steps_returns_exact_identity_grad() -> None:
     bx0 = jnp.asarray([[1.0, 2.0], [3.0, 4.0]], dtype=jnp.float32)
     zero = jnp.asarray(0, dtype=jnp.int32)
@@ -689,6 +723,26 @@ def test_unbounded_unset_supports_primal_and_jvp_and_refuses_reverse_grad() -> N
 
     with pytest.raises(ValueError, match="Reverse-mode differentiation"):
         jax.grad(_unbounded)(x0)
+
+
+def test_reverse_mode_preserves_static_leaves_in_carry() -> None:
+    def loop(x0: Array) -> Array:
+        def cond(state: tuple[Array, Array, str]) -> Array:
+            i, _, tag = state
+            return i < jnp.int32(2 if tag == "double" else 1)
+
+        def body(state: tuple[Array, Array, str]) -> tuple[Array, Array, str]:
+            i, x, tag = state
+            return i + jnp.int32(1), x * jnp.float32(2.0), tag
+
+        _, y, _ = online_checkpointed_while_loop(
+            cond, body, (jnp.int32(0), x0, "double"), max_steps=2
+        )
+        return y
+
+    val, grad = jax.value_and_grad(loop)(jnp.float32(3.0))
+    np.testing.assert_allclose(val, 12.0)
+    np.testing.assert_allclose(grad, 4.0)
 
 
 class _StateDim(pt.Dim):

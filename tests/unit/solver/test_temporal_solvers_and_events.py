@@ -20,11 +20,18 @@ from jax import Array
 from phydrax._strict import StrictModule
 from phydrax._temporal_precision import TemporalPrecisionPolicy
 from phydrax.linalg import ArraySpace, FunctionLinearOperator
-from phydrax.solver._differential import WienerTerm
+from phydrax.metrix import EuclideanStateGeometry
+from phydrax.solver import ComplexStatePolicy, DifferentialProblem, solve_differential
+from phydrax.solver._differential import (
+    WienerCoefficientRepresentation,
+    WienerTerm,
+)
+from phydrax.solver._geometric import CommutatorFreeSolver, RKMK
 from phydrax.solver._hybrid_event import HybridEventPlan, HybridGuardPlan
 from phydrax.solver._ssp_runge_kutta import SSPRK33, SSPRK54
 from phydrax.solver._stage_solver import ImplicitStagePolicy
-from phydrax.solver._temporal_controllers import PIDController
+from phydrax.solver._temporal_adjoint import ForwardModeAdjoint
+from phydrax.solver._temporal_controllers import ConstantStepSize, PIDController
 from phydrax.solver._temporal_events import (
     detect_and_resolve_events,
     DifferentialEvent,
@@ -69,7 +76,7 @@ from phydrax.solver._temporal_solvers import (
     Tsit5,
 )
 from phydrax.solver._temporal_status import TemporalStatus
-from phydrax.stochastic import LevyAreaKind, VirtualBrownianTree
+from phydrax.stochastic import LevyAreaKind, VirtualBrownianTree, WienerRealization
 
 
 # ---------------------------------------------------------------------------
@@ -368,6 +375,111 @@ def test_side_aware_vector_field_exact_discontinuity_limits() -> None:
     # Exact integral: 0.5 * 1.0 + 0.5 * 3.0 = 2.0 with zero ULP gap!
     np.testing.assert_allclose(np.asarray(step1.y1), [0.5], atol=1e-14)
     np.testing.assert_allclose(np.asarray(step2.y1), [2.0], atol=1e-14)
+
+
+@pytest.mark.parametrize(
+    ("solver", "start", "end"),
+    [
+        pytest.param(SSPRK33(), 0.0, 1.0, id="ssprk33-endpoint-side"),
+        pytest.param(SSPRK33(), -1.0, -(2.0**-54), id="ssprk33-exact-time"),
+        pytest.param(Heun(), -1.0, -(2.0**-54), id="heun-exact-time"),
+        pytest.param(ImplicitEuler(), -1.0, -(2.0**-54), id="implicit-euler-exact-time"),
+        pytest.param(
+            RKMK(EuclideanStateGeometry()), -1.0, -(2.0**-54), id="rkmk-exact-time"
+        ),
+        pytest.param(
+            CommutatorFreeSolver(EuclideanStateGeometry()),
+            -1.0,
+            -(2.0**-54),
+            id="commutator-free-exact-time",
+        ),
+    ],
+)
+def test_terminal_stages_use_exact_left_limit(
+    solver: AbstractTemporalSolver, start: float, end: float
+) -> None:
+    class JumpField:
+        def evaluate_sided(
+            self, t: Array, y: Array, args: None, /, *, right: Array
+        ) -> Array:
+            del args
+            after = (t > end) | ((t == end) & right)
+            return jnp.full_like(y, jnp.where(after, 3.0, 1.0))
+
+    ctx = TemporalStepContext(drift=JumpField())
+    t0, t1 = jnp.float64(start), jnp.float64(end)
+    y0 = jnp.asarray([0.0], dtype=jnp.float64)
+    out = solver.step(
+        ctx,
+        t0,
+        t1,
+        y0,
+        None,
+        solver.init(ctx, t0, t1, y0, None),
+        jnp.asarray(False),
+        right_at_end=jnp.asarray(False),
+    )
+    assert int(out.status) == int(TemporalStatus.SUCCESS)
+    np.testing.assert_allclose(out.y1, [end - start], rtol=1e-14)
+
+
+@pytest.mark.strict_jax
+@pytest.mark.parametrize("solver", [Euler(), Heun()], ids=["euler", "heun"])
+def test_explicit_rk_preserves_stage_precision_before_cancellation(
+    solver: AbstractTemporalSolver,
+) -> None:
+    def drift(t: Array, y: Array, args: None) -> Array:
+        del t, args
+        return jnp.full_like(y, -1.0 + 2.0**-30)
+
+    ctx = TemporalStepContext(
+        drift=drift, precision=TemporalPrecisionPolicy(stage_dtype="float64")
+    )
+    t0, t1 = jnp.float32(0.0), jnp.float32(1.0)
+    y0 = jnp.asarray([1.0], dtype=jnp.float32)
+    out = solver.step(ctx, t0, t1, y0, None, None, jnp.asarray(False))
+    assert out.y1.dtype == jnp.float32
+    np.testing.assert_array_equal(out.y1, np.asarray([2.0**-30], dtype=np.float32))
+
+
+@pytest.mark.strict_jax
+def test_rk_dense_output_retains_wide_series_and_endpoint_gradients() -> None:
+    def drift(t: Array, y: Array, value: Array) -> Array:
+        del t
+        return jnp.full_like(y, value - 1.0)
+
+    t0, t1 = jnp.float32(0.0), jnp.float32(1.0)
+    interior = jnp.float32(1.0 - 2.0**-24)
+    precision = TemporalPrecisionPolicy(stage_dtype="float64")
+    y0 = jnp.asarray([1.0], dtype=jnp.float32)
+    solver = Heun()
+
+    def solve(value: Array, query: Array) -> Array:
+        problem = DifferentialProblem(drift, y0, t0=t0, t1=t1, args=value)
+        result = solve_differential(
+            problem,
+            save_times=jnp.asarray([t1]),
+            solver=solver,
+            stepsize_controller=ConstantStepSize(),
+            adjoint=ForwardModeAdjoint(),
+            dt0=t1,
+            dense=True,
+            max_steps=2,
+            precision=precision,
+        )
+        return jnp.asarray(result.evaluate(query))
+
+    delta = jnp.float64(2.0**-30)
+    expected_interior = np.float32(2.0**-24 + (1.0 - 2.0**-24) * 2.0**-30)
+    np.testing.assert_array_equal(solve(delta, interior), [expected_interior])
+    endpoint, parameter_dot = jax.jvp(
+        lambda value: solve(value, t1), (delta,), (jnp.float64(1.0),)
+    )
+    assert endpoint.dtype == jnp.float32
+    np.testing.assert_array_equal(endpoint, [np.float32(2.0**-30)])
+    np.testing.assert_array_equal(parameter_dot, [np.float32(1.0)])
+    _, clock_dot = jax.jvp(lambda t: solve(delta, t), (t1,), (jnp.float32(1.0),))
+    np.testing.assert_array_equal(clock_dot, [np.float32(-1.0)])
 
 
 def test_dopri8_dense_flag_and_dense_info_spec_all_solvers() -> None:
@@ -740,6 +852,26 @@ def test_implicit_stage_early_abort_and_fsal_reuse_invalidation() -> None:
     np.testing.assert_allclose(
         np.asarray(t_out2.y1), np.asarray(y0) * math.exp(-0.2), atol=1e-10
     )
+
+
+@pytest.mark.parametrize("solver", [Kvaerno3(), Sil3()], ids=["kvaerno3", "sil3"])
+def test_zero_width_implicit_step_does_not_pollute_fsal(
+    solver: AbstractTemporalSolver,
+) -> None:
+    def unit_drift(t: Array, y: Array, args: None) -> Array:
+        del t, args
+        return jnp.ones_like(y)
+
+    ctx = TemporalStepContext(drift=unit_drift)
+    t0, t1 = jnp.float64(0.0), jnp.float64(1.0)
+    y0 = jnp.asarray([0.0], dtype=jnp.float64)
+    no_jump = jnp.asarray(False)
+    state = solver.init(ctx, t0, t1, y0, None)
+    zero = solver.step(ctx, t0, t0, y0, None, state, no_jump)
+    assert int(zero.status) == int(TemporalStatus.SUCCESS)
+    out = solver.step(ctx, t0, t1, zero.y1, None, zero.solver_state, no_jump)
+    assert int(out.status) == int(TemporalStatus.SUCCESS)
+    np.testing.assert_allclose(out.y1, [1.0], rtol=1e-14)
 
 
 # ---------------------------------------------------------------------------
@@ -1312,6 +1444,73 @@ def test_ssprk33_and_ssprk54_support_pytree_states_and_orders() -> None:
             float(y_f["pair"][1][0]) - exact_z,
         )
         assert _measured_order(err_c, err_f) >= expected_order - 0.15
+
+
+@pytest.mark.strict_jax
+@pytest.mark.parametrize("representation", ["dense", "diagonal"])
+@pytest.mark.parametrize("packed", [False, True], ids=["native", "packed"])
+def test_additive_euler_preserves_fractional_noise_with_integral_coefficients(
+    representation: WienerCoefficientRepresentation, packed: bool
+) -> None:
+    shape = (1, 1) if representation == "dense" else (1,)
+    problem = DifferentialProblem(
+        lambda t, y, a: jnp.zeros_like(y),
+        jnp.zeros((1,), dtype=jnp.complex128 if packed else jnp.float64),
+        t0=0.0,
+        t1=1.0,
+        wiener_terms=(
+            WienerTerm(
+                "unit-noise",
+                lambda t, y, a: jnp.ones(shape, dtype=jnp.int32),
+                (1,),
+                structure="additive",
+                representation=representation,
+            ),
+        ),
+    )
+    realization = WienerRealization(jr.key(3), (1,), support=(0.0, 1.0))
+    result = solve_differential(
+        problem,
+        save_times=jnp.array([1.0], dtype=jnp.float64),
+        realization=realization,
+        dt0=1.0,
+        complex_state_policy=ComplexStatePolicy("real_coordinates") if packed else None,
+    )
+    expected = realization.increments(0.0, 1.0)
+    np.testing.assert_array_equal(np.asarray(result.terminal_state), np.asarray(expected))
+
+
+@pytest.mark.strict_jax
+def test_additive_euler_uses_operator_noise_source_dtype() -> None:
+    source = ArraySpace((1,), dtype=jnp.float32)
+    target = ArraySpace((1,), dtype=jnp.float64)
+    op = FunctionLinearOperator(
+        lambda dw: dw.astype(jnp.float64), source=source, target=target
+    )
+    problem = DifferentialProblem(
+        lambda t, y, a: jnp.zeros_like(y),
+        jnp.zeros((1,), dtype=jnp.float64),
+        t0=0.0,
+        t1=1.0,
+        wiener_terms=(
+            WienerTerm(
+                "operator-noise",
+                lambda t, y, a: op,
+                (1,),
+                structure="additive",
+                representation="operator",
+            ),
+        ),
+    )
+    realization = WienerRealization(jr.key(3), (1,), support=(0.0, 1.0))
+    result = solve_differential(
+        problem,
+        save_times=jnp.array([1.0], dtype=jnp.float64),
+        realization=realization,
+        dt0=1.0,
+    )
+    expected = realization.increments(0.0, 1.0).astype(jnp.float32).astype(jnp.float64)
+    np.testing.assert_array_equal(np.asarray(result.terminal_state), np.asarray(expected))
 
 
 def test_wiener_diffusion_rejects_complex_contrib_on_real_state() -> None:

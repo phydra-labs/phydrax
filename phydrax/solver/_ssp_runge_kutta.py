@@ -23,6 +23,8 @@ from .._tree_math import tree_add, tree_allfinite, validate_inexact_tree
 from ._temporal_interpolation import AbstractLocalInterpolation, LocalLinearInterpolation
 from ._temporal_method import TemporalMethodCapabilities
 from ._temporal_solvers import (
+    _resolve_sides,
+    _resolve_step_clock,
     AbstractTemporalSolver,
     evaluate_vector_field,
     SolverStepOutcome,
@@ -62,36 +64,33 @@ def _tree_cast_like(tree: PyTree[Array], template: PyTree[Array], /) -> PyTree[A
 
 
 def _ssprk33_tree_step(
-    vf: Callable[[Array, PyTree[Array], Any], PyTree[Array]],
-    t0: Array,
+    vf: Callable[[float, PyTree[Array]], PyTree[Array]],
     y0: PyTree[Array],
     dt: Array,
-    args: Any,
     precision: TemporalPrecisionPolicy,
     /,
 ) -> PyTree[Array]:
     """Advance one Shu--Osher SSPRK(3,3) step on an arbitrary inexact PyTree."""
     y0_s = _tree_stage(y0, precision)
     y0_a = _tree_acc(y0_s, precision)
-    c_three_quarter = jnp.asarray(0.75, dtype=t0.dtype)
-    c_quarter = jnp.asarray(0.25, dtype=t0.dtype)
-    c_half = jnp.asarray(0.5, dtype=t0.dtype)
-    c_third = jnp.asarray(1.0 / 3.0, dtype=t0.dtype)
-    c_two_thirds = jnp.asarray(2.0 / 3.0, dtype=t0.dtype)
+    c_three_quarter = jnp.asarray(0.75, dtype=dt.dtype)
+    c_quarter = jnp.asarray(0.25, dtype=dt.dtype)
+    c_third = jnp.asarray(1.0 / 3.0, dtype=dt.dtype)
+    c_two_thirds = jnp.asarray(2.0 / 3.0, dtype=dt.dtype)
 
-    f0 = _tree_stage(vf(t0, y0_s, args), precision)
+    f0 = vf(0.0, y0_s)
     y1_s = _tree_stage(
         tree_add(y0_a, _tree_acc(_tree_scale(f0, dt), precision)), precision
     )
 
-    f1 = _tree_stage(vf(t0 + dt, y1_s, args), precision)
+    f1 = vf(1.0, y1_s)
     inc2 = _tree_acc(tree_add(y1_s, _tree_scale(f1, dt)), precision)
     y2_s = _tree_stage(
         tree_add(_tree_scale(y0_a, c_three_quarter), _tree_scale(inc2, c_quarter)),
         precision,
     )
 
-    f2 = _tree_stage(vf(t0 + c_half * dt, y2_s, args), precision)
+    f2 = vf(0.5, y2_s)
     inc3 = _tree_acc(tree_add(y2_s, _tree_scale(f2, dt)), precision)
     y3_s = _tree_stage(
         tree_add(_tree_scale(y0_a, c_third), _tree_scale(inc3, c_two_thirds)),
@@ -101,23 +100,21 @@ def _ssprk33_tree_step(
 
 
 def _ssprk54_tree_step(
-    vf: Callable[[Array, PyTree[Array], Any], PyTree[Array]],
-    t0: Array,
+    vf: Callable[[float, PyTree[Array]], PyTree[Array]],
     y0: PyTree[Array],
     dt: Array,
-    args: Any,
     precision: TemporalPrecisionPolicy,
     /,
 ) -> PyTree[Array]:
     """Advance one optimal Spiteri--Ruuth SSPRK(5,4) step on an arbitrary inexact PyTree."""
     y0_s = _tree_stage(y0, precision)
     y0_a = _tree_acc(y0_s, precision)
-    td = t0.dtype
+    td = dt.dtype
 
     def coef(val: float) -> Array:
         return jnp.asarray(val, dtype=td)
 
-    f0 = _tree_stage(vf(t0, y0_s, args), precision)
+    f0 = vf(0.0, y0_s)
     y1_s = _tree_stage(
         tree_add(
             y0_a, _tree_acc(_tree_scale(f0, coef(0.391752226571890) * dt), precision)
@@ -125,7 +122,7 @@ def _ssprk54_tree_step(
         precision,
     )
 
-    f1 = _tree_stage(vf(t0 + coef(0.391752226571890) * dt, y1_s, args), precision)
+    f1 = vf(0.391752226571890, y1_s)
     y2_s = _tree_stage(
         tree_add(
             tree_add(
@@ -137,7 +134,7 @@ def _ssprk54_tree_step(
         precision,
     )
 
-    f2 = _tree_stage(vf(t0 + coef(0.586079689311540) * dt, y2_s, args), precision)
+    f2 = vf(0.586079689311540, y2_s)
     y3_s = _tree_stage(
         tree_add(
             tree_add(
@@ -149,7 +146,7 @@ def _ssprk54_tree_step(
         precision,
     )
 
-    f3 = _tree_stage(vf(t0 + coef(0.474542363026870) * dt, y3_s, args), precision)
+    f3 = vf(0.474542363026870, y3_s)
     y4_s = _tree_stage(
         tree_add(
             tree_add(
@@ -161,7 +158,7 @@ def _ssprk54_tree_step(
         precision,
     )
 
-    f4 = _tree_stage(vf(t0 + coef(0.935010631009240) * dt, y4_s, args), precision)
+    f4 = vf(0.935010631009240, y4_s)
     y5_s = _tree_stage(
         tree_add(
             tree_add(
@@ -202,11 +199,9 @@ def _ssprk_dense_spec(y0: PyTree[Any], /) -> tuple[PyTree[Any], PyTree[Any]]:
 def _run_ssprk_step(
     stepper: Callable[
         [
-            Callable[[Array, PyTree[Array], Any], PyTree[Array]],
-            Array,
+            Callable[[float, PyTree[Array]], PyTree[Array]],
             PyTree[Array],
             Array,
-            Any,
             TemporalPrecisionPolicy,
         ],
         PyTree[Array],
@@ -218,6 +213,7 @@ def _run_ssprk_step(
     y0: PyTree[Any],
     args: Any,
     right_at_start: Array | None,
+    right_at_end: Array | None,
     /,
 ) -> SolverStepOutcome:
     if ctx.drift is None:
@@ -225,25 +221,27 @@ def _run_ssprk_step(
     prec = _effective_precision(solver_precision, ctx.precision)
     y0_tree = validate_inexact_tree(y0, name="y0")
     prec.validate_state(y0_tree)
-    t0_c = prec.coefficient(jnp.asarray(t0))
-    if not jnp.issubdtype(t0_c.dtype, jnp.floating):
-        t0_c = t0_c.astype(jnp.float64)
-    t1_c = prec.coefficient(jnp.asarray(t1, dtype=t0_c.dtype))
-    r_start = (
-        jnp.asarray(True, dtype=jnp.bool_)
-        if right_at_start is None
-        else jnp.asarray(right_at_start, dtype=jnp.bool_)
-    )
+    t0_c, t1_c, dt_c = _resolve_step_clock(t0, t1, prec)
+    r_start, r_end = _resolve_sides(right_at_start, right_at_end)
     drift = ctx.drift
 
-    def vf(time: Array, state: PyTree[Array], vf_args: Any) -> PyTree[Array]:
-        side = jnp.where(time == t0_c, r_start, jnp.asarray(True, dtype=jnp.bool_))
-        return validate_inexact_tree(
-            evaluate_vector_field(drift, time, state, vf_args, right=side),
-            name="drift",
+    def vf(c: float, state: PyTree[Array]) -> PyTree[Array]:
+        if c == 0.0:
+            time, side = t0_c, r_start
+        elif c == 1.0:
+            time, side = t1_c, r_end
+        else:
+            time = t0_c + jnp.asarray(c, dtype=t0_c.dtype) * dt_c
+            side = jnp.asarray(True, dtype=jnp.bool_)
+        return _tree_stage(
+            validate_inexact_tree(
+                evaluate_vector_field(drift, time, state, args, right=side),
+                name="drift",
+            ),
+            prec,
         )
 
-    y1 = stepper(vf, t0_c, y0_tree, t1_c - t0_c, args, prec)
+    y1 = stepper(vf, y0_tree, dt_c, prec)
     status = jnp.where(
         tree_allfinite(y1),
         temporal_status_array(TemporalStatus.SUCCESS),
@@ -319,9 +317,17 @@ class SSPRK33(AbstractTemporalSolver):
         right_at_end: Array | None = None,
         dense: bool = True,
     ) -> SolverStepOutcome:
-        del solver_state, made_jump, right_at_end, dense
+        del solver_state, made_jump, dense
         return _run_ssprk_step(
-            _ssprk33_tree_step, self.precision, ctx, t0, t1, y0, args, right_at_start
+            _ssprk33_tree_step,
+            self.precision,
+            ctx,
+            t0,
+            t1,
+            y0,
+            args,
+            right_at_start,
+            right_at_end,
         )
 
     def dense_info_spec(self, y0: PyTree[Any], /) -> Any:
@@ -392,9 +398,17 @@ class SSPRK54(AbstractTemporalSolver):
         right_at_end: Array | None = None,
         dense: bool = True,
     ) -> SolverStepOutcome:
-        del solver_state, made_jump, right_at_end, dense
+        del solver_state, made_jump, dense
         return _run_ssprk_step(
-            _ssprk54_tree_step, self.precision, ctx, t0, t1, y0, args, right_at_start
+            _ssprk54_tree_step,
+            self.precision,
+            ctx,
+            t0,
+            t1,
+            y0,
+            args,
+            right_at_start,
+            right_at_end,
         )
 
     def dense_info_spec(self, y0: PyTree[Any], /) -> Any:

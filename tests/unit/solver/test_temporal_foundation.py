@@ -857,6 +857,49 @@ def test_stage_solver_linear_one_iteration_convergence() -> None:
     assert np.allclose(res.k, expected_k, rtol=1e-12, atol=1e-12)
 
 
+def test_unrolled_stage_reports_exhausted_newton_budget() -> None:
+    y = jnp.asarray(1.0, dtype=jnp.float64)
+    out = solve_implicit_stage(
+        lambda t, state, args: -(state**3),
+        1.0,
+        y,
+        jnp.zeros_like(y),
+        1.0,
+        1.0,
+        None,
+        policy=ImplicitStagePolicy(differentiation_mode="unrolled", max_newton_steps=1),
+    )
+    assert int(out.status) == int(TemporalStatus.NONLINEAR_SOLVE_FAILED)
+
+
+def test_implicit_stage_rejects_nonfinite_rhs_after_small_correction() -> None:
+    def drift(t: Array, y: Array, args: None) -> Array:
+        del t, args
+        return jnp.where(y < 0.0, jnp.nan, 1e8 * y + 0.02)
+
+    y = jnp.asarray(1e-9, dtype=jnp.float64)
+    out = solve_implicit_stage(
+        drift,
+        1.0,
+        y,
+        jnp.zeros_like(y),
+        1.0,
+        1.0,
+        None,
+        policy=ImplicitStagePolicy(atol=0.01),
+    )
+    assert int(out.status) == int(TemporalStatus.NONFINITE_STATE)
+
+
+def test_integer_stage_step_preserves_fractional_diagonal() -> None:
+    y = jnp.asarray(1.0, dtype=jnp.float64)
+    out = solve_implicit_stage(
+        lambda t, state, args: -state, 1.0, y, jnp.zeros_like(y), 1, 0.5, None
+    )
+    assert int(out.status) == int(TemporalStatus.SUCCESS)
+    np.testing.assert_allclose(out.y_stage, 2.0 / 3.0, rtol=1e-14)
+
+
 def test_stage_solver_nonlinear_real_complex_holomorphic_and_pytree() -> None:
     h = jnp.asarray(0.1, dtype=jnp.float64)
     a_ii = jnp.asarray(0.25, dtype=jnp.float64)
@@ -1149,6 +1192,37 @@ def test_stage_solver_ift_reverse_forward_and_vmap_grad_vs_fd(
     alphas = jnp.asarray([2.0, 5.0, 12.0, 25.0], dtype=jnp.float64)
     vga = jax.jit(jax.vmap(lambda a: jax.grad(lambda aa: loss(aa, beta0, y0))(a)))(alphas)
     assert vga.shape == (4,) and jnp.all(jnp.isfinite(vga))
+
+
+def test_stage_ift_does_not_return_failed_krylov_iterate() -> None:
+    # A 90-degree rotation has zero projection onto the initial residual, so
+    # GMRES(1) stagnates on the derivative system although the root is regular.
+    rotation = jnp.asarray([[0.0, -1.0], [1.0, 0.0]], dtype=jnp.float64)
+    seed = jnp.asarray([1.0, 0.0], dtype=jnp.float64)
+    y = jnp.zeros_like(seed)
+
+    def drift(t: Array, state: Array, forcing: Array) -> Array:
+        del t
+        return state - rotation @ state + forcing * seed
+
+    def solve(forcing: Array, policy: ImplicitStagePolicy) -> Array:
+        return solve_implicit_stage(drift, 1.0, y, y, 1.0, 1.0, forcing, policy=policy).k
+
+    parameter = jnp.float64(0.0)
+    stalled = ImplicitStagePolicy(
+        linear_policy=LinearSolvePolicy(GMRES(restart=1, stagnation_iterations=1)),
+        derivative_route="krylov",
+    )
+    reference = ImplicitStagePolicy(derivative_route="dense-lu")
+    value, tangent = jax.jvp(
+        lambda a: solve(a, stalled), (parameter,), (jnp.float64(1.0),)
+    )
+    _, exact_tangent = jax.jvp(
+        lambda a: solve(a, reference), (parameter,), (jnp.float64(1.0),)
+    )
+    np.testing.assert_array_equal(value, y)
+    np.testing.assert_array_equal(exact_tangent, [0.0, -1.0])
+    assert bool(jnp.all(jnp.isnan(tangent)))
 
 
 def test_stage_solver_complex_and_unrolled_ad_vs_fd() -> None:

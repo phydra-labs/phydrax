@@ -644,7 +644,7 @@ class RKMK(AbstractGeometricSolver):
         if ctx.drift is None:
             raise ValueError("RKMK requires ctx.drift.")
         y0_arr = jnp.asarray(y0)
-        t0_c, _, dt_c = _resolve_geometric_clock(t0, t1, ctx.precision)
+        t0_c, t1_c, dt_c = _resolve_geometric_clock(t0, t1, ctx.precision)
         r_start = _resolve_start_side(right_at_start)
         r_end = (
             jnp.asarray(True, dtype=jnp.bool_)
@@ -667,7 +667,11 @@ class RKMK(AbstractGeometricSolver):
                 if abscissa == 0.0
                 else (r_end if abscissa == 1.0 else jnp.asarray(True, dtype=jnp.bool_))
             )
-            t_stage = t0_c + jnp.asarray(abscissa, dtype=t0_c.dtype) * dt_c
+            t_stage = (
+                t1_c
+                if abscissa == 1.0
+                else t0_c + jnp.asarray(abscissa, dtype=t0_c.dtype) * dt_c
+            )
             value = jnp.asarray(
                 evaluate_vector_field(ctx.drift, t_stage, point, args, right=side)
             )
@@ -832,7 +836,7 @@ class CommutatorFreeSolver(AbstractGeometricSolver):
         if ctx.drift is None:
             raise ValueError("CommutatorFreeSolver requires ctx.drift.")
         y0_arr = jnp.asarray(y0)
-        t0_c, _, dt_c = _resolve_geometric_clock(t0, t1, ctx.precision)
+        t0_c, t1_c, dt_c = _resolve_geometric_clock(t0, t1, ctx.precision)
         r_start = _resolve_start_side(right_at_start)
         r_end = (
             jnp.asarray(True, dtype=jnp.bool_)
@@ -858,7 +862,11 @@ class CommutatorFreeSolver(AbstractGeometricSolver):
                 if abscissa == 0.0
                 else (r_end if abscissa == 1.0 else jnp.asarray(True, dtype=jnp.bool_))
             )
-            t_stage = t0_c + jnp.asarray(abscissa, dtype=t0_c.dtype) * dt_c
+            t_stage = (
+                t1_c
+                if abscissa == 1.0
+                else t0_c + jnp.asarray(abscissa, dtype=t0_c.dtype) * dt_c
+            )
             value = jnp.asarray(
                 evaluate_vector_field(ctx.drift, t_stage, point, args, right=side)
             )

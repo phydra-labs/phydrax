@@ -25,7 +25,6 @@ from .._frozendict import frozendict
 from .._numerics._online_checkpoint import unvmap_any, write_once
 from .._strict import StrictModule
 from .._tree_math import tree_where
-from ..linalg import DenseLinearOperator, FactorizationPolicy, factorize
 from ..nonlinear import (
     NonlinearStatus,
     NonlinearTermination,
@@ -50,14 +49,13 @@ from ..stochastic._trajectory import _TrajectoryRecord
 from ..typing import checked, parse, PyTree
 from ._differential import DifferentialProblem
 from ._differential_solve import (
-    _controller_targets,
     _is_step_to_controller,
-    _reset_pid_history,
     _resolve_controller,
     _validate_stochastic_solver,
 )
 from ._hybrid_event import (
     _event_differentials,
+    _saltation_at_root,
     _simultaneous_event,
     empty_hybrid_event_tape,
     HybridEventPlan,
@@ -79,9 +77,10 @@ from ._temporal_adjoint import (
     run_online_binomial_loop,
 )
 from ._temporal_controllers import (
-    _clamp_to_targets,
+    _reset_pid_on_jump,
     AbstractDifferentialStepController,
     ConstantStepSize,
+    StepAdaptation,
 )
 from ._temporal_interpolation import AbstractLocalInterpolation
 from ._temporal_solvers import (
@@ -90,6 +89,7 @@ from ._temporal_solvers import (
     Euler,
     EulerHeun,
     evaluate_vector_field,
+    SolverStepOutcome,
     TemporalStepContext,
     Tsit5,
 )
@@ -1386,10 +1386,7 @@ class _StepAdvance(StrictModule):
     hazards_b: Array
     interp_seg: AbstractLocalInterpolation
     seg_sstate: Any
-    adapt_t0_next: Array
-    adapt_t1_next: Array
-    adapt_cstate: Any
-    adapt_made_jump: Array
+    adapt: StepAdaptation
 
 
 @final
@@ -1407,33 +1404,55 @@ class _EventCommit(StrictModule):
     state_after: Array
 
 
+def _adapt_hybrid_step(
+    cfg: _HybridRunConfig,
+    carry: _HybridLoopState,
+    outcome: SolverStepOutcome,
+    end: Array,
+    /,
+) -> StepAdaptation:
+    return cfg.controller.adapt_step_size(
+        carry.t_prev,
+        end,
+        (carry.state, carry.hazards),
+        outcome.y1,
+        outcome.y_error,
+        carry.controller_state,
+        error_order=(
+            cfg.solver.capabilities.embedded_order or cfg.solver.capabilities.order or 1
+        ),
+        t_final=cfg.t1_clock,
+        made_jump=carry.made_jump,
+        nonlinear_failed=outcome.status != jnp.int32(TemporalStatus.SUCCESS),
+        decision_dtype=jnp.dtype(jnp.float64),
+    )
+
+
 def _retarget_after_event(
-    controller: AbstractDifferentialStepController,
-    t_star: Array,
-    t_prev: Array,
-    t_next: Array,
-    adapt_t0_next: Array,
-    adapt_t1_next: Array,
-    t_final: Array,
-    controller_state: Any,
+    cfg: _HybridRunConfig,
+    carry: _HybridLoopState,
+    outcome: SolverStepOutcome,
+    adapt: StepAdaptation,
+    time: Array,
     trigger: Array,
     /,
-) -> tuple[Array, Array, Any]:
-    """Resume cleanly at ``t_star`` after a non-terminal jump or guard reset."""
-    zero = jnp.asarray(0.0, dtype=t_star.dtype)
-    one = jnp.asarray(1.0, dtype=t_star.dtype)
-    planned_dt = jnp.abs(adapt_t1_next - adapt_t0_next)
-    fallback_dt = jnp.where(planned_dt > zero, planned_dt, jnp.abs(t_next - t_prev))
-    step_ts, jump_ts = _controller_targets(controller)
-    t_proposed = t_final if _is_step_to_controller(controller) else (t_star + fallback_dt)
-    retargeted_t1, _, _ = _clamp_to_targets(
-        t_star, t_proposed, t_final, one, step_ts, jump_ts
-    )
-    return (
-        jnp.where(trigger, t_star, adapt_t0_next),
-        jnp.where(trigger, retargeted_t1, adapt_t1_next),
-        _reset_pid_history(controller_state, trigger),
-    )
+) -> StepAdaptation:
+    """Keep the controller's proposal and breakpoint state in sync at a restart."""
+
+    def retarget() -> StepAdaptation:
+        end = jnp.where(trigger, time, carry.t_next)
+        updated = _adapt_hybrid_step(cfg, carry, outcome, end)
+        updated = eqx.tree_at(
+            lambda proposal: proposal.controller_state,
+            updated,
+            _reset_pid_on_jump(updated.controller_state, trigger),
+            is_leaf=lambda value: value is None,
+        )
+        updated_dyn, _ = eqx.partition(updated, eqx.is_array)
+        adapt_dyn, adapt_static = eqx.partition(adapt, eqx.is_array)
+        return eqx.combine(tree_where(trigger, updated_dyn, adapt_dyn), adapt_static)
+
+    return jax.lax.cond(unvmap_any(trigger), retarget, lambda: adapt)
 
 
 def _build_augmented_context(
@@ -1665,6 +1684,26 @@ def _guard_crossed(g_prev: Array, g_next: Array, direction: int, /) -> Array:
     return finite & (up | down)
 
 
+def _trial_hybrid_step(
+    cfg: _HybridRunConfig,
+    carry: _HybridLoopState,
+    end: Array,
+    /,
+) -> SolverStepOutcome:
+    return cfg.solver.step(
+        cfg.ctx,
+        carry.t_prev,
+        end,
+        (carry.state, carry.hazards),
+        cfg.problem.differential.args,
+        carry.solver_state,
+        carry.made_jump,
+        right_at_start=jnp.asarray(True, dtype=jnp.bool_),
+        right_at_end=jnp.asarray(False, dtype=jnp.bool_),
+        dense=True,
+    )
+
+
 def _evaluate_guard_candidate(
     cfg: _HybridRunConfig,
     scheduled: ScheduledHybridGuard,
@@ -1682,6 +1721,27 @@ def _evaluate_guard_candidate(
     crossed = accepted & _guard_crossed(g_prev, g_next, scheduled.guard.direction)
 
     def residual(t_val: Array) -> Array:
+        if cfg.problem.differential.stochastic:
+            # A guard at a shortened endpoint must see the same Wiener increment
+            # and numerical step as the reset, not a fraction of the trial state.
+            at_start = t_val <= carry.t_prev
+
+            def probe(end: Array) -> Array:
+                outcome = _trial_hybrid_step(cfg, carry, end)
+                state = jnp.asarray(outcome.y1[0], dtype=carry.state.dtype)
+                value = jnp.asarray(guard_fn(end, state, args), dtype=jnp.float64)
+                return jnp.where(
+                    outcome.status == jnp.int32(TemporalStatus.SUCCESS),
+                    value,
+                    jnp.asarray(jnp.nan, dtype=jnp.float64),
+                )
+
+            return jax.lax.cond(
+                at_start,
+                lambda _: g_prev,
+                probe,
+                jnp.where(at_start, carry.t_next, t_val),
+            )
         state_t, _ = interp.evaluate(t_val)
         return jnp.asarray(guard_fn(t_val, state_t, args), dtype=jnp.float64)
 
@@ -1891,52 +1951,6 @@ def _localize_step_events(
     )
 
 
-def _saltation_determinant_evidence(
-    event_plan: HybridEventPlan,
-    t_event: Array,
-    state_before: Array,
-    normal: Array,
-    jump_vec: Array,
-    denominator: Array,
-    saltation_ok: Array,
-    args: Any,
-    /,
-) -> tuple[Array, Array, Array, Array]:
-    """Compute optional dense saltation LU determinant evidence at ``(t_event, state_before)``."""
-    real_dtype = jnp.empty((), dtype=state_before.dtype).real.dtype
-    nan_r = jnp.asarray(jnp.nan, dtype=real_dtype)
-    if not event_plan.dense_diagnostics:
-        return saltation_ok, nan_r, nan_r, jnp.asarray(False, dtype=jnp.bool_)
-    if state_before.size > event_plan.max_dense_dimension:
-        raise ValueError(
-            "Explicit-ODE dense event diagnostics exceed max_dense_dimension."
-        )
-    reset_jac = jax.jacfwd(
-        lambda y: jnp.asarray(
-            event_plan.reset(t_event, y, args), dtype=state_before.dtype
-        )
-    )(state_before)
-    safe_denom = jnp.where(saltation_ok, denominator, jnp.ones_like(denominator))
-    saltation = (
-        reset_jac + ein.contract("...i,...j->...ij", jump_vec, normal) / safe_denom
-    )
-    salt_ok = saltation_ok & jnp.all(jnp.isfinite(saltation))
-    if saltation.ndim != 2 or saltation.shape[0] != saltation.shape[1]:
-        return salt_ok, nan_r, nan_r, jnp.asarray(False, dtype=jnp.bool_)
-    safe_mat = jnp.where(
-        salt_ok, saltation, jnp.eye(saltation.shape[0], dtype=saltation.dtype)
-    )
-    fac = factorize(
-        DenseLinearOperator(
-            safe_mat, operator_id=f"{event_plan.plan_id}:saltation-matrix"
-        ),
-        FactorizationPolicy("lu"),
-    )
-    det_sign = jnp.where(salt_ok, fac.determinant_sign(), nan_r).astype(real_dtype)
-    log_abs = jnp.where(salt_ok, fac.log_abs_determinant(), nan_r).astype(real_dtype)
-    return salt_ok, det_sign, log_abs, salt_ok & jnp.isfinite(log_abs) & (det_sign != 0)
-
-
 def _evaluate_one_guard_action(
     scheduled: ScheduledHybridGuard, t_event: Array, state_before: Array, args: Any, /
 ) -> _DetActionOutcome:
@@ -1944,10 +1958,12 @@ def _evaluate_one_guard_action(
     event_plan = _required_hybrid_action(scheduled)
     real_dtype = jnp.empty((), dtype=state_before.dtype).real.dtype
     t_cast = t_event.astype(real_dtype)
-    reset_state, normal, _, jump_vec, denom, _ = _event_differentials(
-        event_plan, t_cast, state_before, args
+    reset_state = jnp.asarray(
+        event_plan.reset(t_cast, state_before, args), dtype=state_before.dtype
     )
-    reset_state = jnp.asarray(reset_state, dtype=state_before.dtype)
+    normal, jump_vec, denom = _event_differentials(
+        event_plan, t_cast, state_before, reset_state, args
+    )
     residual = jnp.abs(
         jnp.asarray(scheduled.guard.guard(t_event, state_before, args), dtype=real_dtype)
     )
@@ -1981,9 +1997,21 @@ def _evaluate_one_guard_action(
         & jnp.isfinite(denom)
         & jnp.all(jnp.isfinite(jump_vec))
     )
-    salt_ok, det_sign, log_abs, log_valid = _saltation_determinant_evidence(
-        event_plan, t_cast, state_before, normal, jump_vec, denom, salt_ok, args
-    )
+    nan_r = jnp.asarray(jnp.nan, dtype=real_dtype)
+    det_sign = log_abs = nan_r
+    log_valid = jnp.asarray(False, dtype=jnp.bool_)
+    if event_plan.dense_diagnostics:
+        diagnostics = _saltation_at_root(
+            event_plan, t_cast, state_before, reset_state, args, salt_ok
+        )
+        salt_ok = diagnostics.successful
+        log_valid = diagnostics.log_jacobian_valid
+        det_sign = jnp.where(salt_ok, diagnostics.determinant_sign, nan_r).astype(
+            real_dtype
+        )
+        log_abs = jnp.where(salt_ok, diagnostics.log_abs_determinant, nan_r).astype(
+            real_dtype
+        )
     return _DetActionOutcome(
         reset_state,
         residual,
@@ -2556,24 +2584,13 @@ def _apply_immediate_jump_step(
         jumped,
         active & has_room,
     )
-    next_t_prev, next_t_next, next_cstate = _retarget_after_event(
-        cfg.controller,
-        carry.t_prev,
-        carry.t_prev,
-        carry.t_next,
-        carry.t_prev,
-        carry.t_next,
-        cfg.t1_clock,
-        carry.controller_state,
-        has_room,
-    )
     next_state = _HybridLoopState(
-        next_t_prev,
-        next_t_next,
+        carry.t_prev,
+        carry.t_next,
         jnp.where(has_room, jumped, carry.state),
         carry.hazards,
         carry.solver_state,
-        next_cstate,
+        _reset_pid_on_jump(carry.controller_state, has_room),
         jnp.asarray(True, dtype=jnp.bool_),
         jnp.where(has_room, carry.counts.at[channel].add(jnp.int32(1)), carry.counts),
         carry.jump_index + has_room.astype(jnp.int32),
@@ -2603,10 +2620,7 @@ def _stochastic_truncated_step(
     cfg: _HybridRunConfig,
     carry: _HybridLoopState,
     ev: _StepEventOutcome,
-    outcome_dense: Any,
-    outcome_sstate: Any,
-    interp_state: Array,
-    interp_hazards: Array,
+    outcome: SolverStepOutcome,
     /,
 ) -> tuple[Array, Array, AbstractLocalInterpolation, Any, Array, Array]:
     """Take one O(1) truncated SDE step on ``[t_prev, t_event]`` for exact Brownian additivity."""
@@ -2619,18 +2633,7 @@ def _stochastic_truncated_step(
     safe_t_ev = jnp.where(needs_trunc, ev.t_event, carry.t_next)
 
     def run_trunc(_: None) -> tuple[Array, Array, Any, Any, Array]:
-        tr = cfg.solver.step(
-            cfg.ctx,
-            carry.t_prev,
-            safe_t_ev,
-            (carry.state, carry.hazards),
-            cfg.problem.differential.args,
-            carry.solver_state,
-            carry.made_jump,
-            right_at_start=jnp.asarray(True, dtype=jnp.bool_),
-            right_at_end=jnp.asarray(False, dtype=jnp.bool_),
-            dense=True,
-        )
+        tr = _trial_hybrid_step(cfg, carry, safe_t_ev)
         return (
             jnp.asarray(tr.y1[0], dtype=carry.state.dtype),
             jnp.asarray(tr.y1[1], dtype=jnp.float64),
@@ -2643,10 +2646,10 @@ def _stochastic_truncated_step(
         needs_trunc,
         run_trunc,
         lambda _: (
-            interp_state,
-            interp_hazards,
-            outcome_dense,
-            outcome_sstate,
+            jnp.where(ev.t_event == carry.t_prev, carry.state, outcome.y1[0]),
+            jnp.where(ev.t_event == carry.t_prev, carry.hazards, outcome.y1[1]),
+            outcome.dense_info,
+            outcome.solver_state,
             temporal_status_array(TemporalStatus.SUCCESS),
         ),
         None,
@@ -2800,6 +2803,7 @@ def _commit_continuous_step(
     adv: _StepAdvance,
     ev: _StepEventOutcome,
     commit: _EventCommit,
+    outcome: SolverStepOutcome,
     /,
 ) -> tuple[_HybridLoopState, _HybridLoopBuffers]:
     """Write saves/tapes, retarget step clock, and build the next loop carry."""
@@ -2808,17 +2812,15 @@ def _commit_continuous_step(
     next_save_idx, next_buffers = _write_step_buffers(
         cfg, carry, buffers, active, adv, ev, commit
     )
-    next_t_prev, next_t_next, next_cstate = _retarget_after_event(
-        cfg.controller,
+    adapt = _retarget_after_event(
+        cfg,
+        carry,
+        outcome,
+        adv.adapt,
         ev.t_event,
-        carry.t_prev,
-        carry.t_next,
-        jnp.where(adv.accepted, adv.adapt_t0_next, carry.t_prev),
-        adv.adapt_t1_next,
-        cfg.t1_clock,
-        adv.adapt_cstate,
         (commit.jump_committed | commit.det_committed) & (~commit.det_terminal_now),
     )
+    next_t_prev = jnp.where(adv.accepted, adapt.t0_next, carry.t_prev)
     next_t_prev = jnp.where(commit.det_terminal_now, ev.t_event, next_t_prev)
     step_status = _hybrid_step_status(adv, ev, commit)
     next_jump_status = jnp.where(
@@ -2844,12 +2846,12 @@ def _commit_continuous_step(
     )
     next_state = _HybridLoopState(
         next_t_prev,
-        next_t_next,
+        adapt.t1_next,
         jnp.where(adv.valid_event_step, commit.state_after, carry.state),
         jnp.where(adv.valid_event_step, adv.hazards_b, carry.hazards),
         tree_where(adv.accepted, adv.seg_sstate, carry.solver_state),
-        next_cstate,
-        jnp.where(adv.accepted, adv.adapt_made_jump | any_event, carry.made_jump),
+        adapt.controller_state,
+        jnp.where(adv.accepted, adapt.made_jump | any_event, carry.made_jump),
         jnp.where(
             commit.jump_committed,
             carry.counts.at[commit.channel].add(jnp.int32(1)),
@@ -2896,36 +2898,9 @@ def _advance_continuous_step(
     /,
 ) -> tuple[_HybridLoopState, _HybridLoopBuffers]:
     """Advance one continuous step with single-pass localization, reset, and saving."""
-    differential = cfg.problem.differential
-    error_order = (
-        cfg.solver.capabilities.embedded_order or cfg.solver.capabilities.order or 1
-    )
-    outcome = cfg.solver.step(
-        cfg.ctx,
-        carry.t_prev,
-        carry.t_next,
-        (carry.state, carry.hazards),
-        differential.args,
-        carry.solver_state,
-        carry.made_jump,
-        right_at_start=jnp.asarray(True, dtype=jnp.bool_),
-        right_at_end=jnp.asarray(False, dtype=jnp.bool_),
-        dense=True,
-    )
+    outcome = _trial_hybrid_step(cfg, carry, carry.t_next)
     step_failed = outcome.status != jnp.int32(TemporalStatus.SUCCESS)
-    adapt = cfg.controller.adapt_step_size(
-        carry.t_prev,
-        carry.t_next,
-        (carry.state, carry.hazards),
-        outcome.y1,
-        outcome.y_error,
-        carry.controller_state,
-        error_order=error_order,
-        t_final=cfg.t1_clock,
-        made_jump=carry.made_jump,
-        nonlinear_failed=step_failed,
-        decision_dtype=jnp.dtype(jnp.float64),
-    )
+    adapt = _adapt_hybrid_step(cfg, carry, outcome, carry.t_next)
     hard_fail = (
         adapt.status != jnp.int32(TemporalStatus.SUCCESS)
         if cfg.controller.is_adaptive
@@ -2949,21 +2924,13 @@ def _advance_continuous_step(
     any_event = ev.jump_occurred | ev.det_occurred
     t_seg_end = jnp.where(any_event, ev.t_event, carry.t_next)
     raw_state, raw_hazards = interp.evaluate(t_seg_end)
-    interp_state = jnp.asarray(raw_state, dtype=carry.state.dtype)
     interp_hazards = jnp.asarray(raw_hazards, dtype=jnp.float64)
-    if differential.stochastic:
+    if cfg.problem.differential.stochastic:
         state_b, hazards_b, interp_seg, seg_sstate, trunc_status, trunc_failed = (
-            _stochastic_truncated_step(
-                cfg,
-                carry,
-                ev,
-                outcome.dense_info,
-                outcome.solver_state,
-                interp_state,
-                interp_hazards,
-            )
+            _stochastic_truncated_step(cfg, carry, ev, outcome)
         )
     else:
+        interp_state = jnp.asarray(raw_state, dtype=carry.state.dtype)
         state_b = jnp.where(any_event, interp_state, state_next)
         hazards_b = jnp.where(any_event, interp_hazards, hazards_next)
         interp_seg, seg_sstate = interp, outcome.solver_state
@@ -2985,10 +2952,7 @@ def _advance_continuous_step(
         hazards_b,
         interp_seg,
         seg_sstate,
-        jnp.asarray(adapt.t0_next, dtype=jnp.float64),
-        jnp.asarray(adapt.t1_next, dtype=jnp.float64),
-        adapt.controller_state,
-        adapt.made_jump,
+        adapt,
     )
     commit = _resolve_event_commit(
         cfg,
@@ -3001,7 +2965,7 @@ def _advance_continuous_step(
         mark_keys,
         valid_event_step,
     )
-    return _commit_continuous_step(cfg, carry, buffers, active, adv, ev, commit)
+    return _commit_continuous_step(cfg, carry, buffers, active, adv, ev, commit, outcome)
 
 
 def _finalize_hybrid_path(

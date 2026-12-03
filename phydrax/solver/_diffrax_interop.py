@@ -43,6 +43,7 @@ from ._differential import (
     DifferentialVectorField,
 )
 from ._differential_ir import lower_deterministic_problem
+from ._differential_solve import _validate_realization_interval
 from ._hybrid_event import HybridGuardPlan
 from ._save_schedule import validate_save_times
 from ._split_differential import SplitDifferentialProblem
@@ -62,7 +63,9 @@ from ._temporal_adjoint import (
 )
 from ._temporal_controllers import (
     AbstractDifferentialStepController,
+    ClipStepSizeController,
     ConstantStepSize,
+    DynamicBreakpointController,
     PIDController,
     StepTo,
 )
@@ -889,13 +892,45 @@ def _bridge_controller(
     if isinstance(outer_controller, dfx.AbstractStepSizeController):
         return outer_controller
     if isinstance(outer_controller, ConstantStepSize):
+        if outer_controller.step_ts is not None or outer_controller.jump_ts is not None:
+            raise ValueError(
+                "Diffrax ConstantStepSize cannot honor fixed-step breakpoints; "
+                "use a native solver or supply a complete StepTo grid."
+            )
         return dfx.ConstantStepSize()
     if isinstance(outer_controller, StepTo):
+        if outer_controller.jump_ts is not None:
+            raise ValueError("Diffrax StepTo cannot honor jump_ts; use a native solver.")
         return dfx.StepTo(ts=outer_controller.ts)
+    if isinstance(
+        outer_controller, (ClipStepSizeController, DynamicBreakpointController)
+    ):
+        if (
+            isinstance(outer_controller, ClipStepSizeController)
+            and outer_controller.store_rejected_steps
+        ):
+            raise ValueError(
+                "Diffrax rejected-step storage requires an explicit capacity; "
+                "pass a diffrax.ClipStepSizeController with store_rejected_steps set."
+            )
+        inner = _bridge_controller(
+            dfx, method, outer_controller.controller, rtol=rtol, atol=atol
+        )
+        if not isinstance(inner, dfx.AbstractAdaptiveStepSizeController):
+            raise ValueError(
+                "Diffrax breakpoint clipping requires an adaptive controller."
+            )
+        return dfx.ClipStepSizeController(
+            inner, step_ts=outer_controller.step_ts, jump_ts=outer_controller.jump_ts
+        )
     if isinstance(outer_controller, PIDController):
+        optx = _require_optimistix()
+        if outer_controller.nonlinear_shrink != 0.5:
+            raise ValueError("Diffrax PIDController cannot set nonlinear_shrink.")
         return dfx.PIDController(
             rtol=outer_controller.rtol,
             atol=outer_controller.atol,
+            norm=optx.max_norm if outer_controller.norm == "max" else optx.rms_norm,
             pcoeff=outer_controller.pcoeff,
             icoeff=outer_controller.icoeff,
             dcoeff=outer_controller.dcoeff,
@@ -1263,7 +1298,10 @@ def _run_dfx_single(
     time_dtype = jnp.asarray(jax.tree.leaves(resolved_initial)[0]).real.dtype
     start = precision.coefficient(jnp.asarray(problem.t0, dtype=time_dtype))
     end = precision.coefficient(jnp.asarray(problem.t1, dtype=time_dtype))
-    save_ts = precision.coefficient(jnp.asarray(save_times, dtype=time_dtype))
+    end = eqx.error_if(
+        end, ~(end > start), "Diffrax time bounds collapse in the backend clock dtype."
+    )
+    save_ts = validate_save_times(start, end, save_times)
     resolved_dt0 = (
         None if dt0 is None else precision.coefficient(jnp.asarray(dt0, dtype=time_dtype))
     )
@@ -1285,13 +1323,11 @@ def _run_dfx_single(
         if realization is None or path_key is None or path_sign is None:
             raise ValueError("Stochastic problems require a WienerRealization.")
         real_dtype = jnp.asarray(resolved_initial).real.dtype
-        brownian = dfx.VirtualBrownianTree(
-            t0=realization.support[0],
-            t1=realization.support[1],
-            tol=realization.tolerance,
-            shape=jax.ShapeDtypeStruct(realization.noise_shape, real_dtype),
-            key=path_key,
-            levy_area=_dfx_levy_area(dfx, realization.levy_area),
+        from ._diffrax_brownian import DiffraxBrownianPath
+
+        brownian = DiffraxBrownianPath(
+            realization.brownian_tree(path_key, dtype=real_dtype),
+            _dfx_levy_area(dfx, realization.levy_area),
         )
         signed = jnp.asarray(path_sign, dtype=real_dtype)
         terms = dfx.MultiTerm(
@@ -1700,7 +1736,12 @@ def execute_diffrax_method(
 ) -> DifferentialSolution:
     """Execute one single-trajectory solve via the optional ``diffrax`` backend."""
     dfx = _require_diffrax()
-    times = validate_save_times(problem.t0, problem.t1, save_times)
+    bounds = (
+        _validate_realization_interval(problem, realization)
+        if isinstance(problem, DifferentialProblem) and realization is not None
+        else (problem.t0, problem.t1)
+    )
+    times = validate_save_times(*bounds, save_times)
     precision_, state_adapter, controller, resolved_adjoint, evidence = (
         _prepare_dfx_execution(
             dfx,
@@ -1780,7 +1821,8 @@ def execute_diffrax_ensemble(
 ) -> DifferentialSolution:
     """Execute a vectorized SDE ensemble via the optional ``diffrax`` backend."""
     dfx = _require_diffrax()
-    times = validate_save_times(problem.t0, problem.t1, save_times)
+    bounds = _validate_realization_interval(problem, realization)
+    times = validate_save_times(*bounds, save_times)
     precision_, state_adapter, controller, resolved_adjoint, evidence = (
         _prepare_dfx_execution(
             dfx,
