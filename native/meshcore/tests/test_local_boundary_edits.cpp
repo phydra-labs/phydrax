@@ -145,7 +145,8 @@ std::optional<SourceWitness> segment_witness(const Box& box, std::int32_t row, c
   const double* a = box.source_points.data() + 3 * box.source_segments[2 * row];
   const double* b = box.source_points.data() + 3 * box.source_segments[2 * row + 1];
   int axis = 0;
-  while (a[axis] == b[axis]) ++axis;
+  while (a[axis] == b[axis])
+    ++axis;
   for (int other = 0; other < 3; ++other) {
     if (other != axis && p[static_cast<std::size_t>(other)] != a[other]) return std::nullopt;
   }
@@ -204,7 +205,8 @@ Box make_box(std::array<int, 3> n, bool two_regions) {
   const auto index = [&](int i, int j, int k) { return i + (n[0] + 1) * (j + (n[1] + 1) * k); };
   for (int k = 0; k <= n[2]; ++k) {
     for (int j = 0; j <= n[1]; ++j) {
-      for (int i = 0; i <= n[0]; ++i) box.points.insert(box.points.end(), {double(i), double(j), double(k)});
+      for (int i = 0; i <= n[0]; ++i)
+        box.points.insert(box.points.end(), {double(i), double(j), double(k)});
     }
   }
   // Source points: the eight corners (bit i + 2 j + 4 k), then the
@@ -215,8 +217,8 @@ Box make_box(std::array<int, 3> n, bool two_regions) {
                               double(((corner >> 2) & 1) * n[2])});
   }
   for (int corner = 0; corner < 4; ++corner) {
-    box.source_points.insert(box.source_points.end(),
-                             {0.5 * n[0], double((corner & 1) * n[1]), double((corner >> 1) * n[2])});
+    box.source_points.insert(box.source_points.end(), {0.5 * n[0], double((corner & 1) * n[1]),
+                                                       double((corner >> 1) * n[2])});
   }
   // The source point at x step `xs` (0, the middle, n0) and y, z bits.
   const auto point_index = [](int xs, int yb, int zb) {
@@ -285,7 +287,8 @@ Box make_box(std::array<int, 3> n, bool two_regions) {
             cell[static_cast<std::size_t>(step + 1)] = index(corner[0], corner[1], corner[2]);
           }
           const double* p[4];
-          for (int q = 0; q < 4; ++q) p[q] = box.points.data() + 3 * cell[static_cast<std::size_t>(q)];
+          for (int q = 0; q < 4; ++q)
+            p[q] = box.points.data() + 3 * cell[static_cast<std::size_t>(q)];
           if (orient3d(p[0], p[1], p[2], p[3]) < 0) std::swap(cell[2], cell[3]);
           box.tetrahedra.insert(box.tetrahedra.end(), cell.begin(), cell.end());
           box.regions.push_back(two_regions && i >= n[0] / 2 ? 1 : 0);
@@ -329,7 +332,8 @@ Box make_box(std::array<int, 3> n, bool two_regions) {
     box.faces.insert(box.faces.end(), corners.begin(), corners.end());
     box.face_sources.push_back(group);
     std::size_t source_row = 0;
-    while (box.face_groups[source_row] != group) ++source_row;
+    while (box.face_groups[source_row] != group)
+      ++source_row;
     const double* q0 = box.source_points.data() + 3 * box.source_faces[3 * source_row];
     const double* q1 = box.source_points.data() + 3 * box.source_faces[3 * source_row + 1];
     const double* q2 = box.source_points.data() + 3 * box.source_faces[3 * source_row + 2];
@@ -337,14 +341,16 @@ Box make_box(std::array<int, 3> n, bool two_regions) {
     const double* p1 = box.points.data() + 3 * corners[1];
     const double* p2 = box.points.data() + 3 * corners[2];
     box.orientations.push_back(
-        dot(cross(minus(p1, p0), minus(p2, p0)), cross(minus(q1, q0), minus(q2, q0))) > 0.0 ? 1 : -1);
+        dot(cross(minus(p1, p0), minus(p2, p0)), cross(minus(q1, q0), minus(q2, q0))) > 0.0 ? 1
+                                                                                            : -1);
   }
   // Mesh segments along the source segments.
   for (std::size_t row = 0; row < box.segment_groups.size(); ++row) {
     const double* a = box.source_points.data() + 3 * box.source_segments[2 * row];
     const double* b = box.source_points.data() + 3 * box.source_segments[2 * row + 1];
     int axis = 0;
-    while (a[axis] == b[axis]) ++axis;
+    while (a[axis] == b[axis])
+      ++axis;
     for (int step = 0; step < n[static_cast<std::size_t>(axis)]; ++step) {
       int first[3] = {int(a[0]), int(a[1]), int(a[2])};
       first[axis] = step;
@@ -375,26 +381,29 @@ Box make_box(std::array<int, 3> n, bool two_regions) {
     } else if (sides.size() == 1) {
       for (const auto& [group, piece] : box.pieces) {
         if (group != 6 && on_piece(box, group, p)) {
-          box.witnesses[vertex] = *facet_witness(box, group, p);
+          const auto witness = facet_witness(box, group, p);
+          PHX_CHECK(witness.has_value());
+          if (witness.has_value()) box.witnesses[vertex] = *witness;
           break;
         }
       }
     } else if (sides.empty() && two_regions && p[0] == 0.5 * n[0]) {
-      box.witnesses[vertex] = *facet_witness(box, 6, p);
+      const auto witness = facet_witness(box, 6, p);
+      PHX_CHECK(witness.has_value());
+      if (witness.has_value()) box.witnesses[vertex] = *witness;
     }
   }
   return box;
 }
 
 bool build(TetMesh& mesh, const Box& box, std::span<const std::int8_t> protected_vertices) {
-  const SourceComplexView source{box.source_points,   box.source_faces,     box.face_groups,
-                                 box.face_ids,        box.face_tolerances,  box.source_segments,
-                                 box.segment_groups,  box.segment_ids,      box.segment_tolerances,
-                                 box.witnesses,       box.face_planes,      box.face_plane_tolerances};
-  const std::int32_t status =
-      mesh.build(box.points, box.tetrahedra, box.regions, box.faces, box.face_sources,
-                 box.orientations, box.segments, box.segment_sources, {}, &source,
-                 protected_vertices);
+  const SourceComplexView source{
+      box.source_points,      box.source_faces,    box.face_groups,    box.face_ids,
+      box.face_tolerances,    box.source_segments, box.segment_groups, box.segment_ids,
+      box.segment_tolerances, box.witnesses,       box.face_planes,    box.face_plane_tolerances};
+  const std::int32_t status = mesh.build(box.points, box.tetrahedra, box.regions, box.faces,
+                                         box.face_sources, box.orientations, box.segments,
+                                         box.segment_sources, {}, &source, protected_vertices);
   PHX_CHECK(status == PHX_MC_OK);
   return status == PHX_MC_OK;
 }
@@ -408,7 +417,8 @@ struct Banks {
   explicit Banks(const TetMesh& mesh) {
     TetMeshSnapshot snapshot;
     PHX_CHECK(mesh.snapshot(snapshot) == TetEditStatus::kApplied);
-    for (const auto& facet : snapshot.constrained_facets) facets[sorted_face(facet.vertices)] = facet;
+    for (const auto& facet : snapshot.constrained_facets)
+      facets[sorted_face(facet.vertices)] = facet;
     for (const auto& segment : snapshot.constrained_segments) {
       segments[sorted_edge(segment.vertices[0], segment.vertices[1])] = segment;
     }
@@ -431,8 +441,17 @@ struct Banks {
   }
 };
 
-enum class Perturbation { kNone, kFlipCell, kRegion, kDropFacet, kProtectFacet, kAncestor,
-                          kReuseFacetId, kLabel, kReverseFacet };
+enum class Perturbation {
+  kNone,
+  kFlipCell,
+  kRegion,
+  kDropFacet,
+  kProtectFacet,
+  kAncestor,
+  kReuseFacetId,
+  kLabel,
+  kReverseFacet
+};
 
 struct Planned {
   TetEdit operation;
@@ -465,8 +484,8 @@ class Generator {
   }
 
   // The source points of a witness's support (none: not a source point).
-  std::set<std::int32_t> support(const TetMesh& mesh, std::int32_t slot,
-                                 const SourceWitness& witness, const double* carrier) {
+  std::set<std::int32_t> support(std::int32_t slot, const SourceWitness& witness,
+                                 const double* carrier) {
     std::set<std::int32_t> points;
     const auto row = static_cast<std::size_t>(witness.entity);
     if (witness.stratum == SourceStratum::kSegment) {
@@ -492,11 +511,10 @@ class Generator {
   // A collapse of a facet or segment vertex into a link vertex, in the
   // contract's domain unless `out_of_domain`; with `fixed` (r, s), of r into
   // s, without a move, whatever its domain.
-  std::optional<Planned> collapse(const TetMesh& mesh, const LocalIncidence& incidence,
-                                  const Banks& banks, Perturbation perturbation,
-                                  bool allow_move, bool allow_out_of_domain,
-                                  std::optional<std::pair<std::int32_t, std::int32_t>> fixed =
-                                      std::nullopt) {
+  std::optional<Planned> collapse(
+      const TetMesh& mesh, const LocalIncidence& incidence, const Banks& banks,
+      Perturbation perturbation, bool allow_move, bool allow_out_of_domain,
+      std::optional<std::pair<std::int32_t, std::int32_t>> fixed = std::nullopt) {
     Planned plan;
     std::int32_t r = fixed ? fixed->first : -1;
     for (int attempt = 0; attempt < 64 && r < 0; ++attempt) {
@@ -532,8 +550,10 @@ class Generator {
                             std::inserter(common, common.end()));
       entity = common;
     };
-    for (const auto& facet : r_facets) narrow(box_.face_group_points.at(facet.source));
-    for (const auto& segment : r_segments) narrow(box_.segment_group_points.at(segment.source));
+    for (const auto& facet : r_facets)
+      narrow(box_.face_group_points.at(facet.source));
+    for (const auto& segment : r_segments)
+      narrow(box_.segment_group_points.at(segment.source));
 
     // The survivor's move: to the midpoint with a vertex on its stratum.
     std::optional<TetEditVertex> move;
@@ -571,7 +591,7 @@ class Generator {
     }
     const SourceWitness& s_witness = move ? move->witness : mesh.witness(s);
     const double* s_carrier = move ? move->carrier.data() : mesh.point(s);
-    const std::set<std::int32_t> stencil = support(mesh, s, s_witness, s_carrier);
+    const std::set<std::int32_t> stencil = support(s, s_witness, s_carrier);
     bool in_domain = entity && entity->size() >= 2 &&
                      std::includes(entity->begin(), entity->end(), stencil.begin(), stencil.end());
     if (!r_segments.empty() && !banks.segments.contains(sorted_edge(r_id, s_id))) in_domain = false;
@@ -602,7 +622,8 @@ class Generator {
         for (std::size_t corner = 0; corner < 4; ++corner) {
           const std::int32_t vertex = tet.v[corner];
           replacement.vertices[corner] = image && vertex == r ? s_id : mesh.vertex_id(vertex);
-          replacement.facet_sources[corner] = mesh.complex().constraint(cell, static_cast<int>(corner));
+          replacement.facet_sources[corner] =
+              mesh.complex().constraint(cell, static_cast<int>(corner));
         }
         operation.replacement_cells.push_back(replacement);
       }
@@ -693,16 +714,17 @@ class Generator {
     Planned plan;
     TetEdit& operation = plan.operation;
     operation.kind = TetEditKind::kRingReconnect;
-    for (std::int32_t cell : fan) operation.removed_cell_ids.push_back(mesh.cell_id(cell));
+    for (std::int32_t cell : fan)
+      operation.removed_cell_ids.push_back(mesh.cell_id(cell));
     operation.removed_facet_ids = {abc.id, abd.id};
     if (chance(0.5)) std::swap(operation.removed_facet_ids[0], operation.removed_facet_ids[1]);
     // acd and bcd, oriented like abc.
     const auto normal = [&](std::int32_t p, std::int32_t q, std::int32_t t) {
       return cross(minus(mesh.point(q), mesh.point(p)), minus(mesh.point(t), mesh.point(p)));
     };
-    const Point reference = normal(mesh.vertex_slot(abc.vertices[0]),
-                                   mesh.vertex_slot(abc.vertices[1]),
-                                   mesh.vertex_slot(abc.vertices[2]));
+    const Point reference =
+        normal(mesh.vertex_slot(abc.vertices[0]), mesh.vertex_slot(abc.vertices[1]),
+               mesh.vertex_slot(abc.vertices[2]));
     std::map<FaceIds, std::int32_t> new_faces;
     for (std::int32_t top : {a, b}) {
       TetEditFacet facet;
@@ -721,8 +743,9 @@ class Generator {
       for (int face = 0; face < 4; ++face) {
         std::int32_t corners[3];
         oriented_facet(mesh.tet(cell).v, face, corners);
-        old_faces[sorted_face({mesh.vertex_id(corners[0]), mesh.vertex_id(corners[1]),
-                               mesh.vertex_id(corners[2])})] = mesh.complex().constraint(cell, face);
+        old_faces[sorted_face(
+            {mesh.vertex_id(corners[0]), mesh.vertex_id(corners[1]), mesh.vertex_id(corners[2])})] =
+            mesh.complex().constraint(cell, face);
       }
     }
     // The ring c..d (closed by dc) triangulated by the fan from its first
@@ -754,14 +777,16 @@ class Generator {
       if (edge == center || next == center) continue;
       for (std::int32_t top : {a, b}) {
         std::array<std::int32_t, 4> cell{top, path[center], path[edge], path[next]};
-        const int side = sign != 0 ? (top == a ? sign : -sign)
-                                   : orientation(cell[0], cell[1], cell[2], cell[3]);
+        const int side =
+            sign != 0 ? (top == a ? sign : -sign) : orientation(cell[0], cell[1], cell[2], cell[3]);
         if (side < 0) std::swap(cell[2], cell[3]);
         TetEditCell replacement;
         replacement.id = fresh_id();
         replacement.region = mesh.complex().region(fan.front());
-        for (std::int32_t parent : fan) replacement.ancestor_cell_ids.push_back(mesh.cell_id(parent));
-        for (std::size_t q = 0; q < 4; ++q) replacement.vertices[q] = mesh.vertex_id(cell[q]);
+        for (std::int32_t parent : fan)
+          replacement.ancestor_cell_ids.push_back(mesh.cell_id(parent));
+        for (std::size_t q = 0; q < 4; ++q)
+          replacement.vertices[q] = mesh.vertex_id(cell[q]);
         for (int face = 0; face < 4; ++face) {
           std::int32_t corners[3];
           oriented_facet(cell.data(), face, corners);
@@ -770,7 +795,7 @@ class Generator {
           const auto made = new_faces.find(key);
           const auto old = old_faces.find(key);
           replacement.facet_sources[static_cast<std::size_t>(face)] =
-              made != new_faces.end() ? made->second
+              made != new_faces.end()  ? made->second
               : old != old_faces.end() ? old->second
                                        : kNoConstraint;
         }
@@ -806,9 +831,8 @@ class Generator {
         }
         break;
       case Perturbation::kAncestor:
-        cell.ancestor_cell_ids.push_back(cell.ancestor_cell_ids.empty()
-                                             ? 0
-                                             : cell.ancestor_cell_ids.front());
+        cell.ancestor_cell_ids.push_back(
+            cell.ancestor_cell_ids.empty() ? 0 : cell.ancestor_cell_ids.front());
         break;
       case Perturbation::kReuseFacetId:
         if (!operation.replacement_facets.empty()) {
@@ -854,7 +878,8 @@ bool same_state(const TetMesh& first, const TetMesh& second) {
     return false;
   }
   std::map<std::uint64_t, const TetSnapshotVertex*> vertices;
-  for (const auto& vertex : x.vertices) vertices[vertex.id] = &vertex;
+  for (const auto& vertex : x.vertices)
+    vertices[vertex.id] = &vertex;
   for (const auto& vertex : y.vertices) {
     const auto found = vertices.find(vertex.id);
     if (found == vertices.end()) return false;
@@ -871,7 +896,8 @@ bool same_state(const TetMesh& first, const TetMesh& second) {
     }
   }
   std::map<std::uint64_t, const TetSnapshotCell*> cells;
-  for (const auto& cell : x.cells) cells[cell.id] = &cell;
+  for (const auto& cell : x.cells)
+    cells[cell.id] = &cell;
   for (const auto& cell : y.cells) {
     const auto found = cells.find(cell.id);
     if (found == cells.end() || found->second->vertices != cell.vertices ||
@@ -940,8 +966,8 @@ bool consistent_complex(const TetMesh& mesh) {
         return false;
       }
       if (source != kNoConstraint) {
-        labeled[sorted_face({mesh.vertex_id(mine[0]), mesh.vertex_id(mine[1]),
-                             mesh.vertex_id(mine[2])})] = source;
+        labeled[sorted_face(
+            {mesh.vertex_id(mine[0]), mesh.vertex_id(mine[1]), mesh.vertex_id(mine[2])})] = source;
       }
     }
   }
@@ -968,9 +994,10 @@ bool incidence_current(const TetMesh& mesh, const LocalIncidence& incidence) {
 }
 
 TetEditStatus apply_batch(TetMesh& mesh, const TetEdit& operation) {
-  const TetEditBatch batch{mesh.generation(), mesh.source_revision(), mesh.frame_id(),
-                           mesh.identity_bound(), {operation}, mesh.source_id(),
-                           mesh.source_map_id(), mesh.periodic_identity(), std::nullopt};
+  const TetEditBatch batch{
+      mesh.generation(), mesh.source_revision(), mesh.frame_id(),      mesh.identity_bound(),
+      {operation},       mesh.source_id(),       mesh.source_map_id(), mesh.periodic_identity(),
+      std::nullopt};
   std::vector<TetEditResult> results;
   const TetEditStatus status = mesh.apply_edit_batch(batch, results);
   return status == TetEditStatus::kApplied ? results.front().status : status;
@@ -981,18 +1008,31 @@ TetEditStatus apply_local(TetMesh& mesh, LocalIncidence& incidence, const Planne
     return incidence.swap_boundary_edge(mesh, plan.operation);
   }
   const LocalIncidence::Star removed = incidence.vertex_star(plan.removed);
-  if (!plan.moved) return incidence.collapse_boundary(mesh, plan.operation, removed, nullptr).value();
+  if (!plan.moved) {
+    const auto status = incidence.collapse_boundary(mesh, plan.operation, removed, nullptr);
+    PHX_CHECK(status.has_value());
+    if (!status.has_value()) return TetEditStatus::kRejectedTopology;
+    return *status;
+  }
   const LocalIncidence::Star survivor = incidence.vertex_star(plan.survivor);
-  return incidence.collapse_boundary(mesh, plan.operation, removed, &survivor).value();
+  const auto status = incidence.collapse_boundary(mesh, plan.operation, removed, &survivor);
+  PHX_CHECK(status.has_value());
+  if (!status.has_value()) return TetEditStatus::kRejectedTopology;
+  return *status;
 }
 
 const char* status_name(TetEditStatus status) {
   switch (status) {
-    case TetEditStatus::kApplied: return "applied";
-    case TetEditStatus::kRejectedTopology: return "topology";
-    case TetEditStatus::kRejectedProtected: return "protected";
-    case TetEditStatus::kInvalidGeometry: return "geometry";
-    default: return "other";
+    case TetEditStatus::kApplied:
+      return "applied";
+    case TetEditStatus::kRejectedTopology:
+      return "topology";
+    case TetEditStatus::kRejectedProtected:
+      return "protected";
+    case TetEditStatus::kInvalidGeometry:
+      return "geometry";
+    default:
+      return "other";
   }
 }
 
@@ -1049,8 +1089,8 @@ int insert_split(const Box& box, Generator& generator, TetMesh& local, TetMesh& 
   }
   std::optional<SourceWitness> witness;
   if (!segment_rows_split.empty()) {
-    witness = segment_witness(box, before.constrained_segments[segment_rows_split[0]].source,
-                              midpoint);
+    witness =
+        segment_witness(box, before.constrained_segments[segment_rows_split[0]].source, midpoint);
   } else if (on_piece(box, chosen.source, midpoint)) {
     witness = facet_witness(box, chosen.source, midpoint);
   }
@@ -1074,7 +1114,9 @@ int insert_split(const Box& box, Generator& generator, TetMesh& local, TetMesh& 
   vertex.witness = *witness;
   std::vector<std::uint64_t> created;
   std::vector<std::uint64_t> removed_ids;
-  for (std::int32_t cell : star) removed_ids.push_back(local.cell_id(cell));
+  removed_ids.reserve(star.size());
+  for (std::int32_t cell : star)
+    removed_ids.push_back(local.cell_id(cell));
   const TetEditStatus status = incidence.insert_boundary_point(local, vertex, cavity, facet_rows,
                                                                segment_rows_split, created);
   if (status != TetEditStatus::kApplied) return same_state(local, batch) ? 0 : -1;
@@ -1113,14 +1155,16 @@ int insert_split(const Box& box, Generator& generator, TetMesh& local, TetMesh& 
     PHX_CHECK(retired == nullptr);
   }
   std::set<std::uint64_t> old_facets;
-  for (const auto& facet : before.constrained_facets) old_facets.insert(facet.id);
+  for (const auto& facet : before.constrained_facets)
+    old_facets.insert(facet.id);
   for (const auto& facet : after.constrained_facets) {
     if (old_facets.contains(facet.id)) continue;
     operation.replacement_facets.push_back(
         TetEditFacet{facet.id, facet.vertices, facet.source, facet.orientation, false});
   }
   std::set<std::uint64_t> old_segments;
-  for (const auto& segment : before.constrained_segments) old_segments.insert(segment.id);
+  for (const auto& segment : before.constrained_segments)
+    old_segments.insert(segment.id);
   for (const auto& segment : after.constrained_segments) {
     // The row may have been overwritten by the first half or appended.
     const TetSnapshotSegment* record = nullptr;
@@ -1193,9 +1237,9 @@ void differential(const char* name, std::array<int, 3> n, bool two_regions, Boun
       continue;
     }
     const bool swapping = generator.chance(0.5);
-    const auto perturbation =
-        generator.chance(0.7) ? Perturbation::kNone
-                              : static_cast<Perturbation>(1 + generator.pick(8));
+    const auto perturbation = generator.chance(0.7)
+                                  ? Perturbation::kNone
+                                  : static_cast<Perturbation>(1 + generator.pick(8));
     const std::optional<Planned> plan =
         swapping ? generator.swap(local, incidence, banks, perturbation)
                  : generator.collapse(local, incidence, banks, perturbation, true, true);
@@ -1212,7 +1256,9 @@ void differential(const char* name, std::array<int, 3> n, bool two_regions, Boun
     ++tally[{swapping, batch_status}];
     if (local_status != batch_status) {
       std::fprintf(stderr, "%s edit %d (%s, perturbation %d): local %s, batch %s\n", name, edit,
-                   swapping ? "swap" : plan->moved ? "moved collapse" : "collapse",
+                   swapping      ? "swap"
+                   : plan->moved ? "moved collapse"
+                                 : "collapse",
                    static_cast<int>(perturbation), status_name(local_status),
                    status_name(batch_status));
       for (std::uint64_t id : plan->operation.removed_facet_ids) {
@@ -1430,7 +1476,8 @@ std::optional<SplitPlan> plan_split(const TetMesh& mesh, const Banks& banks, Gen
   int axis = -1;
   for (int candidate = 0; candidate < 3; ++candidate) {
     bool shared = pa[candidate] == pb[candidate];
-    for (std::int32_t apex : apexes) shared = shared && mesh.point(apex)[candidate] == pa[candidate];
+    for (std::int32_t apex : apexes)
+      shared = shared && mesh.point(apex)[candidate] == pa[candidate];
     if (shared) axis = candidate;
   }
   if (axis < 0) return std::nullopt;
@@ -1441,7 +1488,8 @@ std::optional<SplitPlan> plan_split(const TetMesh& mesh, const Banks& banks, Gen
                                        : SplitKind::kOutside;
   TetEditVertex& vertex = plan.vertex;
   vertex.id = generator.fresh_id();
-  for (std::size_t k = 0; k < 3; ++k) vertex.carrier[k] = 0.5 * (pa[k] + pb[k]);
+  for (std::size_t k = 0; k < 3; ++k)
+    vertex.carrier[k] = 0.5 * (pa[k] + pb[k]);
   switch (plan.kind) {
     case SplitKind::kMidpoint:
       if (generator.chance(0.5)) vertex.ancestry = {{a_id, {}, 0.5}, {b_id, {}, 0.5}};
@@ -1457,7 +1505,8 @@ std::optional<SplitPlan> plan_split(const TetMesh& mesh, const Banks& banks, Gen
                            ? std::uniform_real_distribution<double>(0.05, 0.9)(generator.random())
                            : std::uniform_real_distribution<double>(1.1, 1.6)(generator.random());
       const std::array<double, 3> middle = vertex.carrier;
-      for (std::size_t k = 0; k < 3; ++k) vertex.carrier[k] = middle[k] + s * (apex[k] - middle[k]);
+      for (std::size_t k = 0; k < 3; ++k)
+        vertex.carrier[k] = middle[k] + s * (apex[k] - middle[k]);
       vertex.carrier[static_cast<std::size_t>(axis)] = pa[axis];
       break;
     }
@@ -1477,9 +1526,8 @@ TetEdit contract_split(const TetMesh& mesh, const LocalIncidence& incidence, con
   operation.changed_vertices.push_back(plan.vertex);
   const auto shell = incidence.edge_star(plan.a, plan.b);
   std::vector<std::int32_t> star(shell.begin(), shell.end());
-  std::sort(star.begin(), star.end(), [&](std::int32_t p, std::int32_t q) {
-    return mesh.cell_id(p) < mesh.cell_id(q);
-  });
+  std::sort(star.begin(), star.end(),
+            [&](std::int32_t p, std::int32_t q) { return mesh.cell_id(p) < mesh.cell_id(q); });
   for (std::int32_t cell : star) {
     const Tetrahedron& tet = mesh.tet(cell);
     operation.removed_cell_ids.push_back(mesh.cell_id(cell));
@@ -1513,7 +1561,8 @@ TetEdit contract_split(const TetMesh& mesh, const LocalIncidence& incidence, con
     const auto& facet = *parent;
     operation.removed_facet_ids.push_back(facet.id);
     for (const std::uint64_t replaced : {b_id, a_id}) {
-      TetEditFacet half{generator.fresh_id(), facet.vertices, facet.source, facet.orientation, false};
+      TetEditFacet half{generator.fresh_id(), facet.vertices, facet.source, facet.orientation,
+                        false};
       std::replace(half.vertices.begin(), half.vertices.end(), replaced, plan.vertex.id);
       operation.replacement_facets.push_back(half);
     }
@@ -1549,7 +1598,9 @@ std::optional<MovePlan> plan_move(const Box& box, bool witnessed, const TetMesh&
     if (std::find(key.begin(), key.end(), v_id) != key.end()) v_groups.insert(facet.source);
   }
   const double draw = std::uniform_real_distribution<double>(0.0, 1.0)(generator.random());
-  const MoveKind kind = draw < 0.6 ? MoveKind::kWithin : draw < 0.8 ? MoveKind::kPast : MoveKind::kOff;
+  const MoveKind kind = draw < 0.6   ? MoveKind::kWithin
+                        : draw < 0.8 ? MoveKind::kPast
+                                     : MoveKind::kOff;
   // Link vertices on the carrier: along a segment through v, or on a facet
   // of each of v's groups; off it: interior vertices.
   std::vector<std::int32_t> targets;
@@ -1562,8 +1613,8 @@ std::optional<MovePlan> plan_move(const Box& box, bool witnessed, const TetMesh&
       for (std::int32_t group : v_groups) {
         bool shares = false;
         for (const auto& [key, facet] : banks.facets) {
-          shares = shares || (facet.source == group &&
-                              std::find(key.begin(), key.end(), x_id) != key.end());
+          shares = shares ||
+                   (facet.source == group && std::find(key.begin(), key.end(), x_id) != key.end());
         }
         on = on && shares;
       }
@@ -1580,11 +1631,13 @@ std::optional<MovePlan> plan_move(const Box& box, bool witnessed, const TetMesh&
   vertex.witness = mesh.witness(v);
   // Witnessed boxes move by dyadic steps, so the witness stays exact.
   const double t = kind == MoveKind::kPast ? (witnessed ? 2.0 : 2.5)
-                   : witnessed          ? 0.5
-                                        : std::uniform_real_distribution<double>(0.2, 0.7)(generator.random());
+                   : witnessed
+                       ? 0.5
+                       : std::uniform_real_distribution<double>(0.2, 0.7)(generator.random());
   const double* p = mesh.point(v);
   const double* q = mesh.point(x);
-  for (std::size_t k = 0; k < 3; ++k) vertex.carrier[k] = p[k] + t * (q[k] - p[k]);
+  for (std::size_t k = 0; k < 3; ++k)
+    vertex.carrier[k] = p[k] + t * (q[k] - p[k]);
   const SourceWitness& witness = mesh.witness(v);
   if (witness.stratum == SourceStratum::kSegment) {
     // Along the segment by dyadic parameter steps toward (or past) x; off
@@ -1592,7 +1645,8 @@ std::optional<MovePlan> plan_move(const Box& box, bool witnessed, const TetMesh&
     double end = 0.0;
     if (kind != MoveKind::kOff && segment_parameter(box, mesh, x, witness.entity, end)) {
       const double step = kind == MoveKind::kPast ? 2.0 : 0.5;
-      segment_point(box, witness.entity, witness.parameters[0] + step * (end - witness.parameters[0]),
+      segment_point(box, witness.entity,
+                    witness.parameters[0] + step * (end - witness.parameters[0]),
                     vertex.carrier.data(), vertex.witness);
     }
     return plan;
@@ -1620,7 +1674,8 @@ std::optional<MovePlan> plan_move(const Box& box, bool witnessed, const TetMesh&
 TetEdit relocation_edit(const TetMesh& mesh, const MovePlan& plan) {
   TetEdit operation;
   operation.kind = TetEditKind::kRelocate;
-  for (std::int32_t cell : plan.star) operation.removed_cell_ids.push_back(mesh.cell_id(cell));
+  for (std::int32_t cell : plan.star)
+    operation.removed_cell_ids.push_back(mesh.cell_id(cell));
   operation.changed_vertices.push_back(plan.vertex);
   return operation;
 }
@@ -1648,7 +1703,8 @@ bool compare_split(const char* name, int edit, TetMesh& local, TetMesh& batch,
   if (!plan) return true;
   TetEdit operation = contract_split(local, incidence, banks, *plan, generator);
   const double* endpoints[3] = {local.point(plan->a), local.point(plan->b), nullptr};
-  const bool exact = on_source_entity(endpoints, SourceStratum::kSegment, plan->vertex.carrier.data());
+  const bool exact =
+      on_source_entity(endpoints, SourceStratum::kSegment, plan->vertex.carrier.data());
   std::vector<std::uint64_t> created;
   const TetEditStatus local_status =
       incidence.split_boundary_edge(local, plan->a, plan->b, plan->vertex, created);
@@ -1664,7 +1720,8 @@ bool compare_split(const char* name, int edit, TetMesh& local, TetMesh& batch,
     PHX_CHECK(local.snapshot(after) == TetEditStatus::kApplied);
     for (const auto& [key, old] : banks.facets) {
       if (std::find(operation.removed_facet_ids.begin(), operation.removed_facet_ids.end(),
-                    old.id) == operation.removed_facet_ids.end()) continue;
+                    old.id) == operation.removed_facet_ids.end())
+        continue;
       const TetSnapshotFacet* retired = nullptr;
       PHX_CHECK(incidence.boundary_facet(key, retired) == TetEditStatus::kApplied);
       PHX_CHECK(retired == nullptr);
@@ -1678,7 +1735,7 @@ bool compare_split(const char* name, int edit, TetMesh& local, TetMesh& batch,
       if (found == after.constrained_facets.end()) return false;
       const TetSnapshotFacet* record = nullptr;
       PHX_CHECK(incidence.boundary_facet({facet.vertices[2], facet.vertices[0], facet.vertices[1]},
-                                          record) == TetEditStatus::kApplied);
+                                         record) == TetEditStatus::kApplied);
       PHX_CHECK(record != nullptr && record->id == found->id &&
                 record->vertices == found->vertices && record->source == found->source &&
                 record->orientation == found->orientation);
@@ -1717,7 +1774,8 @@ bool compare_split(const char* name, int edit, TetMesh& local, TetMesh& batch,
 bool compare_move(const char* name, int edit, const Box& box, bool witnessed, TetMesh& local,
                   TetMesh& batch, LocalIncidence& incidence, const Banks& banks,
                   Generator& generator, EditTally& tally) {
-  const std::optional<MovePlan> plan = plan_move(box, witnessed, local, incidence, banks, generator);
+  const std::optional<MovePlan> plan =
+      plan_move(box, witnessed, local, incidence, banks, generator);
   if (!plan) return true;
   const TetEdit operation = relocation_edit(local, *plan);
   const TetEditStatus local_status =
@@ -1730,8 +1788,8 @@ bool compare_move(const char* name, int edit, const Box& box, bool witnessed, Te
   }
   ++tally[{10 * plan->dimension + static_cast<int>(plan->kind), batch_status}];
   if (local_status != batch_status) {
-    std::fprintf(stderr, "%s edit %d (dimension %d move kind %d): local %s, batch %s\n", name,
-                 edit, plan->dimension, static_cast<int>(plan->kind), status_name(local_status),
+    std::fprintf(stderr, "%s edit %d (dimension %d move kind %d): local %s, batch %s\n", name, edit,
+                 plan->dimension, static_cast<int>(plan->kind), status_name(local_status),
                  status_name(batch_status));
     return false;
   }
@@ -1741,9 +1799,8 @@ bool compare_move(const char* name, int edit, const Box& box, bool witnessed, Te
 // Random boundary splits and relocations on two copies of one mesh, one
 // edited locally and one by the batch paths, compared after every edit.
 void split_relocate_differential(const char* name, const Box& box, bool witnessed,
-                                 BoundaryPolicy policy, double protected_share,
-                                 double split_share, int edits, std::uint32_t seed,
-                                 EditTally& tally) {
+                                 BoundaryPolicy policy, double protected_share, double split_share,
+                                 int edits, std::uint32_t seed, EditTally& tally) {
   std::mt19937 random(seed);
   std::vector<std::int8_t> protected_vertices(box.points.size() / 3, 0);
   for (std::int8_t& flag : protected_vertices) {
@@ -1786,8 +1843,8 @@ void splits_and_relocations_match_the_batch() {
                               BoundaryPolicy::kConforming, 0.1, 0.6, 700, 32, tally);
   split_relocate_differential("fixed cube", make_cube({2, 2, 2}, false, 33), false,
                               BoundaryPolicy::kFixed, 0.0, 0.5, 150, 33, tally);
-  split_relocate_differential("box", make_box({4, 4, 4}, false), true,
-                              BoundaryPolicy::kConforming, 0.1, 0.0, 700, 34, tally);
+  split_relocate_differential("box", make_box({4, 4, 4}, false), true, BoundaryPolicy::kConforming,
+                              0.1, 0.0, 700, 34, tally);
   split_relocate_differential("two-region box", make_box({4, 4, 4}, true), true,
                               BoundaryPolicy::kConforming, 0.0, 0.0, 700, 35, tally);
   for (const auto& [key, count] : tally) {
@@ -1834,7 +1891,8 @@ void unsupported_meshes_are_refused() {
   std::optional<Planned> collapse;
   std::optional<Planned> swap;
   for (int attempt = 0; attempt < 400 && (!collapse || !swap); ++attempt) {
-    if (!collapse) collapse = generator.collapse(mesh, incidence, banks, Perturbation::kNone, false, false);
+    if (!collapse)
+      collapse = generator.collapse(mesh, incidence, banks, Perturbation::kNone, false, false);
     if (!swap) swap = generator.swap(mesh, incidence, banks, Perturbation::kNone);
   }
   PHX_CHECK(collapse && swap);
@@ -1861,7 +1919,8 @@ void unsupported_meshes_are_refused() {
   }
   PHX_CHECK(inside >= 0);
   interior.removed_vertex_ids = {mesh.vertex_id(inside)};
-  interior.collapse_pairs = {{mesh.vertex_id(inside), interior.collapse_pairs.front().survivor_vertex_id}};
+  interior.collapse_pairs = {
+      {mesh.vertex_id(inside), interior.collapse_pairs.front().survivor_vertex_id}};
   PHX_CHECK(incidence.collapse_boundary(mesh, interior, incidence.vertex_star(inside), nullptr) ==
             TetEditStatus::kRejectedTopology);
   // A stale star proves no cavity: any applied edit changes the topology.
@@ -1898,8 +1957,18 @@ void unsupported_meshes_are_refused() {
     source_ids.push_back(side);
   }
   const std::vector<double> tolerances(4, 0.0);
-  const SourceComplexView source{points, source_faces, source_groups, source_ids, tolerances,
-                                 {}, {}, {}, {}, std::span<const SourceWitness>{}};
+  const SourceComplexView source{points,
+                                 source_faces,
+                                 source_groups,
+                                 source_ids,
+                                 tolerances,
+                                 {},
+                                 {},
+                                 {},
+                                 {},
+                                 std::span<const SourceWitness>{},
+                                 {},
+                                 {}};
   auto implicit = std::make_shared<TetImplicitSource>();
   const std::array<int64_t, 8> value_code{2, 4, 1, 2, -1, 3, -1, 0};
   const std::array<double, 5> value_workspace{0, 0, 0, 0, 0};
@@ -1915,7 +1984,8 @@ void unsupported_meshes_are_refused() {
   std::int32_t bottom = -1;
   for (int side = 0; side < 4; ++side) {
     bool flat = true;
-    for (int corner = 0; corner < 3; ++corner) flat = flat && points[3 * faces[3 * side + corner] + 2] == 0.0;
+    for (int corner = 0; corner < 3; ++corner)
+      flat = flat && points[3 * faces[3 * side + corner] + 2] == 0.0;
     if (flat) bottom = side;
   }
   implicit->groups = {bottom};
@@ -2075,9 +2145,15 @@ double batch_seconds(std::array<int, 3> n, int count, std::uint32_t seed) {
   PHX_CHECK(incidence.initialize(mesh));
   Banks banks(mesh);
   Generator generator(box, seed);
-  TetEditBatch batch{mesh.generation(), mesh.source_revision(), mesh.frame_id(),
-                     mesh.identity_bound(), {}, mesh.source_id(),
-                     mesh.source_map_id(), mesh.periodic_identity(), std::nullopt};
+  TetEditBatch batch{mesh.generation(),
+                     mesh.source_revision(),
+                     mesh.frame_id(),
+                     mesh.identity_bound(),
+                     {},
+                     mesh.source_id(),
+                     mesh.source_map_id(),
+                     mesh.periodic_identity(),
+                     std::nullopt};
   std::set<std::int32_t> touched;
   for (int attempt = 0; attempt < 20000 && static_cast<int>(batch.operations.size()) < count;
        ++attempt) {
@@ -2085,7 +2161,8 @@ double batch_seconds(std::array<int, 3> n, int count, std::uint32_t seed) {
     if (!plan) continue;
     std::set<std::int32_t> vertices;
     for (std::uint64_t id : plan->operation.removed_cell_ids) {
-      for (std::int32_t vertex : mesh.tet(mesh.cell_slot(id)).v) vertices.insert(vertex);
+      for (std::int32_t vertex : mesh.tet(mesh.cell_slot(id)).v)
+        vertices.insert(vertex);
     }
     if (std::any_of(vertices.begin(), vertices.end(),
                     [&](std::int32_t vertex) { return touched.contains(vertex); }) ||
@@ -2099,7 +2176,8 @@ double batch_seconds(std::array<int, 3> n, int count, std::uint32_t seed) {
   const auto start = std::chrono::steady_clock::now();
   const TetEditStatus status = mesh.apply_edit_batch(batch, results);
   const auto elapsed = std::chrono::steady_clock::now() - start;
-  PHX_CHECK(status == TetEditStatus::kApplied && static_cast<int>(batch.operations.size()) == count);
+  PHX_CHECK(status == TetEditStatus::kApplied &&
+            static_cast<int>(batch.operations.size()) == count);
   return std::chrono::duration<double>(elapsed).count();
 }
 
@@ -2115,13 +2193,15 @@ void boundary_edits_are_star_local() {
               1e6 * small_cd[0], 1e6 * large_cd[0]);
   std::printf("boundary relocation: %.2f us per edit at 1.2e4 cells, %.2f us at 9.8e4 cells\n",
               1e6 * small_cd[1], 1e6 * large_cd[1]);
-  std::printf("split between segment vertices: %.2f us per edit at 1.2e4 cells, %.2f us at "
-              "9.8e4 cells\n",
-              1e6 * small_cd[2], 1e6 * large_cd[2]);
+  std::printf(
+      "split between segment vertices: %.2f us per edit at 1.2e4 cells, %.2f us at "
+      "9.8e4 cells\n",
+      1e6 * small_cd[2], 1e6 * large_cd[2]);
   for (std::size_t kind = 0; kind < 3; ++kind) {
     PHX_CHECK(small_cd[kind] > 0.0 && large_cd[kind] < 3.0 * small_cd[kind]);
   }
-  for (const std::array<int, 3> n : {std::array<int, 3>{16, 16, 8}, std::array<int, 3>{32, 32, 16}}) {
+  for (const std::array<int, 3> n :
+       {std::array<int, 3>{16, 16, 8}, std::array<int, 3>{32, 32, 16}}) {
     const double one = batch_seconds(n, 1, 23);
     const double many = batch_seconds(n, 32, 23);
     std::printf("apply_edit_batch at %d cells: %.2f ms for 1 swap, %.2f ms for 32 swaps\n",
@@ -2173,11 +2253,13 @@ void boundary_cavities_never_hold_a_non_disk_constrained_face() {
   };
   std::map<std::array<std::int32_t, 3>, int> uses;
   for (std::size_t cell = 0; cell < tetrahedra.size() / 4; ++cell) {
-    for (int skip = 0; skip < 4; ++skip) ++uses[face_of(tetrahedra.data() + 4 * cell, skip)];
+    for (int skip = 0; skip < 4; ++skip)
+      ++uses[face_of(tetrahedra.data() + 4 * cell, skip)];
   }
   std::vector<std::array<std::int32_t, 3>> hull;
   std::vector<std::array<std::int32_t, 3>> interior;
-  for (const auto& [face, count] : uses) (count == 1 ? hull : interior).push_back(face);
+  for (const auto& [face, count] : uses)
+    (count == 1 ? hull : interior).push_back(face);
   std::set<std::array<std::int32_t, 2>> hull_edges;
   for (const auto& face : hull) {
     for (int corner = 0; corner < 3; ++corner) {
@@ -2378,7 +2460,8 @@ void stencil_collapse_case(const char* name, const Box& box, std::uint32_t seed,
     const LocalIncidence::Star star = incidence.vertex_star(s);
     TetEdit relocation;
     relocation.kind = TetEditKind::kRelocate;
-    for (std::int32_t cell : star) relocation.removed_cell_ids.push_back(local.cell_id(cell));
+    for (std::int32_t cell : star)
+      relocation.removed_cell_ids.push_back(local.cell_id(cell));
     relocation.changed_vertices.push_back(moved);
     if (incidence.relocate(local, std::span<const TetEditVertex>(&moved, 1), star) !=
         TetEditStatus::kApplied) {
@@ -2421,7 +2504,8 @@ void stencil_collapse_case(const char* name, const Box& box, std::uint32_t seed,
     // them lies outside r's carrier (a side split into two groups).
     std::set<std::int32_t> plane;
     for (std::size_t row = 0; row < box.source_points.size() / 3; ++row) {
-      if (box.source_points[3 * row + axis] == p0[axis]) plane.insert(static_cast<std::int32_t>(row));
+      if (box.source_points[3 * row + axis] == p0[axis])
+        plane.insert(static_cast<std::int32_t>(row));
     }
     const auto wide = rectangle_corners(box, plane, piece.axis);
     if (wide && std::any_of(wide->begin(), wide->end(), [&](std::int32_t row) {
@@ -2434,8 +2518,7 @@ void stencil_collapse_case(const char* name, const Box& box, std::uint32_t seed,
       const double wb = (moved.carrier[v] - q0[v]) / (q2[v] - q0[v]);
       const std::array<double, 3> wide_weights{1.0 - wa - wb, wa, wb};
       // Only an exact combination isolates the support rule.
-      if (wa != 0.0 && wb != 0.0 &&
-          exact_stencil(box, *wide, wide_weights, moved.carrier.data())) {
+      if (wa != 0.0 && wb != 0.0 && exact_stencil(box, *wide, wide_weights, moved.carrier.data())) {
         const SourceStencil outside{*wide, wide_weights};
         const TetEditStatus left =
             incidence.collapse_boundary(local, plan->operation, removed, nullptr, &outside).value();
@@ -2497,7 +2580,8 @@ void rounded_survivor_matches_batch_across_chart_boundary(RoundedControl control
     if (oblique) point[2] += 0.125 * point[0];
   };
   for (auto* points : {&box.points, &box.source_points}) {
-    for (std::size_t row = 0; row < points->size(); row += 3) transform(points->data() + row);
+    for (std::size_t row = 0; row < points->size(); row += 3)
+      transform(points->data() + row);
   }
   for (std::int32_t group : box.face_groups) {
     const Piece& piece = box.pieces.at(group);
@@ -2506,7 +2590,8 @@ void rounded_survivor_matches_batch_across_chart_boundary(RoundedControl control
     plane[axis] = piece.value;
     plane[3 + (axis + 1) % 3] = 1.0;
     plane[6 + (axis + 2) % 3] = 1.0;
-    for (std::size_t row = 0; row < 9; row += 3) transform(plane.data() + row);
+    for (std::size_t row = 0; row < 9; row += 3)
+      transform(plane.data() + row);
     box.face_planes.insert(box.face_planes.end(), plane.begin(), plane.end());
     box.face_plane_tolerances.push_back(0.0);
   }
@@ -2559,7 +2644,8 @@ void rounded_survivor_matches_batch_across_chart_boundary(RoundedControl control
     PHX_CHECK(same_state(local, batch) && incidence_current(local, incidence));
   };
   if (admit) {
-    for (const SourceStencil& bad : bad_stencils) refuses_move(move.vertex.carrier, bad);
+    for (const SourceStencil& bad : bad_stencils)
+      refuses_move(move.vertex.carrier, bad);
     const std::array<std::int32_t, 2> rim_rows{1, 3};
     const std::array<double, 2> rim_weights{0.1875, 0.8125};
     refuses_move({5.0, 7.0 * 0.8125, 0.0}, {rim_rows, rim_weights, rounded});
@@ -2584,8 +2670,8 @@ void rounded_survivor_matches_batch_across_chart_boundary(RoundedControl control
     if (removed < 0 || local.vertex_dimension(removed) != 2) continue;
     const double* candidate = local.point(removed);
     if (candidate[2] != (oblique ? 0.125 * candidate[0] : 0.0)) continue;
-    const auto plan = generator.collapse(local, incidence, banks, Perturbation::kNone, false,
-                                         false, std::pair{removed, kept});
+    const auto plan = generator.collapse(local, incidence, banks, Perturbation::kNone, false, false,
+                                         std::pair{removed, kept});
     if (!plan) continue;
     const auto star = incidence.vertex_star(removed);
     if (admit) {
@@ -2598,14 +2684,14 @@ void rounded_survivor_matches_batch_across_chart_boundary(RoundedControl control
         reversed.replacement_facets.front().orientation *= -1;
         const auto refusal = apply_batch(batch, reversed);
         PHX_CHECK(refusal != TetEditStatus::kApplied);
-        PHX_CHECK(incidence.collapse_boundary(local, reversed, star, nullptr, &stencil) ==
-                  refusal);
+        PHX_CHECK(incidence.collapse_boundary(local, reversed, star, nullptr, &stencil) == refusal);
         PHX_CHECK(same_state(local, batch));
       }
     }
     const TetEditStatus reference = apply_batch(batch, plan->operation);
     const auto generation = local.generation();
-    const auto actual = incidence.collapse_boundary(local, plan->operation, star, nullptr, &stencil);
+    const auto actual =
+        incidence.collapse_boundary(local, plan->operation, star, nullptr, &stencil);
     if (!admit) {
       PHX_CHECK(!actual && local.generation() == generation);
       if (reference == TetEditStatus::kApplied) return;
@@ -2663,8 +2749,8 @@ void stencil_relocations_verify_the_candidate() {
   // These weights certify the old coordinates, not the candidate.
   refuses(move, {rows, std::array{0.25, 0.5, 0.25}});
   // The sum is exactly one; the reconstructed x and y round to the candidate but differ exactly.
-  refuses(move, {std::array{0, 8, 2, far_corner},
-                 std::array{0.125 - 0x1p-56, 0.625, 0.25, 0x1p-56}});
+  refuses(move,
+          {std::array{0, 8, 2, far_corner}, std::array{0.125 - 0x1p-56, 0.625, 0.25, 0x1p-56}});
   // Even rows of zero weight must exist and be distinct.
   const auto zero_weight = std::array{0.125, 0.625, 0.25, 0.0};
   refuses(move, {std::array{0, 8, 2, 0}, zero_weight});
@@ -2706,7 +2792,8 @@ void prepared_relocation_rebinds_to_new_source() {
   for (double offset : {0.0, 16.0}) {
     Box box = witness_free_box({4, 4, 4}, true);
     for (auto* points : {&box.points, &box.source_points}) {
-      for (std::size_t row = 0; row < points->size(); row += 3) (*points)[row] += offset;
+      for (std::size_t row = 0; row < points->size(); row += 3)
+        (*points)[row] += offset;
     }
     for (std::int32_t group : box.face_groups) {
       const Piece& piece = box.pieces.at(group);
@@ -2726,16 +2813,20 @@ void prepared_relocation_rebinds_to_new_source() {
     const auto star = incidence.vertex_star(slot);
     const std::array<std::int32_t, 3> rows{0, 8, 2};
     const std::array<double, 3> extrapolated{-0.375, 1.125, 0.25};
-    const TetEditVertex outside{mesh.vertex_id(slot), {offset + 2.25, 1.0, 0.0}};
+    TetEditVertex outside;
+    outside.id = mesh.vertex_id(slot);
+    outside.carrier = {offset + 2.25, 1.0, 0.0};
     const SourceStencil unsupported{rows, extrapolated};
-    PHX_CHECK(incidence.relocate(mesh, std::span(&outside, 1), star, &unsupported) ==
-              TetEditStatus::kInvalidGeometry);
+    PHX_CHECK(incidence.relocate(mesh, std::span<const TetEditVertex>(&outside, 1), star,
+                                 &unsupported) == TetEditStatus::kInvalidGeometry);
     PHX_CHECK(mesh.generation() == generation && mesh.point(slot)[0] == offset + 1.0);
     const std::array<double, 3> weights{0.125, 0.625, 0.25};
-    const TetEditVertex inside{mesh.vertex_id(slot), {offset + 1.25, 1.0, 0.0}};
+    TetEditVertex inside;
+    inside.id = mesh.vertex_id(slot);
+    inside.carrier = {offset + 1.25, 1.0, 0.0};
     const SourceStencil supported{rows, weights};
-    PHX_CHECK(incidence.relocate(mesh, std::span(&inside, 1), star, &supported) ==
-              TetEditStatus::kApplied);
+    PHX_CHECK(incidence.relocate(mesh, std::span<const TetEditVertex>(&inside, 1), star,
+                                 &supported) == TetEditStatus::kApplied);
     PHX_CHECK(mesh.generation() == generation + 1 && mesh.point(slot)[0] == inside.carrier[0]);
   }
 }
@@ -2768,9 +2859,9 @@ void stencil_relocations_respect_incident_segments() {
         PHX_CHECK(same_state(local, batch) && incidence_current(local, incidence));
       }
     }
-    PHX_CHECK(incidence.relocate(local, candidate, move.star,
-                                 split_faces ? nullptr : &segment_stencil) ==
-              TetEditStatus::kApplied);
+    PHX_CHECK(
+        incidence.relocate(local, candidate, move.star, split_faces ? nullptr : &segment_stencil) ==
+        TetEditStatus::kApplied);
     TetEditStatus status = TetEditStatus::kRejectedTopology;
     PHX_CHECK(batch.apply_relocation_edit(relocation_edit(batch, move), status));
     PHX_CHECK(status == TetEditStatus::kApplied && same_state(local, batch) &&

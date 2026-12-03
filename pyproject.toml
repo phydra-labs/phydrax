@@ -231,6 +231,8 @@ notebooks = [
   "matplotlib>=3.11.2,<4",
 ]
 qa = [
+  "clang-format==23.1.5",
+  "clang-tidy==23.1.6",
   "ruff==0.17.6",
   # Typing the CUDA companion build backend (native/cuda13).
   "scikit-build-core>=1.1.2,<2",

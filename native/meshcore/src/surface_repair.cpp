@@ -45,21 +45,13 @@ using remesh::Triangle;
 
 constexpr double kPi = 3.14159265358979323846;
 
-Point sub3(const Point& a, const Point& b) {
-  return {a[0] - b[0], a[1] - b[1], a[2] - b[2]};
-}
+Point sub3(const Point& a, const Point& b) { return {a[0] - b[0], a[1] - b[1], a[2] - b[2]}; }
 
-Point add3(const Point& a, const Point& b) {
-  return {a[0] + b[0], a[1] + b[1], a[2] + b[2]};
-}
+Point add3(const Point& a, const Point& b) { return {a[0] + b[0], a[1] + b[1], a[2] + b[2]}; }
 
-Point scale3(const Point& a, double s) {
-  return {a[0] * s, a[1] * s, a[2] * s};
-}
+Point scale3(const Point& a, double s) { return {a[0] * s, a[1] * s, a[2] * s}; }
 
-double dot3(const Point& a, const Point& b) {
-  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-}
+double dot3(const Point& a, const Point& b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
 
 Point cross3(const Point& a, const Point& b) {
   return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
@@ -225,9 +217,7 @@ void compact_mesh(std::vector<Point>& points, std::vector<Triangle>& faces,
 struct EdgeKey {
   int64_t u;
   int64_t v;
-  bool operator<(const EdgeKey& other) const {
-    return u != other.u ? u < other.u : v < other.v;
-  }
+  bool operator<(const EdgeKey& other) const { return u != other.u ? u < other.u : v < other.v; }
   bool operator==(const EdgeKey& other) const = default;
 };
 
@@ -273,7 +263,8 @@ void build_edge_csr(const std::vector<Triangle>& faces, std::vector<EdgeTriEntry
   std::size_t i = 0;
   while (i < entries.size()) {
     std::size_t j = i + 1;
-    while (j < entries.size() && entries[j].edge == entries[i].edge) ++j;
+    while (j < entries.size() && entries[j].edge == entries[i].edge)
+      ++j;
     spans.push_back({entries[i].edge, i, j});
     i = j;
   }
@@ -417,7 +408,8 @@ void tolerance_weld_vertices(std::vector<Point>& points, std::vector<Triangle>& 
       ++vf_offsets[static_cast<std::size_t>(tri[1]) + 1];
       ++vf_offsets[static_cast<std::size_t>(tri[2]) + 1];
     }
-    for (std::size_t v = 0; v < v_count; ++v) vf_offsets[v + 1] += vf_offsets[v];
+    for (std::size_t v = 0; v < v_count; ++v)
+      vf_offsets[v + 1] += vf_offsets[v];
     vf_faces.resize(vf_offsets[v_count]);
     std::vector<std::size_t> cursor(vf_offsets.begin(), vf_offsets.end() - 1);
     for (std::size_t t = 0; t < faces.size(); ++t) {
@@ -499,8 +491,7 @@ void tolerance_weld_vertices(std::vector<Point>& points, std::vector<Triangle>& 
   std::vector<Triangle> updated;
   updated.reserve(faces.size());
   for (const Triangle& tri : faces) {
-    const Triangle mapped{topology::find_root(parent, tri[0]),
-                          topology::find_root(parent, tri[1]),
+    const Triangle mapped{topology::find_root(parent, tri[0]), topology::find_root(parent, tri[1]),
                           topology::find_root(parent, tri[2])};
     if (mapped[0] == mapped[1] || mapped[1] == mapped[2] || mapped[2] == mapped[0]) {
       ++dropped_degenerate;
@@ -542,9 +533,8 @@ void split_t_junctions(const std::vector<Point>& points, std::vector<Triangle>& 
     bv_coords[3 * idx + 2] = p[2];
   }
   brep::FlatBvh3D bv_bvh;
-  const bool bvh_ready =
-      bv_bvh.build(static_cast<int64_t>(boundary_verts.size()), bv_coords.data(),
-                   bv_coords.data()) == PHX_MC_OK;
+  const bool bvh_ready = bv_bvh.build(static_cast<int64_t>(boundary_verts.size()), bv_coords.data(),
+                                      bv_coords.data()) == PHX_MC_OK;
 
   struct EdgeSplitPoint {
     double t;
@@ -587,7 +577,8 @@ void split_t_junctions(const std::vector<Point>& points, std::vector<Triangle>& 
         test_vertex(boundary_verts[static_cast<std::size_t>(idx)]);
       }
     } else {
-      for (const int64_t v : boundary_verts) test_vertex(v);
+      for (const int64_t v : boundary_verts)
+        test_vertex(v);
     }
     if (!found.empty()) {
       std::sort(found.begin(), found.end(), [](const EdgeSplitPoint& a, const EdgeSplitPoint& b) {
@@ -606,10 +597,9 @@ void split_t_junctions(const std::vector<Point>& points, std::vector<Triangle>& 
     next.reserve(current.size() + splits_by_edge.size());
     for (const Triangle& tri : current) {
       Point n_orig{};
-      const bool has_orig_normal =
-          unit_normal(points[static_cast<std::size_t>(tri[0])],
-                      points[static_cast<std::size_t>(tri[1])],
-                      points[static_cast<std::size_t>(tri[2])], n_orig);
+      const bool has_orig_normal = unit_normal(points[static_cast<std::size_t>(tri[0])],
+                                               points[static_cast<std::size_t>(tri[1])],
+                                               points[static_cast<std::size_t>(tri[2])], n_orig);
       bool did_split = false;
       for (int k = 0; k < 3; ++k) {
         const int64_t a = tri[static_cast<std::size_t>(k)];
@@ -678,9 +668,18 @@ void drop_exact_duplicate_faces(std::vector<Triangle>& faces, int64_t& dropped_d
   for (std::size_t i = 0; i < faces.size(); ++i) {
     Triangle t = faces[i];
     int8_t parity = 1;
-    if (t[0] > t[1]) { std::swap(t[0], t[1]); parity = static_cast<int8_t>(-parity); }
-    if (t[1] > t[2]) { std::swap(t[1], t[2]); parity = static_cast<int8_t>(-parity); }
-    if (t[0] > t[1]) { std::swap(t[0], t[1]); parity = static_cast<int8_t>(-parity); }
+    if (t[0] > t[1]) {
+      std::swap(t[0], t[1]);
+      parity = static_cast<int8_t>(-parity);
+    }
+    if (t[1] > t[2]) {
+      std::swap(t[1], t[2]);
+      parity = static_cast<int8_t>(-parity);
+    }
+    if (t[0] > t[1]) {
+      std::swap(t[0], t[1]);
+      parity = static_cast<int8_t>(-parity);
+    }
     keys.push_back({t, i, parity});
   }
   std::sort(keys.begin(), keys.end(), [](const FaceKey& a, const FaceKey& b) {
@@ -738,9 +737,8 @@ void clean_slivers_and_degenerates(std::vector<Point>& points, std::vector<Trian
     const Point& p2 = points[static_cast<std::size_t>(tri[2])];
     if (exact_collinear_3d(p0, p1, p2) ||
         (min_triangle_area > 0.0 && tri_area(p0, p1, p2) < min_triangle_area) ||
-        (min_edge_length > 0.0 &&
-         (dist2_3(p0, p1) <= min_edge2 || dist2_3(p1, p2) <= min_edge2 ||
-          dist2_3(p2, p0) <= min_edge2))) {
+        (min_edge_length > 0.0 && (dist2_3(p0, p1) <= min_edge2 || dist2_3(p1, p2) <= min_edge2 ||
+                                   dist2_3(p2, p0) <= min_edge2))) {
       any_candidate = true;
       break;
     }
@@ -906,9 +904,8 @@ void clean_slivers_and_degenerates(std::vector<Point>& points, std::vector<Trian
             is_boundary_vert[static_cast<std::size_t>(edge.v)]) {
           continue;
         }
-        const double d2 =
-            dist2_3(points[static_cast<std::size_t>(edge.u)],
-                    points[static_cast<std::size_t>(edge.v)]);
+        const double d2 = dist2_3(points[static_cast<std::size_t>(edge.u)],
+                                  points[static_cast<std::size_t>(edge.v)]);
         if (d2 > min_edge2) continue;
         // Collect opposite vertices of incident faces on edge (u, v).
         edge_opp.clear();
@@ -976,7 +973,8 @@ void clean_slivers_and_degenerates(std::vector<Point>& points, std::vector<Trian
           if (tri[0] == keep_v || tri[1] == keep_v || tri[2] == keep_v) continue;
           Triangle repl = tri;
           for (int k = 0; k < 3; ++k) {
-            if (repl[static_cast<std::size_t>(k)] == drop_v) repl[static_cast<std::size_t>(k)] = keep_v;
+            if (repl[static_cast<std::size_t>(k)] == drop_v)
+              repl[static_cast<std::size_t>(k)] = keep_v;
           }
           Point n_old{}, n_new{};
           if (unit_normal(points[static_cast<std::size_t>(tri[0])],
@@ -1007,8 +1005,10 @@ void clean_slivers_and_degenerates(std::vector<Point>& points, std::vector<Trian
         origins.merge(static_cast<std::size_t>(keep_v), static_cast<std::size_t>(drop_v));
         locked_vert[static_cast<std::size_t>(keep_v)] = 1;
         locked_vert[static_cast<std::size_t>(drop_v)] = 1;
-        for (const int64_t x : nu) locked_vert[static_cast<std::size_t>(x)] = 1;
-        for (const int64_t x : nv) locked_vert[static_cast<std::size_t>(x)] = 1;
+        for (const int64_t x : nu)
+          locked_vert[static_cast<std::size_t>(x)] = 1;
+        for (const int64_t x : nv)
+          locked_vert[static_cast<std::size_t>(x)] = 1;
         ++collapsed_edges;
         collapsed_any = true;
       }
@@ -1099,7 +1099,8 @@ std::vector<SimpleHoleLoop> extract_boundary_loops(const std::vector<Point>& poi
   std::vector<HoleEdge> hole_edges;
   for (std::size_t i = 0; i < edges.size();) {
     std::size_t j = i + 1;
-    while (j < edges.size() && edges[j].u == edges[i].u && edges[j].v == edges[i].v) ++j;
+    while (j < edges.size() && edges[j].u == edges[i].u && edges[j].v == edges[i].v)
+      ++j;
     if (j - i == 1) {
       const DirEdgeRec& rec = edges[i];
       const int64_t orig_a = rec.dir > 0 ? rec.u : rec.v;
@@ -1125,9 +1126,8 @@ std::vector<SimpleHoleLoop> extract_boundary_loops(const std::vector<Point>& poi
     outgoing[hole_edges[i].from].push_back(i);
   }
   for (auto& [v, list] : outgoing) {
-    std::sort(list.begin(), list.end(), [&](std::size_t a, std::size_t b) {
-      return hole_edges[a].to < hole_edges[b].to;
-    });
+    std::sort(list.begin(), list.end(),
+              [&](std::size_t a, std::size_t b) { return hole_edges[a].to < hole_edges[b].to; });
   }
 
   std::vector<SimpleHoleLoop> loops;
@@ -1178,9 +1178,8 @@ std::vector<SimpleHoleLoop> extract_boundary_loops(const std::vector<Point>& poi
       // Pick best unused outgoing edge at vertex v (smallest turning angle at pinch vertices).
       std::size_t next_e = hole_edges.size();
       double best_score = std::numeric_limits<double>::infinity();
-      const Point in_dir =
-          sub3(points[static_cast<std::size_t>(v)],
-               points[static_cast<std::size_t>(hole_edges[cur].from)]);
+      const Point in_dir = sub3(points[static_cast<std::size_t>(v)],
+                                points[static_cast<std::size_t>(hole_edges[cur].from)]);
       const double in_len = norm3(in_dir);
       for (const std::size_t cand : out_it->second) {
         if (hole_edges[cand].used) continue;
@@ -1188,9 +1187,8 @@ std::vector<SimpleHoleLoop> extract_boundary_loops(const std::vector<Point>& poi
           next_e = cand;
           break;
         }
-        const Point out_dir =
-            sub3(points[static_cast<std::size_t>(hole_edges[cand].to)],
-                 points[static_cast<std::size_t>(v)]);
+        const Point out_dir = sub3(points[static_cast<std::size_t>(hole_edges[cand].to)],
+                                   points[static_cast<std::size_t>(v)]);
         const double out_len = norm3(out_dir);
         double score = 0.0;
         if (in_len > 0.0 && out_len > 0.0) {
@@ -1354,7 +1352,8 @@ void refine_and_fair_cap(std::vector<Point>& points, const SimpleHoleLoop& loop,
   if ((!refine && !fair) || cap_tris.empty()) return;
   FlatHashSet<int64_t> rim_verts;
   rim_verts.reserve(loop.vertices.size());
-  for (const int64_t v : loop.vertices) rim_verts.insert(v);
+  for (const int64_t v : loop.vertices)
+    rim_verts.insert(v);
   FlatHashSet<EdgeKey, EdgeKeyHash> rim_edges;
   rim_edges.reserve(loop.vertices.size());
   double rim_len_sum = 0.0;
@@ -1439,7 +1438,8 @@ void refine_and_fair_cap(std::vector<Point>& points, const SimpleHoleLoop& loop,
       std::size_t i = 0;
       while (i < adj_pairs.size()) {
         std::size_t j = i + 1;
-        while (j < adj_pairs.size() && adj_pairs[j].first == adj_pairs[i].first) ++j;
+        while (j < adj_pairs.size() && adj_pairs[j].first == adj_pairs[i].first)
+          ++j;
         runs.push_back({adj_pairs[i].first, i, j});
         i = j;
       }
@@ -1497,8 +1497,7 @@ struct CompBounds {
   Point hi;
 };
 
-CompBounds compute_comp_bounds(const std::vector<Point>& points,
-                               const std::vector<Triangle>& faces,
+CompBounds compute_comp_bounds(const std::vector<Point>& points, const std::vector<Triangle>& faces,
                                const std::vector<std::size_t>& comp_faces) {
   CompBounds b{{std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(),
                 std::numeric_limits<double>::infinity()},
@@ -1531,8 +1530,7 @@ bool bounds_overlap(const CompBounds& a, const CompBounds& b) {
 // Compute 6 * signed volume of a component translated to its first vertex to
 // avoid world-origin catastrophic cancellation, with exact Expansion fallback
 // when floating-point cancellation leaves the sign uncertain.
-double shifted_signed_volume6(const std::vector<Point>& points,
-                              const std::vector<Triangle>& faces,
+double shifted_signed_volume6(const std::vector<Point>& points, const std::vector<Triangle>& faces,
                               const std::vector<std::size_t>& comp_faces) {
   if (comp_faces.empty()) return 0.0;
   const Point& ref = points[static_cast<std::size_t>(faces[comp_faces.front()][0])];
@@ -1750,7 +1748,8 @@ int32_t phx_mc_surface_fill_holes(const phx_mc_surface_hole_fill_request* reques
     }
     if (request->check_embedding != 0 && report->added_cap_triangles > 0) {
       std::vector<std::uint8_t> changed(result->triangles.size(), 0);
-      for (std::size_t f = original_face_count; f < result->triangles.size(); ++f) changed[f] = 1;
+      for (std::size_t f = original_face_count; f < result->triangles.size(); ++f)
+        changed[f] = 1;
       std::vector<std::uint8_t> refused;
       phx::mc::remesh::refuse_illegal_contacts(result->points, result->triangles, &changed,
                                                refused);
@@ -1781,10 +1780,8 @@ int32_t phx_mc_surface_orient_and_prune(const phx_mc_surface_orient_request* req
     }
     *report = {};
     *out_surface = nullptr;
-    if (request->min_component_faces < 0 ||
-        !std::isfinite(request->min_component_area_fraction) ||
-        request->min_component_area_fraction < 0.0 ||
-        request->min_component_area_fraction > 1.0 ||
+    if (request->min_component_faces < 0 || !std::isfinite(request->min_component_area_fraction) ||
+        request->min_component_area_fraction < 0.0 || request->min_component_area_fraction > 1.0 ||
         !std::isfinite(request->min_component_volume_fraction) ||
         request->min_component_volume_fraction < 0.0 ||
         request->min_component_volume_fraction > 1.0) {
@@ -1845,9 +1842,11 @@ int32_t phx_mc_surface_orient_and_prune(const phx_mc_surface_orient_request* req
 
     for (std::size_t i = 0; i < edges.size();) {
       std::size_t j = i + 1;
-      while (j < edges.size() && edges[j].u == edges[i].u && edges[j].v == edges[i].v) ++j;
+      while (j < edges.size() && edges[j].u == edges[i].u && edges[j].v == edges[i].v)
+        ++j;
       const std::size_t f0 = edges[i].face;
-      for (std::size_t k = i + 1; k < j; ++k) unite_comp(f0, edges[k].face);
+      for (std::size_t k = i + 1; k < j; ++k)
+        unite_comp(f0, edges[k].face);
       if (j - i != 2) {
         face_open_or_nm[f0] = 1;
       } else if (edges[i + 1].face == f0) {
@@ -1922,7 +1921,8 @@ int32_t phx_mc_surface_orient_and_prune(const phx_mc_surface_orient_request* req
         }
         // Leave non-orientable closed surfaces in their input orientation.
         if (comp_closed[c] && !comp_orientable[c]) {
-          for (const std::size_t f : comps[c]) face_flip[f] = 1;
+          for (const std::size_t f : comps[c])
+            face_flip[f] = 1;
         }
       }
       for (std::size_t t = 0; t < n; ++t) {
@@ -1986,7 +1986,8 @@ int32_t phx_mc_surface_orient_and_prune(const phx_mc_surface_orient_request* req
           comp_volume[c] = -comp_volume[c];
         }
       }
-      // Compute bounding boxes and nested containment parity for surviving closed orientable shells.
+      // Compute bounding boxes and nested containment parity for surviving closed orientable
+      // shells.
       std::vector<phx::mc::CompBounds> bounds(m);
       for (std::size_t c = 0; c < m; ++c) {
         if (comp_pruned[c]) continue;
@@ -2045,13 +2046,14 @@ int32_t phx_mc_surface_orient_and_prune(const phx_mc_surface_orient_request* req
             if (!phx::mc::unit_normal(p0, p1, p2, nrm)) continue;
             const phx::mc::remesh::Point cen =
                 phx::mc::scale3(phx::mc::add3(phx::mc::add3(p0, p1), p2), 1.0 / 3.0);
-            const double w_out = phx::mc::component_winding_at(
-                phx::mc::add3(cen, phx::mc::scale3(nrm, eps)), result->points, result->triangles,
-                comps[c]);
-            const double w_in = phx::mc::component_winding_at(
-                phx::mc::sub3(cen, phx::mc::scale3(nrm, eps)), result->points, result->triangles,
-                comps[c]);
-            // Outward normal should have lower exterior winding (w_out < w_in) and |w_out| < |w_in|.
+            const double w_out =
+                phx::mc::component_winding_at(phx::mc::add3(cen, phx::mc::scale3(nrm, eps)),
+                                              result->points, result->triangles, comps[c]);
+            const double w_in =
+                phx::mc::component_winding_at(phx::mc::sub3(cen, phx::mc::scale3(nrm, eps)),
+                                              result->points, result->triangles, comps[c]);
+            // Outward normal should have lower exterior winding (w_out < w_in) and |w_out| <
+            // |w_in|.
             score += (std::fabs(w_in) - std::fabs(w_out));
           }
           if (score < 0.0) {
@@ -2074,7 +2076,8 @@ int32_t phx_mc_surface_orient_and_prune(const phx_mc_surface_orient_request* req
       std::vector<std::uint8_t> keep_face(n, 1);
       for (std::size_t c = 0; c < m; ++c) {
         if (!comp_pruned[c]) continue;
-        for (const std::size_t f : comps[c]) keep_face[f] = 0;
+        for (const std::size_t f : comps[c])
+          keep_face[f] = 0;
       }
       std::vector<phx::mc::remesh::Triangle> kept;
       kept.reserve(n);
@@ -2155,9 +2158,11 @@ int32_t phx_mc_surface_closure_audit(int64_t vertex_count, const double* vertice
     int64_t nonmanifold_edges = 0;
     for (std::size_t i = 0; i < edges.size();) {
       std::size_t j = i + 1;
-      while (j < edges.size() && edges[j].u == edges[i].u && edges[j].v == edges[i].v) ++j;
+      while (j < edges.size() && edges[j].u == edges[i].u && edges[j].v == edges[i].v)
+        ++j;
       const int64_t first_face = edges[i].face;
-      for (std::size_t k = i + 1; k < j; ++k) unite(face_parent, first_face, edges[k].face);
+      for (std::size_t k = i + 1; k < j; ++k)
+        unite(face_parent, first_face, edges[k].face);
       const std::size_t deg = j - i;
       if (deg == 1) {
         ++boundary_edges;

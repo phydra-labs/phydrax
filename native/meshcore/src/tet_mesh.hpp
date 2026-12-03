@@ -243,8 +243,8 @@ struct TetEditVertex {
 struct TetEditCell {
   std::uint64_t id = 0;
   std::array<std::uint64_t, 4> vertices{};  // positively oriented order
-  std::array<std::int32_t, 4> facet_sources{
-      kNoConstraint, kNoConstraint, kNoConstraint, kNoConstraint};
+  std::array<std::int32_t, 4> facet_sources{kNoConstraint, kNoConstraint, kNoConstraint,
+                                            kNoConstraint};
   std::int32_t region = kNoRegion;
   std::vector<std::uint64_t> ancestor_cell_ids;
 };
@@ -363,7 +363,6 @@ struct TetPlaneRefusal {
 // their distance; -1 for non-finite parameters.
 double declared_plane_deviation(const double* plane, const double* parameters,
                                 const double* position);
-
 
 // Star-shaped cavity of a candidate interior point for cone insertion.
 enum class TetCavityStatus : std::uint8_t {
@@ -514,28 +513,22 @@ class TetMesh {
 
   // `recovered`: the input is a PLC recovery's published mesh
   // (RecoveredTopology), adopted without repeating what recovery proved.
-  int32_t build(std::span<const double> points,
-                std::span<const std::int32_t> tetrahedra,
-                std::span<const std::int32_t> regions,
-                std::span<const std::int32_t> faces,
+  int32_t build(std::span<const double> points, std::span<const std::int32_t> tetrahedra,
+                std::span<const std::int32_t> regions, std::span<const std::int32_t> faces,
                 std::span<const std::int32_t> face_sources,
                 std::span<const std::int8_t> face_orientations,
                 std::span<const std::int32_t> segments,
                 std::span<const std::int32_t> segment_sources,
-                std::span<const double> protection_radii,
-                const SourceComplexView* source = nullptr,
+                std::span<const double> protection_radii, const SourceComplexView* source = nullptr,
                 std::span<const std::int8_t> protected_vertices = {},
                 const RecoveredTopology* recovered = nullptr);
 
-  int32_t build(std::span<const double> points,
-                std::span<const std::int32_t> tetrahedra,
-                std::span<const std::int32_t> regions,
-                std::span<const std::int32_t> faces,
-                std::span<const std::int32_t> face_sources,
-                std::span<const std::int32_t> segments,
+  int32_t build(std::span<const double> points, std::span<const std::int32_t> tetrahedra,
+                std::span<const std::int32_t> regions, std::span<const std::int32_t> faces,
+                std::span<const std::int32_t> face_sources, std::span<const std::int32_t> segments,
                 std::span<const std::int32_t> segment_sources) {
-    return build(points, tetrahedra, regions, faces, face_sources, {}, segments,
-                 segment_sources, {}, nullptr);
+    return build(points, tetrahedra, regions, faces, face_sources, {}, segments, segment_sources,
+                 {}, nullptr);
   }
   int32_t assign_initial_ids(std::span<const std::uint64_t> vertex_ids,
                              std::span<const std::uint64_t> cell_ids,
@@ -561,29 +554,26 @@ class TetMesh {
   double metric_declared_plane_deviation(const double* plane, const double* parameters,
                                          const double* position) const;
   bool source_carrier_metric(const double* const* corners, SourceStratum stratum,
-                             const double* parameters, double* position,
-                             double& deviation) const;
+                             const double* parameters, double* position, double& deviation) const;
   int metric_orientation() const noexcept { return metric_orientation_; }
-  int metric_insphere(const double* a, const double* b, const double* c,
-                      const double* d, const double* e) const;
+  int metric_insphere(const double* a, const double* b, const double* c, const double* d,
+                      const double* e) const;
   std::array<double, 3> metric_transform(const std::array<double, 3>& v) const noexcept {
-    return {metric_[0]*v[0] + metric_[1]*v[1] + metric_[2]*v[2],
-            metric_[3]*v[0] + metric_[4]*v[1] + metric_[5]*v[2],
-            metric_[6]*v[0] + metric_[7]*v[1] + metric_[8]*v[2]};
+    return {metric_[0] * v[0] + metric_[1] * v[1] + metric_[2] * v[2],
+            metric_[3] * v[0] + metric_[4] * v[1] + metric_[5] * v[2],
+            metric_[6] * v[0] + metric_[7] * v[1] + metric_[8] * v[2]};
   }
   std::array<double, 3> metric_inverse_transform(const std::array<double, 3>& v) const noexcept {
-    return {metric_inverse_[0]*v[0] + metric_inverse_[1]*v[1] + metric_inverse_[2]*v[2],
-            metric_inverse_[3]*v[0] + metric_inverse_[4]*v[1] + metric_inverse_[5]*v[2],
-            metric_inverse_[6]*v[0] + metric_inverse_[7]*v[1] + metric_inverse_[8]*v[2]};
+    return {metric_inverse_[0] * v[0] + metric_inverse_[1] * v[1] + metric_inverse_[2] * v[2],
+            metric_inverse_[3] * v[0] + metric_inverse_[4] * v[1] + metric_inverse_[5] * v[2],
+            metric_inverse_[6] * v[0] + metric_inverse_[7] * v[1] + metric_inverse_[8] * v[2]};
   }
   double metric_dot(const std::array<double, 3>& a, const std::array<double, 3>& b) const noexcept {
     const auto x = metric_transform(a), y = metric_transform(b);
-    return x[0]*y[0] + x[1]*y[1] + x[2]*y[2];
+    return x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
   }
-  bool bind_source_identity(std::string_view source_id,
-                            std::string_view source_revision,
-                            std::string_view source_map_id,
-                            std::string_view frame_id,
+  bool bind_source_identity(std::string_view source_id, std::string_view source_revision,
+                            std::string_view source_map_id, std::string_view frame_id,
                             bool identity_bound);
   bool identity_bound() const noexcept { return identity_bound_; }
   const std::string& source_revision() const noexcept { return source_revision_; }
@@ -616,8 +606,7 @@ class TetMesh {
   // Passing the full source ID bank binds a single whole-volume
   // retriangulation to the immutable original coordinates. Only that edit
   // may retain interpolation ancestry of a vertex it retires.
-  TetEditStatus apply_edit_batch(const TetEditBatch& batch,
-                                 std::vector<TetEditResult>& results,
+  TetEditStatus apply_edit_batch(const TetEditBatch& batch, std::vector<TetEditResult>& results,
                                  std::span<const std::uint64_t> original_vertex_ids = {});
   // Exact refusal probe of a single-operation flip, ring reconnection or collapse batch
   // against this unbound, nonperiodic state: true with `status` when
@@ -645,19 +634,16 @@ class TetMesh {
   }
   // The retained size field by live vertex ID (vertices with a target only).
   std::unordered_map<std::uint64_t, double> vertex_sizes() const;
-  const std::vector<TetUnmetRecord>& unmet_records() const noexcept {
-    return unmet_records_;
-  }
+  const std::vector<TetUnmetRecord>& unmet_records() const noexcept { return unmet_records_; }
   void set_unmet_records(std::vector<TetUnmetRecord>& records) noexcept {
     unmet_records_.swap(records);
   }
   // Periodic quotient identity is independent of the lifted adjacency. The
   // supplied records are validated and copied atomically with the mesh state.
-  TetEditStatus set_periodic_state(
-      std::span<const TetPeriodicOrbit> orbits,
-      std::span<const TetPeriodicQuotientCell> cells,
-      std::span<const TetPeriodicEntityOrbitMap> entity_maps = {},
-      bool advance_generation = true);
+  TetEditStatus set_periodic_state(std::span<const TetPeriodicOrbit> orbits,
+                                   std::span<const TetPeriodicQuotientCell> cells,
+                                   std::span<const TetPeriodicEntityOrbitMap> entity_maps = {},
+                                   bool advance_generation = true);
   bool bind_periodic_identity(const TetPeriodicIdentity& identity);
   const TetPeriodicIdentity& periodic_identity() const noexcept { return periodic_identity_; }
 
@@ -695,8 +681,8 @@ class TetMesh {
   double protection_radius(std::int32_t slot) const noexcept;
   bool protected_vertex(std::int32_t slot) const noexcept;
   const Tetrahedron& tet(std::int32_t slot) const noexcept {
-    static const Tetrahedron dead{{kDeadVertex, kDeadVertex, kDeadVertex, kDeadVertex},
-                                  {-1, -1, -1, -1}, 0, 0};
+    static const Tetrahedron dead{
+        {kDeadVertex, kDeadVertex, kDeadVertex, kDeadVertex}, {-1, -1, -1, -1}, 0, 0};
     return complex_.live(slot) ? complex_.tets[static_cast<std::size_t>(slot)] : dead;
   }
   bool positive(const std::int32_t* vertices) const;
@@ -738,8 +724,7 @@ class TetMesh {
   const std::optional<TetPlaneRefusal>& plane_refusal() const noexcept { return plane_refusal_; }
 
   // Algorithmic entry points share the same validation and transaction path.
-  TetEditStatus split_edge(std::uint64_t first, std::uint64_t second,
-                           const TetEditVertex& inserted,
+  TetEditStatus split_edge(std::uint64_t first, std::uint64_t second, const TetEditVertex& inserted,
                            std::span<const std::uint64_t> removed_cells,
                            std::span<const TetEditCell> replacement_cells,
                            std::span<const TetEditFacet> replacement_facets,
@@ -772,21 +757,19 @@ class TetMesh {
   friend std::int32_t flip_to_constrained_delaunay(
       TetMesh&, detail::LocalIncidence&, std::span<const std::uint64_t>,
       const std::function<bool(std::uint64_t, std::uint64_t)>&, std::vector<std::uint64_t>&);
-  friend std::int32_t refine_mesh(TetMesh&, double, std::span<const double>,
-                                  std::int64_t&, std::int64_t&, std::uint32_t);
-  friend std::int32_t improve_mesh(TetMesh&, const TetQualityRequest&,
-                                   std::span<const double>, std::int64_t&,
-                                   std::int64_t&, std::int64_t&, std::int64_t&);
-  friend std::int32_t repair_boundary_quality(
-      TetMesh&, const TetQualityRequest&, std::span<const double>,
-      std::span<const std::uint64_t>, std::int64_t&, std::int64_t&,
-      std::int64_t&, std::int64_t&, bool&);
+  friend std::int32_t refine_mesh(TetMesh&, double, std::span<const double>, std::int64_t&,
+                                  std::int64_t&, std::uint32_t);
+  friend std::int32_t improve_mesh(TetMesh&, const TetQualityRequest&, std::span<const double>,
+                                   std::int64_t&, std::int64_t&, std::int64_t&, std::int64_t&);
+  friend std::int32_t repair_boundary_quality(TetMesh&, const TetQualityRequest&,
+                                              std::span<const double>,
+                                              std::span<const std::uint64_t>, std::int64_t&,
+                                              std::int64_t&, std::int64_t&, std::int64_t&, bool&);
   friend class detail::LocalIncidence;
   friend struct test::TetMeshInteriorInsertion;
   // Internal quality passes do not consume ancestry; public snapshot always
   // retains the complete ordered lineage.
-  TetEditStatus snapshot_internal(TetMeshSnapshot& output,
-                                  bool include_cell_ancestry) const;
+  TetEditStatus snapshot_internal(TetMeshSnapshot& output, bool include_cell_ancestry) const;
 
   // Proposed carrier/witness records for read-only relocation validation.
   struct RelocationOverlay {
@@ -801,18 +784,15 @@ class TetMesh {
   };
   // Called only after LocalIncidence verifies its maintained complete star;
   // public relocate still validates caller-provided cell IDs against topology.
-  TetEditStatus relocate_with_complete_star(
-      std::span<const TetEditVertex> moved_vertices,
-      std::span<const std::int32_t> star_slots);
-  TetEditStatus relocate_impl(
-      std::span<const TetEditVertex> moved_vertices,
-      std::span<const std::uint64_t> affected_cells,
-      std::span<const std::int32_t> complete_star,
-      bool star_verified);
+  TetEditStatus relocate_with_complete_star(std::span<const TetEditVertex> moved_vertices,
+                                            std::span<const std::int32_t> star_slots);
+  TetEditStatus relocate_impl(std::span<const TetEditVertex> moved_vertices,
+                              std::span<const std::uint64_t> affected_cells,
+                              std::span<const std::int32_t> complete_star, bool star_verified);
   // Called only by LocalIncidence for an interior quality reconnection or
   // collapse; validation and commit touch only the cavity and its boundary.
   TetEditStatus replace_local_cavity(const TetEdit& operation,
-                                    const TetSegmentIndex* segment_index);
+                                     const TetSegmentIndex* segment_index);
   // A hull ghost cell a local boundary edit creates: {kGhostVertex, a, b, c}
   // over the new hull face (a, b, c) (the oriented face of the finite cell
   // below it), labeled with that face's source.
@@ -865,18 +845,16 @@ class TetMesh {
   // apply_edit_batch's checks of the vertex `inserted` splitting the edge
   // (a, b), which is no constrained segment, of the removed cells `cells`:
   // kApplied, or the refusal.
-  TetEditStatus unconstrained_split_point_status(std::int32_t a, std::int32_t b,
-                                                 const std::array<std::uint64_t, 2>& edge,
-                                                 const TetEditVertex& inserted,
-                                                 std::span<const std::int32_t> cells,
-                                                 const TetSegmentIndex* segment_index = nullptr) const;
+  TetEditStatus unconstrained_split_point_status(
+      std::int32_t a, std::int32_t b, const std::array<std::uint64_t, 2>& edge,
+      const TetEditVertex& inserted, std::span<const std::int32_t> cells,
+      const TetSegmentIndex* segment_index = nullptr) const;
   // Called by refinement and improvement: cones a star-shaped cavity to one
   // new interior vertex; created cell IDs are returned in cone order. The
   // cone buries exactly the cavity vertices `removed_vertices` (sorted
   // slots, each an unprotected interior vertex without a source witness),
   // which are removed; every other cavity vertex stays on its boundary.
-  TetEditStatus insert_local_cone(const TetEditVertex& vertex,
-                                  std::span<const std::int32_t> cavity,
+  TetEditStatus insert_local_cone(const TetEditVertex& vertex, std::span<const std::int32_t> cavity,
                                   std::span<const std::int32_t> removed_vertices,
                                   std::vector<std::uint64_t>& created_cells,
                                   const TetSegmentIndex* segment_index);
@@ -914,8 +892,8 @@ class TetMesh {
                                             const TetSegmentIndex* segment_index);
   // Called by refinement and improvement: the star-shaped cavity of `point`
   // reached by walking from cell slot `start`.
-  TetCavityStatus insertion_cavity(std::int32_t start, const double* point,
-                                   bool keep_walk, TetInsertionCavity& cavity,
+  TetCavityStatus insertion_cavity(std::int32_t start, const double* point, bool keep_walk,
+                                   TetInsertionCavity& cavity,
                                    const TetSegmentIndex* segment_index = nullptr) const;
   // Replaces the retained size field by `sizes` (one value per live vertex,
   // in slot order, the snapshot order; 0 leaves a vertex unconstrained)
@@ -939,16 +917,13 @@ class TetMesh {
                                     TetEditResult& result, bool original_retessellation);
   void copy_state_to(TetMesh& destination) const;
   void swap_state(TetMesh& other) noexcept;
-  int32_t build_state(std::span<const double> points,
-                      std::span<const std::int32_t> tetrahedra,
-                      std::span<const std::int32_t> regions,
-                      std::span<const std::int32_t> faces,
+  int32_t build_state(std::span<const double> points, std::span<const std::int32_t> tetrahedra,
+                      std::span<const std::int32_t> regions, std::span<const std::int32_t> faces,
                       std::span<const std::int32_t> face_sources,
                       std::span<const std::int8_t> face_orientations,
                       std::span<const std::int32_t> segments,
                       std::span<const std::int32_t> segment_sources,
-                      std::span<const double> protection_radii,
-                      const SourceComplexView* source,
+                      std::span<const double> protection_radii, const SourceComplexView* source,
                       std::span<const std::int8_t> protected_vertices,
                       const RecoveredTopology* recovered);
   // Whether every constrained face and segment is covered by its source
@@ -973,8 +948,8 @@ class TetMesh {
   struct PreparedFacetGroup;
   // Subfacet validity on a declared group (see source_face_valid).
   bool declared_face_valid(const DeclaredGroup& group, const double* const* carriers,
-                           const SourceWitness* const* witness_records,
-                           std::int8_t orientation, const PreparedFacetGroup* prepared) const;
+                           const SourceWitness* const* witness_records, std::int8_t orientation,
+                           const PreparedFacetGroup* prepared) const;
   struct PreparedFacetGroup {
     PreparedFacetGroup() = default;
     PreparedFacetGroup(const TetMesh& mesh, const DeclaredGroup& declared);
@@ -995,24 +970,23 @@ class TetMesh {
   };
   void prepare_declared_group(const DeclaredGroup& declared, PreparedFacetGroup& group) const;
   bool source_carrier_valid(const TetEditVertex& vertex) const;
-  bool source_face_valid(const TetEditFacet& facet,
-                         const RelocationOverlay* overlay = nullptr,
+  bool source_face_valid(const TetEditFacet& facet, const RelocationOverlay* overlay = nullptr,
                          const PreparedFacetGroup* group = nullptr) const;
   TetEditStatus source_face_refusal_status() const noexcept {
     return implicit_source_ && implicit_source_->last_inconclusive
-               ? TetEditStatus::kUncertainPredicate : TetEditStatus::kInvalidGeometry;
+               ? TetEditStatus::kUncertainPredicate
+               : TetEditStatus::kInvalidGeometry;
   }
-  bool implicit_facets_embedded(
-      std::span<const TetSnapshotFacet> facets, std::span<const std::int32_t> groups,
-      const std::unordered_set<std::uint64_t>* changed_facets = nullptr,
-      const std::unordered_set<std::uint64_t>* changed_vertices = nullptr,
-      const RelocationOverlay* overlay = nullptr) const;
+  bool implicit_facets_embedded(std::span<const TetSnapshotFacet> facets,
+                                std::span<const std::int32_t> groups,
+                                const std::unordered_set<std::uint64_t>* changed_facets = nullptr,
+                                const std::unordered_set<std::uint64_t>* changed_vertices = nullptr,
+                                const RelocationOverlay* overlay = nullptr) const;
   bool source_segment_valid(const TetEditSegment& segment,
                             const RelocationOverlay* overlay = nullptr,
                             const std::vector<std::size_t>* group_rows = nullptr) const;
   template <bool WithRelocation>
-  bool positive_impl(const std::int32_t* vertices,
-                     const RelocationOverlay* overlay) const;
+  bool positive_impl(const std::int32_t* vertices, const RelocationOverlay* overlay) const;
   bool positive_with_relocation(const std::int32_t* vertices,
                                 const RelocationOverlay& overlay) const;
   // positive() on explicit carriers and witnesses (exact source positions).
@@ -1021,16 +995,15 @@ class TetMesh {
   // positive() of `vertices` with corner `apex` replaced by the unstaged
   // vertex `point`.
   bool cone_positive(const std::int32_t* vertices, int apex, const TetEditVertex& point) const;
-  bool validate_regions_and_constraints(
-      const TetEdit& operation, std::span<const std::int32_t> removed_slots,
-      std::span<const TetSnapshotFacet> candidate_facets) const;
+  bool validate_regions_and_constraints(const TetEdit& operation,
+                                        std::span<const std::int32_t> removed_slots,
+                                        std::span<const TetSnapshotFacet> candidate_facets) const;
   bool validate_periodic_closure(const TetEdit& operation) const;
   // Lifted vertex ID -> (orbit row, member row) in periodic_orbits_.
   using PeriodicMemberIndex =
       std::unordered_map<std::uint64_t, std::pair<std::size_t, std::size_t>>;
   PeriodicMemberIndex periodic_member_index() const;
-  bool periodic_seam_facet(const TetSnapshotFacet& facet,
-                           const PeriodicMemberIndex& members) const;
+  bool periodic_seam_facet(const TetSnapshotFacet& facet, const PeriodicMemberIndex& members) const;
   bool audit_state() const;
   // Fills `cache` for this generation (see TetReplacementProbeCache).
   bool certify_replacement_probe(TetReplacementProbeCache& cache) const;

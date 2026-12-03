@@ -20,10 +20,9 @@ TetMesh& tet_mesh_state(phx_mc_tet_mesh& mesh) noexcept;
 // current generation and source identity; PHX_MC_INVALID_ARGUMENT for
 // malformed identity fields and PHX_MC_STALE_GENERATION for any mismatch.
 int32_t tet_mesh_current(const phx_mc_tet_mesh& mesh, uint64_t expected_generation,
-                         int32_t identity_bound, const char* source_id,
-                         int64_t source_id_length, const char* source_revision,
-                         int64_t source_revision_length, const char* source_map_id,
-                         int64_t source_map_id_length, const char* frame_id,
-                         int64_t frame_id_length) noexcept;
+                         int32_t identity_bound, const char* source_id, int64_t source_id_length,
+                         const char* source_revision, int64_t source_revision_length,
+                         const char* source_map_id, int64_t source_map_id_length,
+                         const char* frame_id, int64_t frame_id_length) noexcept;
 
 }  // namespace phx::mc

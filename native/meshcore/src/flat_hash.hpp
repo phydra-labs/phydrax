@@ -130,7 +130,8 @@ class FlatHashMap {
 
     Iter() noexcept = default;
     template <bool OtherConst, std::enable_if_t<Const && !OtherConst, int> = 0>
-    Iter(const Iter<OtherConst>& other) noexcept
+    // Intentional implicit conversion from mutable iterator to const_iterator.
+    Iter(const Iter<OtherConst>& other) noexcept  // NOLINT(misc-explicit-constructor)
         : slots_(other.slots_), index_(other.index_), cap_(other.cap_) {}
 
     reference operator*() const noexcept { return *slots_[index_].ptr(); }
@@ -157,7 +158,8 @@ class FlatHashMap {
       advance();
     }
     void advance() noexcept {
-      while (index_ < cap_ && !slots_[index_].occupied) ++index_;
+      while (index_ < cap_ && !slots_[index_].occupied)
+        ++index_;
     }
 
     SlotPtr slots_ = nullptr;
@@ -176,8 +178,7 @@ class FlatHashMap {
     if (expected > 0) reserve(expected);
   }
 
-  FlatHashMap(const FlatHashMap& other)
-      : hash_(other.hash_), equal_(other.equal_) {
+  FlatHashMap(const FlatHashMap& other) : hash_(other.hash_), equal_(other.equal_) {
     if (!other.empty()) {
       allocate(other.slots_.size());
       for (std::size_t i = 0; i < other.slots_.size(); ++i) {
@@ -235,7 +236,8 @@ class FlatHashMap {
   void reserve(std::size_t expected) {
     if (expected == 0) return;
     std::size_t cap = slots_.empty() ? 16 : slots_.size();
-    while (cap < 2 * expected) cap *= 2;
+    while (cap < 2 * expected)
+      cap *= 2;
     if (cap > slots_.size()) rehash(cap);
   }
 
@@ -341,7 +343,8 @@ class FlatHashMap {
     for (Slot& old : old_slots) {
       if (!old.occupied) continue;
       std::size_t index = hash_(old.ptr()->first) & mask;
-      while (slots_[index].occupied) index = (index + 1) & mask;
+      while (slots_[index].occupied)
+        index = (index + 1) & mask;
       std::construct_at(slots_[index].ptr(), std::move(*old.ptr()));
       slots_[index].occupied = true;
       ++size_;
@@ -442,7 +445,8 @@ class FlatHashSet {
       advance();
     }
     void advance() noexcept {
-      while (index_ < cap_ && !slots_[index_].occupied) ++index_;
+      while (index_ < cap_ && !slots_[index_].occupied)
+        ++index_;
     }
 
     const Slot* slots_ = nullptr;
@@ -517,7 +521,8 @@ class FlatHashSet {
   void reserve(std::size_t expected) {
     if (expected == 0) return;
     std::size_t cap = slots_.empty() ? 16 : slots_.size();
-    while (cap < 2 * expected) cap *= 2;
+    while (cap < 2 * expected)
+      cap *= 2;
     if (cap > slots_.size()) rehash(cap);
   }
 
@@ -610,7 +615,8 @@ class FlatHashSet {
     for (Slot& old : old_slots) {
       if (!old.occupied) continue;
       std::size_t index = hash_(*old.ptr()) & mask;
-      while (slots_[index].occupied) index = (index + 1) & mask;
+      while (slots_[index].occupied)
+        index = (index + 1) & mask;
       std::construct_at(slots_[index].ptr(), std::move(*old.ptr()));
       slots_[index].occupied = true;
       ++size_;

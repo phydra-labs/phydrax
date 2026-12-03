@@ -27,14 +27,16 @@ int32_t validate(const phx_mc_hex_dominant_request* in) {
       in->layer_count < 0 || (in->layer_count > 0 && in->layer_thicknesses == nullptr) ||
       (in->prove != 0 && in->prove != 1) ||
       !(in->feature_angle_degrees > 0.0 && in->feature_angle_degrees < 180.0) ||
-      !(in->layer_minimum_thickness_fraction > 0.0 && in->layer_minimum_thickness_fraction <= 1.0) ||
+      !(in->layer_minimum_thickness_fraction > 0.0 &&
+        in->layer_minimum_thickness_fraction <= 1.0) ||
       !(in->boundary_size > 0.0) || !(in->core_size >= in->boundary_size) ||
       !std::isfinite(in->core_size)) {
     return PHX_MC_INVALID_ARGUMENT;
   }
   // core_size = boundary_size * 2^k exactly.
   int levels = 0;
-  while (std::ldexp(in->boundary_size, levels) < in->core_size && levels < 30) ++levels;
+  while (std::ldexp(in->boundary_size, levels) < in->core_size && levels < 30)
+    ++levels;
   if (std::ldexp(in->boundary_size, levels) != in->core_size) return PHX_MC_INVALID_ARGUMENT;
   if (in->vertex_count > std::numeric_limits<int32_t>::max() ||
       in->triangle_count > std::numeric_limits<int32_t>::max() / 3 ||
@@ -65,8 +67,7 @@ int32_t validate(const phx_mc_hex_dominant_request* in) {
 
 extern "C" {
 
-int32_t phx_mc_hex_dominant_build(const phx_mc_hex_dominant_request* request,
-                                  int32_t parallelism) {
+int32_t phx_mc_hex_dominant_build(const phx_mc_hex_dominant_request* request, int32_t parallelism) {
   return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
@@ -75,12 +76,19 @@ int32_t phx_mc_hex_dominant_build(const phx_mc_hex_dominant_request* request,
     const int32_t status = validate(request);
     if (status != PHX_MC_OK) return status;
     auto result = std::make_unique<phx_mc_hex_dominant_mesh>();
-    const phx::mc::hex_dominant::Input input{
-        request->vertex_count,   request->vertices,         request->triangle_count,
-        request->triangles,      request->triangle_facets,  request->core_size,
-        request->boundary_size,  request->feature_angle_degrees, request->layer_count,
-        request->layer_thicknesses, request->layer_minimum_thickness_fraction, request->prove,
-        static_cast<uint32_t>(parallelism)};
+    const phx::mc::hex_dominant::Input input{request->vertex_count,
+                                             request->vertices,
+                                             request->triangle_count,
+                                             request->triangles,
+                                             request->triangle_facets,
+                                             request->core_size,
+                                             request->boundary_size,
+                                             request->feature_angle_degrees,
+                                             request->layer_count,
+                                             request->layer_thicknesses,
+                                             request->layer_minimum_thickness_fraction,
+                                             request->prove,
+                                             static_cast<uint32_t>(parallelism)};
     const int32_t built = phx::mc::hex_dominant::build(input, result->mesh);
     if (built == PHX_MC_OK || built == PHX_MC_UNRESOLVED) *request->result = result.release();
     return built;
@@ -119,7 +127,8 @@ int32_t phx_mc_hex_dominant_export(const phx_mc_hex_dominant_mesh* result,
   std::copy(mesh.face_facets.begin(), mesh.face_facets.end(), arrays->face_facets);
   std::copy(mesh.cell_kinds.begin(), mesh.cell_kinds.end(), arrays->cell_kinds);
   std::copy(mesh.cell_roles.begin(), mesh.cell_roles.end(), arrays->cell_roles);
-  std::copy(mesh.cell_vertex_offsets.begin(), mesh.cell_vertex_offsets.end(), arrays->cell_vertex_offsets);
+  std::copy(mesh.cell_vertex_offsets.begin(), mesh.cell_vertex_offsets.end(),
+            arrays->cell_vertex_offsets);
   std::copy(mesh.cell_vertices.begin(), mesh.cell_vertices.end(), arrays->cell_vertices);
   std::copy(mesh.vertex_triangles.begin(), mesh.vertex_triangles.end(), arrays->vertex_triangles);
   std::copy(mesh.vertex_kinds.begin(), mesh.vertex_kinds.end(), arrays->vertex_kinds);
@@ -127,8 +136,7 @@ int32_t phx_mc_hex_dominant_export(const phx_mc_hex_dominant_mesh* result,
   return PHX_MC_OK;
 }
 
-int32_t phx_mc_hex_dominant_certify(const phx_mc_hex_dominant_mesh* result,
-                                    int64_t* failed_cells) {
+int32_t phx_mc_hex_dominant_certify(const phx_mc_hex_dominant_mesh* result, int64_t* failed_cells) {
   if (result == nullptr || failed_cells == nullptr) return PHX_MC_INVALID_ARGUMENT;
   return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope mode;

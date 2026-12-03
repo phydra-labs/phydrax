@@ -55,9 +55,8 @@ bool finite3(const double* values) noexcept {
 }
 
 // Three slots per simplex; a negative slot ends its vertices.
-int32_t read_simplices(int64_t simplex_count, const int64_t* simplex_rows,
-                       const int8_t* declared, int64_t point_count, int least,
-                       std::vector<CarrierSimplex>& simplices) {
+int32_t read_simplices(int64_t simplex_count, const int64_t* simplex_rows, const int8_t* declared,
+                       int64_t point_count, int least, std::vector<CarrierSimplex>& simplices) {
   simplices.reserve(static_cast<std::size_t>(simplex_count));
   for (int64_t index = 0; index < simplex_count; ++index) {
     CarrierSimplex simplex;
@@ -83,7 +82,8 @@ void write_carrier(const Carrier& carrier, std::size_t index, int64_t* rows, int
     weights[4 * index + slot] = used ? carrier.weights[slot] : 0;
   }
   bits[index] = carrier.bits;
-  for (std::size_t axis = 0; axis < 3; ++axis) points[3 * index + axis] = carrier.point[axis];
+  for (std::size_t axis = 0; axis < 3; ++axis)
+    points[3 * index + axis] = carrier.point[axis];
 }
 
 // Addressability and index ranges of a star with at least `least` points.
@@ -123,8 +123,8 @@ int32_t phx_mc_metric_source_create(int64_t point_count, const double* points,
   *source = nullptr;
   if (!addressable(point_count, 9, sizeof(double)) ||
       !addressable(cell_count, 4, sizeof(int64_t)) || word_offsets == nullptr ||
-      (point_count > 0 && (points == nullptr || signs == nullptr || metrics == nullptr ||
-                           logarithms == nullptr)) ||
+      (point_count > 0 &&
+       (points == nullptr || signs == nullptr || metrics == nullptr || logarithms == nullptr)) ||
       (cell_count > 0 && cells == nullptr)) {
     return PHX_MC_INVALID_ARGUMENT;
   }
@@ -141,9 +141,8 @@ int32_t phx_mc_metric_source_create(int64_t point_count, const double* points,
   return phx::mc::guarded([&]() -> int32_t {
     const auto integer = [&](int64_t index, int sign) {
       const int64_t begin = word_offsets[index];
-      return phx::mc::Dyadic::integer(words + begin,
-                                      static_cast<std::size_t>(word_offsets[index + 1] - begin),
-                                      sign);
+      return phx::mc::Dyadic::integer(
+          words + begin, static_cast<std::size_t>(word_offsets[index + 1] - begin), sign);
     };
     std::vector<phx::mc::Dyadic> numerators;
     numerators.reserve(static_cast<std::size_t>(3 * point_count));
@@ -156,9 +155,9 @@ int32_t phx_mc_metric_source_create(int64_t point_count, const double* points,
       if (cells[index] < 0 || cells[index] >= point_count) return PHX_MC_INVALID_INPUT;
     }
     *source = new phx_mc_metric_source{
-        phx::mc::metric::CarrierSource(
-            std::vector<double>(points, points + 3 * point_count), std::move(numerators),
-            std::move(denominator), std::vector<std::int64_t>(cells, cells + 4 * cell_count)),
+        phx::mc::metric::CarrierSource(std::vector<double>(points, points + 3 * point_count),
+                                       std::move(numerators), std::move(denominator),
+                                       std::vector<std::int64_t>(cells, cells + 4 * cell_count)),
         std::vector<double>(metrics, metrics + 9 * point_count),
         std::vector<double>(logarithms, logarithms + 9 * point_count)};
     return PHX_MC_OK;
@@ -168,11 +167,11 @@ int32_t phx_mc_metric_source_create(int64_t point_count, const double* points,
 void phx_mc_metric_source_free(phx_mc_metric_source* source) { delete source; }
 
 int32_t phx_mc_metric_source_carriers(const phx_mc_metric_source* source, const double* target,
-                                      const double* current, int64_t cell,
-                                      int64_t simplex_count, const int64_t* simplex_rows,
-                                      const int8_t* declared, int32_t order, int64_t limit,
-                                      int64_t* rows, int64_t* weights, int32_t* bits,
-                                      double* points, int8_t* exact, int64_t* count) {
+                                      const double* current, int64_t cell, int64_t simplex_count,
+                                      const int64_t* simplex_rows, const int8_t* declared,
+                                      int32_t order, int64_t limit, int64_t* rows, int64_t* weights,
+                                      int32_t* bits, double* points, int8_t* exact,
+                                      int64_t* count) {
   if (source == nullptr || target == nullptr || current == nullptr || count == nullptr ||
       !addressable(simplex_count, 3, sizeof(int64_t)) || !addressable(limit, 4, sizeof(int64_t)) ||
       (simplex_count > 0 && (simplex_rows == nullptr || declared == nullptr || cell >= 0)) ||
@@ -190,9 +189,9 @@ int32_t phx_mc_metric_source_carriers(const phx_mc_metric_source* source, const 
     if (status != PHX_MC_OK) return status;
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-    const std::vector<Carrier> found = source->source.carriers(
-        target, current, {simplices}, cell < 0 ? -1 : cell,
-        static_cast<phx::mc::metric::CarrierOrder>(order), limit);
+    const std::vector<Carrier> found =
+        source->source.carriers(target, current, {simplices}, cell < 0 ? -1 : cell,
+                                static_cast<phx::mc::metric::CarrierOrder>(order), limit);
     for (std::size_t index = 0; index < found.size(); ++index) {
       write_carrier(found[index], index, rows, weights, bits, points);
       exact[index] = found[index].exact ? 1 : 0;
@@ -202,14 +201,11 @@ int32_t phx_mc_metric_source_carriers(const phx_mc_metric_source* source, const 
   });
 }
 
-int32_t phx_mc_metric_collapse_positions(int64_t point_count, const double* points,
-                                         const double* metrics, int64_t spoke_count,
-                                         const int64_t* spokes, int64_t before_count,
-                                         const double* before_lengths, int64_t cell_count,
-                                         const int64_t* cells, double determinant_floor,
-                                         int64_t position_count, const double* positions,
-                                         const double* position_metrics, int32_t* verdicts,
-                                         double* qualities, double* lengths) {
+int32_t phx_mc_metric_collapse_positions(
+    int64_t point_count, const double* points, const double* metrics, int64_t spoke_count,
+    const int64_t* spokes, int64_t before_count, const double* before_lengths, int64_t cell_count,
+    const int64_t* cells, double determinant_floor, int64_t position_count, const double* positions,
+    const double* position_metrics, int32_t* verdicts, double* qualities, double* lengths) {
   CollapseStar star;
   star.point_count = point_count;
   star.points = points;
@@ -225,9 +221,9 @@ int32_t phx_mc_metric_collapse_positions(int64_t point_count, const double* poin
   if (status != PHX_MC_OK) return status;
   if (!addressable(position_count, 9, sizeof(double)) ||
       (spoke_count > 0 && !addressable(position_count, spoke_count, sizeof(double))) ||
-      (position_count > 0 && (positions == nullptr || position_metrics == nullptr ||
-                              verdicts == nullptr || qualities == nullptr ||
-                              (spoke_count > 0 && lengths == nullptr)))) {
+      (position_count > 0 &&
+       (positions == nullptr || position_metrics == nullptr || verdicts == nullptr ||
+        qualities == nullptr || (spoke_count > 0 && lengths == nullptr)))) {
     return PHX_MC_INVALID_ARGUMENT;
   }
   return phx::mc::guarded([&]() -> int32_t {
@@ -236,7 +232,8 @@ int32_t phx_mc_metric_collapse_positions(int64_t point_count, const double* poin
     phx::mc::metric::CollapseObjective objective(star);
     std::vector<double> measured(static_cast<std::size_t>(spoke_count));
     for (int64_t position = 0; position < position_count; ++position) {
-      for (double& value : measured) value = 0.0;
+      for (double& value : measured)
+        value = 0.0;
       double quality = 0.0;
       verdicts[position] = static_cast<int32_t>(objective.evaluate(
           positions + 3 * position, position_metrics + 9 * position, measured.data(), quality));
@@ -255,8 +252,8 @@ int32_t phx_mc_metric_source_survivor_moves(
     const double* before_lengths, int64_t cell_count, const int64_t* cells,
     double determinant_floor, int64_t simplex_count, const int64_t* simplex_rows,
     const int8_t* declared, int32_t every_resolution, int64_t capacity, int32_t* goals,
-    int64_t* rows, int64_t* weights, int32_t* bits, double* carrier_points,
-    double* carrier_metrics, double* qualities, double* lengths, int64_t* count, int32_t* end) {
+    int64_t* rows, int64_t* weights, int32_t* bits, double* carrier_points, double* carrier_metrics,
+    double* qualities, double* lengths, int64_t* count, int32_t* end) {
   CollapseStar star;
   star.point_count = point_count;
   star.points = points;
@@ -302,7 +299,8 @@ int32_t phx_mc_metric_source_survivor_moves(
       }
       qualities[index] = move.quality;
     }
-    for (std::size_t index = 0; index < measured.size(); ++index) lengths[index] = measured[index];
+    for (std::size_t index = 0; index < measured.size(); ++index)
+      lengths[index] = measured[index];
     *count = static_cast<int64_t>(moves.size());
     *end = static_cast<int32_t>(ended);
     return PHX_MC_OK;
@@ -321,10 +319,9 @@ int32_t phx_mc_metric_relocation_create(
   if (source == nullptr || point_count < 2 || !addressable(point_count, 9, sizeof(double)) ||
       cell_count < 1 || !addressable(cell_count, 4, sizeof(int64_t)) ||
       !addressable(pull_count, 3, sizeof(double)) ||
-      !addressable(simplex_count, 3, sizeof(int64_t)) || points == nullptr ||
-      metrics == nullptr || measured == nullptr || before_lengths == nullptr ||
-      cells == nullptr || (pull_count > 0 && pulls == nullptr) ||
-      (origin == nullptr) != (projector == nullptr) ||
+      !addressable(simplex_count, 3, sizeof(int64_t)) || points == nullptr || metrics == nullptr ||
+      measured == nullptr || before_lengths == nullptr || cells == nullptr ||
+      (pull_count > 0 && pulls == nullptr) || (origin == nullptr) != (projector == nullptr) ||
       (simplex_count > 0 && (simplex_rows == nullptr || declared == nullptr)) || flags < 0 ||
       flags > 15) {
     return PHX_MC_INVALID_ARGUMENT;
@@ -369,9 +366,10 @@ int32_t phx_mc_metric_relocation_create(
     }
     // The vector move preserves its row addresses for the borrowed search.
     const phx::mc::metric::CarrierChartView chart{simplices};
-    *search = new phx_mc_metric_relocation{std::move(simplices), phx::mc::metric::RelocationSearch(
-        source->source, source->metrics.data(), source->logarithms.data(), star, pull_count,
-        pulls, origin, projector, chart, selected)};
+    *search = new phx_mc_metric_relocation{
+        std::move(simplices), phx::mc::metric::RelocationSearch(
+                                  source->source, source->metrics.data(), source->logarithms.data(),
+                                  star, pull_count, pulls, origin, projector, chart, selected)};
     return PHX_MC_OK;
   });
 }
@@ -386,9 +384,9 @@ int32_t phx_mc_metric_relocation_next(phx_mc_metric_relocation* search, int64_t 
   if (search == nullptr || count == nullptr || end == nullptr) return PHX_MC_INVALID_ARGUMENT;
   const int64_t spokes = search->search.spoke_count();
   if (capacity < kRelocationGroup || !addressable(capacity, 9, sizeof(double)) ||
-      !addressable(capacity, spokes, sizeof(double)) || rows == nullptr ||
-      weights == nullptr || bits == nullptr || carrier_points == nullptr ||
-      carrier_metrics == nullptr || qualities == nullptr || lengths == nullptr) {
+      !addressable(capacity, spokes, sizeof(double)) || rows == nullptr || weights == nullptr ||
+      bits == nullptr || carrier_points == nullptr || carrier_metrics == nullptr ||
+      qualities == nullptr || lengths == nullptr) {
     return PHX_MC_INVALID_ARGUMENT;
   }
   return phx::mc::guarded([&]() -> int32_t {
@@ -406,7 +404,8 @@ int32_t phx_mc_metric_relocation_next(phx_mc_metric_relocation* search, int64_t 
       }
       qualities[index] = candidate.quality;
     }
-    for (std::size_t index = 0; index < measured.size(); ++index) lengths[index] = measured[index];
+    for (std::size_t index = 0; index < measured.size(); ++index)
+      lengths[index] = measured[index];
     *count = static_cast<int64_t>(group.size());
     *end = static_cast<int32_t>(ended);
     return PHX_MC_OK;

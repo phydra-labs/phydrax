@@ -41,16 +41,20 @@ class BoundedLbfgsHistory {
     for (std::size_t k = 0; k < count_; ++k) {
       const auto& pair = newest(k);
       alpha[k] = pair.inverse_curvature * dot(pair.step, result);
-      for (std::size_t i = 0; i < result.size(); ++i) result[i] -= alpha[k] * pair.change[i];
+      for (std::size_t i = 0; i < result.size(); ++i)
+        result[i] -= alpha[k] * pair.change[i];
     }
     const double scale = count_ == 0 ? initial_inverse_scale : newest(0).inverse_scale;
-    for (double& component : result) component *= scale;
+    for (double& component : result)
+      component *= scale;
     for (std::size_t k = count_; k > 0; --k) {
       const auto& pair = newest(k - 1);
       const double weight = alpha[k - 1] - pair.inverse_curvature * dot(pair.change, result);
-      for (std::size_t i = 0; i < result.size(); ++i) result[i] += weight * pair.step[i];
+      for (std::size_t i = 0; i < result.size(); ++i)
+        result[i] += weight * pair.step[i];
     }
-    for (double& component : result) component = -component;
+    for (double& component : result)
+      component = -component;
   }
 
   void update(std::span<const double> position, std::span<const double> trial,
@@ -105,9 +109,10 @@ inline constexpr double kInvalidValue = std::numeric_limits<double>::quiet_NaN()
 inline constexpr std::size_t kCoreBuffers = 4 + 2 * BoundedLbfgsHistory::kCapacity;
 
 template <bool Projected, class BoundsAt, class Objective, class Stop>
-BoundedLbfgsResult solve(std::span<double> position, BoundsAt bounds_at, double initial_inverse_scale,
-                         std::int32_t maximum_steps, double projected_tolerance,
-                         std::span<double> work, Objective&& objective, Stop&& stop) {
+BoundedLbfgsResult solve(std::span<double> position, BoundsAt bounds_at,
+                         double initial_inverse_scale, std::int32_t maximum_steps,
+                         double projected_tolerance, std::span<double> work, Objective&& objective,
+                         Stop&& stop) {
   using Status = BoundedLbfgsStatus;
   constexpr double kMinimumFraction = Projected ? 0x1p-15 : 0x1p-7;
   const auto finite = [](double x) { return std::isfinite(x); };
@@ -141,8 +146,8 @@ BoundedLbfgsResult solve(std::span<double> position, BoundsAt bounds_at, double 
       bool can_descend = false;
       for (std::size_t i = 0; i < n && !can_descend; ++i) {
         const auto [lo, hi] = bounds_at(i);
-        can_descend = (gradient[i] > 0.0 && position[i] > lo) ||
-                      (gradient[i] < 0.0 && position[i] < hi);
+        can_descend =
+            (gradient[i] > 0.0 && position[i] > lo) || (gradient[i] < 0.0 && position[i] < hi);
       }
       if (!can_descend) return {Status::kConverged, steps, value};
     }
@@ -240,14 +245,15 @@ BoundedLbfgsResult bounded_lbfgs(std::span<double> position, double component_bo
 // trial. A stalled solve restores that scratch to the last accepted position.
 // Reusable work holds (5 + 2 * BoundedLbfgsHistory::kCapacity) doubles per DOF.
 template <class Interval, class Objective, class Stop>
-BoundedLbfgsResult projected_bounded_lbfgs(std::span<double> position, std::span<const Interval> bounds,
+BoundedLbfgsResult projected_bounded_lbfgs(std::span<double> position,
+                                           std::span<const Interval> bounds,
                                            double initial_inverse_scale, std::int32_t maximum_steps,
                                            double projected_tolerance, std::span<double> work,
                                            Objective&& objective, Stop&& stop) {
   using namespace bounded_lbfgs_impl;
   if (bounds.size() != position.size() || position.size() > work.size() / (kCoreBuffers + 1) ||
-      !(initial_inverse_scale > 0.0) || !std::isfinite(initial_inverse_scale) || maximum_steps < 0 ||
-      !(projected_tolerance >= 0.0) || !std::isfinite(projected_tolerance)) {
+      !(initial_inverse_scale > 0.0) || !std::isfinite(initial_inverse_scale) ||
+      maximum_steps < 0 || !(projected_tolerance >= 0.0) || !std::isfinite(projected_tolerance)) {
     return {BoundedLbfgsStatus::kInvalidObjective, 0, kInvalidValue};
   }
   for (std::size_t i = 0; i < bounds.size(); ++i) {
@@ -257,9 +263,10 @@ BoundedLbfgsResult projected_bounded_lbfgs(std::span<double> position, std::span
     }
   }
 
-  return solve<true>(position, [=](std::size_t i) { return bounds[i]; }, initial_inverse_scale,
-                     maximum_steps, projected_tolerance, work, std::forward<Objective>(objective),
-                     [&](double) { return stop(); });
+  return solve<true>(
+      position, [=](std::size_t i) { return bounds[i]; }, initial_inverse_scale, maximum_steps,
+      projected_tolerance, work, std::forward<Objective>(objective),
+      [&](double) { return stop(); });
 }
 
 }  // namespace phx::mc::detail

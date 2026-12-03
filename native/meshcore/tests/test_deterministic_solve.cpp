@@ -72,9 +72,11 @@ System gram_system(int order, const std::int64_t vectors[3][3], double scale) {
   for (int row = 0; row < order; ++row) {
     for (int column = row; column < order; ++column) {
       std::int64_t sum = 0;
-      for (int axis = 0; axis < 3; ++axis) sum += vectors[row][axis] * vectors[column][axis];
+      for (int axis = 0; axis < 3; ++axis)
+        sum += vectors[row][axis] * vectors[column][axis];
       system.matrix[slot[row][column]] = static_cast<double>(sum) * scale;
-      if (row == column) system.rhs[static_cast<std::size_t>(row)] = 0.5 * system.matrix[slot[row][column]];
+      if (row == column)
+        system.rhs[static_cast<std::size_t>(row)] = 0.5 * system.matrix[slot[row][column]];
     }
   }
   return system;
@@ -106,14 +108,16 @@ std::vector<System> pseudo_inputs() {
     const int order = 1 + row % 3;
     std::int64_t vectors[3][3];
     for (auto& vector : vectors) {
-      for (std::int64_t& entry : vector) entry = generator.integer(-8, 8);
+      for (std::int64_t& entry : vector)
+        entry = generator.integer(-8, 8);
     }
     // Every fourth set is dependent: its last vector is a combination of the
     // others (or zero for a single vector).
     if (row % 4 == 3) {
       for (int axis = 0; axis < 3; ++axis) {
         vectors[order - 1][axis] =
-            order == 1 ? 0 : (order == 2 ? 2 * vectors[0][axis] : vectors[0][axis] - vectors[1][axis]);
+            order == 1 ? 0
+                       : (order == 2 ? 2 * vectors[0][axis] : vectors[0][axis] - vectors[1][axis]);
       }
     }
     inputs.push_back(
@@ -141,7 +145,8 @@ std::vector<std::array<double, 6>> cholesky_inputs() {
   IntegerGenerator generator{0x71f1bd5d1a3c9f0bULL};
   for (int row = 0; row < 32; ++row) {
     std::int64_t a[9];
-    for (std::int64_t& entry : a) entry = generator.integer(-4, 4);
+    for (std::int64_t& entry : a)
+      entry = generator.integer(-4, 4);
     const double scale = power_of_two(static_cast<int>(generator.integer(-6, 6)));
     // A^T A plus the identity; every fourth matrix without it (it may be singular).
     const std::int64_t shift = row % 4 == 3 ? 0 : 1;
@@ -150,7 +155,8 @@ std::vector<std::array<double, 6>> cholesky_inputs() {
     for (int i = 0; i < 3; ++i) {
       for (int j = i; j < 3; ++j) {
         std::int64_t sum = i == j ? shift : 0;
-        for (int k = 0; k < 3; ++k) sum += a[3 * k + i] * a[3 * k + j];
+        for (int k = 0; k < 3; ++k)
+          sum += a[3 * k + i] * a[3 * k + j];
         matrix[slot++] = static_cast<double>(sum) * scale;
       }
     }

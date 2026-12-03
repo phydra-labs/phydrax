@@ -17,6 +17,8 @@ inline constexpr int kCenterBounds = 2 * kDimensions;
 
 // Outward bounds for the exact circumcenters of positively oriented tets.
 // center_bounds has shape (tet_count, 2, 3), with lower then upper per axis.
-extern "C" PHX_MC_API int32_t phx_mc_restricted_centers_3d(
-    int64_t point_count, const double* points, int64_t tet_count,
-    const int32_t* tets, double* center_bounds, int32_t* item_status);
+extern "C" PHX_MC_API int32_t phx_mc_restricted_centers_3d(int64_t point_count,
+                                                           const double* points, int64_t tet_count,
+                                                           const int32_t* tets,
+                                                           double* center_bounds,
+                                                           int32_t* item_status);

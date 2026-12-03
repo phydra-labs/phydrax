@@ -67,8 +67,7 @@ inline bool coordinate_in_domain(double x) {
 
 inline bool weight_in_domain(double w) {
   const double magnitude = w < 0.0 ? -w : w;
-  return magnitude == 0.0 ||
-         (magnitude >= kWeightMinMagnitude && magnitude <= kWeightMaxMagnitude);
+  return magnitude == 0.0 || (magnitude >= kWeightMinMagnitude && magnitude <= kWeightMaxMagnitude);
 }
 
 int orient2d(const double* a, const double* b, const double* c);
@@ -185,9 +184,9 @@ inline int orient3d_filtered(const double* a, const double* b, const double* c,
   // orient3d is the negated Shewchuk determinant.
   if (det > errbound) return -1;
   if (-det > errbound) return 1;
-  if (det == 0.0 && ((adz == 0.0 && bdz == 0.0 && cdz == 0.0) ||
-                     (ady == 0.0 && bdy == 0.0 && cdy == 0.0) ||
-                     (adx == 0.0 && bdx == 0.0 && cdx == 0.0))) {
+  if (det == 0.0 &&
+      ((adz == 0.0 && bdz == 0.0 && cdz == 0.0) || (ady == 0.0 && bdy == 0.0 && cdy == 0.0) ||
+       (adx == 0.0 && bdx == 0.0 && cdx == 0.0))) {
     return 0;
   }
   return orient3d(a, b, c, d);
@@ -256,10 +255,10 @@ inline int insphere_filtered(const double* a, const double* b, const double* c, 
 // insphere_stage), Shewchuk's insphere analysis holds with the lift error
 // grown from 3 eps to 5 eps of M_k, which a doubled coefficient covers.
 // Weights and coordinates in their domains keep every product normal.
-[[gnu::always_inline]] inline int power3d_stage(const double* a, const double* b,
-                                                const double* c, const double* d,
-                                                const double* e, double wa, double wb,
-                                                double wc, double wd, double we) noexcept {
+[[gnu::always_inline]] inline int power3d_stage(const double* a, const double* b, const double* c,
+                                                const double* d, const double* e, double wa,
+                                                double wb, double wc, double wd,
+                                                double we) noexcept {
   const double aex = a[0] - e[0], bex = b[0] - e[0], cex = c[0] - e[0], dex = d[0] - e[0];
   const double aey = a[1] - e[1], bey = b[1] - e[1], cey = c[1] - e[1], dey = d[1] - e[1];
   const double aez = a[2] - e[2], bez = b[2] - e[2], cez = c[2] - e[2], dez = d[2] - e[2];
@@ -287,9 +286,9 @@ inline int insphere_filtered(const double* a, const double* b, const double* c, 
                              std::fmax(std::fabs(cey), std::fabs(dey)));
   const double z = std::fmax(std::fmax(std::fabs(aez), std::fabs(bez)),
                              std::fmax(std::fabs(cez), std::fabs(dez)));
-  const double lift = std::fmax(
-      std::fmax(asquare + std::fabs(aweight), bsquare + std::fabs(bweight)),
-      std::fmax(csquare + std::fabs(cweight), dsquare + std::fabs(dweight)));
+  const double lift =
+      std::fmax(std::fmax(asquare + std::fabs(aweight), bsquare + std::fabs(bweight)),
+                std::fmax(csquare + std::fabs(cweight), dsquare + std::fabs(dweight)));
   const double permanent = 25.0 * lift * (x * y * z);
   constexpr double kEpsilon = 0x1p-53;
   const double errbound = (32.0 + 448.0 * kEpsilon) * kEpsilon * permanent;
@@ -314,12 +313,11 @@ int insphere_sos(const double* a, const double* b, const double* c, const double
                  const double* e, std::int64_t ia, std::int64_t ib, std::int64_t ic,
                  std::int64_t id, std::int64_t ie);
 int power2d_sos(const double* a, const double* b, const double* c, const double* d, double wa,
-                double wb, double wc, double wd, std::int64_t ia, std::int64_t ib,
-                std::int64_t ic, std::int64_t id);
-int power3d_sos(const double* a, const double* b, const double* c, const double* d,
-                const double* e, double wa, double wb, double wc, double wd, double we,
-                std::int64_t ia, std::int64_t ib, std::int64_t ic, std::int64_t id,
-                std::int64_t ie);
+                double wb, double wc, double wd, std::int64_t ia, std::int64_t ib, std::int64_t ic,
+                std::int64_t id);
+int power3d_sos(const double* a, const double* b, const double* c, const double* d, const double* e,
+                double wa, double wb, double wc, double wd, double we, std::int64_t ia,
+                std::int64_t ib, std::int64_t ic, std::int64_t id, std::int64_t ie);
 
 // Exact values and filtered approximations of the orientation determinants,
 // for constructions whose classification multiplies orientation values.
@@ -333,15 +331,14 @@ Approx orient3d_approx(const double* a, const double* b, const double* c, const 
 // Simplicity scheme of the binary64 predicates above; used for vertices whose
 // exact position is a source construction rather than its binary64 carrier.
 int orient2d_sign(const Expansion* a, const Expansion* b, const Expansion* c);
-int orient3d_sign(const Expansion* a, const Expansion* b, const Expansion* c,
-                  const Expansion* d);
-int insphere_sign(const Expansion* a, const Expansion* b, const Expansion* c,
-                  const Expansion* d, const Expansion* e);
+int orient3d_sign(const Expansion* a, const Expansion* b, const Expansion* c, const Expansion* d);
+int insphere_sign(const Expansion* a, const Expansion* b, const Expansion* c, const Expansion* d,
+                  const Expansion* e);
 int orient3d_sos_sign(const Expansion* a, const Expansion* b, const Expansion* c,
                       const Expansion* d, std::int64_t ia, std::int64_t ib, std::int64_t ic,
                       std::int64_t id);
 int insphere_sos_sign(const Expansion* a, const Expansion* b, const Expansion* c,
-                      const Expansion* d, const Expansion* e, std::int64_t ia,
-                      std::int64_t ib, std::int64_t ic, std::int64_t id, std::int64_t ie);
+                      const Expansion* d, const Expansion* e, std::int64_t ia, std::int64_t ib,
+                      std::int64_t ic, std::int64_t id, std::int64_t ie);
 
 }  // namespace phx::mc

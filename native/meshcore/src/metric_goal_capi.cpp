@@ -17,12 +17,11 @@ extern "C" {
 
 int32_t phx_mc_metric_midpoints(int64_t count, const double* first_points,
                                 const double* second_points, const double* first_metrics,
-                                const double* second_metrics, double* parameters,
-                                double* points) {
+                                const double* second_metrics, double* parameters, double* points) {
   if (!addressable(count, 9, sizeof(double)) ||
-      (count > 0 && (first_points == nullptr || second_points == nullptr ||
-                     first_metrics == nullptr || second_metrics == nullptr ||
-                     parameters == nullptr || points == nullptr))) {
+      (count > 0 &&
+       (first_points == nullptr || second_points == nullptr || first_metrics == nullptr ||
+        second_metrics == nullptr || parameters == nullptr || points == nullptr))) {
     return PHX_MC_INVALID_ARGUMENT;
   }
   const phx::mc::GradualNearestScope mode;
@@ -56,8 +55,10 @@ int32_t phx_mc_metric_survivor_goals(int64_t point_count, const double* points,
     bool admitted[3];
     phx::mc::metric::survivor_goals(point_count, points, metrics, corner_count, corners, result,
                                     admitted);
-    for (std::size_t index = 0; index < 9; ++index) goals[index] = result[index];
-    for (std::size_t goal = 0; goal < 3; ++goal) valid[goal] = admitted[goal] ? 1 : 0;
+    for (std::size_t index = 0; index < 9; ++index)
+      goals[index] = result[index];
+    for (std::size_t goal = 0; goal < 3; ++goal)
+      valid[goal] = admitted[goal] ? 1 : 0;
     return PHX_MC_OK;
   });
 }
@@ -73,8 +74,10 @@ int32_t phx_mc_metric_hull_frame(int32_t corner_count, const double* corners, do
   double vectors[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
   double result[9];
   *rank = phx::mc::metric::hull_frame(corner_count, corners, vectors, result);
-  for (std::size_t index = 0; index < 6; ++index) basis[index] = vectors[index];
-  for (std::size_t index = 0; index < 9; ++index) projector[index] = result[index];
+  for (std::size_t index = 0; index < 6; ++index)
+    basis[index] = vectors[index];
+  for (std::size_t index = 0; index < 9; ++index)
+    projector[index] = result[index];
   return PHX_MC_OK;
 }
 

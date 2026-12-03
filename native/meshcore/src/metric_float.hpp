@@ -50,7 +50,7 @@ double length(const double* p, const double* q, const double* metric_p,
 
 // Determinant of the three edge rows at the first corner.
 double corner_determinant(const double* a, const double* b, const double* c,
-                         const double* d) noexcept;
+                          const double* d) noexcept;
 
 // Violation quanta of a length: `above` is max(ceil(log(length / sqrt 2) *
 // 2^10), 1) for a length above the band and 0 otherwise, `below` the same for
@@ -64,8 +64,7 @@ void band_quanta(double length, double& above, double& below) noexcept;
 // at a corner; the ratio is 0 when either is not finite or the product is 0.
 // The evaluated determinant differs from the exact one by at most 50 u times
 // that product, so above a ratio of 2^-22 its sign is the exact orientation.
-void relative_determinant(const double* corners, double& determinant,
-                          double& relative) noexcept;
+void relative_determinant(const double* corners, double& determinant, double& relative) noexcept;
 
 // Euclidean mean ratio of an orientation-checked tetrahedron.
 double geometric_shape(const double* corners, double determinant) noexcept;
@@ -97,8 +96,7 @@ double log_determinant(const double* metric) noexcept;
 // max |M - M^T| <= tol, and `positive_definite` when it is symmetric and
 // min lambda > tol. Neither for a non-finite entry, an eigenvalue beyond the
 // binary64 range or an iteration that does not end.
-void tensor_properties(const double* tensor, bool& symmetric,
-                       bool& positive_definite) noexcept;
+void tensor_properties(const double* tensor, bool& symmetric, bool& positive_definite) noexcept;
 
 // Defect of the congruence A^T M A = R of row-major 3x3 arrays, the form in
 // which a metric M at the image of a linear map A agrees with the metric R at

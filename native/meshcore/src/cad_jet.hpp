@@ -32,7 +32,8 @@ struct Taylor {
 
 inline void clear(Taylor& a, const Truncation& t) noexcept {
   for (int n = 0; n <= t.order; ++n)
-    for (int j = 0; j <= t.v_limit(n); ++j) a.c[term(n - j, j)] = 0.0;
+    for (int j = 0; j <= t.v_limit(n); ++j)
+      a.c[term(n - j, j)] = 0.0;
 }
 
 inline Taylor constant(double value, const Truncation& t) noexcept {
@@ -61,7 +62,8 @@ inline void axpy(const Taylor& x, double alpha, const Taylor& y, Taylor& out,
 
 inline void scale(const Taylor& x, double alpha, Taylor& out, const Truncation& t) noexcept {
   for (int n = 0; n <= t.order; ++n)
-    for (int j = 0; j <= t.v_limit(n); ++j) out.c[term(n - j, j)] = alpha * x.c[term(n - j, j)];
+    for (int j = 0; j <= t.v_limit(n); ++j)
+      out.c[term(n - j, j)] = alpha * x.c[term(n - j, j)];
 }
 
 // Truncated Cauchy product; out must not alias x or y.
@@ -71,7 +73,8 @@ inline void multiply(const Taylor& x, const Taylor& y, Taylor& out, const Trunca
       const int i = n - j;
       double sum = 0.0;
       for (int a = 0; a <= i; ++a)
-        for (int b = 0; b <= j; ++b) sum += x.c[term(a, b)] * y.c[term(i - a, j - b)];
+        for (int b = 0; b <= j; ++b)
+          sum += x.c[term(a, b)] * y.c[term(i - a, j - b)];
       out.c[term(i, j)] = sum;
     }
 }
@@ -127,7 +130,8 @@ inline void reciprocal(const Taylor& x, Taylor& out, const Truncation& t) noexce
   const double inverse = 1.0 / x.c[0];
   double f[kMaxOrder + 1];
   f[0] = inverse;
-  for (int n = 1; n <= t.order; ++n) f[n] = -f[n - 1] * inverse;
+  for (int n = 1; n <= t.order; ++n)
+    f[n] = -f[n - 1] * inverse;
   compose_unary(f, x, out, t);
 }
 
@@ -136,8 +140,7 @@ inline void differentiate(const Taylor& x, int axis, Taylor& out, const Truncati
   for (int n = 0; n < t.order; ++n)
     for (int j = 0; j <= t.v_limit(n); ++j) {
       const int i = n - j;
-      out.c[term(i, j)] =
-          axis == 0 ? (i + 1) * x.c[term(i + 1, j)] : (j + 1) * x.c[term(i, j + 1)];
+      out.c[term(i, j)] = axis == 0 ? (i + 1) * x.c[term(i + 1, j)] : (j + 1) * x.c[term(i, j + 1)];
     }
 }
 
@@ -151,9 +154,11 @@ inline void compose(const Taylor* local, int count, int local_variables, const T
     Taylor delta = inputs[axis];
     delta.c[0] = 0.0;
     powers[axis][0] = constant(1.0, t);
-    for (int a = 1; a <= t.order; ++a) multiply(powers[axis][a - 1], delta, powers[axis][a], t);
+    for (int a = 1; a <= t.order; ++a)
+      multiply(powers[axis][a - 1], delta, powers[axis][a], t);
   }
-  for (int k = 0; k < count; ++k) clear(out[k], t);
+  for (int k = 0; k < count; ++k)
+    clear(out[k], t);
   for (int n = 0; n <= t.order; ++n)
     for (int b = 0; b <= (local_variables == 2 ? n : 0); ++b) {
       const int a = n - b;
@@ -162,7 +167,8 @@ inline void compose(const Taylor* local, int count, int local_variables, const T
         multiply(powers[0][a], powers[1][b], monomial, t);
       else
         monomial = powers[0][a];
-      for (int k = 0; k < count; ++k) axpy(out[k], local[k].c[term(a, b)], monomial, out[k], t);
+      for (int k = 0; k < count; ++k)
+        axpy(out[k], local[k].c[term(a, b)], monomial, out[k], t);
     }
 }
 

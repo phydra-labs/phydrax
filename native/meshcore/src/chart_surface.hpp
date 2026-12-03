@@ -26,9 +26,9 @@ using Flags = std::array<int8_t, 3>;
 // margin, so cocircular quadrilaterals never oscillate.
 inline constexpr double kFlipMargin = 1.0e-12;
 
-using geometry::Vector3;
 using geometry::cross;
 using geometry::dot;
+using geometry::Vector3;
 
 inline double metric_dot(const Vector3& a, const Vector3& b, const double* metric) {
   if (metric == nullptr) {
@@ -39,7 +39,8 @@ inline double metric_dot(const Vector3& a, const Vector3& b, const double* metri
          a.z * (metric[6] * b.x + metric[7] * b.y + metric[8] * b.z);
 }
 
-inline double metric_area(const Vector3& a, const Vector3& b, const double* metric, double product) {
+inline double metric_area(const Vector3& a, const Vector3& b, const double* metric,
+                          double product) {
   if (metric == nullptr) {
     const Vector3 area = cross(a, b);
     return std::sqrt(dot(area, area));
@@ -67,7 +68,6 @@ inline bool metric_valid(const double* metric) {
   const double last = (metric[7] - third * second) / std::sqrt(diagonal);
   return metric[8] - third * third - last * last > 0.0;
 }
-
 
 class SurfaceTriangulation {
  public:
@@ -109,7 +109,8 @@ class SurfaceTriangulation {
         edge = opposite_index(cell, a, b);
         if (edge >= 0) return cell;
         int corner = 0;
-        while (corner < 3 && cells[cell][corner] != a) ++corner;
+        while (corner < 3 && cells[cell][corner] != a)
+          ++corner;
         if (corner == 3) return -1;
         const int first = (corner + direction) % 3;
         const int second = (corner + 3 - direction) % 3;
@@ -141,7 +142,6 @@ class SurfaceTriangulation {
     return cross(point(b) - origin, point(c) - origin);
   }
 
-
   // Builds reciprocal adjacency and validates the chart embedding.
   int32_t prepare() {
     const std::size_t count = cells.size();
@@ -166,14 +166,14 @@ class SurfaceTriangulation {
       for (int index = 0; index < 3; ++index) {
         const int32_t a = t[(index + 1) % 3];
         const int32_t b = t[(index + 2) % 3];
-        sides.push_back({topology::undirected_edge(a, b), static_cast<int32_t>(cell),
-                         index, a < b});
+        sides.push_back(
+            {topology::undirected_edge(a, b), static_cast<int32_t>(cell), index, a < b});
       }
     }
     std::sort(sides.begin(), sides.end(), [](const Side& left, const Side& right) {
-      return left.key != right.key ? left.key < right.key
-                                   : (left.cell != right.cell ? left.cell < right.cell
-                                                              : left.index < right.index);
+      return left.key != right.key
+                 ? left.key < right.key
+                 : (left.cell != right.cell ? left.cell < right.cell : left.index < right.index);
     });
     for (std::size_t start = 0; start < sides.size();) {
       std::size_t end = start + 1;
@@ -376,8 +376,7 @@ class SurfaceTriangulation {
       for (const int32_t changed : {cell, other}) {
         for (int k = 0; k < 3; ++k) {
           if (neighbors[changed][k] != cell && neighbors[changed][k] != other) {
-            stack.push_back(
-                {changed, cells[changed][(k + 1) % 3], cells[changed][(k + 2) % 3]});
+            stack.push_back({changed, cells[changed][(k + 1) % 3], cells[changed][(k + 2) % 3]});
           }
         }
       }
@@ -413,7 +412,8 @@ class SurfaceTriangulation {
       edge = -1;
       for (int offset = 0; offset < 3; ++offset) {
         const int k = (offset + step) % 3;
-        const int sign = orient2d(chart(cells[cell][(k + 1) % 3]), chart(cells[cell][(k + 2) % 3]), p);
+        const int sign =
+            orient2d(chart(cells[cell][(k + 1) % 3]), chart(cells[cell][(k + 2) % 3]), p);
         if (sign < 0) {
           next = neighbors[cell][k];
           if (next < 0) {
@@ -436,8 +436,8 @@ class SurfaceTriangulation {
       int zeros = 0;
       bool inside = true;
       for (int k = 0; k < 3 && inside; ++k) {
-        const int sign = orient2d(chart(cells[candidate][(k + 1) % 3]),
-                                  chart(cells[candidate][(k + 2) % 3]), p);
+        const int sign =
+            orient2d(chart(cells[candidate][(k + 1) % 3]), chart(cells[candidate][(k + 2) % 3]), p);
         if (sign < 0) {
           inside = false;
         } else if (sign == 0) {
@@ -464,7 +464,8 @@ class SurfaceTriangulation {
         const double* metric = nullptr;
         if (insertion_metric != nullptr) {
           for (int k = 0; k < 9; ++k) {
-            average[k] = 0.5 * (insertion_metric[k] + metrics[9 * static_cast<std::size_t>(vertex) + k]);
+            average[k] =
+                0.5 * (insertion_metric[k] + metrics[9 * static_cast<std::size_t>(vertex) + k]);
           }
           metric = average.data();
         }
@@ -475,7 +476,6 @@ class SurfaceTriangulation {
     }
     return false;
   }
-
 
   // Oriented source normal at a vertex (zero when the source supplied none).
   Vector3 vertex_normal(int32_t vertex) const {
@@ -496,7 +496,6 @@ class SurfaceTriangulation {
     return true;
   }
 
-
   // Only a declared source pole may retain a collapsed chart child. Exact
   // physical coincidence also has to hold; ordinary equal coordinates never
   // infer pole identity or excuse a degenerate split.
@@ -504,23 +503,22 @@ class SurfaceTriangulation {
     const int32_t c = t.vertices[0];
     const int32_t a = t.vertices[1];
     const int32_t b = t.vertices[2];
-    const bool first_collapsed = t.flags[2] != 0 && pole_ids[c] >= 0 &&
-                                 pole_ids[c] == pole_ids[a] && coincident(c, a);
-    const bool second_collapsed = t.flags[1] != 0 && pole_ids[c] >= 0 &&
-                                  pole_ids[c] == pole_ids[b] && coincident(c, b);
+    const bool first_collapsed =
+        t.flags[2] != 0 && pole_ids[c] >= 0 && pole_ids[c] == pole_ids[a] && coincident(c, a);
+    const bool second_collapsed =
+        t.flags[1] != 0 && pole_ids[c] >= 0 && pole_ids[c] == pole_ids[b] && coincident(c, b);
     return first_collapsed != second_collapsed;
   }
-
 
   bool radial_children(const Rotated& t, const Vector3& first, const Vector3& second,
                        const Vector3& inserted_normal) const {
     const int32_t c = t.vertices[0];
     const int32_t a = t.vertices[1];
     const int32_t b = t.vertices[2];
-    const bool first_collapsed = t.flags[2] != 0 && pole_ids[c] >= 0 &&
-                                 pole_ids[c] == pole_ids[a] && coincident(c, a);
-    const bool second_collapsed = t.flags[1] != 0 && pole_ids[c] >= 0 &&
-                                  pole_ids[c] == pole_ids[b] && coincident(c, b);
+    const bool first_collapsed =
+        t.flags[2] != 0 && pole_ids[c] >= 0 && pole_ids[c] == pole_ids[a] && coincident(c, a);
+    const bool second_collapsed =
+        t.flags[1] != 0 && pole_ids[c] >= 0 && pole_ids[c] == pole_ids[b] && coincident(c, b);
     if (first_collapsed == second_collapsed) {
       return false;
     }
@@ -532,7 +530,6 @@ class SurfaceTriangulation {
            (second_collapsed ? dot(second, second) == 0.0
                              : agrees(second, {nc, inserted_normal, nb}));
   }
-
 
   struct OrientedChild {
     Vector3 normal;
@@ -562,20 +559,17 @@ class SurfaceTriangulation {
   // A consistent parent preserves child orientation and, without supplied
   // normals, its physical side. An inconsistent parent still preserves every
   // supplied normal; only a declared radial complex can retain a collapsed child.
-  bool split_children_legal(const Vector3& parent,
-                            const std::array<Vector3, 3>& source_normals,
+  bool split_children_legal(const Vector3& parent, const std::array<Vector3, 3>& source_normals,
                             const Vector3& inserted_normal,
                             std::initializer_list<OrientedChild> children,
                             const Rotated* radial = nullptr) const {
     const auto& n = source_normals;
     if (agrees(parent, {n[0], n[1], n[2]})) {
       return children_agree(children) &&
-             (!bare({n[0], n[1], n[2], inserted_normal}) ||
-              children_aligned(parent, children));
+             (!bare({n[0], n[1], n[2], inserted_normal}) || children_aligned(parent, children));
     }
-    return (radial != nullptr &&
-            radial_children(*radial, children.begin()[0].normal,
-                            children.begin()[1].normal, inserted_normal)) ||
+    return (radial != nullptr && radial_children(*radial, children.begin()[0].normal,
+                                                 children.begin()[1].normal, inserted_normal)) ||
            children_agree(children);
   }
 
@@ -625,8 +619,8 @@ class SurfaceTriangulation {
   }
 
   // Splits the unconstrained edge (a, b) of (c, a, b) and (d, b, a) at p.
-  int32_t split_edge(int32_t cell, int index, const double* uv, const double* xyz,
-                     const double* n, std::vector<std::array<int32_t, 3>>& stack) {
+  int32_t split_edge(int32_t cell, int index, const double* uv, const double* xyz, const double* n,
+                     std::vector<std::array<int32_t, 3>>& stack) {
     const Rotated t = rotated(cell, index);
     const int32_t other = t.adjacent[0];
     const Rotated u = rotated(other, opposite_index(other, t.vertices[1], t.vertices[2]));
@@ -672,9 +666,8 @@ class SurfaceTriangulation {
 
   // Capacity, chart location and physical spacing are checked before admitting
   // the cavity. A selected edge is never reinterpreted as a generic insertion.
-  InsertionSite insertion_site(const double* uv, const double* xyz, double spacing,
-                               int32_t hint, const int32_t* requested,
-                               int64_t triangle_capacity) {
+  InsertionSite insertion_site(const double* uv, const double* xyz, double spacing, int32_t hint,
+                               const int32_t* requested, int64_t triangle_capacity) {
     if (cells.size() > static_cast<std::size_t>(INT32_MAX - 2) ||
         charts.size() / 2 >= static_cast<std::size_t>(INT32_MAX - 1)) {
       return {PHX_MC_INDEX_RANGE_ERROR};
@@ -684,9 +677,8 @@ class SurfaceTriangulation {
     }
     InsertionSite site;
     site.explicit_edge = requested != nullptr && requested[0] != -1;
-    site.cell = site.explicit_edge
-        ? requested_edge(requested[0], requested[1], hint, site.edge)
-        : locate(uv, hint, site.on_edges, site.edge);
+    site.cell = site.explicit_edge ? requested_edge(requested[0], requested[1], hint, site.edge)
+                                   : locate(uv, hint, site.on_edges, site.edge);
     if (site.explicit_edge) site.on_edges = 1;
     if (site.cell < 0) {
       return {PHX_MC_INVALID_INPUT};
@@ -695,8 +687,8 @@ class SurfaceTriangulation {
       return {PHX_MC_DEGENERATE_INPUT};
     }
     site.point = {xyz[0], xyz[1], xyz[2]};
-    const std::array<int32_t, 4> star{site.cell, neighbors[site.cell][0],
-                                    neighbors[site.cell][1], neighbors[site.cell][2]};
+    const std::array<int32_t, 4> star{site.cell, neighbors[site.cell][0], neighbors[site.cell][1],
+                                      neighbors[site.cell][2]};
     if (too_close(site.point, star, spacing)) {
       return {PHX_MC_DEGENERATE_INPUT};
     }
@@ -713,14 +705,12 @@ class SurfaceTriangulation {
 
   // A terminal producer restriction may use a rounded, noncollinear chart
   // representative only inside the endpoint bounds and away from both endpoints.
-  bool rounded_restriction(const double* uv, int32_t a, int32_t b,
-                           bool explicit_edge, bool legalize_edges) const {
+  bool rounded_restriction(const double* uv, int32_t a, int32_t b, bool explicit_edge,
+                           bool legalize_edges) const {
     const double* chart_a = chart(a);
     const double* chart_b = chart(b);
-    return explicit_edge && !legalize_edges &&
-           uv[0] >= std::min(chart_a[0], chart_b[0]) &&
-           uv[0] <= std::max(chart_a[0], chart_b[0]) &&
-           uv[1] >= std::min(chart_a[1], chart_b[1]) &&
+    return explicit_edge && !legalize_edges && uv[0] >= std::min(chart_a[0], chart_b[0]) &&
+           uv[0] <= std::max(chart_a[0], chart_b[0]) && uv[1] >= std::min(chart_a[1], chart_b[1]) &&
            uv[1] <= std::max(chart_a[1], chart_b[1]) &&
            (uv[0] != chart_a[0] || uv[1] != chart_a[1]) &&
            (uv[0] != chart_b[0] || uv[1] != chart_b[1]);
@@ -735,12 +725,11 @@ class SurfaceTriangulation {
     pair.first = rotated(site.cell, site.edge);
     pair.other = pair.first.adjacent[0];
     const auto& t = pair.first;
-    const int back = pair.other >= 0
-        ? opposite_index(pair.other, t.vertices[1], t.vertices[2]) : -1;
+    const int back =
+        pair.other >= 0 ? opposite_index(pair.other, t.vertices[1], t.vertices[2]) : -1;
     if (back < 0 || neighbors[pair.other][back] != site.cell ||
         cells[pair.other][(back + 1) % 3] != t.vertices[2] ||
-        cells[pair.other][(back + 2) % 3] != t.vertices[1] ||
-        constrained[pair.other][back] != 0) {
+        cells[pair.other][(back + 2) % 3] != t.vertices[1] || constrained[pair.other][back] != 0) {
       return {PHX_MC_INVALID_INPUT};
     }
     pair.second = rotated(pair.other, back);
@@ -751,10 +740,8 @@ class SurfaceTriangulation {
     pair.rounded_exact_restriction =
         rounded_restriction(uv, a, b, site.explicit_edge, legalize_edges);
     if (!pair.rounded_exact_restriction &&
-        (orient2d(chart(c), chart(a), uv) <= 0 ||
-         orient2d(chart(c), uv, chart(b)) <= 0 ||
-         orient2d(chart(d), chart(b), uv) <= 0 ||
-         orient2d(chart(d), uv, chart(a)) <= 0)) {
+        (orient2d(chart(c), chart(a), uv) <= 0 || orient2d(chart(c), uv, chart(b)) <= 0 ||
+         orient2d(chart(d), chart(b), uv) <= 0 || orient2d(chart(d), uv, chart(a)) <= 0)) {
       return {PHX_MC_DEGENERATE_INPUT};
     }
     return pair;
@@ -777,7 +764,8 @@ class SurfaceTriangulation {
           if (reciprocal >= 0 && neighbors[adjacent][reciprocal] == owner_cell &&
               cells[adjacent][(reciprocal + 1) % 3] == second &&
               cells[adjacent][(reciprocal + 2) % 3] == first &&
-              constrained[adjacent][reciprocal] == owner.flags[side]) continue;
+              constrained[adjacent][reciprocal] == owner.flags[side])
+            continue;
         }
         return PHX_MC_INVALID_INPUT;
       }
@@ -785,8 +773,7 @@ class SurfaceTriangulation {
     return PHX_MC_OK;
   }
 
-  bool edge_children_legal(const EdgeInsertion& pair, const Vector3& p,
-                           const double* n) const {
+  bool edge_children_legal(const EdgeInsertion& pair, const Vector3& p, const double* n) const {
     const Rotated& t = pair.first;
     const Rotated& u = pair.second;
     const int32_t d = u.vertices[0];
@@ -806,10 +793,10 @@ class SurfaceTriangulation {
     const Vector3 na = vertex_normal(a);
     const Vector3 nb = vertex_normal(b);
     const Vector3 nd = vertex_normal(d);
-    const bool legal_t = split_children_legal(
-        parent_t, {nc, na, nb}, np, {{ca, {nc, na, np}}, {pb, {nc, np, nb}}}, &t);
-    const bool legal_u = split_children_legal(
-        parent_u, {nd, nb, na}, np, {{db, {nd, nb, np}}, {pa, {nd, np, na}}}, &u);
+    const bool legal_t = split_children_legal(parent_t, {nc, na, nb}, np,
+                                              {{ca, {nc, na, np}}, {pb, {nc, np, nb}}}, &t);
+    const bool legal_u = split_children_legal(parent_u, {nd, nb, na}, np,
+                                              {{db, {nd, nb, np}}, {pa, {nd, np, na}}}, &u);
     // The producer validates terminal radial restrictions against its rational
     // chart and continuous source; the rounded view cannot own sign decisions.
     const bool rounded_pole_restriction =
@@ -834,9 +821,9 @@ class SurfaceTriangulation {
 
   // Inserts only after location, cavity admission, reciprocal-side validation
   // and physical-child legality; refusals return status without mutating topology.
-  InsertionResult insert(const double* uv, const double* xyz, const double* n,
-                          double spacing, int32_t hint, const int32_t* requested,
-                          bool legalize_edges, int64_t triangle_capacity) {
+  InsertionResult insert(const double* uv, const double* xyz, const double* n, double spacing,
+                         int32_t hint, const int32_t* requested, bool legalize_edges,
+                         int64_t triangle_capacity) {
     const InsertionSite site = insertion_site(uv, xyz, spacing, hint, requested, triangle_capacity);
     if (site.status != PHX_MC_OK) {
       return {-1, site.status};
@@ -869,9 +856,8 @@ class SurfaceTriangulation {
     }
     return {vertex, PHX_MC_OK};
   }
-
 };
 }  // namespace chart_surface_detail
-using chart_surface_detail::SurfaceTriangulation;
 using chart_surface_detail::metric_valid;
+using chart_surface_detail::SurfaceTriangulation;
 }  // namespace phx::mc

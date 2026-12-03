@@ -108,7 +108,6 @@ Bank sphere_bank() {
   return bank;
 }
 
-
 phx_mc_cad_model quadric_model() {
   phx_mc_cad_model model{};
   model.node_count = quadric_node_kinds.size();
@@ -166,10 +165,16 @@ Solid solid(const phx_mc_cad_model& model, double size, int32_t order,
   const std::vector<double> tolerances(static_cast<std::size_t>(model.surface_count), 0.4);
   const std::vector<double> curve_tolerances(static_cast<std::size_t>(model.curve_count),
                                              std::numeric_limits<double>::infinity());
-  const phx_mc_cad_surface_controls controls{sizes.data(), tolerances.data(),
-                                             curve_tolerances.data(), 0.5, 1.3, 1e-8};
-  const phx_mc_cad_volume_controls volume{2.0, minimum_dihedral, 0.0, order,
-                                          0, nullptr, sampled_shape[0], sampled_shape[1],
+  const phx_mc_cad_surface_controls controls{
+      sizes.data(), tolerances.data(), curve_tolerances.data(), 0.5, 1.3, 1e-8};
+  const phx_mc_cad_volume_controls volume{2.0,
+                                          minimum_dihedral,
+                                          0.0,
+                                          order,
+                                          0,
+                                          nullptr,
+                                          sampled_shape[0],
+                                          sampled_shape[1],
                                           maximum_dihedral};
   phx_mc_cad_surface_result* handle = nullptr;
   s.status = phx_mc_cad_tetrahedralize_solid(&model, &controls, &volume, &handle, 1);
@@ -194,13 +199,36 @@ Solid solid(const phx_mc_cad_model& model, double size, int32_t order,
   s.triangles.resize(3 * z(n[1]));
   s.patches.resize(z(n[1]));
   s.uv.resize(6 * z(n[1]));
-  const phx_mc_cad_surface_arrays arrays{
-      n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], n[8],
-      s.surface_points.data(), dimensions.data(), vertex_entities.data(), parameters.data(),
-      s.triangles.data(), s.patches.data(), s.uv.data(), uses.data(), facet_regions.data(),
-      sliver_uv.data(), sliver_patches.data(), curve_edges.data(), edge_curves.data(),
-      edge_parameters.data(), face_stats.data(), offsets.data(), curve_parameters.data(),
-      sag.data(), curve_failures.data(), &curve_stats, face_failures.data()};
+  const phx_mc_cad_surface_arrays arrays{n[0],
+                                         n[1],
+                                         n[2],
+                                         n[3],
+                                         n[4],
+                                         n[5],
+                                         n[6],
+                                         n[7],
+                                         n[8],
+                                         s.surface_points.data(),
+                                         dimensions.data(),
+                                         vertex_entities.data(),
+                                         parameters.data(),
+                                         s.triangles.data(),
+                                         s.patches.data(),
+                                         s.uv.data(),
+                                         uses.data(),
+                                         facet_regions.data(),
+                                         sliver_uv.data(),
+                                         sliver_patches.data(),
+                                         curve_edges.data(),
+                                         edge_curves.data(),
+                                         edge_parameters.data(),
+                                         face_stats.data(),
+                                         offsets.data(),
+                                         curve_parameters.data(),
+                                         sag.data(),
+                                         curve_failures.data(),
+                                         &curve_stats,
+                                         face_failures.data()};
   PHX_CHECK(phx_mc_cad_surface_result_export(handle, &arrays) == PHX_MC_OK);
   s.points.resize(3 * z(m[0]));
   s.tetrahedra.resize(4 * z(m[1]));
@@ -216,11 +244,30 @@ Solid solid(const phx_mc_cad_model& model, double size, int32_t order,
   s.splits.resize(z(m[5]));
   s.cubic_nodes.resize(3 * z(m[6]));
   s.cubic_cell_nodes.resize(m[6] ? 16 * z(m[1]) : 0);
-  const phx_mc_cad_volume_arrays out{
-      m[0], m[1], m[2], m[3], m[4], m[5], s.points.data(), s.tetrahedra.data(), s.regions.data(),
-      s.boundary.data(), s.edges.data(), s.nodes.data(), s.kinds.data(), s.entities.data(),
-      s.cell_edges.data(), s.decisions.data(), s.records.data(), s.splits.data(), &s.stats,
-      0, nullptr, m[6], s.cubic_nodes.data(), s.cubic_cell_nodes.data()};
+  const phx_mc_cad_volume_arrays out{m[0],
+                                     m[1],
+                                     m[2],
+                                     m[3],
+                                     m[4],
+                                     m[5],
+                                     s.points.data(),
+                                     s.tetrahedra.data(),
+                                     s.regions.data(),
+                                     s.boundary.data(),
+                                     s.edges.data(),
+                                     s.nodes.data(),
+                                     s.kinds.data(),
+                                     s.entities.data(),
+                                     s.cell_edges.data(),
+                                     s.decisions.data(),
+                                     s.records.data(),
+                                     s.splits.data(),
+                                     &s.stats,
+                                     0,
+                                     nullptr,
+                                     m[6],
+                                     s.cubic_nodes.data(),
+                                     s.cubic_cell_nodes.data()};
   PHX_CHECK(phx_mc_cad_export_tetrahedron_banks(handle, &out) == PHX_MC_OK);
   phx_mc_cad_volume_arrays small = out;
   small.point_capacity = m[0] - 1;
@@ -273,7 +320,8 @@ void check_nodes(const Solid& s, OnSurface on_surface) {
     PHX_CHECK(on_surface(s.nodes.data() + 3 * e));
   }
   PHX_CHECK(curved > 0);
-  for (int32_t decision : s.decisions) PHX_CHECK(decision == PHX_MC_QUADRATIC_VALIDITY_VALID);
+  for (int32_t decision : s.decisions)
+    PHX_CHECK(decision == PHX_MC_QUADRATIC_VALIDITY_VALID);
   PHX_CHECK(s.stats.quadratic.final_invalid == 0 && s.stats.quadratic.final_unresolved == 0);
 }
 
@@ -291,7 +339,8 @@ bool on_quadric(const double* x) {
 }
 
 template <class OnSurface>
-void solid_case(const char* name, const phx_mc_cad_model& model, double size, OnSurface on_surface) {
+void solid_case(const char* name, const phx_mc_cad_model& model, double size,
+                OnSurface on_surface) {
   const Solid first = solid(model, size, 2);
   PHX_CHECK(first.status == PHX_MC_OK || first.status == PHX_MC_UNRESOLVED);
   PHX_CHECK(first.stats.recovery_status == PHX_MC_OK && first.stats.recovery_attempts == 1);
@@ -299,9 +348,10 @@ void solid_case(const char* name, const phx_mc_cad_model& model, double size, On
   check_volume(name, first.points, first.surface_points, first.tetrahedra, first.triangles,
                first.boundary);
   check_nodes(first, on_surface);
-  for (int32_t region : first.regions) PHX_CHECK(region == 0);
-  PHX_CHECK(first.stats.volume_ns > 0 && first.stats.quadratic_ns > 0 &&
-            first.stats.face_ns > 0 && first.stats.curve_ns > 0);
+  for (int32_t region : first.regions)
+    PHX_CHECK(region == 0);
+  PHX_CHECK(first.stats.volume_ns > 0 && first.stats.quadratic_ns > 0 && first.stats.face_ns > 0 &&
+            first.stats.curve_ns > 0);
   std::printf("%s: unmet %" PRId64 ", refine +%" PRId64 ", improve +%" PRId64 "\n", name,
               first.stats.unmet_cells, first.stats.refine_inserted, first.stats.improve_inserted);
   // One set: forced and unforced cells partition unmet_cells, and the
@@ -372,12 +422,12 @@ void forced_split(const char* name, const phx_mc_cad_model& model, double size, 
   const std::vector<double> curve_tolerances(static_cast<std::size_t>(model.curve_count),
                                              std::numeric_limits<double>::infinity());
   phx::mc::cad::CurveDiscretization curves;
-  const phx::mc::cad::CurveControls controls{sizes.data(), tolerances.data(),
-                                             curve_tolerances.data(), 0.5, 1.3, 1e-8};
+  const phx::mc::cad::CurveControls controls{
+      sizes.data(), tolerances.data(), curve_tolerances.data(), 0.5, 1.3, 1e-8};
   PHX_CHECK(phx::mc::cad::discretize_curves(geometry, controls, curves) == PHX_MC_OK);
   phx::mc::CadSurfaceMesh surface;
-  PHX_CHECK(phx::mc::cad_mesh_surface(geometry, curves.view(), sizes.data(),
-                                      tolerances.data(), 0.5, surface) == PHX_MC_OK);
+  PHX_CHECK(phx::mc::cad_mesh_surface(geometry, curves.view(), sizes.data(), tolerances.data(), 0.5,
+                                      surface) == PHX_MC_OK);
   const std::size_t triangles = surface.triangles.size(), points = surface.points.size();
   const std::size_t parameters = curves.parameters.size();
   phx::mc::CadForcedRefusal forced;
@@ -393,7 +443,8 @@ void forced_split(const char* name, const phx_mc_cad_model& model, double size, 
     // The first triangle edge between two face-interior vertices.
     for (const auto& t : surface.triangles) {
       for (int k = 0; k < 3 && forced.a < 0; ++k)
-        if (surface.vertex_dimensions[t[k]] == 2 && surface.vertex_dimensions[t[(k + 1) % 3]] == 2) {
+        if (surface.vertex_dimensions[t[k]] == 2 &&
+            surface.vertex_dimensions[t[(k + 1) % 3]] == 2) {
           forced.a = t[k];
           forced.b = t[(k + 1) % 3];
         }
@@ -402,9 +453,9 @@ void forced_split(const char* name, const phx_mc_cad_model& model, double size, 
   }
   PHX_CHECK(forced.a >= 0);
   phx::mc::CadVolumeMesh volume;
-  const int32_t status = phx::mc::cad_mesh_volume(geometry, curves, surface, sizes.data(),
-                                                  phx::mc::CadVolumeControls{2.0, 15.5, 0.0, 2},
-                                                  volume, &forced);
+  const int32_t status =
+      phx::mc::cad_mesh_volume(geometry, curves, surface, sizes.data(),
+                               phx::mc::CadVolumeControls{2.0, 15.5, 0.0, 2}, volume, &forced);
   PHX_CHECK(status == PHX_MC_OK || status == PHX_MC_UNRESOLVED);
   PHX_CHECK(volume.splits.size() == 1 && volume.stats.boundary_splits == 1);
   PHX_CHECK(volume.stats.recovery_attempts == 1 && volume.stats.recovery_status == PHX_MC_OK);
@@ -425,12 +476,17 @@ void forced_split(const char* name, const phx_mc_cad_model& model, double size, 
       PHX_CHECK(!((x == forced.a && y == forced.b) || (x == forced.b && y == forced.a)));
     }
   std::vector<double> flat_points, flat_surface;
-  for (const auto& p : volume.points) flat_points.insert(flat_points.end(), p.begin(), p.end());
-  for (const auto& p : surface.points) flat_surface.insert(flat_surface.end(), p.begin(), p.end());
+  for (const auto& p : volume.points)
+    flat_points.insert(flat_points.end(), p.begin(), p.end());
+  for (const auto& p : surface.points)
+    flat_surface.insert(flat_surface.end(), p.begin(), p.end());
   std::vector<int32_t> cells, faces, boundary;
-  for (const auto& c : volume.tetrahedra) cells.insert(cells.end(), c.begin(), c.end());
-  for (const auto& t : surface.triangles) faces.insert(faces.end(), t.begin(), t.end());
-  for (const auto& b : volume.boundary_faces) boundary.insert(boundary.end(), b.begin(), b.end());
+  for (const auto& c : volume.tetrahedra)
+    cells.insert(cells.end(), c.begin(), c.end());
+  for (const auto& t : surface.triangles)
+    faces.insert(faces.end(), t.begin(), t.end());
+  for (const auto& b : volume.boundary_faces)
+    boundary.insert(boundary.end(), b.begin(), b.end());
   check_volume(name, flat_points, flat_surface, cells, faces, boundary);
   // The new vertex's P2 neighbors stay on the source.
   for (std::size_t e = 0; e < volume.quadratic.edges.size(); ++e)
@@ -440,19 +496,25 @@ void forced_split(const char* name, const phx_mc_cad_model& model, double size, 
   // The chart evidence still verifies after the split.
   const auto& chart = surface.chart;
   std::vector<int64_t> chart_triangles;
-  for (const auto& t : chart.triangles) chart_triangles.insert(chart_triangles.end(), t.begin(), t.end());
+  for (const auto& t : chart.triangles)
+    chart_triangles.insert(chart_triangles.end(), t.begin(), t.end());
   std::vector<double> chart_uv, use_range, chord_uv, chord_range;
-  for (const auto& r : chart.uv) chart_uv.insert(chart_uv.end(), r.begin(), r.end());
-  for (const auto& r : chart.use_range) use_range.insert(use_range.end(), r.begin(), r.end());
-  for (const auto& r : chart.chord_uv) chord_uv.insert(chord_uv.end(), r.begin(), r.end());
-  for (const auto& r : chart.chord_range) chord_range.insert(chord_range.end(), r.begin(), r.end());
+  for (const auto& r : chart.uv)
+    chart_uv.insert(chart_uv.end(), r.begin(), r.end());
+  for (const auto& r : chart.use_range)
+    use_range.insert(use_range.end(), r.begin(), r.end());
+  for (const auto& r : chart.chord_uv)
+    chord_uv.insert(chord_uv.end(), r.begin(), r.end());
+  for (const auto& r : chart.chord_range)
+    chord_range.insert(chord_range.end(), r.begin(), r.end());
   int64_t evidence = -1;
   std::vector<phx_mc_chart_failure> failures(16);
   PHX_CHECK(phx_mc_verify_chart_partition(
-                model.surface_count, static_cast<int64_t>(chart.patches.size()), chart.patches.data(),
-                chart_uv.data(), static_cast<int64_t>(chart.use_patch.size()), chart.use_patch.data(),
-                use_range.data(), model.loop_count, static_cast<int64_t>(chart.chord_use.size()),
-                chart.chord_use.data(), chart.chord_loop.data(), chord_uv.data(), chord_range.data(),
+                model.surface_count, static_cast<int64_t>(chart.patches.size()),
+                chart.patches.data(), chart_uv.data(), static_cast<int64_t>(chart.use_patch.size()),
+                chart.use_patch.data(), use_range.data(), model.loop_count,
+                static_cast<int64_t>(chart.chord_use.size()), chart.chord_use.data(),
+                chart.chord_loop.data(), chord_uv.data(), chord_range.data(),
                 static_cast<int64_t>(failures.size()), failures.data(), &evidence) == PHX_MC_OK);
   PHX_CHECK(evidence == 0);
 }
@@ -468,8 +530,8 @@ void flat_surface_triangle() {
   const std::vector<double> sizes{0.3}, tolerances{0.05};
   const std::vector<double> curve_tolerances(static_cast<std::size_t>(model.curve_count), 0.05);
   phx::mc::cad::CurveDiscretization curves;
-  const phx::mc::cad::CurveControls controls{sizes.data(), tolerances.data(),
-                                             curve_tolerances.data(), 0.8, 1.3, 1e-8};
+  const phx::mc::cad::CurveControls controls{
+      sizes.data(), tolerances.data(), curve_tolerances.data(), 0.8, 1.3, 1e-8};
   PHX_CHECK(phx::mc::cad::discretize_curves(geometry, controls, curves) == PHX_MC_OK);
   phx::mc::CadSurfaceMesh surface;
   surface.points = kEquatorRingPoints;
@@ -477,9 +539,9 @@ void flat_surface_triangle() {
   surface.triangle_patches.assign(surface.triangles.size(), 0);
   surface.facet_regions.assign(surface.triangles.size(), {0, -1});
   phx::mc::CadVolumeMesh volume;
-  const int32_t status = phx::mc::cad_mesh_volume(
-      geometry, curves, surface, sizes.data(),
-      phx::mc::CadVolumeControls{2.0, 15.5, 0x1p-35, 1}, volume);
+  const int32_t status =
+      phx::mc::cad_mesh_volume(geometry, curves, surface, sizes.data(),
+                               phx::mc::CadVolumeControls{2.0, 15.5, 0x1p-35, 1}, volume);
   PHX_CHECK(status == PHX_MC_UNRESOLVED);
   PHX_CHECK(volume.tetrahedra.empty() && volume.points.empty());
   const auto& stats = volume.stats;
@@ -518,8 +580,8 @@ void refusals() {
   const std::vector<double> tolerances(static_cast<std::size_t>(model.surface_count), 0.4);
   const std::vector<double> curve_tolerances(static_cast<std::size_t>(model.curve_count),
                                              std::numeric_limits<double>::infinity());
-  const phx_mc_cad_surface_controls controls{sizes.data(), tolerances.data(),
-                                             curve_tolerances.data(), 0.5, 1.3, 1e-8};
+  const phx_mc_cad_surface_controls controls{
+      sizes.data(), tolerances.data(), curve_tolerances.data(), 0.5, 1.3, 1e-8};
   const phx_mc_cad_volume_controls bad{2.0, 15.5, 0.0, 4, 0, nullptr, 0.0, 0.0, 180.0};
   phx_mc_cad_surface_result* handle = reinterpret_cast<phx_mc_cad_surface_result*>(&handle);
   PHX_CHECK(phx_mc_cad_tetrahedralize_solid(&model, &controls, &bad, &handle, 1) ==
@@ -548,9 +610,9 @@ void refusals() {
 void proximity_field() {
   using phx::mc::cad::ProximityControl;
   using phx::mc::cad::ProximityField;
-  const std::vector<std::array<double, 3>> points{
-      {0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0},
-      {0, 0, 0.25}, {1, 0, 0.25}, {1, 1, 0.25}, {0, 1, 0.25}};
+  const std::vector<std::array<double, 3>> points{{0, 0, 0},    {1, 0, 0},    {1, 1, 0},
+                                                  {0, 1, 0},    {0, 0, 0.25}, {1, 0, 0.25},
+                                                  {1, 1, 0.25}, {0, 1, 0.25}};
   const std::vector<std::array<int32_t, 3>> facing{{0, 2, 1}, {0, 3, 2}, {4, 5, 6}, {4, 6, 7}};
   const std::vector<int32_t> faces{0, 0, 1, 1};
   const std::vector<double> deviations{0.0, 0.0, 0.05, 0.05};
@@ -599,8 +661,8 @@ void proximity_field() {
   // The deviation bound: zero on a plane, the cap sag 1 - sqrt(1 - R^2) on a
   // unit sphere, the tolerance beyond it.
   PHX_CHECK(phx::mc::cad::proxy_deviation(0.3, 0.0, 1.0) == 0.0);
-  PHX_CHECK(std::abs(phx::mc::cad::proxy_deviation(0.3, 1.0, 1.0) -
-                     (1.0 - std::sqrt(1.0 - 0.09))) < 1e-15);
+  PHX_CHECK(std::abs(phx::mc::cad::proxy_deviation(0.3, 1.0, 1.0) - (1.0 - std::sqrt(1.0 - 0.09))) <
+            1e-15);
   PHX_CHECK(phx::mc::cad::proxy_deviation(0.3, 1.0, 0.01) == 0.01);
   PHX_CHECK(phx::mc::cad::proxy_deviation(2.0, 1.0, 0.5) == 0.5);
 }

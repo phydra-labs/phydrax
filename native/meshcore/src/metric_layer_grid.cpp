@@ -61,8 +61,9 @@ struct Field {
     Point point;
     for (int k = 0; k < 3; ++k) {
       const int axis = axes[k];
-      point[axis] = q[k] == 0.0 ? low[axis] : q[k] == 1.0 ? high[axis] :
-                                                           std::lerp(low[axis], high[axis], q[k]);
+      point[axis] = q[k] == 0.0   ? low[axis]
+                    : q[k] == 1.0 ? high[axis]
+                                  : std::lerp(low[axis], high[axis], q[k]);
     }
     return point;
   }
@@ -97,7 +98,8 @@ std::optional<Field> read_field(const AdaptInput& input, const CarrierSource& so
         const double ref = input.source_metrics[i];
         const double ref_log = input.source_logarithms[i];
         if (std::abs(metric - ref) > roundoff * std::max(metric, ref) ||
-            std::abs(log - ref_log) > roundoff * std::max({1.0, std::abs(log), std::abs(ref_log)})) {
+            std::abs(log - ref_log) >
+                roundoff * std::max({1.0, std::abs(log), std::abs(ref_log)})) {
           varying |= 1U << (i / 4);
         }
       }
@@ -134,7 +136,8 @@ struct SourceTet {
     const auto d = geometry::difference(q, anchor);
     for (int i = 0; i < 4; ++i) {
       if ((i == 0 ? 1.0 : 0.0) + geometry::dot(barycentric_grad[i].data(), d.data()) <
-          -kLocationTolerance) return false;
+          -kLocationTolerance)
+        return false;
     }
     return true;
   }
@@ -143,8 +146,8 @@ struct SourceTet {
 // Intersect the column with the shared triangles, not two independently
 // inverted neighboring tetrahedra. A nearly vertical face amplifies even a
 // tiny barycentric discrepancy into a gap in the column partition.
-bool column_interval(const std::array<Point, 4>& corners, const Point& base,
-                     double& start, double& end) {
+bool column_interval(const std::array<Point, 4>& corners, const Point& base, double& start,
+                     double& end) {
   const auto area = [&](const Point& a, const Point& b) {
     return (Dyadic(a[0]) - Dyadic(base[0])) * (Dyadic(b[1]) - Dyadic(base[1])) -
            (Dyadic(a[1]) - Dyadic(base[1])) * (Dyadic(b[0]) - Dyadic(base[0]));
@@ -158,10 +161,11 @@ bool column_interval(const std::array<Point, 4>& corners, const Point& base,
     const int sign = orient2d(a.data(), b.data(), c.data());
     if (sign == 0 || sign * orient2d(a.data(), b.data(), base.data()) < 0 ||
         sign * orient2d(b.data(), c.data(), base.data()) < 0 ||
-        sign * orient2d(c.data(), a.data(), base.data()) < 0) continue;
+        sign * orient2d(c.data(), a.data(), base.data()) < 0)
+      continue;
     const Dyadic u = area(b, c), v = area(c, a), w = area(a, b);
-    const double z = exact::rounded_quotient(
-        u * Dyadic(a[2]) + v * Dyadic(b[2]) + w * Dyadic(c[2]), u + v + w);
+    const double z =
+        exact::rounded_quotient(u * Dyadic(a[2]) + v * Dyadic(b[2]) + w * Dyadic(c[2]), u + v + w);
     start = std::min(start, z);
     end = std::max(end, z);
   }
@@ -193,7 +197,8 @@ class LocationBins {
     memberships_ += count;
     for (int k = k0; k <= k1; ++k) {
       for (int j = j0; j <= j1; ++j) {
-        for (int i = i0; i <= i1; ++i) bins_[bucket(i, j, k)].push_back(row);
+        for (int i = i0; i <= i1; ++i)
+          bins_[bucket(i, j, k)].push_back(row);
       }
     }
     return true;
@@ -251,8 +256,8 @@ struct Interpolator {
         corners[i] = points_[row];
         rates[i] = log_extent + 0.5 * input.source_logarithms[9 * row + component];
       }
-      if (!prepare_tet(corners, rates, tetrahedra[cell]) ||
-          !visit(static_cast<Row>(cell), corners)) return false;
+      if (!prepare_tet(corners, rates, tetrahedra[cell]) || !visit(static_cast<Row>(cell), corners))
+        return false;
     }
     return true;
   }
@@ -261,8 +266,8 @@ struct Interpolator {
     spatial_.emplace(tetrahedra.size());
     for (std::size_t cell = 0; cell < tetrahedra.size(); ++cell) {
       const auto rows = cells_.subspan(4 * cell, 4);
-      const auto [low, high] = bounds({points_[rows[0]], points_[rows[1]],
-                                       points_[rows[2]], points_[rows[3]]});
+      const auto [low, high] =
+          bounds({points_[rows[0]], points_[rows[1]], points_[rows[2]], points_[rows[3]]});
       if (!spatial_->append(low, high, static_cast<Row>(cell))) return false;
     }
     return true;
@@ -270,6 +275,7 @@ struct Interpolator {
 
   Row locate(const Point& q, Row hint) const {
     if (hint >= 0 && tetrahedra[hint].contains(q)) return hint;
+    if (!spatial_.has_value()) return -1;
     for (const Row row : spatial_->candidates(q)) {
       if (tetrahedra[row].contains(q)) return row;
     }
@@ -300,7 +306,6 @@ struct ColumnHit {
   double end;
   Row tetrahedron;
 };
-
 
 class Columns {
  public:
@@ -334,8 +339,8 @@ bool Columns::append(const Point& base, const Interpolator& source, std::vector<
     const double log_rate = tet.log_rate({base[0], base[1], end});
     const double right = hit.end;
     const double span = right - end;
-    const double area = deterministic::exp(log_rate) * span *
-                        integrated_exponential(tet.log_grad[2] * span);
+    const double area =
+        deterministic::exp(log_rate) * span * integrated_exponential(tet.log_grad[2] * span);
     if (!(area > 0.0) || !std::isfinite(area) || !(mass + area > mass)) return false;
     mass += area;
     if (!std::isfinite(mass)) return false;
@@ -355,45 +360,49 @@ bool Columns::prepare(const AdaptInput& input, const Field& field, std::size_t n
   bases_.reserve(count);
   std::vector<std::vector<ColumnHit>> hits(count);
   std::vector<double> x(nx + 1), y(ny + 1);
-  for (std::size_t i = 0; i <= nx; ++i) x[i] = static_cast<double>(i) / static_cast<double>(nx);
-  for (std::size_t j = 0; j <= ny; ++j) y[j] = static_cast<double>(j) / static_cast<double>(ny);
+  for (std::size_t i = 0; i <= nx; ++i)
+    x[i] = static_cast<double>(i) / static_cast<double>(nx);
+  for (std::size_t j = 0; j <= ny; ++j)
+    y[j] = static_cast<double>(j) / static_cast<double>(ny);
   offsets_.reserve(count + 1);
   offsets_.push_back(0);
   for (double u : x) {
-    for (double v : y) bases_.push_back({u, v, 0.0});
+    for (double v : y)
+      bases_.push_back({u, v, 0.0});
   }
   // Visit the actual output columns in each closed projected footprint.
   // Indexing the entire projection with source-sized buckets repeats fine
   // tetrahedra even where no column will ever sample them.
   std::size_t candidates = 0;
   if (!source.prepare(input, field, [&](Row row, const std::array<Point, 4>& corners) {
-    const double lo_x = std::min(std::min(corners[0][0], corners[1][0]),
-                                 std::min(corners[2][0], corners[3][0]));
-    const double hi_x = std::max(std::max(corners[0][0], corners[1][0]),
-                                 std::max(corners[2][0], corners[3][0]));
-    const auto i0 = std::lower_bound(x.begin(), x.end(), lo_x) - x.begin();
-    const auto i1 = std::upper_bound(x.begin() + i0, x.end(), hi_x) - x.begin();
-    if (i0 == i1) return true;
-    const double lo_y = std::min(std::min(corners[0][1], corners[1][1]),
-                                 std::min(corners[2][1], corners[3][1]));
-    const double hi_y = std::max(std::max(corners[0][1], corners[1][1]),
-                                 std::max(corners[2][1], corners[3][1]));
-    const auto j0 = std::lower_bound(y.begin(), y.end(), lo_y) - y.begin();
-    const auto j1 = std::upper_bound(y.begin() + j0, y.end(), hi_y) - y.begin();
-    const auto size = static_cast<std::size_t>((i1 - i0) * (j1 - j0));
-    if (size > kMaxColumnCandidates - candidates) return false;
-    candidates += size;
-    for (auto i = i0; i < i1; ++i) {
-      for (auto j = j0; j < j1; ++j) {
-        const auto column = i * (ny + 1) + j;
-        ColumnHit hit{0.0, 0.0, row};
-        if (column_interval(corners, bases_[column], hit.start, hit.end)) {
-          hits[column].push_back(hit);
+        const double lo_x = std::min(std::min(corners[0][0], corners[1][0]),
+                                     std::min(corners[2][0], corners[3][0]));
+        const double hi_x = std::max(std::max(corners[0][0], corners[1][0]),
+                                     std::max(corners[2][0], corners[3][0]));
+        const auto i0 = std::lower_bound(x.begin(), x.end(), lo_x) - x.begin();
+        const auto i1 = std::upper_bound(x.begin() + i0, x.end(), hi_x) - x.begin();
+        if (i0 == i1) return true;
+        const double lo_y = std::min(std::min(corners[0][1], corners[1][1]),
+                                     std::min(corners[2][1], corners[3][1]));
+        const double hi_y = std::max(std::max(corners[0][1], corners[1][1]),
+                                     std::max(corners[2][1], corners[3][1]));
+        const auto j0 = std::lower_bound(y.begin(), y.end(), lo_y) - y.begin();
+        const auto j1 = std::upper_bound(y.begin() + j0, y.end(), hi_y) - y.begin();
+        const auto size = static_cast<std::size_t>((i1 - i0) * (j1 - j0));
+        if (size > kMaxColumnCandidates - candidates) return false;
+        candidates += size;
+        for (auto i = i0; i < i1; ++i) {
+          for (auto j = j0; j < j1; ++j) {
+            const auto column = i * (ny + 1) + j;
+            ColumnHit hit{0.0, 0.0, row};
+            if (column_interval(corners, bases_[column], hit.start, hit.end)) {
+              hits[column].push_back(hit);
+            }
+          }
         }
-      }
-    }
-    return true;
-  })) return false;
+        return true;
+      }))
+    return false;
   pieces_.reserve(count);
   for (std::size_t column = 0; column < count; ++column) {
     if (!append(bases_[column], source, hits[column])) return false;
@@ -412,23 +421,25 @@ void Columns::seed(std::size_t levels, std::vector<Node>& nodes, const Interpola
     low.q = bases_[column];
     std::size_t piece = 0;
     for (std::size_t level = 1; level + 1 < levels; ++level) {
-      const double target = pieces.back().mass * static_cast<double>(level) /
-                            static_cast<double>(levels - 1);
-      while (pieces[piece].mass < target) ++piece;
+      const double target =
+          pieces.back().mass * static_cast<double>(level) / static_cast<double>(levels - 1);
+      while (pieces[piece].mass < target)
+        ++piece;
       const double left = piece == 0 ? 0.0 : pieces[piece - 1].end;
       const double left_mass = piece == 0 ? 0.0 : pieces[piece - 1].mass;
       const double rate = deterministic::exp(pieces[piece].log_rate);
       const double slope = source.tetrahedra[pieces[piece].tetrahedron].log_grad[2];
       const double mass = target - left_mass;
-      const double depth = slope == 0.0 ? mass / rate :
-                           deterministic::log1p(slope * (mass / rate)) / slope;
+      const double depth =
+          slope == 0.0 ? mass / rate : deterministic::log1p(slope * (mass / rate)) / slope;
       const double height = std::clamp(left + depth, left, pieces[piece].end);
       nodes[column * levels + level].q = {low.q[0], low.q[1], height};
       shared[level] += height;
     }
     nodes[(column + 1) * levels - 1].q = {low.q[0], low.q[1], 1.0};
   }
-  for (double& height : shared) height /= static_cast<double>(bases_.size());
+  for (double& height : shared)
+    height /= static_cast<double>(bases_.size());
   for (std::size_t column = 0; column < bases_.size(); ++column) {
     for (std::size_t level = 1; level + 1 < levels; ++level) {
       double& height = nodes[column * levels + level].q[2];
@@ -440,9 +451,8 @@ void Columns::seed(std::size_t levels, std::vector<Node>& nodes, const Interpola
 bool Columns::sample(std::size_t column, Point q, const Interpolator& source, Node& node) const {
   const auto first = pieces_.begin() + static_cast<std::ptrdiff_t>(offsets_[column]);
   const auto end = pieces_.begin() + static_cast<std::ptrdiff_t>(offsets_[column + 1]);
-  const auto it = std::lower_bound(first, end, q[2], [](const ColumnPiece& piece, double z) {
-    return piece.end < z;
-  });
+  const auto it = std::lower_bound(
+      first, end, q[2], [](const ColumnPiece& piece, double z) { return piece.end < z; });
   if (it == end) return false;
   const auto& tet = source.tetrahedra[it->tetrahedron];
   const double left = it == first ? 0.0 : (it - 1)->end;
@@ -468,7 +478,9 @@ std::vector<Cell> checkerboard(std::size_t nx, std::size_t ny, std::size_t nz) {
   for (std::size_t i = 0; i < nx; ++i) {
     for (std::size_t j = 0; j < ny; ++j) {
       for (std::size_t k = 0; k < nz; ++k) {
-        const auto row = [&](unsigned a) { return static_cast<Row>(i * sx + j * sy + k + corner[a]); };
+        const auto row = [&](unsigned a) {
+          return static_cast<Row>(i * sx + j * sy + k + corner[a]);
+        };
         const int parity = static_cast<int>((i + j + k) & 1);
         const auto& center = centers[parity];
         cells.push_back({row(center[0]), row(center[1]), row(center[2]), row(center[3])});
@@ -484,14 +496,14 @@ std::vector<Cell> checkerboard(std::size_t nx, std::size_t ny, std::size_t nz) {
   return cells;
 }
 
-
 struct Band {
   double lower;
   double upper;
   double lower_squared;
   double upper_squared;
 
-  Band(double lo, double hi) : lower(lo), upper(hi), lower_squared(lo * lo), upper_squared(hi * hi) {}
+  Band(double lo, double hi)
+      : lower(lo), upper(hi), lower_squared(lo * lo), upper_squared(hi * hi) {}
 };
 
 struct EdgeModel {
@@ -504,13 +516,14 @@ struct EdgeModel {
 
 EdgeModel model_edge(const Node& a, const Node& b, const Field& field, const Band& band) {
   const auto d = geometry::difference(b.q, a.q);
-  const double tangent = (d[0] * d[0]) * field.tangent_squared[0] +
-                         (d[1] * d[1]) * field.tangent_squared[1];
+  const double tangent =
+      (d[0] * d[0]) * field.tangent_squared[0] + (d[1] * d[1]) * field.tangent_squared[1];
   const double axial = d[2] * d[2];
   const double a2 = tangent + axial * a.normal_squared;
   const double b2 = tangent + axial * b.normal_squared;
-  if (a2 >= band.lower_squared && b2 >= band.lower_squared &&
-      a2 <= band.upper_squared && b2 <= band.upper_squared) return {};
+  if (a2 >= band.lower_squared && b2 >= band.lower_squared && a2 <= band.upper_squared &&
+      b2 <= band.upper_squared)
+    return {};
   if (!(a2 > 0.0 && b2 > 0.0)) return {d, axial, kInvalidMerit, 0.0, 0.0};
   const double p = std::sqrt(a2);
   const double q = std::sqrt(b2);
@@ -553,13 +566,16 @@ bool Placement::update(std::span<const double> x) const {
     const auto& move = movers[i];
     auto& node = nodes[move.row];
     auto q = move.origin;
-    if (columns) q[2] += move.scale[2] * x[i];
+    if (columns)
+      q[2] += move.scale[2] * x[i];
     else {
-      for (int k = 0; k < 3; ++k) q[k] += move.scale[k] * x[width * i + k];
+      for (int k = 0; k < 3; ++k)
+        q[k] += move.scale[k] * x[width * i + k];
     }
     if (q == node.q) continue;
     if (columns) {
-      if (!columns->sample(static_cast<std::size_t>(move.row) / levels, q, source, node)) return false;
+      if (!columns->sample(static_cast<std::size_t>(move.row) / levels, q, source, node))
+        return false;
     } else {
       const Row cell = source.locate(q, node.tetrahedron);
       if (cell < 0) return false;
@@ -595,8 +611,8 @@ double Placement::merit(std::span<const double> x, std::span<double> gradient) c
       const double base = m.delta[k] * (m.factor_a * da + m.factor_b * db);
       const auto add = [&](Row row, double derivative) {
         const Row i = mover_at[row];
-        if (i >= 0) gradient[width * i + (k - first)] +=
-            m.residual * derivative * movers[i].scale[k];
+        if (i >= 0)
+          gradient[width * i + (k - first)] += m.residual * derivative * movers[i].scale[k];
       };
       add(u, -base + m.factor_a * a.normal_squared * m.axial_squared * ga[k]);
       add(v, base + m.factor_b * b.normal_squared * m.axial_squared * gb[k]);
@@ -607,10 +623,12 @@ double Placement::merit(std::span<const double> x, std::span<double> gradient) c
 
 bool correct(const Field& field, const Interpolator& source, std::span<const Edge> edges,
              std::span<Node> nodes, std::span<const std::uint8_t> active, const Band& band,
-             const Columns* columns, std::size_t levels, double bound, int steps, double tolerance) {
+             const Columns* columns, std::size_t levels, double bound, int steps,
+             double tolerance) {
   std::vector<Mover> movers;
-  movers.reserve(active.empty() ? nodes.size() :
-                 nodes.size() - std::count(active.begin(), active.end(), std::uint8_t{0}));
+  movers.reserve(active.empty()
+                     ? nodes.size()
+                     : nodes.size() - std::count(active.begin(), active.end(), std::uint8_t{0}));
   std::vector<Row> at(nodes.size(), -1);
   for (std::size_t i = 0; i < nodes.size(); ++i) {
     if (!active.empty() && active[i] == 0) continue;
@@ -629,10 +647,11 @@ bool correct(const Field& field, const Interpolator& source, std::span<const Edg
   if (movers.empty()) return true;
   const Placement placement{field, source, edges, nodes, movers, at, band, columns, levels};
   std::vector<double> x((columns ? 1 : 3) * movers.size(), 0.0);
-  const auto result = detail::bounded_lbfgs(x, bound, 0.15, steps, tolerance,
-      [&](std::span<const double> trial, std::span<double> gradient) {
-        return placement.merit(trial, gradient);
-      });
+  const auto result =
+      detail::bounded_lbfgs(x, bound, 0.15, steps, tolerance,
+                            [&](std::span<const double> trial, std::span<double> gradient) {
+                              return placement.merit(trial, gradient);
+                            });
   // A stalled optimizer may still supply a valid placement. Only the
   // accepted iterate is retained, and the snapped grid is measured anew.
   return std::isfinite(result.value) && placement.update(x);
@@ -668,10 +687,9 @@ bool correct_star(const Field& field, Interpolator& source, std::span<const Edge
 }
 
 bool bind_box_point(const AdaptInput& input, const CarrierSource& source, const Point& low,
-                    const Point& high, const Point& goal, const Point& current,
-                    unsigned fixed, Row hint, Carrier& carrier, std::array<double, 9>& tensor) {
-  auto hits = source.carriers(goal.data(), current.data(), {}, hint,
-                              CarrierOrder::kFineFirst, 1);
+                    const Point& high, const Point& goal, const Point& current, unsigned fixed,
+                    Row hint, Carrier& carrier, std::array<double, 9>& tensor) {
+  auto hits = source.carriers(goal.data(), current.data(), {}, hint, CarrierOrder::kFineFirst, 1);
   if (hits.empty()) {
     hits = source.carriers(goal.data(), current.data(), {}, -1, CarrierOrder::kFineFirst, 1);
   }
@@ -699,8 +717,10 @@ bool bind_box_point(const AdaptInput& input, const CarrierSource& source, const 
       if (source.point(carrier.rows[i])[a] != goal[a]) return false;
     }
     bool exact = false;
-    if (source.stencil_coordinate(std::span(stencil).first(carrier.size), a, true, exact) != goal[a] ||
-        !exact) return false;
+    if (source.stencil_coordinate(std::span(stencil).first(carrier.size), a, true, exact) !=
+            goal[a] ||
+        !exact)
+      return false;
   }
   return interpolate(carrier.size, weights.data(), metrics.data(), logs.data(), tensor.data());
 }
@@ -711,8 +731,8 @@ bool bind_node(const AdaptInput& input, const CarrierSource& source, const Field
   auto current = goal;
   const auto axis = static_cast<int>(std::max_element(field.extent.begin(), field.extent.end()) -
                                      field.extent.begin());
-  current[field.axes[axis]] = node.q[axis] <= 0.5 ? field.high[field.axes[axis]] :
-                                                    field.low[field.axes[axis]];
+  current[field.axes[axis]] =
+      node.q[axis] <= 0.5 ? field.high[field.axes[axis]] : field.low[field.axes[axis]];
   unsigned fixed = 0;
   for (int k = 0; k < 3; ++k) {
     if (node.q[k] == 0.0 || node.q[k] == 1.0) fixed |= 1U << field.axes[k];
@@ -738,8 +758,9 @@ bool verify_grid(const MetricBoxGrid& grid, std::span<const Edge> edges, double 
 
 }  // namespace
 
-std::optional<MetricBoxGrid> propose_metric_layer_grid(
-    const AdaptInput& input, const CarrierSource& source, const Point& low, const Point& high) {
+std::optional<MetricBoxGrid> propose_metric_layer_grid(const AdaptInput& input,
+                                                       const CarrierSource& source,
+                                                       const Point& low, const Point& high) {
   const double lower = std::max(input.lower, kLowerLength);
   if (!(lower < kUpperLength)) return std::nullopt;
   const auto field = read_field(input, source, low, high);
@@ -761,7 +782,8 @@ std::optional<MetricBoxGrid> propose_metric_layer_grid(
   std::vector<Edge> edges;
   const auto vertices = (nx + 1) * (ny + 1) * (nz + 1);
   edges.reserve(grid.cells.size() + 2 * vertices);
-  if (!visit_box_edges(vertices, grid.cells, [&](Edge e) { edges.push_back(e); })) return std::nullopt;
+  if (!visit_box_edges(vertices, grid.cells, [&](Edge e) { edges.push_back(e); }))
+    return std::nullopt;
   std::vector<Node> nodes;
   columns.seed(nz + 1, nodes, interpolator);
   for (std::size_t i = 0; i < nodes.size(); ++i) {
@@ -773,7 +795,8 @@ std::optional<MetricBoxGrid> propose_metric_layer_grid(
   const Band axial(lower + axial_margin, kUpperLength - axial_margin);
   const Band star(lower + star_margin, kUpperLength - star_margin);
   if (!correct(*field, interpolator, edges, nodes, {}, axial, &columns, nz + 1, 0.8, 350, 1e-14) ||
-      !correct_star(*field, interpolator, edges, nodes, star, star_margin)) return std::nullopt;
+      !correct_star(*field, interpolator, edges, nodes, star, star_margin))
+    return std::nullopt;
 
   grid.vertices.resize(nodes.size());
   grid.tensors.resize(nodes.size());
@@ -786,8 +809,9 @@ std::optional<MetricBoxGrid> propose_metric_layer_grid(
   return grid;
 }
 
-std::optional<MetricBoxGrid> propose_scalar_box_grid(
-    const AdaptInput& input, const CarrierSource& source, const Point& low, const Point& high) {
+std::optional<MetricBoxGrid> propose_scalar_box_grid(const AdaptInput& input,
+                                                     const CarrierSource& source, const Point& low,
+                                                     const Point& high) {
   const double lower = std::max(input.lower, kLowerLength);
   ScalarBoxField field;
   if (!(lower < kUpperLength) || !field.prepare(input, low, high, &source.cell_grid())) {
@@ -824,8 +848,10 @@ std::optional<MetricBoxGrid> propose_scalar_box_grid(
     if (densified || !correct_scalar_box(field, sites, lower)) {
       // Moving sites cannot create missing wall sites. Only rebuild when a
       // separated, chart-bound proposal can actually fill a boundary gap.
-      if (!fill_scalar_wall_gaps(field, sites) || !relax_scalar_box(field, sites, smoothing_steps) ||
-          !correct_scalar_box(field, sites, lower)) return std::nullopt;
+      if (!fill_scalar_wall_gaps(field, sites) ||
+          !relax_scalar_box(field, sites, smoothing_steps) ||
+          !correct_scalar_box(field, sites, lower))
+        return std::nullopt;
     }
   }
   MetricBoxGrid grid;
@@ -843,7 +869,8 @@ std::optional<MetricBoxGrid> propose_scalar_box_grid(
       if (goal[k] == low[k] || goal[k] == high[k]) fixed |= 1U << k;
     }
     if (!bind_box_point(input, source, low, high, goal, current, fixed, sites.samples[row].cell,
-                        grid.vertices[row], grid.tensors[row])) return std::nullopt;
+                        grid.vertices[row], grid.tensors[row]))
+      return std::nullopt;
   }
   // The transaction checks every snapped edge in stable native-ID order.
   // The scalar proposal additionally owns its post-snap shape floor.

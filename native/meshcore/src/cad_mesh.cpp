@@ -32,7 +32,8 @@ constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 
 int64_t elapsed_ns(std::chrono::steady_clock::time_point since) {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
-                                                              since).count();
+                                                              since)
+      .count();
 }
 
 double curve_parameter(const phx_mc_cad_model& model, int32_t curve, double s) {
@@ -47,7 +48,8 @@ double chord_parameter(const phx_mc_cad_model& model, int32_t use, double s) {
 
 int32_t add_vertex(CadSurfaceMesh& mesh, const Point& xyz, int8_t dimension, int32_t entity,
                    std::array<double, 2> parameters) {
-  if (mesh.points.size() >= static_cast<std::size_t>(std::numeric_limits<int32_t>::max())) return -1;
+  if (mesh.points.size() >= static_cast<std::size_t>(std::numeric_limits<int32_t>::max()))
+    return -1;
   const int32_t row = static_cast<int32_t>(mesh.points.size());
   mesh.points.push_back(xyz);
   mesh.vertex_dimensions.push_back(dimension);
@@ -60,7 +62,8 @@ int32_t material_sides(const phx_mc_cad_model& model, std::vector<std::array<int
   sides.assign(static_cast<std::size_t>(model.surface_count), {-1, -1});
   if (model.region_count > std::numeric_limits<int32_t>::max()) return PHX_MC_INDEX_RANGE_ERROR;
   for (int64_t region = 0; region < model.region_count; ++region) {
-    for (int64_t i = model.region_surface_offsets[region]; i < model.region_surface_offsets[region + 1]; ++i) {
+    for (int64_t i = model.region_surface_offsets[region];
+         i < model.region_surface_offsets[region + 1]; ++i) {
       const int32_t face = model.region_surfaces[i];
       const int side = model.region_orientations[i] > 0 ? 1 : 0;
       if (sides[face][side] != -1) return PHX_MC_INVALID_INPUT;
@@ -84,29 +87,40 @@ template <class T>
 void reorder(std::vector<T>& rows, const std::vector<SpatialKey>& order) {
   std::vector<T> next;
   next.reserve(order.size());
-  for (const auto& key : order) next.push_back(std::move(rows[key.index]));
+  for (const auto& key : order)
+    next.push_back(std::move(rows[key.index]));
   rows = std::move(next);
 }
 
 void morton_reorder(CadSurfaceMesh& mesh) {
   if (mesh.points.empty()) return;
   Point low = mesh.points.front(), high = low;
-  for (const Point& p : mesh.points) for (int k = 0; k < 3; ++k) {
-    low[k] = std::min(low[k], p[k]); high[k] = std::max(high[k], p[k]);
-  }
+  for (const Point& p : mesh.points)
+    for (int k = 0; k < 3; ++k) {
+      low[k] = std::min(low[k], p[k]);
+      high[k] = std::max(high[k], p[k]);
+    }
   std::vector<SpatialKey> order, scratch;
   order.reserve(mesh.points.size());
   for (std::size_t i = 0; i < mesh.points.size(); ++i)
     order.push_back({morton(mesh.points[i], low, high), static_cast<int32_t>(i), 0});
   radix_sort_keys(order, scratch, true, false);
   std::vector<int32_t> inverse(order.size());
-  for (std::size_t i = 0; i < order.size(); ++i) inverse[order[i].index] = static_cast<int32_t>(i);
-  reorder(mesh.points, order); reorder(mesh.vertex_dimensions, order);
-  reorder(mesh.vertex_entities, order); reorder(mesh.vertex_parameters, order);
-  for (auto& triangle : mesh.triangles) for (int32_t& v : triangle) v = inverse[v];
-  for (auto& edge : mesh.curve_edges) for (int32_t& v : edge) v = inverse[v];
+  for (std::size_t i = 0; i < order.size(); ++i)
+    inverse[order[i].index] = static_cast<int32_t>(i);
+  reorder(mesh.points, order);
+  reorder(mesh.vertex_dimensions, order);
+  reorder(mesh.vertex_entities, order);
+  reorder(mesh.vertex_parameters, order);
+  for (auto& triangle : mesh.triangles)
+    for (int32_t& v : triangle)
+      v = inverse[v];
+  for (auto& edge : mesh.curve_edges)
+    for (int32_t& v : edge)
+      v = inverse[v];
   for (auto& triangle : mesh.chart.triangles)
-    for (int64_t& v : triangle) v = inverse[static_cast<std::size_t>(v)];
+    for (int64_t& v : triangle)
+      v = inverse[static_cast<std::size_t>(v)];
   order.clear();
   order.reserve(mesh.triangles.size());
   for (std::size_t i = 0; i < mesh.triangles.size(); ++i) {
@@ -122,8 +136,10 @@ void morton_reorder(CadSurfaceMesh& mesh) {
     triangle_inverse[order[i].index] = static_cast<int32_t>(i);
   for (int64_t& t : mesh.chart.chart_to_mesh)
     if (t >= 0) t = triangle_inverse[static_cast<std::size_t>(t)];
-  reorder(mesh.triangles, order); reorder(mesh.triangle_patches, order);
-  reorder(mesh.triangle_uv, order); reorder(mesh.triangle_edge_uses, order);
+  reorder(mesh.triangles, order);
+  reorder(mesh.triangle_patches, order);
+  reorder(mesh.triangle_uv, order);
+  reorder(mesh.triangle_edge_uses, order);
   reorder(mesh.facet_regions, order);
 }
 
@@ -131,9 +147,9 @@ std::size_t face_storage(const CadFaceMesh& mesh) {
   const auto bytes = []<typename T>(const std::vector<T>& values) {
     return values.capacity() * sizeof(T);
   };
-  return sizeof(mesh) + bytes(mesh.vertices) + bytes(mesh.triangles) +
-         bytes(mesh.slivers) + bytes(mesh.boundary_edges) + bytes(mesh.pole_sectors) +
-         bytes(mesh.protected_pole_edges) + bytes(mesh.refinement_failures);
+  return sizeof(mesh) + bytes(mesh.vertices) + bytes(mesh.triangles) + bytes(mesh.slivers) +
+         bytes(mesh.boundary_edges) + bytes(mesh.pole_sectors) + bytes(mesh.protected_pole_edges) +
+         bytes(mesh.refinement_failures);
 }
 
 std::vector<uint8_t> changed_faces(const phx_mc_cad_model& model,
@@ -167,12 +183,13 @@ int32_t cad_mesh_surface(const cad::CadGeometry& geometry, const CadCurveDiscret
                          CadFaceRetryWindow* retry, const CadCurveDiscretization* previous_curves,
                          bool defer_on_encroachment) {
   const auto& model = geometry.model();
-  if (parallelism < 1 || (model.surface_count && (!sizes || !tolerances)) ||
-      !(theta > 0.0) || !std::isfinite(theta))
+  if (parallelism < 1 || (model.surface_count && (!sizes || !tolerances)) || !(theta > 0.0) ||
+      !std::isfinite(theta))
     return PHX_MC_INVALID_ARGUMENT;
   if (model.surface_count > std::numeric_limits<int32_t>::max() ||
       model.curve_count > std::numeric_limits<int32_t>::max() ||
-      model.corner_count > std::numeric_limits<int32_t>::max()) return PHX_MC_INDEX_RANGE_ERROR;
+      model.corner_count > std::numeric_limits<int32_t>::max())
+    return PHX_MC_INDEX_RANGE_ERROR;
   const int32_t valid = validate_cad_curve_discretization(model, curves);
   if (valid != PHX_MC_OK) return valid;
   if (retry && retry->faces.size() != static_cast<std::size_t>(model.surface_count)) {
@@ -181,8 +198,9 @@ int32_t cad_mesh_surface(const cad::CadGeometry& geometry, const CadCurveDiscret
     retry->retained_bytes = 0;
   }
   for (int64_t face = 0; face < model.surface_count; ++face)
-    if (!(sizes[face] > 0.0) || !(tolerances[face] > 0.0) ||
-        !std::isfinite(sizes[face]) || !std::isfinite(tolerances[face])) return PHX_MC_INVALID_INPUT;
+    if (!(sizes[face] > 0.0) || !(tolerances[face] > 0.0) || !std::isfinite(sizes[face]) ||
+        !std::isfinite(tolerances[face]))
+      return PHX_MC_INVALID_INPUT;
   const auto surface_start = std::chrono::steady_clock::now();
   CadSurfaceMesh mesh;
   std::vector<std::array<int32_t, 2>> sides;
@@ -197,17 +215,18 @@ int32_t cad_mesh_surface(const cad::CadGeometry& geometry, const CadCurveDiscret
     if (surf >= 0 && surf < model.surface_count) {
       face_loops[static_cast<std::size_t>(surf)].push_back(loop);
     }
-    for (int64_t use = model.loop_use_offsets[loop]; use < model.loop_use_offsets[loop+1]; ++use) {
+    for (int64_t use = model.loop_use_offsets[loop]; use < model.loop_use_offsets[loop + 1];
+         ++use) {
       use_loop[use] = static_cast<int32_t>(loop);
       mesh.chart.use_patch[use] = surf;
       const bool forward = model.use_senses[use] > 0;
-      mesh.chart.use_range[use] = {model.use_ranges[2*use+(forward ? 0 : 1)],
-                                   model.use_ranges[2*use+(forward ? 1 : 0)]};
+      mesh.chart.use_range[use] = {model.use_ranges[2 * use + (forward ? 0 : 1)],
+                                   model.use_ranges[2 * use + (forward ? 1 : 0)]};
     }
   }
   for (int64_t c = 0; c < model.corner_count; ++c) {
     const double* p = model.corner_points + 3 * c;
-    if (add_vertex(mesh, {p[0], p[1], p[2]}, 0, static_cast<int32_t>(c), {kNaN,kNaN}) < 0)
+    if (add_vertex(mesh, {p[0], p[1], p[2]}, 0, static_cast<int32_t>(c), {kNaN, kNaN}) < 0)
       return PHX_MC_INDEX_RANGE_ERROR;
   }
   cad::EvaluationWorkspace workspace;
@@ -218,8 +237,9 @@ int32_t cad_mesh_surface(const cad::CadGeometry& geometry, const CadCurveDiscret
     for (int64_t j = 1; j + 1 < count; ++j) {
       const double t = curve_parameter(model, c, curves.parameters[first + j]);
       Point xyz;
-      if (!geometry.jets(geometry.curve_node(c), &t, 0, xyz.data(), workspace)) return PHX_MC_INVALID_INPUT;
-      if (add_vertex(mesh, xyz, 1, c, {t,kNaN}) < 0) return PHX_MC_INDEX_RANGE_ERROR;
+      if (!geometry.jets(geometry.curve_node(c), &t, 0, xyz.data(), workspace))
+        return PHX_MC_INVALID_INPUT;
+      if (add_vertex(mesh, xyz, 1, c, {t, kNaN}) < 0) return PHX_MC_INDEX_RANGE_ERROR;
     }
     const auto row = [&](int64_t index) -> int32_t {
       if (index == 0) return model.curve_corners[2 * c];
@@ -229,8 +249,9 @@ int32_t cad_mesh_surface(const cad::CadGeometry& geometry, const CadCurveDiscret
     for (int64_t j = 0; j + 1 < count; ++j) {
       mesh.curve_edges.push_back({row(j), row(j + 1)});
       mesh.curve_edge_curves.push_back(c);
-      mesh.curve_edge_parameters.push_back({curve_parameter(model,c,curves.parameters[first+j]),
-                                            curve_parameter(model,c,curves.parameters[first+j+1])});
+      mesh.curve_edge_parameters.push_back(
+          {curve_parameter(model, c, curves.parameters[first + j]),
+           curve_parameter(model, c, curves.parameters[first + j + 1])});
     }
   }
   const auto append_face = [&](int32_t face, const CadFaceMesh& local) -> int32_t {
@@ -245,8 +266,10 @@ int32_t cad_mesh_surface(const cad::CadGeometry& geometry, const CadCurveDiscret
     std::vector<int32_t> global(local.vertices.size());
     for (std::size_t j = 0; j < local.vertices.size(); ++j) {
       const auto& vertex = local.vertices[j];
-      if (vertex.dimension == 0) global[j] = vertex.entity;
-      else if (vertex.dimension == 1) global[j] = curve_base[vertex.entity] + vertex.curve_index - 1;
+      if (vertex.dimension == 0)
+        global[j] = vertex.entity;
+      else if (vertex.dimension == 1)
+        global[j] = curve_base[vertex.entity] + vertex.curve_index - 1;
       else {
         Point xyz;
         if (!geometry.jets(geometry.surface_node(face), vertex.uv.data(), 0, xyz.data(), workspace))
@@ -255,7 +278,7 @@ int32_t cad_mesh_surface(const cad::CadGeometry& geometry, const CadCurveDiscret
         if (global[j] < 0) return PHX_MC_INDEX_RANGE_ERROR;
       }
     }
-    using Boundary = std::pair<std::pair<int32_t,int32_t>, int64_t>;
+    using Boundary = std::pair<std::pair<int32_t, int32_t>, int64_t>;
     std::vector<Boundary> boundary;
     // Chord direction must agree with the oriented physical triangles, even
     // when the input loop winding and surface orientation differ independently.
@@ -265,11 +288,11 @@ int32_t cad_mesh_surface(const cad::CadGeometry& geometry, const CadCurveDiscret
       const auto& b = local.vertices[edge.vertices[1]].uv;
       area = area + Expansion::product(a[0], b[1]) - Expansion::product(a[1], b[0]);
     }
-    const bool reverse_chords = area.sign() != 0 &&
-                                area.sign() != model.surface_orientations[face];
+    const bool reverse_chords = area.sign() != 0 && area.sign() != model.surface_orientations[face];
     if (reverse_chords) {
       for (const int64_t loop : face_loops[static_cast<std::size_t>(face)]) {
-        for (int64_t use = model.loop_use_offsets[loop]; use < model.loop_use_offsets[loop+1]; ++use)
+        for (int64_t use = model.loop_use_offsets[loop]; use < model.loop_use_offsets[loop + 1];
+             ++use)
           std::swap(mesh.chart.use_range[use][0], mesh.chart.use_range[use][1]);
       }
     }
@@ -283,15 +306,15 @@ int32_t cad_mesh_surface(const cad::CadGeometry& geometry, const CadCurveDiscret
       mesh.chart.chord_use.push_back(edge.use);
       mesh.chart.chord_loop.push_back(use_loop[edge.use]);
       mesh.chart.chord_uv.push_back({a[0], a[1], b[0], b[1]});
-      mesh.chart.chord_range.push_back({
-          chord_parameter(model, edge.use, edge.parameters[forward ? 0 : 1]),
-          chord_parameter(model, edge.use, edge.parameters[forward ? 1 : 0])});
+      mesh.chart.chord_range.push_back(
+          {chord_parameter(model, edge.use, edge.parameters[forward ? 0 : 1]),
+           chord_parameter(model, edge.use, edge.parameters[forward ? 1 : 0])});
     }
     std::sort(boundary.begin(), boundary.end());
-    const auto uv_record = [&](const std::array<int32_t,3>& t) {
-      return std::array<double,6>{local.vertices[t[0]].uv[0],local.vertices[t[0]].uv[1],
-                                  local.vertices[t[1]].uv[0],local.vertices[t[1]].uv[1],
-                                  local.vertices[t[2]].uv[0],local.vertices[t[2]].uv[1]};
+    const auto uv_record = [&](const std::array<int32_t, 3>& t) {
+      return std::array<double, 6>{local.vertices[t[0]].uv[0], local.vertices[t[0]].uv[1],
+                                   local.vertices[t[1]].uv[0], local.vertices[t[1]].uv[1],
+                                   local.vertices[t[2]].uv[0], local.vertices[t[2]].uv[1]};
     };
     const auto chart_record = [&](const std::array<int32_t, 3>& t, int64_t mesh_row) {
       mesh.chart.triangles.push_back({global[t[0]], global[t[1]], global[t[2]]});
@@ -300,8 +323,8 @@ int32_t cad_mesh_surface(const cad::CadGeometry& geometry, const CadCurveDiscret
       mesh.chart.chart_to_mesh.push_back(mesh_row);
       std::array<int64_t, 3> chords{-1, -1, -1};
       for (int k = 0; k < 3; ++k) {
-        const std::pair<int32_t, int32_t> key = std::minmax(t[k], t[(k+1)%3]);
-        const auto it = std::lower_bound(boundary.begin(), boundary.end(), Boundary{key,-1});
+        const std::pair<int32_t, int32_t> key = std::minmax(t[k], t[(k + 1) % 3]);
+        const auto it = std::lower_bound(boundary.begin(), boundary.end(), Boundary{key, -1});
         if (it != boundary.end() && it->first == key) chords[k] = it->second;
       }
       mesh.chart.edge_chord.push_back(chords);
@@ -310,10 +333,10 @@ int32_t cad_mesh_surface(const cad::CadGeometry& geometry, const CadCurveDiscret
     for (auto t : local.triangles) {
       if (model.surface_orientations[face] < 0) std::swap(t[1], t[2]);
       const auto chords = chart_record(t, static_cast<int64_t>(mesh.triangles.size()));
-      mesh.triangles.push_back({global[t[0]],global[t[1]],global[t[2]]});
+      mesh.triangles.push_back({global[t[0]], global[t[1]], global[t[2]]});
       mesh.triangle_patches.push_back(face);
       mesh.triangle_uv.push_back(uv_record(t));
-      std::array<int32_t,3> uses{-1,-1,-1};
+      std::array<int32_t, 3> uses{-1, -1, -1};
       for (int k = 0; k < 3; ++k)
         if (chords[k] >= 0) uses[k] = static_cast<int32_t>(mesh.chart.chord_use[chords[k]]);
       mesh.triangle_edge_uses.push_back(uses);
@@ -332,8 +355,8 @@ int32_t cad_mesh_surface(const cad::CadGeometry& geometry, const CadCurveDiscret
   // Always assemble against the new global bank, even for a reused chart.
   const auto face_count = static_cast<std::size_t>(model.surface_count);
   const std::vector<uint8_t> changed = retry && previous_curves
-      ? changed_faces(model, *previous_curves, curves)
-      : std::vector<uint8_t>(face_count, 0U);
+                                           ? changed_faces(model, *previous_curves, curves)
+                                           : std::vector<uint8_t>(face_count, 0U);
   const auto has_reusable_mesh = [&](std::size_t face) {
     return retry && previous_curves && retry->faces[face].retained_bytes != 0 &&
            !retry->faces[face].stage && !changed[face];
@@ -370,13 +393,14 @@ int32_t cad_mesh_surface(const cad::CadGeometry& geometry, const CadCurveDiscret
     };
     const auto p1_start = std::chrono::steady_clock::now();
     if (parallelism == 1 || face_count == 1) {
-      for (std::size_t face = 0; face < face_count; ++face) run_phase1(face);
+      for (std::size_t face = 0; face < face_count; ++face)
+        run_phase1(face);
     } else {
-      const auto dispatched = parallel_for(
-          face_count, {1, static_cast<uint32_t>(parallelism)},
-          [&](std::size_t begin, std::size_t end, ChunkContext&) {
-            for (std::size_t face = begin; face < end; ++face) run_phase1(face);
-          });
+      const auto dispatched = parallel_for(face_count, {1, static_cast<uint32_t>(parallelism)},
+                                           [&](std::size_t begin, std::size_t end, ChunkContext&) {
+                                             for (std::size_t face = begin; face < end; ++face)
+                                               run_phase1(face);
+                                           });
       if (dispatched != PHX_MC_OK) return dispatched;
     }
     mesh.face_ns += elapsed_ns(p1_start);
@@ -439,13 +463,14 @@ int32_t cad_mesh_surface(const cad::CadGeometry& geometry, const CadCurveDiscret
     };
     const auto p2_start = std::chrono::steady_clock::now();
     if (parallelism == 1 || face_count == 1) {
-      for (std::size_t face = 0; face < face_count; ++face) run_phase2(face);
+      for (std::size_t face = 0; face < face_count; ++face)
+        run_phase2(face);
     } else {
-      const auto dispatched = parallel_for(
-          face_count, {1, static_cast<uint32_t>(parallelism)},
-          [&](std::size_t begin, std::size_t end, ChunkContext&) {
-            for (std::size_t face = begin; face < end; ++face) run_phase2(face);
-          });
+      const auto dispatched = parallel_for(face_count, {1, static_cast<uint32_t>(parallelism)},
+                                           [&](std::size_t begin, std::size_t end, ChunkContext&) {
+                                             for (std::size_t face = begin; face < end; ++face)
+                                               run_phase2(face);
+                                           });
       if (dispatched != PHX_MC_OK) return dispatched;
     }
     mesh.face_ns += elapsed_ns(p2_start);
@@ -514,11 +539,11 @@ int32_t cad_mesh_surface(const cad::CadGeometry& geometry, const CadCurveDiscret
     if (count == 1) {
       prepare(0);
     } else {
-      const auto dispatched = parallel_for(
-          count, {1, static_cast<uint32_t>(parallelism)},
-          [&](std::size_t begin, std::size_t end, ChunkContext&) {
-            for (std::size_t lane = begin; lane < end; ++lane) prepare(lane);
-          });
+      const auto dispatched = parallel_for(count, {1, static_cast<uint32_t>(parallelism)},
+                                           [&](std::size_t begin, std::size_t end, ChunkContext&) {
+                                             for (std::size_t lane = begin; lane < end; ++lane)
+                                               prepare(lane);
+                                           });
       if (dispatched != PHX_MC_OK) return dispatched;
     }
     mesh.face_ns += elapsed_ns(face_start);
@@ -608,7 +633,10 @@ int32_t cad_split_surface_edge(const cad::CadGeometry& geometry, cad::CurveDiscr
   for (int i = 0; i < 2; ++i) {
     chart_rows[i] = chart.chart_to_mesh.size();
     for (std::size_t r = 0; r < chart.chart_to_mesh.size(); ++r)
-      if (chart.chart_to_mesh[r] == static_cast<int64_t>(incident[i].row)) { chart_rows[i] = r; break; }
+      if (chart.chart_to_mesh[r] == static_cast<int64_t>(incident[i].row)) {
+        chart_rows[i] = r;
+        break;
+      }
     if (chart_rows[i] == chart.chart_to_mesh.size()) return PHX_MC_INTERNAL_ERROR;
     if (curve_edge >= 0 && chart.edge_chord[chart_rows[i]][incident[i].k] < 0)
       return PHX_MC_UNRESOLVED;
@@ -756,7 +784,8 @@ int32_t cad_split_surface_edge(const cad::CadGeometry& geometry, cad::CurveDiscr
     mesh.curve_edge_curves.push_back(carrier);
     mesh.curve_edge_parameters.push_back({t, range[1]});
     // The shared discretization keeps its normalized parameters sorted.
-    const double first = model.curve_ranges[2 * carrier], last = model.curve_ranges[2 * carrier + 1];
+    const double first = model.curve_ranges[2 * carrier],
+                 last = model.curve_ranges[2 * carrier + 1];
     const double s = (t - first) / (last - first);
     const auto begin = curves.parameters.begin() + curves.offsets[carrier];
     const auto end = curves.parameters.begin() + curves.offsets[carrier + 1];
@@ -786,13 +815,15 @@ using PlcHandle = std::unique_ptr<phx_mc_plc3d_result, PlcResultDeleter>;
 
 // Fixed-boundary PLC recovery: one facet per surface triangle (its row), the
 // triangle's region sides, curve segments as protected PLC edges.
-int32_t recover_surface(const CadSurfaceMesh& s, PlcHandle& handle,
-                        double uniform_radius = 0.0, int32_t parallelism = 1) {
+int32_t recover_surface(const CadSurfaceMesh& s, PlcHandle& handle, double uniform_radius = 0.0,
+                        int32_t parallelism = 1) {
   const auto count = static_cast<int64_t>(s.triangles.size());
   std::vector<int64_t> offsets(static_cast<std::size_t>(count) + 1);
   std::vector<int32_t> facets(static_cast<std::size_t>(count));
-  for (int64_t t = 0; t <= count; ++t) offsets[static_cast<std::size_t>(t)] = 3 * t;
-  for (int64_t t = 0; t < count; ++t) facets[static_cast<std::size_t>(t)] = static_cast<int32_t>(t);
+  for (int64_t t = 0; t <= count; ++t)
+    offsets[static_cast<std::size_t>(t)] = 3 * t;
+  for (int64_t t = 0; t < count; ++t)
+    facets[static_cast<std::size_t>(t)] = static_cast<int32_t>(t);
   phx_mc_plc3d_result* result = nullptr;
   phx_mc_plc3d_prepare_source_request request{};
   request.point_count = static_cast<int64_t>(s.points.size());
@@ -867,8 +898,7 @@ double squared_length(const Point& p, const Point& q) {
 int32_t count_forced_cells(const cad::CadGeometry& geometry, const CadSurfaceMesh& surface,
                            const TetMesh& state, const std::vector<TetUnmetRecord>& records,
                            double target_degrees, int64_t& forced, int64_t& unforced,
-                           std::vector<double>* curve_wedges,
-                           std::vector<uint64_t>* forced_ids) {
+                           std::vector<double>* curve_wedges, std::vector<uint64_t>* forced_ids) {
   forced = 0;
   unforced = 0;
   const double target = target_degrees * (std::numbers::pi / 180.0);
@@ -919,7 +949,8 @@ int32_t count_forced_cells(const cad::CadGeometry& geometry, const CadSurfaceMes
     const double speed = std::sqrt(dot(tangent, tangent));
     angle = std::numeric_limits<double>::quiet_NaN();
     if (!(speed > 0) || !std::isfinite(speed)) return true;
-    for (double& x : tangent) x /= speed;
+    for (double& x : tangent)
+      x /= speed;
     const double* p = surface.points[vertex].data();
     double conormals[2][3];
     for (int side = 0; side < 2; ++side) {
@@ -937,15 +968,19 @@ int32_t count_forced_cells(const cad::CadGeometry& geometry, const CadSurfaceMes
         return false;
       cross(jet + 3, jet + 6, normal);
       cross(normal, tangent, m);
-      for (int k = 0; k < 3; ++k) toward[k] = surface.points[apex][k] - p[k];
+      for (int k = 0; k < 3; ++k)
+        toward[k] = surface.points[apex][k] - p[k];
       const double length = std::sqrt(dot(m, m)) * (dot(m, toward) < 0 ? -1.0 : 1.0);
       if (!(std::abs(length) > 0) || !std::isfinite(length)) return true;
-      for (int k = 0; k < 3; ++k) conormals[side][k] = m[k] / length;
+      for (int k = 0; k < 3; ++k)
+        conormals[side][k] = m[k] / length;
     }
     double g[3];
-    for (int k = 0; k < 3; ++k) g[k] = inside[k] - p[k];
+    for (int k = 0; k < 3; ++k)
+      g[k] = inside[k] - p[k];
     const double along = dot(g, tangent);
-    for (int k = 0; k < 3; ++k) g[k] -= along * tangent[k];
+    for (int k = 0; k < 3; ++k)
+      g[k] -= along * tangent[k];
     const double c = std::clamp(dot(conormals[0], conormals[1]), -1.0, 1.0);
     const double g0 = dot(g, conormals[0]), g1 = dot(g, conormals[1]);
     const double determinant = 1.0 - c * c;
@@ -976,14 +1011,16 @@ int32_t count_forced_cells(const cad::CadGeometry& geometry, const CadSurfaceMes
     }
     double centroid[3] = {0, 0, 0};
     for (int k = 0; k < 4 && is_forced; ++k)
-      for (int axis = 0; axis < 3; ++axis) centroid[axis] += 0.25 * q[k][axis];
+      for (int axis = 0; axis < 3; ++axis)
+        centroid[axis] += 0.25 * q[k][axis];
     bool any_small = false;
     for (int i = 0; i < 4 && is_forced; ++i)
       for (int j = i + 1; j < 4 && is_forced; ++j) {
         // Dihedral at edge ij: the angle between the face normals of
         // (i, j, k) and (i, j, l) taken with the same edge vector.
         int k = 0;
-        while (k == i || k == j) ++k;
+        while (k == i || k == j)
+          ++k;
         const int l = 6 - i - j - k;
         double e[3], f[3], g[3], nk[3], nl[3];
         for (int axis = 0; axis < 3; ++axis) {
@@ -1002,8 +1039,8 @@ int32_t count_forced_cells(const cad::CadGeometry& geometry, const CadSurfaceMes
         if (tet->v[i] >= surface_points || tet->v[j] >= surface_points) continue;
         const int32_t row = find_edge(tet->v[i], tet->v[j]);
         if (row < 0) continue;
-        const auto side = std::lower_bound(sides.begin(), sides.end(),
-                                           std::array<int32_t, 2>{row, -1});
+        const auto side =
+            std::lower_bound(sides.begin(), sides.end(), std::array<int32_t, 2>{row, -1});
         if (sides.end() - side < 2 || (*side)[0] != row || side[1][0] != row ||
             (sides.end() - side > 2 && side[2][0] == row))
           continue;
@@ -1034,15 +1071,16 @@ int32_t count_forced_cells(const cad::CadGeometry& geometry, const CadSurfaceMes
     if (tet.v[0] == kDeadVertex || is_ghost(tet)) continue;
     double centroid[3] = {0, 0, 0};
     for (int k = 0; k < 4; ++k)
-      for (int axis = 0; axis < 3; ++axis) centroid[axis] += 0.25 * state.point(tet.v[k])[axis];
+      for (int axis = 0; axis < 3; ++axis)
+        centroid[axis] += 0.25 * state.point(tet.v[k])[axis];
     for (int i = 0; i < 4; ++i)
       for (int j = i + 1; j < 4; ++j) {
         if (tet.v[i] >= surface_points || tet.v[j] >= surface_points) continue;
         const int32_t row = find_edge(tet.v[i], tet.v[j]);
         if (row < 0 || seen[static_cast<std::size_t>(row)]) continue;
         seen[static_cast<std::size_t>(row)] = true;
-        const auto side = std::lower_bound(sides.begin(), sides.end(),
-                                           std::array<int32_t, 2>{row, -1});
+        const auto side =
+            std::lower_bound(sides.begin(), sides.end(), std::array<int32_t, 2>{row, -1});
         if (sides.end() - side < 2 || (*side)[0] != row || side[1][0] != row ||
             (sides.end() - side > 2 && side[2][0] == row))
           continue;
@@ -1090,9 +1128,8 @@ int32_t cad_mesh_volume(const cad::CadGeometry& geometry, cad::CurveDiscretizati
   constexpr double reserve = 0.90;
   const double uniform_radius =
       uniform_sizes ? (affine_reserve ? smallest * reserve : smallest) : 0.0;
-  const int32_t recovery_parallelism = static_cast<int32_t>(
-      std::min<std::uint64_t>(controls.parallelism,
-                              static_cast<std::uint64_t>(std::numeric_limits<int32_t>::max())));
+  const int32_t recovery_parallelism = static_cast<int32_t>(std::min<std::uint64_t>(
+      controls.parallelism, static_cast<std::uint64_t>(std::numeric_limits<int32_t>::max())));
   PlcHandle recovery;
   for (int attempt = 0;; ++attempt) {
     phx_mc_cad_boundary_split split{};
@@ -1134,8 +1171,13 @@ int32_t cad_mesh_volume(const cad::CadGeometry& geometry, cad::CurveDiscretizati
           const auto& t = surface.triangles[static_cast<std::size_t>(first)];
           double longest = -1.0;
           for (int k = 0; k < 3; ++k) {
-            const double length = squared_length(surface.points[t[k]], surface.points[t[(k + 1) % 3]]);
-            if (length > longest) { longest = length; a = t[k]; b = t[(k + 1) % 3]; }
+            const double length =
+                squared_length(surface.points[t[k]], surface.points[t[(k + 1) % 3]]);
+            if (length > longest) {
+              longest = length;
+              a = t[k];
+              b = t[(k + 1) % 3];
+            }
           }
         }
       }
@@ -1177,10 +1219,12 @@ int32_t cad_mesh_volume(const cad::CadGeometry& geometry, cad::CurveDiscretizati
         targets[v] = std::min(targets[v], sizes[face]);
         // A proximity control's size at the point bounds it too.
         if (controls.proximity)
-          targets[v] = std::min(targets[v], controls.proximity->size(face, surface.points[v].data()));
+          targets[v] =
+              std::min(targets[v], controls.proximity->size(face, surface.points[v].data()));
       }
     }
-    for (double& target : targets) target = std::isfinite(target) ? target : smallest;
+    for (double& target : targets)
+      target = std::isfinite(target) ? target : smallest;
   }
   phx_mc_tet_mesh_create_request create{};
   create.point_count = static_cast<int64_t>(point_count);
@@ -1198,11 +1242,12 @@ int32_t cad_mesh_volume(const cad::CadGeometry& geometry, cad::CurveDiscretizati
   if (created != PHX_MC_OK) return created;
   TetMesh& state = tet_mesh_state(*handle);
   if (affine_reserve) {
-    for (double& target : targets) target *= reserve;
+    for (double& target : targets)
+      target *= reserve;
   }
-  const int32_t refined = refine_mesh(state, controls.radius_edge_bound, targets,
-                                      stats.refine_inserted, stats.refine_unmet,
-                                      controls.parallelism);
+  const int32_t refined =
+      refine_mesh(state, controls.radius_edge_bound, targets, stats.refine_inserted,
+                  stats.refine_unmet, controls.parallelism);
   if (refined != PHX_MC_OK && refined != PHX_MC_UNRESOLVED) return refined;
   if (affine_reserve) {
     double maximum_target = 0.0;
@@ -1232,9 +1277,9 @@ int32_t cad_mesh_volume(const cad::CadGeometry& geometry, cad::CurveDiscretizati
   }
   const std::span<const double> improvement_sizes =
       affine_reserve ? std::span<const double>(targets) : std::span<const double>();
-  const int32_t improved = improve_mesh(state, quality, improvement_sizes, stats.improve_inserted,
-                                        stats.improve_collapsed, stats.improve_relocated,
-                                        stats.unmet_cells);
+  const int32_t improved =
+      improve_mesh(state, quality, improvement_sizes, stats.improve_inserted,
+                   stats.improve_collapsed, stats.improve_relocated, stats.unmet_cells);
   if (improved != PHX_MC_OK && improved != PHX_MC_UNRESOLVED) return improved;
   result.curve_rim_wedges.assign(static_cast<std::size_t>(model.curve_count),
                                  std::numeric_limits<double>::quiet_NaN());
@@ -1244,11 +1289,9 @@ int32_t cad_mesh_volume(const cad::CadGeometry& geometry, cad::CurveDiscretizati
     // evaluate_mesh_quality also checks size targets and a determinant
     // floor, so it can name cells improve_mesh does not count.
     std::vector<uint64_t> forced;
-    const int32_t counted = count_forced_cells(geometry, surface, state, state.unmet_records(),
-                                               controls.minimum_dihedral_degrees,
-                                               stats.unmet_forced_cells,
-                                               stats.unmet_unforced_cells,
-                                               &result.curve_rim_wedges, &forced);
+    const int32_t counted = count_forced_cells(
+        geometry, surface, state, state.unmet_records(), controls.minimum_dihedral_degrees,
+        stats.unmet_forced_cells, stats.unmet_unforced_cells, &result.curve_rim_wedges, &forced);
     if (counted != PHX_MC_OK) return counted;
     if (stats.unmet_forced_cells + stats.unmet_unforced_cells != stats.unmet_cells)
       return PHX_MC_INTERNAL_ERROR;
@@ -1257,8 +1300,7 @@ int32_t cad_mesh_volume(const cad::CadGeometry& geometry, cad::CurveDiscretizati
     std::vector<uint64_t> hard;
     for (const TetUnmetRecord& record : state.unmet_records()) {
       if (record.criterion == PHX_MC_TET_UNMET_SIZE) continue;
-      if (record.criterion == PHX_MC_TET_UNMET_UPPER_DIHEDRAL)
-        ++stats.unmet_upper_dihedral_cells;
+      if (record.criterion == PHX_MC_TET_UNMET_UPPER_DIHEDRAL) ++stats.unmet_upper_dihedral_cells;
       const bool shape = (record.criterion == PHX_MC_TET_UNMET_RADIUS_EDGE ||
                           record.criterion == PHX_MC_TET_UNMET_DIHEDRAL ||
                           record.criterion == PHX_MC_TET_UNMET_UPPER_DIHEDRAL) &&
@@ -1286,8 +1328,7 @@ int32_t cad_mesh_volume(const cad::CadGeometry& geometry, cad::CurveDiscretizati
     if (rows[v] != static_cast<int32_t>(v) || result.points[v] != surface.points[v])
       return PHX_MC_INTERNAL_ERROR;
   const auto& complex = state.complex();
-  const auto finite_count =
-      static_cast<std::size_t>(std::max<int64_t>(complex.finite_count, 0));
+  const auto finite_count = static_cast<std::size_t>(std::max<int64_t>(complex.finite_count, 0));
   result.tetrahedra.reserve(finite_count);
   result.regions.reserve(finite_count);
   // Each fixed surface triangle carries its own row index as its facet
@@ -1309,10 +1350,9 @@ int32_t cad_mesh_volume(const cad::CadGeometry& geometry, cad::CurveDiscretizati
         return PHX_MC_INTERNAL_ERROR;
       }
       auto& entry = result.boundary_faces[static_cast<std::size_t>(t)];
-      if (entry[0] < 0 ||
-          (region == surface.facet_regions[static_cast<std::size_t>(t)][0] &&
-           result.regions[static_cast<std::size_t>(entry[0])] !=
-               surface.facet_regions[static_cast<std::size_t>(t)][0])) {
+      if (entry[0] < 0 || (region == surface.facet_regions[static_cast<std::size_t>(t)][0] &&
+                           result.regions[static_cast<std::size_t>(entry[0])] !=
+                               surface.facet_regions[static_cast<std::size_t>(t)][0])) {
         entry = {cell, local};
       }
     }
@@ -1339,19 +1379,25 @@ int32_t cad_mesh_volume(const cad::CadGeometry& geometry, cad::CurveDiscretizati
   if (controls.geometry_order > 1) {
     const auto curve_start = std::chrono::steady_clock::now();
     const CadQuadraticInput input{
-        static_cast<int64_t>(result.points.size()), reinterpret_cast<const double*>(result.points.data()),
-        static_cast<int64_t>(surface_points), surface.vertex_dimensions.data(),
-        surface.vertex_entities.data(), static_cast<int64_t>(result.tetrahedra.size()),
+        static_cast<int64_t>(result.points.size()),
+        reinterpret_cast<const double*>(result.points.data()),
+        static_cast<int64_t>(surface_points),
+        surface.vertex_dimensions.data(),
+        surface.vertex_entities.data(),
+        static_cast<int64_t>(result.tetrahedra.size()),
         reinterpret_cast<const int32_t*>(result.tetrahedra.data()),
         static_cast<int64_t>(surface.triangles.size()),
-        reinterpret_cast<const int32_t*>(surface.triangles.data()), surface.triangle_patches.data(),
+        reinterpret_cast<const int32_t*>(surface.triangles.data()),
+        surface.triangle_patches.data(),
         reinterpret_cast<const double*>(surface.triangle_uv.data()),
         static_cast<int64_t>(surface.curve_edges.size()),
         reinterpret_cast<const int32_t*>(surface.curve_edges.data()),
         surface.curve_edge_curves.data(),
         reinterpret_cast<const double*>(surface.curve_edge_parameters.data()),
-        controls.minimum_relative_determinant, smallest,
-        controls.sampled_minimum_scaled_jacobian, controls.sampled_minimum_determinant_ratio};
+        controls.minimum_relative_determinant,
+        smallest,
+        controls.sampled_minimum_scaled_jacobian,
+        controls.sampled_minimum_determinant_ratio};
     if (controls.geometry_order == 2) {
       const int32_t curved = cad_quadratic_nodes(geometry, input, result.quadratic);
       stats.quadratic_ns = elapsed_ns(curve_start);

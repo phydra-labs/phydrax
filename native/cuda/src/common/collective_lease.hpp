@@ -20,8 +20,8 @@ namespace phx::collective {
 struct LeaseState;
 class PHX_COLLECTIVE_EXPORT CallGuard final {
  public:
-  CallGuard(int64_t lease_id, std::string_view configuration_id,
-            std::string_view call_id, int64_t ticket);
+  CallGuard(int64_t lease_id, std::string_view configuration_id, std::string_view call_id,
+            int64_t ticket);
   ~CallGuard();
   CallGuard(const CallGuard&) = delete;
   CallGuard& operator=(const CallGuard&) = delete;
@@ -31,6 +31,7 @@ class PHX_COLLECTIVE_EXPORT CallGuard final {
   void on_retire(const std::string& key, std::function<void(MPI_Comm)> callback);
   // Call only after stream completion, never merely after vendor enqueue.
   void complete();
+
  private:
   std::shared_ptr<LeaseState> lease_;
   std::unique_lock<std::mutex> lock_;
@@ -50,18 +51,20 @@ PHX_COLLECTIVE_EXPORT int phx_collective_validate_mpi_symbol(void* library_versi
 // process -> source MPI rank mapping. This library never calls MPI_Init/Finalize.
 // All participating ranks must belong to one MPI shared-memory domain;
 // admission releases its temporary communicator before publishing a lease.
-PHX_COLLECTIVE_EXPORT int phx_collective_create(
-    int64_t source_fortran, int32_t process_index, const int32_t* processes,
-    const int32_t* source_ranks, int32_t count, int32_t tag,
-    const char* agreement_id, const char* configuration_id, double timeout_seconds,
-    int64_t* lease_id);
+PHX_COLLECTIVE_EXPORT int phx_collective_create(int64_t source_fortran, int32_t process_index,
+                                                const int32_t* processes,
+                                                const int32_t* source_ranks, int32_t count,
+                                                int32_t tag, const char* agreement_id,
+                                                const char* configuration_id,
+                                                double timeout_seconds, int64_t* lease_id);
 PHX_COLLECTIVE_EXPORT int phx_collective_validate(int64_t lease_id);
 // call_ids concatenates count canonical 64-byte call fingerprints. The schedule
 // identity is derived from the actual transformed program, before numeric entry.
-PHX_COLLECTIVE_EXPORT int phx_collective_agree_program(int64_t lease_id, const char* schedule_identity);
-PHX_COLLECTIVE_EXPORT int phx_collective_begin(
-    int64_t lease_id, const char* call_ids, int32_t count,
-    const char* schedule_identity, int64_t* ticket);
+PHX_COLLECTIVE_EXPORT int phx_collective_agree_program(int64_t lease_id,
+                                                       const char* schedule_identity);
+PHX_COLLECTIVE_EXPORT int phx_collective_begin(int64_t lease_id, const char* call_ids,
+                                               int32_t count, const char* schedule_identity,
+                                               int64_t* ticket);
 PHX_COLLECTIVE_EXPORT int phx_collective_end(int64_t lease_id, int64_t ticket);
 PHX_COLLECTIVE_EXPORT int phx_collective_fail(int64_t lease_id, const char* reason);
 PHX_COLLECTIVE_EXPORT int phx_collective_retire(int64_t lease_id);

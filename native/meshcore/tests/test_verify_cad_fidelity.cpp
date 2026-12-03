@@ -117,25 +117,6 @@ struct Model {
 
 namespace fidelity_kernel_checks {
 
-using Vector = std::array<double, 3>;
-
-Vector add(const Vector& a, const Vector& b) { return {a[0] + b[0], a[1] + b[1], a[2] + b[2]}; }
-Vector scaled(double s, const Vector& a) { return {s * a[0], s * a[1], s * a[2]}; }
-Vector cross(const Vector& a, const Vector& b) {
-  return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
-}
-std::vector<double> concat(std::initializer_list<std::vector<double>> parts) {
-  std::vector<double> out;
-  for (const auto& part : parts) out.insert(out.end(), part.begin(), part.end());
-  return out;
-}
-std::vector<double> v3(const Vector& a) { return {a[0], a[1], a[2]}; }
-
-const Vector kE1{0.36, 0.48, 0.8};
-const Vector kE2{0.8, -0.6, 0.0};
-const Vector kAxis = cross(kE1, kE2);
-const Vector kOrigin{0.5, -1.25, 2.0};
-
 void spline_numerator_nets_reference() {
   static constexpr double reference[2][20] = {
 #include "spline_hessian_fixture.inc"
@@ -143,16 +124,16 @@ void spline_numerator_nets_reference() {
   const double third = 1.0 / 3.0;
   Model b;
   const int32_t surface = b.add(PHX_MC_CAD_NODE_BSPLINE_SURFACE, {1, 1, 2, 2},
-      {0, 0, 1, 1, 0, 0, 1, 1, 0, 0, third, 0, 1, third,
-       1, 0, third, 1, 1, third, 1, third, 2 * third, 1});
+                                {0, 0,     1, 1, 0,     0, 1, 1,     0, 0,     third,     0,
+                                 1, third, 1, 0, third, 1, 1, third, 1, third, 2 * third, 1});
   b.surface(surface);
   const phx_mc_cad_model model = b.view();
   CadGeometry geometry;
   PHX_CHECK(geometry.bind(model) == PHX_MC_OK);
   std::vector<double> lower_coefficients = b.reals, upper_coefficients = b.reals;
   for (int i : {10, 13, 16, 19, 21, 22})
-    upper_coefficients[i] = std::nextafter(upper_coefficients[i],
-                                           std::numeric_limits<double>::infinity());
+    upper_coefficients[i] =
+        std::nextafter(upper_coefficients[i], std::numeric_limits<double>::infinity());
   IntervalEvaluationWorkspace workspace;
   workspace.coefficient_lower = lower_coefficients.data();
   workspace.coefficient_upper = upper_coefficients.data();
@@ -161,13 +142,14 @@ void spline_numerator_nets_reference() {
   const double box_upper[2][2] = {{1, 0.5}, {0.5, 1}};
   for (int row = 0; row < 2; ++row) {
     double lower[18], upper[18];
-    PHX_CHECK(geometry.interval_jets(surface, box_lower[row], box_upper[row], 2,
-                                     lower, upper, workspace) == PHX_MC_OK);
+    PHX_CHECK(geometry.interval_jets(surface, box_lower[row], box_upper[row], 2, lower, upper,
+                                     workspace) == PHX_MC_OK);
     double net_lower[9], net_upper[9];
-    PHX_CHECK(fidelity_net_hessian(geometry, 0, workspace, box_lower[row],
-                                   box_upper[row], net_lower, net_upper) == PHX_MC_OK);
+    PHX_CHECK(fidelity_net_hessian(geometry, 0, workspace, box_lower[row], box_upper[row],
+                                   net_lower, net_upper) == PHX_MC_OK);
     const auto ulps = [](double x, int n, double direction) {
-      for (int k = 0; k < n; ++k) x = std::nextafter(x, direction);
+      for (int k = 0; k < n; ++k)
+        x = std::nextafter(x, direction);
       return x;
     };
     const double inf = std::numeric_limits<double>::infinity();
@@ -185,10 +167,11 @@ void spline_numerator_nets_placed() {
   for (int i = 0; i < 4; ++i)
     for (int j = 0; j < 3; ++j)
       values.insert(values.end(), {0.3 * i, 0.5 * j + 0.1 * i * i, 0.2 * ((i + j) % 3)});
-  for (int k = 0; k < 12; ++k) values.push_back(0.5 + 0.25 * ((3 * k) % 5));
+  for (int k = 0; k < 12; ++k)
+    values.push_back(0.5 + 0.25 * ((3 * k) % 5));
   const int32_t spline = b.add(PHX_MC_CAD_NODE_BSPLINE_SURFACE, {2, 2, 4, 3}, values);
-  const int32_t placed = b.add(PHX_MC_CAD_NODE_AFFINE, {spline, 3},
-                               {0.6, -0.8, 0, 0.8, 0.6, 0, 0, 0, 2, 1, 2, 3});
+  const int32_t placed =
+      b.add(PHX_MC_CAD_NODE_AFFINE, {spline, 3}, {0.6, -0.8, 0, 0.8, 0.6, 0, 0, 0, 2, 1, 2, 3});
   b.surface(placed);
   const phx_mc_cad_model model = b.view();
   CadGeometry geometry;
@@ -200,8 +183,8 @@ void spline_numerator_nets_placed() {
   for (const auto& box : boxes) {
     const double lo[2] = {box[0], box[2]}, hi[2] = {box[1], box[3]};
     double net_lower[9], net_upper[9];
-    PHX_CHECK(fidelity_net_hessian(geometry, 0, workspace, lo, hi, net_lower,
-                                   net_upper) == PHX_MC_OK);
+    PHX_CHECK(fidelity_net_hessian(geometry, 0, workspace, lo, hi, net_lower, net_upper) ==
+              PHX_MC_OK);
     for (int i = 0; i <= 20; ++i)
       for (int j = 0; j <= 20; ++j) {
         const double uv[2] = {lo[0] + (hi[0] - lo[0]) * i / 20, lo[1] + (hi[1] - lo[1]) * j / 20};
@@ -216,9 +199,31 @@ void spline_numerator_nets_placed() {
 }
 
 #if LDBL_MANT_DIG >= 113
+using Vector = std::array<double, 3>;
+
+Vector add(const Vector& a, const Vector& b) { return {a[0] + b[0], a[1] + b[1], a[2] + b[2]}; }
+Vector scaled(double s, const Vector& a) { return {s * a[0], s * a[1], s * a[2]}; }
+Vector cross(const Vector& a, const Vector& b) {
+  return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+}
+std::vector<double> concat(std::initializer_list<std::vector<double>> parts) {
+  std::vector<double> out;
+  for (const auto& part : parts)
+    out.insert(out.end(), part.begin(), part.end());
+  return out;
+}
+std::vector<double> v3(const Vector& a) { return {a[0], a[1], a[2]}; }
+
+const Vector kE1{0.36, 0.48, 0.8};
+const Vector kE2{0.8, -0.6, 0.0};
+const Vector kAxis = cross(kE1, kE2);
+const Vector kOrigin{0.5, -1.25, 2.0};
+
 using Quad = long double;
 static_assert(std::numeric_limits<Quad>::digits >= 113, "binary128 long double required");
-struct QJet { Quad v = 0, u = 0, w = 0, uu = 0, uw = 0, ww = 0; };
+struct QJet {
+  Quad v = 0, u = 0, w = 0, uu = 0, uw = 0, ww = 0;
+};
 QJet qconst(Quad c) { return {c, 0, 0, 0, 0, 0}; }
 QJet operator+(const QJet& a, const QJet& b) {
   return {a.v + b.v, a.u + b.u, a.w + b.w, a.uu + b.uu, a.uw + b.uw, a.ww + b.ww};
@@ -227,13 +232,19 @@ QJet operator-(const QJet& a, const QJet& b) {
   return {a.v - b.v, a.u - b.u, a.w - b.w, a.uu - b.uu, a.uw - b.uw, a.ww - b.ww};
 }
 QJet operator*(const QJet& a, const QJet& b) {
-  return {a.v * b.v, a.u * b.v + a.v * b.u, a.w * b.v + a.v * b.w,
+  return {a.v * b.v,
+          a.u * b.v + a.v * b.u,
+          a.w * b.v + a.v * b.w,
           a.uu * b.v + 2 * a.u * b.u + a.v * b.uu,
           a.uw * b.v + a.u * b.w + a.w * b.u + a.v * b.uw,
           a.ww * b.v + 2 * a.w * b.w + a.v * b.ww};
 }
 QJet qapply(const QJet& a, Quad f, Quad f1, Quad f2) {
-  return {f, f1 * a.u, f1 * a.w, f1 * a.uu + f2 * a.u * a.u, f1 * a.uw + f2 * a.u * a.w,
+  return {f,
+          f1 * a.u,
+          f1 * a.w,
+          f1 * a.uu + f2 * a.u * a.u,
+          f1 * a.uw + f2 * a.u * a.w,
           f1 * a.ww + f2 * a.w * a.w};
 }
 QJet qsin(const QJet& a) { return qapply(a, sinl(a.v), cosl(a.v), -sinl(a.v)); }
@@ -246,8 +257,12 @@ QVector quad_surface(const Model& b, int32_t node, const QJet& u, const QJet& v)
   const auto vec = [&](int at) {
     return QVector{qconst(r[at]), qconst(r[at + 1]), qconst(r[at + 2])};
   };
-  const auto lin = [&](const QJet& s, const QVector& a) { return QVector{s * a[0], s * a[1], s * a[2]}; };
-  const auto sum = [](const QVector& a, const QVector& c) { return QVector{a[0] + c[0], a[1] + c[1], a[2] + c[2]}; };
+  const auto lin = [&](const QJet& s, const QVector& a) {
+    return QVector{s * a[0], s * a[1], s * a[2]};
+  };
+  const auto sum = [](const QVector& a, const QVector& c) {
+    return QVector{a[0] + c[0], a[1] + c[1], a[2] + c[2]};
+  };
   const int32_t kind = b.kinds[static_cast<std::size_t>(node)];
   if (kind == PHX_MC_CAD_NODE_AFFINE) {
     const QVector inner = quad_surface(b, static_cast<int32_t>(ints[0]), u, v);
@@ -261,11 +276,13 @@ QVector quad_surface(const Model& b, int32_t node, const QJet& u, const QJet& v)
     const QVector profile = quad_surface(b, static_cast<int32_t>(ints[0]), v, v);
     const QVector origin = vec(0), axis = vec(3);
     QVector relative;
-    for (int i = 0; i < 3; ++i) relative[i] = profile[i] - origin[i];
+    for (int i = 0; i < 3; ++i)
+      relative[i] = profile[i] - origin[i];
     const QJet dot = relative[0] * axis[0] + relative[1] * axis[1] + relative[2] * axis[2];
     const QVector axial = lin(dot, axis);
     QVector radial, turned;
-    for (int i = 0; i < 3; ++i) radial[i] = relative[i] - axial[i];
+    for (int i = 0; i < 3; ++i)
+      radial[i] = relative[i] - axial[i];
     turned[0] = axis[1] * radial[2] - axis[2] * radial[1];
     turned[1] = axis[2] * radial[0] - axis[0] * radial[2];
     turned[2] = axis[0] * radial[1] - axis[1] * radial[0];
@@ -275,8 +292,7 @@ QVector quad_surface(const Model& b, int32_t node, const QJet& u, const QJet& v)
   const QVector o = vec(0), e1 = vec(3), e2 = vec(6);
   if (id == template_index("plane")) return sum(o, sum(lin(u, e1), lin(v, e2)));
   if (id == template_index("line3")) return sum(o, lin(v, e1));
-  if (id == template_index("exact_line3"))
-    return sum(lin(qconst(1) - v, o), lin(v, e1));
+  if (id == template_index("exact_line3")) return sum(lin(qconst(1) - v, o), lin(v, e1));
   const QVector axis = vec(9);
   const QVector ring = sum(lin(qcos(u), e1), lin(qsin(u), e2));
   if (id == template_index("cylinder")) return sum(o, sum(lin(qconst(r[12]), ring), lin(v, axis)));
@@ -303,7 +319,8 @@ void anchored_trigonometry() {
     starts.insert(starts.end(), {a, std::nextafter(a, -1e9), std::nextafter(a, 1e9), a + 1.0 / 128,
                                  a + 0.37 / 64});
   }
-  for (int k = -16; k <= 16; ++k) starts.push_back(k * (std::numbers::pi / 2));
+  for (int k = -16; k <= 16; ++k)
+    starts.push_back(k * (std::numbers::pi / 2));
   starts.insert(starts.end(), {0.0, 1e-300, -1e-300, 5e-324});
   const double widths[] = {0.0, 1e-300, 1e-15, 1e-9, 1e-3, 0.03, 0x1p-4, 0.07, 0.5, 3.0};
   std::mt19937_64 random(5);
@@ -323,9 +340,9 @@ void anchored_trigonometry() {
       const double ulp = 0x1p-52;
       PHX_CHECK(out[1] - out[0] <= (c.upper - c.lower) + 1.25 * width + 16 * ulp);
       PHX_CHECK(out[3] - out[2] <= (s.upper - s.lower) + 1.25 * width + 16 * ulp);
-      worst_excess = std::max({worst_excess,
-                               ((out[1] - out[0]) - (c.upper - c.lower)) / (width + ulp),
-                               ((out[3] - out[2]) - (s.upper - s.lower)) / (width + ulp)});
+      worst_excess =
+          std::max({worst_excess, ((out[1] - out[0]) - (c.upper - c.lower)) / (width + ulp),
+                    ((out[3] - out[2]) - (s.upper - s.lower)) / (width + ulp)});
     }
   std::printf("anchored trigonometry: worst (width - elementary width) / (w + ulp) = %.3f\n",
               worst_excess);
@@ -337,8 +354,8 @@ void interval_closed_forms() {
   const int32_t plane = b.add_template("plane", concat({v3(kOrigin), v3(kE1), v3(kE2)}));
   const int32_t cylinder =
       b.add_template("cylinder", concat({v3(kOrigin), v3(kE1), v3(kE2), v3(kAxis), {radius}}));
-  const int32_t cone = b.add_template(
-      "cone", concat({v3(kOrigin), v3(kE1), v3(kE2), v3(kAxis), {r0}, {angle}}));
+  const int32_t cone =
+      b.add_template("cone", concat({v3(kOrigin), v3(kE1), v3(kE2), v3(kAxis), {r0}, {angle}}));
   const int32_t sphere =
       b.add_template("sphere", concat({v3(kOrigin), v3(kE1), v3(kE2), v3(kAxis), {radius}}));
   const int32_t torus = b.add_template(
@@ -355,9 +372,11 @@ void interval_closed_forms() {
   const std::vector<double> placement{0, -1, 0, 1, 0, 0, 0, 0, 1, 1.0, 2.0, 3.0};
   const int32_t placed_revolution = b.add(PHX_MC_CAD_NODE_AFFINE, {revolution, 3}, placement);
   const int32_t placed_torus = b.add(PHX_MC_CAD_NODE_AFFINE, {torus, 3}, placement);
-  const std::vector<int32_t> nodes{plane, cylinder, cone, sphere, torus, revolution,
-                                   exact_revolution, placed_revolution, placed_torus};
-  for (int32_t node : nodes) b.surface(node);
+  const std::vector<int32_t> nodes{
+      plane,       cylinder, cone, sphere, torus, revolution, exact_revolution, placed_revolution,
+      placed_torus};
+  for (int32_t node : nodes)
+    b.surface(node);
   const phx_mc_cad_model model = b.view();
   CadGeometry geometry;
   PHX_CHECK(geometry.bind(model) == PHX_MC_OK);
@@ -373,21 +392,24 @@ void interval_closed_forms() {
         const double lo[2] = {uu(random) + shift, vv(random)};
         const double hi[2] = {lo[0] + width, lo[1] + width};
         double closed_lower[18], closed_upper[18];
-        PHX_CHECK(fidelity_closed_jets(geometry, static_cast<int32_t>(face),
-                                       workspace, lo, hi, closed_lower,
-                                       closed_upper) == PHX_MC_OK);
+        PHX_CHECK(fidelity_closed_jets(geometry, static_cast<int32_t>(face), workspace, lo, hi,
+                                       closed_lower, closed_upper) == PHX_MC_OK);
         for (int k = 0; k < 6; ++k) {
-          const double x[2] = {
-              k == 0 ? lo[0] : k == 1 ? hi[0] : std::min(hi[0], lo[0] + (hi[0] - lo[0]) * unit(random)),
-              k == 0 ? lo[1] : k == 1 ? hi[1] : std::min(hi[1], lo[1] + (hi[1] - lo[1]) * unit(random))};
+          const double x[2] = {k == 0   ? lo[0]
+                               : k == 1 ? hi[0]
+                                        : std::min(hi[0], lo[0] + (hi[0] - lo[0]) * unit(random)),
+                               k == 0   ? lo[1]
+                               : k == 1 ? hi[1]
+                                        : std::min(hi[1], lo[1] + (hi[1] - lo[1]) * unit(random))};
           const QJet qu{static_cast<Quad>(x[0]), 1, 0, 0, 0, 0};
           const QJet qv{static_cast<Quad>(x[1]), 0, 1, 0, 0, 0};
           const QVector exact = quad_surface(b, nodes[face], qu, qv);
           for (int axis = 0; axis < 3; ++axis) {
-            const Quad terms[6] = {exact[axis].v, exact[axis].u, exact[axis].w,
+            const Quad terms[6] = {exact[axis].v,  exact[axis].u,  exact[axis].w,
                                    exact[axis].uu, exact[axis].uw, exact[axis].ww};
             for (int t = 0; t < 6; ++t)
-              PHX_CHECK(quad_inside(terms[t], closed_lower[3 * t + axis], closed_upper[3 * t + axis]));
+              PHX_CHECK(
+                  quad_inside(terms[t], closed_lower[3 * t + axis], closed_upper[3 * t + axis]));
           }
           double lower[18], upper[18];
           PHX_CHECK(geometry.interval_jets(nodes[face], x, x, 2, lower, upper, workspace) ==
@@ -406,13 +428,12 @@ void interval_closed_forms() {
 void spline_kink_fidelity() {
   for (int degree : {1, 2}) {
     Model b;
-    const std::vector<double> knots = degree == 1
-        ? std::vector<double>{0, 0, 0.5, 1, 1}
-        : std::vector<double>{0, 0, 0, 0.5, 0.5, 1, 1, 1};
-    const std::vector<double> x = degree == 1
-        ? std::vector<double>{0, 0.5, 1} : std::vector<double>{0, 0.25, 0.5, 0.75, 1};
-    const std::vector<double> z = degree == 1
-        ? std::vector<double>{0, 1, 0} : std::vector<double>{0, 0, 1, 0, 0};
+    const std::vector<double> knots = degree == 1 ? std::vector<double>{0, 0, 0.5, 1, 1}
+                                                  : std::vector<double>{0, 0, 0, 0.5, 0.5, 1, 1, 1};
+    const std::vector<double> x =
+        degree == 1 ? std::vector<double>{0, 0.5, 1} : std::vector<double>{0, 0.25, 0.5, 0.75, 1};
+    const std::vector<double> z =
+        degree == 1 ? std::vector<double>{0, 1, 0} : std::vector<double>{0, 0, 1, 0, 0};
     std::vector<double> values = knots;
     values.insert(values.end(), {0, 0, 1, 1});
     for (std::size_t i = 0; i < x.size(); ++i)
@@ -449,8 +470,10 @@ void run_all() {
   anchored_trigonometry();
   interval_closed_forms();
 #else
-  std::printf("anchored_trigonometry, interval_closed_forms: skipped (long double has %d "
-              "mantissa bits; the reference needs binary128)\n", LDBL_MANT_DIG);
+  std::printf(
+      "anchored_trigonometry, interval_closed_forms: skipped (long double has %d "
+      "mantissa bits; the reference needs binary128)\n",
+      LDBL_MANT_DIG);
 #endif
   spline_kink_fidelity();
 }
@@ -496,23 +519,26 @@ Verdict verify(const Model& model, const Mesh& mesh, double tolerance, int32_t d
                const double* quadratic_nodes = nullptr) {
   const phx_mc_cad_model view = model.view();
   const auto rows = mesh.face_rows.size();
-  Verdict verdict{0, std::vector<double>(rows, kSentinel), std::vector<int32_t>(rows, -7),
-                  std::vector<int32_t>(rows, -7), std::vector<int32_t>(rows, -7), kSentinel,
+  Verdict verdict{0,
+                  std::vector<double>(rows, kSentinel),
+                  std::vector<int32_t>(rows, -7),
+                  std::vector<int32_t>(rows, -7),
+                  std::vector<int32_t>(rows, -7),
+                  kSentinel,
                   std::vector<phx_mc_fidelity_finding>(64)};
   int64_t evidence_count = 0;
   verdict.status = phx_mc_verify_cad_trace_fidelity(
       &view, static_cast<int64_t>(model.reals.size()), model.reals.data(), model.reals.data(),
-      static_cast<int64_t>(mesh.points.size() / 3), mesh.points.data(),
-      static_cast<int64_t>(rows), mesh.triangles.data(), mesh.face_rows.data(), mesh.uv.data(),
+      static_cast<int64_t>(mesh.points.size() / 3), mesh.points.data(), static_cast<int64_t>(rows),
+      mesh.triangles.data(), mesh.face_rows.data(), mesh.uv.data(),
       static_cast<int64_t>(mesh.mesh_triangles.size() / 3), mesh.mesh_triangles.data(),
-      mesh.chart_to_mesh.data(), static_cast<int64_t>(mesh.use_patch.size()),
-      mesh.use_patch.data(), mesh.use_range.data(), mesh.loop_count,
-      static_cast<int64_t>(mesh.chord_use.size()), mesh.chord_use.data(), mesh.chord_loop.data(),
-      mesh.chord_uv.data(), mesh.chord_range.data(), mesh.edge_chord.data(), tolerance, depth,
-      static_cast<int64_t>(rows), verdict.upper.data(), verdict.item_status.data(),
-      verdict.reasons.data(), verdict.subdivisions.data(), &verdict.maximum,
-      static_cast<int64_t>(verdict.findings.size()), verdict.findings.data(), &evidence_count,
-      quadratic_nodes, nullptr);
+      mesh.chart_to_mesh.data(), static_cast<int64_t>(mesh.use_patch.size()), mesh.use_patch.data(),
+      mesh.use_range.data(), mesh.loop_count, static_cast<int64_t>(mesh.chord_use.size()),
+      mesh.chord_use.data(), mesh.chord_loop.data(), mesh.chord_uv.data(), mesh.chord_range.data(),
+      mesh.edge_chord.data(), tolerance, depth, static_cast<int64_t>(rows), verdict.upper.data(),
+      verdict.item_status.data(), verdict.reasons.data(), verdict.subdivisions.data(),
+      &verdict.maximum, static_cast<int64_t>(verdict.findings.size()), verdict.findings.data(),
+      &evidence_count, quadratic_nodes, nullptr);
   verdict.findings.resize(static_cast<std::size_t>(std::max<int64_t>(evidence_count, 0)));
   return verdict;
 }
@@ -530,7 +556,8 @@ double sampled_interpolation_error(const double* uv, const double* points, Surfa
       const std::array<double, 3> s = surface(u, v);
       double squared = 0.0;
       for (int axis = 0; axis < 3; ++axis) {
-        const double linear = w[0] * points[axis] + w[1] * points[3 + axis] + w[2] * points[6 + axis];
+        const double linear =
+            w[0] * points[axis] + w[1] * points[3 + axis] + w[2] * points[6 + axis];
         squared += (s[axis] - linear) * (s[axis] - linear);
       }
       worst = std::max(worst, std::sqrt(squared));
@@ -555,8 +582,8 @@ void intersection_seam_leaf() {
   add_chart(reals, {0, 0, 0, 0}, {1, 0, 1, 0}, {0, -0.1, -0.1, -0.1, 1, 0.1, 1.1, 0.1}, inverse);
   add_chart(reals, {1, 0, 1, 0}, {1.01, 0, 1.01, 0}, {1, -0.1, 0.9, -0.1, 1.01, 0.1, 1.11, 0.1},
             inverse);
-  const int32_t line = m.add(PHX_MC_CAD_NODE_INTERSECTION, {first, second, 2, 0, -1, -1, 0, 0, 0},
-                             reals);
+  const int32_t line =
+      m.add(PHX_MC_CAD_NODE_INTERSECTION, {first, second, 2, 0, -1, -1, 0, 0, 0}, reals);
   const int32_t swept = m.add(PHX_MC_CAD_NODE_EXTRUSION, {line}, {0, 0, 1});
   m.surface(swept);
   const phx_mc_cad_model view = m.view();
@@ -602,13 +629,12 @@ void intersection_seam_lens() {
   const double w[3] = {0.49994, 0.99994, 1.015625};
   std::vector<double> reals{0.0, 0.0};
   for (int c = 0; c < 2; ++c)
-    add_chart(reals, {w[c], 0.5 * w[c] * w[c], w[c], 0}, {w[c + 1], 0.5 * w[c + 1] * w[c + 1],
-                                                          w[c + 1], 0},
-              box, inverse);
-  const int32_t point = m.add(PHX_MC_CAD_NODE_INTERSECTION,
-                              {plane, carrier, 2, 0, -1, -1, 0, 2, 2}, reals);
-  const int32_t pcurve = m.add(PHX_MC_CAD_NODE_INTERSECTION,
-                               {plane, carrier, 2, 1, -1, -1, 0, 2, 2}, reals);
+    add_chart(reals, {w[c], 0.5 * w[c] * w[c], w[c], 0},
+              {w[c + 1], 0.5 * w[c + 1] * w[c + 1], w[c + 1], 0}, box, inverse);
+  const int32_t point =
+      m.add(PHX_MC_CAD_NODE_INTERSECTION, {plane, carrier, 2, 0, -1, -1, 0, 2, 2}, reals);
+  const int32_t pcurve =
+      m.add(PHX_MC_CAD_NODE_INTERSECTION, {plane, carrier, 2, 1, -1, -1, 0, 2, 2}, reals);
   m.surface(plane);
   m.corner(0, 0, 0);
   m.curve(point, 0, 0);
@@ -637,16 +663,16 @@ void intersection_seam_lens() {
     truth = std::max(truth, std::hypot(du, dv));
   }
   double cap = 0.0, padded[4];
-  const int32_t status = fidelity_trim_lens(geometry, 0, 0, chord, parameters, workspace, &cap,
-                                            padded);
+  const int32_t status =
+      fidelity_trim_lens(geometry, 0, 0, chord, parameters, workspace, &cap, padded);
   std::printf("seam lens: status %d cap %.6e sampled %.6e\n", status, cap, truth);
   PHX_CHECK(status != PHX_MC_OK || cap >= truth);
 }
 
 double segment_distance(const double* p, const double* a, const double* b) {
   const double ab[2] = {b[0] - a[0], b[1] - a[1]}, ap[2] = {p[0] - a[0], p[1] - a[1]};
-  const double s = std::clamp((ab[0] * ap[0] + ab[1] * ap[1]) / (ab[0] * ab[0] + ab[1] * ab[1]),
-                              0.0, 1.0);
+  const double s =
+      std::clamp((ab[0] * ap[0] + ab[1] * ap[1]) / (ab[0] * ab[0] + ab[1] * ab[1]), 0.0, 1.0);
   return std::hypot(ap[0] - s * ab[0], ap[1] - s * ab[1]);
 }
 
@@ -664,9 +690,9 @@ void intersection_seam_lens_demo() {
   const auto gy = [&](double w) { return w <= 1.0 ? 0.0 : -c * (w - 1.0) * (w - 1.0) / 2; };
   Model m;
   const int32_t plane = m.add_template("plane", {0, 0, 0, 1, 0, 0, 0, 1, 0});
-  const int32_t spline = m.add(PHX_MC_CAD_NODE_BSPLINE_CURVE, {2, 4, 3},
-                               {0, 0, 0, 1, 2, 2, 2, -1.5, 0, 0, -1, 0, 0, 0, 0, 0, 0.5, -c / 2,
-                                0, 1, 1, 1, 1});
+  const int32_t spline =
+      m.add(PHX_MC_CAD_NODE_BSPLINE_CURVE, {2, 4, 3},
+            {0, 0, 0, 1, 2, 2, 2, -1.5, 0, 0, -1, 0, 0, 0, 0, 0, 0.5, -c / 2, 0, 1, 1, 1, 1});
   const int32_t carrier = m.add(PHX_MC_CAD_NODE_EXTRUSION, {spline}, {0, 0, 1});
   std::vector<double> reals{0.0, 0.0};
   const std::array<double, 9> inverse{1, 0, 0, 0, 1, 0, 0, 0, -1};
@@ -674,8 +700,8 @@ void intersection_seam_lens_demo() {
             {gx(wa) - 1, -1, wa, -1, gx(ws) + 1, 1, ws, 1}, inverse);
   add_chart(reals, {gx(ws), gy(ws), ws, 0}, {gx(we), gy(we), we, 0},
             {gx(ws) - 1, -1, ws, -1, gx(we) + 1, 1, we, 1}, inverse);
-  const int32_t pcurve = m.add(PHX_MC_CAD_NODE_INTERSECTION,
-                               {plane, carrier, 2, 1, -1, -1, 0, 2, 2}, reals);
+  const int32_t pcurve =
+      m.add(PHX_MC_CAD_NODE_INTERSECTION, {plane, carrier, 2, 1, -1, -1, 0, 2, 2}, reals);
   const double a[2] = {gx(wa + (1 - alpha) * dw0), 0.0}, b[2] = {gx(we), gy(we)}, cc[2] = {0, -1};
   const int32_t bc = m.add_template("line2", {b[0], b[1], cc[0] - b[0], cc[1] - b[1]});
   const int32_t ca = m.add_template("line2", {cc[0], cc[1], a[0] - cc[0], a[1] - cc[1]});
@@ -727,9 +753,9 @@ void intersection_seam_lens_demo() {
 // left out of the knot scan.
 void clamped_domain_end() {
   Model m;
-  const int32_t surface = m.add(PHX_MC_CAD_NODE_BSPLINE_SURFACE, {1, 1, 2, 2},
-                                {0, 0, 1, 1, 0, 0, 1, 1,
-                                 0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 1, 0, 1, 1, 1, 1});
+  const int32_t surface =
+      m.add(PHX_MC_CAD_NODE_BSPLINE_SURFACE, {1, 1, 2, 2},
+            {0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 1, 0, 1, 1, 1, 1});
   m.surface(surface);
   const phx_mc_cad_model view = m.view();
   CadGeometry geometry;
@@ -743,7 +769,8 @@ void clamped_domain_end() {
   });
   PHX_CHECK(truth >= 0.2499);
   const auto result = fidelity_triangle(geometry, 0, points, uv, 1.0, 8, workspace);
-  std::printf("clamped domain end: status %d upper %.6e sampled %.6e\n", result.status, result.upper, truth);
+  std::printf("clamped domain end: status %d upper %.6e sampled %.6e\n", result.status,
+              result.upper, truth);
   PHX_CHECK(result.status == PHX_MC_OK && result.upper >= truth);
 }
 
@@ -777,7 +804,8 @@ ArcFixture arc_fixture() {
   m.close_loop(0);
   Mesh& mesh = f.mesh;
   const std::array<std::array<double, 2>, 4> vertex{a, b, c, d};
-  for (const auto& p : vertex) mesh.points.insert(mesh.points.end(), {p[0], p[1], 0.0});
+  for (const auto& p : vertex)
+    mesh.points.insert(mesh.points.end(), {p[0], p[1], 0.0});
   mesh.triangles = {0, 1, 2, 0, 2, 3, 2, 1, 3};
   mesh.face_rows.assign(3, 0);
   for (int64_t id : mesh.triangles)
@@ -872,15 +900,15 @@ void sliver_edge_in_mesh() {
   Model m;
   const int32_t sphere = m.add_template("sphere", {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1});
   const double top = std::numbers::pi / 2;
-  const std::array<std::array<double, 2>, 4> c{{{0, top - 0.125}, {1, top - 0.125}, {1, top},
-                                                {0, top}}};
+  const std::array<std::array<double, 2>, 4> c{
+      {{0, top - 0.125}, {1, top - 0.125}, {1, top}, {0, top}}};
   m.surface(sphere);
   const int32_t space = m.add_template("line3", {0, 0, 0, 1, 0, 0});
   m.corner(0, 0, 0), m.corner(0, 0, 0), m.corner(0, 0, 1);
   m.curve(space, 0, 1), m.curve(space, 1, 2), m.curve(space, 2, 0);
   const auto line = [&](int from, int to) {
-    return m.add_template("line2", {c[from][0], c[from][1], c[to][0] - c[from][0],
-                                    c[to][1] - c[from][1]});
+    return m.add_template("line2",
+                          {c[from][0], c[from][1], c[to][0] - c[from][0], c[to][1] - c[from][1]});
   };
   m.use(0, 0, 0, 1, line(0, 1));
   m.use(0, 1, 0, 1, line(1, 2));
@@ -894,8 +922,8 @@ void sliver_edge_in_mesh() {
   Mesh mesh;
   for (int k : {0, 1, 2, 0}) {
     double xyz[3];
-    PHX_CHECK(geometry.jets(sphere, c[static_cast<std::size_t>(k)].data(), 0, xyz,
-                            point_workspace));
+    PHX_CHECK(
+        geometry.jets(sphere, c[static_cast<std::size_t>(k)].data(), 0, xyz, point_workspace));
     mesh.points.insert(mesh.points.end(), xyz, xyz + 3);
   }
   mesh.triangles = {0, 1, 2, 0, 2, 2};
@@ -950,8 +978,8 @@ void sliver_segment_in_mesh_demo() {
     for (int k = 0; k < 3; ++k) {
       const auto& from = (*corners)[static_cast<std::size_t>(k)];
       const auto& to = (*corners)[static_cast<std::size_t>((k + 1) % 3)];
-      lines.push_back(m.add_template("line2", {from[0], from[1], to[0] - from[0],
-                                               to[1] - from[1]}));
+      lines.push_back(
+          m.add_template("line2", {from[0], from[1], to[0] - from[0], to[1] - from[1]}));
     }
   const int32_t space = m.add_template("line3", {0, 0, 0, 1, 0, 0});
   m.surface(sphere);
@@ -973,7 +1001,8 @@ void sliver_segment_in_mesh_demo() {
   mesh.triangles = {0, 0, 1, 0, 2, 3};
   mesh.face_rows = {0, 1};
   for (const auto* corners : {&sliver, &flat})
-    for (const auto& p : *corners) mesh.uv.insert(mesh.uv.end(), p.begin(), p.end());
+    for (const auto& p : *corners)
+      mesh.uv.insert(mesh.uv.end(), p.begin(), p.end());
   mesh.mesh_triangles = {0, 2, 3};
   mesh.chart_to_mesh = {-1, 0};
   mesh.edge_chord = {0, 1, 2, 3, 4, 5};
@@ -990,8 +1019,9 @@ void sliver_segment_in_mesh_demo() {
       mesh.chord_range.insert(mesh.chord_range.end(), {0.0, 1.0});
     }
   const Verdict verdict = verify(m, mesh, 0.1, 8);
-  std::printf("pole sliver (missing edge): status %d row 0 status %d upper %.6e; S(apex) x = %.6f\n",
-              verdict.status, verdict.item_status[0], verdict.upper[0], apex[0]);
+  std::printf(
+      "pole sliver (missing edge): status %d row 0 status %d upper %.6e; S(apex) x = %.6f\n",
+      verdict.status, verdict.item_status[0], verdict.upper[0], apex[0]);
   bool link = false;
   for (const auto& finding : verdict.findings)
     link |= finding.kind == PHX_MC_FIDELITY_CHART_MESH_LINK && finding.triangle == 0;
@@ -1006,14 +1036,16 @@ void empty_mesh_demo() {
   const double p[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
   const int32_t plane = m.add_template("plane", {0, 0, 0, 1, 0, 0, 0, 1, 0});
   std::vector<int32_t> lines;
+  lines.reserve(4);
   for (int k = 0; k < 4; ++k)
-    lines.push_back(m.add_template("line2", {p[k][0], p[k][1], p[(k + 1) % 4][0] - p[k][0],
-                                             p[(k + 1) % 4][1] - p[k][1]}));
+    lines.push_back(m.add_template(
+        "line2", {p[k][0], p[k][1], p[(k + 1) % 4][0] - p[k][0], p[(k + 1) % 4][1] - p[k][1]}));
   const int32_t space = m.add_template("line3", {0, 0, 0, 1, 0, 0});
   m.surface(plane);
   m.corner(0, 0, 0);
   m.curve(space, 0, 0);
-  for (int k = 0; k < 4; ++k) m.use(0, 0, 0.0, 1.0, lines[static_cast<std::size_t>(k)]);
+  for (int k = 0; k < 4; ++k)
+    m.use(0, 0, 0.0, 1.0, lines[static_cast<std::size_t>(k)]);
   m.close_loop(0);
   Mesh mesh;
   mesh.use_patch = {0, 0, 0, 0};
@@ -1029,11 +1061,10 @@ void empty_mesh_demo() {
 // across it is refused. Fault caught: |DS| over a box with a discontinuity.
 void lens_requires_lipschitz_surface() {
   Model m;
-  const int32_t surface = m.add(
-      PHX_MC_CAD_NODE_BSPLINE_SURFACE, {1, 1, 4, 2},
-      {0, 0, 0.5, 0.5, 1, 1, 0, 0, 1, 1,
-       0, 0, 0, 0, 1, 0, 0.5, 0, 0, 0.5, 1, 0, 0.5, 0, 1, 0.5, 1, 1, 1, 0, 1, 1, 1, 1,
-       1, 1, 1, 1, 1, 1, 1, 1});
+  const int32_t surface =
+      m.add(PHX_MC_CAD_NODE_BSPLINE_SURFACE, {1, 1, 4, 2},
+            {0, 0,   0.5, 0.5, 1,   1, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0, 0.5, 0, 0, 0.5, 1,
+             0, 0.5, 0,   1,   0.5, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1,   1, 1, 1,   1});
   const int32_t pcurve = m.add_template("line2", {0.25, 0.5, 0.5, 0.0});
   const int32_t space = m.add_template("line3", {0, 0, 0, 1, 0, 0});
   m.surface(surface);
@@ -1048,8 +1079,8 @@ void lens_requires_lipschitz_surface() {
   m.bind_bounds(workspace);
   const double chord[4] = {0.25, 0.5, 0.75, 0.5}, parameters[2] = {0.0, 1.0};
   double cap = 0.0, padded[4];
-  const int32_t status = fidelity_trim_lens(geometry, 0, 0, chord, parameters, workspace, &cap,
-                                            padded);
+  const int32_t status =
+      fidelity_trim_lens(geometry, 0, 0, chord, parameters, workspace, &cap, padded);
   std::printf("lens over jump: status %d cap %.6e\n", status, cap);
   PHX_CHECK(status == PHX_MC_UNRESOLVED);
 }
@@ -1062,12 +1093,13 @@ int32_t parabola_carrier(Model& m, int32_t& plane, double ua, double ub, int64_t
   std::vector<double> r = {0, 0, 0, 1, 1, 1, 0, 0, 1, 1};
   const double cx[3] = {0, 0.5, 1}, cy[3] = {0, 0, 1};
   for (int i = 0; i < 3; ++i)
-    for (int j = 0; j < 2; ++j) r.insert(r.end(), {cx[i], cy[i], double(j)});
+    for (int j = 0; j < 2; ++j)
+      r.insert(r.end(), {cx[i], cy[i], double(j)});
   r.insert(r.end(), 6, 1.0);
   const int32_t spline = m.add(PHX_MC_CAD_NODE_BSPLINE_SURFACE, {2, 1, 3, 2}, r);
   return m.add(PHX_MC_CAD_NODE_INTERSECTION, {plane, spline, 1, output, -1, -1, 0, 2},
-               {1.0, 0.0, 0, 0, ua, 0.5, 0, 0, ub, 0.5, -1, -1, ua, 0.25, 2, 2, ub, 0.75,
-                1, 0, 0, 0, 1, 0, 0, 0, -1});
+               {1.0, 0.0, 0,  0,    ua, 0.5, 0, 0, ub, 0.5, -1, -1, ua, 0.25,
+                2,   2,   ub, 0.75, 1,  0,   0, 0, 1,  0,   0,  0,  -1});
 }
 
 // Interior carrier lens: the trim chord over u in [1/4, 1/4 + 1/32]; the arc is 2.16e-4
@@ -1166,9 +1198,10 @@ void carrier_inside_domain_leaf() {
     for (const double factor : {4.0, 2.0, 1.25}) {
       const double tolerance = factor * truth;
       const auto result = fidelity_triangle(geometry, 0, points, uv, tolerance, 8, workspace);
-      std::printf("A leaf (%s) tolerance %.4g (x%g sampled): status %d upper %.6e splits %d "
-                  "(sampled %.6e)\n", name[kind], tolerance, factor, result.status, result.upper,
-                  result.subdivisions, truth);
+      std::printf(
+          "A leaf (%s) tolerance %.4g (x%g sampled): status %d upper %.6e splits %d "
+          "(sampled %.6e)\n",
+          name[kind], tolerance, factor, result.status, result.upper, result.subdivisions, truth);
       PHX_CHECK(result.status != PHX_MC_OK || result.upper >= truth);
       if (factor >= 2.0) PHX_CHECK(result.status == PHX_MC_OK && result.subdivisions <= 16);
       // S is quadratic in t with a constant Hessian here: the remainder about
@@ -1282,12 +1315,14 @@ void hole_orientation_demo() {
   m.corner(0, 0, 0);
   m.curve(m.add_template("line3", {0, 0, 0, 1, 0, 0}), 0, 0);
   for (int k = 0; k < 4; ++k)
-    m.use(0, 0, 0, 1, m.add_template("line2", {o[k][0], o[k][1], o[(k + 1) % 4][0] - o[k][0],
-                                               o[(k + 1) % 4][1] - o[k][1]}));
+    m.use(0, 0, 0, 1,
+          m.add_template("line2", {o[k][0], o[k][1], o[(k + 1) % 4][0] - o[k][0],
+                                   o[(k + 1) % 4][1] - o[k][1]}));
   m.close_loop(0);
   for (int k = 0; k < 3; ++k)
-    m.use(0, 0, 0, 1, m.add_template("line2", {h[k][0], h[k][1], h[(k + 1) % 3][0] - h[k][0],
-                                               h[(k + 1) % 3][1] - h[k][1]}));
+    m.use(0, 0, 0, 1,
+          m.add_template("line2", {h[k][0], h[k][1], h[(k + 1) % 3][0] - h[k][0],
+                                   h[(k + 1) % 3][1] - h[k][1]}));
   m.close_loop(0);
   Mesh base;
   base.points = {0, 0, 0, 4, 0, 0, 4, 4, 0, 0, 4, 0, 1, 1, 0, 1, 3, 0, 3, 1, 0};
@@ -1298,15 +1333,15 @@ void hole_orientation_demo() {
   base.chord_use = {0, 1, 2, 3, 4, 5, 6};
   base.chord_loop = {0, 0, 0, 0, 1, 1, 1};
   for (int k = 0; k < 4; ++k) {
-    base.chord_uv.insert(base.chord_uv.end(), {o[k][0], o[k][1], o[(k + 1) % 4][0],
-                                               o[(k + 1) % 4][1]});
+    base.chord_uv.insert(base.chord_uv.end(),
+                         {o[k][0], o[k][1], o[(k + 1) % 4][0], o[(k + 1) % 4][1]});
     base.chord_range.insert(base.chord_range.end(), {0, 1});
   }
   Mesh filled = base;
   filled.use_range = m.use_ranges;
   for (int k = 0; k < 3; ++k) {
-    filled.chord_uv.insert(filled.chord_uv.end(), {h[k][0], h[k][1], h[(k + 1) % 3][0],
-                                                   h[(k + 1) % 3][1]});
+    filled.chord_uv.insert(filled.chord_uv.end(),
+                           {h[k][0], h[k][1], h[(k + 1) % 3][0], h[(k + 1) % 3][1]});
     filled.chord_range.insert(filled.chord_range.end(), {0, 1});
   }
   filled.triangles = {0, 1, 2, 0, 2, 3, 4, 5, 6};
@@ -1317,8 +1352,8 @@ void hole_orientation_demo() {
   Mesh reversed = base;
   reversed.use_range = m.use_ranges;
   for (int k = 0; k < 3; ++k) {
-    reversed.chord_uv.insert(reversed.chord_uv.end(), {h[(k + 1) % 3][0], h[(k + 1) % 3][1],
-                                                       h[k][0], h[k][1]});
+    reversed.chord_uv.insert(reversed.chord_uv.end(),
+                             {h[(k + 1) % 3][0], h[(k + 1) % 3][1], h[k][0], h[k][1]});
     reversed.chord_range.insert(reversed.chord_range.end(), {1, 0});
     std::swap(reversed.use_range[2 * (4 + k)], reversed.use_range[2 * (4 + k) + 1]);
   }
@@ -1338,8 +1373,7 @@ void surface_without_loop_demo() {
   Model m;
   m.surface(m.add_template("sphere", {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1}));
   const Verdict verdict = verify(m, Mesh{}, 1e-6, 8);
-  std::printf("surface on no loop: status %d maximum %g\n", verdict.status,
-              verdict.maximum);
+  std::printf("surface on no loop: status %d maximum %g\n", verdict.status, verdict.maximum);
   PHX_CHECK(verdict.status == PHX_MC_INVALID_INPUT && verdict.maximum == kSentinel);
 }
 
@@ -1400,8 +1434,8 @@ void pole_chart_rows() {
       // a box holding the stencil (up to the O(step^2) stencil error).
       const double x = 0.5 * (image[0] + image[1]), y = 0.5 * (image[2] + image[3]), e = 1e-3;
       const double wide_lower[2] = {x - e, y - e}, wide_upper[2] = {x + e, y + e};
-      PHX_CHECK(fidelity_pole_jets(geometry, 0, workspace, sigma, wide_lower, wide_upper, lo,
-                                   hi) == PHX_MC_OK);
+      PHX_CHECK(fidelity_pole_jets(geometry, 0, workspace, sigma, wide_lower, wide_upper, lo, hi) ==
+                PHX_MC_OK);
       for (int axis = 0; axis < 3; ++axis) {
         const auto at = [&](double dx, double dy) {
           return reference(x + dx, y + dy, sigma)[static_cast<std::size_t>(axis)];
@@ -1414,7 +1448,11 @@ void pole_chart_rows() {
         PHX_CHECK(lo[9 + axis] - 1e-5 <= syy && syy <= hi[9 + axis] + 1e-5);
       }
     }
-  struct Row { const char* name; std::array<double, 6> uv; int mask; };
+  struct Row {
+    const char* name;
+    std::array<double, 6> uv;
+    int mask;
+  };
   // Unit-sphere colatitudes 0.2 (ring 1) and 0.4 (ring 2), ring 1 every pi/4.
   const double r1 = top - 0.2, r2 = top - 0.4;
   constexpr double pi = std::numbers::pi;
@@ -1447,20 +1485,23 @@ void pole_chart_rows() {
           const auto s = reference(x, y, sigma);
           double deviation = 0.0, radius = 0.0;
           for (int axis = 0; axis < 3; ++axis) {
-            const double p = w[0] * points[axis] + w[1] * points[3 + axis] + w[2] * points[6 + axis];
-            deviation += (s[static_cast<std::size_t>(axis)] - p) * (s[static_cast<std::size_t>(axis)] - p);
+            const double p =
+                w[0] * points[axis] + w[1] * points[3 + axis] + w[2] * points[6 + axis];
+            deviation +=
+                (s[static_cast<std::size_t>(axis)] - p) * (s[static_cast<std::size_t>(axis)] - p);
             radius += (p - center[axis]) * (p - center[axis]);
           }
           sampled = std::max(sampled, std::sqrt(deviation));
           distance = std::max(distance, std::fabs(std::sqrt(radius) - r));
         }
-      const auto pole = fidelity_pole_triangle(geometry, 0, points, uv, sigma, row.mask,
-                                               tolerance, 12, workspace);
+      const auto pole = fidelity_pole_triangle(geometry, 0, points, uv, sigma, row.mask, tolerance,
+                                               12, workspace);
       const auto chart = fidelity_triangle(geometry, 0, points, uv, tolerance, 12, workspace);
-      std::printf("P pole chart (%s, sigma %d): status %d reason %d splits %d upper %.6e sampled "
-                  "%.6e distance %.6e uv-chart status %d upper %.6e\n",
-                  row.name, sigma, pole.status, pole.reason, pole.subdivisions, pole.upper,
-                  sampled, distance, chart.status, chart.upper);
+      std::printf(
+          "P pole chart (%s, sigma %d): status %d reason %d splits %d upper %.6e sampled "
+          "%.6e distance %.6e uv-chart status %d upper %.6e\n",
+          row.name, sigma, pole.status, pole.reason, pole.subdivisions, pole.upper, sampled,
+          distance, chart.status, chart.upper);
       PHX_CHECK(pole.status == PHX_MC_OK && pole.upper <= tolerance && pole.upper >= sampled &&
                 pole.upper >= distance && sampled >= distance);
       // A displaced vertex (pole for the fan row, ring otherwise) by 0.05 r
@@ -1481,8 +1522,8 @@ void pole_chart_rows() {
   // A corner past the pole latitude has no colatitude.
   const double past[6] = {0, std::nextafter(top, 4.0), 0, 1, 1, 1};
   double past_points[9] = {0, 0, 3, 2.5, -0.25, 1, 0.5, 1.75, 1};
-  const auto beyond = fidelity_pole_triangle(geometry, 0, past_points, past, 1, 0, 1.0, 8,
-                                             workspace);
+  const auto beyond =
+      fidelity_pole_triangle(geometry, 0, past_points, past, 1, 0, 1.0, 8, workspace);
   PHX_CHECK(beyond.status == PHX_MC_UNRESOLVED);
 }
 
@@ -1503,8 +1544,11 @@ void seam_lens_charge() {
   IntervalEvaluationWorkspace workspace;
   m.bind_bounds(workspace);
   EvaluationWorkspace point_workspace;
-  struct Edge { double ua, ra, ub, rb; };
-  for (const Edge edge : {Edge{0.0, 0.5, 1.2, 0.5}, Edge{0.0, 0.3, 1.5, 0.6}, Edge{0.25, 0.6, 1.15, 0.3}})
+  struct Edge {
+    double ua, ra, ub, rb;
+  };
+  for (const Edge edge :
+       {Edge{0.0, 0.5, 1.2, 0.5}, Edge{0.0, 0.3, 1.5, 0.6}, Edge{0.25, 0.6, 1.15, 0.3}})
     for (int sigma : {1, -1}) {
       const double uv_a[2] = {edge.ua, sigma * (std::numbers::pi / 2 - edge.ra)};
       const double uv_b[2] = {edge.ub, sigma * (std::numbers::pi / 2 - edge.rb)};
@@ -1523,7 +1567,8 @@ void seam_lens_charge() {
       double lens = 0.0, distance = 0.0;
       const int n = 200;
       double d[3], dd = 0.0;
-      for (int axis = 0; axis < 3; ++axis) d[axis] = x_b[axis] - x_a[axis], dd += d[axis] * d[axis];
+      for (int axis = 0; axis < 3; ++axis)
+        d[axis] = x_b[axis] - x_a[axis], dd += d[axis] * d[axis];
       for (int i = 0; i <= n; ++i) {
         const double t = static_cast<double>(i) / n;
         const double u = edge.ua + t * (edge.ub - edge.ua), rho = edge.ra + t * (edge.rb - edge.ra);
@@ -1535,7 +1580,8 @@ void seam_lens_charge() {
           const double q = std::hypot(x, y), g = q == 0.0 ? 1.0 : std::sin(q) / q;
           const double p[3] = {g * x, g * y, sigma * std::cos(q)};
           double along = 0.0, to_line = 0.0, to_segment = 0.0;
-          for (int axis = 0; axis < 3; ++axis) along += (p[axis] - x_a[axis]) * d[axis];
+          for (int axis = 0; axis < 3; ++axis)
+            along += (p[axis] - x_a[axis]) * d[axis];
           along = std::clamp(along / dd, 0.0, 1.0);
           for (int axis = 0; axis < 3; ++axis) {
             const double l = x_a[axis] + t * d[axis], e = x_a[axis] + along * d[axis];
@@ -1546,9 +1592,10 @@ void seam_lens_charge() {
           distance = std::max(distance, std::sqrt(to_segment));
         }
       }
-      std::printf("P seam lens (%.2f %.2f -> %.2f %.2f, sigma %d): cap %.6e uv edge %.6e pole edge "
-                  "%.6e sampled %.6e distance %.6e\n",
-                  edge.ua, edge.ra, edge.ub, edge.rb, sigma, out[0], out[1], out[2], lens, distance);
+      std::printf(
+          "P seam lens (%.2f %.2f -> %.2f %.2f, sigma %d): cap %.6e uv edge %.6e pole edge "
+          "%.6e sampled %.6e distance %.6e\n",
+          edge.ua, edge.ra, edge.ub, edge.rb, sigma, out[0], out[1], out[2], lens, distance);
       PHX_CHECK(out[0] >= lens && out[0] >= distance && out[1] <= out[0] && out[2] < distance);
     }
 }
@@ -1589,8 +1636,8 @@ void quadratic_seam_lens_charge() {
       const double fx = (1 - t) * c_a[0] + t * c_b[0], fy = t * c_b[1];
       double q[3];
       for (int axis = 0; axis < 3; ++axis)
-        q[axis] = (1 - t) * (1 - 2 * t) * x_a[axis] +
-                  t * (2 * t - 1) * x_b[axis] + 4 * t * (1 - t) * node[axis];
+        q[axis] = (1 - t) * (1 - 2 * t) * x_a[axis] + t * (2 * t - 1) * x_b[axis] +
+                  4 * t * (1 - t) * node[axis];
       for (int k = 0; k <= 200; ++k) {
         const double s = static_cast<double>(k) / 200;
         const double x = (1 - s) * px + s * fx, y = (1 - s) * py + s * fy;
@@ -1685,14 +1732,18 @@ SphereGrid sphere_grid(double span, int columns, int rows, double low = 0.0,
   const bool south = low == -top, north = high == top;
   m.corner(0, 0, 1);
   m.corner(0, 0, -1);
-  for (int k = 0; k < 4; ++k) m.curve(space, 0, 0);
+  for (int k = 0; k < 4; ++k)
+    m.curve(space, 0, 0);
   const double ends[4][2] = {{0, low}, {span, low}, {span, high}, {0, high}};
   for (int k = 0; k < 4; ++k) {
     const double* p = ends[k];
     const double* q = ends[(k + 1) % 4];
     const int32_t pcurve = m.add_template("line2", {p[0], p[1], q[0] - p[0], q[1] - p[1]});
     const bool pole_side = (k == 2 && north) || (k == 0 && south);
-    m.use(pole_side ? 1 : 0, k == 2 ? (north ? 0 : 3) : k == 0 && south ? 1 : (k < 2 ? k : 2),
+    m.use(pole_side ? 1 : 0,
+          k == 2            ? (north ? 0 : 3)
+          : k == 0 && south ? 1
+                            : (k < 2 ? k : 2),
           0.0, 1.0, pcurve);
   }
   m.close_loop(0);
@@ -1730,10 +1781,10 @@ SphereGrid sphere_grid(double span, int columns, int rows, double low = 0.0,
     return -1;
   };
   const auto parameter = [&](int s, int i, int j) {
-    return s == 0 ? static_cast<double>(i) / columns
-         : s == 1 ? static_cast<double>(j) / rows
-         : s == 2 ? static_cast<double>(columns - i) / columns
-                  : static_cast<double>(rows - j) / rows;
+    return s == 0   ? static_cast<double>(i) / columns
+           : s == 1 ? static_cast<double>(j) / rows
+           : s == 2 ? static_cast<double>(columns - i) / columns
+                    : static_cast<double>(rows - j) / rows;
   };
   for (int j = 0; j < rows; ++j)
     for (int i = 0; i < columns; ++i) {
@@ -1763,8 +1814,8 @@ SphereGrid sphere_grid(double span, int columns, int rows, double low = 0.0,
         }
         mesh.face_rows.push_back(0);
         const bool sliver = ids[0] == ids[1] || ids[1] == ids[2] || ids[2] == ids[0];
-        mesh.chart_to_mesh.push_back(
-            sliver ? -1 : static_cast<int64_t>(mesh.mesh_triangles.size() / 3));
+        mesh.chart_to_mesh.push_back(sliver ? -1
+                                            : static_cast<int64_t>(mesh.mesh_triangles.size() / 3));
         if (!sliver) mesh.mesh_triangles.insert(mesh.mesh_triangles.end(), ids, ids + 3);
       }
     }
@@ -1788,7 +1839,8 @@ void pole_region_turns_and_charges() {
     SphereGrid g = sphere_grid(span, 8, 8);
     const Verdict verdict = verify(g.model, g.mesh, 0.1, 8);
     double worst = 0.0;
-    for (double x : verdict.upper) worst = std::max(worst, x);
+    for (double x : verdict.upper)
+      worst = std::max(worst, x);
     std::printf("P partial turn %.4f: status %d max %.6e\n", span, verdict.status, worst);
     PHX_CHECK(verdict.status == PHX_MC_OK && verdict.findings.empty());
   }
@@ -1806,7 +1858,8 @@ void pole_region_turns_and_charges() {
     SphereGrid octant = sphere_grid(0x1.921fb54442d18p+0, 4, 4);
     const Verdict verdict = verify(octant.model, octant.mesh, 7.711e-2, 8);
     double worst = 0.0;
-    for (double x : verdict.upper) worst = std::max(worst, x);
+    for (double x : verdict.upper)
+      worst = std::max(worst, x);
     std::printf("P octant witness: status %d max %.6e\n", verdict.status, worst);
     PHX_CHECK(verdict.status == PHX_MC_OK && worst <= 7.711e-2);
   }
@@ -1834,7 +1887,8 @@ void full_turn_charges(int columns, int rows_count, double tolerance, double low
       region[r] |= lat == top || lat >= cap_latitude;
     }
   const auto same = [&](std::size_t r, int a, std::size_t s, int b) {
-    return mesh.uv[6 * r + 2 * static_cast<std::size_t>(a)] == mesh.uv[6 * s + 2 * static_cast<std::size_t>(b)] &&
+    return mesh.uv[6 * r + 2 * static_cast<std::size_t>(a)] ==
+               mesh.uv[6 * s + 2 * static_cast<std::size_t>(b)] &&
            mesh.uv[6 * r + 2 * static_cast<std::size_t>(a) + 1] ==
                mesh.uv[6 * s + 2 * static_cast<std::size_t>(b) + 1];
   };
@@ -1852,15 +1906,19 @@ void full_turn_charges(int columns, int rows_count, double tolerance, double low
         if (s == r) continue;
         for (int l = 0; l < 3; ++l)
           if (same(r, a, s, (l + 1) % 3) && same(r, b, s, l)) {
-            if (region[s]) inside = true;
-            else neighbor = s;
+            if (region[s])
+              inside = true;
+            else
+              neighbor = s;
           }
       }
       if (inside || neighbor == rows) continue;
       double uv_a[2], uv_b[2], c[2][2], out[3];
       for (int axis = 0; axis < 2; ++axis) {
-        uv_a[axis] = mesh.uv[6 * r + 2 * static_cast<std::size_t>(a) + static_cast<std::size_t>(axis)];
-        uv_b[axis] = mesh.uv[6 * r + 2 * static_cast<std::size_t>(b) + static_cast<std::size_t>(axis)];
+        uv_a[axis] =
+            mesh.uv[6 * r + 2 * static_cast<std::size_t>(a) + static_cast<std::size_t>(axis)];
+        uv_b[axis] =
+            mesh.uv[6 * r + 2 * static_cast<std::size_t>(b) + static_cast<std::size_t>(axis)];
       }
       for (int end = 0; end < 2; ++end) {
         double image[4];
@@ -1869,10 +1927,12 @@ void full_turn_charges(int columns, int rows_count, double tolerance, double low
         c[end][0] = image[0] + 0.5 * (image[1] - image[0]);
         c[end][1] = image[2] + 0.5 * (image[3] - image[2]);
       }
-      const double* x_a = mesh.points.data() + 3 * mesh.triangles[3 * r + static_cast<std::size_t>(a)];
-      const double* x_b = mesh.points.data() + 3 * mesh.triangles[3 * r + static_cast<std::size_t>(b)];
-      PHX_CHECK(fidelity_seam_lens(geometry, 0, workspace, 1, uv_a, uv_b, c[0], c[1], x_a, x_b, out) ==
-                PHX_MC_OK);
+      const double* x_a =
+          mesh.points.data() + 3 * mesh.triangles[3 * r + static_cast<std::size_t>(a)];
+      const double* x_b =
+          mesh.points.data() + 3 * mesh.triangles[3 * r + static_cast<std::size_t>(b)];
+      PHX_CHECK(fidelity_seam_lens(geometry, 0, workspace, 1, uv_a, uv_b, c[0], c[1], x_a, x_b,
+                                   out) == PHX_MC_OK);
       PHX_CHECK(verdict.upper[r] >= out[0] && verdict.upper[neighbor] >= out[0]);
       row_ratio = std::min(row_ratio, verdict.upper[r] / out[0]);
       neighbor_ratio = std::min(neighbor_ratio, verdict.upper[neighbor] / out[0]);
@@ -1880,9 +1940,10 @@ void full_turn_charges(int columns, int rows_count, double tolerance, double low
       if (out[0] > largest_cap) largest_cap = out[0], cap_row = r, cap_neighbor = neighbor;
     }
   }
-  std::printf("P full turn %dx%d: status %d interface edges %d min upper/cap row %.6f "
-              "neighbor %.6f\n",
-              columns, rows_count, verdict.status, interface_edges, row_ratio, neighbor_ratio);
+  std::printf(
+      "P full turn %dx%d: status %d interface edges %d min upper/cap row %.6f "
+      "neighbor %.6f\n",
+      columns, rows_count, verdict.status, interface_edges, row_ratio, neighbor_ratio);
   PHX_CHECK(interface_edges > 0);
   // Just below the largest cap both adjacent rows must refuse: the cap is
   // charged to each, whatever their own bounds (the uv neighbor's own bound
@@ -1953,8 +2014,10 @@ void two_pole_regions() {
           c[end][0] = image[0] + 0.5 * (image[1] - image[0]);
           c[end][1] = image[2] + 0.5 * (image[3] - image[2]);
         }
-        const double* x_a = mesh.points.data() + 3 * mesh.triangles[3 * r + static_cast<std::size_t>(a)];
-        const double* x_b = mesh.points.data() + 3 * mesh.triangles[3 * r + static_cast<std::size_t>(b)];
+        const double* x_a =
+            mesh.points.data() + 3 * mesh.triangles[3 * r + static_cast<std::size_t>(a)];
+        const double* x_b =
+            mesh.points.data() + 3 * mesh.triangles[3 * r + static_cast<std::size_t>(b)];
         PHX_CHECK(fidelity_seam_lens(geometry, 0, workspace, region[r], uv_a, uv_b, c[0], c[1], x_a,
                                      x_b, out) == PHX_MC_OK);
         PHX_CHECK(verdict.upper[r] >= out[0] && verdict.upper[s] >= out[0]);
@@ -1964,9 +2027,10 @@ void two_pole_regions() {
       }
     }
   }
-  std::printf("P two pole regions: status %d edges between regions %d largest cap %.6e min "
-              "other-region upper/cap %.4f\n",
-              verdict.status, shared, largest, margin);
+  std::printf(
+      "P two pole regions: status %d edges between regions %d largest cap %.6e min "
+      "other-region upper/cap %.4f\n",
+      verdict.status, shared, largest, margin);
   PHX_CHECK(shared > 0);
   const Verdict tight = verify(g.model, g.mesh, 0.999 * largest, 12);
   std::printf("P two pole regions at 0.999 cap: statuses %d %d\n", tight.item_status[worst_row],
@@ -1985,14 +2049,19 @@ void two_pole_regions() {
 // or a trimmed region accepting a displaced vertex.
 void trimmed_pole_regions() {
   const double span = 2.0 * 0x1.921fb54442d18p+1;
-  struct Case { const char* name; double low, high; int64_t moved; };
+  struct Case {
+    const char* name;
+    double low, high;
+    int64_t moved;
+  };
   for (const Case c : {Case{"cap above 60", 1.05, 0x1.921fb54442d18p+0, 0},
                        Case{"band below 77", 0.3, 1.35, 1 + 4 * 13 + 5}}) {
-    SphereGrid g = sphere_grid(span, 12, 4, c.low, std::numeric_limits<double>::quiet_NaN(),
-                               c.high);
+    SphereGrid g =
+        sphere_grid(span, 12, 4, c.low, std::numeric_limits<double>::quiet_NaN(), c.high);
     const Verdict verdict = verify(g.model, g.mesh, 0.05, 8);
     double worst = 0.0;
-    for (double x : verdict.upper) worst = std::max(worst, x);
+    for (double x : verdict.upper)
+      worst = std::max(worst, x);
     std::printf("P trimmed %s: status %d max %.6e\n", c.name, verdict.status, worst);
     PHX_CHECK(verdict.status == PHX_MC_OK && verdict.findings.empty());
     if (c.moved == 0) PHX_CHECK(worst < 0.03);  // 4.15e-2 with the cap left in uv
@@ -2023,7 +2092,8 @@ void disk_center_rows() {
   m.surface(disk);
   const int32_t space = m.add_template("line3", {0, 0, 0, 1, 0, 0});
   m.corner(0, 0, 0);
-  for (int k = 0; k < 3; ++k) m.curve(space, 0, 0);
+  for (int k = 0; k < 3; ++k)
+    m.curve(space, 0, 0);
   const double span = 2.0 * 0x1.921fb54442d18p+1;
   const int columns = 16, rows = 3;
   // Loop: center (pole, v = 0), meridian at span, rim v = 1, meridian at 0.
@@ -2064,10 +2134,10 @@ void disk_center_rows() {
     return -1;
   };
   const auto parameter = [&](int s, int i, int j) {
-    return s == 0 ? static_cast<double>(i) / columns
-         : s == 1 ? static_cast<double>(j) / rows
-         : s == 2 ? static_cast<double>(columns - i) / columns
-                  : static_cast<double>(rows - j) / rows;
+    return s == 0   ? static_cast<double>(i) / columns
+           : s == 1 ? static_cast<double>(j) / rows
+           : s == 2 ? static_cast<double>(columns - i) / columns
+                    : static_cast<double>(rows - j) / rows;
   };
   for (int j = 0; j < rows; ++j)
     for (int i = 0; i < columns; ++i) {
@@ -2097,8 +2167,8 @@ void disk_center_rows() {
         }
         mesh.face_rows.push_back(0);
         const bool sliver = ids[0] == ids[1] || ids[1] == ids[2] || ids[2] == ids[0];
-        mesh.chart_to_mesh.push_back(
-            sliver ? -1 : static_cast<int64_t>(mesh.mesh_triangles.size() / 3));
+        mesh.chart_to_mesh.push_back(sliver ? -1
+                                            : static_cast<int64_t>(mesh.mesh_triangles.size() / 3));
         if (!sliver) mesh.mesh_triangles.insert(mesh.mesh_triangles.end(), ids, ids + 3);
       }
     }
@@ -2126,7 +2196,8 @@ void disk_center_rows() {
   Mesh lifted = mesh;
   lifted.points[2] = 0.1;
   const Verdict moved = verify(m, lifted, 0.05, 8);
-  for (const std::size_t r : fan) PHX_CHECK(moved.item_status[r] != PHX_MC_OK);
+  for (const std::size_t r : fan)
+    PHX_CHECK(moved.item_status[r] != PHX_MC_OK);
 }
 
 // A chart triangle: corner parameters and physical vertex ids.
@@ -2160,8 +2231,10 @@ void ring_rows(std::vector<ChartTriangle>& out, VertexIds& id, int columns,
   const auto u = [&](int i) { return i == columns ? id.span : id.span * i / columns; };
   for (std::size_t j = 0; j + 1 < levels.size(); ++j)
     for (int i = 0; i < columns; ++i) {
-      const double c[4][2] = {{u(i), levels[j]}, {u(i + 1), levels[j]},
-                              {u(i + 1), levels[j + 1]}, {u(i), levels[j + 1]}};
+      const double c[4][2] = {{u(i), levels[j]},
+                              {u(i + 1), levels[j]},
+                              {u(i + 1), levels[j + 1]},
+                              {u(i), levels[j + 1]}};
       for (const auto& local : {std::array<int, 3>{0, 1, 2}, std::array<int, 3>{0, 2, 3}}) {
         ChartTriangle t{};
         for (std::size_t k = 0; k < 3; ++k) {
@@ -2245,9 +2318,9 @@ Revolved revolved(const std::function<int32_t(Model&)>& make_surface, double pol
         int32_t pcurve;
         if (delta != 0.0 && a[1] == bump_v && b[1] == bump_v && a[0] != b[0]) {
           const double dir = a[1] > pole_v ? 1.0 : -1.0, sign = delta > 0.0 ? 1.0 : -1.0;
-          pcurve = m.add_template("parabola2", {0.5 * (a[0] + b[0]), a[1] + dir * delta, 0.0,
-                                                -dir * sign, b[0] - a[0], 0.0,
-                                                1.0 / (16.0 * std::fabs(delta))});
+          pcurve = m.add_template(
+              "parabola2", {0.5 * (a[0] + b[0]), a[1] + dir * delta, 0.0, -dir * sign, b[0] - a[0],
+                            0.0, 1.0 / (16.0 * std::fabs(delta))});
           first = -0.5, last = 0.5;
         } else {
           pcurve = m.add_template("line2", {a[0], a[1], b[0] - a[0], b[1] - a[1]});
@@ -2270,7 +2343,8 @@ Revolved revolved(const std::function<int32_t(Model&)>& make_surface, double pol
   EvaluationWorkspace workspace;
   int64_t vertex_count = 0;
   for (const ChartTriangle& t : rows)
-    for (const int64_t id : t.ids) vertex_count = std::max(vertex_count, id + 1);
+    for (const int64_t id : t.ids)
+      vertex_count = std::max(vertex_count, id + 1);
   mesh.points.assign(3 * static_cast<std::size_t>(vertex_count), 0.0);
   std::vector<bool> seen(static_cast<std::size_t>(vertex_count), false);
   for (const ChartTriangle& t : rows) {
@@ -2297,22 +2371,24 @@ Revolved revolved(const std::function<int32_t(Model&)>& make_surface, double pol
   return g;
 }
 
-double point_triangle_distance(const double* p, const double* a, const double* b,
-                               const double* c) {
+double point_triangle_distance(const double* p, const double* a, const double* b, const double* c) {
   // Ericson, Real-Time Collision Detection 5.1.5 (closest point on a triangle).
   double ab[3], ac[3], ap[3], q[3];
-  for (int i = 0; i < 3; ++i) ab[i] = b[i] - a[i], ac[i] = c[i] - a[i], ap[i] = p[i] - a[i];
+  for (int i = 0; i < 3; ++i)
+    ab[i] = b[i] - a[i], ac[i] = c[i] - a[i], ap[i] = p[i] - a[i];
   const auto dot = [](const double* x, const double* y) {
     return x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
   };
   const auto distance = [&](double s, double t) {
-    for (int i = 0; i < 3; ++i) q[i] = a[i] + s * ab[i] + t * ac[i] - p[i];
+    for (int i = 0; i < 3; ++i)
+      q[i] = a[i] + s * ab[i] + t * ac[i] - p[i];
     return std::sqrt(dot(q, q));
   };
   const double d1 = dot(ab, ap), d2 = dot(ac, ap);
   if (d1 <= 0 && d2 <= 0) return distance(0, 0);
   double bp[3], cp[3];
-  for (int i = 0; i < 3; ++i) bp[i] = p[i] - b[i], cp[i] = p[i] - c[i];
+  for (int i = 0; i < 3; ++i)
+    bp[i] = p[i] - b[i], cp[i] = p[i] - c[i];
   const double d3 = dot(ab, bp), d4 = dot(ac, bp);
   if (d3 >= 0 && d4 <= d3) return distance(1, 0);
   const double vc = d1 * d4 - d3 * d2;
@@ -2438,12 +2514,11 @@ void bumped_ring_chords() {
     const double tolerance = (0.25 + 2.0 * uniform()) * (sagitta + std::fabs(delta));
     VertexIds id{kTurn, pole_v, {}};
     std::vector<ChartTriangle> rows;
-    ring_rows(rows, id, columns, sphere ? std::vector<double>{ring, pole_v}
-                                        : std::vector<double>{pole_v, ring});
-    const Revolved g =
-        sphere ? revolved(unit_sphere, pole_v, rows, ring, delta)
-               : revolved([](Model& m) { return disk_surface(m, 0.0, 0.0); }, pole_v, rows, ring,
-                          delta);
+    ring_rows(rows, id, columns,
+              sphere ? std::vector<double>{ring, pole_v} : std::vector<double>{pole_v, ring});
+    const Revolved g = sphere ? revolved(unit_sphere, pole_v, rows, ring, delta)
+                              : revolved([](Model& m) { return disk_surface(m, 0.0, 0.0); }, pole_v,
+                                         rows, ring, delta);
     const RingCheck c = check_bumped_ring(g, pole_v, ring, delta, tolerance);
     total.rows += c.rows, total.certified += c.certified, total.below += c.below;
     total.min_ratio = std::min(total.min_ratio, c.min_ratio);
@@ -2556,7 +2631,8 @@ void pole_region_checks() {
     std::vector<ChartTriangle> sectors;
     const auto add = [&](std::array<double, 6> uv) {
       ChartTriangle t{uv, {}};
-      for (std::size_t k = 0; k < 3; ++k) t.ids[k] = id(uv[2 * k], uv[2 * k + 1]);
+      for (std::size_t k = 0; k < 3; ++k)
+        t.ids[k] = id(uv[2 * k], uv[2 * k + 1]);
       sectors.push_back(t);
     };
     constexpr int kColumns = 64;
@@ -2594,8 +2670,8 @@ void pole_region_checks() {
     for (std::size_t r = 0; r < band.size(); ++r)
       same = same && a.item_status[r] == b.item_status[r] &&
              std::bit_cast<uint64_t>(a.upper[r]) == std::bit_cast<uint64_t>(b.upper[r]);
-    std::printf("P checks corner past ring: status %d / %d band rows same %d\n", a.status,
-                b.status, same ? 1 : 0);
+    std::printf("P checks corner past ring: status %d / %d band rows same %d\n", a.status, b.status,
+                same ? 1 : 0);
     PHX_CHECK(same);
   }
 }
@@ -2661,12 +2737,14 @@ void strip_lens_inward_bump() {
         const int c = std::min(kColumns - 1, static_cast<int>(angle / (kTurn / kColumns)));
         const double s = (angle - 0.5 * (u(c) + u(c + 1))) / (u(c + 1) - u(c));
         if (latitude >= arc(s)) {
-          truth = std::max(truth, std::fabs(std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) - 1.0));
+          truth =
+              std::max(truth, std::fabs(std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) - 1.0));
           continue;
         }
         off = true;
         double nearest = std::numeric_limits<double>::infinity();
-        for (const auto& q : boundary) nearest = std::min(nearest, distance(p, q.data()));
+        for (const auto& q : boundary)
+          nearest = std::min(nearest, distance(p, q.data()));
         truth = std::max(truth, nearest - 0.5 * spacing);
       }
     if (!off) continue;
@@ -2674,9 +2752,10 @@ void strip_lens_inward_bump() {
     min_ratio = std::min(min_ratio, verdict.upper[r] / truth);
     if (verdict.upper[r] < truth) ++below;
   }
-  std::printf("P strip lens inward bump: status %d certified %d off-face rows %d below %d min ratio "
-              "%.4f\n",
-              verdict.status, certified, outside, below, min_ratio);
+  std::printf(
+      "P strip lens inward bump: status %d certified %d off-face rows %d below %d min ratio "
+      "%.4f\n",
+      verdict.status, certified, outside, below, min_ratio);
   PHX_CHECK(outside > 0 && below == 0);
 }
 void quadratic_correspondence_preserves_the_square(double diagonal, double height, bool passes) {
@@ -2692,11 +2771,9 @@ void quadratic_correspondence_preserves_the_square(double diagonal, double heigh
     const int j = (i + 1) % 4;
     const auto& a = points[i];
     const auto& b = points[j];
-    const auto curve = model.add_template(
-        "line3", {a[0], a[1], 0, b[0] - a[0], b[1] - a[1], 0});
+    const auto curve = model.add_template("line3", {a[0], a[1], 0, b[0] - a[0], b[1] - a[1], 0});
     model.curve(curve, i, j);
-    const auto pcurve =
-        model.add_template("line2", {a[0], a[1], b[0] - a[0], b[1] - a[1]});
+    const auto pcurve = model.add_template("line2", {a[0], a[1], b[0] - a[0], b[1] - a[1]});
     model.use(0, i, 0.0, 1.0, pcurve);
     mesh.chord_uv.insert(mesh.chord_uv.end(), {a[0], a[1], b[0], b[1]});
     mesh.chord_range.insert(mesh.chord_range.end(), {0.0, 1.0});
@@ -2712,8 +2789,8 @@ void quadratic_correspondence_preserves_the_square(double diagonal, double heigh
   mesh.use_range = model.use_ranges;
   mesh.chord_use = {0, 1, 2, 3};
   mesh.chord_loop.assign(4, 0);
-  const double nodes[18] = {.5, 0, 0, 1, .5, 0, diagonal, diagonal, height,
-                            diagonal, diagonal, height, .5, 1, 0, 0, .5, 0};
+  const double nodes[18] = {.5,       0,        0,      1,  .5, 0, diagonal, diagonal, height,
+                            diagonal, diagonal, height, .5, 1,  0, 0,        .5,       0};
   // At the old pairing's midpoint the positive case misses by sqrt(2)/8.
   // Moving only the chart pairing can prove the whole unchanged plane.
   const auto result = verify(model, mesh, 0.06, 8, nodes);
@@ -2725,7 +2802,6 @@ void quadratic_correspondence_preserves_the_square(double diagonal, double heigh
     PHX_CHECK(result.status == PHX_MC_UNRESOLVED && std::isinf(result.maximum));
   }
 }
-
 
 }  // namespace
 
@@ -2761,22 +2837,37 @@ int main() {
   quadratic_correspondence_preserves_the_square(0.625, 0.125, false);
   quadratic_correspondence_preserves_the_square(1.125, 0.0, false);
   fidelity_kernel_checks::run_all();
-  const int32_t kinds[] = {PHX_MC_CAD_NODE_TEMPLATE, PHX_MC_CAD_NODE_AFFINE,
-                           PHX_MC_CAD_NODE_TEMPLATE, PHX_MC_CAD_NODE_REPARAMETERIZED,
+  const int32_t kinds[] = {PHX_MC_CAD_NODE_TEMPLATE,        PHX_MC_CAD_NODE_AFFINE,
+                           PHX_MC_CAD_NODE_TEMPLATE,        PHX_MC_CAD_NODE_REPARAMETERIZED,
                            PHX_MC_CAD_NODE_REPARAMETERIZED, PHX_MC_CAD_NODE_ISOPARAMETRIC,
-                           PHX_MC_CAD_NODE_ISOPARAMETRIC, PHX_MC_CAD_NODE_TEMPLATE,
-                           PHX_MC_CAD_NODE_SURFACE_MAPPED, PHX_MC_CAD_NODE_EXTRUSION,
-                           PHX_MC_CAD_NODE_RULED, PHX_MC_CAD_NODE_REVOLUTION};
+                           PHX_MC_CAD_NODE_ISOPARAMETRIC,   PHX_MC_CAD_NODE_TEMPLATE,
+                           PHX_MC_CAD_NODE_SURFACE_MAPPED,  PHX_MC_CAD_NODE_EXTRUSION,
+                           PHX_MC_CAD_NODE_RULED,           PHX_MC_CAD_NODE_REVOLUTION};
   const int64_t offsets[] = {0, 1, 3, 4, 6, 8, 10, 12, 13, 15, 16, 18, 19};
-  const int64_t integers[] = {template_index("sphere"), 0, 3, template_index("circle3"),
-                              2, 0, 2, 1, 0, 0, 0, 1, template_index("circle2"), 0, 7, 2, 2, 3, 2};
+  const int64_t integers[] = {template_index("sphere"),
+                              0,
+                              3,
+                              template_index("circle3"),
+                              2,
+                              0,
+                              2,
+                              1,
+                              0,
+                              0,
+                              0,
+                              1,
+                              template_index("circle2"),
+                              0,
+                              7,
+                              2,
+                              2,
+                              3,
+                              2};
   const std::vector<double> coefficients = {
-      0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 2.0,
-      1.0, 0.25, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.5, -0.25, 0.75,
-      0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2.0,
-      0.2, 0.8, 0.2, 0.8, 0.25, -0.125,
-      0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.5, 0.25, -0.5, 1.0,
-      0.1, 0.2, 0.3, 0.0, 0.0, 1.0};
+      0.0, 0.0, 0.0, 1.0,  0.0,  0.0, 0.0, 1.0, 0.0,   0.0,  0.0,    1.0, 2.0, 1.0, 0.25,
+      0.0, 0.0, 1.0, 0.0,  0.0,  0.0, 1.0, 0.5, -0.25, 0.75, 0.0,    0.0, 0.0, 1.0, 0.0,
+      0.0, 0.0, 1.0, 0.0,  2.0,  0.2, 0.8, 0.2, 0.8,   0.25, -0.125, 0.0, 0.0, 1.0, 0.0,
+      0.0, 1.0, 0.5, 0.25, -0.5, 1.0, 0.1, 0.2, 0.3,   0.0,  0.0,    1.0};
   const int64_t real_offsets[] = {0, 13, 25, 35, 37, 39, 40, 41, 48, 48, 51, 51, 57};
   const int64_t empty[] = {0};
   const int32_t surface_nodes[] = {0};
@@ -2808,12 +2899,11 @@ int main() {
   for (int node : {0, 1, 9, 10, 11}) {
     for (int order = 0; order <= 2; ++order) {
       std::array<double, 18> lower{}, upper{}, jet{};
-      PHX_CHECK(geometry.interval_jets(node, lo, hi, order, lower.data(), upper.data(), workspace) ==
-                PHX_MC_OK);
+      PHX_CHECK(geometry.interval_jets(node, lo, hi, order, lower.data(), upper.data(),
+                                       workspace) == PHX_MC_OK);
       for (int i = 0; i <= 20; ++i) {
         for (int j = 0; j <= 20; ++j) {
-          const double uv[] = {lo[0] + (hi[0] - lo[0]) * i / 20,
-                               lo[1] + (hi[1] - lo[1]) * j / 20};
+          const double uv[] = {lo[0] + (hi[0] - lo[0]) * i / 20, lo[1] + (hi[1] - lo[1]) * j / 20};
           PHX_CHECK(geometry.jets(node, uv, order, jet.data(), point_workspace));
           const int count = 3 * (order + 1) * (order + 2) / 2;
           for (int k = 0; k < count; ++k) {
@@ -2864,25 +2954,32 @@ int main() {
     }
   }
   const double uv[] = {0.0, 0.0, 1.0, 0.0, 0.0, 1.0};
-  const double points[] = {2.0, 0.0, 0.0, 2 * std::cos(1.0), 2 * std::sin(1.0), 0.0,
-                           2 * std::cos(1.0), 0.0, 2 * std::sin(1.0)};
+  const double points[] = {2.0,
+                           0.0,
+                           0.0,
+                           2 * std::cos(1.0),
+                           2 * std::sin(1.0),
+                           0.0,
+                           2 * std::cos(1.0),
+                           0.0,
+                           2 * std::sin(1.0)};
   const int64_t triangles[] = {0, 1, 2};
   const int32_t face_rows[] = {0};
   double bound, maximum;
   int32_t status, reason, splits;
   const auto certified = fidelity_triangle(geometry, 0, points, uv, 1.0, 8, workspace);
   bound = certified.upper;
-  PHX_CHECK(certified.status == PHX_MC_OK &&
-            certified.reason == PHX_MC_FIDELITY_CERTIFIED && certified.subdivisions > 0);
+  PHX_CHECK(certified.status == PHX_MC_OK && certified.reason == PHX_MC_FIDELITY_CERTIFIED &&
+            certified.subdivisions > 0);
   for (int i = 0; i <= 50; ++i) {
     for (int j = 0; j <= 50 - i; ++j) {
       const double u = i / 50.0, v = j / 50.0;
-      const double sample[] = {2 * std::cos(v) * std::cos(u),
-                               2 * std::cos(v) * std::sin(u), 2 * std::sin(v)};
+      const double sample[] = {2 * std::cos(v) * std::cos(u), 2 * std::cos(v) * std::sin(u),
+                               2 * std::sin(v)};
       double squared = 0.0;
       for (int axis = 0; axis < 3; ++axis) {
-        const double linear = (1 - u - v) * points[axis] + u * points[3 + axis] +
-                              v * points[6 + axis];
+        const double linear =
+            (1 - u - v) * points[axis] + u * points[3 + axis] + v * points[6 + axis];
         squared += (sample[axis] - linear) * (sample[axis] - linear);
       }
       PHX_CHECK(std::sqrt(squared) <= bound);
@@ -2914,20 +3011,17 @@ int main() {
   model.use_ranges = use_parameters;
   model.use_pcurve_nodes = pcurve;
   const int64_t use_patch[] = {0}, chord_use[] = {0, 0, 0}, chord_loop[] = {0, 0, 0};
-  const double chords[] = {0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0,
-                           0.0, 1.0, 0.0, 0.0};
+  const double chords[] = {0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0};
   const double chord_parameters[] = {0.0, 0.25, 0.25, 0.75, 0.75, 1.0};
   int64_t chord_edges[] = {0, 1, 2};
   phx_mc_fidelity_finding evidence[12];
   int64_t evidence_count;
   const auto verify = [&]() {
     return phx_mc_verify_cad_trace_fidelity(
-        &model, coefficients.size(), coefficients.data(), coefficients.data(),
-        3, points, 1, triangles, face_rows, uv, 1, mesh_triangles, chart_to_mesh,
-        1, use_patch, use_parameters,
-        1, 3, chord_use, chord_loop, chords, chord_parameters, chord_edges, 1.0, 8,
-        1, &bound, &status, &reason, &splits, &maximum, 12, evidence, &evidence_count,
-        nullptr, nullptr);
+        &model, coefficients.size(), coefficients.data(), coefficients.data(), 3, points, 1,
+        triangles, face_rows, uv, 1, mesh_triangles, chart_to_mesh, 1, use_patch, use_parameters, 1,
+        3, chord_use, chord_loop, chords, chord_parameters, chord_edges, 1.0, 8, 1, &bound, &status,
+        &reason, &splits, &maximum, 12, evidence, &evidence_count, nullptr, nullptr);
   };
   const int32_t initial = verify();
   PHX_CHECK((initial == PHX_MC_OK || initial == PHX_MC_UNRESOLVED) && evidence_count == 0);
@@ -2952,8 +3046,7 @@ int main() {
   PHX_CHECK(verify() == PHX_MC_UNRESOLVED);
   bool bad_link = false, missing_mesh = false;
   for (int64_t i = 0; i < evidence_count; ++i) {
-    bad_link |= evidence[i].kind == PHX_MC_FIDELITY_CHART_MESH_LINK &&
-                evidence[i].triangle == 0;
+    bad_link |= evidence[i].kind == PHX_MC_FIDELITY_CHART_MESH_LINK && evidence[i].triangle == 0;
     missing_mesh |= evidence[i].kind == PHX_MC_FIDELITY_MISSING_MESH_TRIANGLE &&
                     evidence[i].other_triangle == 0;
   }

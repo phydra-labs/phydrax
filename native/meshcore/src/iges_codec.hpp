@@ -74,7 +74,7 @@ enum class IgesErrorKind : uint8_t {
   kInvalidInput,
   kNonAscii,
   kInvalidLineLength,
-  kUnsupportedFormat,       // compressed ('C') or binary ('B') IGES
+  kUnsupportedFormat,  // compressed ('C') or binary ('B') IGES
   kInvalidSection,
   kInvalidSectionOrder,
   kInvalidSequence,
@@ -136,8 +136,7 @@ struct IgesDocument {
   void clear();
 
   std::string_view slice(Span span) const noexcept {
-    if (span.offset > param_arena.size() ||
-        span.length > param_arena.size() - span.offset) {
+    if (span.offset > param_arena.size() || span.length > param_arena.size() - span.offset) {
       return {};
     }
     return span.slice(param_arena.data());
@@ -156,8 +155,8 @@ struct IgesDocument {
   }
 };
 
-bool parse_iges(const char* data, int64_t length, IgesDocument& out,
-                IgesParseError& error, IgesParseOptions options = {});
+bool parse_iges(const char* data, int64_t length, IgesDocument& out, IgesParseError& error,
+                IgesParseOptions options = {});
 
 struct IgesTypeCount {
   int32_t entity_type = 0;
@@ -167,7 +166,7 @@ struct IgesTypeCount {
 std::vector<IgesTypeCount> count_entries_by_type(const IgesDocument& doc);
 
 struct IgesCsrGraph {
-  std::vector<uint32_t> offsets;      // size = doc.entries.size() + 1
+  std::vector<uint32_t> offsets;  // size = doc.entries.size() + 1
   std::vector<uint32_t> target_rows;
   std::vector<int32_t> target_de_pointers;
 };

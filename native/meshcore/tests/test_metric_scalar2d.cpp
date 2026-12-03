@@ -84,7 +84,8 @@ GridMesh2D make_square_grid(int n, auto metric_fn) {
   std::sort(edge_keys.begin(), edge_keys.end());
   for (std::size_t idx = 0; idx < edge_keys.size();) {
     std::size_t end = idx + 1;
-    while (end < edge_keys.size() && edge_keys[end] == edge_keys[idx]) ++end;
+    while (end < edge_keys.size() && edge_keys[end] == edge_keys[idx])
+      ++end;
     const std::int64_t a = static_cast<std::int64_t>(edge_keys[idx] >> 32);
     const std::int64_t b = static_cast<std::int64_t>(static_cast<std::uint32_t>(edge_keys[idx]));
     g.edges.push_back(a);
@@ -98,18 +99,8 @@ GridMesh2D make_square_grid(int n, auto metric_fn) {
 
 Adapt2DBoxInput as_input(const GridMesh2D& g) {
   return {
-      g.points,
-      g.metrics,
-      g.vertex_ids,
-      g.fixed,
-      g.cells,
-      g.cell_ids,
-      g.edges,
-      g.edge_classes,
-      g.protected_edges,
-      100'000,
-      200'000,
-      phx::mc::metric::kLowerLength,
+      g.points, g.metrics,      g.vertex_ids,      g.fixed, g.cells, g.cell_ids,
+      g.edges,  g.edge_classes, g.protected_edges, 100'000, 200'000, phx::mc::metric::kLowerLength,
   };
 }
 
@@ -190,7 +181,8 @@ bool require(bool cond, const char* msg) {
 }  // namespace
 
 int main() {
-  // 1. Graded circle refinement on [0, 1]^2 (exact carriers, brute-force ancestry parity, determinism).
+  // 1. Graded circle refinement on [0, 1]^2 (exact carriers, brute-force ancestry parity,
+  // determinism).
   auto circle_metric = [](double x, double y) {
     const double r = std::hypot(x - 0.5, y - 0.5);
     const double h = std::min(0.05 + 0.3 * std::abs(r - 0.3), 0.16);
@@ -244,9 +236,8 @@ int main() {
       if (brute_overlap(graded, out1, t, s)) expected.push_back(graded.cell_ids[s]);
     }
     std::sort(expected.begin(), expected.end());
-    std::vector<std::uint64_t> actual(
-        out1.ancestry_ids.begin() + out1.ancestry_offsets[t],
-        out1.ancestry_ids.begin() + out1.ancestry_offsets[t + 1]);
+    std::vector<std::uint64_t> actual(out1.ancestry_ids.begin() + out1.ancestry_offsets[t],
+                                      out1.ancestry_ids.begin() + out1.ancestry_offsets[t + 1]);
     if (!require(actual == expected, "BFS cell ancestry must match brute-force exact SAT")) {
       return 1;
     }

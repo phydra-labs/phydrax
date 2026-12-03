@@ -117,7 +117,9 @@ struct Interval {
 };
 using Box = std::array<Interval, 3>;
 
-double down(double value) { return std::nextafter(value, -std::numeric_limits<double>::infinity()); }
+double down(double value) {
+  return std::nextafter(value, -std::numeric_limits<double>::infinity());
+}
 double up(double value) { return std::nextafter(value, std::numeric_limits<double>::infinity()); }
 
 Interval operator+(const Interval& a, const Interval& b) {
@@ -170,7 +172,8 @@ void load_cell(const IntegerBank& bank, int64_t first, int64_t count, int64_t co
     cell.exact.push_back(bank.point(index));
     Box box;
     for (int axis = 0; axis < 3; ++axis) {
-      const auto bounds = phx::mc::exact::directed_quotient_bounds(cell.exact.back()[axis], cell.common);
+      const auto bounds =
+          phx::mc::exact::directed_quotient_bounds(cell.exact.back()[axis], cell.common);
       box[axis] = {bounds.lower, bounds.upper};
     }
     cell.boxes.push_back(box);
@@ -208,8 +211,7 @@ struct ExactStar {
 };
 
 ExactStar exact_star(const CellPoints& cell, const Vec& center_sum, const Dyadic& n,
-                     const Vec& face_sum, const Dyadic& face_size, int64_t first,
-                     int64_t second) {
+                     const Vec& face_sum, const Dyadic& face_size, int64_t first, int64_t second) {
   const Vec a = sub(scale(face_sum, n), scale(center_sum, face_size));
   const Vec b = sub(scale(cell.exact[static_cast<std::size_t>(first)], n), center_sum);
   const Vec c = sub(scale(cell.exact[static_cast<std::size_t>(second)], n), center_sum);
@@ -299,7 +301,8 @@ extern "C" int32_t phx_mc_polyhedral_star_validity(
             load_cell(bank, first_point, vertex_total, scale_base + cell, cell_points);
             const double count = static_cast<double>(vertex_total);
             Box center;
-            for (const Box& box : cell_points.boxes) center = add(center, box);
+            for (const Box& box : cell_points.boxes)
+              center = add(center, box);
             center = {divide(center[0], exact_interval(count)),
                       divide(center[1], exact_interval(count)),
                       divide(center[2], exact_interval(count))};
@@ -344,7 +347,8 @@ extern "C" int32_t phx_mc_polyhedral_star_validity(
             const Dyadic cube =
                 n * n * n * cell_points.common * cell_points.common * cell_points.common;
             Vec center_sum;
-            for (const Vec& point : cell_points.exact) center_sum = add(center_sum, point);
+            for (const Vec& point : cell_points.exact)
+              center_sum = add(center_sum, point);
             std::map<int64_t, std::pair<Vec, Dyadic>> face_sums;
             const auto face_sum = [&](int64_t face) -> const std::pair<Vec, Dyadic>& {
               auto found = face_sums.find(face);
@@ -559,7 +563,8 @@ int32_t face_triangles(const std::vector<Vec>& loop,
   projection_axes(dominant_axis(normal), u, v);
   std::vector<Point2> projected;
   projected.reserve(count);
-  for (const Vec& vertex : loop) projected.push_back({vertex[u], vertex[v]});
+  for (const Vec& vertex : loop)
+    projected.push_back({vertex[u], vertex[v]});
   Dyadic area;
   for (std::size_t index = 0; index < count; ++index) {
     const Point2& a = projected[index];
@@ -588,8 +593,7 @@ int32_t face_triangles(const std::vector<Vec>& loop,
       const int32_t previous = remaining[(position + size - 1) % size];
       const int32_t current = remaining[position];
       const int32_t following = remaining[(position + 1) % size];
-      if (orient2(projected[previous], projected[current], projected[following]) !=
-          orientation) {
+      if (orient2(projected[previous], projected[current], projected[following]) != orientation) {
         continue;
       }
       bool blocked = false;
@@ -719,8 +723,7 @@ int64_t star_ray_degree(const Vec& center_sum, const Box& center, const Dyadic& 
   for (int64_t exponent = 0; exponent < attempts; ++exponent) {
     const double k = static_cast<double>(exponent);
     const Vec direction = {Dyadic(1.0), Dyadic(k), Dyadic(k * k + 1.0)};
-    const Box direction_box = {exact_interval(1.0), exact_interval(k),
-                               exact_interval(k * k + 1.0)};
+    const Box direction_box = {exact_interval(1.0), exact_interval(k), exact_interval(k * k + 1.0)};
     int64_t crossings = 0;
     bool generic = true;
     for (const Triangle& triangle : triangles) {
@@ -788,11 +791,13 @@ int32_t polytope_face(const std::vector<Vec>& rows, const std::vector<Vec>& face
   const std::size_t count = rows.size();
   const Dyadic m = count_value(static_cast<int64_t>(count));
   Vec sum;
-  for (const Vec& row : rows) sum = add(sum, row);
+  for (const Vec& row : rows)
+    sum = add(sum, row);
   // Spokes m (P_i - c): positive multiples of the rational ones.
   std::vector<Vec> spokes;
   spokes.reserve(count);
-  for (const Vec& row : rows) spokes.push_back(sub(scale(row, m), sum));
+  for (const Vec& row : rows)
+    spokes.push_back(sub(scale(row, m), sum));
   const auto turn = [&](const Vec& u, const Vec& w) { return dot(normal, cross(u, w)).sign(); };
   for (std::size_t i = 0; i < count; ++i) {
     if (turn(spokes[i], spokes[(i + 1) % count]) <= 0) return kFaceFanFolded;
@@ -814,8 +819,7 @@ int32_t polytope_face(const std::vector<Vec>& rows, const std::vector<Vec>& face
   }
   if (wraps != 1) return kFaceFanWinding;
   for (std::size_t i = 0; i < count; ++i) {
-    triangles.push_back(
-        {kApex, static_cast<int32_t>(i), static_cast<int32_t>((i + 1) % count)});
+    triangles.push_back({kApex, static_cast<int32_t>(i), static_cast<int32_t>((i + 1) % count)});
   }
   return kDecomposed;
 }
@@ -862,8 +866,8 @@ int32_t decompose(const CellPoints& cell, const int64_t* face_offsets, const int
         for (const auto& [neighbor, neighbor_start] :
              edges[{std::min(first, second), std::max(first, second)}]) {
           if (neighbor == current) continue;
-          const int8_t flipped = static_cast<int8_t>(
-              reversed[static_cast<std::size_t>(current)] ^ (neighbor_start == first ? 1 : 0));
+          const int8_t flipped = static_cast<int8_t>(reversed[static_cast<std::size_t>(current)] ^
+                                                     (neighbor_start == first ? 1 : 0));
           int8_t& known = reversed[static_cast<std::size_t>(neighbor)];
           if (known < 0) {
             known = flipped;
@@ -930,11 +934,12 @@ int32_t decompose(const CellPoints& cell, const int64_t* face_offsets, const int
       if (fans[face]) {
         const Dyadic m = count_value(static_cast<int64_t>(loop.size()));
         Vec sum;
-        for (const Vec& row : loop) sum = add(sum, row);
+        for (const Vec& row : loop)
+          sum = add(sum, row);
         const Vec apex = sub(sum, scale(origin, m));
         for (std::size_t i = 0; i < loop.size(); ++i) {
-          part = part + dot(apex, cross(sub(loop[i], origin),
-                                        sub(loop[(i + 1) % loop.size()], origin)));
+          part = part +
+                 dot(apex, cross(sub(loop[i], origin), sub(loop[(i + 1) % loop.size()], origin)));
         }
       } else {
         const Vec base = sub(loop[0], origin);
@@ -956,7 +961,8 @@ int32_t decompose(const CellPoints& cell, const int64_t* face_offsets, const int
   if (orientation == 0) return kZeroVolume;
   if (orientation < 0) {
     // Every loop reversed and triangulated again: the outward loops.
-    for (auto& flag : reversed) flag = static_cast<int8_t>(flag ^ 1);
+    for (auto& flag : reversed)
+      flag = static_cast<int8_t>(flag ^ 1);
     if (const int32_t code = triangulate(); code != kDecomposed) return code;
   }
   // The face triangles, a fan apex carried exactly as (vertex sum, size).
@@ -968,13 +974,13 @@ int32_t decompose(const CellPoints& cell, const int64_t* face_offsets, const int
     Vec sum;
     Box apex_box;
     if (fans[face]) {
-      for (const Vec& row : loop) sum = add(sum, row);
+      for (const Vec& row : loop)
+        sum = add(sum, row);
       for (const int64_t index : route) {
         apex_box = add(apex_box, cell.boxes[static_cast<std::size_t>(index)]);
       }
       const Interval size = exact_interval(static_cast<double>(loop.size()));
-      apex_box = {divide(apex_box[0], size), divide(apex_box[1], size),
-                  divide(apex_box[2], size)};
+      apex_box = {divide(apex_box[0], size), divide(apex_box[1], size), divide(apex_box[2], size)};
     }
     for (const auto& local_triangle : face_triangles_of[face]) {
       Triangle triangle;
@@ -999,11 +1005,13 @@ int32_t decompose(const CellPoints& cell, const int64_t* face_offsets, const int
   const Dyadic n = count_value(point_count);
   const double count = static_cast<double>(point_count);
   Box center;
-  for (const Box& box : cell.boxes) center = add(center, box);
+  for (const Box& box : cell.boxes)
+    center = add(center, box);
   center = {divide(center[0], exact_interval(count)), divide(center[1], exact_interval(count)),
             divide(center[2], exact_interval(count))};
   Vec center_sum;
-  for (const Vec& point : cell.exact) center_sum = add(center_sum, point);
+  for (const Vec& point : cell.exact)
+    center_sum = add(center_sum, point);
   std::size_t next = 0;
   for (std::size_t face = 0; face < local.size(); ++face) {
     const std::size_t face_size = face_triangles_of[face].size();
@@ -1138,8 +1146,7 @@ extern "C" int32_t phx_mc_polyhedral_star_decomposition(
   });
 }
 
-extern "C" int32_t phx_mc_face_triangulation(int64_t face_count,
-                                             const int64_t* face_vertex_offsets,
+extern "C" int32_t phx_mc_face_triangulation(int64_t face_count, const int64_t* face_vertex_offsets,
                                              const int64_t* word_offsets, const uint32_t* words,
                                              const int8_t* signs, int32_t* codes,
                                              int32_t* triangles) {
@@ -1168,7 +1175,8 @@ extern "C" int32_t phx_mc_face_triangulation(int64_t face_count,
       const int64_t size = face_vertex_offsets[face + 1] - first;
       loop.clear();
       local.clear();
-      for (int64_t entry = first; entry < first + size; ++entry) loop.push_back(bank.point(entry));
+      for (int64_t entry = first; entry < first + size; ++entry)
+        loop.push_back(bank.point(entry));
       codes[face] = face_triangles(loop, local);
       // A face's rows are fixed by its size, so refusals leave theirs at -1.
       for (int64_t row = 0; row < std::max<int64_t>(size - 2, 0); ++row) {

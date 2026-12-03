@@ -291,8 +291,8 @@ bool process_step_string(std::string_view raw_quoted, std::string* decoded_out,
 
     unsigned char c2 = 0;
     unsigned char c3 = 0;
-    if (c1 == 'X' && peek_logical(p, 1, c2) && (c2 == '2' || c2 == '4') &&
-        peek_logical(p, 2, c3) && c3 == '\\') {
+    if (c1 == 'X' && peek_logical(p, 1, c2) && (c2 == '2' || c2 == '4') && peek_logical(p, 2, c3) &&
+        c3 == '\\') {
       const uint32_t width = (c2 == '2') ? 4U : 8U;
       next_logical(p, c1);
       next_logical(p, c2);
@@ -333,7 +333,8 @@ bool process_step_string(std::string_view raw_quoted, std::string* decoded_out,
           if (codepoint > 0x10FFFFU || (codepoint >= 0xD800U && codepoint <= 0xDFFFU)) {
             if (error_message != nullptr) {
               *error_message =
-                  "Unicode codepoint is a UTF-16 surrogate or out of range in \\X2\\/\\X4\\ escape.";
+                  "Unicode codepoint is a UTF-16 surrogate or out of range in \\X2\\/\\X4\\ "
+                  "escape.";
             }
             return false;
           }
@@ -397,8 +398,8 @@ bool process_step_string(std::string_view raw_quoted, std::string* decoded_out,
       continue;
     }
 
-    if (c1 == 'P' && peek_logical(p, 1, c2) && c2 >= 'A' && c2 <= 'I' &&
-        peek_logical(p, 2, c3) && c3 == '\\') {
+    if (c1 == 'P' && peek_logical(p, 1, c2) && c2 >= 'A' && c2 <= 'I' && peek_logical(p, 2, c3) &&
+        c3 == '\\') {
       next_logical(p, c1);
       next_logical(p, c2);
       next_logical(p, c3);
@@ -956,8 +957,7 @@ class StepParser {
     doc_.parts.reserve(est_entities);
     doc_.values.reserve(est_entities * 4U);
     uint32_t id_cap = 256U;
-    while (static_cast<std::size_t>(id_cap) * 6U < est_entities * 10U &&
-           id_cap < (1U << 30U)) {
+    while (static_cast<std::size_t>(id_cap) * 6U < est_entities * 10U && id_cap < (1U << 30U)) {
       id_cap <<= 1U;
     }
     rehash_id_table(doc_, id_cap);
@@ -993,8 +993,7 @@ class StepParser {
       return false;
     }
 
-    if (!expect_exact_keyword("END-ISO-10303-21") ||
-        !expect_token(TokenKind::kSemicolon, ";")) {
+    if (!expect_exact_keyword("END-ISO-10303-21") || !expect_token(TokenKind::kSemicolon, ";")) {
       return false;
     }
 
@@ -1068,7 +1067,8 @@ class StepParser {
       error_.kind = StepErrorKind::kDuplicateEntityId;
       error_.entity_id = entity_id;
       error_.byte_offset = ref_tok.span.offset;
-      error_.message = "Duplicate STEP entity instance identifier #" + std::to_string(entity_id) + ".";
+      error_.message =
+          "Duplicate STEP entity instance identifier #" + std::to_string(entity_id) + ".";
       return false;
     }
     if (!expect_token(TokenKind::kEquals, "'='", entity_id)) {
@@ -1142,8 +1142,8 @@ class StepParser {
     }
 
     const uint32_t part_count = static_cast<uint32_t>(doc_.parts.size()) - part_offset;
-    doc_.entities.push_back(StepEntity{entity_id, part_offset, part_count, is_complex,
-                                       ref_tok.span.offset});
+    doc_.entities.push_back(
+        StepEntity{entity_id, part_offset, part_count, is_complex, ref_tok.span.offset});
     return true;
   }
 
@@ -1466,12 +1466,10 @@ class StepParser {
 
 // Collect outgoing entity references for one entity in syntactic left-to-right
 // order, deduplicated in O(1) per valid or dangling reference.
-void collect_entity_refs(const StepDocument& doc, const StepEntity& entity,
-                         uint32_t gen, std::vector<uint32_t>& seen_gen,
-                         std::vector<uint32_t>& work_stack,
+void collect_entity_refs(const StepDocument& doc, const StepEntity& entity, uint32_t gen,
+                         std::vector<uint32_t>& seen_gen, std::vector<uint32_t>& work_stack,
                          std::unordered_set<int64_t>& dangling_seen,
-                         std::vector<uint32_t>& out_rows,
-                         std::vector<int64_t>& out_ids) {
+                         std::vector<uint32_t>& out_rows, std::vector<int64_t>& out_ids) {
   work_stack.clear();
   dangling_seen.clear();
 
@@ -1530,8 +1528,8 @@ bool validate_step_graph(StepDocument& doc, StepParseError& error) {
 
   for (uint32_t row = 0; row < n; ++row) {
     doc.ref_offsets[row] = static_cast<uint32_t>(doc.ref_target_rows.size());
-    collect_entity_refs(doc, doc.entities[row], row + 1U, seen_gen, work_stack,
-                        dangling_seen, doc.ref_target_rows, all_target_ids);
+    collect_entity_refs(doc, doc.entities[row], row + 1U, seen_gen, work_stack, dangling_seen,
+                        doc.ref_target_rows, all_target_ids);
   }
   doc.ref_offsets[n] = static_cast<uint32_t>(doc.ref_target_rows.size());
 
@@ -1540,9 +1538,8 @@ bool validate_step_graph(StepDocument& doc, StepParseError& error) {
   for (uint32_t i = 0; i < n; ++i) {
     sorted_rows[i] = i;
   }
-  std::sort(sorted_rows.begin(), sorted_rows.end(), [&](uint32_t a, uint32_t b) {
-    return doc.entities[a].id < doc.entities[b].id;
-  });
+  std::sort(sorted_rows.begin(), sorted_rows.end(),
+            [&](uint32_t a, uint32_t b) { return doc.entities[a].id < doc.entities[b].id; });
 
   // 0 = unvisited, 1 = active on stack, 2 = completed.
   std::vector<uint8_t> state(n, 0U);
@@ -1581,8 +1578,8 @@ bool validate_step_graph(StepDocument& doc, StepParseError& error) {
             error.ref_chain.push_back(doc.entities[f.row].id);
           }
           error.ref_chain.push_back(target_id);
-          error.message = "Dangling reference to absent STEP entity #" +
-                          std::to_string(target_id) + ".";
+          error.message =
+              "Dangling reference to absent STEP entity #" + std::to_string(target_id) + ".";
           return false;
         }
 
@@ -1601,8 +1598,8 @@ bool validate_step_graph(StepDocument& doc, StepParseError& error) {
             error.ref_chain.push_back(doc.entities[stack[k].row].id);
           }
           error.ref_chain.push_back(target_id);
-          error.message = "Cyclic STEP entity reference involving #" +
-                          std::to_string(target_id) + ".";
+          error.message =
+              "Cyclic STEP entity reference involving #" + std::to_string(target_id) + ".";
           return false;
         }
 
@@ -1733,8 +1730,7 @@ bool parse_step(const char* data, int64_t length, StepDocument& out, StepParseEr
     error.message = "Invalid STEP input buffer pointer or negative length.";
     return false;
   }
-  if (static_cast<uint64_t>(length) >
-      static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+  if (static_cast<uint64_t>(length) > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
     error.kind = StepErrorKind::kInvalidInput;
     error.message = "STEP input exceeds 4 GiB Span addressing limit.";
     return false;
@@ -1769,8 +1765,7 @@ std::vector<StepTypeCount> count_entities_by_type(const StepDocument& doc) {
   return result;
 }
 
-uint32_t count_entities_of_type(const StepDocument& doc,
-                                std::string_view type_name) noexcept {
+uint32_t count_entities_of_type(const StepDocument& doc, std::string_view type_name) noexcept {
   const uint32_t target_id = doc.find_type_id(type_name);
   if (target_id == kInvalidIndex) {
     return 0U;
@@ -1882,8 +1877,7 @@ bool extract_packed_topology(const StepDocument& doc, StepPackedTopology& out,
         return false;
       }
     } else if (tid == id_dir) {
-      if (!extract_point_like(e, part, out.directions,
-                              "Malformed DIRECTION parameter layout.")) {
+      if (!extract_point_like(e, part, out.directions, "Malformed DIRECTION parameter layout.")) {
         return false;
       }
     } else if (tid == id_vec) {

@@ -81,7 +81,6 @@ bool closed_manifold(const std::vector<Triangle>& triangles, size_t vertex_count
 // classified. Returns the number of flagged triangles.
 int64_t refuse_illegal_contacts(const std::vector<Point>& points,
                                 const std::vector<Triangle>& triangles,
-                                const std::vector<uint8_t>* changed,
-                                std::vector<uint8_t>& refused);
+                                const std::vector<uint8_t>* changed, std::vector<uint8_t>& refused);
 
 }  // namespace phx::mc::remesh

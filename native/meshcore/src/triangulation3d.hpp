@@ -83,7 +83,8 @@ ConeInsertion insert_checked_cone(TetrahedralComplex& complex, CavityEdit& edit,
   EditStatus status = edit.stage_cone(center, cavity, boundary);
   if (status == EditStatus::kOk) status = edit.commit();
   switch (status) {
-    case EditStatus::kOk: return ConeInsertion::kApplied;
+    case EditStatus::kOk:
+      return ConeInsertion::kApplied;
     case EditStatus::kSlotLimit:
       edit.rollback();
       return ConeInsertion::kSlotLimit;
@@ -93,7 +94,8 @@ ConeInsertion insert_checked_cone(TetrahedralComplex& complex, CavityEdit& edit,
     case EditStatus::kBoundaryMismatch:
     case EditStatus::kInverted:
     case EditStatus::kConstraintViolation:
-    case EditStatus::kInternal: return ConeInsertion::kInternal;
+    case EditStatus::kInternal:
+      return ConeInsertion::kInternal;
   }
   return ConeInsertion::kInternal;
 }
@@ -103,7 +105,8 @@ class Triangulation3D {
   Triangulation3D(const double* points, const double* weights, int64_t vertex_count)
       : points_(points, static_cast<std::size_t>(3 * vertex_count)),
         weights_(weights, weights == nullptr ? 0 : static_cast<std::size_t>(vertex_count)),
-        complex_(), edit_(complex_),
+        complex_(),
+        edit_(complex_),
         vertex_stamp_(static_cast<std::size_t>(vertex_count), 0U) {}
 
   void reserve_vertices(int64_t vertex_count) {
@@ -132,21 +135,18 @@ class Triangulation3D {
     const double z[3] = {linear[2], linear[5], linear[8]};
     metric_orientation_ = orient3d(origin, x, y, z);
   }
-  int delaunay_insphere(const ExactPointRef& a, const ExactPointRef& b,
-                        const ExactPointRef& c, const ExactPointRef& d,
-                        const ExactPointRef& e, int64_t ia, int64_t ib,
+  int delaunay_insphere(const ExactPointRef& a, const ExactPointRef& b, const ExactPointRef& c,
+                        const ExactPointRef& d, const ExactPointRef& e, int64_t ia, int64_t ib,
                         int64_t ic, int64_t id, int64_t ie) const {
     if (metric_ == nullptr) return insphere_sos(a, b, c, d, e, ia, ib, ic, id, ie);
-    return affine_insphere_sos(metric_, metric_orientation_, a, b, c, d, e,
-                               ia, ib, ic, id, ie);
+    return affine_insphere_sos(metric_, metric_orientation_, a, b, c, d, e, ia, ib, ic, id, ie);
   }
 
   // Shift live tetrahedron references and per-point stamps for a point-bank
   // insertion; callers rebind the coordinate span before geometric use.
   bool insert_point_slot(std::size_t slot, std::size_t expected_count) {
-    if (expected_count != vertex_stamp_.size() ||
-        points_.size() / 3 != expected_count || !weights_.empty() ||
-        slot > expected_count) {
+    if (expected_count != vertex_stamp_.size() || points_.size() / 3 != expected_count ||
+        !weights_.empty() || slot > expected_count) {
       return false;
     }
     for (std::size_t row = 0; row < complex_.tets.size(); ++row) {
@@ -159,9 +159,7 @@ class Triangulation3D {
     }
     vertex_stamp_.reserve(expected_count + 1);
     vertex_stamp_.insert(
-        vertex_stamp_.begin() +
-            static_cast<std::vector<std::uint32_t>::difference_type>(slot),
-        0U);
+        vertex_stamp_.begin() + static_cast<std::vector<std::uint32_t>::difference_type>(slot), 0U);
     for (std::size_t row = 0; row < complex_.tets.size(); ++row) {
       if (!complex_.live(static_cast<int32_t>(row))) continue;
       for (int32_t& vertex : complex_.tets[row].v) {
@@ -175,9 +173,8 @@ class Triangulation3D {
   // are renumbered.
   bool insert_point_slot(std::size_t slot, std::size_t expected_count,
                          std::span<const int32_t> cells) {
-    if (expected_count != vertex_stamp_.size() ||
-        points_.size() / 3 != expected_count || !weights_.empty() ||
-        slot > expected_count) {
+    if (expected_count != vertex_stamp_.size() || points_.size() / 3 != expected_count ||
+        !weights_.empty() || slot > expected_count) {
       return false;
     }
     for (int32_t cell : cells) {
@@ -187,9 +184,7 @@ class Triangulation3D {
       }
     }
     vertex_stamp_.insert(
-        vertex_stamp_.begin() +
-            static_cast<std::vector<std::uint32_t>::difference_type>(slot),
-        0U);
+        vertex_stamp_.begin() + static_cast<std::vector<std::uint32_t>::difference_type>(slot), 0U);
     for (int32_t cell : cells) {
       for (int32_t& vertex : complex_.tets[static_cast<std::size_t>(cell)].v) {
         if (vertex >= 0 && static_cast<std::size_t>(vertex) >= slot) ++vertex;
@@ -205,9 +200,7 @@ class Triangulation3D {
     hint_ = cell;
     return true;
   }
-  bool valid_live_cell(int32_t cell) const noexcept {
-    return valid_point_tet(cell);
-  }
+  bool valid_live_cell(int32_t cell) const noexcept { return valid_point_tet(cell); }
   std::size_t largest_cavity() const { return largest_cavity_; }
 
   template <bool Bounded>
@@ -218,7 +211,8 @@ class Triangulation3D {
     const int32_t a = order[0];
     int32_t b = order[1];
     std::size_t third = 2;
-    while (third < count && collinear(ref(a), ref(b), ref(order[third]))) ++third;
+    while (third < count && collinear(ref(a), ref(b), ref(order[third])))
+      ++third;
     if (third == count) return PHX_MC_DEGENERATE_INPUT;
     int32_t c = order[third];
     std::size_t fourth = third + 1;
@@ -278,7 +272,8 @@ class Triangulation3D {
     const int32_t a = order[0];
     int32_t b = order[1];
     std::size_t third = 2;
-    while (third < count && collinear(ref(a), ref(b), ref(order[third]))) ++third;
+    while (third < count && collinear(ref(a), ref(b), ref(order[third])))
+      ++third;
     if (third == count) return PHX_MC_DEGENERATE_INPUT;
     int32_t c = order[third];
     std::size_t fourth = third + 1;
@@ -315,8 +310,8 @@ class Triangulation3D {
     cells.reserve(static_cast<std::size_t>(complex_.finite_count) * 4);
     for (const Tetrahedron& tet : complex_.tets) {
       if (tet.v[0] == kDeadVertex || is_ghost(tet)) continue;
-      cells.insert(cells.end(),
-                   {identity(tet.v[0]), identity(tet.v[1]), identity(tet.v[2]), identity(tet.v[3])});
+      cells.insert(cells.end(), {identity(tet.v[0]), identity(tet.v[1]), identity(tet.v[2]),
+                                 identity(tet.v[3])});
     }
   }
 
@@ -326,8 +321,8 @@ class Triangulation3D {
     int32_t t = hint_;
     if (!complex_.live(t)) {
       t = -1;
-      for (int32_t candidate = 0;
-           candidate < static_cast<int32_t>(complex_.tets.size()); ++candidate) {
+      for (int32_t candidate = 0; candidate < static_cast<int32_t>(complex_.tets.size());
+           ++candidate) {
         if (!complex_.live(candidate)) continue;
         if (!valid_point_tet(candidate)) return -1;
         if (!is_ghost(tet(candidate))) {
@@ -374,11 +369,13 @@ class Triangulation3D {
   int orient_with(const Tetrahedron& tetrahedron, int slot, const ExactPointRef& p) const {
     if (p.exact == nullptr && carriers_exact()) {
       const double* q[4];
-      for (int k = 0; k < 4; ++k) q[k] = k == slot ? p.carrier : point(tetrahedron.v[k]);
+      for (int k = 0; k < 4; ++k)
+        q[k] = k == slot ? p.carrier : point(tetrahedron.v[k]);
       return orient3d_filtered(q[0], q[1], q[2], q[3]);
     }
     ExactPointRef q[4];
-    for (int k = 0; k < 4; ++k) q[k] = k == slot ? p : ref(tetrahedron.v[k]);
+    for (int k = 0; k < 4; ++k)
+      q[k] = k == slot ? p : ref(tetrahedron.v[k]);
     if (carriers_only(q)) {
       return orient3d_filtered(q[0].carrier, q[1].carrier, q[2].carrier, q[3].carrier);
     }
@@ -412,8 +409,7 @@ class Triangulation3D {
       return PHX_MC_OK;
     }
     const bool owned_build = building_ && !complex_.labeled();
-    int32_t status =
-        owned_build ? grow_cavity<true>(origin, p) : grow_cavity<false>(origin, p);
+    int32_t status = owned_build ? grow_cavity<true>(origin, p) : grow_cavity<false>(origin, p);
     if (status != PHX_MC_OK) return status;
     if (constraint_inside_) return PHX_MC_CONSTRAINT_INTERSECTION;
     // Every vertex of an unweighted Delaunay cavity stays on its boundary:
@@ -435,9 +431,14 @@ class Triangulation3D {
     ConeInsertion inserted = ConeInsertion::kApplied;
     if (building_) {
       switch (edit_.commit_cone(p, cavity_, boundary_)) {
-        case EditStatus::kOk: break;
-        case EditStatus::kSlotLimit: inserted = ConeInsertion::kSlotLimit; break;
-        default: inserted = ConeInsertion::kInternal; break;
+        case EditStatus::kOk:
+          break;
+        case EditStatus::kSlotLimit:
+          inserted = ConeInsertion::kSlotLimit;
+          break;
+        default:
+          inserted = ConeInsertion::kInternal;
+          break;
       }
     } else {
       inserted = insert_checked_cone(
@@ -463,13 +464,18 @@ class Triangulation3D {
           p, cavity_, boundary_, true);
     }
     switch (inserted) {
-      case ConeInsertion::kApplied: break;
+      case ConeInsertion::kApplied:
+        break;
       case ConeInsertion::kInvertedCell:
-      case ConeInsertion::kRemovesVertex: return PHX_MC_UNRESOLVED;
-      case ConeInsertion::kSlotLimit: return PHX_MC_INDEX_RANGE_ERROR;
-      case ConeInsertion::kInternal: return PHX_MC_INTERNAL_ERROR;
+      case ConeInsertion::kRemovesVertex:
+        return PHX_MC_UNRESOLVED;
+      case ConeInsertion::kSlotLimit:
+        return PHX_MC_INDEX_RANGE_ERROR;
+      case ConeInsertion::kInternal:
+        return PHX_MC_INTERNAL_ERROR;
     }
-    for (int32_t vertex : removed_) alive[static_cast<std::size_t>(vertex)] = 0;
+    for (int32_t vertex : removed_)
+      alive[static_cast<std::size_t>(vertex)] = 0;
     largest_cavity_ = std::max(largest_cavity_, cavity_.size());
     hint_ = edit_.created().back();
     return PHX_MC_OK;
@@ -479,7 +485,8 @@ class Triangulation3D {
     const Tetrahedron& current = tet(t);
     if (is_ghost(current)) return -1;
     int zeros = 0;
-    for (int k = 0; k < 4; ++k) zeros += orient_with(current, k, p) == 0 ? 1 : 0;
+    for (int k = 0; k < 4; ++k)
+      zeros += orient_with(current, k, p) == 0 ? 1 : 0;
     return zeros;
   }
 
@@ -611,8 +618,7 @@ class Triangulation3D {
 
   // locate() from `start` with the worker's walk state, within the cells
   // `region` owns: -1 when the walk would leave them.
-  int32_t batch_locate(BatchWorker& worker, int32_t start, const ExactPointRef& p,
-                       int32_t region) {
+  int32_t batch_locate(BatchWorker& worker, int32_t start, const ExactPointRef& p, int32_t region) {
     int32_t t = start;
     int32_t previous = -1;
     for (;;) {
@@ -640,8 +646,7 @@ class Triangulation3D {
   // across the region's last face: its three shared vertices belong to this
   // region and it cannot border a wholly owned cell from another region.
   template <bool Columns>
-  void batch_cavity(BatchWorker& worker, BatchPoint& entry, int32_t region,
-                    int32_t start) {
+  void batch_cavity(BatchWorker& worker, BatchPoint& entry, int32_t region, int32_t start) {
     const int32_t p = entry.point;
     entry.status = kDeferred;
     entry.hidden = false;
@@ -691,8 +696,8 @@ class Triangulation3D {
           worker.stack.push_back(neighbor);
         } else {
           const int32_t* around = tet(neighbor).n;
-          const int back = (around[1] == t ? 1 : 0) | (around[2] == t ? 2 : 0) |
-                           (around[3] == t ? 3 : 0);
+          const int back =
+              (around[1] == t ? 1 : 0) | (around[2] == t ? 2 : 0) | (around[3] == t ? 3 : 0);
           if (around[back] != t) {
             entry.status = PHX_MC_INTERNAL_ERROR;
             return;
@@ -740,8 +745,7 @@ class Triangulation3D {
       cell[static_cast<std::size_t>(face.slot)] = entry.point;
     }
     // Region ownership admits only finite cells in the cavity and its cone.
-    entry.finite_change = static_cast<int64_t>(count) -
-                          static_cast<int64_t>(entry.cavity.size());
+    entry.finite_change = static_cast<int64_t>(count) - static_cast<int64_t>(entry.cavity.size());
     // Each boundary edge bounds two cone faces: the first one seen waits in
     // the worker's edge table for the second.
     std::size_t size = worker.edge_keys.size();
@@ -762,8 +766,8 @@ class Triangulation3D {
       const std::array<int32_t, 4>& cell = worker.cone[i];
       const int32_t id = entry.ids[i];
       Tetrahedron& created = tets[static_cast<std::size_t>(id)];
-      created = Tetrahedron{{cell[0], cell[1], cell[2], cell[3]}, {-1, -1, -1, -1}, 0, 0, 0,
-                            kNoRegion};
+      created =
+          Tetrahedron{{cell[0], cell[1], cell[2], cell[3]}, {-1, -1, -1, -1}, 0, 0, 0, kNoRegion};
       created.n[face.slot] = face.outside;
       tets[static_cast<std::size_t>(face.outside)].n[face.back] = id;
       // Visit the three non-apex corners in slot order, linking the face
@@ -849,9 +853,8 @@ class Triangulation3D {
       // the shifted grid puts those points nearer the next region center.
       const std::uint16_t fine = vertex_fine_[static_cast<std::size_t>(p)];
       const auto border = [](unsigned index) { return index == 0 || index == 7; };
-      if (work.screen &&
-          (border(fine & 7U) || border((fine >> 3) & 7U) ||
-           (!Columns && border((fine >> 6) & 7U)))) {
+      if (work.screen && (border(fine & 7U) || border((fine >> 3) & 7U) ||
+                          (!Columns && border((fine >> 6) & 7U)))) {
         work.deferred.push_back(p);
         continue;
       }
@@ -881,15 +884,16 @@ class Triangulation3D {
         entry.ids.push_back(work.free.back());
         work.free.pop_back();
       }
-      while (entry.ids.size() < needed) entry.ids.push_back(work.fresh++);
+      while (entry.ids.size() < needed)
+        entry.ids.push_back(work.fresh++);
       batch_commit(worker, entry);
       for (std::size_t i = needed; i < entry.cavity.size(); ++i) {
-        complex_.tets[static_cast<std::size_t>(entry.cavity[i])] =
-            Tetrahedron{{kDeadVertex, kDeadVertex, kDeadVertex, kDeadVertex},
-                        {-1, -1, -1, -1}, 0, 0};
+        complex_.tets[static_cast<std::size_t>(entry.cavity[i])] = Tetrahedron{
+            {kDeadVertex, kDeadVertex, kDeadVertex, kDeadVertex}, {-1, -1, -1, -1}, 0, 0};
         work.free.push_back(entry.cavity[i]);
       }
-      for (const int32_t vertex : entry.removed) alive[static_cast<std::size_t>(vertex)] = 0;
+      for (const int32_t vertex : entry.removed)
+        alive[static_cast<std::size_t>(vertex)] = 0;
       work.finite_change += entry.finite_change;
       start = entry.ids.front();
       vertex_cell_[static_cast<std::size_t>(p)] = start;
@@ -954,15 +958,16 @@ class Triangulation3D {
       const int32_t last_vertex = *std::max_element(pending.begin(), pending.end());
       active_vertices = std::max(active_vertices, static_cast<std::size_t>(last_vertex) + 1);
       // At most 40 regions per axis (region numbers fit 16 bits).
-      const auto grid = static_cast<int64_t>(std::clamp(
-          std::round(std::cbrt(static_cast<double>(count) / kRegionPoints)), 2.0, 40.0));
+      const auto grid = static_cast<int64_t>(
+          std::clamp(std::round(std::cbrt(static_cast<double>(count) / kRegionPoints)), 2.0, 40.0));
       // Passes on the grid shifted by 0, 1/2, 1/4 and 3/4 of a region: a
       // point deferred near a region border lies inside a region of a later
       // pass.
       constexpr std::array<double, 4> kShifts{0.0, 0.5, 0.25, 0.75};
       for (std::size_t pass = 0; pass < kShifts.size() && !pending.empty(); ++pass) {
         if (++owner_epoch_ == (1 << 15)) {
-          for (Tetrahedron& tetrahedron : complex_.tets) tetrahedron.region = kNoRegion;
+          for (Tetrahedron& tetrahedron : complex_.tets)
+            tetrahedron.region = kNoRegion;
           owner_epoch_ = 1;
         }
         // Grid coordinates of every vertex; regions are numbered by them.
@@ -974,13 +979,10 @@ class Triangulation3D {
         // Truncating after exact scaling by eight supplies both floor(c)
         // and the low three bits of floor(8c).
         const auto bin = [&](const double* point, int axis) {
-          const double unit = extent[axis] > 0.0
-              ? (point[axis] - lower[axis]) / extent[axis] : 0.0;
+          const double unit = extent[axis] > 0.0 ? (point[axis] - lower[axis]) / extent[axis] : 0.0;
           return static_cast<int64_t>(8.0 * (unit * static_cast<double>(grid) + shift));
         };
-        const auto coarse = [side](int64_t fine) {
-          return std::min(fine >> 3, side - 1);
-        };
+        const auto coarse = [side](int64_t fine) { return std::min(fine >> 3, side - 1); };
         const int32_t mapped = parallel_for(
             active_vertices, ParallelRequest{65536, static_cast<uint32_t>(workers)},
             [&](std::size_t first, std::size_t last, ChunkContext&) -> int32_t {
@@ -988,10 +990,10 @@ class Triangulation3D {
                 const double* point = points_.data() + 3 * vertex;
                 const int64_t x = bin(point, 0), y = bin(point, 1);
                 const int64_t z = columns ? 0 : bin(point, 2);
-                vertex_region_[vertex] = static_cast<std::uint16_t>(
-                    (coarse(z) * side + coarse(y)) * side + coarse(x));
-                vertex_fine_[vertex] = static_cast<std::uint16_t>(
-                    ((z & 7) * 8 + (y & 7)) * 8 + (x & 7));
+                vertex_region_[vertex] =
+                    static_cast<std::uint16_t>((coarse(z) * side + coarse(y)) * side + coarse(x));
+                vertex_fine_[vertex] =
+                    static_cast<std::uint16_t>(((z & 7) * 8 + (y & 7)) * 8 + (x & 7));
               }
               return PHX_MC_OK;
             });
@@ -1050,9 +1052,10 @@ class Triangulation3D {
           if (fresh > static_cast<std::size_t>(kMaxTetrahedronSlots) - complex_.tets.size()) {
             return PHX_MC_INDEX_RANGE_ERROR;
           }
-          complex_.tets.resize(complex_.tets.size() + fresh,
-                               Tetrahedron{{kDeadVertex, kDeadVertex, kDeadVertex, kDeadVertex},
-                                           {-1, -1, -1, -1}, 0, 0});
+          complex_.tets.resize(
+              complex_.tets.size() + fresh,
+              Tetrahedron{
+                  {kDeadVertex, kDeadVertex, kDeadVertex, kDeadVertex}, {-1, -1, -1, -1}, 0, 0});
           for (BatchWorker& worker : workers_) {
             if (worker.vertex_stamps.size() < vertex_stamp_.size()) {
               worker.vertex_stamps.resize(vertex_stamp_.size(), 0U);
@@ -1066,7 +1069,8 @@ class Triangulation3D {
           // Reserve disjoint visit-stamp ranges before launching any worker.
           // Each candidate consumes at most one stamp, including refusals.
           if (pending.size() > std::numeric_limits<std::uint32_t>::max() - stamp_value_) {
-            for (Tetrahedron& tetrahedron : complex_.tets) tetrahedron.stamp = 0;
+            for (Tetrahedron& tetrahedron : complex_.tets)
+              tetrahedron.stamp = 0;
             std::fill(vertex_stamp_.begin(), vertex_stamp_.end(), 0U);
             stamp_value_ = 0;
           }
@@ -1074,27 +1078,27 @@ class Triangulation3D {
             work.stamp_start = stamp_value_;
             stamp_value_ += static_cast<std::uint32_t>(work.points.size());
           }
-          const int32_t status = parallel_for(
-              regions.size(), ParallelRequest{1, static_cast<uint32_t>(workers)},
-              [&](std::size_t first, std::size_t last, ChunkContext&) -> int32_t {
-                const GradualNearestScope mode;
-                std::size_t scratch = 0;
-                {
-                  const std::lock_guard guard(idle_lock);
-                  scratch = idle.back();
-                  idle.pop_back();
-                }
-                for (std::size_t at = first; at < last; ++at) {
-                  if (columns) {
-                    insert_region<true>(workers_[scratch], regions[at], alive);
-                  } else {
-                    insert_region<false>(workers_[scratch], regions[at], alive);
-                  }
-                }
-                const std::lock_guard guard(idle_lock);
-                idle.push_back(scratch);
-                return PHX_MC_OK;
-              });
+          const int32_t status =
+              parallel_for(regions.size(), ParallelRequest{1, static_cast<uint32_t>(workers)},
+                           [&](std::size_t first, std::size_t last, ChunkContext&) -> int32_t {
+                             const GradualNearestScope mode;
+                             std::size_t scratch = 0;
+                             {
+                               const std::lock_guard guard(idle_lock);
+                               scratch = idle.back();
+                               idle.pop_back();
+                             }
+                             for (std::size_t at = first; at < last; ++at) {
+                               if (columns) {
+                                 insert_region<true>(workers_[scratch], regions[at], alive);
+                               } else {
+                                 insert_region<false>(workers_[scratch], regions[at], alive);
+                               }
+                             }
+                             const std::lock_guard guard(idle_lock);
+                             idle.push_back(scratch);
+                             return PHX_MC_OK;
+                           });
           if (status != PHX_MC_OK) return status;
           for (RegionWork& work : regions) {
             if (work.status != PHX_MC_OK) return work.status;
@@ -1120,7 +1124,8 @@ class Triangulation3D {
       // The points neither pass placed, one at a time.
       if (!complex_.live(hint_)) {
         hint_ = 0;
-        while (!complex_.live(hint_)) ++hint_;
+        while (!complex_.live(hint_))
+          ++hint_;
       }
       for (const int32_t p : pending) {
         if (const int32_t status = insert(p, alive); status != PHX_MC_OK) return status;
@@ -1128,7 +1133,8 @@ class Triangulation3D {
       }
     }
     // The ownership tags held in the (unlabeled) region field go.
-    for (Tetrahedron& tetrahedron : complex_.tets) tetrahedron.region = kNoRegion;
+    for (Tetrahedron& tetrahedron : complex_.tets)
+      tetrahedron.region = kNoRegion;
     return PHX_MC_OK;
   }
   static constexpr std::uint8_t kNoConflict = 0;
@@ -1141,7 +1147,8 @@ class Triangulation3D {
   void next_stamp() {
     ++stamp_value_;
     if (stamp_value_ != 0) return;
-    for (Tetrahedron& tetrahedron : complex_.tets) tetrahedron.stamp = 0;
+    for (Tetrahedron& tetrahedron : complex_.tets)
+      tetrahedron.stamp = 0;
     std::fill(vertex_stamp_.begin(), vertex_stamp_.end(), 0U);
     stamp_value_ = 1;
   }
@@ -1168,25 +1175,23 @@ class Triangulation3D {
         }
         const ExactPointRef q[5]{ref(v[0]), ref(v[1]), ref(v[2]), ref(v[3]), ref(p)};
         if (carriers_only(q)) {
-          const int sign = insphere_stage(q[0].carrier, q[1].carrier, q[2].carrier,
-                                          q[3].carrier, q[4].carrier);
+          const int sign =
+              insphere_stage(q[0].carrier, q[1].carrier, q[2].carrier, q[3].carrier, q[4].carrier);
           if (sign != 0) return sign > 0;
         }
         return insphere_sos(q[0], q[1], q[2], q[3], q[4], identity(v[0]), identity(v[1]),
                             identity(v[2]), identity(v[3]), identity(p)) > 0;
       }
-      return delaunay_insphere(ref(v[0]), ref(v[1]), ref(v[2]), ref(v[3]), ref(p),
-                               identity(v[0]), identity(v[1]), identity(v[2]),
-                               identity(v[3]), identity(p)) > 0;
+      return delaunay_insphere(ref(v[0]), ref(v[1]), ref(v[2]), ref(v[3]), ref(p), identity(v[0]),
+                               identity(v[1]), identity(v[2]), identity(v[3]), identity(p)) > 0;
     }
     const double* q[5]{point(v[0]), point(v[1]), point(v[2]), point(v[3]), point(p)};
     const double w[5]{weights_[v[0]], weights_[v[1]], weights_[v[2]], weights_[v[3]], weights_[p]};
     // A sign the floating stage decides is the unperturbed sign.
     const int sign = power3d_stage(q[0], q[1], q[2], q[3], q[4], w[0], w[1], w[2], w[3], w[4]);
     if (sign != 0) return sign > 0;
-    return power3d_sos(q[0], q[1], q[2], q[3], q[4], w[0], w[1], w[2], w[3], w[4],
-                       identity(v[0]), identity(v[1]), identity(v[2]), identity(v[3]),
-                       identity(p)) > 0;
+    return power3d_sos(q[0], q[1], q[2], q[3], q[4], w[0], w[1], w[2], w[3], w[4], identity(v[0]),
+                       identity(v[1]), identity(v[2]), identity(v[3]), identity(p)) > 0;
   }
   // The index ordering the symbolic perturbation of vertex v.
   int32_t identity(int32_t v) const noexcept {
@@ -1293,8 +1298,8 @@ class Triangulation3D {
           // The slot of t among the neighbor's neighbors, selected without
           // branches (a valid complex lists t once).
           const int32_t* around = tet(neighbor).n;
-          const int back = (around[1] == t ? 1 : 0) | (around[2] == t ? 2 : 0) |
-                           (around[3] == t ? 3 : 0);
+          const int back =
+              (around[1] == t ? 1 : 0) | (around[2] == t ? 2 : 0) | (around[3] == t ? 3 : 0);
           if (around[back] != t) return PHX_MC_INTERNAL_ERROR;
           boundary_.push_back({t, k, neighbor, back});
         }
@@ -1350,7 +1355,8 @@ class Triangulation3D {
       ghosts[k] = ghost;
     }
     for (int i = 0; i < 4; ++i) {
-      for (int j = i + 1; j < 4; ++j) link_ghosts(ghosts[i], ghosts[j]);
+      for (int j = i + 1; j < 4; ++j)
+        link_ghosts(ghosts[i], ghosts[j]);
     }
     complex_.finite_count = 1;
     hint_ = root;

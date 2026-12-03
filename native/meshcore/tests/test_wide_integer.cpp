@@ -21,14 +21,13 @@ std::uint64_t random_word(std::uint64_t& state) {
 }
 
 template <std::size_t N, std::size_t M>
-std::array<std::uint32_t, N + M> schoolbook(
-    const std::array<std::uint32_t, N>& a, const std::array<std::uint32_t, M>& b) {
+std::array<std::uint32_t, N + M> schoolbook(const std::array<std::uint32_t, N>& a,
+                                            const std::array<std::uint32_t, M>& b) {
   std::array<std::uint32_t, N + M> result{};
   for (std::size_t i = 0; i < N; ++i) {
     std::uint64_t carry = 0;
     for (std::size_t j = 0; j < M; ++j) {
-      const std::uint64_t column = static_cast<std::uint64_t>(a[i]) * b[j] +
-                                   result[i + j] + carry;
+      const std::uint64_t column = static_cast<std::uint64_t>(a[i]) * b[j] + result[i + j] + carry;
       result[i + j] = static_cast<std::uint32_t>(column);
       carry = column >> 32;
     }
@@ -54,16 +53,15 @@ void add_to_product(std::array<std::uint32_t, 4>& value, std::uint64_t addend) {
   const auto part = halves(addend);
   std::uint64_t carry = 0;
   for (std::size_t i = 0; i < value.size(); ++i) {
-    const std::uint64_t total = static_cast<std::uint64_t>(value[i]) +
-                                (i < part.size() ? part[i] : 0) + carry;
+    const std::uint64_t total =
+        static_cast<std::uint64_t>(value[i]) + (i < part.size() ? part[i] : 0) + carry;
     value[i] = static_cast<std::uint32_t>(total);
     carry = total >> 32;
   }
   PHX_CHECK(carry == 0);
 }
 
-void check_64(std::uint64_t a, std::uint64_t b, std::uint64_t addend,
-              std::uint64_t incoming) {
+void check_64(std::uint64_t a, std::uint64_t b, std::uint64_t addend, std::uint64_t incoming) {
   auto expected = schoolbook(halves(a), halves(b));
   std::uint64_t high = 0;
   const std::uint64_t low = phx::mc::multiply_wide(a, b, high);
@@ -84,8 +82,7 @@ void check_signed_64(std::int64_t a, std::int64_t b) {
   const bool negative = (a < 0) != (b < 0);
   const std::uint64_t ua = static_cast<std::uint64_t>(a);
   const std::uint64_t ub = static_cast<std::uint64_t>(b);
-  const auto expected = schoolbook(halves(a < 0 ? 0 - ua : ua),
-                                   halves(b < 0 ? 0 - ub : ub));
+  const auto expected = schoolbook(halves(a < 0 ? 0 - ua : ua), halves(b < 0 ? 0 - ub : ub));
   const std::uint64_t magnitude = pair(expected[0], expected[1]);
   const std::uint64_t limit = (UINT64_C(1) << 63) - (negative ? 0 : 1);
   const bool fits = expected[2] == 0 && expected[3] == 0 && magnitude <= limit;
@@ -102,8 +99,8 @@ void check_add(std::uint64_t a, std::uint64_t b, std::uint64_t incoming) {
   const auto y = halves(b);
   const std::uint64_t first = static_cast<std::uint64_t>(x[0]) + y[0] + incoming;
   const std::uint64_t second = static_cast<std::uint64_t>(x[1]) + y[1] + (first >> 32);
-  const std::uint64_t expected = pair(static_cast<std::uint32_t>(first),
-                                      static_cast<std::uint32_t>(second));
+  const std::uint64_t expected =
+      pair(static_cast<std::uint32_t>(first), static_cast<std::uint32_t>(second));
   std::uint64_t carry = incoming;
   const std::uint64_t actual = phx::mc::add_with_carry(a, b, carry);
   PHX_CHECK(actual == expected);
@@ -113,8 +110,7 @@ void check_add(std::uint64_t a, std::uint64_t b, std::uint64_t incoming) {
 Words twos_complement(Words value) {
   std::uint64_t carry = 1;
   for (std::uint32_t& word : value) {
-    const std::uint64_t sum =
-        static_cast<std::uint64_t>(static_cast<std::uint32_t>(~word)) + carry;
+    const std::uint64_t sum = static_cast<std::uint64_t>(static_cast<std::uint32_t>(~word)) + carry;
     word = static_cast<std::uint32_t>(sum);
     carry = sum >> 32;
   }
@@ -132,11 +128,14 @@ Int256 wide(const Words& magnitude, bool negative) {
 void check_256(const Words& a, bool a_negative, const Words& b, bool b_negative) {
   const Product product = schoolbook(a, b);
   bool fits = (product[7] & UINT32_C(0x80000000)) == 0;
-  for (std::size_t i = 8; i < product.size(); ++i) fits = fits && product[i] == 0;
+  for (std::size_t i = 8; i < product.size(); ++i)
+    fits = fits && product[i] == 0;
   Words expected{};
-  for (std::size_t i = 0; i < expected.size(); ++i) expected[i] = product[i];
+  for (std::size_t i = 0; i < expected.size(); ++i)
+    expected[i] = product[i];
   bool zero = true;
-  for (std::uint32_t word : expected) zero = zero && word == 0;
+  for (std::uint32_t word : expected)
+    zero = zero && word == 0;
   if ((a_negative != b_negative) && !zero) expected = twos_complement(expected);
   Int256 result;
   const bool actual = phx::mc::checked_multiply(wide(a, a_negative), wide(b, b_negative), result);
@@ -150,17 +149,21 @@ void check_256(const Words& a, bool a_negative, const Words& b, bool b_negative)
 void test_64_bit_helpers() {
   const std::uint64_t maximum = std::numeric_limits<std::uint64_t>::max();
   const std::array<std::array<std::uint64_t, 2>, 8> cases{{
-      {maximum, maximum}, {UINT64_C(1) << 63, 2}, {maximum, 1},
-      {UINT64_C(1) << 32, UINT64_C(1) << 32}, {maximum, 2},
-      {UINT64_C(0x8000000000000001), 3}, {UINT64_C(0xffffffff00000001), 2}, {0, maximum},
+      {maximum, maximum},
+      {UINT64_C(1) << 63, 2},
+      {maximum, 1},
+      {UINT64_C(1) << 32, UINT64_C(1) << 32},
+      {maximum, 2},
+      {UINT64_C(0x8000000000000001), 3},
+      {UINT64_C(0xffffffff00000001), 2},
+      {0, maximum},
   }};
   for (const auto& values : cases) {
     check_64(values[0], values[1], 0, 0);
     check_64(values[0], values[1], maximum, maximum);
     check_add(values[0], values[1], 0);
     check_add(values[0], values[1], 1);
-    check_signed_64(std::bit_cast<std::int64_t>(values[0]),
-                    std::bit_cast<std::int64_t>(values[1]));
+    check_signed_64(std::bit_cast<std::int64_t>(values[0]), std::bit_cast<std::int64_t>(values[1]));
   }
   check_signed_64(std::numeric_limits<std::int64_t>::min(), 1);
   check_signed_64(std::numeric_limits<std::int64_t>::min(), -1);
@@ -188,12 +191,19 @@ void test_64_bit_helpers() {
 }
 
 void test_256_bit_products() {
-  Words one{}; one[0] = 1;
-  Words two{}; two[0] = 2;
-  Words maximum{}; maximum.fill(UINT32_MAX); maximum[7] = UINT32_C(0x7fffffff);
-  Words half{}; half[7] = UINT32_C(0x40000000);
-  Words below_half = half; below_half[7] -= 1;
-  for (std::size_t i = 0; i < 7; ++i) below_half[i] = UINT32_MAX;
+  Words one{};
+  one[0] = 1;
+  Words two{};
+  two[0] = 2;
+  Words maximum{};
+  maximum.fill(UINT32_MAX);
+  maximum[7] = UINT32_C(0x7fffffff);
+  Words half{};
+  half[7] = UINT32_C(0x40000000);
+  Words below_half = half;
+  below_half[7] -= 1;
+  for (std::size_t i = 0; i < 7; ++i)
+    below_half[i] = UINT32_MAX;
   for (bool negative : {false, true}) {
     check_256(maximum, negative, one, false);
     check_256(maximum, negative, two, false);
@@ -213,8 +223,10 @@ void test_256_bit_products() {
       b[i] = static_cast<std::uint32_t>(random_word(state) >> 32);
     }
     // Mix fitting products with overflowing products, with deterministic signs.
-    for (std::size_t i = static_cast<std::size_t>(1 + trial % 7); i < a.size(); ++i) a[i] = 0;
-    for (std::size_t i = static_cast<std::size_t>(1 + (trial * 3) % 7); i < b.size(); ++i) b[i] = 0;
+    for (std::size_t i = static_cast<std::size_t>(1 + trial % 7); i < a.size(); ++i)
+      a[i] = 0;
+    for (std::size_t i = static_cast<std::size_t>(1 + (trial * 3) % 7); i < b.size(); ++i)
+      b[i] = 0;
     check_256(a, (trial & 1) != 0, b, (trial & 2) != 0);
   }
 }

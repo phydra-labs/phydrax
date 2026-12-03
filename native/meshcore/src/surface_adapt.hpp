@@ -71,9 +71,9 @@ class SurfaceOracle {
 };
 
 struct AdaptTargets {
-  double edge_length = 0;              // h
-  double tolerance = 0;                // distance target, both directions
-  double minimum_angle_degrees = 30;   // quality target
+  double edge_length = 0;             // h
+  double tolerance = 0;               // distance target, both directions
+  double minimum_angle_degrees = 30;  // quality target
   // Keep triangles around sharp turns not explained by the source normal
   // field. Off for sources known to be smooth.
   bool keep_creases = true;
@@ -111,7 +111,7 @@ struct CertifyCounters {
   int64_t refused_embedding = 0;  // degenerate or illegal-contact triangles, over all rounds
   int64_t carrier = 0;            // triangles accepted from the carrier
   int64_t repair_splits = 0;
-  int64_t rounds = 0;             // certification rounds run
+  int64_t rounds = 0;  // certification rounds run
   // Per triangle of the last round (the certified surface on PHX_MC_OK):
   // 1 when it was accepted from the carrier.
   std::vector<uint8_t> carried;

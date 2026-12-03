@@ -28,7 +28,8 @@ bool legal_triangle_contact(const std::array<Point, 3>& first, const Triangle& f
       int match = -1;
       for (int i = 0; i < 3; ++i)
         if (first_ids[i] == second_ids[j]) match = i;
-      if (match < 0) others[other_count++] = j;
+      if (match < 0)
+        others[other_count++] = j;
       else {
         ++shared;
         matching = matching && phx::mc::geometry::same_point(a[match], b[j]);
@@ -49,8 +50,7 @@ bool legal_triangle_contact(const std::array<Point, 3>& first, const Triangle& f
         phx::mc::geometry::point_in_domain(b[others[0]]) &&
         phx::mc::geometry::point_in_domain(b[others[1]])) {
       const int first_side = phx::mc::orient3d(a[0], a[1], a[2], b[others[0]]);
-      if (first_side != 0 &&
-          first_side == phx::mc::orient3d(a[0], a[1], a[2], b[others[1]]) &&
+      if (first_side != 0 && first_side == phx::mc::orient3d(a[0], a[1], a[2], b[others[1]]) &&
           !phx::mc::geometry::collinear(b[0], b[1], b[2]))
         return true;
     }
@@ -88,8 +88,7 @@ double upper_sqrt_quotient(const Dyadic& numerator, const Dyadic& denominator) {
 // floating cross product loses relative accuracy of about eps / theta at an
 // apex angle theta and cannot bound a needle's circumradius. A zero cross
 // product (degenerate triangle) or a nonfinite corner has no free radius.
-double certified_free_radius(const Point& a, const Point& b, const Point& c,
-                             double roundoff) {
+double certified_free_radius(const Point& a, const Point& b, const Point& c, double roundoff) {
   for (const Point* corner : {&a, &b, &c})
     for (int axis = 0; axis < 3; ++axis)
       if (!std::isfinite((*corner)[axis])) return std::numeric_limits<double>::infinity();
@@ -102,8 +101,7 @@ double certified_free_radius(const Point& a, const Point& b, const Point& c,
   const auto squared = [](const std::array<Dyadic, 3>& v) {
     return v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
   };
-  const std::array<Dyadic, 3> normal{ab[1] * ac[2] - ab[2] * ac[1],
-                                     ab[2] * ac[0] - ab[0] * ac[2],
+  const std::array<Dyadic, 3> normal{ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2],
                                      ab[0] * ac[1] - ab[1] * ac[0]};
   const Dyadic twice_area_squared = squared(normal);
   if (twice_area_squared.sign() <= 0) return std::numeric_limits<double>::infinity();
@@ -114,8 +112,8 @@ double certified_free_radius(const Point& a, const Point& b, const Point& c,
   double radius;
   if (obtuse < 0) {
     // Circumradius: R^2 = |bc|^2 |ca|^2 |ab|^2 / (4 |ab x ac|^2).
-    radius = upper_sqrt_quotient(squares[0] * squares[1] * squares[2],
-                                 twice_area_squared * Dyadic(4.0));
+    radius =
+        upper_sqrt_quotient(squares[0] * squares[1] * squares[2], twice_area_squared * Dyadic(4.0));
   } else {
     // Obtuse at corner `obtuse`: the bisectors of its two sides meet the
     // longest side at distance side / (2 cos(adjacent angle)) from that side's
@@ -127,9 +125,9 @@ double certified_free_radius(const Point& a, const Point& b, const Point& c,
       const int other = 3 - k - obtuse;
       const Dyadic twice_cosine_product = squares[obtuse] + squares[other] - squares[k];
       if (twice_cosine_product.sign() <= 0) return std::numeric_limits<double>::infinity();
-      radius = std::max(radius, upper_sqrt_quotient(
-                                    squares[other] * squares[other] * squares[obtuse],
-                                    twice_cosine_product * twice_cosine_product));
+      radius =
+          std::max(radius, upper_sqrt_quotient(squares[other] * squares[other] * squares[obtuse],
+                                               twice_cosine_product * twice_cosine_product));
     }
   }
   if (!std::isfinite(radius)) return radius;
@@ -156,7 +154,8 @@ bool closed_manifold(const std::vector<Triangle>& triangles, size_t vertex_count
       return false;
     ++start[static_cast<size_t>(a) + 1];
   }
-  for (size_t v = 0; v < vertex_count; ++v) start[v + 1] += start[v];
+  for (size_t v = 0; v < vertex_count; ++v)
+    start[v + 1] += start[v];
   std::vector<int64_t> outgoing(corners), fill(start.begin(), start.end() - 1);
   for (size_t c = 0; c < corners; ++c)
     outgoing[static_cast<size_t>(fill[static_cast<size_t>(tail(c))]++)] = static_cast<int64_t>(c);
@@ -221,7 +220,8 @@ int64_t refuse_illegal_contacts(const std::vector<Point>& points,
     bool ok = true;
     for (size_t k = 0; k < 3; ++k) {
       corners[t][k] = points[static_cast<size_t>(triangles[t][k])];
-      for (int d = 0; d < 3; ++d) ok = ok && phx::mc::coordinate_in_domain(corners[t][k][d]);
+      for (int d = 0; d < 3; ++d)
+        ok = ok && phx::mc::coordinate_in_domain(corners[t][k][d]);
     }
     if (!ok || phx::mc::geometry::collinear(corners[t][0], corners[t][1], corners[t][2])) {
       refused[t] = 1;
@@ -247,7 +247,8 @@ int64_t refuse_illegal_contacts(const std::vector<Point>& points,
   // an overflowing difference NaN) takes 2^20, which keeps the coordinate
   // monotone and the cast defined.
   double cell = extents / static_cast<double>(counted);
-  for (int d = 0; d < 3; ++d) cell = std::max(cell, (top[d] - origin[d]) * 0x1p-20);
+  for (int d = 0; d < 3; ++d)
+    cell = std::max(cell, (top[d] - origin[d]) * 0x1p-20);
   if (!(cell > 0)) cell = 1;
   const auto coordinate = [&](double value, int d) {
     const double quotient = std::floor((value - origin[d]) / cell);
@@ -288,14 +289,16 @@ int64_t refuse_illegal_contacts(const std::vector<Point>& points,
   };
   // Large triangles against every other triangle (each large pair once).
   std::vector<uint8_t> is_large(m, 0);
-  for (const size_t s : large) is_large[s] = 1;
+  for (const size_t s : large)
+    is_large[s] = 1;
   for (const size_t s : large)
     for (size_t u = 0; u < m; ++u)
       if (finite[u] && u != s && (!is_large[u] || u > s)) classify(s, u);
   std::sort(entries.begin(), entries.end());
   for (size_t begin = 0; begin < entries.size();) {
     size_t end = begin + 1;
-    while (end < entries.size() && entries[end].first == entries[begin].first) ++end;
+    while (end < entries.size() && entries[end].first == entries[begin].first)
+      ++end;
     const uint64_t here = entries[begin].first;
     for (size_t i = begin; i < end; ++i) {
       const auto s = static_cast<size_t>(entries[i].second);

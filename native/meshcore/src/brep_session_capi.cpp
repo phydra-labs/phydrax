@@ -19,7 +19,8 @@
 
 namespace {
 
-constexpr int64_t kMaxBrepEntityCount = static_cast<int64_t>(std::numeric_limits<int32_t>::max()) / 6;
+constexpr int64_t kMaxBrepEntityCount =
+    static_cast<int64_t>(std::numeric_limits<int32_t>::max()) / 6;
 constexpr int64_t kMaxUvPointCount = static_cast<int64_t>(std::numeric_limits<int32_t>::max()) / 2;
 
 inline bool finite3(const double* p) noexcept {
@@ -133,8 +134,7 @@ int32_t phx_mc_brep_session_create(const phx_mc_brep_session_create_request* req
       if (request->coedge_uv_offsets != nullptr) {
         const int64_t a = request->coedge_uv_offsets[i];
         const int64_t b = request->coedge_uv_offsets[i + 1];
-        if (a < 0 || b < a || b > request->coedge_uv_point_count ||
-            (b - a) > kMaxUvPointCount) {
+        if (a < 0 || b < a || b > request->coedge_uv_point_count || (b - a) > kMaxUvPointCount) {
           return PHX_MC_INVALID_INPUT;
         }
         if (b > a && request->coedge_uv_points == nullptr) return PHX_MC_INVALID_ARGUMENT;
@@ -306,9 +306,8 @@ int32_t phx_mc_brep_session_create(const phx_mc_brep_session_create_request* req
     }
 
     const int32_t workers = request->parallelism > 0 ? request->parallelism : 1;
-    const int32_t rc = request->reconstruct_shells != 0
-                           ? s.reconstruct_shells(nullptr, workers)
-                           : s.commit();
+    const int32_t rc =
+        request->reconstruct_shells != 0 ? s.reconstruct_shells(nullptr, workers) : s.commit();
     if (rc != PHX_MC_OK) return rc;
     *out_session = handle.release();
     return PHX_MC_OK;
@@ -380,8 +379,7 @@ int32_t phx_mc_brep_session_locate_points(const phx_mc_brep_session* session, in
       return PHX_MC_INVALID_ARGUMENT;
     }
     if (point_count > 0 &&
-        (points == nullptr || solid_ids == nullptr || face_ids == nullptr ||
-         statuses == nullptr)) {
+        (points == nullptr || solid_ids == nullptr || face_ids == nullptr || statuses == nullptr)) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     const phx::mc::GradualNearestScope mode;
@@ -456,19 +454,21 @@ int32_t phx_mc_brep_session_total_volume(const phx_mc_brep_session* session, dou
   });
 }
 
-int32_t phx_mc_cad_isolate_curve_surface(
-    const phx_mc_cad_model* model, int32_t curve_node, double t_lo, double t_hi, int32_t surf_node,
-    const double uv_lo[2], const double uv_hi[2], const double* coeff_lo, const double* coeff_hi,
-    int64_t coeff_count, int32_t max_depth, int32_t max_boxes, double min_width,
-    int32_t parallelism, int64_t root_capacity, phx_mc_krawczyk_root_row* roots,
-    int64_t* root_count, int64_t* unresolved_count) {
+int32_t phx_mc_cad_isolate_curve_surface(const phx_mc_cad_model* model, int32_t curve_node,
+                                         double t_lo, double t_hi, int32_t surf_node,
+                                         const double uv_lo[2], const double uv_hi[2],
+                                         const double* coeff_lo, const double* coeff_hi,
+                                         int64_t coeff_count, int32_t max_depth, int32_t max_boxes,
+                                         double min_width, int32_t parallelism,
+                                         int64_t root_capacity, phx_mc_krawczyk_root_row* roots,
+                                         int64_t* root_count, int64_t* unresolved_count) {
   return phx::mc::guarded([&]() -> int32_t {
     if (root_count != nullptr) *root_count = 0;
     if (unresolved_count != nullptr) *unresolved_count = 0;
     if (model == nullptr || uv_lo == nullptr || uv_hi == nullptr || root_count == nullptr ||
-        root_capacity < 0 || coeff_count < 0 || max_depth < 0 || max_boxes < 0 ||
-        parallelism < 0 || !std::isfinite(min_width) || min_width < 0.0 ||
-        !std::isfinite(t_lo) || !std::isfinite(t_hi) || !finite2(uv_lo) || !finite2(uv_hi)) {
+        root_capacity < 0 || coeff_count < 0 || max_depth < 0 || max_boxes < 0 || parallelism < 0 ||
+        !std::isfinite(min_width) || min_width < 0.0 || !std::isfinite(t_lo) ||
+        !std::isfinite(t_hi) || !finite2(uv_lo) || !finite2(uv_hi)) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     if ((coeff_count > 0 && (coeff_lo == nullptr || coeff_hi == nullptr)) ||
@@ -580,8 +580,8 @@ int32_t phx_mc_brep_session_heal(const phx_mc_brep_session* input,
     if (out_session != nullptr) *out_session = nullptr;
     if (out_report != nullptr) *out_report = nullptr;
     if (summary != nullptr) std::memset(summary, 0, sizeof(*summary));
-    if (input == nullptr || request == nullptr || out_session == nullptr ||
-        out_report == nullptr || summary == nullptr) {
+    if (input == nullptr || request == nullptr || out_session == nullptr || out_report == nullptr ||
+        summary == nullptr) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     if (!std::isfinite(request->max_healing_tolerance) || request->max_healing_tolerance < 0.0 ||
@@ -604,8 +604,8 @@ int32_t phx_mc_brep_session_heal(const phx_mc_brep_session* input,
 
     auto healed = std::make_unique<phx_mc_brep_session>();
     auto report = std::make_unique<phx_mc_brep_heal_report>();
-    const int32_t rc = phx::mc::cad::heal_brep_session(input->session, opts, healed->session,
-                                                       report->report);
+    const int32_t rc =
+        phx::mc::cad::heal_brep_session(input->session, opts, healed->session, report->report);
     if (rc != PHX_MC_OK && rc != PHX_MC_UNRESOLVED) return rc;
 
     const auto& r = report->report;
@@ -680,13 +680,16 @@ int32_t phx_mc_brep_session_export_sizes(const phx_mc_brep_session* session, int
     sizes[5] = s.shell_count();
     sizes[6] = s.solid_count();
     int64_t nuv = 0;
-    for (int32_t cnt : s.coedge_uv_count()) nuv += static_cast<int64_t>(cnt);
+    for (int32_t cnt : s.coedge_uv_count())
+      nuv += static_cast<int64_t>(cnt);
     sizes[7] = nuv;
     int64_t nsf = 0;
-    for (int32_t cnt : s.shell_face_count()) nsf += static_cast<int64_t>(cnt);
+    for (int32_t cnt : s.shell_face_count())
+      nsf += static_cast<int64_t>(cnt);
     sizes[8] = nsf;
     int64_t nss = 0;
-    for (int32_t cnt : s.solid_shell_count()) nss += static_cast<int64_t>(cnt);
+    for (int32_t cnt : s.solid_shell_count())
+      nss += static_cast<int64_t>(cnt);
     sizes[9] = nss;
     return PHX_MC_OK;
   });
@@ -712,18 +715,21 @@ int32_t phx_mc_brep_session_export_topology(const phx_mc_brep_session* session,
     const int64_t nsh = s.shell_count();
     const int64_t nso = s.solid_count();
     int64_t nuv = 0;
-    for (int32_t cnt : s.coedge_uv_count()) nuv += static_cast<int64_t>(cnt);
+    for (int32_t cnt : s.coedge_uv_count())
+      nuv += static_cast<int64_t>(cnt);
     int64_t nsf = 0;
-    for (int32_t cnt : s.shell_face_count()) nsf += static_cast<int64_t>(cnt);
+    for (int32_t cnt : s.shell_face_count())
+      nsf += static_cast<int64_t>(cnt);
     int64_t nss = 0;
-    for (int32_t cnt : s.solid_shell_count()) nss += static_cast<int64_t>(cnt);
+    for (int32_t cnt : s.solid_shell_count())
+      nss += static_cast<int64_t>(cnt);
 
     // Validate ALL capacities before touching any output buffer.
     if (arrays->vertex_capacity < nv || arrays->edge_capacity < ne ||
         arrays->coedge_capacity < nce || arrays->uv_point_capacity < nuv ||
-        arrays->loop_capacity < nl || arrays->face_capacity < nf ||
-        arrays->shell_capacity < nsh || arrays->shell_face_capacity < nsf ||
-        arrays->solid_capacity < nso || arrays->solid_shell_capacity < nss) {
+        arrays->loop_capacity < nl || arrays->face_capacity < nf || arrays->shell_capacity < nsh ||
+        arrays->shell_face_capacity < nsf || arrays->solid_capacity < nso ||
+        arrays->solid_shell_capacity < nss) {
       return PHX_MC_CAPACITY_EXCEEDED;
     }
 
@@ -739,8 +745,10 @@ int32_t phx_mc_brep_session_export_topology(const phx_mc_brep_session* session,
         (nce > 0 && (arrays->coedge_edges == nullptr || arrays->coedge_senses == nullptr)) ||
         (nuv > 0 && arrays->coedge_uv_points == nullptr) ||
         (nl > 0 && (arrays->loop_faces == nullptr || arrays->loop_is_outer == nullptr)) ||
-        (nf > 0 && (arrays->face_surface_nodes == nullptr || arrays->face_orientations == nullptr)) ||
-        (nsh > 0 && (arrays->shell_is_closed == nullptr || arrays->shell_volume_signs == nullptr)) ||
+        (nf > 0 &&
+         (arrays->face_surface_nodes == nullptr || arrays->face_orientations == nullptr)) ||
+        (nsh > 0 &&
+         (arrays->shell_is_closed == nullptr || arrays->shell_volume_signs == nullptr)) ||
         (nsf > 0 &&
          (arrays->shell_faces == nullptr || arrays->shell_face_orientations == nullptr)) ||
         (nss > 0 && arrays->solid_shells == nullptr)) {

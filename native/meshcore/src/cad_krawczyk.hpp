@@ -199,8 +199,8 @@ KrawczykStatus krawczyk_trim_curves_2d(const CadGeometry& geom, int32_t pcurve1,
 // (b) 2D orthogonal point projection onto surface: (S(u,v)-p).Su = 0, (S(u,v)-p).Sv = 0.
 KrawczykStatus krawczyk_point_projection_2d(const CadGeometry& geom, int32_t surf_node,
                                             const double point[3], const double box_lo[2],
-                                            const double box_hi[2],
-                                            IntervalEvaluationWorkspace& ws, KrawczykBox& out);
+                                            const double box_hi[2], IntervalEvaluationWorkspace& ws,
+                                            KrawczykBox& out);
 
 // (c) 3D curve-surface intersection: C(t) - S(u, v) = 0, unknowns (t, u, v).
 KrawczykStatus krawczyk_curve_surface_3d(const CadGeometry& geom, int32_t curve_node,
@@ -276,8 +276,7 @@ struct SsiSingularity {
 int32_t deflate_ssi_singularity(const CadGeometry& geom, int32_t s1, int32_t s2,
                                 const double q_init[4], const double box_lo[4],
                                 const double box_hi[4], const double* coeff_lo,
-                                const double* coeff_hi, int64_t coeff_count,
-                                SsiSingularity& out);
+                                const double* coeff_hi, int64_t coeff_count, SsiSingularity& out);
 
 // Workspace-reusing overload for callers running many deflations in a loop.
 int32_t deflate_ssi_singularity(const CadGeometry& geom, int32_t s1, int32_t s2,

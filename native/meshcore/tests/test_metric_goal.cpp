@@ -50,13 +50,15 @@ constexpr Metric kIdentity = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
 // (A^T A + I) 2^e for an integer matrix A with entries in [-4, 4].
 Metric generated_metric(IntegerGenerator& generator) {
   std::int64_t a[9];
-  for (std::int64_t& entry : a) entry = generator.integer(-4, 4);
+  for (std::int64_t& entry : a)
+    entry = generator.integer(-4, 4);
   const double scale = power_of_two(static_cast<int>(generator.integer(-6, 6)));
   Metric metric{};
   for (int i = 0; i < 3; ++i) {
     for (int j = 0; j < 3; ++j) {
       std::int64_t sum = i == j ? 1 : 0;
-      for (int k = 0; k < 3; ++k) sum += a[3 * k + i] * a[3 * k + j];
+      for (int k = 0; k < 3; ++k)
+        sum += a[3 * k + i] * a[3 * k + j];
       metric[static_cast<std::size_t>(3 * i + j)] = static_cast<double>(sum) * scale;
     }
   }
@@ -66,7 +68,8 @@ Metric generated_metric(IntegerGenerator& generator) {
 // Coordinates k / 16 for an integer k in [-64, 64].
 Point generated_point(IntegerGenerator& generator) {
   Point point{};
-  for (double& value : point) value = static_cast<double>(generator.integer(-64, 64)) * 0x1p-4;
+  for (double& value : point)
+    value = static_cast<double>(generator.integer(-64, 64)) * 0x1p-4;
   return point;
 }
 
@@ -83,18 +86,17 @@ void midpoint_rows(std::vector<BitRow>& rows) {
   const Metric tiny = {0x1p-1000, 0.0, 0.0, 0.0, 0x1p-1000, 0.0, 0.0, 0.0, 0x1p-1000};
   Metric with_nan = kIdentity;
   with_nan[4] = value_of(kNaNBits);
-  std::vector<Segment> segments = {
-      {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, kIdentity, kIdentity},
-      {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, kIdentity, quadruple},
-      {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, quadruple, kIdentity},
-      {{1.0, 2.0, 3.0}, {1.0, 2.0, 3.0}, kIdentity, quadruple},
-      // No metric midpoint: a form that is negative, not a number or zero,
-      // and a ratio of the forms beyond the binary64 range.
-      {{0.0, 0.0, 0.0}, {1.0, -1.0, 0.0}, indefinite, kIdentity},
-      {{0.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, kIdentity, with_nan},
-      {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, tiny, huge},
-      {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, huge, tiny},
-      {{0.0, 0.0, 0.0}, {0x1p+600, 0.0, 0.0}, kIdentity, quadruple}};
+  std::vector<Segment> segments = {{{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, kIdentity, kIdentity},
+                                   {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, kIdentity, quadruple},
+                                   {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, quadruple, kIdentity},
+                                   {{1.0, 2.0, 3.0}, {1.0, 2.0, 3.0}, kIdentity, quadruple},
+                                   // No metric midpoint: a form that is negative, not a number or
+                                   // zero, and a ratio of the forms beyond the binary64 range.
+                                   {{0.0, 0.0, 0.0}, {1.0, -1.0, 0.0}, indefinite, kIdentity},
+                                   {{0.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, kIdentity, with_nan},
+                                   {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, tiny, huge},
+                                   {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, huge, tiny},
+                                   {{0.0, 0.0, 0.0}, {0x1p+600, 0.0, 0.0}, kIdentity, quadruple}};
   IntegerGenerator generator{0x2ffd72dbd01adfb7ULL};
   for (int row = 0; row < 40; ++row) {
     segments.push_back({generated_point(generator), generated_point(generator),
@@ -112,8 +114,8 @@ void midpoint_rows(std::vector<BitRow>& rows) {
   }
   std::vector<double> parameters(count), points(3 * count);
   PHX_CHECK(phx_mc_metric_midpoints(static_cast<int64_t>(count), first.data(), second.data(),
-                                    first_metrics.data(), second_metrics.data(),
-                                    parameters.data(), points.data()) == PHX_MC_OK);
+                                    first_metrics.data(), second_metrics.data(), parameters.data(),
+                                    points.data()) == PHX_MC_OK);
   for (std::size_t row = 0; row < count; ++row) {
     BitRow record{"PHX_MG_MIDPOINT", {}};
     append_bits(record, first.data() + 3 * row, 3);
@@ -248,9 +250,9 @@ void survivor_rows(std::vector<BitRow>& rows) {
   const std::array<double, 9> none = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
   const std::array<double, 9> plane = {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0};
   const std::array<double, 9> line = {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-  const std::vector<double> octahedron = {0.0, 0.0,  0.0, 1.0, 0.0, 0.0, 2.0,  0.0, 0.0,
-                                          0.0, 2.0,  0.0, 0.0, 0.0, 2.0, -1.0, 0.0, 0.0,
-                                          0.0, -2.0, 0.0, 0.0, 0.0, -2.0};
+  const std::vector<double> octahedron = {0.0, 0.0, 0.0, 1.0,  0.0, 0.0, 2.0, 0.0,
+                                          0.0, 0.0, 2.0, 0.0,  0.0, 0.0, 2.0, -1.0,
+                                          0.0, 0.0, 0.0, -2.0, 0.0, 0.0, 0.0, -2.0};
   stars.push_back({0, none, metrics_of(kIdentity, kIdentity), octahedron});
   stars.push_back({0, none, metrics_of(kIdentity, quadruple), octahedron});
   stars.push_back({3, plane, metrics_of(kIdentity, quadruple), octahedron});
@@ -288,13 +290,14 @@ void survivor_rows(std::vector<BitRow>& rows) {
                                            star.corner_count,
                                            star.corner_count == 0 ? nullptr : star.corners.data(),
                                            goals, valid) == PHX_MC_OK);
-    BitRow record{"PHX_MG_SURVIVOR",
-                  {static_cast<std::uint64_t>(count),
-                   static_cast<std::uint64_t>(star.corner_count)}};
+    BitRow record{
+        "PHX_MG_SURVIVOR",
+        {static_cast<std::uint64_t>(count), static_cast<std::uint64_t>(star.corner_count)}};
     append_bits(record, star.metrics.data(), 18);
     append_bits(record, star.corners.data(), 9);
     append_bits(record, star.points.data(), star.points.size());
-    for (const int8_t flag : valid) record.fields.push_back(static_cast<std::uint64_t>(flag));
+    for (const int8_t flag : valid)
+      record.fields.push_back(static_cast<std::uint64_t>(flag));
     append_bits(record, goals, 9);
     rows.push_back(record);
   }
@@ -305,14 +308,13 @@ void frame_rows(std::vector<BitRow>& rows) {
     int corner_count;
     std::array<double, 9> corners;
   };
-  std::vector<Hull> hulls = {
-      {2, {0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0}},
-      {3, {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0}},
-      {3, {1.0, 1.0, 1.0, 2.0, 3.0, 1.0, 0.0, 1.0, 5.0}},
-      // Dependent edges: a repeated corner and collinear corners.
-      {2, {1.0, 2.0, 3.0, 1.0, 2.0, 3.0, 0.0, 0.0, 0.0}},
-      {3, {0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 2.0, 2.0, 0.0}},
-      {3, {1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0}}};
+  std::vector<Hull> hulls = {{2, {0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0}},
+                             {3, {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0}},
+                             {3, {1.0, 1.0, 1.0, 2.0, 3.0, 1.0, 0.0, 1.0, 5.0}},
+                             // Dependent edges: a repeated corner and collinear corners.
+                             {2, {1.0, 2.0, 3.0, 1.0, 2.0, 3.0, 0.0, 0.0, 0.0}},
+                             {3, {0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 2.0, 2.0, 0.0}},
+                             {3, {1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0}}};
   IntegerGenerator generator{0x1f83d9abfb41bd6bULL};
   for (int row = 0; row < 24; ++row) {
     Hull hull{2 + row % 2, {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
@@ -377,7 +379,8 @@ void pull_rows(std::vector<BitRow>& rows) {
     std::vector<double> points = {0.0, 0.0, 0.0};
     for (std::int64_t neighbor = 0; neighbor < count; ++neighbor) {
       const Point point = generated_point(generator);
-      for (const double value : point) points.push_back(value * scale);
+      for (const double value : point)
+        points.push_back(value * scale);
     }
     // Spoke lengths in the metric of the vertex at both ends.
     std::vector<int64_t> spokes;
@@ -390,8 +393,8 @@ void pull_rows(std::vector<BitRow>& rows) {
       }
     }
     std::vector<double> lengths(static_cast<std::size_t>(count));
-    PHX_CHECK(phx_mc_metric_lengths(count, spokes.data(), count + 1, points.data(),
-                                    metrics.data(), lengths.data()) == PHX_MC_OK);
+    PHX_CHECK(phx_mc_metric_lengths(count, spokes.data(), count + 1, points.data(), metrics.data(),
+                                    lengths.data()) == PHX_MC_OK);
     std::vector<int8_t> measured(static_cast<std::size_t>(count));
     for (std::size_t spoke = 0; spoke < measured.size(); ++spoke) {
       measured[spoke] = spoke % 4 == 3 ? 0 : 1;
@@ -409,7 +412,8 @@ void pull_rows(std::vector<BitRow>& rows) {
           corners[3 * static_cast<std::size_t>(corner) + axis] = point[axis];
         }
       }
-      for (double& value : basis) value = 0.0;
+      for (double& value : basis)
+        value = 0.0;
       PHX_CHECK(phx_mc_metric_hull_frame(corner_count, corners, basis, projector, &basis_count) ==
                 PHX_MC_OK);
     }
@@ -424,19 +428,20 @@ void pull_rows(std::vector<BitRow>& rows) {
     const std::int64_t capacity = (count + 1) * 2 + count * (count + count * (count - 1) / 2);
     std::vector<double> pulls(3 * static_cast<std::size_t>(capacity));
     int64_t written = -1;
-    PHX_CHECK(phx_mc_metric_relocation_pulls(
-                  count, points.data(), metric.data(), lengths.data(), measured.data(),
-                  deep ? 1 : 0, interior ? 1 : 0, basis_count, basis,
-                  interior ? nullptr : projector, with_jacobian ? jacobian.data() : nullptr,
-                  capacity, pulls.data(), &written) == PHX_MC_OK);
-    BitRow record{"PHX_MG_PULLS",
-                  {static_cast<std::uint64_t>(count), deep ? 1U : 0U, interior ? 1U : 0U,
-                   static_cast<std::uint64_t>(basis_count), interior ? 0U : 1U,
-                   with_jacobian ? 1U : 0U}};
+    PHX_CHECK(phx_mc_metric_relocation_pulls(count, points.data(), metric.data(), lengths.data(),
+                                             measured.data(), deep ? 1 : 0, interior ? 1 : 0,
+                                             basis_count, basis, interior ? nullptr : projector,
+                                             with_jacobian ? jacobian.data() : nullptr, capacity,
+                                             pulls.data(), &written) == PHX_MC_OK);
+    BitRow record{
+        "PHX_MG_PULLS",
+        {static_cast<std::uint64_t>(count), deep ? 1U : 0U, interior ? 1U : 0U,
+         static_cast<std::uint64_t>(basis_count), interior ? 0U : 1U, with_jacobian ? 1U : 0U}};
     append_bits(record, metric.data(), 9);
     append_bits(record, points.data(), points.size());
     append_bits(record, lengths.data(), lengths.size());
-    for (const int8_t flag : measured) record.fields.push_back(static_cast<std::uint64_t>(flag));
+    for (const int8_t flag : measured)
+      record.fields.push_back(static_cast<std::uint64_t>(flag));
     append_bits(record, basis, 9);
     append_bits(record, projector, 9);
     append_bits(record, jacobian.data(), jacobian.size());
@@ -447,11 +452,11 @@ void pull_rows(std::vector<BitRow>& rows) {
     if (written > 0) {
       std::vector<double> exact(3 * static_cast<std::size_t>(written));
       int64_t again = -1;
-      PHX_CHECK(phx_mc_metric_relocation_pulls(
-                    count, points.data(), metric.data(), lengths.data(), measured.data(),
-                    deep ? 1 : 0, interior ? 1 : 0, basis_count, basis,
-                    interior ? nullptr : projector, with_jacobian ? jacobian.data() : nullptr,
-                    written, exact.data(), &again) == PHX_MC_OK);
+      PHX_CHECK(phx_mc_metric_relocation_pulls(count, points.data(), metric.data(), lengths.data(),
+                                               measured.data(), deep ? 1 : 0, interior ? 1 : 0,
+                                               basis_count, basis, interior ? nullptr : projector,
+                                               with_jacobian ? jacobian.data() : nullptr, written,
+                                               exact.data(), &again) == PHX_MC_OK);
       PHX_CHECK(again == written);
       for (std::size_t index = 0; index < exact.size(); ++index) {
         PHX_CHECK(bits_of(exact[index]) == bits_of(pulls[index]));
@@ -522,7 +527,8 @@ void guards_arguments() {
   PHX_CHECK(phx_mc_metric_survivor_goals(2, points, nullptr, 0, nullptr, goals, valid) ==
             PHX_MC_INVALID_ARGUMENT);
   // A refused call writes nothing.
-  for (const double value : goals) PHX_CHECK(value == 7.0);
+  for (const double value : goals)
+    PHX_CHECK(value == 7.0);
   PHX_CHECK(parameter == 7.0 && valid[0] == 7 && valid[1] == 7 && valid[2] == 7);
 }
 
@@ -539,18 +545,22 @@ void exact_cases() {
   // Equal metrics: the midpoint of the edge, its quarter point, and the one
   // link vertex as the center of its own ball.
   const double expected[9] = {1.0, 0.0, 0.0, 0.5, 0.0, 0.0, 1.0, 5.0, 0.0};
-  for (std::size_t index = 0; index < 9; ++index) PHX_CHECK(goals[index] == expected[index]);
+  for (std::size_t index = 0; index < 9; ++index)
+    PHX_CHECK(goals[index] == expected[index]);
   const double cube[24] = {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0,
                            0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0};
   double center[3];
   PHX_CHECK(phx::mc::metric::enclosing_center(8, cube, metrics, center));
-  for (const double value : center) PHX_CHECK_NEAR(value, 0.5, 0x1p-40);
+  for (const double value : center)
+    PHX_CHECK_NEAR(value, 0.5, 0x1p-40);
 }
 
 void anisotropic_cage_repairs_measured_edge() {
   const std::array<phx::mc::metric::ShapeCagePoint, 4> points{{
-      {{0.0, 0.0, 0.0}, {-1, -1, -1}}, {{0.3125, 0.0625, 0.0}, {-1, 0, -1}},
-      {{0.0, 1.0, 0.0}, {-1, -1, -1}}, {{0.0, 0.0, 1.0}, {-1, -1, -1}},
+      {{0.0, 0.0, 0.0}, {-1, -1, -1}},
+      {{0.3125, 0.0625, 0.0}, {-1, 0, -1}},
+      {{0.0, 1.0, 0.0}, {-1, -1, -1}},
+      {{0.0, 0.0, 1.0}, {-1, -1, -1}},
   }};
   constexpr std::array<double, 9> first{0.5, 0, 0, 0, 4, 0, 0, 0, 2};
   constexpr std::array<double, 9> second{1, 0, 0, 0, 9, 0, 0, 0, 3};
@@ -567,8 +577,8 @@ void anisotropic_cage_repairs_measured_edge() {
   // in-band, but the actual endpoint tensors can.
   PHX_CHECK(measured(0.0625) < lower);
   std::array<double, 1> move{};
-  PHX_CHECK(phx::mc::metric::propose_shape_cage(points, cells, edges, 0.25, lower,
-                                               0.0, move, false, tensors));
+  PHX_CHECK(phx::mc::metric::propose_shape_cage(points, cells, edges, 0.25, lower, 0.0, move, false,
+                                                tensors));
   PHX_CHECK(move[0] > 0.0 && move[0] <= 0.25);
   const double length = measured(0.0625 + move[0]);
   PHX_CHECK(length >= lower && length <= std::sqrt(2.0));

@@ -63,7 +63,8 @@ void hilbert_transpose(std::uint32_t (&x)[Dimension][Lanes]) {
   // Gray encode; t has bit j set iff the bits of x[Dimension - 1] above j
   // have odd parity (the suffix XOR shifted by one).
   for (int i = 1; i < Dimension; ++i) {
-    for (int lane = 0; lane < Lanes; ++lane) x[i][lane] ^= x[i - 1][lane];
+    for (int lane = 0; lane < Lanes; ++lane)
+      x[i][lane] ^= x[i - 1][lane];
   }
   for (int lane = 0; lane < Lanes; ++lane) {
     std::uint32_t t = x[Dimension - 1][lane];
@@ -73,7 +74,8 @@ void hilbert_transpose(std::uint32_t (&x)[Dimension][Lanes]) {
     t ^= t >> 8;
     t ^= t >> 16;
     t >>= 1;
-    for (int i = 0; i < Dimension; ++i) x[i][lane] ^= t;
+    for (int i = 0; i < Dimension; ++i)
+      x[i][lane] ^= t;
   }
 }
 
@@ -111,8 +113,7 @@ inline std::uint64_t planar_hilbert_key(std::uint32_t x, std::uint32_t y) {
   std::uint64_t key = 0;
   unsigned state = 0;
   for (int bit = 27; bit >= 3; bit -= 4) {
-    const unsigned index = (state << 8U) | (((x >> bit) & 15U) << 4U) |
-                           ((y >> bit) & 15U);
+    const unsigned index = (state << 8U) | (((x >> bit) & 15U) << 4U) | ((y >> bit) & 15U);
     const unsigned entry = kPlanarHilbertDigits[index];
     key = (key << 8U) | (entry >> 2U);
     state = entry & 3U;
@@ -133,9 +134,9 @@ struct SpatialKey {
 // Keys of the candidates in [begin, end), at most Lanes of them, quantized
 // to Bits bits per axis in the box (lower, extent), into keys[begin, end).
 template <int Dimension, int Bits, int Lanes>
-void hilbert_key_block(const double* points, std::span<const int32_t> candidates,
-                       std::size_t begin, std::size_t end, const double* lower,
-                       const double* extent, SpatialKey* keys) {
+void hilbert_key_block(const double* points, std::span<const int32_t> candidates, std::size_t begin,
+                       std::size_t end, const double* lower, const double* extent,
+                       SpatialKey* keys) {
   constexpr double kCells = static_cast<double>((std::uint64_t{1} << Bits) - 1);
   std::uint32_t x[Dimension][Lanes] = {};
   for (std::size_t at = begin; at < end; ++at) {
@@ -150,14 +151,12 @@ void hilbert_key_block(const double* points, std::span<const int32_t> candidates
   if constexpr (Dimension == 2) {
     static_assert(Bits == 31);
     for (std::size_t at = begin; at < end; ++at) {
-      keys[at] = {planar_hilbert_key(x[0][at - begin], x[1][at - begin]),
-                  candidates[at], 0U};
+      keys[at] = {planar_hilbert_key(x[0][at - begin], x[1][at - begin]), candidates[at], 0U};
     }
   } else {
     hilbert_transpose<Dimension, Bits, Lanes>(x);
     for (std::size_t at = begin; at < end; ++at) {
-      const std::uint32_t transposed[3] = {x[0][at - begin], x[1][at - begin],
-                                           x[2][at - begin]};
+      const std::uint32_t transposed[3] = {x[0][at - begin], x[1][at - begin], x[2][at - begin]};
       keys[at] = {interleave_transpose(transposed), candidates[at], 0U};
     }
   }
@@ -193,9 +192,11 @@ inline int32_t hilbert_keys(const double* points, int dimension,
       const std::size_t begin = block * kLanes;
       const auto end = std::min(candidates.size(), begin + kLanes);
       if (dimension == 2) {
-        hilbert_key_block<2, 31, kLanes>(points, candidates, begin, end, lower, extent, keys.data());
+        hilbert_key_block<2, 31, kLanes>(points, candidates, begin, end, lower, extent,
+                                         keys.data());
       } else {
-        hilbert_key_block<3, 21, kLanes>(points, candidates, begin, end, lower, extent, keys.data());
+        hilbert_key_block<3, 21, kLanes>(points, candidates, begin, end, lower, extent,
+                                         keys.data());
       }
     }
   };
@@ -205,18 +206,19 @@ inline int32_t hilbert_keys(const double* points, int dimension,
   }
   return parallel_for(blocks, ParallelRequest{128, parallelism},
                       [&](std::size_t first, std::size_t last, ChunkContext&) -> int32_t {
-    const GradualNearestScope mode;
-    if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-    fill(first, last);
-    return PHX_MC_OK;
-  });
+                        const GradualNearestScope mode;
+                        if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+                        fill(first, last);
+                        return PHX_MC_OK;
+                      });
 }
 
 // BRIO rounds for `count` points and the round of point `index`: round r
 // holds about 2^(r - rounds) of the points, the last round half of them.
 inline int brio_round_count(std::size_t count) {
   int rounds = 1;
-  while ((std::size_t{1} << rounds) < count && rounds < 62) ++rounds;
+  while ((std::size_t{1} << rounds) < count && rounds < 62)
+    ++rounds;
   return rounds;
 }
 inline std::uint32_t brio_round(int32_t index, int rounds) {
@@ -255,7 +257,8 @@ inline void radix_sort_keys(std::vector<SpatialKey>& keys, std::vector<SpatialKe
   }
   std::uint64_t used = 0;
   if (by_key) {
-    for (const SpatialKey& entry : keys) used |= entry.key;
+    for (const SpatialKey& entry : keys)
+      used |= entry.key;
   }
   const int width = std::bit_width(used);
   const int separated = std::min(width, std::bit_width(count) + 12);
@@ -282,7 +285,8 @@ inline void radix_sort_keys(std::vector<SpatialKey>& keys, std::vector<SpatialKe
       offsets[bucket] = total;
       total += size;
     }
-    for (const SpatialKey& entry : keys) scratch[offsets[digit(entry)]++] = entry;
+    for (const SpatialKey& entry : keys)
+      scratch[offsets[digit(entry)]++] = entry;
     keys.swap(scratch);
   };
   for (int d = 0; d < digits; ++d) {
@@ -296,7 +300,8 @@ inline void radix_sort_keys(std::vector<SpatialKey>& keys, std::vector<SpatialKe
     std::size_t begin = 0;
     while (begin < count) {
       std::size_t end = begin + 1;
-      while (end < count && (keys[end].key >> base) == (keys[begin].key >> base)) ++end;
+      while (end < count && (keys[end].key >> base) == (keys[begin].key >> base))
+        ++end;
       if (end - begin > 1) {
         std::stable_sort(keys.begin() + static_cast<std::ptrdiff_t>(begin),
                          keys.begin() + static_cast<std::ptrdiff_t>(end), by_whole_key);
@@ -305,9 +310,8 @@ inline void radix_sort_keys(std::vector<SpatialKey>& keys, std::vector<SpatialKe
     }
   }
   if (by_round) {
-    pass(round_offsets, kRoundBuckets, [](const SpatialKey& entry) {
-      return static_cast<std::size_t>(entry.round);
-    });
+    pass(round_offsets, kRoundBuckets,
+         [](const SpatialKey& entry) { return static_cast<std::size_t>(entry.round); });
   }
 }
 
@@ -318,11 +322,13 @@ inline std::vector<int32_t> brio_hilbert_order(const double* points, int dimensi
   std::vector<SpatialKey> keys, scratch;
   hilbert_keys(points, dimension, candidates, keys);
   const int rounds = brio_round_count(keys.size());
-  for (SpatialKey& entry : keys) entry.round = brio_round(entry.index, rounds);
+  for (SpatialKey& entry : keys)
+    entry.round = brio_round(entry.index, rounds);
   radix_sort_keys(keys, scratch, true, true);
   std::vector<int32_t> order;
   order.reserve(keys.size());
-  for (const SpatialKey& entry : keys) order.push_back(entry.index);
+  for (const SpatialKey& entry : keys)
+    order.push_back(entry.index);
   return order;
 }
 

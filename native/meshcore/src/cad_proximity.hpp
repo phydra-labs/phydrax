@@ -33,8 +33,8 @@ struct ProximityControl {
   std::vector<int32_t> source_faces;
   std::vector<int32_t> target_faces;
   int32_t elements_per_gap = 1;
-  double minimum_size = 0.0;   // 0: none
-  double maximum_size = 0.0;   // 0: none
+  double minimum_size = 0.0;  // 0: none
+  double maximum_size = 0.0;  // 0: none
   bool opposite_normals_only = true;
 };
 
@@ -51,8 +51,8 @@ class ProximityField {
   int32_t build(const std::vector<ProximityControl>& controls,
                 const std::vector<std::array<double, 3>>& points,
                 const std::vector<std::array<int32_t, 3>>& triangles,
-                const std::vector<int32_t>& triangle_faces,
-                const std::vector<double>& deviations, int64_t face_count);
+                const std::vector<int32_t>& triangle_faces, const std::vector<double>& deviations,
+                int64_t face_count);
   bool empty() const noexcept { return controls_.empty(); }
   // The smallest control size at point p of face `face`, +inf when no
   // control scopes the face. Zero when a gap bound reaches zero and the

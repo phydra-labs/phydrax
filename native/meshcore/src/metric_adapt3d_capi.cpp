@@ -46,8 +46,7 @@ bool read_request(const phx_mc_metric_adapt3d_request& request, AdaptInput& inpu
   const int64_t sources = request.source_count;
   const int64_t vertices = request.vertex_count;
   const int64_t cells = request.cell_count;
-  if (!addressable(sources, 9, sizeof(double)) ||
-      !addressable(vertices, 1, sizeof(uint64_t)) ||
+  if (!addressable(sources, 9, sizeof(double)) || !addressable(vertices, 1, sizeof(uint64_t)) ||
       !addressable(cells, 1, sizeof(uint64_t)) ||
       !addressable(request.protected_edge_count, 2, sizeof(uint64_t)) ||
       request.stencil_offsets == nullptr || request.ancestry_offsets == nullptr) {
@@ -57,7 +56,8 @@ bool read_request(const phx_mc_metric_adapt3d_request& request, AdaptInput& inpu
       !read_bank(request.source_metrics, 9 * sources, input.source_metrics) ||
       !read_bank(request.source_logarithms, 9 * sources, input.source_logarithms) ||
       !read_bank(request.source_vertex_ids, sources, input.source_vertex_ids) ||
-      request.source_cell_count < 0 || !addressable(request.source_cell_count, 4, sizeof(int64_t)) ||
+      request.source_cell_count < 0 ||
+      !addressable(request.source_cell_count, 4, sizeof(int64_t)) ||
       !read_bank(request.source_cells, 4 * request.source_cell_count, input.source_cells) ||
       !read_bank(request.vertex_ids, vertices, input.vertex_ids) ||
       !read_bank(request.stencil_offsets, vertices + 1, input.stencil_offsets) ||
@@ -152,9 +152,9 @@ int32_t phx_mc_metric_adaptation_sizes(const phx_mc_metric_adaptation* result, i
 int32_t phx_mc_metric_adaptation_export(const phx_mc_metric_adaptation* result,
                                         const phx_mc_metric_adaptation_output* banks,
                                         int64_t counter_capacity) {
-  if (counter_capacity < PHX_MC_METRIC_ADAPTATION_COUNTERS ||
-      result == nullptr || banks == nullptr || banks->counters == nullptr ||
-      banks->status == nullptr || banks->passes == nullptr || banks->stencil_offsets == nullptr ||
+  if (counter_capacity < PHX_MC_METRIC_ADAPTATION_COUNTERS || result == nullptr ||
+      banks == nullptr || banks->counters == nullptr || banks->status == nullptr ||
+      banks->passes == nullptr || banks->stencil_offsets == nullptr ||
       banks->ancestry_offsets == nullptr) {
     return PHX_MC_INVALID_ARGUMENT;
   }
@@ -180,11 +180,16 @@ int32_t phx_mc_metric_adaptation_export(const phx_mc_metric_adaptation* result,
     *banks->status = static_cast<int32_t>(output.status);
     *banks->passes = output.passes;
     const phx::mc::metric::AdaptCounters& counters = output.counters;
-    const int64_t values[] = {counters.splits,           counters.collapses,
-                              counters.flips23,          counters.flips32,
-                              counters.ring_reconnections, counters.relocations,
-                              counters.rejected_topology, counters.rejected_protected,
-                              counters.rejected_uncertain, counters.rejected_invalid,
+    const int64_t values[] = {counters.splits,
+                              counters.collapses,
+                              counters.flips23,
+                              counters.flips32,
+                              counters.ring_reconnections,
+                              counters.relocations,
+                              counters.rejected_topology,
+                              counters.rejected_protected,
+                              counters.rejected_uncertain,
+                              counters.rejected_invalid,
                               counters.retriangulations};
     static_assert(std::size(values) == PHX_MC_METRIC_ADAPTATION_COUNTERS);
     std::copy(std::begin(values), std::end(values), banks->counters);

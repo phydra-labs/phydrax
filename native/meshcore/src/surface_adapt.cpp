@@ -15,9 +15,9 @@
 namespace phx::mc::remesh {
 namespace {
 
-constexpr double kLong = 4.0 / 3.0;      // split above this multiple of the size
-constexpr double kShort = 4.0 / 5.0;     // collapse below this multiple
-constexpr double kNormalCosine = 0.5;    // created normals within 60 degrees of the source
+constexpr double kLong = 4.0 / 3.0;    // split above this multiple of the size
+constexpr double kShort = 4.0 / 5.0;   // collapse below this multiple
+constexpr double kNormalCosine = 0.5;  // created normals within 60 degrees of the source
 // Sizes keep a well-shaped triangle's sagitta within this fraction of the
 // tolerance, and the fidelity sweep splits triangles sampled above the
 // second: the certificate after construction then decides most triangles
@@ -38,7 +38,9 @@ constexpr double kInfinity = std::numeric_limits<double>::infinity();
 inline Point sub(const Point& a, const Point& b) { return {a[0] - b[0], a[1] - b[1], a[2] - b[2]}; }
 inline Point add(const Point& a, const Point& b) { return {a[0] + b[0], a[1] + b[1], a[2] + b[2]}; }
 inline Point scale(const Point& a, double s) { return {a[0] * s, a[1] * s, a[2] * s}; }
-inline double dot(const Point& a, const Point& b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+inline double dot(const Point& a, const Point& b) {
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
 inline Point cross(const Point& a, const Point& b) {
   return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
 }
@@ -100,8 +102,8 @@ class Adapter {
   // `place` projects the free vertices onto the source; without it every
   // vertex keeps its position (a surface constructed before, to repair).
   // `twins` (closed_manifold's, for these triangles) skips that check.
-  int32_t load(const std::vector<Point>& points, const std::vector<Triangle>& triangles,
-               bool place, const std::vector<int64_t>* twins = nullptr);
+  int32_t load(const std::vector<Point>& points, const std::vector<Triangle>& triangles, bool place,
+               const std::vector<int64_t>* twins = nullptr);
   void run();
   // Splits the longest edge that is not kept of every flagged triangle (rows
   // as loaded), then restores angles by Delaunay flips; returns the splits.
@@ -144,9 +146,9 @@ class Adapter {
   // (see effective_curvature): its edges up to the split threshold keep it
   // within the size margin.
   double size_at(double kappa) const {
-    const double limit =
-        kappa > 0 ? std::sqrt(8.0 * kSizeMargin * targets_.tolerance / kappa) / kLong
-                  : targets_.edge_length;
+    const double limit = kappa > 0
+                             ? std::sqrt(8.0 * kSizeMargin * targets_.tolerance / kappa) / kLong
+                             : targets_.edge_length;
     return std::min(targets_.edge_length, limit);
   }
   double edge_size(int32_t a, int32_t b) const {
@@ -215,7 +217,7 @@ class Adapter {
   std::vector<int32_t> vertex_corner_;  // an outgoing half-edge, -1 when removed
   std::vector<int32_t> corners_;        // 3 per triangle, -1 when removed
   std::vector<int32_t> opposite_;       // twin half-edge of every corner
-  std::vector<uint8_t> kept_edges_;  // edges of kept triangles, per half-edge, equal on twins
+  std::vector<uint8_t> kept_edges_;     // edges of kept triangles, per half-edge, equal on twins
   std::vector<int32_t> free_triangles_;
   std::vector<int32_t> free_vertices_;
   // Outgoing half-edges of every vertex (its ring size), kept by every edit.
@@ -294,9 +296,10 @@ int32_t Adapter::load(const std::vector<Point>& points, const std::vector<Triang
                               sub(points[static_cast<size_t>(corners_[3 * (c / 3) + 2])],
                                   points[static_cast<size_t>(corners_[3 * (c / 3)])]));
     const size_t base = 3 * static_cast<size_t>(g / 3);
-    const Point second =
-        cross(sub(points[static_cast<size_t>(corners_[base + 1])], points[static_cast<size_t>(corners_[base])]),
-              sub(points[static_cast<size_t>(corners_[base + 2])], points[static_cast<size_t>(corners_[base])]));
+    const Point second = cross(sub(points[static_cast<size_t>(corners_[base + 1])],
+                                   points[static_cast<size_t>(corners_[base])]),
+                               sub(points[static_cast<size_t>(corners_[base + 2])],
+                                   points[static_cast<size_t>(corners_[base])]));
     const double lengths = std::sqrt(norm2(first) * norm2(second));
     if (!(dot(first, second) < kCreaseCosine * lengths)) continue;
     const auto centroid = [&](size_t face) {
@@ -388,7 +391,8 @@ bool Adapter::split(int32_t h) {
   // The outer edges b -> c and a -> d moved to t2 and t3 with their flags.
   kept_edges_[static_cast<size_t>(e + 1)] = f_hn;
   kept_edges_[static_cast<size_t>(f + 1)] = f_gn;
-  for (const int32_t inner : {hn, gn, e, e + 2, f, f + 2}) kept_edges_[static_cast<size_t>(inner)] = 0;
+  for (const int32_t inner : {hn, gn, e, e + 2, f, f + 2})
+    kept_edges_[static_cast<size_t>(inner)] = 0;
   vertex_corner_[static_cast<size_t>(m)] = e;
   vertex_corner_[static_cast<size_t>(b)] = e + 1;
   vertex_corner_[static_cast<size_t>(a)] = h;
@@ -957,8 +961,8 @@ void Adapter::coarsen() {
     ++edges;
   }
   if (edges == 0 || !(total > 0) || !std::isfinite(total)) return;
-  for (double stage = 2 * total / static_cast<double>(edges);
-       stage < 0.75 * targets_.edge_length; stage *= 2) {
+  for (double stage = 2 * total / static_cast<double>(edges); stage < 0.75 * targets_.edge_length;
+       stage *= 2) {
     const size_t count = corners_.size();
     for (size_t c = 0; c < count; ++c) {
       const auto h = static_cast<int32_t>(c);
@@ -985,8 +989,8 @@ void Adapter::run() {
   const std::vector<int32_t> alive = alive_triangles();
   std::vector<double> deviation;
   deviations(alive, deviation);
-  counters_.above_tolerance = std::count_if(
-      deviation.begin(), deviation.end(), [&](double d) { return d > targets_.tolerance; });
+  counters_.above_tolerance = std::count_if(deviation.begin(), deviation.end(),
+                                            [&](double d) { return d > targets_.tolerance; });
 }
 
 void Adapter::store(std::vector<Point>& points, std::vector<Triangle>& triangles) const {
@@ -1110,9 +1114,9 @@ int32_t certify_surface(std::vector<Point>& points, std::vector<Triangle>& trian
       if (!known && !(proved < kInfinity)) ++counters.refused_fidelity;
       double bound = proved;
       if (!(proved < kInfinity)) {
-        const auto entry = std::lower_bound(
-            carrier.entries.begin(), carrier.entries.end(), key,
-            [](const std::pair<TriangleKey, double>& x, const TriangleKey& k) { return x.first < k; });
+        const auto entry = std::lower_bound(carrier.entries.begin(), carrier.entries.end(), key,
+                                            [](const std::pair<TriangleKey, double>& x,
+                                               const TriangleKey& k) { return x.first < k; });
         if (entry != carrier.entries.end() && entry->first == key) {
           bound = entry->second;
           counters.carried[t] = 1;
@@ -1126,8 +1130,8 @@ int32_t certify_surface(std::vector<Point>& points, std::vector<Triangle>& trian
       fresh[t] = static_cast<uint8_t>(!known);
       next.push_back({key, proved, false});
     }
-    counters.refused_embedding += refuse_illegal_contacts(
-        points, triangles, round == 0 ? nullptr : &changed, illegal);
+    counters.refused_embedding +=
+        refuse_illegal_contacts(points, triangles, round == 0 ? nullptr : &changed, illegal);
     int64_t count = 0, margin = 0;
     for (size_t t = 0; t < m; ++t) {
       refused[t] = static_cast<uint8_t>(refused[t] | illegal[t]);
@@ -1168,7 +1172,8 @@ int32_t certify_surface(std::vector<Point>& points, std::vector<Triangle>& trian
     std::sort(next.begin(), next.end(),
               [](const Decided& x, const Decided& y) { return x.key < y.key; });
     decided.swap(next);
-    for (size_t t = 0; t < m; ++t) above[t] = static_cast<uint8_t>(above[t] | refused[t]);
+    for (size_t t = 0; t < m; ++t)
+      above[t] = static_cast<uint8_t>(above[t] | refused[t]);
     int64_t splits = 0;
     const int32_t status = repair_surface(points, triangles, oracle, targets, above, splits);
     if (status != PHX_MC_OK) return status;
@@ -1199,9 +1204,11 @@ PHX_MC_API int32_t phx_mc_surface_result_arrays(void* result, int64_t vertex_cap
       triangle_capacity < static_cast<int64_t>(data.triangles.size()))
     return PHX_MC_CAPACITY_EXCEEDED;
   for (size_t v = 0; v < data.points.size(); ++v)
-    for (size_t d = 0; d < 3; ++d) vertices[3 * v + d] = data.points[v][d];
+    for (size_t d = 0; d < 3; ++d)
+      vertices[3 * v + d] = data.points[v][d];
   for (size_t t = 0; t < data.triangles.size(); ++t)
-    for (size_t k = 0; k < 3; ++k) triangles[3 * t + k] = data.triangles[t][k];
+    for (size_t k = 0; k < 3; ++k)
+      triangles[3 * t + k] = data.triangles[t][k];
   return PHX_MC_OK;
 }
 

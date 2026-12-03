@@ -1,6 +1,7 @@
 // Copyright © 2026 PHYDRA, Inc. All rights reserved.
 // C-ABI adapter for native zero-copy streaming STEP Part-21 and IGES 5.3 codecs.
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
 
@@ -62,8 +63,8 @@ int32_t phx_mc_step_parse(const char* data, int64_t length, int32_t validate_gra
   });
 }
 
-int32_t phx_mc_step_error_detail(const phx_mc_step_doc* doc, int64_t chain_capacity,
-                                 int64_t* chain, int64_t message_capacity, char* message) {
+int32_t phx_mc_step_error_detail(const phx_mc_step_doc* doc, int64_t chain_capacity, int64_t* chain,
+                                 int64_t message_capacity, char* message) {
   return phx::mc::guarded([&]() -> int32_t {
     if (doc == nullptr || chain_capacity < 0 || message_capacity < 0) {
       return PHX_MC_INVALID_ARGUMENT;
@@ -110,7 +111,7 @@ int32_t phx_mc_step_export_type_names(const phx_mc_step_doc* doc, int64_t offset
       offsets[i] = pos;
       const std::string& name = doc->doc.type_names[static_cast<std::size_t>(i)];
       if (!name.empty()) {
-        std::memcpy(bytes + pos, name.data(), name.size());
+        std::copy_n(name.data(), name.size(), bytes + pos);
         pos += static_cast<int64_t>(name.size());
       }
     }
@@ -152,9 +153,8 @@ int32_t phx_mc_step_export_ast(const phx_mc_step_doc* doc, int64_t entity_capaci
     }
     for (int64_t i = 0; i < n_val; ++i) {
       const auto& v = doc->doc.values[static_cast<std::size_t>(i)];
-      values[i] = {v.int_val,        v.real_val,        v.raw_span.offset,
-                   v.raw_span.length, v.child_offset,    v.child_count,
-                   v.type_name_id,    static_cast<uint8_t>(v.kind),
+      values[i] = {v.int_val,      v.real_val,    v.raw_span.offset, v.raw_span.length,
+                   v.child_offset, v.child_count, v.type_name_id,    static_cast<uint8_t>(v.kind),
                    {0, 0, 0}};
     }
     return PHX_MC_OK;
@@ -227,8 +227,8 @@ int32_t phx_mc_iges_parse(const char* data, int64_t length, int32_t validate_gra
   });
 }
 
-int32_t phx_mc_iges_error_detail(const phx_mc_iges_doc* doc, int64_t chain_capacity,
-                                 int32_t* chain, int64_t message_capacity, char* message) {
+int32_t phx_mc_iges_error_detail(const phx_mc_iges_doc* doc, int64_t chain_capacity, int32_t* chain,
+                                 int64_t message_capacity, char* message) {
   return phx::mc::guarded([&]() -> int32_t {
     if (doc == nullptr || chain_capacity < 0 || message_capacity < 0) {
       return PHX_MC_INVALID_ARGUMENT;
@@ -286,8 +286,9 @@ int32_t phx_mc_iges_export_ast(const phx_mc_iges_doc* doc, int64_t entry_capacit
     }
     for (int64_t i = 0; i < n_par; ++i) {
       const auto& p = doc->doc.params[static_cast<std::size_t>(i)];
-      params[i] = {p.int_val,         p.real_val, p.raw_span.offset,
-                   p.raw_span.length, static_cast<uint8_t>(p.kind), {0, 0, 0}};
+      params[i] = {
+          p.int_val, p.real_val, p.raw_span.offset, p.raw_span.length, static_cast<uint8_t>(p.kind),
+          {0, 0, 0}};
     }
     if (n_arena > 0) {
       std::memcpy(arena, doc->doc.param_arena.data(), static_cast<std::size_t>(n_arena));

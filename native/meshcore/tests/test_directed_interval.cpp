@@ -77,8 +77,7 @@ void norms() {
 }
 
 IntervalVector exactly(const Vector& v) {
-  return {phx::mc::remesh::point(v[0]), phx::mc::remesh::point(v[1]),
-          phx::mc::remesh::point(v[2])};
+  return {phx::mc::remesh::point(v[0]), phx::mc::remesh::point(v[1]), phx::mc::remesh::point(v[2])};
 }
 
 // Whether `bound` is proved to be at least the angle between u and v.
@@ -86,10 +85,10 @@ bool proves(double bound, const Vector& u, const Vector& v) {
   if (bound >= phx::mc::remesh::kPiUpper) return true;
   const Dyadic ux(u[0]), uy(u[1]), uz(u[2]), vx(v[0]), vy(v[1]), vz(v[2]);
   const Dyadic dot = (ux * vx + uy * vy) + uz * vz;
-  const Dyadic cross2 = (square(uy * vz - uz * vy) + square(uz * vx - ux * vz)) +
-                        square(ux * vy - uy * vx);
-  const Dyadic lengths2 = ((square(ux) + square(uy)) + square(uz)) *
-                          ((square(vx) + square(vy)) + square(vz));
+  const Dyadic cross2 =
+      (square(uy * vz - uz * vy) + square(uz * vx - ux * vz)) + square(ux * vy - uy * vx);
+  const Dyadic lengths2 =
+      ((square(ux) + square(uy)) + square(uz)) * ((square(vx) + square(vy)) + square(vz));
   const Dyadic dot2 = square(dot);
   const bool shallow = at_most(cross2, dot2);  // within pi/4 of the line of u
   const phx::mc::elementary::Enclosure sine = phx::mc::elementary::sin(bound, bound);
@@ -114,7 +113,8 @@ void angles() {
   int acute = 0, obtuse = 0, narrow = 0;
   for (int index = 0; index < 20000; ++index) {
     Vector u, v;
-    for (double& part : u) part = generator.symmetric();
+    for (double& part : u)
+      part = generator.symmetric();
     const int kind = index % 5;
     const double scale = std::ldexp(1.0, static_cast<int>(120.0 * generator.unit()) - 60);
     for (std::size_t d = 0; d < 3; ++d) {
@@ -139,9 +139,10 @@ void angles() {
     }
     if (kind == 4) {
       // Remove most of the component along u.
-      const double along = (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) /
-                           (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
-      for (std::size_t d = 0; d < 3; ++d) v[d] = scale * (v[d] - along * u[d]);
+      const double along =
+          (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+      for (std::size_t d = 0; d < 3; ++d)
+        v[d] = scale * (v[d] - along * u[d]);
     }
     const double bound = phx::mc::remesh::angle_upper(exactly(u), exactly(v));
     PHX_CHECK(bound >= 0.0);
@@ -178,8 +179,8 @@ void angles() {
   // So does every pair with a component that is not finite, on either side:
   // all triples over 0, +-1, +-infinity and NaN against all of them.
   const double infinity = std::numeric_limits<double>::infinity();
-  const double values[6] = {0.0, 1.0, -1.0, infinity, -infinity,
-                            std::numeric_limits<double>::quiet_NaN()};
+  const double values[6] = {0.0,      1.0,       -1.0,
+                            infinity, -infinity, std::numeric_limits<double>::quiet_NaN()};
   int nonfinite = 0;
   for (int a = 0; a < 216; ++a) {
     const Vector u = {values[a % 6], values[(a / 6) % 6], values[a / 36]};
@@ -188,8 +189,7 @@ void angles() {
       const Vector v = {values[b % 6], values[(b / 6) % 6], values[b / 36]};
       if (u_finite && std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2])) continue;
       ++nonfinite;
-      PHX_CHECK(phx::mc::remesh::angle_upper(exactly(u), exactly(v)) ==
-                phx::mc::remesh::kPiUpper);
+      PHX_CHECK(phx::mc::remesh::angle_upper(exactly(u), exactly(v)) == phx::mc::remesh::kPiUpper);
     }
   }
   PHX_CHECK(nonfinite == 216 * 216 - 27 * 27);

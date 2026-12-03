@@ -32,17 +32,15 @@ constexpr std::uint64_t kSqrt2Mantissa = 0x0006a09e667f3bcdULL;
 
 // 1/n! for n = 2..13, each the correctly rounded quotient.
 constexpr double kInverseFactorial[12] = {
-    0x1.0000000000000p-1,  0x1.5555555555555p-3,  0x1.5555555555555p-5,
-    0x1.1111111111111p-7,  0x1.6c16c16c16c17p-10, 0x1.a01a01a01a01ap-13,
-    0x1.a01a01a01a01ap-16, 0x1.71de3a556c734p-19, 0x1.27e4fb7789f5cp-22,
-    0x1.ae64567f544e4p-26, 0x1.1eed8eff8d898p-29, 0x1.6124613a86d09p-33};
+    0x1.0000000000000p-1,  0x1.5555555555555p-3,  0x1.5555555555555p-5,  0x1.1111111111111p-7,
+    0x1.6c16c16c16c17p-10, 0x1.a01a01a01a01ap-13, 0x1.a01a01a01a01ap-16, 0x1.71de3a556c734p-19,
+    0x1.27e4fb7789f5cp-22, 0x1.ae64567f544e4p-26, 0x1.1eed8eff8d898p-29, 0x1.6124613a86d09p-33};
 
 // 1/(2k+1) for k = 1..10, each the correctly rounded quotient.
 constexpr double kOddReciprocal[10] = {
-    0x1.5555555555555p-2, 0x1.999999999999ap-3, 0x1.2492492492492p-3,
-    0x1.c71c71c71c71cp-4, 0x1.745d1745d1746p-4, 0x1.3b13b13b13b14p-4,
-    0x1.1111111111111p-4, 0x1.e1e1e1e1e1e1ep-5, 0x1.af286bca1af28p-5,
-    0x1.8618618618618p-5};
+    0x1.5555555555555p-2, 0x1.999999999999ap-3, 0x1.2492492492492p-3, 0x1.c71c71c71c71cp-4,
+    0x1.745d1745d1746p-4, 0x1.3b13b13b13b14p-4, 0x1.1111111111111p-4, 0x1.e1e1e1e1e1e1ep-5,
+    0x1.af286bca1af28p-5, 0x1.8618618618618p-5};
 
 constexpr int kJacobiSweepCap = 32;
 
@@ -52,7 +50,7 @@ constexpr std::uint64_t kSelfTestExp = 0x4005bf0a8b14576aULL;
 constexpr std::uint64_t kSelfTestLog = 0x40026bb1bbb55516ULL;
 constexpr std::uint64_t kSelfTestPower = 0x400ffffffffffffeULL;
 constexpr std::uint64_t kSelfTestEigen[3] = {0x3ffe1b5cb5435ca4ULL, 0x40031815d2babbe8ULL,
-                                            0x4012ed1de951cae3ULL};
+                                             0x4012ed1de951cae3ULL};
 // One Horner step and one argument reduction of exp whose rounded results
 // differ in the last bit when the product is fused into the sum.
 constexpr std::uint64_t kSelfTestHorner = 0x3fe187fc8076a9b2ULL;
@@ -108,7 +106,8 @@ double log_one_plus(double f) noexcept {
   const double s = f / (2.0 + f);
   const double z = s * s;
   double p = kOddReciprocal[9];
-  for (int index = 8; index >= 0; --index) p = p * z + kOddReciprocal[index];
+  for (int index = 8; index >= 0; --index)
+    p = p * z + kOddReciprocal[index];
   return 2.0 * (s + (s * z) * p);
 }
 
@@ -149,7 +148,8 @@ double exp(double x) noexcept {
   const double low = count * kLn2Low;
   const double r = high - low;
   double q = kInverseFactorial[11];
-  for (int index = 10; index >= 0; --index) q = q * r + kInverseFactorial[index];
+  for (int index = 10; index >= 0; --index)
+    q = q * r + kInverseFactorial[index];
   const double y = 1.0 + (r + (r * r) * q);
   return scaled(y, k);
 }
@@ -290,7 +290,8 @@ bool symmetric_eigen3(const double* matrix, SymmetricEigen3& out) noexcept {
   a01 = shifted(a01, shift);
   a02 = shifted(a02, shift);
   a12 = shifted(a12, shift);
-  for (double& value : d) value = shifted(value, shift);
+  for (double& value : d)
+    value = shifted(value, shift);
   double b[3] = {d[0], d[1], d[2]};
   double z[3] = {0.0, 0.0, 0.0};
   double v[3][3] = {{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}};
@@ -298,8 +299,8 @@ bool symmetric_eigen3(const double* matrix, SymmetricEigen3& out) noexcept {
   // One rotation in the (p, q) plane annihilating `pivot`; `left` and `right`
   // are the two other off-diagonal entries, coupling the third index with p
   // and with q.
-  const auto rotate = [&](int p, int q, int sweep, double threshold, double& pivot,
-                          double& left, double& right) noexcept {
+  const auto rotate = [&](int p, int q, int sweep, double threshold, double& pivot, double& left,
+                          double& right) noexcept {
     const double g = 100.0 * magnitude(pivot);
     if (sweep > 3 && magnitude(d[p]) + g == magnitude(d[p]) &&
         magnitude(d[q]) + g == magnitude(d[q])) {
@@ -425,8 +426,7 @@ SelfTest self_test() noexcept {
   volatile double reduction_x = -0x1.3c6bf3ad6479bp+9;
   volatile double reduction_count = -913.0;
   const double horner = kInverseFactorial[1] * horner_r + half;
-  const double reduced =
-      (reduction_x - reduction_count * kLn2High) - reduction_count * kLn2Low;
+  const double reduced = (reduction_x - reduction_count * kLn2High) - reduction_count * kLn2Low;
   if (bits_of(horner) != kSelfTestHorner || bits_of(reduced) != kSelfTestReduction) {
     return SelfTest::kContraction;
   }
@@ -434,8 +434,7 @@ SelfTest self_test() noexcept {
   volatile double exp_input = 1.0;
   volatile double log_input = 10.0;
   volatile double power_input = 8.0;
-  if (bits_of(exp(exp_input)) != kSelfTestExp ||
-      bits_of(log(log_input)) != kSelfTestLog ||
+  if (bits_of(exp(exp_input)) != kSelfTestExp || bits_of(log(log_input)) != kSelfTestLog ||
       bits_of(pow_two_thirds(power_input)) != kSelfTestPower) {
     return SelfTest::kKernelBits;
   }

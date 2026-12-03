@@ -190,8 +190,8 @@ bool surface_mesh(const phx_mc_cad_model& model, double size, Surface& s) {
   const std::vector<double> tolerances(static_cast<std::size_t>(model.surface_count), 0.4);
   const std::vector<double> curve_tolerances(static_cast<std::size_t>(model.curve_count),
                                              std::numeric_limits<double>::infinity());
-  const phx_mc_cad_surface_controls controls{sizes.data(), tolerances.data(),
-                                             curve_tolerances.data(), 0.5, 1.3, 1e-8};
+  const phx_mc_cad_surface_controls controls{
+      sizes.data(), tolerances.data(), curve_tolerances.data(), 0.5, 1.3, 1e-8};
   phx_mc_cad_surface_result* handle = nullptr;
   const int32_t status = phx_mc_cad_mesh_surface(&model, &controls, &handle, 1);
   PHX_CHECK(status == PHX_MC_OK);
@@ -202,21 +202,56 @@ bool surface_mesh(const phx_mc_cad_model& model, double size, Surface& s) {
   int64_t n[9]{};
   PHX_CHECK(phx_mc_cad_surface_result_sizes(handle, n) == PHX_MC_OK);
   const auto z = [](int64_t v) { return static_cast<std::size_t>(v); };
-  s.points.resize(3 * z(n[0])); s.dimensions.resize(z(n[0])); s.entities.resize(z(n[0]));
-  s.parameters.resize(2 * z(n[0])); s.triangles.resize(3 * z(n[1])); s.patches.resize(z(n[1]));
-  s.uv.resize(6 * z(n[1])); s.uses.resize(3 * z(n[1])); s.regions.resize(2 * z(n[1]));
-  s.sliver_uv.resize(6 * z(n[2])); s.sliver_patches.resize(z(n[2]));
-  s.edges.resize(2 * z(n[3])); s.edge_curves.resize(z(n[3])); s.edge_parameters.resize(2 * z(n[3]));
-  s.stats.resize(z(n[4])); s.curve_offsets.resize(z(n[5]) + 1);
-  s.curve_parameters.resize(z(n[6])); s.sag_splits.resize(z(n[5]));
-  s.curve_failures.resize(z(n[7])); s.face_failures.resize(z(n[8]));
-  const phx_mc_cad_surface_arrays arrays{
-      n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], n[8],
-      s.points.data(), s.dimensions.data(), s.entities.data(), s.parameters.data(),
-      s.triangles.data(), s.patches.data(), s.uv.data(), s.uses.data(), s.regions.data(),
-      s.sliver_uv.data(), s.sliver_patches.data(), s.edges.data(), s.edge_curves.data(),
-      s.edge_parameters.data(), s.stats.data(), s.curve_offsets.data(), s.curve_parameters.data(),
-      s.sag_splits.data(), s.curve_failures.data(), &s.curve_stats, s.face_failures.data()};
+  s.points.resize(3 * z(n[0]));
+  s.dimensions.resize(z(n[0]));
+  s.entities.resize(z(n[0]));
+  s.parameters.resize(2 * z(n[0]));
+  s.triangles.resize(3 * z(n[1]));
+  s.patches.resize(z(n[1]));
+  s.uv.resize(6 * z(n[1]));
+  s.uses.resize(3 * z(n[1]));
+  s.regions.resize(2 * z(n[1]));
+  s.sliver_uv.resize(6 * z(n[2]));
+  s.sliver_patches.resize(z(n[2]));
+  s.edges.resize(2 * z(n[3]));
+  s.edge_curves.resize(z(n[3]));
+  s.edge_parameters.resize(2 * z(n[3]));
+  s.stats.resize(z(n[4]));
+  s.curve_offsets.resize(z(n[5]) + 1);
+  s.curve_parameters.resize(z(n[6]));
+  s.sag_splits.resize(z(n[5]));
+  s.curve_failures.resize(z(n[7]));
+  s.face_failures.resize(z(n[8]));
+  const phx_mc_cad_surface_arrays arrays{n[0],
+                                         n[1],
+                                         n[2],
+                                         n[3],
+                                         n[4],
+                                         n[5],
+                                         n[6],
+                                         n[7],
+                                         n[8],
+                                         s.points.data(),
+                                         s.dimensions.data(),
+                                         s.entities.data(),
+                                         s.parameters.data(),
+                                         s.triangles.data(),
+                                         s.patches.data(),
+                                         s.uv.data(),
+                                         s.uses.data(),
+                                         s.regions.data(),
+                                         s.sliver_uv.data(),
+                                         s.sliver_patches.data(),
+                                         s.edges.data(),
+                                         s.edge_curves.data(),
+                                         s.edge_parameters.data(),
+                                         s.stats.data(),
+                                         s.curve_offsets.data(),
+                                         s.curve_parameters.data(),
+                                         s.sag_splits.data(),
+                                         s.curve_failures.data(),
+                                         &s.curve_stats,
+                                         s.face_failures.data()};
   PHX_CHECK(phx_mc_cad_surface_result_export(handle, &arrays) == PHX_MC_OK);
   phx_mc_cad_surface_result_free(handle);
   return true;
@@ -231,7 +266,8 @@ double orientation(const double* points, const int32_t* cell) {
   const double* a = points + 3 * cell[0];
   double u[3][3];
   for (int k = 0; k < 3; ++k)
-    for (int c = 0; c < 3; ++c) u[k][c] = points[3 * cell[k + 1] + c] - a[c];
+    for (int c = 0; c < 3; ++c)
+      u[k][c] = points[3 * cell[k + 1] + c] - a[c];
   return u[0][0] * (u[1][1] * u[2][2] - u[1][2] * u[2][1]) -
          u[0][1] * (u[1][0] * u[2][2] - u[1][2] * u[2][0]) +
          u[0][2] * (u[1][0] * u[2][1] - u[1][1] * u[2][0]);
@@ -243,8 +279,10 @@ bool fill(const Surface& s, TetMesh& mesh, bool quality) {
   const auto count = static_cast<int64_t>(s.patches.size());
   std::vector<int64_t> offsets(static_cast<std::size_t>(count) + 1);
   std::vector<int32_t> facets(static_cast<std::size_t>(count));
-  for (int64_t t = 0; t <= count; ++t) offsets[static_cast<std::size_t>(t)] = 3 * t;
-  for (int64_t t = 0; t < count; ++t) facets[static_cast<std::size_t>(t)] = static_cast<int32_t>(t);
+  for (int64_t t = 0; t <= count; ++t)
+    offsets[static_cast<std::size_t>(t)] = 3 * t;
+  for (int64_t t = 0; t < count; ++t)
+    facets[static_cast<std::size_t>(t)] = static_cast<int32_t>(t);
   phx_mc_plc3d_result* result = nullptr;
   phx_mc_plc3d_prepare_source_request request{};
   request.point_count = static_cast<int64_t>(s.dimensions.size());
@@ -314,8 +352,8 @@ bool fill(const Surface& s, TetMesh& mesh, bool quality) {
     const int32_t refined = phx::mc::refine_mesh(state, 2.0, {}, inserted, unmet);
     PHX_CHECK(refined == PHX_MC_OK || refined == PHX_MC_UNRESOLVED);
     const phx::mc::TetQualityRequest quality_request{2.0, 10.0, 0.0};
-    const int32_t improved = phx::mc::improve_mesh(state, quality_request, {}, inserted,
-                                                   collapsed, relocated, unmet);
+    const int32_t improved =
+        phx::mc::improve_mesh(state, quality_request, {}, inserted, collapsed, relocated, unmet);
     PHX_CHECK(improved == PHX_MC_OK || improved == PHX_MC_UNRESOLVED);
     phx::mc::TetMeshSnapshot snapshot;
     PHX_CHECK(state.snapshot(snapshot) == phx::mc::TetEditStatus::kApplied);
@@ -328,11 +366,13 @@ bool fill(const Surface& s, TetMesh& mesh, bool quality) {
     }
     mesh.tetrahedra.clear();
     for (const auto& cell : snapshot.cells)
-      for (uint64_t id : cell.vertices) mesh.tetrahedra.push_back(rows.at(id));
+      for (uint64_t id : cell.vertices)
+        mesh.tetrahedra.push_back(rows.at(id));
   }
   // The surface vertices keep their rows; volume points follow.
   PHX_CHECK(mesh.points.size() >= s.points.size());
-  PHX_CHECK(std::memcmp(mesh.points.data(), s.points.data(), s.points.size() * sizeof(double)) == 0);
+  PHX_CHECK(std::memcmp(mesh.points.data(), s.points.data(), s.points.size() * sizeof(double)) ==
+            0);
   for (std::size_t t = 0; t < mesh.tetrahedra.size(); t += 4) {
     if (orientation(mesh.points.data(), mesh.tetrahedra.data() + t) < 0)
       std::swap(mesh.tetrahedra[t + 2], mesh.tetrahedra[t + 3]);
@@ -381,7 +421,10 @@ Quadratic curve(const phx_mc_cad_model& model, const Surface& s, const TetMesh& 
   PHX_CHECK(edge_count > 0 && record_count >= 0);
   PHX_CHECK(cells == 0 || q.cell_decisions[0] == -7);
   const auto e = static_cast<std::size_t>(edge_count);
-  q.edges.resize(2 * e); q.nodes.resize(3 * e); q.edge_kinds.resize(e); q.edge_entities.resize(e);
+  q.edges.resize(2 * e);
+  q.nodes.resize(3 * e);
+  q.edge_kinds.resize(e);
+  q.edge_entities.resize(e);
   q.records.resize(2 * static_cast<std::size_t>(record_count));
   r.edge_capacity = edge_count;
   r.record_capacity = record_count;
@@ -397,11 +440,22 @@ Quadratic curve(const phx_mc_cad_model& model, const Surface& s, const TetMesh& 
   const phx::mc::GradualNearestScope mode;
   phx::mc::cad::CadGeometry geometry;
   PHX_CHECK(mode.established() && geometry.bind(model) == PHX_MC_OK);
-  const phx::mc::CadQuadraticInput input{
-      r.point_count, r.points, r.surface_point_count, r.vertex_dimensions, r.vertex_entities,
-      r.tetrahedron_count, r.tetrahedra, r.triangle_count, r.triangles, r.triangle_patches,
-      r.triangle_uv, r.curve_edge_count, r.curve_edges, r.curve_edge_curves,
-      r.curve_edge_parameters, r.relative_floor};
+  const phx::mc::CadQuadraticInput input{r.point_count,
+                                         r.points,
+                                         r.surface_point_count,
+                                         r.vertex_dimensions,
+                                         r.vertex_entities,
+                                         r.tetrahedron_count,
+                                         r.tetrahedra,
+                                         r.triangle_count,
+                                         r.triangles,
+                                         r.triangle_patches,
+                                         r.triangle_uv,
+                                         r.curve_edge_count,
+                                         r.curve_edges,
+                                         r.curve_edge_curves,
+                                         r.curve_edge_parameters,
+                                         r.relative_floor};
   phx::mc::CadQuadraticMesh internal;
   PHX_CHECK(phx::mc::cad_quadratic_nodes(geometry, input, internal) == q.status);
   q.initial_decisions = std::move(internal.initial_decisions);
@@ -414,8 +468,9 @@ std::array<double, 3> midpoint(const std::vector<double>& points, int32_t a, int
 }
 
 double length(const std::vector<double>& points, int32_t a, int32_t b) {
-  return std::hypot(std::hypot(points[3 * a] - points[3 * b], points[3 * a + 1] - points[3 * b + 1]),
-                    points[3 * a + 2] - points[3 * b + 2]);
+  return std::hypot(
+      std::hypot(points[3 * a] - points[3 * b], points[3 * a + 1] - points[3 * b + 1]),
+      points[3 * a + 2] - points[3 * b + 2]);
 }
 
 // Shared structure checks: sorted unique edges, cell edge table, interior
@@ -437,7 +492,8 @@ void check_quadratic(const Surface& s, const TetMesh& mesh, const Quadratic& q,
   for (std::size_t t = 0; t < q.cell_decisions.size(); ++t) {
     for (int k = 0; k < 6; ++k) {
       const auto e = static_cast<std::size_t>(q.cell_edges[6 * t + k]);
-      const int32_t a = mesh.tetrahedra[4 * t + pairs[k][0]], b = mesh.tetrahedra[4 * t + pairs[k][1]];
+      const int32_t a = mesh.tetrahedra[4 * t + pairs[k][0]],
+                    b = mesh.tetrahedra[4 * t + pairs[k][1]];
       PHX_CHECK(q.edges[2 * e] == std::min(a, b) && q.edges[2 * e + 1] == std::max(a, b));
     }
   }
@@ -461,7 +517,8 @@ void check_quadratic(const Surface& s, const TetMesh& mesh, const Quadratic& q,
     PHX_CHECK(q.edge_kinds[e] != PHX_MC_CAD_EDGE_INTERIOR && !straight[e]);
     straight[e] = 1;
     bool contained = false;
-    for (int k = 0; k < 6; ++k) contained = contained || q.cell_edges[6 * cell + k] == q.records[i];
+    for (int k = 0; k < 6; ++k)
+      contained = contained || q.cell_edges[6 * cell + k] == q.records[i];
     PHX_CHECK(contained);
   }
   PHX_CHECK(static_cast<int64_t>(q.records.size() / 2) == q.stats.straightened_edges);
@@ -484,8 +541,8 @@ void check_quadratic(const Surface& s, const TetMesh& mesh, const Quadratic& q,
       continue;
     }
     worst = std::max(worst, on_surface(node, static_cast<int>(kind), q.edge_entities[e]));
-    const double offset = std::hypot(std::hypot(node[0] - middle[0], node[1] - middle[1]),
-                                     node[2] - middle[2]);
+    const double offset =
+        std::hypot(std::hypot(node[0] - middle[0], node[1] - middle[1]), node[2] - middle[2]);
     PHX_CHECK(offset <= 0.25 * length(mesh.points, a, b));
   }
   PHX_CHECK(worst <= 1e-14);
@@ -518,19 +575,19 @@ void check_quadratic(const Surface& s, const TetMesh& mesh, const Quadratic& q,
   }
   PHX_CHECK(initial_failures == q.stats.initial_invalid + q.stats.initial_unresolved);
   if (quality) PHX_CHECK(q.stats.final_invalid + q.stats.final_unresolved == 0);
-  std::printf("%s%s: points=%zu cells=%zu edges=%zu (curve %lld surface %lld interior %lld) "
-              "initial invalid=%lld unresolved=%lld harmonic nodes=%lld repaired=%lld "
-              "straightened=%lld "
-              "max closed-form residual=%.3g linear failures=%lld\n",
-              name, quality ? "" : " (raw recovery)", mesh.points.size() / 3,
-              q.cell_decisions.size(), edges,
-              static_cast<long long>(counts[2]), static_cast<long long>(counts[1]),
-              static_cast<long long>(counts[0]), static_cast<long long>(q.stats.initial_invalid),
-              static_cast<long long>(q.stats.initial_unresolved),
-              static_cast<long long>(q.stats.harmonic_nodes),
-              static_cast<long long>(q.stats.harmonic_repaired_cells),
-              static_cast<long long>(q.stats.straightened_edges), worst,
-              static_cast<long long>(linear_failures));
+  std::printf(
+      "%s%s: points=%zu cells=%zu edges=%zu (curve %lld surface %lld interior %lld) "
+      "initial invalid=%lld unresolved=%lld harmonic nodes=%lld repaired=%lld "
+      "straightened=%lld "
+      "max closed-form residual=%.3g linear failures=%lld\n",
+      name, quality ? "" : " (raw recovery)", mesh.points.size() / 3, q.cell_decisions.size(),
+      edges, static_cast<long long>(counts[2]), static_cast<long long>(counts[1]),
+      static_cast<long long>(counts[0]), static_cast<long long>(q.stats.initial_invalid),
+      static_cast<long long>(q.stats.initial_unresolved),
+      static_cast<long long>(q.stats.harmonic_nodes),
+      static_cast<long long>(q.stats.harmonic_repaired_cells),
+      static_cast<long long>(q.stats.straightened_edges), worst,
+      static_cast<long long>(linear_failures));
 }
 
 void check_deterministic(const Quadratic& a, const Quadratic& b) {
@@ -594,14 +651,14 @@ void check_screen(const TetMesh& mesh, const Quadratic& q, const char* name, boo
     int64_t screened = 0, valid = 0;
     for (std::size_t k = 0; k < cells; ++k) {
       valid += exact_verdicts[k] == PHX_MC_QUADRATIC_VALIDITY_VALID;
-      if (!phx::mc::quadratic_validity_screen(nodes.data() + 30 * k, stencil, floor))
-        continue;
+      if (!phx::mc::quadratic_validity_screen(nodes.data() + 30 * k, stencil, floor)) continue;
       ++screened;
       PHX_CHECK(exact_verdicts[k] == PHX_MC_QUADRATIC_VALIDITY_VALID);
     }
-    std::printf("%s%s screen: floor=%g cells=%zu exactly_valid=%lld screened=%lld exact_path=%lld\n",
-                name, quality ? "" : " (raw fill)", floor, cells, static_cast<long long>(valid),
-                static_cast<long long>(screened), static_cast<long long>(count - screened));
+    std::printf(
+        "%s%s screen: floor=%g cells=%zu exactly_valid=%lld screened=%lld exact_path=%lld\n", name,
+        quality ? "" : " (raw fill)", floor, cells, static_cast<long long>(valid),
+        static_cast<long long>(screened), static_cast<long long>(count - screened));
   }
 }
 
@@ -613,9 +670,12 @@ void sphere(bool quality) {
   if (!surface_mesh(model, 0.35, s) || !fill(s, mesh, quality)) return;
   const Quadratic q = curve(model, s, mesh);
   check_screen(mesh, q, "sphere", quality);
-  check_quadratic(s, mesh, q, [](const double* x, int, int32_t) {
-    return std::abs(std::hypot(std::hypot(x[0], x[1]), x[2]) - 1.0);
-  }, "sphere", quality);
+  check_quadratic(
+      s, mesh, q,
+      [](const double* x, int, int32_t) {
+        return std::abs(std::hypot(std::hypot(x[0], x[1]), x[2]) - 1.0);
+      },
+      "sphere", quality);
   check_deterministic(q, curve(model, s, mesh));
   // Seam curve nodes lie on the meridian plane y = 0, x >= 0; surface edges
   // at a pole lie in the plane of the pole and the other end (a wrong pole u
@@ -628,7 +688,8 @@ void sphere(bool quality) {
   for (std::size_t e = 0; e < q.edge_kinds.size(); ++e) {
     const double* x = q.nodes.data() + 3 * e;
     if (straight[e]) continue;
-    if (q.edge_kinds[e] == PHX_MC_CAD_EDGE_CURVE) PHX_CHECK(std::abs(x[1]) <= 1e-15 && x[0] >= -1e-15);
+    if (q.edge_kinds[e] == PHX_MC_CAD_EDGE_CURVE)
+      PHX_CHECK(std::abs(x[1]) <= 1e-15 && x[0] >= -1e-15);
     if (q.edge_kinds[e] != PHX_MC_CAD_EDGE_SURFACE) continue;
     for (int end = 0; end < 2; ++end) {
       const int32_t v = q.edges[2 * e + end], w = q.edges[2 * e + 1 - end];
@@ -636,8 +697,8 @@ void sphere(bool quality) {
       ++pole_edges;
       const double* p = s.points.data() + 3 * v;
       const double* o = s.points.data() + 3 * w;
-      const double triple = p[0] * (o[1] * x[2] - o[2] * x[1]) - p[1] * (o[0] * x[2] - o[2] * x[0]) +
-                            p[2] * (o[0] * x[1] - o[1] * x[0]);
+      const double triple = p[0] * (o[1] * x[2] - o[2] * x[1]) -
+                            p[1] * (o[0] * x[2] - o[2] * x[0]) + p[2] * (o[0] * x[1] - o[1] * x[0]);
       PHX_CHECK(std::abs(triple) <= 1e-14);
     }
   }
@@ -656,8 +717,8 @@ void stretched_sphere_places_nodes_in_the_source_chart() {
     bank.kinds.push_back(PHX_MC_CAD_NODE_AFFINE);
     bank.integers.insert(bank.integers.end(), {child, 3});
     bank.integer_offsets.push_back(static_cast<int64_t>(bank.integers.size()));
-    bank.reals.insert(bank.reals.end(), {scale[0], 0, 0, 0, scale[1], 0, 0, 0, scale[2],
-                                         shift[0], shift[1], shift[2]});
+    bank.reals.insert(bank.reals.end(), {scale[0], 0, 0, 0, scale[1], 0, 0, 0, scale[2], shift[0],
+                                         shift[1], shift[2]});
     bank.real_offsets.push_back(static_cast<int64_t>(bank.reals.size()));
     return node;
   };
@@ -682,8 +743,8 @@ void stretched_sphere_places_nodes_in_the_source_chart() {
       direction[axis] = (direction[axis] - shift[axis]) / scale[axis];
     const double norm = std::hypot(direction[0], direction[1], direction[2]);
     for (int axis = 0; axis < 3; ++axis)
-      PHX_CHECK_NEAR(curved.nodes[3 * e + axis],
-                     shift[axis] + scale[axis] * direction[axis] / norm, 2e-14);
+      PHX_CHECK_NEAR(curved.nodes[3 * e + axis], shift[axis] + scale[axis] * direction[axis] / norm,
+                     2e-14);
     ++measured;
   }
   PHX_CHECK(measured > 0);
@@ -697,10 +758,13 @@ void torus(bool quality) {
   if (!surface_mesh(model, 0.3, s) || !fill(s, mesh, quality)) return;
   const Quadratic q = curve(model, s, mesh);
   check_screen(mesh, q, "torus", quality);
-  check_quadratic(s, mesh, q, [](const double* x, int, int32_t) {
-    const double radial = std::hypot(x[0], x[1]);
-    return std::abs(std::hypot(radial - 2.0, x[2]) - 0.5);
-  }, "torus", quality);
+  check_quadratic(
+      s, mesh, q,
+      [](const double* x, int, int32_t) {
+        const double radial = std::hypot(x[0], x[1]);
+        return std::abs(std::hypot(radial - 2.0, x[2]) - 0.5);
+      },
+      "torus", quality);
   check_deterministic(q, curve(model, s, mesh));
   // The inner side (radial < 2) has negative Gaussian curvature: its curved
   // nodes bend into the solid along the toroidal direction; those cells are
@@ -720,11 +784,14 @@ void quadric(bool quality) {
   if (!surface_mesh(model, 0.12, s) || !fill(s, mesh, quality)) return;
   const Quadratic q = curve(model, s, mesh);
   check_screen(mesh, q, "quadric", quality);
-  check_quadratic(s, mesh, q, [](const double* x, int, int32_t) {
-    const double first = std::abs(x[0] * x[0] + x[1] * x[1] - 1.0);
-    const double second = std::abs(x[1] * x[1] + x[2] * x[2] - 0.36);
-    return std::min(first, second);
-  }, "quadric", quality);
+  check_quadratic(
+      s, mesh, q,
+      [](const double* x, int, int32_t) {
+        const double first = std::abs(x[0] * x[0] + x[1] * x[1] - 1.0);
+        const double second = std::abs(x[1] * x[1] + x[2] * x[2] - 0.36);
+        return std::min(first, second);
+      },
+      "quadric", quality);
   check_deterministic(q, curve(model, s, mesh));
 }
 
@@ -773,15 +840,26 @@ Quadratic bore(double height, std::vector<double>& points, std::vector<int32_t>&
   r.curve_edges = curve_edge.data();
   r.curve_edge_curves = curve_row.data();
   r.curve_edge_parameters = parameters.data();
-  q.edges.resize(12); q.nodes.resize(18); q.edge_kinds.resize(6); q.edge_entities.resize(6);
-  q.cell_edges.resize(6); q.cell_decisions.resize(1); q.records.resize(12);
+  q.edges.resize(12);
+  q.nodes.resize(18);
+  q.edge_kinds.resize(6);
+  q.edge_entities.resize(6);
+  q.cell_edges.resize(6);
+  q.cell_decisions.resize(1);
+  q.records.resize(12);
   int64_t edge_count = -1, record_count = -1;
   r.edge_capacity = 6;
   r.record_capacity = 6;
-  r.edges = q.edges.data(); r.nodes = q.nodes.data(); r.edge_kinds = q.edge_kinds.data();
-  r.edge_entities = q.edge_entities.data(); r.cell_edges = q.cell_edges.data();
-  r.cell_decisions = q.cell_decisions.data(); r.records = q.records.data();
-  r.edge_count = &edge_count; r.record_count = &record_count; r.stats = &q.stats;
+  r.edges = q.edges.data();
+  r.nodes = q.nodes.data();
+  r.edge_kinds = q.edge_kinds.data();
+  r.edge_entities = q.edge_entities.data();
+  r.cell_edges = q.cell_edges.data();
+  r.cell_decisions = q.cell_decisions.data();
+  r.records = q.records.data();
+  r.edge_count = &edge_count;
+  r.record_count = &record_count;
+  r.stats = &q.stats;
   q.status = phx_mc_cad_quadratic_nodes(&r);
   PHX_CHECK(q.status != PHX_MC_OK || edge_count == 6);
   q.records.resize(2 * static_cast<std::size_t>(std::max<int64_t>(record_count, 0)));
@@ -797,9 +875,11 @@ double p2_determinant(const std::array<std::array<double, 3>, 10>& nodes, double
     const double l[4] = {1 - a - b - c, a, b, c};
     std::array<double, 3> out{};
     for (int i = 0; i < 4; ++i)
-      for (int k = 0; k < 3; ++k) out[k] += l[i] * (2 * l[i] - 1) * nodes[i][k];
+      for (int k = 0; k < 3; ++k)
+        out[k] += l[i] * (2 * l[i] - 1) * nodes[i][k];
     for (int e = 0; e < 6; ++e)
-      for (int k = 0; k < 3; ++k) out[k] += 4 * l[pairs[e][0]] * l[pairs[e][1]] * nodes[4 + e][k];
+      for (int k = 0; k < 3; ++k)
+        out[k] += 4 * l[pairs[e][0]] * l[pairs[e][1]] * nodes[4 + e][k];
     return out;
   };
   constexpr double step = 1e-6;
@@ -807,7 +887,8 @@ double p2_determinant(const std::array<std::array<double, 3>, 10>& nodes, double
   for (int c = 0; c < 3; ++c) {
     const double d[3] = {c == 0 ? step : 0, c == 1 ? step : 0, c == 2 ? step : 0};
     const auto plus = map(x + d[0], y + d[1], z + d[2]), minus = map(x - d[0], y - d[1], z - d[2]);
-    for (int k = 0; k < 3; ++k) j[k][c] = (plus[k] - minus[k]) / (2 * step);
+    for (int k = 0; k < 3; ++k)
+      j[k][c] = (plus[k] - minus[k]) / (2 * step);
   }
   return j[0][0] * (j[1][1] * j[2][2] - j[1][2] * j[2][1]) -
          j[0][1] * (j[1][0] * j[2][2] - j[1][2] * j[2][0]) +
@@ -829,7 +910,8 @@ std::array<std::array<double, 3>, 10> cell_nodes(const std::vector<double>& poin
                                                  const Quadratic& q) {
   std::array<std::array<double, 3>, 10> nodes{};
   for (int i = 0; i < 4; ++i)
-    for (int k = 0; k < 3; ++k) nodes[i][k] = points[3 * cells[i] + k];
+    for (int k = 0; k < 3; ++k)
+      nodes[i][k] = points[3 * cells[i] + k];
   for (int e = 0; e < 6; ++e)
     for (int k = 0; k < 3; ++k)
       nodes[4 + e][k] = q.nodes[3 * static_cast<std::size_t>(q.cell_edges[e]) + k];
@@ -878,15 +960,19 @@ void bore_repairs() {
     const int32_t b = cells[e == 0 ? 1 : e == 1 || e == 3 ? 2 : 3];
     const auto middle = midpoint(points, a, b);
     const int32_t low = std::min(a, b), high = std::max(a, b);
-    curved[4 + e] = low == 0 && high == 1 ? ab : low == 1 && high == 2 ? bc
-                  : low == 0 && high == 2 ? ca : middle;
+    curved[4 + e] = low == 0 && high == 1   ? ab
+                    : low == 1 && high == 2 ? bc
+                    : low == 0 && high == 2 ? ca
+                                            : middle;
   }
   PHX_CHECK(sampled_minimum(curved) < 0);
   PHX_CHECK(close.stats.initial_invalid == 1 && close.stats.harmonic_repaired_cells == 0);
   PHX_CHECK(close.stats.straightened_edges == 3 && close.records.size() == 6);
-  for (std::size_t i = 0; i < close.records.size(); i += 2) PHX_CHECK(close.records[i + 1] == 0);
+  for (std::size_t i = 0; i < close.records.size(); i += 2)
+    PHX_CHECK(close.records[i + 1] == 0);
   std::vector<int64_t> recorded;
-  for (std::size_t i = 0; i < close.records.size(); i += 2) recorded.push_back(close.records[i]);
+  for (std::size_t i = 0; i < close.records.size(); i += 2)
+    recorded.push_back(close.records[i]);
   std::sort(recorded.begin(), recorded.end());
   std::vector<int64_t> boundary{e_ab, e_bc, e_ca};
   std::sort(boundary.begin(), boundary.end());
@@ -912,7 +998,8 @@ void bore_repairs() {
   std::array<double, 3> boundary_shift{};
   for (int64_t e : {e_ab, e_bc, e_ca}) {
     const auto middle = midpoint(points, mid.edges[2 * e], mid.edges[2 * e + 1]);
-    for (int k = 0; k < 3; ++k) boundary_shift[k] += mid.nodes[3 * e + k] - middle[k];
+    for (int k = 0; k < 3; ++k)
+      boundary_shift[k] += mid.nodes[3 * e + k] - middle[k];
   }
   for (int32_t corner = 0; corner < 3; ++corner) {
     const int64_t e = edge_of(mid, corner, 3);
@@ -948,7 +1035,8 @@ void cubic_shape_is_independent_of_global_size_scale() {
     auto& node = mesh.nodes.emplace_back();
     for (int axis = 0; axis < 3; ++axis)
       node[axis] = (points[3 * corners[0] + axis] + points[3 * corners[1] + axis] +
-                    points[3 * corners[2] + axis]) / 3.0;
+                    points[3 * corners[2] + axis]) /
+                   3.0;
   };
   for (const auto& edge : edges) {
     add({edge[0], edge[0], edge[1]});
@@ -986,26 +1074,26 @@ void cubic_pole_face_aligns_free_axis_on_cone() {
 
   Bank bank;
   std::vector<double> cone_coeffs = kFrame;
-  cone_coeffs.push_back(0.0);         // r0 = 0 at apex v = 0
-  cone_coeffs.push_back(kPi / 4.0);   // semi-angle = pi/4 -> tan = 1
+  cone_coeffs.push_back(0.0);        // r0 = 0 at apex v = 0
+  cone_coeffs.push_back(kPi / 4.0);  // semi-angle = pi/4 -> tan = 1
   bank.surface_nodes = {
-      bank.add("cone", cone_coeffs),            // 0: cone face (0, 1, 2)
+      bank.add("cone", cone_coeffs),                // 0: cone face (0, 1, 2)
       bank.add("plane", plane_coeffs(p0, p1, p3)),  // 1: plane face (0, 1, 3)
       bank.add("plane", plane_coeffs(p0, p2, p3)),  // 2: plane face (0, 2, 3)
       bank.add("plane", plane_coeffs(p1, p2, p3)),  // 3: plane face (1, 2, 3)
   };
   bank.curve_nodes = {
-      bank.add("line3", line_coeffs(p0, p1)),                      // 0: edge (0, 1)
-      bank.add("line3", line_coeffs(p0, p2)),                      // 1: edge (0, 2)
-      bank.add("circle3", {0, 0, 1, 1, 0, 0, 0, 1, 0, 1.0}),       // 2: edge (1, 2) arc on cone
-      bank.add("line3", line_coeffs(p0, p3)),                      // 3: edge (0, 3)
-      bank.add("line3", line_coeffs(p1, p3)),                      // 4: edge (1, 3)
-      bank.add("line3", line_coeffs(p2, p3)),                      // 5: edge (2, 3)
+      bank.add("line3", line_coeffs(p0, p1)),                 // 0: edge (0, 1)
+      bank.add("line3", line_coeffs(p0, p2)),                 // 1: edge (0, 2)
+      bank.add("circle3", {0, 0, 1, 1, 0, 0, 0, 1, 0, 1.0}),  // 2: edge (1, 2) arc on cone
+      bank.add("line3", line_coeffs(p0, p3)),                 // 3: edge (0, 3)
+      bank.add("line3", line_coeffs(p1, p3)),                 // 4: edge (1, 3)
+      bank.add("line3", line_coeffs(p2, p3)),                 // 5: edge (2, 3)
   };
   bank.corners = {p0[0], p0[1], p0[2], p1[0], p1[1], p1[2],
                   p2[0], p2[1], p2[2], p3[0], p3[1], p3[2]};
-  bank.curve_corners = {0, 1,  0, 2,  1, 2,  0, 3,  1, 3,  2, 3};
-  bank.ranges = {0, 1,  0, 1,  u1, u2,  0, 1,  0, 1,  0, 1};
+  bank.curve_corners = {0, 1, 0, 2, 1, 2, 0, 3, 1, 3, 2, 3};
+  bank.ranges = {0, 1, 0, 1, u1, u2, 0, 1, 0, 1, 0, 1};
   // Loop on surface 0 declaring corner 0 as a pole use along v = 0 (free axis u = 0).
   bank.pcurve_nodes = {bank.add("line2", {0, 0, 1, 0}), bank.add("line2", {0, 1, 1, 0})};
   bank.use_kinds = {1, 0};
@@ -1015,8 +1103,8 @@ void cubic_pole_face_aligns_free_axis_on_cone() {
   bank.loop_offsets = {0, 2};
   bank.loop_surfaces = {0};
   bank.orientation = {1, 1, 1, 1};
-  bank.periods = {kTurn, 0,  0, 0,  0, 0,  0, 0};
-  bank.domains = {0, kTurn, 0, 1,  -10, 10, -10, 10,  -10, 10, -10, 10,  -10, 10, -10, 10};
+  bank.periods = {kTurn, 0, 0, 0, 0, 0, 0, 0};
+  bank.domains = {0, kTurn, 0, 1, -10, 10, -10, 10, -10, 10, -10, 10, -10, 10, -10, 10};
   bank.region_offsets = {0, 4};
   bank.region_surfaces = {0, 1, 2, 3};
   bank.region_orientations = {1, 1, 1, 1};
@@ -1030,18 +1118,18 @@ void cubic_pole_face_aligns_free_axis_on_cone() {
   if (orientation(points.data(), tet.data()) < 0) std::swap(tet[2], tet[3]);
   const std::vector<int8_t> dims{0, 0, 0, 0};
   const std::vector<int32_t> ents{0, 1, 2, 3};
-  const std::vector<int32_t> tris{0, 1, 2,  0, 1, 3,  0, 2, 3,  1, 2, 3};
+  const std::vector<int32_t> tris{0, 1, 2, 0, 1, 3, 0, 2, 3, 1, 2, 3};
   const std::vector<int32_t> patches{0, 1, 2, 3};
-  const std::vector<int32_t> curve_edges{0, 1,  0, 2,  1, 2,  0, 3,  1, 3,  2, 3};
+  const std::vector<int32_t> curve_edges{0, 1, 0, 2, 1, 2, 0, 3, 1, 3, 2, 3};
   const std::vector<int32_t> curve_edge_curves{0, 1, 2, 3, 4, 5};
-  const std::vector<double> curve_edge_params{0, 1,  0, 1,  u1, u2,  0, 1,  0, 1,  0, 1};
+  const std::vector<double> curve_edge_params{0, 1, 0, 1, u1, u2, 0, 1, 0, 1, 0, 1};
 
   auto eval_face_node = [&](double u_pole) {
     const std::vector<double> uv{
-        u_pole, 0.0, u1, 1.0, u2, 1.0,  // face 0 on cone
-        0.0, 0.0, 1.0, 0.0, 0.0, 1.0,   // face 1 on plane 1
-        0.0, 0.0, 1.0, 0.0, 0.0, 1.0,   // face 2 on plane 2
-        0.0, 0.0, 1.0, 0.0, 0.0, 1.0,   // face 3 on plane 3
+        u_pole, 0.0, u1,  1.0, u2,  1.0,  // face 0 on cone
+        0.0,    0.0, 1.0, 0.0, 0.0, 1.0,  // face 1 on plane 1
+        0.0,    0.0, 1.0, 0.0, 0.0, 1.0,  // face 2 on plane 2
+        0.0,    0.0, 1.0, 0.0, 0.0, 1.0,  // face 3 on plane 3
     };
     phx::mc::CadQuadraticInput input{};
     input.point_count = 4;
@@ -1077,7 +1165,8 @@ void cubic_pole_face_aligns_free_axis_on_cone() {
   PHX_CHECK_NEAR(f_at_0[1], expected_v * std::sin(expected_u), 1e-13);
   PHX_CHECK_NEAR(f_at_0[2], expected_v, 1e-13);
   // Result must be invariant to the arbitrary stored UV coordinate at the pole.
-  for (int k = 0; k < 3; ++k) PHX_CHECK_NEAR(f_at_0[k], f_at_1[k], 1e-15);
+  for (int k = 0; k < 3; ++k)
+    PHX_CHECK_NEAR(f_at_0[k], f_at_1[k], 1e-15);
 }
 
 }  // namespace

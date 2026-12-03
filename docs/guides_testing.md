@@ -129,6 +129,25 @@ The repository-wide typing gate rejects unused suppressions:
 uv run --extra qa python tools/check_typing.py check
 ```
 
+## Native C and C++ formatting and linting
+
+First-party C, C++, and CUDA sources (`native/meshcore`, `native/cuda`,
+`tools/metal_ioreport_probe.cpp`, `tests/_support/collective_lease_native.cpp`, and the
+FMI C fixtures under `tests/interchange/data`) use the pinned `clang-format` and
+`clang-tidy` versions declared in the `qa` extra alongside root `.clang-format` and
+`.clang-tidy` policies:
+
+```bash
+uv run --extra qa python tools/check_cpp.py format --check
+uv run --extra qa python tools/check_cpp.py check
+```
+
+Format files in place with `uv run --extra qa python tools/check_cpp.py format`. Any
+`NOLINT` comment must name its exact check (for example `// NOLINT(bugprone-empty-catch)`);
+bare or wildcard suppressions are rejected. To enforce compiler warnings as errors during
+native CMake builds, pass `-DPHX_MC_WARNINGS_AS_ERRORS=ON` (Meshcore) or
+`-DPHX_CUDA_WARNINGS_AS_ERRORS=ON` (CUDA companion).
+
 Phydrax does not install a test-only annotation hook. Opted-in StrictModules validate
 construction in production, and `phydrax.typing.checked` boundaries check their
 arguments in production. Tests call `phydrax.typing.validate` explicitly after a

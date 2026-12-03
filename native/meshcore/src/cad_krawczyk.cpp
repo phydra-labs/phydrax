@@ -72,11 +72,13 @@ bool map_tangent_to_uv(const double* jet, const double w[3], double uv[2]) noexc
 void canonicalize_4d(double v[4]) noexcept {
   const double norm = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]);
   if (!(norm > 0.0) || !std::isfinite(norm)) return;
-  for (int k = 0; k < 4; ++k) v[k] /= norm;
+  for (int k = 0; k < 4; ++k)
+    v[k] /= norm;
   for (int k = 0; k < 4; ++k) {
     if (std::fabs(v[k]) > 1e-12) {
       if (v[k] < 0.0) {
-        for (int j = 0; j < 4; ++j) v[j] = -v[j];
+        for (int j = 0; j < 4; ++j)
+          v[j] = -v[j];
       }
       break;
     }
@@ -196,7 +198,8 @@ void eval_tangency_system_point(const double* j1, const double* j2, const double
   cross3(s1u, s1v, m1);
   cross3(s2u, s2v, m2);
   cross3(m1, m2, mc);
-  for (int c = 0; c < 3; ++c) r5[c] = s1[c] - s2[c];
+  for (int c = 0; c < 3; ++c)
+    r5[c] = s1[c] - s2[c];
   r5[3] = dot3(mc, ea);
   r5[4] = dot3(mc, eb);
   for (int c = 0; c < 3; ++c) {
@@ -208,16 +211,20 @@ void eval_tangency_system_point(const double* j1, const double* j2, const double
   double a[3], b[3], dm1u[3], dm1v[3], dm2u[3], dm2v[3], col[4][3];
   cross3(s1uu, s1v, a);
   cross3(s1u, s1uv, b);
-  for (int c = 0; c < 3; ++c) dm1u[c] = a[c] + b[c];
+  for (int c = 0; c < 3; ++c)
+    dm1u[c] = a[c] + b[c];
   cross3(s1uv, s1v, a);
   cross3(s1u, s1vv, b);
-  for (int c = 0; c < 3; ++c) dm1v[c] = a[c] + b[c];
+  for (int c = 0; c < 3; ++c)
+    dm1v[c] = a[c] + b[c];
   cross3(s2uu, s2v, a);
   cross3(s2u, s2uv, b);
-  for (int c = 0; c < 3; ++c) dm2u[c] = a[c] + b[c];
+  for (int c = 0; c < 3; ++c)
+    dm2u[c] = a[c] + b[c];
   cross3(s2uv, s2v, a);
   cross3(s2u, s2vv, b);
-  for (int c = 0; c < 3; ++c) dm2v[c] = a[c] + b[c];
+  for (int c = 0; c < 3; ++c)
+    dm2v[c] = a[c] + b[c];
   cross3(dm1u, m2, col[0]);
   cross3(dm1v, m2, col[1]);
   cross3(m1, dm2u, col[2]);
@@ -246,7 +253,8 @@ bool eval_tangency_4d_interval(const CadGeometry& geom, int32_t s1, int32_t s2, 
   const IntervalVector ea_iv = {point(ea[0]), point(ea[1]), point(ea[2])};
   const IntervalVector eb_iv = {point(eb[0]), point(eb[1]), point(eb[2])};
   IntervalVector diff;
-  for (int c = 0; c < 3; ++c) diff[c] = subtract(s1p[c], s2p[c]);
+  for (int c = 0; c < 3; ++c)
+    diff[c] = subtract(s1p[c], s2p[c]);
   if (f_out != nullptr) {
     f_out[0] = dot(diff, ea_iv);
     f_out[1] = dot(diff, eb_iv);
@@ -261,9 +269,11 @@ bool eval_tangency_4d_interval(const CadGeometry& geom, int32_t s1, int32_t s2, 
     }
   }
   if (!need_jacobian || j_out == nullptr) return true;
-  const IntervalVector cols_s[4] = {s1u, s1v,
-                                    {interval_neg(s2u[0]), interval_neg(s2u[1]), interval_neg(s2u[2])},
-                                    {interval_neg(s2v[0]), interval_neg(s2v[1]), interval_neg(s2v[2])}};
+  const IntervalVector cols_s[4] = {
+      s1u,
+      s1v,
+      {interval_neg(s2u[0]), interval_neg(s2u[1]), interval_neg(s2u[2])},
+      {interval_neg(s2v[0]), interval_neg(s2v[1]), interval_neg(s2v[2])}};
   for (int k = 0; k < 4; ++k) {
     j_out[0 + k] = dot(cols_s[k], ea_iv);
     j_out[4 + k] = dot(cols_s[k], eb_iv);
@@ -271,11 +281,16 @@ bool eval_tangency_4d_interval(const CadGeometry& geom, int32_t s1, int32_t s2, 
   const auto add_vec = [](const IntervalVector& u, const IntervalVector& v) -> IntervalVector {
     return {add(u[0], v[0]), add(u[1], v[1]), add(u[2], v[2])};
   };
-  const IntervalVector dm1u = add_vec(cross(jet_iv(lo1, hi1, 3), s1v), cross(s1u, jet_iv(lo1, hi1, 4)));
-  const IntervalVector dm1v = add_vec(cross(jet_iv(lo1, hi1, 4), s1v), cross(s1u, jet_iv(lo1, hi1, 5)));
-  const IntervalVector dm2u = add_vec(cross(jet_iv(lo2, hi2, 3), s2v), cross(s2u, jet_iv(lo2, hi2, 4)));
-  const IntervalVector dm2v = add_vec(cross(jet_iv(lo2, hi2, 4), s2v), cross(s2u, jet_iv(lo2, hi2, 5)));
-  const IntervalVector dmc[4] = {cross(dm1u, m2), cross(dm1v, m2), cross(m1, dm2u), cross(m1, dm2v)};
+  const IntervalVector dm1u =
+      add_vec(cross(jet_iv(lo1, hi1, 3), s1v), cross(s1u, jet_iv(lo1, hi1, 4)));
+  const IntervalVector dm1v =
+      add_vec(cross(jet_iv(lo1, hi1, 4), s1v), cross(s1u, jet_iv(lo1, hi1, 5)));
+  const IntervalVector dm2u =
+      add_vec(cross(jet_iv(lo2, hi2, 3), s2v), cross(s2u, jet_iv(lo2, hi2, 4)));
+  const IntervalVector dm2v =
+      add_vec(cross(jet_iv(lo2, hi2, 4), s2v), cross(s2u, jet_iv(lo2, hi2, 5)));
+  const IntervalVector dmc[4] = {cross(dm1u, m2), cross(dm1v, m2), cross(m1, dm2u),
+                                 cross(m1, dm2v)};
   if (pin_axis < 0) {
     for (int k = 0; k < 4; ++k) {
       j_out[8 + k] = dot(dmc[k], ea_iv);
@@ -346,7 +361,9 @@ DyadicVec3 dyadic_vec3(const double* p) { return {Dyadic(p[0]), Dyadic(p[1]), Dy
 DyadicVec3 dyadic_sub(const DyadicVec3& a, const DyadicVec3& b) {
   return {a.x - b.x, a.y - b.y, a.z - b.z};
 }
-DyadicVec3 dyadic_scale(const Dyadic& s, const DyadicVec3& v) { return {s * v.x, s * v.y, s * v.z}; }
+DyadicVec3 dyadic_scale(const Dyadic& s, const DyadicVec3& v) {
+  return {s * v.x, s * v.y, s * v.z};
+}
 Dyadic dyadic_dot(const DyadicVec3& a, const DyadicVec3& b) {
   return a.x * b.x + a.y * b.y + a.z * b.z;
 }
@@ -514,9 +531,8 @@ ExactQuadricTangency exact_quadric_tangency_check(const CadGeometry& geom, int32
     const Dyadic wn = dyadic_dot(cw, pn);
     const Dyadic s2 = dyadic_sq(slope);
     const Dyadic lhs = dyadic_sq(wn) * (Dyadic(1.0) + s2);
-    const Dyadic apex_num = dyadic_dot(dyadic_sub(dyadic_scale(slope, dyadic_sub(co, po)),
-                                                  dyadic_scale(r0, cw)),
-                                       pn);
+    const Dyadic apex_num =
+        dyadic_dot(dyadic_sub(dyadic_scale(slope, dyadic_sub(co, po)), dyadic_scale(r0, cw)), pn);
     if (dyadic_eq(lhs, s2) && apex_num.is_zero()) return ExactQuadricTangency::kParabolicProved;
     return ExactQuadricTangency::kDisjointRefuted;
   };
@@ -559,7 +575,8 @@ void interval_residual_identity(int32_t dim, const double* preconditioner, const
     for (int32_t j = 0; j < dim; ++j) {
       Interval entry = point(i == j ? 1.0 : 0.0);
       for (int32_t k = 0; k < dim; ++k) {
-        entry = subtract(entry, multiply(point(preconditioner[i * dim + k]), jacobian[k * dim + j]));
+        entry =
+            subtract(entry, multiply(point(preconditioner[i * dim + k]), jacobian[k * dim + j]));
       }
       residual[i * dim + j] = entry;
     }
@@ -608,18 +625,21 @@ bool solve_dense_linear(int32_t dim, const double* matrix, const double* rhs,
     }
     if (!(best > 0.0) || !std::isfinite(best)) return false;
     if (pivot_row != col) {
-      for (int32_t j = col; j <= dim; ++j) std::swap(aug[col][j], aug[pivot_row][j]);
+      for (int32_t j = col; j <= dim; ++j)
+        std::swap(aug[col][j], aug[pivot_row][j]);
     }
     const double pivot = aug[col][col];
     for (int32_t row = col + 1; row < dim; ++row) {
       const double factor = aug[row][col] / pivot;
       aug[row][col] = 0.0;
-      for (int32_t j = col + 1; j <= dim; ++j) aug[row][j] -= factor * aug[col][j];
+      for (int32_t j = col + 1; j <= dim; ++j)
+        aug[row][j] -= factor * aug[col][j];
     }
   }
   for (int32_t i = dim - 1; i >= 0; --i) {
     double sum = aug[i][dim];
-    for (int32_t j = i + 1; j < dim; ++j) sum -= aug[i][j] * solution[j];
+    for (int32_t j = i + 1; j < dim; ++j)
+      sum -= aug[i][j] * solution[j];
     solution[i] = sum / aug[i][i];
     if (!std::isfinite(solution[i])) return false;
   }
@@ -713,7 +733,8 @@ KrawczykStatus krawczyk_step_erased(int32_t dim, const double* box_lo, const dou
   }
   bool inverted = mid_jac_ok && invert_dense_matrix(dim, j_point, out.preconditioner);
   if (!inverted) {
-    for (int32_t k = 0; k < dim * dim; ++k) j_point[k] = interval_midpoint(jac_box[k]);
+    for (int32_t k = 0; k < dim * dim; ++k)
+      j_point[k] = interval_midpoint(jac_box[k]);
     inverted = invert_dense_matrix(dim, j_point, out.preconditioner);
   }
   if (!inverted) return KrawczykStatus::kUnresolved;
@@ -814,8 +835,8 @@ KrawczykStatus krawczyk_trim_curves_2d(const CadGeometry& geom, int32_t pcurve1,
     }
     if (f_out != nullptr) {
       for (int c = 0; c < 2; ++c) {
-        f_out[c] = subtract(subtract(Interval{lo1[c], hi1[c]}, Interval{lo2[c], hi2[c]}),
-                            point(shift[c]));
+        f_out[c] =
+            subtract(subtract(Interval{lo1[c], hi1[c]}, Interval{lo2[c], hi2[c]}), point(shift[c]));
       }
     }
     if (need_jac && j_out != nullptr) {
@@ -831,8 +852,8 @@ KrawczykStatus krawczyk_trim_curves_2d(const CadGeometry& geom, int32_t pcurve1,
 
 KrawczykStatus krawczyk_point_projection_2d(const CadGeometry& geom, int32_t surf_node,
                                             const double target[3], const double box_lo[2],
-                                            const double box_hi[2],
-                                            IntervalEvaluationWorkspace& ws, KrawczykBox& out) {
+                                            const double box_hi[2], IntervalEvaluationWorkspace& ws,
+                                            KrawczykBox& out) {
   auto eval = [&](const double* lo, const double* hi, bool need_jac, Interval* f_out,
                   Interval* j_out) -> bool {
     const int order = need_jac ? 2 : 1;
@@ -842,7 +863,8 @@ KrawczykStatus krawczyk_point_projection_2d(const CadGeometry& geom, int32_t sur
     const IntervalVector su = jet_iv(slo, shi, 1);
     const IntervalVector sv = jet_iv(slo, shi, 2);
     IntervalVector d;
-    for (int c = 0; c < 3; ++c) d[c] = subtract(sp[c], point(target[c]));
+    for (int c = 0; c < 3; ++c)
+      d[c] = subtract(sp[c], point(target[c]));
     if (f_out != nullptr) {
       f_out[0] = dot(d, su);
       f_out[1] = dot(d, sv);
@@ -999,13 +1021,15 @@ KrawczykStatus krawczyk_rolling_ball_5d(const CadGeometry& geom, const RollingBa
       c1_minus_pref[c] = subtract(c1[c], point(config.p_ref[c]));
     }
     if (f_out != nullptr) {
-      for (int c = 0; c < 3; ++c) f_out[c] = subtract(c1[c], c2[c]);
+      for (int c = 0; c < 3; ++c)
+        f_out[c] = subtract(c1[c], c2[c]);
       f_out[3] = dot(c1_minus_g, gamma_d1);
       f_out[4] = config.fix_spine_param ? subtract(s_iv, point(config.fixed_s))
                                         : dot(c1_minus_pref, tref_iv);
     }
     if (need_jac && j_out != nullptr) {
-      for (int k = 0; k < 25; ++k) j_out[k] = point(0.0);
+      for (int k = 0; k < 25; ++k)
+        j_out[k] = point(0.0);
       for (int c = 0; c < 3; ++c) {
         j_out[5 * c + 0] = c1u[c];
         j_out[5 * c + 1] = c1v[c];
@@ -1050,7 +1074,8 @@ KrawczykStatus krawczyk_triple_surface_6d(const CadGeometry& geom, int32_t surf1
       }
     }
     if (need_jac && j_out != nullptr) {
-      for (int k = 0; k < 36; ++k) j_out[k] = point(0.0);
+      for (int k = 0; k < 36; ++k)
+        j_out[k] = point(0.0);
       for (int c = 0; c < 3; ++c) {
         const Interval s1u{lo1[3 + c], hi1[3 + c]}, s1v{lo1[6 + c], hi1[6 + c]};
         j_out[6 * c + 0] = s1u;
@@ -1102,8 +1127,8 @@ int32_t deflate_ssi_singularity(const CadGeometry& geom, int32_t s1, int32_t s2,
 
     double r5[5], jac5[20];
     eval_tangency_system_point(j1, j2, ea, eb, r5, jac5);
-    const double err2 = r5[0] * r5[0] + r5[1] * r5[1] + r5[2] * r5[2] +
-                        r5[3] * r5[3] + r5[4] * r5[4];
+    const double err2 =
+        r5[0] * r5[0] + r5[1] * r5[1] + r5[2] * r5[2] + r5[3] * r5[3] + r5[4] * r5[4];
     if (err2 <= 1e-28) break;
 
     // Try direct 4x4 tangent-plane Newton first (quadratic convergence for non-parabolic roots).
@@ -1122,7 +1147,8 @@ int32_t deflate_ssi_singularity(const CadGeometry& geom, int32_t s1, int32_t s2,
     bool accepted = false;
     if (solve_dense_linear(4, jac4, r4, dq)) {
       double q_try[4];
-      for (int k = 0; k < 4; ++k) q_try[k] = std::clamp(q[k] - dq[k], box_lo[k], box_hi[k]);
+      for (int k = 0; k < 4; ++k)
+        q_try[k] = std::clamp(q[k] - dq[k], box_lo[k], box_hi[k]);
       double j1_try[18], j2_try[18], r5_try[5], jac5_try[20];
       if (geom.jets(s1, q_try, 2, j1_try, pt_ws) && geom.jets(s2, q_try + 2, 2, j2_try, pt_ws)) {
         eval_tangency_system_point(j1_try, j2_try, ea, eb, r5_try, jac5_try);
@@ -1130,7 +1156,8 @@ int32_t deflate_ssi_singularity(const CadGeometry& geom, int32_t s1, int32_t s2,
                                 r5_try[2] * r5_try[2] + r5_try[3] * r5_try[3] +
                                 r5_try[4] * r5_try[4];
         if (err2_try < err2 || err2_try <= 1e-26) {
-          for (int k = 0; k < 4; ++k) q[k] = q_try[k];
+          for (int k = 0; k < 4; ++k)
+            q[k] = q_try[k];
           accepted = true;
         }
       }
@@ -1141,20 +1168,24 @@ int32_t deflate_ssi_singularity(const CadGeometry& geom, int32_t s1, int32_t s2,
       for (int i = 0; i < 4; ++i) {
         for (int row = 0; row < 5; ++row) {
           atr[i] += jac5[4 * row + i] * r5[row];
-          for (int j = 0; j < 4; ++j) ata[4 * i + j] += jac5[4 * row + i] * jac5[4 * row + j];
+          for (int j = 0; j < 4; ++j)
+            ata[4 * i + j] += jac5[4 * row + i] * jac5[4 * row + j];
         }
       }
       const double trace = std::max(1.0, ata[0] + ata[5] + ata[10] + ata[15]);
       for (int attempt = 0; attempt < 8; ++attempt) {
         double damped[16];
-        for (int k = 0; k < 16; ++k) damped[k] = ata[k];
-        for (int i = 0; i < 4; ++i) damped[4 * i + i] += lm_lambda * trace;
+        for (int k = 0; k < 16; ++k)
+          damped[k] = ata[k];
+        for (int i = 0; i < 4; ++i)
+          damped[4 * i + i] += lm_lambda * trace;
         if (!solve_dense_linear(4, damped, atr, dq)) {
           lm_lambda *= 10.0;
           continue;
         }
         double q_try[4];
-        for (int k = 0; k < 4; ++k) q_try[k] = std::clamp(q[k] - dq[k], box_lo[k], box_hi[k]);
+        for (int k = 0; k < 4; ++k)
+          q_try[k] = std::clamp(q[k] - dq[k], box_lo[k], box_hi[k]);
         double j1_try[18], j2_try[18], r5_try[5], jac5_try[20];
         if (geom.jets(s1, q_try, 2, j1_try, pt_ws) && geom.jets(s2, q_try + 2, 2, j2_try, pt_ws)) {
           eval_tangency_system_point(j1_try, j2_try, ea, eb, r5_try, jac5_try);
@@ -1162,7 +1193,8 @@ int32_t deflate_ssi_singularity(const CadGeometry& geom, int32_t s1, int32_t s2,
                                   r5_try[2] * r5_try[2] + r5_try[3] * r5_try[3] +
                                   r5_try[4] * r5_try[4];
           if (err2_try < err2) {
-            for (int k = 0; k < 4; ++k) q[k] = q_try[k];
+            for (int k = 0; k < 4; ++k)
+              q[k] = q_try[k];
             lm_lambda = std::max(1e-14, lm_lambda * 0.25);
             accepted = true;
             break;
@@ -1186,7 +1218,8 @@ int32_t deflate_ssi_singularity(const CadGeometry& geom, int32_t s1, int32_t s2,
   const double gap_norm = std::sqrt(dot3(gap, gap));
   const double sin_angle = std::sqrt(dot3(ncross, ncross));
   const double pt_scale = std::max({1.0, std::sqrt(dot3(j1, j1)), std::sqrt(dot3(j2, j2))});
-  for (int k = 0; k < 4; ++k) out.q[k] = q[k];
+  for (int k = 0; k < 4; ++k)
+    out.q[k] = q[k];
   for (int c = 0; c < 3; ++c) {
     out.point[c] = 0.5 * (j1[c] + j2[c]);
     out.normal[c] = n1[c];
@@ -1212,7 +1245,8 @@ int32_t deflate_ssi_singularity(const CadGeometry& geom, int32_t s1, int32_t s2,
     out.kind = SingularityKind::kParabolic;
     const double* null_ev = (std::fabs(evals[0]) <= std::fabs(evals[1])) ? evec0 : evec1;
     double w_null[3];
-    for (int c = 0; c < 3; ++c) w_null[c] = null_ev[0] * ea[c] + null_ev[1] * eb[c];
+    for (int c = 0; c < 3; ++c)
+      w_null[c] = null_ev[0] * ea[c] + null_ev[1] * eb[c];
     double uv1[2], uv2[2];
     if (map_tangent_to_uv(j1, w_null, uv1) && map_tangent_to_uv(j2, w_null, uv2)) {
       out.branch_tangents[0][0] = uv1[0];
@@ -1230,10 +1264,10 @@ int32_t deflate_ssi_singularity(const CadGeometry& geom, int32_t s1, int32_t s2,
     }
     double r5[5], jac5[20];
     eval_tangency_system_point(j1, j2, ea, eb, r5, jac5);
-    const double n_row0 = jac5[12] * jac5[12] + jac5[13] * jac5[13] + jac5[14] * jac5[14] +
-                          jac5[15] * jac5[15];
-    const double n_row1 = jac5[16] * jac5[16] + jac5[17] * jac5[17] + jac5[18] * jac5[18] +
-                          jac5[19] * jac5[19];
+    const double n_row0 =
+        jac5[12] * jac5[12] + jac5[13] * jac5[13] + jac5[14] * jac5[14] + jac5[15] * jac5[15];
+    const double n_row1 =
+        jac5[16] * jac5[16] + jac5[17] * jac5[17] + jac5[18] * jac5[18] + jac5[19] * jac5[19];
     drop_tangent_row = (n_row0 < n_row1) ? 0 : 1;
   } else if (det > 0.0) {
     out.kind = SingularityKind::kElliptic;
@@ -1247,7 +1281,8 @@ int32_t deflate_ssi_singularity(const CadGeometry& geom, int32_t s1, int32_t s2,
       const double a_comp = c0 * evec0[0] + sgn * c1 * evec1[0];
       const double b_comp = c0 * evec0[1] + sgn * c1 * evec1[1];
       double w[3];
-      for (int c = 0; c < 3; ++c) w[c] = a_comp * ea[c] + b_comp * eb[c];
+      for (int c = 0; c < 3; ++c)
+        w[c] = a_comp * ea[c] + b_comp * eb[c];
       double uv1[2], uv2[2];
       if (!map_tangent_to_uv(j1, w, uv1) || !map_tangent_to_uv(j2, w, uv2)) {
         return PHX_MC_UNRESOLVED;
@@ -1262,9 +1297,8 @@ int32_t deflate_ssi_singularity(const CadGeometry& geom, int32_t s1, int32_t s2,
 
   // Interval Krawczyk certification of the tangency point & second fundamental form sign.
   if (coeff_lo == nullptr || coeff_hi == nullptr) return PHX_MC_OK;
-  const bool exact_coeffs =
-      node_coeffs_exact(geom, s1, coeff_lo, coeff_hi, coeff_count) &&
-      node_coeffs_exact(geom, s2, coeff_lo, coeff_hi, coeff_count);
+  const bool exact_coeffs = node_coeffs_exact(geom, s1, coeff_lo, coeff_hi, coeff_count) &&
+                            node_coeffs_exact(geom, s2, coeff_lo, coeff_hi, coeff_count);
   const ExactQuadricTangency qcheck = exact_quadric_tangency_check(geom, s1, s2, exact_coeffs);
   if (qcheck == ExactQuadricTangency::kDisjointRefuted) {
     out.kind = SingularityKind::kNone;
@@ -1315,7 +1349,8 @@ int32_t deflate_ssi_singularity(const CadGeometry& geom, int32_t s1, int32_t s2,
       if (!intersects_domain) continue;
 
       double kmid[4];
-      for (int k = 0; k < 4; ++k) kmid[k] = interval_midpoint({kbox.lower[k], kbox.upper[k]});
+      for (int k = 0; k < 4; ++k)
+        kmid[k] = interval_midpoint({kbox.lower[k], kbox.upper[k]});
       double lo1[18], hi1[18], lo2[18], hi2[18];
       double mlo1[18], mhi1[18], mlo2[18], mhi2[18];
       if (!eval_interval_jets_tight(geom, s1, kbox.lower, kbox.upper, 2, lo1, hi1, iv_ws) ||
@@ -1375,7 +1410,8 @@ int32_t deflate_ssi_singularity(const CadGeometry& geom, int32_t s1, int32_t s2,
         const IntervalVector dmc[4] = {cross(dm1u, m2_iv), cross(dm1v, m2_iv), cross(m1_iv, dm2u),
                                        cross(m1_iv, dm2v)};
         Interval dt_cf = dot(cross(m1_m, m2_m), drop_e);
-        for (int k = 0; k < 4; ++k) dt_cf = add(dt_cf, multiply(dot(dmc[k], drop_e), dx[k]));
+        for (int k = 0; k < 4; ++k)
+          dt_cf = add(dt_cf, multiply(dot(dmc[k], drop_e), dx[k]));
         Interval dropped_tang;
         if (!interval_intersect(dt_direct, dt_cf, dropped_tang) ||
             !interval_contains_zero(dropped_tang)) {
@@ -1409,7 +1445,8 @@ int32_t deflate_ssi_singularity(const CadGeometry& geom, int32_t s1, int32_t s2,
               const double a_comp = c0 * evec0[0] + sgn * c1 * evec1[0];
               const double b_comp = c0 * evec0[1] + sgn * c1 * evec1[1];
               double w[3];
-              for (int c = 0; c < 3; ++c) w[c] = a_comp * ea[c] + b_comp * eb[c];
+              for (int c = 0; c < 3; ++c)
+                w[c] = a_comp * ea[c] + b_comp * eb[c];
               double uv1[2], uv2[2];
               if (!map_tangent_to_uv(j1, w, uv1) || !map_tangent_to_uv(j2, w, uv2)) continue;
               out.branch_tangents[branch][0] = uv1[0];

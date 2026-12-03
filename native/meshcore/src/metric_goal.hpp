@@ -66,8 +66,7 @@ void survivor_goals(std::int64_t count, const double* points, const double* metr
 // the sum over the basis vectors in order of their outer products (row-major
 // 3x3, exactly symmetric; zero for a hull of one point). Returns the number
 // of basis vectors, the dimension of the hull.
-int hull_frame(int corner_count, const double* corners, double* basis,
-               double* projector) noexcept;
+int hull_frame(int corner_count, const double* corners, double* basis, double* projector) noexcept;
 
 // origin + P (goal - origin) for `count` goals: each coordinate is the sum,
 // in column order, of three products added to the origin.
@@ -127,9 +126,9 @@ enum class ShapeCageBudget { kFull, kCoarseTensor };
 // predicates and metrics.
 bool propose_shape_cage(std::span<const ShapeCagePoint> points,
                         std::span<const std::array<std::size_t, 4>> cells,
-                        std::span<const ShapeCageEdge> edges, double radius,
-                        double minimum_length, double target_shape,
-                        std::span<double> displacement, bool improve_mean = false,
+                        std::span<const ShapeCageEdge> edges, double radius, double minimum_length,
+                        double target_shape, std::span<double> displacement,
+                        bool improve_mean = false,
                         std::span<const std::array<double, 9>> frozen_tensors = {},
                         ShapeCageBudget budget = ShapeCageBudget::kFull);
 

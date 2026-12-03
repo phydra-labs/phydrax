@@ -11,9 +11,8 @@
 extern "C" int32_t phx_mc_cad_curves_test(
     const phx_mc_cad_model* model, const phx_mc_cad_curve_controls* controls,
     int64_t offset_capacity, int64_t* offsets, int64_t parameter_capacity, double* parameters,
-    int64_t failure_capacity, phx_mc_cad_curve_failure* failures,
-    int64_t split_capacity, int64_t* sag_splits,
-    phx_mc_cad_curve_statistics* statistics) {
+    int64_t failure_capacity, phx_mc_cad_curve_failure* failures, int64_t split_capacity,
+    int64_t* sag_splits, phx_mc_cad_curve_statistics* statistics) {
   return phx::mc::guarded([&]() -> int32_t {
     if (model == nullptr || controls == nullptr || statistics == nullptr || offset_capacity < 0 ||
         parameter_capacity < 0 || failure_capacity < 0 || split_capacity < 0)
@@ -22,8 +21,8 @@ extern "C" int32_t phx_mc_cad_curves_test(
     const int32_t binding = geometry.bind(*model);
     if (binding != PHX_MC_OK) return binding;
     const phx::mc::cad::CurveControls native_controls{
-        controls->face_sizes, controls->face_tolerances, controls->curve_tolerances,
-        controls->tolerance_fraction, controls->grading, controls->minimum_size};
+        controls->face_sizes,         controls->face_tolerances, controls->curve_tolerances,
+        controls->tolerance_fraction, controls->grading,         controls->minimum_size};
     phx::mc::cad::CurveDiscretization result;
     const int32_t status = phx::mc::cad::discretize_curves(geometry, native_controls, result);
     if (status != PHX_MC_OK && status != PHX_MC_UNRESOLVED) return status;

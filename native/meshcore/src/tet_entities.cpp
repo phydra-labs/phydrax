@@ -44,8 +44,10 @@ void radix_sort(int64_t key_count, std::vector<Row<Width>>& rows) {
   std::vector<int64_t> cursor(static_cast<std::size_t>(key_count) + 1);
   for (std::size_t column = Width; column-- > 0;) {
     std::fill(cursor.begin(), cursor.end(), 0);
-    for (const Row<Width>& row : rows) ++cursor[static_cast<std::size_t>(row.vertex[column]) + 1];
-    for (int64_t vertex = 0; vertex < key_count; ++vertex) cursor[vertex + 1] += cursor[vertex];
+    for (const Row<Width>& row : rows)
+      ++cursor[static_cast<std::size_t>(row.vertex[column]) + 1];
+    for (int64_t vertex = 0; vertex < key_count; ++vertex)
+      cursor[vertex + 1] += cursor[vertex];
     for (const Row<Width>& row : rows) {
       scratch[static_cast<std::size_t>(cursor[static_cast<std::size_t>(row.vertex[column])]++)] =
           row;
@@ -61,8 +63,7 @@ extern "C" int32_t phx_mc_tet_mesh_entities(int64_t vertex_count, int64_t cell_c
                                             int64_t* edge_count, int32_t* faces,
                                             int64_t* face_count, int32_t* cell_edges,
                                             int32_t* cell_faces, int32_t* face_edges,
-                                            int32_t* vertex_edge_order,
-                                            int32_t* edge_face_order,
+                                            int32_t* vertex_edge_order, int32_t* edge_face_order,
                                             int32_t* face_cell_order) {
   return phx::mc::guarded([&]() -> int32_t {
     if (vertex_count < 0 || cell_count < 0 || edge_count == nullptr || face_count == nullptr ||
@@ -133,7 +134,8 @@ extern "C" int32_t phx_mc_tet_mesh_entities(int64_t vertex_count, int64_t cell_c
             std::swap(local[j - 1], local[j]);
           }
         }
-        const int opposite[3][2] = {{local[1], local[2]}, {local[0], local[2]}, {local[0], local[1]}};
+        const int opposite[3][2] = {
+            {local[1], local[2]}, {local[0], local[2]}, {local[0], local[1]}};
         for (int k = 0; k < 3; ++k) {
           const int first = std::min(opposite[k][0], opposite[k][1]);
           const int second = std::max(opposite[k][0], opposite[k][1]);
@@ -149,8 +151,10 @@ extern "C" int32_t phx_mc_tet_mesh_entities(int64_t vertex_count, int64_t cell_c
     const auto counting_order = [](int64_t key_count, int64_t count, const auto& key_of,
                                    int32_t* order) {
       std::vector<int64_t> cursor(static_cast<std::size_t>(key_count) + 1, 0);
-      for (int64_t item = 0; item < count; ++item) ++cursor[key_of(item) + 1];
-      for (int64_t key = 0; key < key_count; ++key) cursor[key + 1] += cursor[key];
+      for (int64_t item = 0; item < count; ++item)
+        ++cursor[key_of(item) + 1];
+      for (int64_t key = 0; key < key_count; ++key)
+        cursor[key + 1] += cursor[key];
       for (int64_t item = 0; item < count; ++item) {
         order[cursor[key_of(item)]++] = static_cast<int32_t>(item);
       }
@@ -160,8 +164,8 @@ extern "C" int32_t phx_mc_tet_mesh_entities(int64_t vertex_count, int64_t cell_c
         [&](int64_t item) -> int64_t { return edges[2 * (item / 2) + 1 - item % 2]; },
         vertex_edge_order);
     counting_order(
-        edge_total, 3 * face_total,
-        [&](int64_t item) -> int64_t { return face_edges[item]; }, edge_face_order);
+        edge_total, 3 * face_total, [&](int64_t item) -> int64_t { return face_edges[item]; },
+        edge_face_order);
     // The face opposite sorted vertex r of a cell omits local vertex
     // rank[r] (a stable sort of the cell's vertices); in combination order
     // that face is number 3 - rank[r].
@@ -261,7 +265,8 @@ extern "C" int32_t phx_mc_polyhedral_mesh_entities(
           }
           const int sign = value[(first + 1) % n] < value[(first + n - 1) % n] ? 1 : -1;
           Row<4>& item = loops[static_cast<std::size_t>(loop)];
-          for (int p = 0; p < n; ++p) item.vertex[p] = value[(first + sign * p + n) % n];
+          for (int p = 0; p < n; ++p)
+            item.vertex[p] = value[(first + sign * p + n) % n];
           if (n == 3) item.vertex[3] = value[3];
           item.slot = static_cast<int32_t>(loop);
           loop_size[static_cast<std::size_t>(loop)] = static_cast<int8_t>(n);
@@ -279,7 +284,8 @@ extern "C" int32_t phx_mc_polyhedral_mesh_entities(
     std::vector<int32_t> second(static_cast<std::size_t>(loop_total), -1);
     for (std::size_t start = 0; start < loops.size();) {
       std::size_t stop = start + 1;
-      while (stop < loops.size() && loops[stop].vertex == loops[start].vertex) ++stop;
+      while (stop < loops.size() && loops[stop].vertex == loops[start].vertex)
+        ++stop;
       const int32_t first = loops[start].slot;
       if (stop - start > 2) return PHX_MC_INVALID_INPUT;
       if (stop - start == 2) {
@@ -300,7 +306,8 @@ extern "C" int32_t phx_mc_polyhedral_mesh_entities(
       if (first == loop) {
         const Row<4>& item = canonical[static_cast<std::size_t>(loop)];
         const int n = loop_size[static_cast<std::size_t>(loop)];
-        for (int p = 0; p < n; ++p) face_vertex_values[entry_total++] = item.vertex[p];
+        for (int p = 0; p < n; ++p)
+          face_vertex_values[entry_total++] = item.vertex[p];
         face_owner_loops[face_total] = static_cast<int32_t>(loop);
         face_neighbor_loops[face_total] = second[static_cast<std::size_t>(loop)];
         loop_faces[loop] = static_cast<int32_t>(face_total++);
@@ -325,7 +332,8 @@ extern "C" int32_t phx_mc_polyhedral_mesh_entities(
     std::vector<std::size_t> run_starts;  // sorted positions
     for (std::size_t start = 0; start < sides.size();) {
       std::size_t stop = start + 1;
-      while (stop < sides.size() && sides[stop].vertex == sides[start].vertex) ++stop;
+      while (stop < sides.size() && sides[stop].vertex == sides[start].vertex)
+        ++stop;
       run_starts.push_back(start);
       for (std::size_t item = start; item < stop; ++item) {
         side_first[static_cast<std::size_t>(sides[item].slot)] = sides[start].slot;
@@ -359,7 +367,8 @@ extern "C" int32_t phx_mc_polyhedral_mesh_entities(
       for (int p = 0; p < n; ++p) {
         const int32_t value = face_vertex_values[begin + p] + 1;
         int q = p;
-        for (; q > 0 && item.vertex[q - 1] > value; --q) item.vertex[q] = item.vertex[q - 1];
+        for (; q > 0 && item.vertex[q - 1] > value; --q)
+          item.vertex[q] = item.vertex[q - 1];
         item.vertex[q] = value;
       }
       if (n == 3) item.vertex[3] = 0;
@@ -376,15 +385,14 @@ extern "C" int32_t phx_mc_polyhedral_mesh_entities(
   });
 }
 
-extern "C" int32_t phx_mc_incidence_order(int64_t lower_count, int64_t upper_count,
-                                          int64_t count, const int32_t* lower,
-                                          const int32_t* upper, const int8_t* signs,
-                                          int32_t* order) {
+extern "C" int32_t phx_mc_incidence_order(int64_t lower_count, int64_t upper_count, int64_t count,
+                                          const int32_t* lower, const int32_t* upper,
+                                          const int8_t* signs, int32_t* order) {
   return phx::mc::guarded([&]() -> int32_t {
     if (lower_count < 0 || upper_count < 0 || count < 0 ||
         count > std::numeric_limits<int32_t>::max() ||
-        (count > 0 && (lower == nullptr || upper == nullptr || signs == nullptr ||
-                       order == nullptr))) {
+        (count > 0 &&
+         (lower == nullptr || upper == nullptr || signs == nullptr || order == nullptr))) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     for (int64_t item = 0; item < count; ++item) {
@@ -398,7 +406,8 @@ extern "C" int32_t phx_mc_incidence_order(int64_t lower_count, int64_t upper_cou
     std::vector<int32_t> next(static_cast<std::size_t>(count));
     {
       int64_t negatives = 0;
-      for (int64_t item = 0; item < count; ++item) negatives += signs[item] < 0;
+      for (int64_t item = 0; item < count; ++item)
+        negatives += signs[item] < 0;
       int64_t cursor[2] = {0, negatives};
       for (int64_t item = 0; item < count; ++item) {
         current[static_cast<std::size_t>(cursor[signs[item] > 0]++)] = static_cast<int32_t>(item);
@@ -406,8 +415,10 @@ extern "C" int32_t phx_mc_incidence_order(int64_t lower_count, int64_t upper_cou
     }
     const auto pass = [&](const int32_t* key, int64_t key_count) {
       std::vector<int64_t> cursor(static_cast<std::size_t>(key_count) + 1, 0);
-      for (int64_t item = 0; item < count; ++item) ++cursor[static_cast<std::size_t>(key[item]) + 1];
-      for (int64_t value = 0; value < key_count; ++value) cursor[value + 1] += cursor[value];
+      for (int64_t item = 0; item < count; ++item)
+        ++cursor[static_cast<std::size_t>(key[item]) + 1];
+      for (int64_t value = 0; value < key_count; ++value)
+        cursor[value + 1] += cursor[value];
       for (const int32_t item : current) {
         next[static_cast<std::size_t>(cursor[static_cast<std::size_t>(key[item])]++)] = item;
       }
@@ -424,7 +435,8 @@ namespace {
 
 std::size_t next_power_of_two(std::size_t n) {
   std::size_t cap = 16;
-  while (cap < n) cap <<= 1;
+  while (cap < n)
+    cap <<= 1;
   return cap;
 }
 
@@ -447,10 +459,11 @@ std::uint64_t hash_loop(const int32_t* vertices, int64_t length) {
 
 }  // namespace
 
-extern "C" int32_t phx_mc_packed_cell_vertex_counts(
-    int64_t vertex_count, int64_t cell_count, const int64_t* cell_face_counts,
-    int64_t loop_count, const int64_t* loop_lengths, int64_t entry_count,
-    const int32_t* loop_values, int64_t* vertex_counts) {
+extern "C" int32_t phx_mc_packed_cell_vertex_counts(int64_t vertex_count, int64_t cell_count,
+                                                    const int64_t* cell_face_counts,
+                                                    int64_t loop_count, const int64_t* loop_lengths,
+                                                    int64_t entry_count, const int32_t* loop_values,
+                                                    int64_t* vertex_counts) {
   return phx::mc::guarded([&]() -> int32_t {
     if (vertex_count < 0 || cell_count < 0 || loop_count < 0 || entry_count < 0 ||
         vertex_count >= std::numeric_limits<int32_t>::max() ||
@@ -488,27 +501,26 @@ extern "C" int32_t phx_mc_packed_cell_vertex_counts(
 }
 
 extern "C" int32_t phx_mc_packed_polyhedral_mesh_entities(
-    int64_t vertex_count, int64_t cell_count, const int64_t* cell_face_counts,
-    int64_t loop_count, const int64_t* loop_lengths, int64_t entry_count,
-    const int32_t* loop_values, int32_t* loop_faces, int32_t* loop_signs,
-    int64_t* face_count, int32_t* face_owner_loops, int32_t* face_neighbor_loops,
-    int32_t* face_vertex_offsets, int32_t* face_vertex_values,
-    int32_t* cell_vertex_offsets, int32_t* cell_vertex_values,
-    int64_t* edge_count, int32_t* edges, int32_t* edge_first_sides,
-    int32_t* face_edge_values, int32_t* face_order, int32_t* edge_order) {
+    int64_t vertex_count, int64_t cell_count, const int64_t* cell_face_counts, int64_t loop_count,
+    const int64_t* loop_lengths, int64_t entry_count, const int32_t* loop_values,
+    int32_t* loop_faces, int32_t* loop_signs, int64_t* face_count, int32_t* face_owner_loops,
+    int32_t* face_neighbor_loops, int32_t* face_vertex_offsets, int32_t* face_vertex_values,
+    int32_t* cell_vertex_offsets, int32_t* cell_vertex_values, int64_t* edge_count, int32_t* edges,
+    int32_t* edge_first_sides, int32_t* face_edge_values, int32_t* face_order,
+    int32_t* edge_order) {
   return phx::mc::guarded([&]() -> int32_t {
     if (vertex_count <= 0 || cell_count <= 0 || loop_count <= 0 || entry_count <= 0 ||
         face_count == nullptr || edge_count == nullptr ||
         vertex_count >= std::numeric_limits<int32_t>::max() ||
         cell_count >= std::numeric_limits<int32_t>::max() ||
         loop_count >= std::numeric_limits<int32_t>::max() ||
-        entry_count >= std::numeric_limits<int32_t>::max() ||
-        cell_face_counts == nullptr || loop_lengths == nullptr || loop_values == nullptr ||
-        loop_faces == nullptr || loop_signs == nullptr || face_owner_loops == nullptr ||
-        face_neighbor_loops == nullptr || face_vertex_offsets == nullptr ||
-        face_vertex_values == nullptr || cell_vertex_offsets == nullptr ||
-        cell_vertex_values == nullptr || edges == nullptr || edge_first_sides == nullptr ||
-        face_edge_values == nullptr || face_order == nullptr || edge_order == nullptr) {
+        entry_count >= std::numeric_limits<int32_t>::max() || cell_face_counts == nullptr ||
+        loop_lengths == nullptr || loop_values == nullptr || loop_faces == nullptr ||
+        loop_signs == nullptr || face_owner_loops == nullptr || face_neighbor_loops == nullptr ||
+        face_vertex_offsets == nullptr || face_vertex_values == nullptr ||
+        cell_vertex_offsets == nullptr || cell_vertex_values == nullptr || edges == nullptr ||
+        edge_first_sides == nullptr || face_edge_values == nullptr || face_order == nullptr ||
+        edge_order == nullptr) {
       return PHX_MC_INVALID_ARGUMENT;
     }
 
@@ -592,9 +604,8 @@ extern "C" int32_t phx_mc_packed_polyhedral_mesh_entities(
             const int32_t candidate = face_table[slot];
             const int32_t f_begin = face_vertex_offsets[candidate];
             const int32_t f_end = face_vertex_offsets[candidate + 1];
-            if (f_end - f_begin == n &&
-                std::equal(canonical_buf.begin(), canonical_buf.end(),
-                           face_vertex_values + f_begin)) {
+            if (f_end - f_begin == n && std::equal(canonical_buf.begin(), canonical_buf.end(),
+                                                   face_vertex_values + f_begin)) {
               found = candidate;
               break;
             }
@@ -628,9 +639,10 @@ extern "C" int32_t phx_mc_packed_polyhedral_mesh_entities(
       for (std::size_t e = 0; e < cell_edges.size(); e += 2) {
         const std::uint64_t a = cell_edges[e];
         const std::uint64_t b = cell_edges[e + 1];
-        // Adjacent pair must share undirected key (bits >= 1) and carry opposite directions (0 vs 1),
-        // and no third occurrence may follow.
-        if ((a ^ b) != 1ULL || (e + 2 < cell_edges.size() && (cell_edges[e + 2] >> 1) == (a >> 1))) {
+        // Adjacent pair must share undirected key (bits >= 1) and carry opposite directions (0 vs
+        // 1), and no third occurrence may follow.
+        if ((a ^ b) != 1ULL ||
+            (e + 2 < cell_edges.size() && (cell_edges[e + 2] >> 1) == (a >> 1))) {
           return PHX_MC_INVALID_INPUT;
         }
       }
@@ -662,8 +674,9 @@ extern "C" int32_t phx_mc_packed_polyhedral_mesh_entities(
         const int32_t v = face_vertex_values[entry + 1 < end ? entry + 1 : begin];
         const int32_t lo = u < v ? u : v;
         const int32_t hi = u < v ? v : u;
-        const std::uint64_t key = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(lo)) << 32) |
-                                  static_cast<std::uint32_t>(hi);
+        const std::uint64_t key =
+            (static_cast<std::uint64_t>(static_cast<std::uint32_t>(lo)) << 32) |
+            static_cast<std::uint32_t>(hi);
         std::size_t slot = static_cast<std::size_t>(mix_u64(key)) & edge_mask;
         while (edge_ids[slot] >= 0 && edge_keys[slot] != key) {
           slot = (slot + 1) & edge_mask;
@@ -688,8 +701,8 @@ extern "C" int32_t phx_mc_packed_polyhedral_mesh_entities(
     {
       std::vector<Row<2>> erows(static_cast<std::size_t>(edge_total));
       for (int64_t e = 0; e < edge_total; ++e) {
-        erows[static_cast<std::size_t>(e)] = Row<2>{{edges[2 * e], edges[2 * e + 1]},
-                                                    static_cast<int32_t>(e)};
+        erows[static_cast<std::size_t>(e)] =
+            Row<2>{{edges[2 * e], edges[2 * e + 1]}, static_cast<int32_t>(e)};
       }
       radix_sort(vertex_count, erows);
       for (int64_t i = 0; i < edge_total; ++i) {
@@ -709,9 +722,11 @@ extern "C" int32_t phx_mc_packed_polyhedral_mesh_entities(
         std::copy(face_vertex_values + begin, face_vertex_values + end,
                   sorted_verts.data() + begin);
         std::sort(sorted_verts.data() + begin, sorted_verts.data() + end);
-        ++bucket_offsets[static_cast<std::size_t>(sorted_verts[static_cast<std::size_t>(begin)]) + 1];
+        ++bucket_offsets[static_cast<std::size_t>(sorted_verts[static_cast<std::size_t>(begin)]) +
+                         1];
       }
-      for (int64_t v = 0; v < vertex_count; ++v) bucket_offsets[v + 1] += bucket_offsets[v];
+      for (int64_t v = 0; v < vertex_count; ++v)
+        bucket_offsets[v + 1] += bucket_offsets[v];
       std::vector<int64_t> fill(bucket_offsets.begin(), bucket_offsets.end() - 1);
       for (int64_t f = 0; f < face_total; ++f) {
         const int32_t min_v = sorted_verts[static_cast<std::size_t>(face_vertex_offsets[f])];

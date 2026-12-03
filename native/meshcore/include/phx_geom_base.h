@@ -36,19 +36,19 @@ extern "C" {
 
 enum phx_mc_status {
   PHX_MC_OK = 0,
-  PHX_MC_INVALID_ARGUMENT = 1,       /* null pointer, negative or unaddressable count, bad extent */
-  PHX_MC_NONFINITE_INPUT = 2,        /* NaN or infinity in coordinates/weights */
-  PHX_MC_RANGE_ERROR = 3,            /* value outside the exact coordinate/weight domain */
-  PHX_MC_DEGENERATE_INPUT = 4,       /* zero-measure cell, collinear/coplanar point set */
-  PHX_MC_INVALID_INPUT = 5,          /* nonconvex polygon, bad index, zero normal */
-  PHX_MC_CAPACITY_EXCEEDED = 6,      /* caller-provided output buffer is too small */
-  PHX_MC_CONSTRAINT_INTERSECTION = 7,/* constraint segments cross in their interiors */
-  PHX_MC_UNRESOLVED = 8,             /* finite numerical resolution did not decide */
+  PHX_MC_INVALID_ARGUMENT = 1,  /* null pointer, negative or unaddressable count, bad extent */
+  PHX_MC_NONFINITE_INPUT = 2,   /* NaN or infinity in coordinates/weights */
+  PHX_MC_RANGE_ERROR = 3,       /* value outside the exact coordinate/weight domain */
+  PHX_MC_DEGENERATE_INPUT = 4,  /* zero-measure cell, collinear/coplanar point set */
+  PHX_MC_INVALID_INPUT = 5,     /* nonconvex polygon, bad index, zero normal */
+  PHX_MC_CAPACITY_EXCEEDED = 6, /* caller-provided output buffer is too small */
+  PHX_MC_CONSTRAINT_INTERSECTION = 7, /* constraint segments cross in their interiors */
+  PHX_MC_UNRESOLVED = 8,              /* finite numerical resolution did not decide */
   PHX_MC_INTERNAL_ERROR = 9,
-  PHX_MC_ALLOCATION_FAILURE = 10,    /* ordinary native allocation failed */
-  PHX_MC_INDEX_RANGE_ERROR = 11,     /* result cannot be represented by native indices */
-  PHX_MC_STALE_GENERATION = 12,     /* requested mesh generation no longer current */
-  PHX_MC_IO_FAILURE = 13            /* owned scratch storage operation failed */
+  PHX_MC_ALLOCATION_FAILURE = 10, /* ordinary native allocation failed */
+  PHX_MC_INDEX_RANGE_ERROR = 11,  /* result cannot be represented by native indices */
+  PHX_MC_STALE_GENERATION = 12,   /* requested mesh generation no longer current */
+  PHX_MC_IO_FAILURE = 13          /* owned scratch storage operation failed */
 };
 
 /* ------------------------------------------------------------------ identity */
@@ -69,20 +69,19 @@ PHX_MC_API void phx_mc_exact_domain(int32_t* min_exponent, int32_t* max_exponent
  * index-ordered Simulation of Simplicity: orient*_sos never returns 0;
  * incircle_sos/insphere_sos return 0 only when all points are collinear/coplanar.
  */
-PHX_MC_API int32_t phx_mc_orient2d(int64_t count, const double* a, const double* b,
-                                   const double* c, int8_t* signs);
-PHX_MC_API int32_t phx_mc_orient3d(int64_t count, const double* a, const double* b,
-                                   const double* c, const double* d, int8_t* signs);
+PHX_MC_API int32_t phx_mc_orient2d(int64_t count, const double* a, const double* b, const double* c,
+                                   int8_t* signs);
+PHX_MC_API int32_t phx_mc_orient3d(int64_t count, const double* a, const double* b, const double* c,
+                                   const double* d, int8_t* signs);
 /* Exact positive orientation of every indexed tetrahedron. A nonpositive
  * cell or coordinate outside the native exact domain sets positive to zero. */
-PHX_MC_API int32_t phx_mc_tetrahedra_positive_orientation(
-    int64_t point_count, const double* points, int64_t cell_count,
-    const int32_t* cells, int32_t parallelism, int8_t* positive);
-PHX_MC_API int32_t phx_mc_incircle(int64_t count, const double* a, const double* b,
-                                   const double* c, const double* d, int8_t* signs);
-PHX_MC_API int32_t phx_mc_insphere(int64_t count, const double* a, const double* b,
-                                   const double* c, const double* d, const double* e,
-                                   int8_t* signs);
+PHX_MC_API int32_t phx_mc_tetrahedra_positive_orientation(int64_t point_count, const double* points,
+                                                          int64_t cell_count, const int32_t* cells,
+                                                          int32_t parallelism, int8_t* positive);
+PHX_MC_API int32_t phx_mc_incircle(int64_t count, const double* a, const double* b, const double* c,
+                                   const double* d, int8_t* signs);
+PHX_MC_API int32_t phx_mc_insphere(int64_t count, const double* a, const double* b, const double* c,
+                                   const double* d, const double* e, int8_t* signs);
 PHX_MC_API int32_t phx_mc_orient2d_sos(int64_t count, const double* a, const double* b,
                                        const double* c, const int64_t* ids, int8_t* signs);
 PHX_MC_API int32_t phx_mc_orient3d_sos(int64_t count, const double* a, const double* b,
@@ -95,10 +94,12 @@ PHX_MC_API int32_t phx_mc_insphere_sos(int64_t count, const double* a, const dou
                                        const double* c, const double* d, const double* e,
                                        const int64_t* ids, int8_t* signs);
 
-PHX_MC_API int32_t phx_mc_interval_program_execute(
-    const int64_t* instructions, int64_t instruction_count, const int64_t* indices,
-    int64_t index_count, const double* parameters, int64_t parameter_count, double* lower,
-    double* upper, int64_t workspace_size);
+PHX_MC_API int32_t phx_mc_interval_program_execute(const int64_t* instructions,
+                                                   int64_t instruction_count,
+                                                   const int64_t* indices, int64_t index_count,
+                                                   const double* parameters,
+                                                   int64_t parameter_count, double* lower,
+                                                   double* upper, int64_t workspace_size);
 /* Execute one validated program over count independent, row-major workspaces.
  * The arithmetic matches the elementwise interval kernels, and the result does
  * not depend on parallelism. Workspaces must be disjoint and contain count *
@@ -110,10 +111,12 @@ PHX_MC_API int32_t phx_mc_interval_program_execute(
  * Opcode 28 is the tangent: one operand, like the sine and cosine rows, with
  * the enclosure of phx_mc_interval_elementary's tangent, which is the whole
  * line for an interval that reaches a pole. */
-PHX_MC_API int32_t phx_mc_interval_program_batch(
-    const int64_t* instructions, int64_t instruction_count, const int64_t* indices,
-    int64_t index_count, const double* parameters, int64_t parameter_count, double* lower,
-    double* upper, int64_t workspace_size, int64_t count, int32_t parallelism);
+PHX_MC_API int32_t phx_mc_interval_program_batch(const int64_t* instructions,
+                                                 int64_t instruction_count, const int64_t* indices,
+                                                 int64_t index_count, const double* parameters,
+                                                 int64_t parameter_count, double* lower,
+                                                 double* upper, int64_t workspace_size,
+                                                 int64_t count, int32_t parallelism);
 /* Bit n advertises interval-program opcode n; bit 0 is reserved. */
 PHX_MC_API int32_t phx_mc_interval_program_capabilities(uint64_t* opcodes);
 /* Point evaluation of a validated interval program at `count` points:
@@ -124,20 +127,23 @@ PHX_MC_API int32_t phx_mc_interval_program_capabilities(uint64_t* opcodes);
  * output_count): the values of workspace entries `outputs`. Min/max
  * winner-flag rows (21, 22) write zeros and decision rows (23) pass their
  * comparison through. Points are processed in cache-sized blocks. */
-PHX_MC_API int32_t phx_mc_program_evaluate(
-    const int64_t* instructions, int64_t instruction_count, const int64_t* indices,
-    int64_t index_count, const double* parameters, int64_t parameter_count, const double* seeds,
-    int64_t workspace_size, int64_t input_dimension, const double* points, int64_t count,
-    const int64_t* outputs, int64_t output_count, double* result);
+PHX_MC_API int32_t phx_mc_program_evaluate(const int64_t* instructions, int64_t instruction_count,
+                                           const int64_t* indices, int64_t index_count,
+                                           const double* parameters, int64_t parameter_count,
+                                           const double* seeds, int64_t workspace_size,
+                                           int64_t input_dimension, const double* points,
+                                           int64_t count, const int64_t* outputs,
+                                           int64_t output_count, double* result);
 /* Second-order forward jets of the same program in its input_dimension (1 to
  * 3) inputs, as phx_mc_program_evaluate. result is (count, output_count,
  * components) with components = 1 + n + n (n + 1) / 2: the value, the
  * gradient, and the upper triangle of the Hessian row by row. */
-PHX_MC_API int32_t phx_mc_program_jet(
-    const int64_t* instructions, int64_t instruction_count, const int64_t* indices,
-    int64_t index_count, const double* parameters, int64_t parameter_count, const double* seeds,
-    int64_t workspace_size, int64_t input_dimension, const double* points, int64_t count,
-    const int64_t* outputs, int64_t output_count, double* result);
+PHX_MC_API int32_t phx_mc_program_jet(const int64_t* instructions, int64_t instruction_count,
+                                      const int64_t* indices, int64_t index_count,
+                                      const double* parameters, int64_t parameter_count,
+                                      const double* seeds, int64_t workspace_size,
+                                      int64_t input_dimension, const double* points, int64_t count,
+                                      const int64_t* outputs, int64_t output_count, double* result);
 /* Deterministic binary64 kernels: the same bits for the same input on every
  * platform, from correctly rounded + - * / and sqrt in a fixed order, without
  * libm or LAPACK. They steer floating-point proposals; their error bounds
@@ -149,10 +155,8 @@ PHX_MC_API int32_t phx_mc_program_jet(
  * the first failure: 1 not round-to-nearest-even in binary64, 2 a product
  * fused with a sum, 3 subnormals flushed, 4 a kernel result differs. */
 PHX_MC_API int32_t phx_mc_deterministic_float_self_test(int32_t* failed_check);
-PHX_MC_API int32_t phx_mc_deterministic_exp(int64_t count, const double* values,
-                                            double* results);
-PHX_MC_API int32_t phx_mc_deterministic_log(int64_t count, const double* values,
-                                            double* results);
+PHX_MC_API int32_t phx_mc_deterministic_exp(int64_t count, const double* values, double* results);
+PHX_MC_API int32_t phx_mc_deterministic_log(int64_t count, const double* values, double* results);
 PHX_MC_API int32_t phx_mc_deterministic_pow_two_thirds(int64_t count, const double* values,
                                                        double* results);
 /* Cyclic Jacobi eigen decomposition of `count` symmetric 3x3 matrices, each
@@ -198,10 +202,9 @@ PHX_MC_API int32_t phx_mc_deterministic_symmetric_eigen3(int64_t count, const do
 PHX_MC_API int32_t phx_mc_angle_sine(int64_t count, const double* values, double* results);
 PHX_MC_API int32_t phx_mc_angle_cosine(int64_t count, const double* values, double* results);
 PHX_MC_API int32_t phx_mc_angle_arcsine(int64_t count, const double* values, double* results);
-PHX_MC_API int32_t phx_mc_angle_arccosine(int64_t count, const double* values,
-                                          double* results);
-PHX_MC_API int32_t phx_mc_angle_between(int64_t count, const double* across,
-                                        const double* along, double* results);
+PHX_MC_API int32_t phx_mc_angle_arccosine(int64_t count, const double* values, double* results);
+PHX_MC_API int32_t phx_mc_angle_between(int64_t count, const double* across, const double* along,
+                                        double* results);
 PHX_MC_API int32_t phx_mc_angle_arctangent2(int64_t count, const double* ordinates,
                                             const double* abscissas, double* results);
 
@@ -226,11 +229,10 @@ PHX_MC_API int32_t phx_mc_interval_program_branches(
  * Chunks all complete; the call returns the first non-OK callback status in
  * chunk order. A zero count invokes no callbacks but still validates the
  * request. */
-typedef int32_t (*phx_mc_parallel_chunk_callback)(
-    void* context, int64_t begin, int64_t end, int64_t chunk_index);
-PHX_MC_API int32_t phx_mc_parallel_for(
-    int64_t count, int64_t chunk_size, int32_t parallelism,
-    phx_mc_parallel_chunk_callback callback, void* context);
+typedef int32_t (*phx_mc_parallel_chunk_callback)(void* context, int64_t begin, int64_t end,
+                                                  int64_t chunk_index);
+PHX_MC_API int32_t phx_mc_parallel_for(int64_t count, int64_t chunk_size, int32_t parallelism,
+                                       phx_mc_parallel_chunk_callback callback, void* context);
 
 /* ------------------------------------------------------------- exact kernels
  * Batched exact and filtered kernels of Bernstein and box-pair proofs. Every
@@ -262,27 +264,29 @@ enum phx_mc_bernstein_domain {
  * right split (first > 0). Each step encloses (1 - t) x_i + t x_{i+1} for t at
  * the parameter endpoints, rounded to nearest, widened by
  * 4 eps ((1 - t)|x_i| + t|x_{i+1}|) + 2^-1074 and stepped outward once. */
-PHX_MC_API int32_t phx_mc_interval_bernstein_restrict(
-    int64_t count, int32_t degree, int64_t width, const double* lower, const double* upper,
-    const double* parameters, const int32_t* sides, double* out_lower, double* out_upper,
-    int32_t parallelism);
+PHX_MC_API int32_t phx_mc_interval_bernstein_restrict(int64_t count, int32_t degree, int64_t width,
+                                                      const double* lower, const double* upper,
+                                                      const double* parameters,
+                                                      const int32_t* sides, double* out_lower,
+                                                      double* out_upper, int32_t parallelism);
 /* Elementwise set-based interval product of count aligned interval pairs: a
  * zero endpoint times an unbounded one contributes 0, a NaN endpoint product
  * gives (-inf, inf). Each endpoint product is enclosed independently before
  * extrema reduction: it rounds outward one step unless proved error free
  * (Dekker TwoProduct within its exact window, or an exact zero factor).
  * Sign-fixed results keep their sign unless the NaN fallback applies. */
-PHX_MC_API int32_t phx_mc_interval_multiply(
-    int64_t count, const double* first_lower, const double* first_upper,
-    const double* second_lower, const double* second_upper, double* lower, double* upper);
+PHX_MC_API int32_t phx_mc_interval_multiply(int64_t count, const double* first_lower,
+                                            const double* first_upper, const double* second_lower,
+                                            const double* second_upper, double* lower,
+                                            double* upper);
 /* Elementwise interval sum (subtract = 0) or difference (subtract = 1) of count
  * aligned interval pairs: an endpoint rounds outward one step only when its
  * binary64 sum is not error free (TwoSum). Either NaN sum endpoint forces the
  * whole line, overriding exactness and sign retention of the other endpoint. */
-PHX_MC_API int32_t phx_mc_interval_sum(
-    int64_t count, const double* first_lower, const double* first_upper,
-    const double* second_lower, const double* second_upper, int32_t subtract, double* lower,
-    double* upper);
+PHX_MC_API int32_t phx_mc_interval_sum(int64_t count, const double* first_lower,
+                                       const double* first_upper, const double* second_lower,
+                                       const double* second_upper, int32_t subtract, double* lower,
+                                       double* upper);
 /* Batched simplex Bernstein restriction. Controls are shared across all items
  * and ordered by descending compositions of degree into dimension + 1 parts.
  * Corners have shape (count, dimension + 1, dimension); each lower/upper pair
@@ -305,10 +309,9 @@ PHX_MC_API int32_t phx_mc_interval_simplex_restrict(
  * bank; overlapping banks are rejected with PHX_MC_INVALID_ARGUMENT. */
 PHX_MC_API int32_t phx_mc_interval_basis_bounds(
     int64_t count, int64_t basis_count, int64_t controls, int64_t components,
-    const double* basis_lower, const double* basis_upper,
-    const double* coefficient_lower, const double* coefficient_upper,
-    double* result_lower, double* result_upper, double* inner_lower, double* inner_upper,
-    int32_t workers);
+    const double* basis_lower, const double* basis_upper, const double* coefficient_lower,
+    const double* coefficient_upper, double* result_lower, double* result_upper,
+    double* inner_lower, double* inner_upper, int32_t workers);
 #define PHX_MC_ELEMENTARY_EXP 0
 #define PHX_MC_ELEMENTARY_LOG 1
 #define PHX_MC_ELEMENTARY_SIN 2
@@ -358,9 +361,9 @@ PHX_MC_API int32_t phx_mc_interval_basis_bounds(
  *     minimum/maximum.
  * Point enclosures of finite non-exact results are one or two binary64 steps
  * wide; the error proofs are documented in src/elementary.cpp. */
-PHX_MC_API int32_t phx_mc_interval_elementary(
-    int32_t function, int64_t count, const double* lower, const double* upper,
-    double* out_lower, double* out_upper, int32_t parallelism);
+PHX_MC_API int32_t phx_mc_interval_elementary(int32_t function, int64_t count, const double* lower,
+                                              const double* upper, double* out_lower,
+                                              double* out_upper, int32_t parallelism);
 /* Exact Bernstein controls of polynomials sum_t N_t x^{e_t} / Q on a domain.
  * Item i owns terms [term_offsets[i], term_offsets[i + 1]) with exponents
  * (terms, dimension) and numerators (terms) words, degrees (count, degree_width)
@@ -368,11 +371,13 @@ PHX_MC_API int32_t phx_mc_interval_elementary(
  * [control_offsets[i], control_offsets[i + 1]) of the domain's control count.
  * Control c equals controls[c] / (Q * denominators[i]); extremes[i] holds the
  * first local index of a least and of a greatest control. */
-PHX_MC_API int32_t phx_mc_bernstein_controls(
-    int64_t count, int32_t domain, int32_t dimension, const int32_t* degrees,
-    const int64_t* term_offsets, const int32_t* exponents, const uint8_t* numerators,
-    const int64_t* control_offsets, uint8_t* controls, int64_t* denominators,
-    int64_t* extremes, int32_t* item_status, int32_t word_limbs, int32_t parallelism);
+PHX_MC_API int32_t phx_mc_bernstein_controls(int64_t count, int32_t domain, int32_t dimension,
+                                             const int32_t* degrees, const int64_t* term_offsets,
+                                             const int32_t* exponents, const uint8_t* numerators,
+                                             const int64_t* control_offsets, uint8_t* controls,
+                                             int64_t* denominators, int64_t* extremes,
+                                             int32_t* item_status, int32_t word_limbs,
+                                             int32_t parallelism);
 /* Ordinary Jacobian determinant integrated via its Bernstein control mean.
  * Matrix entries use the offsets/exponents/coefficients layout above. Each
  * successful item returns the signed control sum, its positive common control
@@ -382,9 +387,8 @@ PHX_MC_API int32_t phx_mc_bernstein_controls(
  * Overflow or excessive control counts return per-item RANGE_ERROR. */
 PHX_MC_API int32_t phx_mc_polynomial_jacobian_integrals(
     int64_t count, int32_t dimension, int32_t domain, const int64_t* offsets,
-    const int32_t* exponents, const uint8_t* coefficients, uint8_t* sums,
-    int64_t* denominators, int64_t* counts, int32_t* item_status,
-    int32_t word_limbs, int32_t parallelism);
+    const int32_t* exponents, const uint8_t* coefficients, uint8_t* sums, int64_t* denominators,
+    int64_t* counts, int32_t* item_status, int32_t word_limbs, int32_t parallelism);
 /* Shared nodal basis and routed exact coordinates. Sparse coordinates use
  * numerator/denominator words; a zero denominator refuses the owning item.
  * Successful sums are divided by (basis scale * returned coordinate scale)^d,
@@ -393,11 +397,11 @@ PHX_MC_API int32_t phx_mc_polynomial_jacobian_integrals(
 PHX_MC_API int32_t phx_mc_basis_jacobian_integrals(
     int64_t count, int32_t dimension, int32_t domain, int64_t nodes, int64_t bank_rows,
     const int64_t* routes, const int64_t* significands, const int16_t* exponents,
-    const int64_t* sparse_index, const int64_t* sparse_rows,
-    const uint8_t* sparse_numerators, const uint8_t* sparse_denominators,
-    const int64_t* basis_offsets, const int32_t* basis_exponents, const uint8_t* basis,
-    uint8_t* sums, uint8_t* scales, int64_t* denominators, int64_t* counts,
-    int32_t* item_status, int32_t word_limbs, int32_t parallelism);
+    const int64_t* sparse_index, const int64_t* sparse_rows, const uint8_t* sparse_numerators,
+    const uint8_t* sparse_denominators, const int64_t* basis_offsets,
+    const int32_t* basis_exponents, const uint8_t* basis, uint8_t* sums, uint8_t* scales,
+    int64_t* denominators, int64_t* counts, int32_t* item_status, int32_t word_limbs,
+    int32_t parallelism);
 /* Leading principal minors of J + J^T. Each matrix entry owns a term range
  * in offsets, with integer coefficients and dimension-wide nonnegative
  * exponents. Output slots are item-major then minor order; each has capacity
@@ -406,11 +410,10 @@ PHX_MC_API int32_t phx_mc_basis_jacobian_integrals(
  * that item. Caller supplies the common positive input coefficient scale Q;
  * minor m represents its integer output divided by (2 Q)^(m+1). */
 PHX_MC_API int32_t phx_mc_symmetric_polynomial_minors(
-    int64_t count, int32_t dimension, const int64_t* offsets,
-    const int32_t* exponents, const uint8_t* coefficients,
-    const int64_t* output_offsets, int32_t* out_exponents,
-    uint8_t* out_coefficients, int64_t* counts, int32_t* item_status,
-    int32_t word_limbs, int32_t parallelism);
+    int64_t count, int32_t dimension, const int64_t* offsets, const int32_t* exponents,
+    const uint8_t* coefficients, const int64_t* output_offsets, int32_t* out_exponents,
+    uint8_t* out_coefficients, int64_t* counts, int32_t* item_status, int32_t word_limbs,
+    int32_t parallelism);
 /* Fused leading-minor Bernstein sign proofs. scales contains one positive
  * integer word Q per Jacobian. verdicts[i * dimension + m] is 1 when every
  * control of leading minor m is strictly positive, 0 otherwise. On either
@@ -427,9 +430,8 @@ PHX_MC_API int32_t phx_mc_symmetric_polynomial_minors(
  * zero has length zero and a nonnegative sign. */
 PHX_MC_API int32_t phx_mc_symmetric_polynomial_verdicts(
     int64_t count, int32_t dimension, int32_t domain, const int64_t* offsets,
-    const int32_t* exponents, const uint8_t* coefficients, const uint8_t* scales,
-    uint8_t* digests, int32_t* verdicts, int32_t* item_status,
-    int32_t word_limbs, int32_t parallelism);
+    const int32_t* exponents, const uint8_t* coefficients, const uint8_t* scales, uint8_t* digests,
+    int32_t* verdicts, int32_t* item_status, int32_t word_limbs, int32_t parallelism);
 /* Restricted controls of simplex Bernstein nets: item i has degree degrees[i],
  * `parts` = simplex dimension + 1, controls [control_offsets[i], ...) in
  * composition order and corners (count, parts, parts) words, row j holding the
@@ -444,11 +446,12 @@ PHX_MC_API int32_t phx_mc_simplex_bernstein_blossoms(
  * (first, second): indices is (control_count, slot_count); nets, left and right
  * are (count, control_count, components) words. The left half keeps slot
  * `first`; outputs are numerators over 2^(*exponent) times the input scale. */
-PHX_MC_API int32_t phx_mc_bernstein_bisect(
-    int64_t count, int64_t control_count, int32_t slot_count, int32_t components,
-    const int32_t* indices, int32_t first, int32_t second, const uint8_t* nets,
-    uint8_t* left, uint8_t* right, int32_t* exponent, int32_t* item_status,
-    int32_t word_limbs, int32_t parallelism);
+PHX_MC_API int32_t phx_mc_bernstein_bisect(int64_t count, int64_t control_count, int32_t slot_count,
+                                           int32_t components, const int32_t* indices,
+                                           int32_t first, int32_t second, const uint8_t* nets,
+                                           uint8_t* left, uint8_t* right, int32_t* exponent,
+                                           int32_t* item_status, int32_t word_limbs,
+                                           int32_t parallelism);
 #define PHX_MC_SEPARATION_UNDECIDED 0
 #define PHX_MC_SEPARATION_SEPARATED 1
 #define PHX_MC_SEPARATION_NOT_SEPARATED 2
@@ -459,10 +462,9 @@ PHX_MC_API int32_t phx_mc_bernstein_bisect(
  * max n.b >= min n.a for every point in the boxes, UNDECIDED leaves the exact
  * decision to the caller. */
 PHX_MC_API int32_t phx_mc_separation_screen(
-    int64_t count, int32_t dimension, const int64_t* first_offsets,
-    const double* first_lower, const double* first_upper, const int64_t* second_offsets,
-    const double* second_lower, const double* second_upper, const double* normals,
-    int8_t* decisions, int32_t parallelism);
+    int64_t count, int32_t dimension, const int64_t* first_offsets, const double* first_lower,
+    const double* first_upper, const int64_t* second_offsets, const double* second_lower,
+    const double* second_upper, const double* normals, int8_t* decisions, int32_t parallelism);
 
 /* ------------------------------------------------------- BVH tree view */
 /* One packed bounding-volume hierarchy built by the caller (PackedBVH): node
@@ -506,11 +508,11 @@ enum phx_mc_bvh_build_kind {
   PHX_MC_BVH_BUILD_MORTON = 2
 };
 PHX_MC_API int32_t phx_mc_bvh_build(int32_t kind, int64_t item_count, int32_t dimension,
-                                    const double* lower, const double* upper,
-                                    const uint64_t* codes, int64_t leaf_size, int32_t sah_bins,
-                                    int64_t* order, int64_t* start, int64_t* stop,
-                                    int64_t* left, int64_t* right, int64_t* level_offsets,
-                                    int64_t* node_count, int64_t* level_count);
+                                    const double* lower, const double* upper, const uint64_t* codes,
+                                    int64_t leaf_size, int32_t sah_bins, int64_t* order,
+                                    int64_t* start, int64_t* stop, int64_t* left, int64_t* right,
+                                    int64_t* level_offsets, int64_t* node_count,
+                                    int64_t* level_count);
 
 /* Simultaneous traversal of two views yielding overlapping item pairs in
  * bounded blocks. The caller keeps every array alive and unchanged until
@@ -526,8 +528,7 @@ typedef struct phx_mc_bvh_pair_stream phx_mc_bvh_pair_stream;
 PHX_MC_API int32_t phx_mc_bvh_pair_stream_create(
     const phx_mc_bvh_tree_view* first, const phx_mc_bvh_tree_view* second, int32_t dimension,
     int32_t include_touching, double absolute_tolerance, double relative_tolerance,
-    int64_t item_block, int64_t node_block, int32_t parallelism,
-    phx_mc_bvh_pair_stream** stream);
+    int64_t item_block, int64_t node_block, int32_t parallelism, phx_mc_bvh_pair_stream** stream);
 /* Copies whole blocks while they fit: pair_capacity must hold at least
  * max(1, item_block / (leaf_width_a * leaf_width_b)) * leaf_width_a * leaf_width_b
  * pairs. block_ends receives the exclusive end of each copied block.
@@ -536,9 +537,10 @@ PHX_MC_API int32_t phx_mc_bvh_pair_stream_create(
  * allocation failure) is terminal: subsequent valid calls return that failure,
  * never successful incomplete traversal. Outputs of a failed call are
  * unspecified; the handle remains safe to free. */
-PHX_MC_API int32_t phx_mc_bvh_pair_stream_next(
-    phx_mc_bvh_pair_stream* stream, int64_t pair_capacity, int64_t block_capacity,
-    int64_t* first_items, int64_t* second_items, int64_t* block_ends, int64_t* blocks);
+PHX_MC_API int32_t phx_mc_bvh_pair_stream_next(phx_mc_bvh_pair_stream* stream,
+                                               int64_t pair_capacity, int64_t block_capacity,
+                                               int64_t* first_items, int64_t* second_items,
+                                               int64_t* block_ends, int64_t* blocks);
 PHX_MC_API void phx_mc_bvh_pair_stream_free(phx_mc_bvh_pair_stream* stream);
 
 /* ---------------------------------------------------- BVH point queries */
@@ -573,9 +575,8 @@ PHX_MC_API void phx_mc_bvh_pair_stream_free(phx_mc_bvh_pair_stream* stream);
  * faces_out/distance_squared/features are (count, k); closest (count, k, 3). */
 PHX_MC_API int32_t phx_mc_bvh_query_nearest_triangles(
     const phx_mc_bvh_tree_view* tree, int64_t vertex_count, const double* vertices,
-    const int32_t* faces, int64_t count, const double* points, int32_t k,
-    int32_t* faces_out, double* distance_squared, double* closest, int8_t* features,
-    int32_t parallelism);
+    const int32_t* faces, int64_t count, const double* points, int32_t k, int32_t* faces_out,
+    double* distance_squared, double* closest, int8_t* features, int32_t parallelism);
 /* Signed distance by angle-weighted pseudonormals: the nearest face (k = 1 as
  * above), and the sign of dot(point - closest, feature_normals[face, feature])
  * with feature_normals (items, 7, 3) indexed by closest feature; a zero dot is
@@ -583,9 +584,8 @@ PHX_MC_API int32_t phx_mc_bvh_query_nearest_triangles(
  * a point without a finite nearest face gets NaN, -1 and NaN. */
 PHX_MC_API int32_t phx_mc_bvh_query_signed_distance(
     const phx_mc_bvh_tree_view* tree, int64_t vertex_count, const double* vertices,
-    const int32_t* faces, const double* feature_normals, int64_t count,
-    const double* points, double* distance, int32_t* faces_out, double* closest,
-    int32_t parallelism);
+    const int32_t* faces, const double* feature_normals, int64_t count, const double* points,
+    double* distance, int32_t* faces_out, double* closest, int32_t parallelism);
 /* Generalized winding numbers by a hierarchical cut from the root (children
  * visited left first). EXACT (route 0): a node whose closed box excludes the
  * point contributes the solid angle of its closing fan, the boundary edges
@@ -606,8 +606,7 @@ PHX_MC_API int32_t phx_mc_bvh_query_winding(
     const phx_mc_bvh_tree_view* tree, int64_t vertex_count, const double* vertices,
     const int32_t* faces, int32_t route, const int64_t* boundary_offsets,
     int64_t boundary_edge_count, const int32_t* boundary_edges, const double* dipoles,
-    double opening_angle, int64_t count, const double* points, double* values,
-    int32_t parallelism);
+    double opening_angle, int64_t count, const double* points, double* values, int32_t parallelism);
 /* Point location in positively oriented affine tetrahedra. Candidates are the
  * cells (with a nonzero cell_mask entry; cell_mask may be null) whose item box
  * padded by tolerance contains the point, reached through node boxes padded
@@ -632,15 +631,16 @@ enum phx_mc_locate_status {
  * its other arrays are only needed during preparation. On failure no handle
  * is published. Independent queries can share a prepared handle. */
 typedef struct phx_mc_affine_tet_locator phx_mc_affine_tet_locator;
-PHX_MC_API int32_t phx_mc_affine_tet_locator_prepare(
-    const phx_mc_bvh_tree_view* tree, int64_t vertex_count, const double* vertices,
-    const int32_t* cells, double tolerance, phx_mc_affine_tet_locator** locator);
+PHX_MC_API int32_t phx_mc_affine_tet_locator_prepare(const phx_mc_bvh_tree_view* tree,
+                                                     int64_t vertex_count, const double* vertices,
+                                                     const int32_t* cells, double tolerance,
+                                                     phx_mc_affine_tet_locator** locator);
 PHX_MC_API void phx_mc_affine_tet_locator_free(phx_mc_affine_tet_locator* locator);
 PHX_MC_API int32_t phx_mc_affine_tet_locator_query(
     const phx_mc_affine_tet_locator* locator, const uint8_t* cell_mask, int64_t count,
-    const double* points, int32_t capacity, int32_t* cells_out, double* reference,
-    double* residual, double* condition, int32_t* status, int32_t* containing,
-    int32_t* candidates, double* candidate_reference, int32_t parallelism);
+    const double* points, int32_t capacity, int32_t* cells_out, double* reference, double* residual,
+    double* condition, int32_t* status, int32_t* containing, int32_t* candidates,
+    double* candidate_reference, int32_t parallelism);
 
 /* Oriented triangle ray intersection over one three-dimensional BVH view.
  * Status codes match phydrax.geometry.TriangleRayIntersectionStatus.
@@ -665,19 +665,18 @@ enum phx_mc_ray_status {
 PHX_MC_API int32_t phx_mc_bvh_query_rays(
     const phx_mc_bvh_tree_view* tree, int64_t vertex_count, const double* vertices,
     const int32_t* faces, const int32_t* entity_ids, int64_t count, const double* origins,
-    const double* directions, const double* max_distances, int32_t any_hit,
-    int32_t stack_capacity, int32_t max_traversal_steps, double determinant_tolerance,
-    double barycentric_tolerance, double forward_tolerance, double tie_tolerance,
-    int32_t* triangles_out, int32_t* entity_ids_out, double* distances_out,
-    double* points_out, double* barycentric_out, double* normals_out,
+    const double* directions, const double* max_distances, int32_t any_hit, int32_t stack_capacity,
+    int32_t max_traversal_steps, double determinant_tolerance, double barycentric_tolerance,
+    double forward_tolerance, double tie_tolerance, int32_t* triangles_out, int32_t* entity_ids_out,
+    double* distances_out, double* points_out, double* barycentric_out, double* normals_out,
     uint8_t* front_facing_out, int32_t* tie_count_out, double* uniqueness_margin_out,
     int32_t* traversal_steps_out, int32_t* triangle_tests_out, int32_t* status_out,
     int32_t parallelism);
 
 /* Batched binary64 partial-pivoting small-matrix inverse (1 <= dim <= 6).
  * Singular matrices write zeros (matching Krawczyk preconditioner contract). */
-PHX_MC_API int32_t phx_mc_invert_small_matrices(int64_t count, int32_t dim,
-                                                const double* matrices, double* inverses);
+PHX_MC_API int32_t phx_mc_invert_small_matrices(int64_t count, int32_t dim, const double* matrices,
+                                                double* inverses);
 
 #ifdef __cplusplus
 }

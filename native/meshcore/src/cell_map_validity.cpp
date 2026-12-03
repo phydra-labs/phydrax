@@ -54,25 +54,28 @@ struct Undecided {};  // a value left the fixed-width or binary64 range
 
 struct Big {
   bool negative = false;
-  int size = 0;  // used limbs; size == 0 is zero
+  int size = 0;                            // used limbs; size == 0 is zero
   std::array<std::uint64_t, kLimbs> limb;  // limbs at and above `size` are unspecified
 
   Big() noexcept = default;
   // Copies move only the used limbs (a few, so no library call).
   Big(const Big& other) noexcept : negative(other.negative), size(other.size) {
-    for (int index = 0; index < size; ++index) limb[index] = other.limb[index];
+    for (int index = 0; index < size; ++index)
+      limb[index] = other.limb[index];
   }
   Big& operator=(const Big& other) noexcept {
     negative = other.negative;
     size = other.size;
-    for (int index = 0; index < size; ++index) limb[index] = other.limb[index];
+    for (int index = 0; index < size; ++index)
+      limb[index] = other.limb[index];
     return *this;
   }
 
   bool zero() const noexcept { return size == 0; }
   int sign() const noexcept { return size == 0 ? 0 : (negative ? -1 : 1); }
   void trim() noexcept {
-    while (size > 0 && limb[size - 1] == 0) --size;
+    while (size > 0 && limb[size - 1] == 0)
+      --size;
     if (size == 0) negative = false;
   }
 };
@@ -160,13 +163,14 @@ Big operator*(const Big& a, const Big& b) {
   if (a.zero() || b.zero()) return out;
   if (a.size + b.size > kLimbs) throw Undecided{};
   const int width = a.size + b.size;
-  for (int index = 0; index < width; ++index) out.limb[index] = 0;
+  for (int index = 0; index < width; ++index)
+    out.limb[index] = 0;
   for (int row = 0; row < a.size; ++row) {
     std::uint64_t carry = 0;
     for (int column = 0; column < b.size; ++column) {
       const int at = row + column;
-      out.limb[at] = phx::mc::multiply_accumulate(
-          a.limb[row], b.limb[column], out.limb[at], carry, carry);
+      out.limb[at] =
+          phx::mc::multiply_accumulate(a.limb[row], b.limb[column], out.limb[at], carry, carry);
     }
     out.limb[row + b.size] = carry;
   }
@@ -182,11 +186,11 @@ Big shift_left(const std::uint64_t* limb, int size, bool negative, std::int64_t 
   out.negative = negative;
   if (bits == 0) {
     out.size = size;
-    for (int index = 0; index < size; ++index) out.limb[index] = limb[index];
+    for (int index = 0; index < size; ++index)
+      out.limb[index] = limb[index];
     return out;
   }
-  const std::int64_t length =
-      (size - 1) * 64 + (64 - std::countl_zero(limb[size - 1])) + bits;
+  const std::int64_t length = (size - 1) * 64 + (64 - std::countl_zero(limb[size - 1])) + bits;
   if (length > 64 * kLimbs) throw Undecided{};
   const std::int64_t words = bits / 64;
   const int rest = static_cast<int>(bits % 64);
@@ -244,9 +248,8 @@ Big shift_right_magnitude(const Big& a, std::int64_t bits) {
   out.size = static_cast<int>(a.size - words);
   for (int index = 0; index < out.size; ++index) {
     const std::uint64_t low = a.limb[index + words] >> rest;
-    const std::uint64_t high = (rest != 0 && index + words + 1 < a.size)
-                                   ? a.limb[index + words + 1] << (64 - rest)
-                                   : 0;
+    const std::uint64_t high =
+        (rest != 0 && index + words + 1 < a.size) ? a.limb[index + words + 1] << (64 - rest) : 0;
     out.limb[index] = low | high;
   }
   out.negative = a.negative;
@@ -290,7 +293,8 @@ void append_decimal(const Big& a, char*& out) {
     for (int index = size - 1; index >= 0; --index) {
       work[index] = phx::mc::divide_wide(work[index], kBase, remainder);
     }
-    while (size > 0 && work[size - 1] == 0) --size;
+    while (size > 0 && work[size - 1] == 0)
+      --size;
     chunks[count++] = remainder;
   }
   append_unsigned(chunks[count - 1], out);
@@ -360,8 +364,7 @@ double round_down(const Big& a, std::int64_t exponent) {
 double round_up(const Big& a, std::int64_t exponent) {
   int direction = 0;
   const double nearest = round_nearest(a, exponent, direction);
-  return direction < 0 ? std::nextafter(nearest, std::numeric_limits<double>::infinity())
-                       : nearest;
+  return direction < 0 ? std::nextafter(nearest, std::numeric_limits<double>::infinity()) : nearest;
 }
 
 // Exact binary64 value as integer and exponent (value = out 2^exponent).
@@ -428,9 +431,8 @@ class Blake2b128 {
 
  private:
   static constexpr std::array<std::uint64_t, 8> kIv{
-      UINT64_C(0x6a09e667f3bcc908), UINT64_C(0xbb67ae8584caa73b),
-      UINT64_C(0x3c6ef372fe94f82b), UINT64_C(0xa54ff53a5f1d36f1),
-      UINT64_C(0x510e527fade682d1), UINT64_C(0x9b05688c2b3e6c1f),
+      UINT64_C(0x6a09e667f3bcc908), UINT64_C(0xbb67ae8584caa73b), UINT64_C(0x3c6ef372fe94f82b),
+      UINT64_C(0xa54ff53a5f1d36f1), UINT64_C(0x510e527fade682d1), UINT64_C(0x9b05688c2b3e6c1f),
       UINT64_C(0x1f83d9abfb41bd6b), UINT64_C(0x5be0cd19137e2179)};
   static constexpr std::array<std::array<std::uint8_t, 16>, 12> kSigma{{
       {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
@@ -447,8 +449,8 @@ class Blake2b128 {
       {14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3},
   }};
 
-  static void mix(std::array<std::uint64_t, 16>& v, int a, int b, int c, int d,
-                  std::uint64_t x, std::uint64_t y) noexcept {
+  static void mix(std::array<std::uint64_t, 16>& v, int a, int b, int c, int d, std::uint64_t x,
+                  std::uint64_t y) noexcept {
     v[a] = v[a] + v[b] + x;
     v[d] = std::rotr(v[d] ^ v[a], 32);
     v[c] = v[c] + v[d];
@@ -488,7 +490,8 @@ class Blake2b128 {
       mix(v, 2, 7, 8, 13, message[s[12]], message[s[13]]);
       mix(v, 3, 4, 9, 14, message[s[14]], message[s[15]]);
     }
-    for (int index = 0; index < 8; ++index) state_[index] ^= v[index] ^ v[index + 8];
+    for (int index = 0; index < 8; ++index)
+      state_[index] ^= v[index] ^ v[index + 8];
   }
 
   std::array<std::uint64_t, 8> state_{};
@@ -570,8 +573,8 @@ void append_fraction(const Big& total, std::int64_t shift, char*& out) {
 }
 
 // `record` is caller scratch storage reused across cells.
-void map_digest(const std::string& kind, const std::array<Expression, 3>& axes,
-                std::int64_t shift, std::string& record, std::uint8_t* digest) {
+void map_digest(const std::string& kind, const std::array<Expression, 3>& axes, std::int64_t shift,
+                std::string& record, std::uint8_t* digest) {
   // Every term writes three one-digit exponents and two fraction parts.
   std::size_t capacity = kind.size() + 8;
   for (const Expression& expression : axes) {
@@ -747,7 +750,8 @@ bool affine_margin(const Big& determinant, const std::array<std::array<Big, 3>, 
   Big product = from_int64(1);
   for (int column = 0; column < 3; ++column) {
     Big norm;
-    for (int row = 0; row < 3; ++row) norm = norm + jacobian[row][column] * jacobian[row][column];
+    for (int row = 0; row < 3; ++row)
+      norm = norm + jacobian[row][column] * jacobian[row][column];
     product = product * norm;
   }
   std::int64_t floor_exponent = 0;
@@ -793,16 +797,15 @@ bool prove_affine_2d(const std::array<Expression, 3>& axes, std::int64_t scale, 
   const Big determinant = jacobian[0][0] * jacobian[1][1] - jacobian[0][1] * jacobian[1][0];
   Big product = from_int64(1);
   for (int column = 0; column < 2; ++column) {
-    const Big norm = jacobian[0][column] * jacobian[0][column] +
-                     jacobian[1][column] * jacobian[1][column];
+    const Big norm =
+        jacobian[0][column] * jacobian[0][column] + jacobian[1][column] * jacobian[1][column];
     product = product * norm;
   }
   std::int64_t floor_exponent = 0;
   const Big floor_integer = from_double(floor, floor_exponent);
   const Big right = floor_integer * floor_integer * product;
-  const bool valid =
-      determinant.sign() > 0 &&
-      compare_scaled(determinant * determinant, 0, right, 2 * floor_exponent) > 0;
+  const bool valid = determinant.sign() > 0 &&
+                     compare_scaled(determinant * determinant, 0, right, 2 * floor_exponent) > 0;
   proof.status = valid ? 0 : 1;
   proof.lower = round_down(determinant, 2 * scale);
   proof.upper = round_up(determinant, 2 * scale);
@@ -836,8 +839,8 @@ bool bounded_margin(double determinant_lower, const EntryBounds& bounds, std::in
     bool started = false;
     for (int row = 0; row < 3; ++row) {
       const Range& range = bounds[row][column];
-      const double bound = std::max(std::fabs(round_down(range.low, scale)),
-                                    std::fabs(round_up(range.high, scale)));
+      const double bound =
+          std::max(std::fabs(round_down(range.low, scale)), std::fabs(round_up(range.high, scale)));
       std::int64_t exponent = 0;
       const Big magnitude = from_double(bound, exponent);
       const Big square = magnitude * magnitude;
@@ -849,8 +852,7 @@ bool bounded_margin(double determinant_lower, const EntryBounds& bounds, std::in
         started = true;
       } else {
         const std::int64_t base = std::min(norm_exponent, square_exponent);
-        norm = shift_left(norm, norm_exponent - base) +
-               shift_left(square, square_exponent - base);
+        norm = shift_left(norm, norm_exponent - base) + shift_left(square, square_exponent - base);
         norm_exponent = base;
       }
     }
@@ -865,8 +867,8 @@ bool bounded_margin(double determinant_lower, const EntryBounds& bounds, std::in
 }
 
 // Root Bernstein proof of a multilinear box map; false leaves it undecided.
-bool prove_multilinear(const std::array<Expression, 3>& axes, std::int64_t scale,
-                       double floor, Proof& proof) {
+bool prove_multilinear(const std::array<Expression, 3>& axes, std::int64_t scale, double floor,
+                       Proof& proof) {
   // Jacobian entries J[a][k] = d x_a / d xi_k, dense, degree <= 1 per axis.
   std::array<std::array<Dense, 3>, 3> jacobian;
   for (int row = 0; row < 3; ++row) {
@@ -902,7 +904,8 @@ bool prove_multilinear(const std::array<Expression, 3>& axes, std::int64_t scale
   // Eight times the least-degree controls; the corner controls are eight
   // times the corner values.
   Dense& controls = determinant;
-  for (int axis = 0; axis < 3; ++axis) bernstein_axis(controls, degree, axis, true);
+  for (int axis = 0; axis < 3; ++axis)
+    bernstein_axis(controls, degree, axis, true);
   Big least;
   Big greatest;
   bool first = true;
@@ -935,7 +938,8 @@ bool prove_multilinear(const std::array<Expression, 3>& axes, std::int64_t scale
     for (int column = 0; column < 3; ++column) {
       // Corner values of the multilinear entry (its degree-one controls).
       Dense& entry = jacobian[row][column];
-      for (int axis = 0; axis < 3; ++axis) bernstein_axis(entry, kMultilinear, axis, false);
+      for (int axis = 0; axis < 3; ++axis)
+        bernstein_axis(entry, kMultilinear, axis, false);
       for (int corner = 0; corner < 8; ++corner) {
         const Big& value = entry.c[9 * (corner & 1) + 3 * ((corner >> 1) & 1) + (corner >> 2)];
         bounds[row][column].include(value, corner == 0);
@@ -977,9 +981,8 @@ bool prove_prism(const std::array<Expression, 3>& axes, std::int64_t scale, doub
       if (e[2] == 1) (e[0] == 1 ? c1 : e[1] == 1 ? c2 : c0)[row] = term.total;
     }
   }
-  const std::array<Vector, 3> vertex{
-      c0, Vector{c0[0] + c1[0], c0[1] + c1[1], c0[2] + c1[2]},
-      Vector{c0[0] + c2[0], c0[1] + c2[1], c0[2] + c2[2]}};
+  const std::array<Vector, 3> vertex{c0, Vector{c0[0] + c1[0], c0[1] + c1[1], c0[2] + c1[2]},
+                                     Vector{c0[0] + c2[0], c0[1] + c2[1], c0[2] + c2[2]}};
   const Vector x0 = cross(a0, b0);
   const Vector x2 = cross(a1, b1);
   const Vector p = cross(a1, b0);
@@ -1025,7 +1028,8 @@ bool prove_prism(const std::array<Expression, 3>& axes, std::int64_t scale, doub
     bounds[row][0].include(a0[row] + a1[row], false);
     bounds[row][1].include(b0[row], true);
     bounds[row][1].include(b0[row] + b1[row], false);
-    for (int v = 0; v < 3; ++v) bounds[row][2].include(vertex[v][row], v == 0);
+    for (int v = 0; v < 3; ++v)
+      bounds[row][2].include(vertex[v][row], v == 0);
   }
   if (!bounded_margin(proof.lower, bounds, scale, floor)) return false;
   proof.status = 0;
@@ -1042,28 +1046,26 @@ constexpr std::size_t kCellChunk = 16;
 }  // namespace
 
 extern "C" int32_t phx_mc_certify_cell_maps(
-    int32_t domain, int64_t dof_count, const int64_t* term_starts,
-    const int32_t* term_exponents, const int64_t* term_numerators,
-    int32_t basis_denominator_log2, const char* kind, int64_t kind_length, int64_t row_count,
-    const int64_t* significands, const int16_t* exponents, int16_t sparse_exponent,
-    int64_t wide_count, const int16_t* wide_exponents, const int64_t* wide_offsets,
-    int64_t limb_count, const uint64_t* wide_limbs,
-    int64_t cell_count, const int64_t* routes, double floor, int8_t* decided,
-    int32_t* status, double* lower, double* upper, uint8_t* digests, int32_t parallelism) {
+    int32_t domain, int64_t dof_count, const int64_t* term_starts, const int32_t* term_exponents,
+    const int64_t* term_numerators, int32_t basis_denominator_log2, const char* kind,
+    int64_t kind_length, int64_t row_count, const int64_t* significands, const int16_t* exponents,
+    int16_t sparse_exponent, int64_t wide_count, const int16_t* wide_exponents,
+    const int64_t* wide_offsets, int64_t limb_count, const uint64_t* wide_limbs, int64_t cell_count,
+    const int64_t* routes, double floor, int8_t* decided, int32_t* status, double* lower,
+    double* upper, uint8_t* digests, int32_t parallelism) {
   return phx::mc::guarded([&]() -> int32_t {
-    if (domain < 0 || domain > 3 || dof_count < 1 || term_starts == nullptr ||
-        kind == nullptr || kind_length < 1 || kind_length > 64 || row_count < 0 ||
-        cell_count < 0 || basis_denominator_log2 < 0 || basis_denominator_log2 > 64 ||
-        !(floor >= 0.0) || !(floor < 1.0) ||
-        dof_count == std::numeric_limits<int64_t>::max() ||
+    if (domain < 0 || domain > 3 || dof_count < 1 || term_starts == nullptr || kind == nullptr ||
+        kind_length < 1 || kind_length > 64 || row_count < 0 || cell_count < 0 ||
+        basis_denominator_log2 < 0 || basis_denominator_log2 > 64 || !(floor >= 0.0) ||
+        !(floor < 1.0) || dof_count == std::numeric_limits<int64_t>::max() ||
         !phx::mc::addressable(dof_count + 1, 1, sizeof(int64_t)) ||
         !phx::mc::addressable(row_count, domain == 3 ? 2 : 3, sizeof(int64_t)) ||
         !phx::mc::addressable(cell_count, dof_count, sizeof(int64_t)) ||
-        !phx::mc::addressable(cell_count, 16, 1) ||
-        wide_count < 0 || wide_count == std::numeric_limits<int64_t>::max() ||
+        !phx::mc::addressable(cell_count, 16, 1) || wide_count < 0 ||
+        wide_count == std::numeric_limits<int64_t>::max() ||
         !phx::mc::addressable(wide_count + 1, 1, sizeof(int64_t)) ||
-        !phx::mc::addressable(limb_count, 1, sizeof(uint64_t)) ||
-        limb_count < wide_count || wide_count < limb_count / kLimbs + (limb_count % kLimbs != 0) ||
+        !phx::mc::addressable(limb_count, 1, sizeof(uint64_t)) || limb_count < wide_count ||
+        wide_count < limb_count / kLimbs + (limb_count % kLimbs != 0) ||
         (wide_count > 0 &&
          (wide_exponents == nullptr || wide_offsets == nullptr || wide_limbs == nullptr)) ||
         (row_count > 0 && (significands == nullptr || exponents == nullptr)) ||

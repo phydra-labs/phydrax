@@ -64,14 +64,14 @@ struct CurveDiscretization {
 // inverse placement uses the monotone integral table, without point evaluation.
 // Inputs are monotone tables of length table_count; output has segments + 1
 // elements. This allocation-free inversion is also timed independently.
-int32_t inverse_curve_table(const double* parameters, const double* integrals,
-                            int64_t table_count, int64_t segments, double* output);
+int32_t inverse_curve_table(const double* parameters, const double* integrals, int64_t table_count,
+                            int64_t segments, double* output);
 
 // Apply the sampled Gauss-point sag screen and bounded local repair to one
 // curve. This operation is exposed separately for phase measurements.
-int32_t repair_curve_sag(const CadGeometry& geometry, const CurveControls& controls,
-                         int32_t curve, const std::vector<double>& input,
-                         std::vector<double>& output, CurveStatistics& statistics);
+int32_t repair_curve_sag(const CadGeometry& geometry, const CurveControls& controls, int32_t curve,
+                         const std::vector<double>& input, std::vector<double>& output,
+                         CurveStatistics& statistics);
 
 int32_t discretize_curves(const CadGeometry& geometry, const CurveControls& controls,
                           CurveDiscretization& result);

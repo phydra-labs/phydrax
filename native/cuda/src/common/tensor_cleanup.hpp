@@ -3,14 +3,19 @@
 namespace phx::cuda {
 // The caller owns status diagnostics and partition poisoning. Never retire
 // resources unless their owning device is established and outstanding work drains.
-template <class Operations> class TensorCleanup {
+template <class Operations>
+class TensorCleanup {
   Operations& operations_;
   int previous_ = -1;
   bool restore_ = false;
   bool ready_ = false;
+
  public:
   TensorCleanup(Operations& operations, int device) noexcept : operations_(operations) {
-    if (device < 0) { ready_ = true; return; } // Host-only network planner.
+    if (device < 0) {
+      ready_ = true;
+      return;
+    }  // Host-only network planner.
     if (!operations_.get_device(previous_)) return;
     restore_ = previous_ != device;
     if (restore_ && !operations_.set_device(device)) return;

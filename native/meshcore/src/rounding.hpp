@@ -19,7 +19,7 @@ inline double next_up(double value) noexcept {
   constexpr std::uint64_t kInfinity = std::uint64_t{0x7ff} << 52;
   const std::uint64_t bits = std::bit_cast<std::uint64_t>(value);
   const std::uint64_t magnitude = bits & ~kSign;
-  if (magnitude > kInfinity || bits == kInfinity) return value;  // NaN, +infinity
+  if (magnitude > kInfinity || bits == kInfinity) return value;        // NaN, +infinity
   if (magnitude == 0) return std::bit_cast<double>(std::uint64_t{1});  // either zero
   return std::bit_cast<double>((bits & kSign) != 0 ? bits - 1 : bits + 1);
 }
@@ -30,7 +30,7 @@ inline double next_down(double value) noexcept {
   const std::uint64_t bits = std::bit_cast<std::uint64_t>(value);
   const std::uint64_t magnitude = bits & ~kSign;
   if (magnitude > kInfinity || bits == (kSign | kInfinity)) return value;  // NaN, -infinity
-  if (magnitude == 0) return std::bit_cast<double>(kSign | 1);  // either zero
+  if (magnitude == 0) return std::bit_cast<double>(kSign | 1);             // either zero
   return std::bit_cast<double>((bits & kSign) != 0 ? bits + 1 : bits - 1);
 }
 

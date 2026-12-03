@@ -24,7 +24,12 @@ namespace {
 constexpr double kSeparation = 0.75;  // Reserve room for source-transported relaxation.
 constexpr int kSplitRounds = 40;
 constexpr std::array<std::array<int, 2>, 6> kEdges{{
-    {0, 1}, {0, 2}, {0, 3}, {1, 2}, {1, 3}, {2, 3},
+    {0, 1},
+    {0, 2},
+    {0, 3},
+    {1, 2},
+    {1, 3},
+    {2, 3},
 }};
 constexpr std::array<std::array<int, 2>, 3> kFixedAxes{{{1, 2}, {0, 2}, {0, 1}}};
 
@@ -40,7 +45,8 @@ LogRate log_rate(double log) { return {log, deterministic::exp(log)}; }
 double mean_rate(LogRate a, LogRate b) {
   if (a.log < b.log) std::swap(a, b);
   const double delta = b.log - a.log;
-  return std::abs(delta) < 1.e-4 ? a.rate * integrated_exponential(delta) : (b.rate - a.rate) / delta;
+  return std::abs(delta) < 1.e-4 ? a.rate * integrated_exponential(delta)
+                                 : (b.rate - a.rate) / delta;
 }
 
 double metric_fraction(double delta, double mass_fraction) {
@@ -49,10 +55,12 @@ double metric_fraction(double delta, double mass_fraction) {
   if (std::abs(delta) < 1e-8) {
     return mass_fraction + 0.5 * delta * mass_fraction * (1.0 - mass_fraction);
   }
-  if (delta < 700.0) return deterministic::log1p(mass_fraction * (delta * integrated_exponential(delta))) / delta;
+  if (delta < 700.0)
+    return deterministic::log1p(mass_fraction * (delta * integrated_exponential(delta))) / delta;
   const double x = delta + deterministic::log(mass_fraction);
   return (x > 0.0 ? x + deterministic::log1p((1.0 - mass_fraction) * deterministic::exp(-x))
-                  : deterministic::log1p(deterministic::exp(x) - mass_fraction)) / delta;
+                  : deterministic::log1p(deterministic::exp(x) - mass_fraction)) /
+         delta;
 }
 
 // Nonnegative, bounded arguments only; ties go to even independently of the
@@ -106,22 +114,25 @@ struct SplitTemplate {
     for (unsigned i = 0; i < kEdges.size(); ++i) {
       if ((mask & (1U << i)) == 0) continue;
       const auto [a, b] = kEdges[i];
-      for (int j = 0; j < 3; ++j) xyz[3 * next + j] = 0.5 * (xyz[3 * a + j] + xyz[3 * b + j]);
+      for (int j = 0; j < 3; ++j)
+        xyz[3 * next + j] = 0.5 * (xyz[3 * a + j] + xyz[3 * b + j]);
       slot[next++] = static_cast<std::uint8_t>(4 + i);
     }
     // The regular face geometry and relative perturbation identities agree
     // across parents: each uses ascending vertex rows, followed by split
     // sites in ascending endpoint-key order.
     phx_mc_mesh* raw = nullptr;
-    const auto status = triangulate_3d(static_cast<std::int64_t>(next), xyz.data(), nullptr,
-                                       false, true, &raw, 1);
+    const auto status =
+        triangulate_3d(static_cast<std::int64_t>(next), xyz.data(), nullptr, false, true, &raw, 1);
     const std::unique_ptr<phx_mc_mesh> mesh(raw);
-    if (!scalar_topology_accepted(status) || mesh->cells.empty() || mesh->cells.size() > 4 * cells.size()) {
+    if (!scalar_topology_accepted(status) || mesh->cells.empty() ||
+        mesh->cells.size() > 4 * cells.size()) {
       return false;
     }
     count = mesh->cells.size() / 4;
     for (std::size_t row = 0; row < count; ++row) {
-      for (int j = 0; j < 4; ++j) cells[row][j] = slot[mesh->cells[4 * row + j]];
+      for (int j = 0; j < 4; ++j)
+        cells[row][j] = slot[mesh->cells[4 * row + j]];
     }
     return true;
   }
@@ -138,7 +149,8 @@ class SeparationGrid {
 
   void insert(const BoxPoint& point, std::int32_t row) {
     std::array<int, 3> bucket;
-    for (int a = 0; a < 3; ++a) bucket[a] = static_cast<int>(offset(point, a));
+    for (int a = 0; a < 3; ++a)
+      bucket[a] = static_cast<int>(offset(point, a));
     auto& head = heads_.slot(key(bucket[0], bucket[1], bucket[2]));
     links_.push_back({row, static_cast<std::int32_t>(head)});
     head = static_cast<std::int32_t>(links_.size() - 1);
@@ -171,12 +183,14 @@ class SeparationGrid {
   }
 
  private:
-  struct Link { std::int32_t row, next; };
+  struct Link {
+    std::int32_t row, next;
+  };
 
   // Bucket width is at least 2^-20 times the box extent.
   static std::uint64_t key(int x, int y, int z) {
-    return (static_cast<std::uint64_t>(x) << 42) |
-           (static_cast<std::uint64_t>(y) << 21) | static_cast<std::uint64_t>(z);
+    return (static_cast<std::uint64_t>(x) << 42) | (static_cast<std::uint64_t>(y) << 21) |
+           static_cast<std::uint64_t>(z);
   }
 
   double offset(const BoxPoint& point, int axis) const {
@@ -196,9 +210,10 @@ double separation_width(const ScalarBoxField& field, double separation) {
   const double min_radius = separation / deterministic::exp(field.maximum_log_rate);
   if (!std::isfinite(max_radius)) return 0.0;
   double extent = 0.0;
-  for (int a = 0; a < 3; ++a) extent = std::max(extent, field.high[a] - field.low[a]);
-  return std::max({std::sqrt(max_radius) * std::sqrt(min_radius), 0.25 * max_radius,
-                   std::ldexp(extent, -20)});
+  for (int a = 0; a < 3; ++a)
+    extent = std::max(extent, field.high[a] - field.low[a]);
+  return std::max(
+      {std::sqrt(max_radius) * std::sqrt(min_radius), 0.25 * max_radius, std::ldexp(extent, -20)});
 }
 
 // Metric separation of one trial site from retained sites. The mean rate
@@ -207,7 +222,9 @@ double separation_width(const ScalarBoxField& field, double separation) {
 class SeparationProbe {
  public:
   SeparationProbe(const BoxPoint& p, LogRate rate, LogRate minimum, double separation)
-      : p_(p), rate_(rate), separation_(separation),
+      : p_(p),
+        rate_(rate),
+        separation_(separation),
         radius_(separation / mean_rate(minimum, rate)),
         padded_(radius_ + radius_ * (8 * std::numeric_limits<double>::epsilon())),
         radius_squared_(padded_ * padded_ * kBroadPad),
@@ -257,7 +274,8 @@ bool initial_lattice(const ScalarBoxField& field, std::vector<BoxPoint>& points,
                      std::vector<BoxCell>& lattice) {
   for (unsigned corner = 0; corner < 8; ++corner) {
     BoxPoint p;
-    for (int a = 0; a < 3; ++a) p[a] = ((corner >> a) & 1U) != 0 ? field.high[a] : field.low[a];
+    for (int a = 0; a < 3; ++a)
+      p[a] = ((corner >> a) & 1U) != 0 ? field.high[a] : field.low[a];
     ScalarBoxSample sample;
     if (!field.sample(p, sample)) return false;
     points.push_back(p);
@@ -265,12 +283,17 @@ bool initial_lattice(const ScalarBoxField& field, std::vector<BoxPoint>& points,
     cells.push_back(sample.cell);
   }
   constexpr std::array<std::array<unsigned, 2>, 6> kPaths{{
-      {0, 1}, {0, 2}, {1, 0}, {1, 2}, {2, 0}, {2, 1},
+      {0, 1},
+      {0, 2},
+      {1, 0},
+      {1, 2},
+      {2, 0},
+      {2, 1},
   }};
   for (const auto& [first, second] : kPaths) {
     const unsigned near = 1U << first;
-    lattice.push_back({0, static_cast<std::int32_t>(near),
-                       static_cast<std::int32_t>(near | (1U << second)), 7});
+    lattice.push_back(
+        {0, static_cast<std::int32_t>(near), static_cast<std::int32_t>(near | (1U << second)), 7});
   }
   return true;
 }
@@ -279,7 +302,8 @@ bool split_sites(const ScalarBoxField& field, std::vector<BoxCell> cells,
                  std::vector<BoxPoint>& points, std::vector<LogRate>& rates,
                  std::vector<std::int32_t>& hints) {
   std::vector<BoxCell> next_cells;
-  for (auto& cell : cells) std::sort(cell.begin(), cell.end());
+  for (auto& cell : cells)
+    std::sort(cell.begin(), cell.end());
 
   const LogRate minimum = log_rate(field.minimum_log_rate);
   const double width = separation_width(field, kSeparation);
@@ -327,10 +351,12 @@ bool split_sites(const ScalarBoxField& field, std::vector<BoxCell> cells,
     for (const auto& proposal : proposals) {
       const auto [a, b] = edge_rows(proposal.key);
       const double delta = rates[b].log - rates[a].log;
-      const double t = static_cast<double>(round_even(1024.0 * metric_fraction(delta, 0.5))) / 1024.0;
+      const double t =
+          static_cast<double>(round_even(1024.0 * metric_fraction(delta, 0.5))) / 1024.0;
       if (t <= 0.0 || t >= 1.0) continue;
       BoxPoint p;
-      for (int j = 0; j < 3; ++j) p[j] = std::lerp(points[a][j], points[b][j], t);
+      for (int j = 0; j < 3; ++j)
+        p[j] = std::lerp(points[a][j], points[b][j], t);
       // A lattice edge may cross many source cells; sample the log-P1
       // source field at the site instead of interpolating endpoint logs.
       ScalarBoxSample sample;
@@ -340,10 +366,11 @@ bool split_sites(const ScalarBoxField& field, std::vector<BoxCell> cells,
       if (!(rate.rate > 0.0) || !std::isfinite(rate.rate)) return false;
       const SeparationProbe probe(p, rate, minimum, kSeparation);
       if (grid.any(p, probe.radius(), [&](std::int32_t row) {
-        if (row < first) return probe.conflicts(points[row], rates[row]);
-        const auto& other = accepted[row - first];
-        return probe.conflicts(other.point, other.rate);
-      })) continue;
+            if (row < first) return probe.conflicts(points[row], rates[row]);
+            const auto& other = accepted[row - first];
+            return probe.conflicts(other.point, other.rate);
+          }))
+        continue;
       if (points.size() + accepted.size() == kMaxScalarSites) return false;
       const auto link = first + static_cast<std::int32_t>(accepted.size());
       grid.insert(p, link);
@@ -352,9 +379,8 @@ bool split_sites(const ScalarBoxField& field, std::vector<BoxCell> cells,
     if (accepted.empty()) break;
 
     // Greedy priority is length order; candidate rows are assigned in key order.
-    std::sort(accepted.begin(), accepted.end(), [](const AcceptedSplit& a, const AcceptedSplit& b) {
-      return a.key < b.key;
-    });
+    std::sort(accepted.begin(), accepted.end(),
+              [](const AcceptedSplit& a, const AcceptedSplit& b) { return a.key < b.key; });
     for (const auto& split : accepted) {
       const auto row = static_cast<std::int32_t>(points.size());
       edges.slot(split.key) = row;
@@ -409,7 +435,8 @@ bool split_sites(const ScalarBoxField& field, std::vector<BoxCell> cells,
 
 int wall_rank(const BoxPoint& p, const ScalarBoxField& field) {
   int rank = 0;
-  for (int a = 0; a < 3; ++a) rank += p[a] == field.low[a] || p[a] == field.high[a];
+  for (int a = 0; a < 3; ++a)
+    rank += p[a] == field.low[a] || p[a] == field.high[a];
   return rank;
 }
 
@@ -417,7 +444,10 @@ int wall_rank(const BoxPoint& p, const ScalarBoxField& field) {
 // so those vertices are exact knots of its integrated metric length.
 bool redistribute_seams(const ScalarBoxField& field, const AdaptInput& input,
                         std::vector<BoxPoint>& points) {
-  struct Knot { double coordinate; LogRate rate; };
+  struct Knot {
+    double coordinate;
+    LogRate rate;
+  };
   std::array<std::vector<Knot>, 12> knots;
   const std::size_t source_count = input.source_points.size() / 3;
   for (std::size_t row = 0; row < source_count; ++row) {
@@ -426,30 +456,31 @@ bool redistribute_seams(const ScalarBoxField& field, const AdaptInput& input,
     for (int axis = 0; axis < 3; ++axis) {
       const auto [u, v] = kFixedAxes[axis];
       if ((p[u] != field.low[u] && p[u] != field.high[u]) ||
-          (p[v] != field.low[v] && p[v] != field.high[v])) continue;
+          (p[v] != field.low[v] && p[v] != field.high[v]))
+        continue;
       const int seam = 4 * axis + 2 * (p[u] == field.high[u]) + (p[v] == field.high[v]);
       knots[seam].push_back({p[axis], log_rate(0.5 * input.source_logarithms[9 * row])});
     }
   }
-  points.erase(std::remove_if(points.begin(), points.end(), [&](const BoxPoint& p) {
-    return wall_rank(p, field) == 2;
-  }), points.end());
+  points.erase(std::remove_if(points.begin(), points.end(),
+                              [&](const BoxPoint& p) { return wall_rank(p, field) == 2; }),
+               points.end());
 
   std::vector<double> prefix;
   for (int seam = 0; seam < 12; ++seam) {
     const int axis = seam / 4;
     const auto [u, v] = kFixedAxes[axis];
     auto& line = knots[seam];
-    std::sort(line.begin(), line.end(), [](const Knot& a, const Knot& b) {
-      return a.coordinate < b.coordinate;
-    });
+    std::sort(line.begin(), line.end(),
+              [](const Knot& a, const Knot& b) { return a.coordinate < b.coordinate; });
     if (line.size() < 2 || line.front().coordinate != field.low[axis] ||
-        line.back().coordinate != field.high[axis]) return false;
+        line.back().coordinate != field.high[axis])
+      return false;
     prefix.resize(line.size());
     prefix[0] = 0.0;
     for (std::size_t i = 1; i < line.size(); ++i) {
       prefix[i] = prefix[i - 1] + (line[i].coordinate - line[i - 1].coordinate) *
-                                       mean_rate(line[i - 1].rate, line[i].rate);
+                                      mean_rate(line[i - 1].rate, line[i].rate);
       if (!(prefix[i] > prefix[i - 1])) return false;
     }
     const double mass = prefix.back();
@@ -463,11 +494,13 @@ bool redistribute_seams(const ScalarBoxField& field, const AdaptInput& input,
     std::size_t i = 1;
     for (std::size_t j = 1; j < intervals; ++j) {
       const double target = mass * (static_cast<double>(j) / static_cast<double>(intervals));
-      while (target > prefix[i]) ++i;
+      while (target > prefix[i])
+        ++i;
       const auto& a = line[i - 1];
       const auto& b = line[i];
       const double fraction = (target - prefix[i - 1]) / (prefix[i] - prefix[i - 1]);
-      p[axis] = std::lerp(a.coordinate, b.coordinate, metric_fraction(b.rate.log - a.rate.log, fraction));
+      p[axis] =
+          std::lerp(a.coordinate, b.coordinate, metric_fraction(b.rate.log - a.rate.log, fraction));
       if (!(p[axis] > previous && p[axis] < field.high[axis])) return false;
       points.push_back(p);
       previous = p[axis];
@@ -489,8 +522,8 @@ struct WallGap {
   std::array<std::int32_t, 3> support;
 };
 
-bool wall_circumcenter(const ScalarBoxField& field, int face, const BoxPoint& a,
-                       const BoxPoint& b, const BoxPoint& c, BoxPoint& center) {
+bool wall_circumcenter(const ScalarBoxField& field, int face, const BoxPoint& a, const BoxPoint& b,
+                       const BoxPoint& c, BoxPoint& center) {
   const int axis = face / 2;
   const auto [u, v] = kFixedAxes[axis];
   double bu = b[u] - a[u], bv = b[v] - a[v];
@@ -507,8 +540,8 @@ bool wall_circumcenter(const ScalarBoxField& field, int face, const BoxPoint& a,
   center[axis] = a[axis];
   center[u] = a[u] + scale * ((bb * cv - cc * bv) / determinant);
   center[v] = a[v] + scale * ((bu * cc - cu * bb) / determinant);
-  return center[u] > field.low[u] && center[u] < field.high[u] &&
-         center[v] > field.low[v] && center[v] < field.high[v];
+  return center[u] > field.low[u] && center[u] < field.high[u] && center[v] > field.low[v] &&
+         center[v] < field.high[v];
 }
 
 template <class PointAt>
@@ -524,8 +557,8 @@ bool collect_wall_gaps(const ScalarBoxField& field, int face, PointAt point_at,
     xy.push_back(p[v]);
   }
   phx_mc_mesh* raw = nullptr;
-  const auto status = triangulate_2d(static_cast<std::int64_t>(wall.size()), xy.data(),
-                                     nullptr, false, true, &raw);
+  const auto status =
+      triangulate_2d(static_cast<std::int64_t>(wall.size()), xy.data(), nullptr, false, true, &raw);
   const std::unique_ptr<phx_mc_mesh> mesh(raw);
   if (!scalar_topology_accepted(status)) return false;
   for (std::size_t row = 0; row < mesh->cells.size(); row += 3) {
@@ -536,10 +569,11 @@ bool collect_wall_gaps(const ScalarBoxField& field, int face, PointAt point_at,
     const auto& r = point_at(c);
     if (distance(p, q) * mean_rate(rates[a], rates[b]) <= kUpperLength &&
         distance(q, r) * mean_rate(rates[b], rates[c]) <= kUpperLength &&
-        distance(r, p) * mean_rate(rates[c], rates[a]) <= kUpperLength) continue;
+        distance(r, p) * mean_rate(rates[c], rates[a]) <= kUpperLength)
+      continue;
     WallGap gap{};
-    if (!wall_circumcenter(field, face, p, q, r, gap.point) ||
-        !field.sample(gap.point, gap.sample)) continue;
+    if (!wall_circumcenter(field, face, p, q, r, gap.point) || !field.sample(gap.point, gap.sample))
+      continue;
     gap.rate = log_rate(gap.sample.log_rate);
     if (!(gap.rate.rate > 0.0) || !std::isfinite(gap.rate.rate)) continue;
     // The planar triangulation gives a physically empty circumdisk. Rank
@@ -571,7 +605,8 @@ bool seed_scalar_box(const AdaptInput& input, const ScalarBoxField& field, Scala
   std::vector<BoxCell> lattice;
   if (!initial_lattice(field, candidate.points, rates, hints, lattice) ||
       !split_sites(field, std::move(lattice), candidate.points, rates, hints) ||
-      !redistribute_seams(field, input, candidate.points)) return false;
+      !redistribute_seams(field, input, candidate.points))
+    return false;
   candidate.samples.resize(candidate.points.size());
   for (std::size_t row = 0; row < candidate.points.size(); ++row) {
     if (!field.sample(candidate.points[row], candidate.samples[row])) return false;
@@ -599,13 +634,15 @@ bool measure_site_edges(const ScalarBoxSites& sites, std::vector<LogRate>& rates
     for (const auto& [i, j] : kEdges) {
       const auto a = cell[i], b = cell[j];
       if (a < 0 || b < 0 || static_cast<std::size_t>(a) >= count ||
-          static_cast<std::size_t>(b) >= count || a == b) return false;
+          static_cast<std::size_t>(b) >= count || a == b)
+        return false;
       const auto key = topology::undirected_edge(a, b);
       auto& slot = seen.slot(key);
       if (slot != -1) continue;
       slot = -2;
       const auto [u, v] = edge_rows(key);
-      const double length = distance(sites.points[u], sites.points[v]) * mean_rate(rates[u], rates[v]);
+      const double length =
+          distance(sites.points[u], sites.points[v]) * mean_rate(rates[u], rates[v]);
       if (!std::isfinite(length)) return false;
       visit(key, length);
     }
@@ -618,17 +655,19 @@ bool measure_site_edges(const ScalarBoxSites& sites, std::vector<LogRate>& rates
 double scalar_long_edge_fraction(const ScalarBoxSites& sites, double threshold) {
   std::vector<LogRate> rates;
   std::size_t edges = 0, longer = 0;
-  if (!measure_site_edges(sites, rates, [&](EdgeKey, double length) {
-        ++edges;
-        if (length > threshold) ++longer;
-      }) || edges == 0) {
+  if (!measure_site_edges(sites, rates,
+                          [&](EdgeKey, double length) {
+                            ++edges;
+                            if (length > threshold) ++longer;
+                          }) ||
+      edges == 0) {
     return -1.0;
   }
   return static_cast<double>(longer) / static_cast<double>(edges);
 }
 
-std::int64_t split_scalar_edges(const ScalarBoxField& field, ScalarBoxSites& sites, double separation,
-                                double threshold) {
+std::int64_t split_scalar_edges(const ScalarBoxField& field, ScalarBoxSites& sites,
+                                double separation, double threshold) {
   const std::size_t count = sites.points.size();
   if (count >= kMaxScalarSites || !(separation > 0.0) || !(threshold >= kUpperLength)) return -1;
   std::vector<LogRate> rates;
@@ -648,7 +687,8 @@ std::int64_t split_scalar_edges(const ScalarBoxField& field, ScalarBoxSites& sit
   const double width = separation_width(field, separation);
   if (!(width > 0.0) || !std::isfinite(width)) return -1;
   SeparationGrid grid(field.low, width, count);
-  for (std::size_t row = 0; row < count; ++row) grid.insert(points[row], static_cast<std::int32_t>(row));
+  for (std::size_t row = 0; row < count; ++row)
+    grid.insert(points[row], static_cast<std::int32_t>(row));
   std::vector<AcceptedSplit> accepted;
   const auto first = static_cast<std::int32_t>(count);
   for (const auto& proposal : proposals) {
@@ -657,7 +697,8 @@ std::int64_t split_scalar_edges(const ScalarBoxField& field, ScalarBoxSites& sit
     const double t = static_cast<double>(round_even(1024.0 * metric_fraction(delta, 0.5))) / 1024.0;
     if (t <= 0.0 || t >= 1.0) continue;
     BoxPoint p;
-    for (int j = 0; j < 3; ++j) p[j] = std::lerp(points[a][j], points[b][j], t);
+    for (int j = 0; j < 3; ++j)
+      p[j] = std::lerp(points[a][j], points[b][j], t);
     ScalarBoxSample sample;
     sample.cell = sites.samples[a].cell;
     if (!field.sample(p, sample)) return -1;
@@ -665,19 +706,19 @@ std::int64_t split_scalar_edges(const ScalarBoxField& field, ScalarBoxSites& sit
     if (!(rate.rate > 0.0) || !std::isfinite(rate.rate)) return -1;
     const SeparationProbe probe(p, rate, minimum, separation);
     if (grid.any(p, probe.radius(), [&](std::int32_t row) {
-      if (row < first) return probe.conflicts(points[row], rates[row]);
-      const auto& other = accepted[row - first];
-      return probe.conflicts(other.point, other.rate);
-    })) continue;
+          if (row < first) return probe.conflicts(points[row], rates[row]);
+          const auto& other = accepted[row - first];
+          return probe.conflicts(other.point, other.rate);
+        }))
+      continue;
     if (count + accepted.size() == kMaxScalarSites) return -1;
     const auto link = first + static_cast<std::int32_t>(accepted.size());
     grid.insert(p, link);
     accepted.push_back({proposal.key, p, rate, link, sample.cell});
   }
   // Greedy priority is length order; new rows are assigned in key order.
-  std::sort(accepted.begin(), accepted.end(), [](const AcceptedSplit& a, const AcceptedSplit& b) {
-    return a.key < b.key;
-  });
+  std::sort(accepted.begin(), accepted.end(),
+            [](const AcceptedSplit& a, const AcceptedSplit& b) { return a.key < b.key; });
   for (const auto& split : accepted) {
     ScalarBoxSample sample;
     sample.cell = split.cell;
@@ -723,7 +764,8 @@ bool fill_scalar_wall_gaps(const ScalarBoxField& field, ScalarBoxSites& sites) {
     if (rates[row].log < minimum.log) minimum = rates[row];
     boundary.push_back(id);
   }
-  for (const auto& wall : walls) if (wall.size() < 4) return false;
+  for (const auto& wall : walls)
+    if (wall.size() < 4) return false;
 
   std::vector<WallGap> added, gaps;
   const auto point_at = [&](std::size_t row) -> const BoxPoint& {
@@ -747,20 +789,23 @@ bool fill_scalar_wall_gaps(const ScalarBoxField& field, ScalarBoxSites& sites) {
     // Include this batch in the minimum so the sparse grid also sees every
     // nearby point accepted earlier in this round, including adjacent walls.
     LogRate batch_min = minimum;
-    for (const auto& gap : gaps) if (gap.rate.log < batch_min.log) batch_min = gap.rate;
+    for (const auto& gap : gaps)
+      if (gap.rate.log < batch_min.log) batch_min = gap.rate;
     const double width = std::max(kSeparation / batch_min.rate, std::ldexp(extent, -20));
     if (!(width > 0.0) || !std::isfinite(width)) return false;
     SeparationGrid grid(field.low, width, boundary.size());
-    for (auto row : boundary) grid.insert(point_at(row), row);
+    for (auto row : boundary)
+      grid.insert(point_at(row), row);
     const std::size_t before = added.size();
     for (const auto& gap : gaps) {
       if (added.size() == budget) break;
       if (wall_adds[gap.face] == kMaxAddsPerWall) continue;
       const double radius = kSeparation / mean_rate(batch_min, gap.rate);
       if (grid.any(gap.point, radius, [&](std::int32_t row) {
-        const double d = distance(gap.point, point_at(row));
-        return d * mean_rate(gap.rate, rates[row]) < kSeparation;
-      })) continue;
+            const double d = distance(gap.point, point_at(row));
+            return d * mean_rate(gap.rate, rates[row]) < kSeparation;
+          }))
+        continue;
       const auto row = static_cast<std::int32_t>(initial + added.size());
       added.push_back(gap);
       rates.push_back(gap.rate);

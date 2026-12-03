@@ -84,16 +84,14 @@ constexpr std::int64_t kPowerElementwise = 27;
 constexpr std::int64_t kTan = 28;
 
 constexpr std::uint64_t kIntervalOpcodeCapabilities =
-    (std::uint64_t{1} << kGather) | (std::uint64_t{1} << kAdd) |
-    (std::uint64_t{1} << kSubtract) | (std::uint64_t{1} << kSubtractSame) |
-    (std::uint64_t{1} << kMultiply) | (std::uint64_t{1} << kNegate) |
-    (std::uint64_t{1} << kReduceSum) | (std::uint64_t{1} << kSine) |
+    (std::uint64_t{1} << kGather) | (std::uint64_t{1} << kAdd) | (std::uint64_t{1} << kSubtract) |
+    (std::uint64_t{1} << kSubtractSame) | (std::uint64_t{1} << kMultiply) |
+    (std::uint64_t{1} << kNegate) | (std::uint64_t{1} << kReduceSum) | (std::uint64_t{1} << kSine) |
     (std::uint64_t{1} << kCosine) | (std::uint64_t{1} << kSqrt) |
     (std::uint64_t{1} << kReciprocal) | (std::uint64_t{1} << kSquare) |
     (std::uint64_t{1} << kCompare) | (std::uint64_t{1} << kSelect) |
-    (std::uint64_t{1} << kMaximum) | (std::uint64_t{1} << kMinimum) |
-    (std::uint64_t{1} << kExp) | (std::uint64_t{1} << kLog) |
-    (std::uint64_t{1} << kEqual) | (std::uint64_t{1} << kAbsolute) |
+    (std::uint64_t{1} << kMaximum) | (std::uint64_t{1} << kMinimum) | (std::uint64_t{1} << kExp) |
+    (std::uint64_t{1} << kLog) | (std::uint64_t{1} << kEqual) | (std::uint64_t{1} << kAbsolute) |
     (std::uint64_t{1} << kExtremumPair) | (std::uint64_t{1} << kExtremumReduce) |
     (std::uint64_t{1} << kDecide) | (std::uint64_t{1} << kAttain) |
     (std::uint64_t{1} << kDivideElementwise) | (std::uint64_t{1} << kAtan) |
@@ -102,21 +100,17 @@ constexpr std::uint64_t kIntervalOpcodeCapabilities =
 // The opcodes phx_mc_interval_program_batch executes (the elementwise kernels'
 // subset; it refuses the reciprocal, opcode 11, by contract).
 constexpr std::uint64_t kBatchOpcodes =
-    (std::uint64_t{1} << kGather) | (std::uint64_t{1} << kAdd) |
-    (std::uint64_t{1} << kSubtract) | (std::uint64_t{1} << kSubtractSame) |
-    (std::uint64_t{1} << kMultiply) |
-    (std::uint64_t{1} << kNegate) | (std::uint64_t{1} << kReduceSum) |
-    (std::uint64_t{1} << kSine) | (std::uint64_t{1} << kCosine) |
-    (std::uint64_t{1} << kSqrt) | (std::uint64_t{1} << kSquare) |
+    (std::uint64_t{1} << kGather) | (std::uint64_t{1} << kAdd) | (std::uint64_t{1} << kSubtract) |
+    (std::uint64_t{1} << kSubtractSame) | (std::uint64_t{1} << kMultiply) |
+    (std::uint64_t{1} << kNegate) | (std::uint64_t{1} << kReduceSum) | (std::uint64_t{1} << kSine) |
+    (std::uint64_t{1} << kCosine) | (std::uint64_t{1} << kSqrt) | (std::uint64_t{1} << kSquare) |
     (std::uint64_t{1} << kAbsolute) | (std::uint64_t{1} << kCompare) |
-    (std::uint64_t{1} << kEqual) | (std::uint64_t{1} << kSelect) |
-    (std::uint64_t{1} << kMaximum) | (std::uint64_t{1} << kMinimum) |
-    (std::uint64_t{1} << kExtremumPair) | (std::uint64_t{1} << kExtremumReduce) |
-    (std::uint64_t{1} << kDecide) | (std::uint64_t{1} << kAttain) |
-    (std::uint64_t{1} << kExp) | (std::uint64_t{1} << kLog) |
+    (std::uint64_t{1} << kEqual) | (std::uint64_t{1} << kSelect) | (std::uint64_t{1} << kMaximum) |
+    (std::uint64_t{1} << kMinimum) | (std::uint64_t{1} << kExtremumPair) |
+    (std::uint64_t{1} << kExtremumReduce) | (std::uint64_t{1} << kDecide) |
+    (std::uint64_t{1} << kAttain) | (std::uint64_t{1} << kExp) | (std::uint64_t{1} << kLog) |
     (std::uint64_t{1} << kDivideElementwise) | (std::uint64_t{1} << kAtan) |
-    (std::uint64_t{1} << kTan) |
-    (std::uint64_t{1} << kPowerElementwise);
+    (std::uint64_t{1} << kTan) | (std::uint64_t{1} << kPowerElementwise);
 
 // Branch-evidence event rows: kind, test, size, a, a_index, boxes. Element k
 // is the workspace entry a + (a_index < 0 ? k : indices[a_index + k]); where
@@ -262,8 +256,7 @@ bool row_valid(const Row& row, std::int64_t previous_end, const std::int64_t* in
     case kExtremumReduce:
       // size * b operand entries; the product fits since it fits the output room.
       return (row.aux == 0 || row.aux == 1) &&
-             operand_valid(indices, index_count, row.a, row.a_index, row.size * row.b,
-                           row.out) &&
+             operand_valid(indices, index_count, row.a, row.a_index, row.size * row.b, row.out) &&
              representatives_valid(indices, index_count, row.b_index, row.b);
     case kSelect:
       // Both case blocks are contiguous and precede the output.
@@ -277,9 +270,8 @@ bool row_valid(const Row& row, std::int64_t previous_end, const std::int64_t* in
 
 // Whether every row is valid in order. No workspace values are touched here.
 bool program_valid(const std::int64_t* instructions, std::int64_t instruction_count,
-                   const std::int64_t* indices, std::int64_t index_count,
-                   const double* parameters, std::int64_t parameter_count,
-                   std::int64_t workspace_size) noexcept {
+                   const std::int64_t* indices, std::int64_t index_count, const double* parameters,
+                   std::int64_t parameter_count, std::int64_t workspace_size) noexcept {
   std::int64_t previous_end = 0;
   for (std::int64_t row_index = 0; row_index < instruction_count; ++row_index) {
     const Row row = row_at(instructions, row_index);
@@ -293,9 +285,9 @@ bool program_valid(const std::int64_t* instructions, std::int64_t instruction_co
 }
 
 // Whether every event row reads valid workspace entries and names valid boxes.
-bool events_valid(const std::int64_t* events, std::int64_t event_count,
-                  const std::int64_t* indices, std::int64_t index_count,
-                  std::int64_t workspace_size, std::int64_t box_count) noexcept {
+bool events_valid(const std::int64_t* events, std::int64_t event_count, const std::int64_t* indices,
+                  std::int64_t index_count, std::int64_t workspace_size,
+                  std::int64_t box_count) noexcept {
   for (std::int64_t row = 0; row < event_count; ++row) {
     const std::int64_t* fields = events + row * kEventFields;
     const std::int64_t kind = fields[0], test = fields[1], size = fields[2];
@@ -313,8 +305,8 @@ bool events_valid(const std::int64_t* events, std::int64_t event_count,
   return true;
 }
 
-inline std::int64_t address(const std::int64_t* indices, std::int64_t offset,
-                            std::int64_t index, std::int64_t element) noexcept {
+inline std::int64_t address(const std::int64_t* indices, std::int64_t offset, std::int64_t index,
+                            std::int64_t element) noexcept {
   return offset + (index < 0 ? element : indices[index + element]);
 }
 
@@ -396,7 +388,7 @@ PowerInterval integer_power(PowerInterval base, double exponent) noexcept {
   const auto previous = integer_power(base, exponent - 1.0);
   PowerInterval result;
   phx::mc::interval::interval_product(previous.lower, previous.upper, base.lower, base.upper,
-                                       result.lower, result.upper);
+                                      result.lower, result.upper);
   return result;
 }
 
@@ -410,12 +402,11 @@ PowerInterval divide_interval(double a_low, double a_high, double b_low, double 
            phx::mc::interval::product_is_exact(quotient, denominator, product);
   };
   double reciprocal_low, reciprocal_high;
-  phx::mc::interval::round_out_inexact(
-      rlow, rhigh, exact(1.0, b_high, rlow), exact(1.0, b_low, rhigh),
-      reciprocal_low, reciprocal_high);
+  phx::mc::interval::round_out_inexact(rlow, rhigh, exact(1.0, b_high, rlow),
+                                       exact(1.0, b_low, rhigh), reciprocal_low, reciprocal_high);
   PowerInterval result;
-  phx::mc::interval::interval_product(a_low, a_high, reciprocal_low, reciprocal_high,
-                                       result.lower, result.upper);
+  phx::mc::interval::interval_product(a_low, a_high, reciprocal_low, reciprocal_high, result.lower,
+                                      result.upper);
   const double quotient = a_low / b_low;
   if (a_low == a_high && b_low == b_high && exact(a_low, b_low, quotient))
     result.lower = result.upper = quotient;
@@ -423,9 +414,9 @@ PowerInterval divide_interval(double a_low, double a_high, double b_low, double 
 }
 
 // Execute elements [begin, end) of a validated row.
-void execute_row(const Row& row, std::int64_t begin, std::int64_t end,
-                 const std::int64_t* indices, const double* parameters, double* lower,
-                 double* upper, bool elementwise_arithmetic) noexcept {
+void execute_row(const Row& row, std::int64_t begin, std::int64_t end, const std::int64_t* indices,
+                 const double* parameters, double* lower, double* upper,
+                 bool elementwise_arithmetic) noexcept {
   const std::int64_t out = row.out;
   switch (row.opcode) {
     case kGather:
@@ -582,8 +573,8 @@ void execute_row(const Row& row, std::int64_t begin, std::int64_t end,
       for (std::int64_t k = begin; k < end; ++k) {
         const std::int64_t input = address(indices, row.a, row.a_index, k);
         const phx::mc::elementary::Enclosure result =
-            row.opcode == kExp ? phx::mc::elementary::exp(lower[input], upper[input])
-            : row.opcode == kLog ? phx::mc::elementary::log(lower[input], upper[input])
+            row.opcode == kExp    ? phx::mc::elementary::exp(lower[input], upper[input])
+            : row.opcode == kLog  ? phx::mc::elementary::log(lower[input], upper[input])
             : row.opcode == kAtan ? phx::mc::elementary::atan(lower[input], upper[input])
                                   : phx::mc::elementary::tan(lower[input], upper[input]);
         lower[out + k] = result.lower;
@@ -605,7 +596,8 @@ void execute_row(const Row& row, std::int64_t begin, std::int64_t end,
           const double low_square = low * low;
           const double high_square = high * high;
           const double rounded_low = down(crosses ? 0.0 : minimum(low_square, high_square));
-          lower[out + k] = (crosses || elementwise_arithmetic) ? maximum(rounded_low, 0.0) : rounded_low;
+          lower[out + k] =
+              (crosses || elementwise_arithmetic) ? maximum(rounded_low, 0.0) : rounded_low;
           upper[out + k] = up(maximum(low_square, high_square));
         } else if (row.opcode == kSqrt) {
           if (high < 0.0) {
@@ -669,15 +661,14 @@ void execute_row(const Row& row, std::int64_t begin, std::int64_t end,
         lower[out + row.size + k] = upper[out + row.size + k] = invalid ? -1.0 : 0.0;
         if (integer) {
           result = integer_power({a_low, a_high}, std::fabs(b_low));
-          if (b_low < 0.0)
-            result = divide_interval(1.0, 1.0, result.lower, result.upper);
+          if (b_low < 0.0) result = divide_interval(1.0, 1.0, result.lower, result.upper);
         } else if (invalid) {
           result = {0.0, 0.0};
         } else {
           const auto logarithm = phx::mc::elementary::log(a_low, a_high);
           double product_low, product_high;
           phx::mc::interval::interval_product(b_low, b_high, logarithm.lower, logarithm.upper,
-                                               product_low, product_high);
+                                              product_low, product_high);
           const auto power = phx::mc::elementary::exp(product_low, product_high);
           result = {maximum(power.lower, 0.0), power.upper};
         }
@@ -686,14 +677,13 @@ void execute_row(const Row& row, std::int64_t begin, std::int64_t end,
       upper[out + k] = result.upper;
       continue;
     }
-    if (elementwise_arithmetic &&
-        (row.opcode == kAdd || row.opcode == kSubtract ||
-         row.opcode == kSubtractSame || row.opcode == kMultiply)) {
+    if (elementwise_arithmetic && (row.opcode == kAdd || row.opcode == kSubtract ||
+                                   row.opcode == kSubtractSame || row.opcode == kMultiply)) {
       if (row.opcode == kMultiply) {
         phx::mc::interval::interval_product(a_low, a_high, b_low, b_high, low, high);
       } else {
-        phx::mc::interval::interval_sum(a_low, a_high, b_low, b_high,
-                                        row.opcode != kAdd, low, high);
+        phx::mc::interval::interval_sum(a_low, a_high, b_low, b_high, row.opcode != kAdd, low,
+                                        high);
         if (row.opcode == kSubtractSame && std::isfinite(a_low) && std::isfinite(a_high))
           low = high = 0.0;
       }
@@ -760,8 +750,8 @@ void execute_row(const Row& row, std::int64_t begin, std::int64_t end,
   }
 }
 void execute_validated(const int64_t* instructions, int64_t instruction_count,
-                       const int64_t* indices, const double* parameters,
-                       double* lower, double* upper, bool elementwise_arithmetic = false) noexcept {
+                       const int64_t* indices, const double* parameters, double* lower,
+                       double* upper, bool elementwise_arithmetic = false) noexcept {
   for (int64_t row_index = 0; row_index < instruction_count; ++row_index) {
     const Row row = row_at(instructions, row_index);
     if (row.size == 0) continue;
@@ -777,8 +767,8 @@ void execute_validated(const int64_t* instructions, int64_t instruction_count,
             first = 1;
           }
           for (int64_t term = first; term < row.aux; ++term)
-            phx::mc::interval::interval_sum(low, high, lower[base + term],
-                                            upper[base + term], false, low, high);
+            phx::mc::interval::interval_sum(low, high, lower[base + term], upper[base + term],
+                                            false, low, high);
           lower[row.out + element] = low;
           upper[row.out + element] = high;
         } else {
@@ -814,7 +804,8 @@ bool event_holds(std::int64_t test, double low, double high) noexcept {
 void record_events(const int64_t* events, int64_t event_count, const int64_t* indices,
                    const double* lower, const double* upper, int64_t box_count,
                    std::uint8_t* smooth, std::uint8_t* continuous) noexcept {
-  for (int64_t box = 0; box < box_count; ++box) smooth[box] = continuous[box] = 1;
+  for (int64_t box = 0; box < box_count; ++box)
+    smooth[box] = continuous[box] = 1;
   for (int64_t row = 0; row < event_count; ++row) {
     const int64_t* fields = events + row * kEventFields;
     const bool jump = fields[0] == kJump;
@@ -869,21 +860,26 @@ void execute_float(const phx::mc::ProgramView& program, double* values, int64_t 
         case kReduceSum: {
           const int64_t base = row.a + k * row.aux;
           const double* first = column(base);
-          for (int64_t j = 0; j < count; ++j) out[j] = row.aux > 0 ? first[j] : 0.0;
+          for (int64_t j = 0; j < count; ++j)
+            out[j] = row.aux > 0 ? first[j] : 0.0;
           for (int64_t term = 1; term < row.aux; ++term) {
             const double* next = column(base + term);
-            for (int64_t j = 0; j < count; ++j) out[j] += next[j];
+            for (int64_t j = 0; j < count; ++j)
+              out[j] += next[j];
           }
           continue;
         }
         case kExtremumPair:
-          for (int64_t j = 0; j < count; ++j) out[j] = 0.0;
-          for (int64_t j = 0; j < count; ++j) column(row.out + row.size + k)[j] = 0.0;
+          for (int64_t j = 0; j < count; ++j)
+            out[j] = 0.0;
+          for (int64_t j = 0; j < count; ++j)
+            column(row.out + row.size + k)[j] = 0.0;
           continue;
         case kExtremumReduce:
           for (int64_t lane = 0; lane < row.b; ++lane) {
             double* flags = column(row.out + k * row.b + lane);
-            for (int64_t j = 0; j < count; ++j) flags[j] = 0.0;
+            for (int64_t j = 0; j < count; ++j)
+              flags[j] = 0.0;
           }
           continue;
         default:
@@ -893,48 +889,62 @@ void execute_float(const phx::mc::ProgramView& program, double* values, int64_t 
       switch (row.opcode) {
         case kGather:
         case kDecide:
-          for (int64_t j = 0; j < count; ++j) out[j] = a[j];
+          for (int64_t j = 0; j < count; ++j)
+            out[j] = a[j];
           continue;
         case kNegate:
-          for (int64_t j = 0; j < count; ++j) out[j] = -a[j];
+          for (int64_t j = 0; j < count; ++j)
+            out[j] = -a[j];
           continue;
         case kAbsolute:
-          for (int64_t j = 0; j < count; ++j) out[j] = std::fabs(a[j]);
+          for (int64_t j = 0; j < count; ++j)
+            out[j] = std::fabs(a[j]);
           continue;
         case kSquare:
-          for (int64_t j = 0; j < count; ++j) out[j] = a[j] * a[j];
+          for (int64_t j = 0; j < count; ++j)
+            out[j] = a[j] * a[j];
           continue;
         case kSqrt:
-          for (int64_t j = 0; j < count; ++j) out[j] = std::sqrt(a[j]);
+          for (int64_t j = 0; j < count; ++j)
+            out[j] = std::sqrt(a[j]);
           continue;
         case kReciprocal:
-          for (int64_t j = 0; j < count; ++j) out[j] = 1.0 / a[j];
+          for (int64_t j = 0; j < count; ++j)
+            out[j] = 1.0 / a[j];
           continue;
         case kSine:
-          for (int64_t j = 0; j < count; ++j) out[j] = std::sin(a[j]);
+          for (int64_t j = 0; j < count; ++j)
+            out[j] = std::sin(a[j]);
           continue;
         case kCosine:
-          for (int64_t j = 0; j < count; ++j) out[j] = std::cos(a[j]);
+          for (int64_t j = 0; j < count; ++j)
+            out[j] = std::cos(a[j]);
           continue;
         case kExp:
-          for (int64_t j = 0; j < count; ++j) out[j] = std::exp(a[j]);
+          for (int64_t j = 0; j < count; ++j)
+            out[j] = std::exp(a[j]);
           continue;
         case kLog:
-          for (int64_t j = 0; j < count; ++j) out[j] = std::log(a[j]);
+          for (int64_t j = 0; j < count; ++j)
+            out[j] = std::log(a[j]);
           continue;
         case kAtan:
-          for (int64_t j = 0; j < count; ++j) out[j] = std::atan(a[j]);
+          for (int64_t j = 0; j < count; ++j)
+            out[j] = std::atan(a[j]);
           continue;
         case kTan:
-          for (int64_t j = 0; j < count; ++j) out[j] = std::tan(a[j]);
+          for (int64_t j = 0; j < count; ++j)
+            out[j] = std::tan(a[j]);
           continue;
         case kAttain:
-          for (int64_t j = 0; j < count; ++j) out[j] = maximum(a[j], 1.0);
+          for (int64_t j = 0; j < count; ++j)
+            out[j] = maximum(a[j], 1.0);
           continue;
         case kSelect: {
           const double* first = column(row.b + k);
           const double* second = column(row.b + row.aux + k);
-          for (int64_t j = 0; j < count; ++j) out[j] = a[j] > 0.0 ? second[j] : first[j];
+          for (int64_t j = 0; j < count; ++j)
+            out[j] = a[j] > 0.0 ? second[j] : first[j];
           continue;
         }
         default:
@@ -943,25 +953,32 @@ void execute_float(const phx::mc::ProgramView& program, double* values, int64_t 
       const double* b = column(address(indices, row.b, row.b_index, k));
       switch (row.opcode) {
         case kAdd:
-          for (int64_t j = 0; j < count; ++j) out[j] = a[j] + b[j];
+          for (int64_t j = 0; j < count; ++j)
+            out[j] = a[j] + b[j];
           break;
         case kSubtract:
-          for (int64_t j = 0; j < count; ++j) out[j] = a[j] - b[j];
+          for (int64_t j = 0; j < count; ++j)
+            out[j] = a[j] - b[j];
           break;
         case kSubtractSame:
-          for (int64_t j = 0; j < count; ++j) out[j] = std::isfinite(a[j]) ? 0.0 : a[j] - b[j];
+          for (int64_t j = 0; j < count; ++j)
+            out[j] = std::isfinite(a[j]) ? 0.0 : a[j] - b[j];
           break;
         case kMultiply:
-          for (int64_t j = 0; j < count; ++j) out[j] = a[j] * b[j];
+          for (int64_t j = 0; j < count; ++j)
+            out[j] = a[j] * b[j];
           break;
         case kDivideElementwise:
-          for (int64_t j = 0; j < count; ++j) out[j] = a[j] / b[j];
+          for (int64_t j = 0; j < count; ++j)
+            out[j] = a[j] / b[j];
           break;
         case kMaximum:
-          for (int64_t j = 0; j < count; ++j) out[j] = maximum(a[j], b[j]);
+          for (int64_t j = 0; j < count; ++j)
+            out[j] = maximum(a[j], b[j]);
           break;
         case kMinimum:
-          for (int64_t j = 0; j < count; ++j) out[j] = minimum(a[j], b[j]);
+          for (int64_t j = 0; j < count; ++j)
+            out[j] = minimum(a[j], b[j]);
           break;
         case kCompare:
           for (int64_t j = 0; j < count; ++j)
@@ -973,7 +990,8 @@ void execute_float(const phx::mc::ProgramView& program, double* values, int64_t 
           break;
         default: {  // kPowerElementwise
           double* invalid = column(row.out + row.size + k);
-          for (int64_t j = 0; j < count; ++j) out[j] = float_power(a[j], b[j], invalid[j]);
+          for (int64_t j = 0; j < count; ++j)
+            out[j] = float_power(a[j], b[j], invalid[j]);
           break;
         }
       }
@@ -1037,7 +1055,8 @@ void jet_unary(const JetLayout& layout, const JetView& a, const JetView& out,
   double* first = s.first.data();
   double* second = s.second.data();
   const double* a0 = a.component(0);
-  for (int64_t j = 0; j < count; ++j) derivatives(a0[j], value[j], first[j], second[j]);
+  for (int64_t j = 0; j < count; ++j)
+    derivatives(a0[j], value[j], first[j], second[j]);
   for (int64_t i = 0; i < n; ++i)
     for (int64_t l = i; l < n; ++l) {
       const int64_t h = layout.hessian(i, l);
@@ -1045,15 +1064,18 @@ void jet_unary(const JetLayout& layout, const JetView& a, const JetView& out,
       const double* gi = a.component(layout.gradient(i));
       const double* gl = a.component(layout.gradient(l));
       double* oh = out.component(h);
-      for (int64_t j = 0; j < count; ++j) oh[j] = first[j] * ah[j] + second[j] * gi[j] * gl[j];
+      for (int64_t j = 0; j < count; ++j)
+        oh[j] = first[j] * ah[j] + second[j] * gi[j] * gl[j];
     }
   for (int64_t i = 0; i < n; ++i) {
     const double* gi = a.component(layout.gradient(i));
     double* og = out.component(layout.gradient(i));
-    for (int64_t j = 0; j < count; ++j) og[j] = first[j] * gi[j];
+    for (int64_t j = 0; j < count; ++j)
+      og[j] = first[j] * gi[j];
   }
   double* o0 = out.component(0);
-  for (int64_t j = 0; j < count; ++j) o0[j] = value[j];
+  for (int64_t j = 0; j < count; ++j)
+    o0[j] = value[j];
 }
 
 // a * b: g = a g_b + b g_a, H = a H_b + b H_a + g_a g_b^T + g_b g_a^T.
@@ -1080,10 +1102,12 @@ void jet_multiply(const JetLayout& layout, const JetView& a, const JetView& b,
     const double* agi = a.component(layout.gradient(i));
     const double* bgi = b.component(layout.gradient(i));
     double* og = out.component(layout.gradient(i));
-    for (int64_t j = 0; j < count; ++j) og[j] = a0[j] * bgi[j] + b0[j] * agi[j];
+    for (int64_t j = 0; j < count; ++j)
+      og[j] = a0[j] * bgi[j] + b0[j] * agi[j];
   }
   double* o0 = out.component(0);
-  for (int64_t j = 0; j < count; ++j) o0[j] = a0[j] * b0[j];
+  for (int64_t j = 0; j < count; ++j)
+    o0[j] = a0[j] * b0[j];
 }
 
 // a / b from f b = a: g_f = (g_a - f g_b) / b, H_f = (H_a - f H_b - g_f g_b^T - g_b g_f^T) / b.
@@ -1094,12 +1118,14 @@ void jet_divide(const JetLayout& layout, const JetView& a, const JetView& b,
   const double* a0 = a.component(0);
   const double* b0 = b.component(0);
   double* f = out.component(0);
-  for (int64_t j = 0; j < count; ++j) f[j] = a0[j] / b0[j];
+  for (int64_t j = 0; j < count; ++j)
+    f[j] = a0[j] / b0[j];
   for (int64_t i = 0; i < n; ++i) {
     const double* agi = a.component(layout.gradient(i));
     const double* bgi = b.component(layout.gradient(i));
     double* og = out.component(layout.gradient(i));
-    for (int64_t j = 0; j < count; ++j) og[j] = (agi[j] - f[j] * bgi[j]) / b0[j];
+    for (int64_t j = 0; j < count; ++j)
+      og[j] = (agi[j] - f[j] * bgi[j]) / b0[j];
   }
   for (int64_t i = 0; i < n; ++i)
     for (int64_t l = i; l < n; ++l) {
@@ -1133,14 +1159,17 @@ void jet_linear(const JetLayout& layout, const JetView& a, const JetView& b, dou
     const double* x = a.component(c);
     const double* y = b.component(c);
     double* z = out.component(c);
-    for (int64_t j = 0; j < a.count; ++j) z[j] = x[j] + sign * y[j];
+    for (int64_t j = 0; j < a.count; ++j)
+      z[j] = x[j] + sign * y[j];
   }
 }
 
 void jet_constant(const JetLayout& layout, const JetView& out, const double* values) noexcept {
-  for (int64_t j = 0; j < out.count; ++j) out.component(0)[j] = values[j];
+  for (int64_t j = 0; j < out.count; ++j)
+    out.component(0)[j] = values[j];
   for (int64_t c = 1; c < layout.components(); ++c)
-    for (int64_t j = 0; j < out.count; ++j) out.component(c)[j] = 0.0;
+    for (int64_t j = 0; j < out.count; ++j)
+      out.component(c)[j] = 0.0;
 }
 
 void execute_jet(const int64_t* instructions, int64_t instruction_count, const int64_t* indices,
@@ -1161,7 +1190,8 @@ void execute_jet(const int64_t* instructions, int64_t instruction_count, const i
               z[j] = row.aux > 0 ? entry(base).component(c)[j] : 0.0;
             for (int64_t term = 1; term < row.aux; ++term) {
               const double* x = entry(base + term).component(c);
-              for (int64_t j = 0; j < count; ++j) z[j] += x[j];
+              for (int64_t j = 0; j < count; ++j)
+                z[j] += x[j];
             }
           }
           continue;
@@ -1244,7 +1274,8 @@ void execute_jet(const int64_t* instructions, int64_t instruction_count, const i
           continue;
         case kAttain:
           scratch.resize(static_cast<std::size_t>(count));
-          for (int64_t j = 0; j < count; ++j) scratch[static_cast<std::size_t>(j)] = maximum(av[j], 1.0);
+          for (int64_t j = 0; j < count; ++j)
+            scratch[static_cast<std::size_t>(j)] = maximum(av[j], 1.0);
           jet_constant(layout, out, scratch.data());
           continue;
         case kSelect: {
@@ -1318,15 +1349,19 @@ void execute_jet(const int64_t* instructions, int64_t instruction_count, const i
               const double p = bv[j];
               const double value = std::pow(x, p);
               const double first = p == 0.0 ? 0.0 : p * std::pow(x, p - 1.0);
-              const double second = (p == 0.0 || p == 1.0) ? 0.0 : p * (p - 1.0) * std::pow(x, p - 2.0);
+              const double second =
+                  (p == 0.0 || p == 1.0) ? 0.0 : p * (p - 1.0) * std::pow(x, p - 2.0);
               double gradient[3] = {0.0, 0.0, 0.0};
-              for (int64_t i = 0; i < n; ++i) gradient[i] = a.component(layout.gradient(i))[j];
+              for (int64_t i = 0; i < n; ++i)
+                gradient[i] = a.component(layout.gradient(i))[j];
               for (int64_t i = 0; i < n; ++i)
                 for (int64_t l = i; l < n; ++l) {
                   const int64_t h = layout.hessian(i, l);
-                  out.component(h)[j] = first * a.component(h)[j] + second * gradient[i] * gradient[l];
+                  out.component(h)[j] =
+                      first * a.component(h)[j] + second * gradient[i] * gradient[l];
                 }
-              for (int64_t i = 0; i < n; ++i) out.component(layout.gradient(i))[j] = first * gradient[i];
+              for (int64_t i = 0; i < n; ++i)
+                out.component(layout.gradient(i))[j] = first * gradient[i];
               out.component(0)[j] = value;
             }
           } else {
@@ -1355,16 +1390,15 @@ void execute_jet(const int64_t* instructions, int64_t instruction_count, const i
 bool phx::mc::batch_admissible(const int64_t* instructions, int64_t instruction_count) noexcept {
   for (int64_t row = 0; row < instruction_count; ++row) {
     const std::int64_t opcode = row_at(instructions, row).opcode;
-    if (opcode < 0 || opcode >= 64 || !(kBatchOpcodes & (std::uint64_t{1} << opcode)))
-      return false;
+    if (opcode < 0 || opcode >= 64 || !(kBatchOpcodes & (std::uint64_t{1} << opcode))) return false;
   }
   return true;
 }
 
-int32_t phx::mc::PreparedIntervalProgram::bind(
-    const int64_t* instructions, int64_t instruction_count, const int64_t* indices,
-    int64_t index_count, const double* parameters, int64_t parameter_count,
-    int64_t workspace_size) {
+int32_t phx::mc::PreparedIntervalProgram::bind(const int64_t* instructions,
+                                               int64_t instruction_count, const int64_t* indices,
+                                               int64_t index_count, const double* parameters,
+                                               int64_t parameter_count, int64_t workspace_size) {
   workspace_size_ = -1;
   events_.clear();
   return phx::mc::guarded([&]() -> int32_t {
@@ -1375,8 +1409,7 @@ int32_t phx::mc::PreparedIntervalProgram::bind(
         !phx::mc::addressable(parameter_count, 1, sizeof(double)) ||
         !phx::mc::addressable(workspace_size, 1, sizeof(double)) ||
         (instruction_count > 0 && instructions == nullptr) ||
-        (index_count > 0 && indices == nullptr) ||
-        (parameter_count > 0 && parameters == nullptr))
+        (index_count > 0 && indices == nullptr) || (parameter_count > 0 && parameters == nullptr))
       return PHX_MC_INVALID_ARGUMENT;
     std::vector<int64_t> owned_instructions, owned_indices;
     std::vector<double> owned_parameters;
@@ -1395,8 +1428,8 @@ int32_t phx::mc::PreparedIntervalProgram::bind(
   });
 }
 
-int32_t phx::mc::PreparedIntervalProgram::execute(
-    double* lower, double* upper, int64_t workspace_size) const {
+int32_t phx::mc::PreparedIntervalProgram::execute(double* lower, double* upper,
+                                                  int64_t workspace_size) const {
   return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
@@ -1409,15 +1442,14 @@ int32_t phx::mc::PreparedIntervalProgram::execute(
   });
 }
 
-int32_t phx::mc::PreparedIntervalProgram::bind_events(const int64_t* events,
-                                                      int64_t event_count) {
+int32_t phx::mc::PreparedIntervalProgram::bind_events(const int64_t* events, int64_t event_count) {
   events_.clear();
   return phx::mc::guarded([&]() -> int32_t {
     if (workspace_size_ < 0 || !phx::mc::addressable(event_count, kEventFields, sizeof(int64_t)) ||
         (event_count > 0 && events == nullptr))
       return PHX_MC_INVALID_ARGUMENT;
-    if (!events_valid(events, event_count, indices_.data(),
-                      static_cast<int64_t>(indices_.size()), workspace_size_, 1))
+    if (!events_valid(events, event_count, indices_.data(), static_cast<int64_t>(indices_.size()),
+                      workspace_size_, 1))
       return PHX_MC_INVALID_INPUT;
     if (event_count) events_.assign(events, events + event_count * kEventFields);
     return PHX_MC_OK;
@@ -1460,8 +1492,7 @@ int32_t phx_mc_interval_program_execute(const int64_t* instructions, int64_t ins
       return PHX_MC_INVALID_ARGUMENT;
     }
     if ((instruction_count > 0 && instructions == nullptr) ||
-        (index_count > 0 && indices == nullptr) ||
-        (parameter_count > 0 && parameters == nullptr) ||
+        (index_count > 0 && indices == nullptr) || (parameter_count > 0 && parameters == nullptr) ||
         (workspace_size > 0 && (lower == nullptr || upper == nullptr))) {
       return PHX_MC_INVALID_ARGUMENT;
     }
@@ -1480,21 +1511,18 @@ int32_t phx_mc_interval_program_batch(const int64_t* instructions, int64_t instr
                                       double* lower, double* upper, int64_t workspace_size,
                                       int64_t count, int32_t parallelism) {
   return phx::mc::guarded([&]() -> int32_t {
-    if (parallelism < 1 ||
-        !phx::mc::addressable(instruction_count, kFields, sizeof(int64_t)) ||
+    if (parallelism < 1 || !phx::mc::addressable(instruction_count, kFields, sizeof(int64_t)) ||
         !phx::mc::addressable(index_count, 1, sizeof(int64_t)) ||
         !phx::mc::addressable(parameter_count, 1, sizeof(double)) ||
         !phx::mc::addressable(count, workspace_size, sizeof(double)) ||
         (instruction_count > 0 && instructions == nullptr) ||
-        (index_count > 0 && indices == nullptr) ||
-        (parameter_count > 0 && parameters == nullptr) ||
+        (index_count > 0 && indices == nullptr) || (parameter_count > 0 && parameters == nullptr) ||
         (count > 0 && workspace_size > 0 && (lower == nullptr || upper == nullptr)))
       return PHX_MC_INVALID_ARGUMENT;
     if (!program_valid(instructions, instruction_count, indices, index_count, parameters,
                        parameter_count, workspace_size))
       return PHX_MC_INVALID_INPUT;
-    if (!phx::mc::batch_admissible(instructions, instruction_count))
-      return PHX_MC_INVALID_INPUT;
+    if (!phx::mc::batch_admissible(instructions, instruction_count)) return PHX_MC_INVALID_INPUT;
     if (count == 0 || workspace_size == 0) return PHX_MC_OK;
     return phx::mc::parallel_for(
         static_cast<std::size_t>(count), {64, static_cast<uint32_t>(parallelism)},
@@ -1510,11 +1538,12 @@ int32_t phx_mc_interval_program_batch(const int64_t* instructions, int64_t instr
   });
 }
 
-int32_t phx_mc_interval_program_branches(
-    const int64_t* instructions, int64_t instruction_count, const int64_t* indices,
-    int64_t index_count, const double* parameters, int64_t parameter_count, double* lower,
-    double* upper, int64_t workspace_size, const int64_t* events, int64_t event_count,
-    int64_t box_count, uint8_t* smooth, uint8_t* continuous) {
+int32_t phx_mc_interval_program_branches(const int64_t* instructions, int64_t instruction_count,
+                                         const int64_t* indices, int64_t index_count,
+                                         const double* parameters, int64_t parameter_count,
+                                         double* lower, double* upper, int64_t workspace_size,
+                                         const int64_t* events, int64_t event_count,
+                                         int64_t box_count, uint8_t* smooth, uint8_t* continuous) {
   return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
@@ -1527,8 +1556,7 @@ int32_t phx_mc_interval_program_branches(
       return PHX_MC_INVALID_ARGUMENT;
     }
     if ((instruction_count > 0 && instructions == nullptr) ||
-        (index_count > 0 && indices == nullptr) ||
-        (parameter_count > 0 && parameters == nullptr) ||
+        (index_count > 0 && indices == nullptr) || (parameter_count > 0 && parameters == nullptr) ||
         (workspace_size > 0 && (lower == nullptr || upper == nullptr)) ||
         (event_count > 0 && events == nullptr) ||
         (box_count > 0 && (smooth == nullptr || continuous == nullptr))) {
@@ -1564,40 +1592,36 @@ namespace {
 constexpr int64_t kPointBlock = 256;
 
 int32_t point_arguments_valid(const int64_t* instructions, int64_t instruction_count,
-                              const int64_t* indices, int64_t index_count,
-                              const double* parameters, int64_t parameter_count,
-                              const double* seeds, int64_t workspace_size,
+                              const int64_t* indices, int64_t index_count, const double* parameters,
+                              int64_t parameter_count, const double* seeds, int64_t workspace_size,
                               int64_t input_dimension, const double* points, int64_t count,
-                              const int64_t* outputs, int64_t output_count,
-                              const double* result, int64_t result_width) {
+                              const int64_t* outputs, int64_t output_count, const double* result,
+                              int64_t result_width) {
   if (!phx::mc::addressable(workspace_size, 1, sizeof(double)) ||
       !phx::mc::addressable(count, input_dimension, sizeof(double)) ||
       !phx::mc::addressable(count, result_width, sizeof(double)) ||
       (workspace_size > 0 && seeds == nullptr) || (count > 0 && points == nullptr) ||
       (count > 0 && result_width > 0 && result == nullptr))
     return PHX_MC_INVALID_ARGUMENT;
-  return phx::mc::validate_point_program(instructions, instruction_count, indices,
-                                         index_count, parameters, parameter_count,
-                                         workspace_size, input_dimension, outputs,
-                                         output_count);
+  return phx::mc::validate_point_program(instructions, instruction_count, indices, index_count,
+                                         parameters, parameter_count, workspace_size,
+                                         input_dimension, outputs, output_count);
 }
 
 }  // namespace
 
-int32_t phx::mc::validate_point_program(const int64_t* instructions,
-                                        int64_t instruction_count, const int64_t* indices,
-                                        int64_t index_count, const double* parameters,
-                                        int64_t parameter_count, int64_t workspace_size,
-                                        int64_t input_dimension, const int64_t* outputs,
-                                        int64_t output_count) {
+int32_t phx::mc::validate_point_program(const int64_t* instructions, int64_t instruction_count,
+                                        const int64_t* indices, int64_t index_count,
+                                        const double* parameters, int64_t parameter_count,
+                                        int64_t workspace_size, int64_t input_dimension,
+                                        const int64_t* outputs, int64_t output_count) {
   if (!phx::mc::addressable(instruction_count, kFields, sizeof(int64_t)) ||
       !phx::mc::addressable(index_count, 1, sizeof(int64_t)) ||
       !phx::mc::addressable(parameter_count, 1, sizeof(double)) ||
       !phx::mc::addressable(workspace_size, 1, sizeof(double)) || input_dimension < 1 ||
       input_dimension > workspace_size || output_count < 0 ||
       (instruction_count > 0 && instructions == nullptr) ||
-      (index_count > 0 && indices == nullptr) ||
-      (parameter_count > 0 && parameters == nullptr) ||
+      (index_count > 0 && indices == nullptr) || (parameter_count > 0 && parameters == nullptr) ||
       (output_count > 0 && outputs == nullptr))
     return PHX_MC_INVALID_ARGUMENT;
   for (int64_t k = 0; k < output_count; ++k)
@@ -1608,8 +1632,8 @@ int32_t phx::mc::validate_point_program(const int64_t* instructions,
   return PHX_MC_OK;
 }
 
-void phx::mc::evaluate_point(const ProgramView& program, const double* points,
-                             int64_t count, double* result, PointWorkspace& workspace) {
+void phx::mc::evaluate_point(const ProgramView& program, const double* points, int64_t count,
+                             double* result, PointWorkspace& workspace) {
   const int64_t capacity = std::min(kPointBlock, count);
   const auto needed = static_cast<std::size_t>(program.workspace_size * capacity);
   if (workspace.values.size() < needed) workspace.values.resize(needed);
@@ -1622,8 +1646,7 @@ void phx::mc::evaluate_point(const ProgramView& program, const double* points,
     execute_float(program, values, block);
     for (int64_t j = 0; j < block; ++j)
       for (int64_t k = 0; k < program.output_count; ++k)
-        result[(start + j) * program.output_count + k] =
-            values[program.outputs[k] * block + j];
+        result[(start + j) * program.output_count + k] = values[program.outputs[k] * block + j];
   }
 }
 
@@ -1645,11 +1668,12 @@ void phx::mc::evaluate_jet(const ProgramView& program, const double* points, int
     }
     for (int64_t d = 0; d < program.input_dimension; ++d) {
       double* base = values + d * width;
-      for (int64_t j = 0; j < block; ++j) base[j] = points[(start + j) * program.input_dimension + d];
+      for (int64_t j = 0; j < block; ++j)
+        base[j] = points[(start + j) * program.input_dimension + d];
       std::fill_n(base + layout.gradient(d) * block, block, 1.0);
     }
-    execute_jet(program.instructions, program.instruction_count, program.indices, layout,
-                values, block, workspace.scratch);
+    execute_jet(program.instructions, program.instruction_count, program.indices, layout, values,
+                block, workspace.scratch);
     for (int64_t j = 0; j < block; ++j)
       for (int64_t k = 0; k < program.output_count; ++k)
         for (int64_t c = 0; c < components; ++c)
@@ -1667,14 +1691,13 @@ int32_t phx_mc_program_evaluate(const int64_t* instructions, int64_t instruction
                                 int64_t input_dimension, const double* points, int64_t count,
                                 const int64_t* outputs, int64_t output_count, double* result) {
   return phx::mc::guarded([&]() -> int32_t {
-    const int32_t status = point_arguments_valid(
-        instructions, instruction_count, indices, index_count, parameters, parameter_count,
-        seeds, workspace_size, input_dimension, points, count, outputs, output_count, result,
-        output_count);
+    const int32_t status =
+        point_arguments_valid(instructions, instruction_count, indices, index_count, parameters,
+                              parameter_count, seeds, workspace_size, input_dimension, points,
+                              count, outputs, output_count, result, output_count);
     if (status != PHX_MC_OK) return status;
-    const phx::mc::ProgramView program{instructions,   instruction_count, indices,
-                                       seeds,          workspace_size,    input_dimension,
-                                       outputs,        output_count};
+    const phx::mc::ProgramView program{instructions,   instruction_count, indices, seeds,
+                                       workspace_size, input_dimension,   outputs, output_count};
     phx::mc::PointWorkspace workspace;
     phx::mc::evaluate_point(program, points, count, result, workspace);
     return PHX_MC_OK;
@@ -1691,14 +1714,13 @@ int32_t phx_mc_program_jet(const int64_t* instructions, int64_t instruction_coun
     const int64_t components = phx::mc::jet_components(input_dimension);
     if (!phx::mc::addressable(output_count, components, sizeof(double)))
       return PHX_MC_INVALID_ARGUMENT;
-    const int32_t status = point_arguments_valid(
-        instructions, instruction_count, indices, index_count, parameters, parameter_count,
-        seeds, workspace_size, input_dimension, points, count, outputs, output_count, result,
-        output_count * components);
+    const int32_t status =
+        point_arguments_valid(instructions, instruction_count, indices, index_count, parameters,
+                              parameter_count, seeds, workspace_size, input_dimension, points,
+                              count, outputs, output_count, result, output_count * components);
     if (status != PHX_MC_OK) return status;
-    const phx::mc::ProgramView program{instructions,   instruction_count, indices,
-                                       seeds,          workspace_size,    input_dimension,
-                                       outputs,        output_count};
+    const phx::mc::ProgramView program{instructions,   instruction_count, indices, seeds,
+                                       workspace_size, input_dimension,   outputs, output_count};
     phx::mc::PointWorkspace workspace;
     phx::mc::evaluate_jet(program, points, count, result, workspace);
     return PHX_MC_OK;

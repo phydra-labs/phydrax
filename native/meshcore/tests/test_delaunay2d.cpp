@@ -48,11 +48,9 @@ Result collect(int32_t status, phx_mc_mesh* mesh) {
   result.vertex_map.resize(static_cast<std::size_t>(input_count));
   PHX_CHECK(phx_mc_mesh_copy_points(mesh, point_count, result.points.data()) == PHX_MC_OK);
   PHX_CHECK(phx_mc_mesh_copy_cells(mesh, cell_count, result.cells.data()) == PHX_MC_OK);
-  PHX_CHECK(phx_mc_mesh_copy_vertex_map(mesh, input_count, result.vertex_map.data()) ==
-            PHX_MC_OK);
+  PHX_CHECK(phx_mc_mesh_copy_vertex_map(mesh, input_count, result.vertex_map.data()) == PHX_MC_OK);
   std::vector<int32_t> segments(result.cells.size());
-  PHX_CHECK(phx_mc_mesh_copy_cell_segments(
-                mesh, cell_count, segments.data()) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_mesh_copy_cell_segments(mesh, cell_count, segments.data()) == PHX_MC_OK);
   PHX_CHECK(std::all_of(segments.begin(), segments.end(), [](int32_t s) { return s == -1; }));
   phx_mc_mesh_free(mesh);
   return result;
@@ -60,16 +58,16 @@ Result collect(int32_t status, phx_mc_mesh* mesh) {
 
 Result delaunay(const std::vector<double>& points) {
   phx_mc_mesh* mesh = nullptr;
-  const int32_t status = phx_mc_delaunay_2d(
-      static_cast<int64_t>(points.size() / 2), points.data(), &mesh);
+  const int32_t status =
+      phx_mc_delaunay_2d(static_cast<int64_t>(points.size() / 2), points.data(), &mesh);
   PHX_CHECK((status == PHX_MC_OK) == (mesh != nullptr));
   return collect(status, mesh);
 }
 
 Result regular(const std::vector<double>& points, const std::vector<double>& weights) {
   phx_mc_mesh* mesh = nullptr;
-  const int32_t status = phx_mc_regular_2d(
-      static_cast<int64_t>(points.size() / 2), points.data(), weights.data(), &mesh);
+  const int32_t status = phx_mc_regular_2d(static_cast<int64_t>(points.size() / 2), points.data(),
+                                           weights.data(), &mesh);
   PHX_CHECK((status == PHX_MC_OK) == (mesh != nullptr));
   return collect(status, mesh);
 }
@@ -88,6 +86,7 @@ struct HullPoint {
 // Twice the area of the convex hull (Andrew's monotone chain, exact turns).
 double hull_twice_area(const std::vector<double>& points) {
   std::vector<HullPoint> p;
+  p.reserve(points.size() / 2);
   for (std::size_t k = 0; k < points.size() / 2; ++k) {
     p.push_back({points[2 * k], points[2 * k + 1]});
   }
@@ -101,11 +100,13 @@ double hull_twice_area(const std::vector<double>& points) {
     return orient2d(pa, pb, pc);
   };
   for (std::size_t i = 0; i < p.size(); ++i) {
-    while (count >= 2 && turn(hull[count - 2], hull[count - 1], p[i]) <= 0) --count;
+    while (count >= 2 && turn(hull[count - 2], hull[count - 1], p[i]) <= 0)
+      --count;
     hull[count++] = p[i];
   }
   for (std::size_t i = p.size() - 1, lower = count + 1; i-- > 0;) {
-    while (count >= lower && turn(hull[count - 2], hull[count - 1], p[i]) <= 0) --count;
+    while (count >= lower && turn(hull[count - 2], hull[count - 1], p[i]) <= 0)
+      --count;
     hull[count++] = p[i];
   }
   double area = 0.0;
@@ -149,7 +150,8 @@ void check_triangulation(const std::vector<double>& points, const Result& r) {
     const int32_t target = r.vertex_map[i];
     if (target >= 0) {
       PHX_CHECK(used.count(target) == 1);
-      PHX_CHECK(at(points, target)[0] == points[2 * i] && at(points, target)[1] == points[2 * i + 1]);
+      PHX_CHECK(at(points, target)[0] == points[2 * i] &&
+                at(points, target)[1] == points[2 * i + 1]);
     }
   }
 }
@@ -157,7 +159,8 @@ void check_triangulation(const std::vector<double>& points, const Result& r) {
 // Every vertex lies outside or on every circumcircle (exact).
 void check_empty_circles(const std::vector<double>& points, const Result& r) {
   std::set<int32_t> used;
-  for (int32_t v : r.cells) used.insert(v);
+  for (int32_t v : r.cells)
+    used.insert(v);
   for (std::size_t c = 0; c < r.cells.size() / 3; ++c) {
     const int32_t* v = r.cells.data() + 3 * c;
     for (int32_t p : used) {
@@ -168,7 +171,8 @@ void check_empty_circles(const std::vector<double>& points, const Result& r) {
 
 std::vector<double> random_points(std::size_t count, std::uint64_t seed) {
   std::vector<double> points(2 * count);
-  for (double& x : points) x = uniform(seed);
+  for (double& x : points)
+    x = uniform(seed);
   return points;
 }
 
@@ -179,7 +183,8 @@ void test_random_empty_circle() {
   check_triangulation(points, r);
   check_empty_circles(points, r);
   PHX_CHECK(r.points == points);
-  for (std::size_t i = 0; i < r.vertex_map.size(); ++i) PHX_CHECK(r.vertex_map[i] == static_cast<int32_t>(i));
+  for (std::size_t i = 0; i < r.vertex_map.size(); ++i)
+    PHX_CHECK(r.vertex_map[i] == static_cast<int32_t>(i));
 }
 
 void test_lattice() {
@@ -205,8 +210,8 @@ void test_lattice() {
 
 void test_cocircular() {
   // Twelve integer points on the circle of radius 5 plus the center.
-  const std::vector<double> points = {5, 0, 4, 3, 3, 4, 0, 5, -3, 4, -4, 3, -5, 0,
-                                      -4, -3, -3, -4, 0, -5, 3, -4, 4, -3};
+  const std::vector<double> points = {5,  0, 4,  3,  3,  4,  0, 5,  -3, 4,  -4, 3,
+                                      -5, 0, -4, -3, -3, -4, 0, -5, 3,  -4, 4,  -3};
   const Result r = delaunay(points);
   PHX_CHECK(r.status == PHX_MC_OK);
   PHX_CHECK(r.cells.size() / 3 == 10);
@@ -244,8 +249,8 @@ void test_degenerate_and_arguments() {
 }
 
 bool same_result(const Result& left, const Result& right) {
-  return left.status == right.status && left.points == right.points &&
-         left.cells == right.cells && left.vertex_map == right.vertex_map;
+  return left.status == right.status && left.points == right.points && left.cells == right.cells &&
+         left.vertex_map == right.vertex_map;
 }
 
 // Quarter-turn images of random points: every orbit is exactly cocircular
@@ -256,7 +261,8 @@ std::vector<double> rotated_orbits(std::size_t orbits, std::uint64_t seed) {
     const double x = 2.0 * uniform(seed) - 1.0;
     const double y = 2.0 * uniform(seed) - 1.0;
     const double images[4][2] = {{x, y}, {-y, x}, {-x, -y}, {y, -x}};
-    for (const auto& image : images) points.insert(points.end(), image, image + 2);
+    for (const auto& image : images)
+      points.insert(points.end(), image, image + 2);
   }
   return points;
 }
@@ -289,13 +295,15 @@ void test_floating_point_hazards() {
 
 void test_duplicates() {
   std::vector<double> points = random_points(50, 3);
-  points.insert(points.end(), {points[10], points[11], points[0], points[1], points[10], points[11]});
+  points.insert(points.end(),
+                {points[10], points[11], points[0], points[1], points[10], points[11]});
   const Result r = delaunay(points);
   PHX_CHECK(r.status == PHX_MC_OK);
   PHX_CHECK(r.vertex_map[50] == 5);
   PHX_CHECK(r.vertex_map[51] == 0);
   PHX_CHECK(r.vertex_map[52] == 5);
-  for (int32_t v : r.cells) PHX_CHECK(v < 50);
+  for (int32_t v : r.cells)
+    PHX_CHECK(v < 50);
   check_triangulation(points, r);
   check_empty_circles(points, r);
 }
@@ -303,7 +311,8 @@ void test_duplicates() {
 std::set<std::vector<int32_t>> relabeled(const Result& r, const std::vector<int32_t>& label) {
   std::set<std::vector<int32_t>> cells;
   for (std::size_t c = 0; c < r.cells.size() / 3; ++c) {
-    std::vector<int32_t> v = {label[r.cells[3 * c]], label[r.cells[3 * c + 1]], label[r.cells[3 * c + 2]]};
+    std::vector<int32_t> v = {label[r.cells[3 * c]], label[r.cells[3 * c + 1]],
+                              label[r.cells[3 * c + 2]]};
     std::rotate(v.begin(), std::min_element(v.begin(), v.end()), v.end());
     cells.insert(v);
   }
@@ -318,7 +327,8 @@ void test_determinism() {
   // A permutation of generic points yields the same triangles.
   const std::size_t n = points.size() / 2;
   std::vector<int32_t> permutation(n);
-  for (std::size_t i = 0; i < n; ++i) permutation[i] = static_cast<int32_t>((i * 7919) % n);
+  for (std::size_t i = 0; i < n; ++i)
+    permutation[i] = static_cast<int32_t>((i * 7919) % n);
   std::vector<double> permuted(points.size());
   for (std::size_t i = 0; i < n; ++i) {
     permuted[2 * i] = points[2 * permutation[i]];
@@ -326,7 +336,8 @@ void test_determinism() {
   }
   const Result third = delaunay(permuted);
   std::vector<int32_t> identity(n);
-  for (std::size_t i = 0; i < n; ++i) identity[i] = static_cast<int32_t>(i);
+  for (std::size_t i = 0; i < n; ++i)
+    identity[i] = static_cast<int32_t>(i);
   PHX_CHECK(relabeled(first, identity) == relabeled(third, permutation));
 }
 
@@ -338,7 +349,8 @@ void test_regular_zero_weights_is_delaunay() {
       points.push_back(j);
     }
   const std::vector<double> random = random_points(100, 9);
-  for (double x : random) points.push_back(11.0 * x);
+  for (double x : random)
+    points.push_back(11.0 * x);
   const std::vector<double> weights(points.size() / 2, 0.0);
   const Result d = delaunay(points);
   const Result w = regular(points, weights);
@@ -377,8 +389,10 @@ void test_regular_random() {
   std::uint64_t seed = 21;
   const std::size_t n = 400;
   std::vector<double> points(2 * n), weights(n);
-  for (double& x : points) x = uniform(seed);
-  for (double& w : weights) w = 0.004 * uniform(seed);
+  for (double& x : points)
+    x = uniform(seed);
+  for (double& w : weights)
+    w = 0.004 * uniform(seed);
   const Result r = regular(points, weights);
   PHX_CHECK(r.status == PHX_MC_OK);
   check_triangulation(points, r);
@@ -411,8 +425,8 @@ void test_caller_owned_cells_refuse_insufficient_capacity_atomically() {
             PHX_MC_CAPACITY_EXCEEDED);
   PHX_CHECK(count == -1);
   PHX_CHECK(std::all_of(cells.begin(), cells.end(), [](int32_t value) { return value == -1; }));
-  PHX_CHECK(std::all_of(vertex_map.begin(), vertex_map.end(),
-                        [](int32_t value) { return value == -1; }));
+  PHX_CHECK(
+      std::all_of(vertex_map.begin(), vertex_map.end(), [](int32_t value) { return value == -1; }));
   PHX_CHECK(phx_mc_delaunay_2d_into(5, points, 3, cells.data(), vertex_map.data(), &count) ==
             PHX_MC_OK);
   PHX_CHECK(count == 3);

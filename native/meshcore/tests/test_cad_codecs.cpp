@@ -137,9 +137,8 @@ void test_step_schemas_and_values() {
 
   // AP214, AP242, UNKNOWN schemas.
   auto check_schema = [](const char* schema_literal, StepSchemaKind expected) {
-    const std::string s =
-        std::string("ISO-10303-21;HEADER;FILE_SCHEMA(('") + schema_literal +
-        "'));ENDSEC;DATA;ENDSEC;END-ISO-10303-21;";
+    const std::string s = std::string("ISO-10303-21;HEADER;FILE_SCHEMA(('") + schema_literal +
+                          "'));ENDSEC;DATA;ENDSEC;END-ISO-10303-21;";
     StepDocument d;
     StepParseError e;
     PHX_CHECK(parse_step(s.data(), static_cast<int64_t>(s.size()), d, e));
@@ -190,7 +189,9 @@ void test_step_complex_bspline_and_escapes() {
   std::string decoded;
   std::string dec_err;
   PHX_CHECK(decode_step_string(doc.slice(doc.values[p1.arg_offset].raw_span), decoded, dec_err));
-  const std::string expected = std::string("P\\0\xCE\xB1" "A\xC2\xA1");
+  const std::string expected = std::string(
+      "P\\0\xCE\xB1"
+      "A\xC2\xA1");
   PHX_CHECK(decoded == expected);
 }
 
@@ -263,8 +264,8 @@ void test_step_refusals() {
         StepErrorKind::kCyclicReference);
     PHX_CHECK(err.entity_id == 20);
     PHX_CHECK(err.ref_chain.size() == 4U);
-    PHX_CHECK(err.ref_chain[0] == 20 && err.ref_chain[1] == 30 &&
-              err.ref_chain[2] == 40 && err.ref_chain[3] == 20);
+    PHX_CHECK(err.ref_chain[0] == 20 && err.ref_chain[1] == 30 && err.ref_chain[2] == 40 &&
+              err.ref_chain[3] == 20);
   }
 
   // Duplicate #id
@@ -277,17 +278,20 @@ void test_step_refusals() {
   }
 
   // Non-positive #id (definition and reference)
-  expect_err("ISO-10303-21;HEADER;FILE_SCHEMA(('AP214'));ENDSEC;"
-             "DATA;#0=A();ENDSEC;END-ISO-10303-21;",
-             StepErrorKind::kInvalidEntityId);
-  expect_err("ISO-10303-21;HEADER;FILE_SCHEMA(('AP214'));ENDSEC;"
-             "DATA;#1=A(#0);ENDSEC;END-ISO-10303-21;",
-             StepErrorKind::kInvalidEntityId);
+  expect_err(
+      "ISO-10303-21;HEADER;FILE_SCHEMA(('AP214'));ENDSEC;"
+      "DATA;#0=A();ENDSEC;END-ISO-10303-21;",
+      StepErrorKind::kInvalidEntityId);
+  expect_err(
+      "ISO-10303-21;HEADER;FILE_SCHEMA(('AP214'));ENDSEC;"
+      "DATA;#1=A(#0);ENDSEC;END-ISO-10303-21;",
+      StepErrorKind::kInvalidEntityId);
 
   // Duplicate partial entity in complex instance
-  expect_err("ISO-10303-21;HEADER;FILE_SCHEMA(('AP214'));ENDSEC;"
-             "DATA;#1=(A() A());ENDSEC;END-ISO-10303-21;",
-             StepErrorKind::kDuplicateComplexPart);
+  expect_err(
+      "ISO-10303-21;HEADER;FILE_SCHEMA(('AP214'));ENDSEC;"
+      "DATA;#1=(A() A());ENDSEC;END-ISO-10303-21;",
+      StepErrorKind::kDuplicateComplexPart);
 
   // Unterminated comment
   expect_err("ISO-10303-21;HEADER;/* oops", StepErrorKind::kUnterminatedComment);
@@ -297,9 +301,10 @@ void test_step_refusals() {
              StepErrorKind::kUnterminatedString);
 
   // Invalid string escape
-  expect_err("ISO-10303-21;HEADER;FILE_SCHEMA(('AP214'));ENDSEC;"
-             "DATA;#1=A('\\Q\\');ENDSEC;END-ISO-10303-21;",
-             StepErrorKind::kInvalidStringEscape);
+  expect_err(
+      "ISO-10303-21;HEADER;FILE_SCHEMA(('AP214'));ENDSEC;"
+      "DATA;#1=A('\\Q\\');ENDSEC;END-ISO-10303-21;",
+      StepErrorKind::kInvalidStringEscape);
 
   // Multiple DATA sections
   expect_err("ISO-10303-21;HEADER;ENDSEC;DATA;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;",
@@ -412,10 +417,11 @@ void test_step_50k_face_stress() {
   std::string buf;
   buf.reserve(static_cast<std::size_t>(kNumFaces) * 320U);
 
-  buf += "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('50k stress'),'2;1');\n"
-         "FILE_NAME('stress.stp','2026-01-01T00:00:00',(''),(''),'','','');\n"
-         "FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));\n"
-         "ENDSEC;\nDATA;\n";
+  buf +=
+      "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('50k stress'),'2;1');\n"
+      "FILE_NAME('stress.stp','2026-01-01T00:00:00',(''),(''),'','','');\n"
+      "FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));\n"
+      "ENDSEC;\nDATA;\n";
   // Shared directions & vector: #1, #2, #3
   buf += "#1=DIRECTION('',(0.0,0.0,1.0));\n";
   buf += "#2=DIRECTION('',(1.0,0.0,0.0));\n";
@@ -478,8 +484,8 @@ void test_step_50k_face_stress() {
     buf.append(line, static_cast<std::size_t>(n));
   }
   buf += "));\n";
-  buf += "#" + std::to_string(solid_id) + "=MANIFOLD_SOLID_BREP('S',#" +
-         std::to_string(shell_id) + ");\n";
+  buf += "#" + std::to_string(solid_id) + "=MANIFOLD_SOLID_BREP('S',#" + std::to_string(shell_id) +
+         ");\n";
   buf += "ENDSEC;\nEND-ISO-10303-21;\n";
 
   StepDocument doc;
@@ -491,10 +497,8 @@ void test_step_50k_face_stress() {
   const bool ok_pack = ok && extract_packed_topology(doc, packed, &err);
   const auto t2 = std::chrono::steady_clock::now();
 
-  const double parse_sec =
-      std::chrono::duration<double>(t1 - t0).count();
-  const double pack_sec =
-      std::chrono::duration<double>(t2 - t1).count();
+  const double parse_sec = std::chrono::duration<double>(t1 - t0).count();
+  const double pack_sec = std::chrono::duration<double>(t2 - t1).count();
 
   PHX_CHECK(ok);
   PHX_CHECK(ok_pack);
@@ -506,10 +510,9 @@ void test_step_50k_face_stress() {
   PHX_CHECK(packed.closed_shells.face_refs.size() == kNumFaces);
   PHX_CHECK(packed.manifold_solid_breps.entity_ids.size() == 1U);
 
-  std::printf(
-      "  [stress] 50k faces (%zu entities, %.2f MiB): parse+validate=%.3f s, pack=%.3f s\n",
-      doc.entities.size(), static_cast<double>(buf.size()) / (1024.0 * 1024.0), parse_sec,
-      pack_sec);
+  std::printf("  [stress] 50k faces (%zu entities, %.2f MiB): parse+validate=%.3f s, pack=%.3f s\n",
+              doc.entities.size(), static_cast<double>(buf.size()) / (1024.0 * 1024.0), parse_sec,
+              pack_sec);
 
 #ifndef PHX_MC_SANITIZE
   PHX_CHECK(parse_sec + pack_sec < 1.5);
@@ -595,8 +598,8 @@ struct IgesBuilder {
         char ptr_buf[16];
         std::snprintf(ptr_buf, sizeof(ptr_buf), "%8d", de_ptr);
         std::memcpy(chunk.data() + 64, ptr_buf, 8);
-        p_lines.push_back(pad_line(chunk, 72, 'P',
-                                   static_cast<uint32_t>(p_lines.size() + 1U), use_crlf));
+        p_lines.push_back(
+            pad_line(chunk, 72, 'P', static_cast<uint32_t>(p_lines.size() + 1U), use_crlf));
       }
       pd_ptrs.push_back(start_p);
       pd_counts.push_back(cnt);
@@ -607,9 +610,8 @@ struct IgesBuilder {
     for (std::size_t i = 0; i < records.size(); ++i) {
       const DeRecord& r = records[i];
       char d1[80];
-      std::snprintf(d1, sizeof(d1), "%8d%8u%8d%8d%8d%8d%8d%8d%08d", r.entity_type,
-                    pd_ptrs[i], r.structure_ptr, 0, 0, 0, r.transform_ptr, 0,
-                    r.status_number);
+      std::snprintf(d1, sizeof(d1), "%8d%8u%8d%8d%8d%8d%8d%8d%08d", r.entity_type, pd_ptrs[i],
+                    r.structure_ptr, 0, 0, 0, r.transform_ptr, 0, r.status_number);
       char d2[80];
       std::snprintf(d2, sizeof(d2), "%8d%8d%8d%8u%8d%8s%8s%8.8s%8d", r.entity_type, 0,
                     r.color_number, pd_counts[i], r.form, "", "", r.label.c_str(), r.subscript);
@@ -635,81 +637,67 @@ void test_iges_valid_geometry_and_brep() {
   IgesBuilder b;
   b.use_crlf = true;
   // DE 1: Transform 124 (identity with Fortran D-exponents)
-  const int32_t t1 = b.add(
-      {124, 0, 0, 0, 0, "XFORM1", 1,
-       "124,1.0D+00,0.0D0,0.0,1.25D-03,0.0,1.0,0.0,-3.5d+2,0.0,0.0,1.0,0.0;"});
+  const int32_t t1 = b.add({124, 0, 0, 0, 0, "XFORM1", 1,
+                            "124,1.0D+00,0.0D0,0.0,1.25D-03,0.0,1.0,0.0,-3.5d+2,0.0,0.0,1.0,0.0;"});
   // DE 3: Point 116
   const int32_t pt1 = b.add({116, 0, t1, 0, 0, "PT1", 0, "116,0.0,0.0,0.0,0;"});
   // DE 5: Direction 123
   const int32_t dir1 = b.add({123, 0, 0, 0, 0, "DIR1", 0, "123,0.0,0.0,1.0;"});
   // DE 7: Plane Surface 190
-  const int32_t surf1 =
-      b.add({190, 0, 0, 0, 0, "PLN1", 0,
-             "190," + std::to_string(pt1) + "," + std::to_string(dir1) + ";"});
+  const int32_t surf1 = b.add({190, 0, 0, 0, 0, "PLN1", 0,
+                               "190," + std::to_string(pt1) + "," + std::to_string(dir1) + ";"});
   // DE 9: Line 110
-  const int32_t line1 =
-      b.add({110, 0, 0, 0, 0, "LIN1", 0, "110,0.0,0.0,0.0,1.0D0,0.0,0.0;"});
+  const int32_t line1 = b.add({110, 0, 0, 0, 0, "LIN1", 0, "110,0.0,0.0,0.0,1.0D0,0.0,0.0;"});
   // DE 11: Circular Arc 100
-  const int32_t arc1 =
-      b.add({100, 0, 0, 0, 0, "ARC1", 0, "100,0.0,0.0,0.0,1.0,0.0,0.0,1.0;"});
+  const int32_t arc1 = b.add({100, 0, 0, 0, 0, "ARC1", 0, "100,0.0,0.0,0.0,1.0,0.0,0.0,1.0;"});
   // DE 13: Rational B-Spline Curve 126
-  const int32_t bsp_c = b.add(
-      {126, 0, 0, 0, 0, "BSPC", 0,
-       "126,1,1,0,0,1,0,0.0,0.0,1.0,1.0,1.0,1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0;"});
+  const int32_t bsp_c =
+      b.add({126, 0, 0, 0, 0, "BSPC", 0,
+             "126,1,1,0,0,1,0,0.0,0.0,1.0,1.0,1.0,1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0;"});
   // DE 15: Rational B-Spline Surface 128
-  const int32_t bsp_s = b.add(
-      {128, 0, 0, 0, 0, "BSPS", 0,
-       "128,1,1,1,1,0,0,1,0,0,0.0,0.0,1.0,1.0,0.0,0.0,1.0,1.0,"
-       "1.0,1.0,1.0,1.0,"
-       "0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0,0.0,1.0,1.0,0.0,"
-       "0.0,1.0,0.0,1.0;"});
+  const int32_t bsp_s = b.add({128, 0, 0, 0, 0, "BSPS", 0,
+                               "128,1,1,1,1,0,0,1,0,0,0.0,0.0,1.0,1.0,0.0,0.0,1.0,1.0,"
+                               "1.0,1.0,1.0,1.0,"
+                               "0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0,0.0,1.0,1.0,0.0,"
+                               "0.0,1.0,0.0,1.0;"});
   // DE 17: Composite Curve 102
-  const int32_t comp =
-      b.add({102, 0, 0, 0, 0, "COMP", 0,
-             "102,2," + std::to_string(line1) + "," + std::to_string(arc1) + ";"});
+  const int32_t comp = b.add({102, 0, 0, 0, 0, "COMP", 0,
+                              "102,2," + std::to_string(line1) + "," + std::to_string(arc1) + ";"});
   // DE 19: Curve on Surface 142
-  const int32_t cos1 =
-      b.add({142, 0, 0, 0, 0, "COS1", 0,
-             "142,0," + std::to_string(bsp_s) + "," + std::to_string(bsp_c) + "," +
-                 std::to_string(comp) + ",2;"});
+  const int32_t cos1 = b.add({142, 0, 0, 0, 0, "COS1", 0,
+                              "142,0," + std::to_string(bsp_s) + "," + std::to_string(bsp_c) + "," +
+                                  std::to_string(comp) + ",2;"});
   // DE 21: Trimmed Parametric Surface 144
   const int32_t trim1 =
       b.add({144, 0, 0, 0, 0, "TRIM1", 0,
              "144," + std::to_string(bsp_s) + ",1,0," + std::to_string(cos1) + ";"});
   // DE 23: Vertex List 502
-  const int32_t vlist =
-      b.add({502, 0, 0, 0, 1, "VLIST", 0, "502,2,0.0,0.0,0.0,1.0,0.0,0.0;"});
+  const int32_t vlist = b.add({502, 0, 0, 0, 1, "VLIST", 0, "502,2,0.0,0.0,0.0,1.0,0.0,0.0;"});
   // DE 25: Edge List 504
-  const int32_t elist =
-      b.add({504, 0, 0, 0, 1, "ELIST", 0,
-             "504,1," + std::to_string(line1) + "," + std::to_string(vlist) + ",1," +
-                 std::to_string(vlist) + ",2;"});
+  const int32_t elist = b.add({504, 0, 0, 0, 1, "ELIST", 0,
+                               "504,1," + std::to_string(line1) + "," + std::to_string(vlist) +
+                                   ",1," + std::to_string(vlist) + ",2;"});
   // DE 27: Loop 508
   const int32_t loop1 =
-      b.add({508, 0, 0, 0, 1, "LOOP1", 0,
-             "508,1,0," + std::to_string(elist) + ",1,1,0;"});
+      b.add({508, 0, 0, 0, 1, "LOOP1", 0, "508,1,0," + std::to_string(elist) + ",1,1,0;"});
   // DE 29: Face 510
   const int32_t face1 =
       b.add({510, 0, 0, 0, 1, "FACE1", 0,
              "510," + std::to_string(surf1) + ",1,1," + std::to_string(loop1) + ";"});
   // DE 31: Shell 514
   const int32_t shell1 =
-      b.add({514, 0, 0, 0, 1, "SHL1", 0,
-             "514,1," + std::to_string(face1) + ",1;"});
+      b.add({514, 0, 0, 0, 1, "SHL1", 0, "514,1," + std::to_string(face1) + ",1;"});
   // DE 33: Manifold Solid B-Rep 186
   const int32_t solid1 =
-      b.add({186, 0, 0, 0, 0, "SOLID1", 0,
-             "186," + std::to_string(shell1) + ",1,0;"});
+      b.add({186, 0, 0, 0, 0, "SOLID1", 0, "186," + std::to_string(shell1) + ",1,0;"});
   // DE 35: Subfigure Definition 308 (with Hollerith containing commas, semicolons, and wrapping)
   const std::string hname = "sub,with;delims and spaces spanning past sixty four columns easily!";
-  const int32_t subdef =
-      b.add({308, 0, 0, 0, 0, "SUBDEF", 0,
-             "308,0," + std::to_string(hname.size()) + "H" + hname + ",1," +
-                 std::to_string(solid1) + ";"});
+  const int32_t subdef = b.add({308, 0, 0, 0, 0, "SUBDEF", 0,
+                                "308,0," + std::to_string(hname.size()) + "H" + hname + ",1," +
+                                    std::to_string(solid1) + ";"});
   // DE 37: Subfigure Instance 408
   const int32_t subinst =
-      b.add({408, 0, t1, 0, 0, "SUBINS", 0,
-             "408," + std::to_string(subdef) + ",1.0,2.0,3.0,1.0;"});
+      b.add({408, 0, t1, 0, 0, "SUBINS", 0, "408," + std::to_string(subdef) + ",1.0,2.0,3.0,1.0;"});
   (void)trim1;
   (void)subinst;
 
@@ -835,10 +823,8 @@ void test_iges_refusals() {
   // 4. Cyclic transform (DE 1 -> DE 3 -> DE 1)
   {
     IgesBuilder b;
-    b.add({124, 0, 3, 0, 0, "T1", 0,
-           "124,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0;"});
-    b.add({124, 0, 1, 0, 0, "T2", 0,
-           "124,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0;"});
+    b.add({124, 0, 3, 0, 0, "T1", 0, "124,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0;"});
+    b.add({124, 0, 1, 0, 0, "T2", 0, "124,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0;"});
     const std::string iges = b.build();
     const auto err = expect_err(iges, IgesErrorKind::kCyclicReference);
     PHX_CHECK(err.de_pointer == 1);
@@ -946,7 +932,8 @@ void test_codec_edge_case_regressions() {
           "END-ISO-10303-21;\r\n";
       StepDocument doc;
       StepParseError err;
-      PHX_CHECK(parse_step(wrapped_step.data(), static_cast<int64_t>(wrapped_step.size()), doc, err));
+      PHX_CHECK(
+          parse_step(wrapped_step.data(), static_cast<int64_t>(wrapped_step.size()), doc, err));
       PHX_CHECK(doc.header.file_description.size() == 1U);
       PHX_CHECK(doc.header.file_description[0] == "of mechanical parts and assemblies");
       PHX_CHECK(doc.entities.size() == 1U);
@@ -959,8 +946,7 @@ void test_codec_edge_case_regressions() {
     }
     // Other raw ASCII control bytes (< 0x20 excluding CR/LF, and 0x7F) MUST still be rejected.
     for (const char bad_ctrl : {'\x01', '\x09', '\x1f', '\x7f'}) {
-      std::string ctrl_step =
-          "ISO-10303-21;HEADER;FILE_SCHEMA(('AP214'));ENDSEC;DATA;#1=A('a";
+      std::string ctrl_step = "ISO-10303-21;HEADER;FILE_SCHEMA(('AP214'));ENDSEC;DATA;#1=A('a";
       ctrl_step.push_back(bad_ctrl);
       ctrl_step += "b');ENDSEC;END-ISO-10303-21;";
       StepDocument doc;
@@ -1007,7 +993,8 @@ void test_codec_edge_case_regressions() {
     const std::string bad_iges = b_bad.build();
     IgesDocument bad_doc;
     IgesParseError bad_err;
-    PHX_CHECK(!parse_iges(bad_iges.data(), static_cast<int64_t>(bad_iges.size()), bad_doc, bad_err));
+    PHX_CHECK(
+        !parse_iges(bad_iges.data(), static_cast<int64_t>(bad_iges.size()), bad_doc, bad_err));
     PHX_CHECK(bad_err.kind == IgesErrorKind::kDanglingReference);
     PHX_CHECK(bad_err.de_pointer == 99);
   }

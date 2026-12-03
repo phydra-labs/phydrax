@@ -15,10 +15,10 @@ namespace phx::mc {
 // describes that bank. On OK, touched_cells lists all cells incident to an
 // actually changed node, in ascending order; the caller must exact-decide them.
 std::int32_t polish_cad_quadratic_shape(const CadQuadraticInput& input, double length_scale,
-                                       double minimum_scaled, double minimum_ratio,
-                                       CadQuadraticMesh& mesh,
-                                       std::vector<std::int64_t>& touched_cells,
-                                       std::array<std::int64_t, 2>& unmet,
-                                       std::vector<std::int64_t>* moved_edges = nullptr);
+                                        double minimum_scaled, double minimum_ratio,
+                                        CadQuadraticMesh& mesh,
+                                        std::vector<std::int64_t>& touched_cells,
+                                        std::array<std::int64_t, 2>& unmet,
+                                        std::vector<std::int64_t>* moved_edges = nullptr);
 
 }  // namespace phx::mc

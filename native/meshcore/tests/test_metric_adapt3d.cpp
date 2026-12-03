@@ -73,8 +73,8 @@ Cube kuhn_cube(int n) {
       }
     }
   }
-  const std::array<std::array<int, 3>, 6> orders{{{0, 1, 2}, {0, 2, 1}, {1, 0, 2},
-                                                   {1, 2, 0}, {2, 0, 1}, {2, 1, 0}}};
+  const std::array<std::array<int, 3>, 6> orders{
+      {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}}};
   // Faces by sorted key: their count and their outward orientation.
   std::map<std::array<std::int32_t, 3>, std::pair<int, std::array<std::int32_t, 3>>> face_count;
   for (int i = 0; i < n; ++i) {
@@ -117,7 +117,8 @@ Cube kuhn_cube(int n) {
       for (int end = 0; end < 2 && side < 0; ++end) {
         const double value = static_cast<double>(end);
         bool on = true;
-        for (std::int32_t vertex : face) on = on && cube.points[3 * vertex + axis] == value;
+        for (std::int32_t vertex : face)
+          on = on && cube.points[3 * vertex + axis] == value;
         if (on) side = 2 * axis + end;
       }
     }
@@ -144,9 +145,9 @@ struct Run {
 };
 
 Run adapt_diagonal_metric(TetMesh& mesh, std::span<const double> points,
-                          std::span<const std::int32_t> tetrahedra,
-                          std::array<double, 3> diagonal, double lower, bool topology,
-                          bool relocation = true, std::span<const std::uint64_t> protected_edges = {},
+                          std::span<const std::int32_t> tetrahedra, std::array<double, 3> diagonal,
+                          double lower, bool topology, bool relocation = true,
+                          std::span<const std::uint64_t> protected_edges = {},
                           double axial_grade = 0.0) {
   Run run;
   PHX_CHECK(mesh.snapshot(run.before) == TetEditStatus::kApplied);
@@ -200,15 +201,13 @@ Run adapt_diagonal_metric(TetMesh& mesh, std::span<const double> points,
 void check_rounded_axis_edge_split() {
   // The long edge ends one ulp above 1.5. Its exact midpoint is between
   // two binary64 coordinates, both still on the edge.
-  const std::array<double, 12> points{
-      0.0, 0.0, 1.0, 0.0, 0.0, std::nextafter(1.5, 2.0),
-      0.3125, 0.0, 1.25, 0.0, 0.3125, 1.25};
+  const std::array<double, 12> points{0.0,    0.0, 1.0,  0.0, 0.0,    std::nextafter(1.5, 2.0),
+                                      0.3125, 0.0, 1.25, 0.0, 0.3125, 1.25};
   std::array<std::int32_t, 4> cell{0, 1, 2, 3};
   const auto point = [&](std::int32_t row) { return points.data() + 3 * row; };
   if (orient3d(point(0), point(1), point(2), point(3)) < 0) std::swap(cell[1], cell[2]);
-  const std::array<std::int32_t, 12> faces{
-      cell[1], cell[2], cell[3], cell[0], cell[3], cell[2],
-      cell[0], cell[1], cell[3], cell[0], cell[2], cell[1]};
+  const std::array<std::int32_t, 12> faces{cell[1], cell[2], cell[3], cell[0], cell[3], cell[2],
+                                           cell[0], cell[1], cell[3], cell[0], cell[2], cell[1]};
   const std::array<std::int32_t, 4> groups{0, 1, 2, 3};
   const std::array<std::int32_t, 1> regions{0};
   TetMesh mesh(BoundaryPolicy::kConforming);
@@ -220,10 +219,9 @@ void check_rounded_axis_edge_split() {
   PHX_CHECK(run.output.status == metric::AdaptStatus::kComplete);
   PHX_CHECK(run.after.cells.size() == 2);
   PHX_CHECK(run.after.vertices.size() == 5);
-  PHX_CHECK(std::any_of(run.after.vertices.begin(), run.after.vertices.end(),
-                        [](const auto& vertex) {
-                          return vertex.carrier == std::array<double, 3>{0.0, 0.0, 1.25};
-                        }));
+  PHX_CHECK(std::any_of(
+      run.after.vertices.begin(), run.after.vertices.end(),
+      [](const auto& vertex) { return vertex.carrier == std::array<double, 3>{0.0, 0.0, 1.25}; }));
 }
 
 enum class CubeBoundary { kUnbound, kFacetWitness, kSourceOnlySeam, kTiltedSourceOnlySeam };
@@ -235,7 +233,8 @@ Run adapt_cube(int n, double c, CubeBoundary boundary = CubeBoundary::kUnbound,
   const bool tilted = boundary == CubeBoundary::kTiltedSourceOnlySeam;
   const bool seam = boundary == CubeBoundary::kSourceOnlySeam || tilted;
   if (tilted) {
-    for (std::size_t row = 0; row < cube.points.size(); row += 3) cube.points[row] += 1.0;
+    for (std::size_t row = 0; row < cube.points.size(); row += 3)
+      cube.points[row] += 1.0;
   }
   const bool witnessed = boundary != CubeBoundary::kUnbound;
   const std::int32_t moved = seam ? 1 : n + 2;
@@ -247,7 +246,8 @@ Run adapt_cube(int n, double c, CubeBoundary boundary = CubeBoundary::kUnbound,
   const std::size_t faces = cube.sides.size();
   std::vector<double> planes(9 * faces);
   std::map<std::int32_t, std::size_t> first_face;
-  for (std::size_t row = 0; row < faces; ++row) first_face.emplace(cube.sides[row], row);
+  for (std::size_t row = 0; row < faces; ++row)
+    first_face.emplace(cube.sides[row], row);
   for (std::size_t row = 0; row < faces; ++row) {
     const std::size_t first = first_face.at(cube.sides[row]);
     const double* a = cube.points.data() + 3 * cube.faces[3 * first];
@@ -298,7 +298,8 @@ Run adapt_cube(int n, double c, CubeBoundary boundary = CubeBoundary::kUnbound,
         const auto corner = std::find(first, first + 3, moved);
         if (corner == first + 3) continue;
         witnesses[static_cast<std::size_t>(moved)] = {
-            SourceStratum::kFacet, static_cast<std::int32_t>(row),
+            SourceStratum::kFacet,
+            static_cast<std::int32_t>(row),
             {corner == first + 1 ? 1.0 : 0.0, corner == first + 2 ? 1.0 : 0.0}};
         break;
       }
@@ -316,7 +317,8 @@ void check_result(const Run& run, double c) {
   PHX_CHECK(run.output.status == metric::AdaptStatus::kComplete);
   const TetMeshSnapshot& mesh = run.after;
   std::map<std::uint64_t, const double*> carrier;
-  for (const auto& vertex : mesh.vertices) carrier[vertex.id] = vertex.carrier.data();
+  for (const auto& vertex : mesh.vertices)
+    carrier[vertex.id] = vertex.carrier.data();
   const auto point = [&](std::uint64_t id) { return carrier.at(id); };
   double total = 0.0;
   std::set<std::pair<std::uint64_t, std::uint64_t>> edges;
@@ -337,9 +339,9 @@ void check_result(const Run& run, double c) {
   for (const auto& [a, b] : edges) {
     const double* p = point(a);
     const double* q = point(b);
-    const double length = std::sqrt(c) * std::sqrt((p[0] - q[0]) * (p[0] - q[0]) +
-                                                   (p[1] - q[1]) * (p[1] - q[1]) +
-                                                   (p[2] - q[2]) * (p[2] - q[2]));
+    const double length =
+        std::sqrt(c) * std::sqrt((p[0] - q[0]) * (p[0] - q[0]) + (p[1] - q[1]) * (p[1] - q[1]) +
+                                 (p[2] - q[2]) * (p[2] - q[2]));
     in_band = in_band && length >= kLower * (1.0 - 1.0e-12) && length <= kUpper * (1.0 + 1.0e-12);
   }
   PHX_CHECK(in_band);
@@ -348,7 +350,8 @@ void check_result(const Run& run, double c) {
   for (const auto& facet : mesh.constrained_facets) {
     const int axis = facet.source / 2;
     const double value = static_cast<double>(facet.source % 2);
-    for (std::uint64_t id : facet.vertices) on_side = on_side && point(id)[axis] == value;
+    for (std::uint64_t id : facet.vertices)
+      on_side = on_side && point(id)[axis] == value;
   }
   PHX_CHECK(on_side);
 }
@@ -395,12 +398,11 @@ void completed_shape_cannot_reopen_the_requested_band() {
   // edge. Splitting the separate cell's length-2 edge reaches the requested
   // band and triggers the post-completion shape sweep.
   const std::array<double, 27> points{
-      0, 0, 0, 1.375, 0, 0, .6875, 1.1875, 0, .6875, .390625, .4375,
-      .6875, .390625, -.4375, 3, 0, 0, 5, 0, 0, 4, .9375, 0, 4, .4375, .8125};
+      0,      0, 0, 1.375, 0, 0, .6875, 1.1875, 0,     .6875, .390625, .4375, .6875, .390625,
+      -.4375, 3, 0, 0,     5, 0, 0,     4,      .9375, 0,     4,       .4375, .8125};
   const std::array<std::int32_t, 12> tetrahedra{0, 1, 2, 3, 0, 2, 1, 4, 5, 6, 7, 8};
-  const std::array<std::int32_t, 30> faces{
-      0, 1, 3, 0, 4, 1, 0, 3, 2, 0, 2, 4, 1, 2, 3,
-      2, 1, 4, 5, 7, 6, 5, 6, 8, 5, 8, 7, 6, 7, 8};
+  const std::array<std::int32_t, 30> faces{0, 1, 3, 0, 4, 1, 0, 3, 2, 0, 2, 4, 1, 2, 3,
+                                           2, 1, 4, 5, 7, 6, 5, 6, 8, 5, 8, 7, 6, 7, 8};
   const std::array<std::int32_t, 10> groups{0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
   const std::array<std::int32_t, 3> regions{};
   const std::array<double, 10> tolerances{};
@@ -410,16 +412,17 @@ void completed_shape_cannot_reopen_the_requested_band() {
   source.face_group_rows = groups;
   source.face_tolerances = tolerances;
   TetMesh mesh(BoundaryPolicy::kConforming);
-  PHX_CHECK(mesh.build(points, tetrahedra, regions, faces, groups, {}, {}, {}, {},
-                       &source, {}) == PHX_MC_OK);
+  PHX_CHECK(mesh.build(points, tetrahedra, regions, faces, groups, {}, {}, {}, {}, &source, {}) ==
+            PHX_MC_OK);
   constexpr double lower = .9;
-  const Run run = adapt_diagonal_metric(mesh, points, tetrahedra, {1.0, 1.0, 1.0}, lower,
-                                        true, false);
+  const Run run =
+      adapt_diagonal_metric(mesh, points, tetrahedra, {1.0, 1.0, 1.0}, lower, true, false);
   PHX_CHECK(run.status == TetEditStatus::kApplied);
   PHX_CHECK(run.output.status == metric::AdaptStatus::kComplete);
   PHX_CHECK(run.output.counters.splits == 1);
   std::map<std::uint64_t, const double*> carrier;
-  for (const auto& vertex : run.after.vertices) carrier.emplace(vertex.id, vertex.carrier.data());
+  for (const auto& vertex : run.after.vertices)
+    carrier.emplace(vertex.id, vertex.carrier.data());
   for (const auto& cell : run.after.cells) {
     for (int first = 0; first < 4; ++first) {
       for (int second = first + 1; second < 4; ++second) {
@@ -513,7 +516,8 @@ Run adapt_direction_sensitive_edge(bool permuted, std::uint64_t next_target_cell
   // Only the logical body diagonal is editable. Its two evaluation
   // directions straddle the exact binary64 completion threshold.
   Cube cube = kuhn_cube(1);
-  for (double& value : cube.points) value *= 0x1.b7f92f0969ff9p-1;
+  for (double& value : cube.points)
+    value *= 0x1.b7f92f0969ff9p-1;
   const std::array<std::uint64_t, 8> ids{41, 719, 203, 367, 691, 27, 109, 533};
   const std::array<std::uint64_t, 6> cell_ids{110, 145, 192, 211, 297, 350};
   metric::AdaptInput input;
@@ -539,8 +543,8 @@ Run adapt_direction_sensitive_edge(bool permuted, std::uint64_t next_target_cell
   for (std::size_t cell = 0; cell < cube.tetrahedra.size(); cell += 4) {
     for (std::size_t i = 0; i < 4; ++i) {
       for (std::size_t j = i + 1; j < 4; ++j) {
-        const auto [low, high] = std::minmax(ids[cube.tetrahedra[cell + i]],
-                                             ids[cube.tetrahedra[cell + j]]);
+        const auto [low, high] =
+            std::minmax(ids[cube.tetrahedra[cell + i]], ids[cube.tetrahedra[cell + j]]);
         if (low != ids.front() || high != ids.back()) protected_edges.insert({low, high});
       }
     }
@@ -556,14 +560,15 @@ Run adapt_direction_sensitive_edge(bool permuted, std::uint64_t next_target_cell
                   cube.points.data() + 3 * row);
     }
     for (auto* bank : {&cube.tetrahedra, &cube.faces}) {
-      for (std::int32_t& row : *bank) row = 7 - row;
+      for (std::int32_t& row : *bank)
+        row = 7 - row;
     }
   }
   TetMesh mesh(BoundaryPolicy::kConforming);
   const std::vector<std::int32_t> regions(cell_ids.size(), 0);
   Run run;
-  const auto setup = mesh.build(cube.points, cube.tetrahedra, regions, cube.faces, cube.sides,
-                                 {}, {}, {}, {});
+  const auto setup =
+      mesh.build(cube.points, cube.tetrahedra, regions, cube.faces, cube.sides, {}, {}, {}, {});
   PHX_CHECK(setup == PHX_MC_OK);
   if (setup != PHX_MC_OK) return run;
   PHX_CHECK(mesh.assign_initial_ids(physical_ids, cell_ids, {}, {}) == PHX_MC_OK);
@@ -582,7 +587,8 @@ Run adapt_direction_sensitive_edge(bool permuted, std::uint64_t next_target_cell
   input.cell_target_ids = input.cell_ids;
   input.cell_blocks.assign(cell_ids.size(), 0);
   input.ancestry_ids = input.cell_ids;
-  input.ancestry_kinds.assign(cell_ids.size(), static_cast<std::int32_t>(metric::AdaptLineage::kPreserved));
+  input.ancestry_kinds.assign(cell_ids.size(),
+                              static_cast<std::int32_t>(metric::AdaptLineage::kPreserved));
   for (std::size_t row = 0; row <= cell_ids.size(); ++row) {
     input.ancestry_offsets.push_back(static_cast<std::int64_t>(row));
   }
@@ -609,7 +615,8 @@ void metric_worksets_ignore_physical_vertex_order() {
   PHX_CHECK(first.output.ancestry_ids == second.output.ancestry_ids);
   const auto cells = [](const Run& run) {
     std::map<std::uint64_t, std::array<std::uint64_t, 4>> result;
-    for (const auto& cell : run.after.cells) result.emplace(cell.id, cell.vertices);
+    for (const auto& cell : run.after.cells)
+      result.emplace(cell.id, cell.vertices);
     return result;
   };
   PHX_CHECK(cells(first) == cells(second));
@@ -622,7 +629,8 @@ void metric_uses_the_last_available_target_cell_ids() {
   PHX_CHECK(run.status == TetEditStatus::kApplied);
   PHX_CHECK(run.output.status == metric::AdaptStatus::kComplete);
   std::vector<std::uint64_t> expected;
-  for (std::uint64_t id = exhausted - 12; id < exhausted; ++id) expected.push_back(id);
+  for (std::uint64_t id = exhausted - 12; id < exhausted; ++id)
+    expected.push_back(id);
   auto assigned = run.output.cell_target_ids;
   std::sort(assigned.begin(), assigned.end());
   PHX_CHECK(assigned == expected);
@@ -637,11 +645,10 @@ void tensor_adaptation_retries_after_coarse_exhaustion() {
   const std::array<std::int32_t, 4> groups{0, 1, 2, 3};
   const std::array<std::int32_t, 4> regions{};
   const std::array<std::int8_t, 5> fixed{1, 1, 1, 1, 0};
-  const std::array<std::uint64_t, 18> edges{0, 1, 0, 2, 0, 3, 0, 4, 1,
-                                          2, 1, 3, 1, 4, 2, 3, 2, 4};
+  const std::array<std::uint64_t, 18> edges{0, 1, 0, 2, 0, 3, 0, 4, 1, 2, 1, 3, 1, 4, 2, 3, 2, 4};
   TetMesh mesh(BoundaryPolicy::kConforming);
-  const auto setup = mesh.build(points, cells, regions, faces, groups, {}, {}, {}, {},
-                                nullptr, fixed);
+  const auto setup =
+      mesh.build(points, cells, regions, faces, groups, {}, {}, {}, {}, nullptr, fixed);
   PHX_CHECK(setup == PHX_MC_OK);
   if (setup != PHX_MC_OK) return;
 
@@ -650,8 +657,8 @@ void tensor_adaptation_retries_after_coarse_exhaustion() {
   // The coarse downward steps cross the base; a finer step can close the
   // band while keeping all four cells on the original side of that face.
   PHX_CHECK(std::sqrt(axial_metric) * (1.0 - height) < kLower);
-  const Run run = adapt_diagonal_metric(mesh, points, cells, {1.0, 0.75, axial_metric},
-                                        kLower, false, true, edges);
+  const Run run = adapt_diagonal_metric(mesh, points, cells, {1.0, 0.75, axial_metric}, kLower,
+                                        false, true, edges);
   PHX_CHECK(run.status == TetEditStatus::kApplied);
   PHX_CHECK(run.output.status == metric::AdaptStatus::kComplete);
   PHX_CHECK(run.output.counters.relocations > 0);
@@ -661,8 +668,8 @@ void tensor_adaptation_retries_after_coarse_exhaustion() {
   if (mover == run.after.vertices.end()) return;
   const auto& p = mover->carrier;
   PHX_CHECK(p[2] > 0.0 && p[2] < height);
-  const double measured = std::sqrt(p[0] * p[0] + 0.75 * p[1] * p[1] +
-                                    axial_metric * (1.0 - p[2]) * (1.0 - p[2]));
+  const double measured =
+      std::sqrt(p[0] * p[0] + 0.75 * p[1] * p[1] + axial_metric * (1.0 - p[2]) * (1.0 - p[2]));
   PHX_CHECK(measured >= kLower && measured <= kUpper);
 }
 
@@ -671,8 +678,8 @@ void whole_box_measurements_match_committed_mesh() {
   constexpr std::int32_t region = 47;
   const std::vector<std::int32_t> regions(cube.tetrahedra.size() / 4, region);
   TetMesh mesh(BoundaryPolicy::kConforming);
-  const auto status = mesh.build(cube.points, cube.tetrahedra, regions, cube.faces, cube.sides,
-                                 {}, {}, {}, {});
+  const auto status =
+      mesh.build(cube.points, cube.tetrahedra, regions, cube.faces, cube.sides, {}, {}, {}, {});
   PHX_CHECK(status == PHX_MC_OK);
   if (status != PHX_MC_OK) return;
   auto run = adapt_diagonal_metric(mesh, cube.points, cube.tetrahedra, {6.76, 6.76, 10.24},
@@ -686,7 +693,8 @@ void whole_box_measurements_match_committed_mesh() {
   // Read the committed corner banks, in stable cell ID order as exported.
   const auto& output = run.output;
   std::map<std::uint64_t, const double*> points;
-  for (const auto& vertex : run.after.vertices) points.emplace(vertex.id, vertex.carrier.data());
+  for (const auto& vertex : run.after.vertices)
+    points.emplace(vertex.id, vertex.carrier.data());
   const auto tensor = [&](std::uint64_t id) {
     return output.metrics.data() +
            9 * (std::lower_bound(output.vertex_ids.begin(), output.vertex_ids.end(), id) -
@@ -769,13 +777,14 @@ void dense_layer_source_admits_a_sparse_output_grid() {
   PHX_CHECK(grid->cells.size() == 180);
   for (const auto& cell : grid->cells) {
     PHX_CHECK(orient3d(grid->vertices[cell[0]].point.data(), grid->vertices[cell[1]].point.data(),
-                       grid->vertices[cell[2]].point.data(), grid->vertices[cell[3]].point.data()) > 0);
+                       grid->vertices[cell[2]].point.data(),
+                       grid->vertices[cell[3]].point.data()) > 0);
     for (int i = 0; i < 4; ++i) {
       for (int j = i + 1; j < 4; ++j) {
         const auto [a, b] = std::minmax(cell[i], cell[j]);
-        const double length = metric::length(grid->vertices[a].point.data(),
-                                             grid->vertices[b].point.data(),
-                                             grid->tensors[a].data(), grid->tensors[b].data());
+        const double length =
+            metric::length(grid->vertices[a].point.data(), grid->vertices[b].point.data(),
+                           grid->tensors[a].data(), grid->tensors[b].data());
         PHX_CHECK(length >= metric::kLowerLength && length <= metric::kUpperLength);
       }
     }
@@ -786,8 +795,8 @@ void coplanar_wall_retile_preserves_the_footprint() {
   metric::ScalarBoxField field;
   field.low = {-1.0, -1.0, 0.0};
   field.high = {2.0, 2.0, 2.0};
-  const std::array<metric::BoxPoint, 5> p{{
-      {0, 0, 0}, {1, 0, 0}, {0.75, 0.875, 0}, {0, 1, 0}, {0.5, 0.5, 1}}};
+  const std::array<metric::BoxPoint, 5> p{
+      {{0, 0, 0}, {1, 0, 0}, {0.75, 0.875, 0}, {0, 1, 0}, {0.5, 0.5, 1}}};
   std::vector<metric::BoxCell> cells{{0, 1, 3, 4}, {1, 2, 3, 4}};
   const std::array<std::int32_t, 1> seed{0};
   PHX_CHECK(metric::retile_scalar_defects(field, p, cells, seed));
@@ -795,8 +804,10 @@ void coplanar_wall_retile_preserves_the_footprint() {
   // The local Delaunay chambers exchange the wall diagonal 1--3 for 0--2.
   // Both cones retain their apex; no boundary point was inserted or removed.
   for (const auto& cell : cells) {
-    for (auto v : {0, 2, 4}) PHX_CHECK(std::ranges::find(cell, v) != cell.end());
-    PHX_CHECK(orient3d(p[cell[0]].data(), p[cell[1]].data(), p[cell[2]].data(), p[cell[3]].data()) > 0);
+    for (auto v : {0, 2, 4})
+      PHX_CHECK(std::ranges::find(cell, v) != cell.end());
+    PHX_CHECK(orient3d(p[cell[0]].data(), p[cell[1]].data(), p[cell[2]].data(), p[cell[3]].data()) >
+              0);
   }
   const auto unchanged = cells;
   PHX_CHECK(!metric::retile_scalar_defects(field, p, cells, seed));

@@ -87,8 +87,7 @@ class FlatBvh3D {
                  std::vector<int32_t>& out) const;
 
   // All item indices whose AABBs intersect a +X ray starting at `origin` within tolerance.
-  void query_ray_plus_x(const double origin[3], double tolerance,
-                        std::vector<int32_t>& out) const;
+  void query_ray_plus_x(const double origin[3], double tolerance, std::vector<int32_t>& out) const;
 
   // Direct read-only accessors for bitwise determinism checks.
   const std::vector<double>& node_min() const noexcept { return node_min_; }
@@ -216,8 +215,8 @@ class BrepSession final {
                    const double* explicit_bbox_min = nullptr,
                    const double* explicit_bbox_max = nullptr);
   void set_face_loops(int32_t face_id, int64_t loop_offset, int32_t loop_count);
-  int32_t add_shell(const int32_t* faces, const int8_t* orientations, int32_t count,
-                    bool is_closed, int8_t signed_volume_sign, double signed_volume);
+  int32_t add_shell(const int32_t* faces, const int8_t* orientations, int32_t count, bool is_closed,
+                    int8_t signed_volume_sign, double signed_volume);
   int32_t add_solid(const int32_t* shells, int32_t count);
 
   // Replace shell and solid banks from reconstructed topology.
@@ -253,8 +252,7 @@ class BrepSession final {
                                                           double boundary_tolerance = 1e-9) const;
 
   // Single-point classification helper (no parallel dispatch overhead; safe inside parallel_for).
-  PointLocationResult locate_single_point(const double point[3],
-                                          double boundary_tolerance = 1e-9,
+  PointLocationResult locate_single_point(const double point[3], double boundary_tolerance = 1e-9,
                                           const double* required_coplanar_normal = nullptr,
                                           double coplanar_cos_threshold = 0.0) const;
 

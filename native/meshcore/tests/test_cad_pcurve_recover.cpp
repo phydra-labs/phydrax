@@ -66,15 +66,14 @@ struct ModelBuilder {
   int32_t add_cylinder(double ox, double oy, double oz, double e1x, double e1y, double e1z,
                        double e2x, double e2y, double e2z, double ax, double ay, double az,
                        double radius) {
-    return add_template("cylinder",
-                        {ox, oy, oz, e1x, e1y, e1z, e2x, e2y, e2z, ax, ay, az, radius});
+    return add_template("cylinder", {ox, oy, oz, e1x, e1y, e1z, e2x, e2y, e2z, ax, ay, az, radius});
   }
 
   int32_t add_cone(double ox, double oy, double oz, double e1x, double e1y, double e1z, double e2x,
                    double e2y, double e2z, double ax, double ay, double az, double r0,
                    double semi_angle) {
-    return add_template(
-        "cone", {ox, oy, oz, e1x, e1y, e1z, e2x, e2y, e2z, ax, ay, az, r0, semi_angle});
+    return add_template("cone",
+                        {ox, oy, oz, e1x, e1y, e1z, e2x, e2y, e2z, ax, ay, az, r0, semi_angle});
   }
 
   int32_t add_sphere(double cx, double cy, double cz, double e1x, double e1y, double e1z,
@@ -86,8 +85,8 @@ struct ModelBuilder {
   int32_t add_torus(double cx, double cy, double cz, double e1x, double e1y, double e1z, double e2x,
                     double e2y, double e2z, double ax, double ay, double az, double major_r,
                     double minor_r) {
-    return add_template(
-        "torus", {cx, cy, cz, e1x, e1y, e1z, e2x, e2y, e2z, ax, ay, az, major_r, minor_r});
+    return add_template("torus",
+                        {cx, cy, cz, e1x, e1y, e1z, e2x, e2y, e2z, ax, ay, az, major_r, minor_r});
   }
 
   int32_t add_line3(double ox, double oy, double oz, double dx, double dy, double dz) {
@@ -183,12 +182,11 @@ bool bitwise_equal_doubles(const std::vector<double>& a, const std::vector<doubl
 }
 
 bool pcurve_results_bit_equal(const PCurveRecoverResult& a, const PCurveRecoverResult& b) {
-  return a.status == b.status && a.degree == b.degree &&
-         a.crosses_seam == b.crosses_seam && a.touches_pole == b.touches_pole &&
+  return a.status == b.status && a.degree == b.degree && a.crosses_seam == b.crosses_seam &&
+         a.touches_pole == b.touches_pole &&
          std::bit_cast<uint64_t>(a.certified_max_gap) ==
              std::bit_cast<uint64_t>(b.certified_max_gap) &&
-         bitwise_equal_doubles(a.knots, b.knots) &&
-         bitwise_equal_doubles(a.ctrl_uv, b.ctrl_uv);
+         bitwise_equal_doubles(a.knots, b.knots) && bitwise_equal_doubles(a.ctrl_uv, b.ctrl_uv);
 }
 
 bool sessions_bit_equal(const BrepSession& a, const BrepSession& b) {
@@ -199,8 +197,7 @@ bool sessions_bit_equal(const BrepSession& a, const BrepSession& b) {
          bitwise_equal_doubles(a.coedge_uv_points(), b.coedge_uv_points()) &&
          a.loop_face() == b.loop_face() && a.loop_coedge_offset() == b.loop_coedge_offset() &&
          a.loop_coedge_count() == b.loop_coedge_count() &&
-         a.face_orientation() == b.face_orientation() &&
-         a.shell_faces() == b.shell_faces() &&
+         a.face_orientation() == b.face_orientation() && a.shell_faces() == b.shell_faces() &&
          a.shell_face_orientations() == b.shell_face_orientations() &&
          a.shell_is_closed() == b.shell_is_closed() &&
          a.shell_signed_volume_sign() == b.shell_signed_volume_sign() &&
@@ -279,8 +276,10 @@ void add_planar_face(BrepSession& s, phx::mc::KeyMap& edge_map, const double nor
   make_plane_frame(normal, offset, frame);
   const double periods[2] = {0.0, 0.0};
   double uv_dom[4] = {
-      std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
-      std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
+      std::numeric_limits<double>::infinity(),
+      -std::numeric_limits<double>::infinity(),
+      std::numeric_limits<double>::infinity(),
+      -std::numeric_limits<double>::infinity(),
   };
   const int32_t face_id = s.face_count();
   const int64_t loop_off = static_cast<int64_t>(s.loop_count());
@@ -352,8 +351,10 @@ BrepSession make_perturbed_open_box(double gap) {
       vids[k] = s.add_vertex(p);
     }
     double uv_dom[4] = {
-        std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
-        std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
+        std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity(),
+        std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity(),
     };
     const int32_t fid = s.face_count();
     const int64_t loop_off = static_cast<int64_t>(s.loop_count());
@@ -389,7 +390,8 @@ void append_box_to_session(BrepSession& s, const double min_pt[3], const double 
       {x0, y0, z1}, {x1, y0, z1}, {x1, y1, z1}, {x0, y1, z1},
   };
   int32_t v[8];
-  for (int i = 0; i < 8; ++i) v[i] = s.add_vertex(pts[i]);
+  for (int i = 0; i < 8; ++i)
+    v[i] = s.add_vertex(pts[i]);
 
   phx::mc::KeyMap edge_map(32);
   const double normals[6][3] = {
@@ -409,8 +411,10 @@ void append_box_to_session(BrepSession& s, const double min_pt[3], const double 
     std::vector<int32_t> vids = loops[f];
     if (invert) std::reverse(vids.begin(), vids.end());
     double uv_dom[4] = {
-        std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
-        std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
+        std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity(),
+        std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity(),
     };
     const int32_t fid = s.face_count();
     const int64_t loop_off = static_cast<int64_t>(s.loop_count());
@@ -446,8 +450,7 @@ void test_pcurve_recovery_all_surfaces() {
 
   // 1. Plane: z = 0.25, curved circular arc on plane.
   const int32_t plane = mb.add_plane(0.0, 0.0, 0.25, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0);
-  const int32_t plane_arc =
-      mb.add_circle3(0.5, -0.3, 0.25, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.2);
+  const int32_t plane_arc = mb.add_circle3(0.5, -0.3, 0.25, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.2);
   const int32_t plane_arc_shifted = mb.add_affine3(plane_arc, 0.0, 0.0, 1e-3);
 
   // 2. Cylinder: radius 1.5, helical curve crossing seam u = 2*pi (u from 5.5 to 7.0).
@@ -467,19 +470,19 @@ void test_pcurve_recovery_all_surfaces() {
   //    right at the north pole (0, 0, 1) with nonzero du/dt at the pole.
   const int32_t sphere =
       mb.add_sphere(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0);
-  const int32_t sph_meridian = mb.add_circle3(0.0, 0.0, 0.0, std::cos(0.7), std::sin(0.7), 0.0,
-                                              0.0, 0.0, 1.0, 1.0);
+  const int32_t sph_meridian =
+      mb.add_circle3(0.0, 0.0, 0.0, std::cos(0.7), std::sin(0.7), 0.0, 0.0, 0.0, 1.0, 1.0);
   const double inv_sqrt2 = 1.0 / std::sqrt(2.0);
-  const int32_t sph_tilted_pole = mb.add_circle3(0.5, 0.0, 0.5, -inv_sqrt2, 0.0, inv_sqrt2, 0.0,
-                                                 1.0, 0.0, inv_sqrt2);
+  const int32_t sph_tilted_pole =
+      mb.add_circle3(0.5, 0.0, 0.5, -inv_sqrt2, 0.0, inv_sqrt2, 0.0, 1.0, 0.0, inv_sqrt2);
 
   // 5. Torus: R = 2.0, r = 0.5, curved helical curve crossing BOTH u and v seams!
   const int32_t torus =
       mb.add_torus(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 2.0, 0.5);
   // 2D cubic B-spline p-curve curving across both u = 2*pi and v = 2*pi:
-  const int32_t torus_uv_bspl = mb.add_bspline_curve(
-      3, 4, 2, {0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0},
-      {5.2, 5.1, 6.0, 6.3, 6.9, 6.1, 7.6, 7.5}, {1.0, 1.0, 1.0, 1.0});
+  const int32_t torus_uv_bspl =
+      mb.add_bspline_curve(3, 4, 2, {0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0},
+                           {5.2, 5.1, 6.0, 6.3, 6.9, 6.1, 7.6, 7.5}, {1.0, 1.0, 1.0, 1.0});
   const int32_t torus_helix = mb.add_surface_mapped(torus, torus_uv_bspl);
 
   // 6. Curved Bicubic BSplineSurface on [0, 1] x [0, 1]: z = dome/saddle polynomial.
@@ -538,18 +541,16 @@ void test_pcurve_recovery_all_surfaces() {
   // (a) Plane
   {
     const double lo[2] = {-5.0, -5.0}, hi[2] = {5.0, 5.0}, per[2] = {0.0, 0.0};
-    const PCurveRecoverResult r =
-        recover_certified_pcurve(geom, plane_arc, 0.0, 1.5, plane, lo, hi, per, coeff, coeff,
-                                 coeff_n, opts);
+    const PCurveRecoverResult r = recover_certified_pcurve(geom, plane_arc, 0.0, 1.5, plane, lo, hi,
+                                                           per, coeff, coeff, coeff_n, opts);
     PHX_CHECK(r.status == PCurveRecoverStatus::kCertified);
     PHX_CHECK(r.certified_max_gap <= 1e-6);
     PHX_CHECK(!r.crosses_seam && !r.touches_pole);
     verify_pcurve_samples(geom, plane_arc, plane, 0.0, 1.5, r, 1e-6);
 
     // Fail-closed on 1e-3 shifted plane curve!
-    const PCurveRecoverResult rf =
-        recover_certified_pcurve(geom, plane_arc_shifted, 0.0, 1.5, plane, lo, hi, per, coeff,
-                                 coeff, coeff_n, opts);
+    const PCurveRecoverResult rf = recover_certified_pcurve(
+        geom, plane_arc_shifted, 0.0, 1.5, plane, lo, hi, per, coeff, coeff, coeff_n, opts);
     PHX_CHECK(rf.status == PCurveRecoverStatus::kToleranceExceeded);
     PHX_CHECK(rf.certified_max_gap >= 9.9e-4 && rf.certified_max_gap <= 1.1e-3);
   }
@@ -557,9 +558,8 @@ void test_pcurve_recovery_all_surfaces() {
   // (b) Cylinder with seam crossing
   {
     const double lo[2] = {0.0, -2.0}, hi[2] = {kTwoPi, 4.0}, per[2] = {kTwoPi, 0.0};
-    const PCurveRecoverResult r =
-        recover_certified_pcurve(geom, cyl_helix, 0.0, 1.0, cyl, lo, hi, per, coeff, coeff,
-                                 coeff_n, opts);
+    const PCurveRecoverResult r = recover_certified_pcurve(geom, cyl_helix, 0.0, 1.0, cyl, lo, hi,
+                                                           per, coeff, coeff, coeff_n, opts);
     PHX_CHECK(r.status == PCurveRecoverStatus::kCertified);
     PHX_CHECK(r.certified_max_gap <= 1e-6);
     PHX_CHECK(r.crosses_seam);
@@ -576,9 +576,8 @@ void test_pcurve_recovery_all_surfaces() {
   // (c) Cone touching apex pole
   {
     const double lo[2] = {0.0, 0.0}, hi[2] = {kTwoPi, 2.0}, per[2] = {kTwoPi, 0.0};
-    const PCurveRecoverResult r =
-        recover_certified_pcurve(geom, cone_gen, 0.0, 1.0, cone, lo, hi, per, coeff, coeff,
-                                 coeff_n, opts);
+    const PCurveRecoverResult r = recover_certified_pcurve(geom, cone_gen, 0.0, 1.0, cone, lo, hi,
+                                                           per, coeff, coeff, coeff_n, opts);
     PHX_CHECK(r.status == PCurveRecoverStatus::kCertified);
     PHX_CHECK(r.certified_max_gap <= 1e-6);
     PHX_CHECK(r.touches_pole);
@@ -592,9 +591,8 @@ void test_pcurve_recovery_all_surfaces() {
   // (d) Sphere with pole touch (both meridian ending at pole AND tilted circle starting at pole)
   {
     const double lo[2] = {0.0, -kHalfPi}, hi[2] = {kTwoPi, kHalfPi}, per[2] = {kTwoPi, 0.0};
-    const PCurveRecoverResult r_mer =
-        recover_certified_pcurve(geom, sph_meridian, 0.0, kHalfPi, sphere, lo, hi, per, coeff,
-                                 coeff, coeff_n, opts);
+    const PCurveRecoverResult r_mer = recover_certified_pcurve(
+        geom, sph_meridian, 0.0, kHalfPi, sphere, lo, hi, per, coeff, coeff, coeff_n, opts);
     PHX_CHECK(r_mer.status == PCurveRecoverStatus::kCertified);
     PHX_CHECK(r_mer.certified_max_gap <= 1e-6);
     PHX_CHECK(r_mer.touches_pole);
@@ -605,9 +603,8 @@ void test_pcurve_recovery_all_surfaces() {
     verify_pcurve_samples(geom, sph_meridian, sphere, 0.0, kHalfPi, r_mer, 1e-6);
 
     // Tilted circle starting AT north pole t = 0 with non-constant u(t):
-    const PCurveRecoverResult r_tilt =
-        recover_certified_pcurve(geom, sph_tilted_pole, 0.0, kHalfPi, sphere, lo, hi, per, coeff,
-                                 coeff, coeff_n, opts);
+    const PCurveRecoverResult r_tilt = recover_certified_pcurve(
+        geom, sph_tilted_pole, 0.0, kHalfPi, sphere, lo, hi, per, coeff, coeff, coeff_n, opts);
     PHX_CHECK(r_tilt.status == PCurveRecoverStatus::kCertified);
     PHX_CHECK(r_tilt.certified_max_gap <= 1e-6);
     PHX_CHECK(r_tilt.touches_pole);
@@ -621,9 +618,8 @@ void test_pcurve_recovery_all_surfaces() {
   // (e) Torus helical curve crossing BOTH u and v seams
   {
     const double lo[2] = {0.0, 0.0}, hi[2] = {kTwoPi, kTwoPi}, per[2] = {kTwoPi, kTwoPi};
-    const PCurveRecoverResult r =
-        recover_certified_pcurve(geom, torus_helix, 0.0, 1.0, torus, lo, hi, per, coeff, coeff,
-                                 coeff_n, opts);
+    const PCurveRecoverResult r = recover_certified_pcurve(geom, torus_helix, 0.0, 1.0, torus, lo,
+                                                           hi, per, coeff, coeff, coeff_n, opts);
     PHX_CHECK(r.status == PCurveRecoverStatus::kCertified);
     PHX_CHECK(r.certified_max_gap <= 1e-6);
     PHX_CHECK(r.crosses_seam);
@@ -639,17 +635,15 @@ void test_pcurve_recovery_all_surfaces() {
   // (f) Curved BSplineSurface (certified on-surface + fail-closed kToleranceExceeded off-surface!)
   {
     const double lo[2] = {0.0, 0.0}, hi[2] = {1.0, 1.0}, per[2] = {0.0, 0.0};
-    const PCurveRecoverResult r =
-        recover_certified_pcurve(geom, bsurf_curve, 0.0, 2.0, bsurf, lo, hi, per, coeff, coeff,
-                                 coeff_n, opts);
+    const PCurveRecoverResult r = recover_certified_pcurve(geom, bsurf_curve, 0.0, 2.0, bsurf, lo,
+                                                           hi, per, coeff, coeff, coeff_n, opts);
     PHX_CHECK(r.status == PCurveRecoverStatus::kCertified);
     PHX_CHECK(r.certified_max_gap <= 1e-6);
     verify_pcurve_samples(geom, bsurf_curve, bsurf, 0.0, 2.0, r, 1e-6);
 
     // Shifted 1e-3 off curved BSplineSurface while max_healing_tolerance = 1e-6 -> fail-closed!
-    const PCurveRecoverResult rf =
-        recover_certified_pcurve(geom, bsurf_curve_shifted, 0.0, 2.0, bsurf, lo, hi, per, coeff,
-                                 coeff, coeff_n, opts);
+    const PCurveRecoverResult rf = recover_certified_pcurve(
+        geom, bsurf_curve_shifted, 0.0, 2.0, bsurf, lo, hi, per, coeff, coeff, coeff_n, opts);
     PHX_CHECK(rf.status == PCurveRecoverStatus::kToleranceExceeded);
     PHX_CHECK(rf.certified_max_gap > 1e-6);
     PHX_CHECK(rf.certified_max_gap <= 1.2e-3);
@@ -658,31 +652,27 @@ void test_pcurve_recovery_all_surfaces() {
   // (g) OffsetSurface, Extrusion, Ruled, Revolution
   {
     const double clo[2] = {0.0, -2.0}, chi[2] = {kTwoPi, 4.0}, cper[2] = {kTwoPi, 0.0};
-    const PCurveRecoverResult ro =
-        recover_certified_pcurve(geom, offset_curve, 0.0, 1.0, offset_cyl, clo, chi, cper, coeff,
-                                 coeff, coeff_n, opts);
+    const PCurveRecoverResult ro = recover_certified_pcurve(
+        geom, offset_curve, 0.0, 1.0, offset_cyl, clo, chi, cper, coeff, coeff, coeff_n, opts);
     PHX_CHECK(ro.status == PCurveRecoverStatus::kCertified);
     PHX_CHECK(ro.certified_max_gap <= 1e-6);
     PHX_CHECK(ro.crosses_seam);
 
     const double elo[2] = {0.0, 0.0}, ehi[2] = {kTwoPi, 1.0}, eper[2] = {kTwoPi, 0.0};
-    const PCurveRecoverResult re =
-        recover_certified_pcurve(geom, extr_curve, 0.0, 1.0, extr_surf, elo, ehi, eper, coeff,
-                                 coeff, coeff_n, opts);
+    const PCurveRecoverResult re = recover_certified_pcurve(
+        geom, extr_curve, 0.0, 1.0, extr_surf, elo, ehi, eper, coeff, coeff, coeff_n, opts);
     PHX_CHECK(re.status == PCurveRecoverStatus::kCertified);
     PHX_CHECK(re.certified_max_gap <= 1e-6);
 
     const double rlo[2] = {0.0, 0.0}, rhi[2] = {1.0, 1.0}, rper[2] = {0.0, 0.0};
-    const PCurveRecoverResult rr =
-        recover_certified_pcurve(geom, ruled_curve, 0.0, 1.0, ruled_surf, rlo, rhi, rper, coeff,
-                                 coeff, coeff_n, opts);
+    const PCurveRecoverResult rr = recover_certified_pcurve(
+        geom, ruled_curve, 0.0, 1.0, ruled_surf, rlo, rhi, rper, coeff, coeff, coeff_n, opts);
     PHX_CHECK(rr.status == PCurveRecoverStatus::kCertified);
     PHX_CHECK(rr.certified_max_gap <= 1e-6);
 
     const double vper[2] = {kTwoPi, 0.0};
-    const PCurveRecoverResult rv =
-        recover_certified_pcurve(geom, rev_curve, 0.0, 1.0, rev_surf, elo, ehi, vper, coeff, coeff,
-                                 coeff_n, opts);
+    const PCurveRecoverResult rv = recover_certified_pcurve(
+        geom, rev_curve, 0.0, 1.0, rev_surf, elo, ehi, vper, coeff, coeff, coeff_n, opts);
     PHX_CHECK(rv.status == PCurveRecoverStatus::kCertified);
     PHX_CHECK(rv.certified_max_gap <= 1e-6);
     PHX_CHECK(rv.crosses_seam);
@@ -691,9 +681,8 @@ void test_pcurve_recovery_all_surfaces() {
   // (h) Invalid input check
   {
     const double lo[2] = {0.0, 0.0}, hi[2] = {1.0, 1.0}, per[2] = {0.0, 0.0};
-    const PCurveRecoverResult rbad =
-        recover_certified_pcurve(geom, bsurf_curve, 2.0, 1.0, bsurf, lo, hi, per, coeff, coeff,
-                                 coeff_n, opts);
+    const PCurveRecoverResult rbad = recover_certified_pcurve(
+        geom, bsurf_curve, 2.0, 1.0, bsurf, lo, hi, per, coeff, coeff, coeff_n, opts);
     PHX_CHECK(rbad.status == PCurveRecoverStatus::kInvalidInput);
   }
 
@@ -702,15 +691,13 @@ void test_pcurve_recovery_all_surfaces() {
     const double lo[2] = {0.0, 0.0}, hi[2] = {kTwoPi, kTwoPi}, per[2] = {kTwoPi, kTwoPi};
     PCurveRecoverOptions p1 = opts;
     p1.parallelism = 1;
-    const PCurveRecoverResult ref =
-        recover_certified_pcurve(geom, torus_helix, 0.0, 1.0, torus, lo, hi, per, coeff, coeff,
-                                 coeff_n, p1);
+    const PCurveRecoverResult ref = recover_certified_pcurve(geom, torus_helix, 0.0, 1.0, torus, lo,
+                                                             hi, per, coeff, coeff, coeff_n, p1);
     for (uint32_t w : {2u, 4u, 8u}) {
       PCurveRecoverOptions pw = opts;
       pw.parallelism = w;
-      const PCurveRecoverResult rw =
-          recover_certified_pcurve(geom, torus_helix, 0.0, 1.0, torus, lo, hi, per, coeff, coeff,
-                                   coeff_n, pw);
+      const PCurveRecoverResult rw = recover_certified_pcurve(
+          geom, torus_helix, 0.0, 1.0, torus, lo, hi, per, coeff, coeff, coeff_n, pw);
       PHX_CHECK(pcurve_results_bit_equal(ref, rw));
     }
   }
@@ -782,7 +769,8 @@ void test_micro_edge_collapse() {
       {0.0, 0.0, 0.0}, {1.0 - 1e-5, 0.0, 0.0}, {1.0, 0.0, 0.0}, {1.0, 1.0, 0.0}, {0.0, 1.0, 0.0},
       {0.0, 0.0, 1.0}, {1.0, 0.0, 1.0},        {1.0, 1.0, 1.0}, {0.0, 1.0, 1.0},
   };
-  for (int i = 0; i < 9; ++i) s.add_vertex(pts[i]);
+  for (int i = 0; i < 9; ++i)
+    s.add_vertex(pts[i]);
 
   phx::mc::KeyMap emap(32);
   const double n_zm[3] = {0.0, 0.0, -1.0};
@@ -847,7 +835,8 @@ void test_sliver_face_removal() {
       {0.0, 0.0, 0.0}, {1.0 - w, 0.0, 0.0}, {1.0, w, 0.0}, {1.0, 1.0, 0.0}, {0.0, 1.0, 0.0},
       {0.0, 0.0, 1.0}, {1.0 - w, 0.0, 1.0}, {1.0, w, 1.0}, {1.0, 1.0, 1.0}, {0.0, 1.0, 1.0},
   };
-  for (int i = 0; i < 10; ++i) s.add_vertex(pts[i]);
+  for (int i = 0; i < 10; ++i)
+    s.add_vertex(pts[i]);
 
   phx::mc::KeyMap emap(64);
   const double n_zm[3] = {0.0, 0.0, -1.0};
@@ -860,13 +849,13 @@ void test_sliver_face_removal() {
   const double n_bev[3] = {inv_s2, -inv_s2, 0.0};
   const double off_bev = (1.0 - w) * inv_s2;
 
-  add_planar_face(s, emap, n_zm, 0.0, {0, 4, 3, 2, 1});     // -Z
-  add_planar_face(s, emap, n_zp, 1.0, {5, 6, 7, 8, 9});     // +Z
-  add_planar_face(s, emap, n_ym, 0.0, {0, 1, 6, 5});        // -Y
-  add_planar_face(s, emap, n_bev, off_bev, {1, 2, 7, 6});   // 1e-5 sliver face!
-  add_planar_face(s, emap, n_xp, 1.0, {2, 3, 8, 7});        // +X
-  add_planar_face(s, emap, n_yp, 1.0, {4, 9, 8, 3});        // +Y
-  add_planar_face(s, emap, n_xm, 0.0, {0, 5, 9, 4});        // -X
+  add_planar_face(s, emap, n_zm, 0.0, {0, 4, 3, 2, 1});    // -Z
+  add_planar_face(s, emap, n_zp, 1.0, {5, 6, 7, 8, 9});    // +Z
+  add_planar_face(s, emap, n_ym, 0.0, {0, 1, 6, 5});       // -Y
+  add_planar_face(s, emap, n_bev, off_bev, {1, 2, 7, 6});  // 1e-5 sliver face!
+  add_planar_face(s, emap, n_xp, 1.0, {2, 3, 8, 7});       // +X
+  add_planar_face(s, emap, n_yp, 1.0, {4, 9, 8, 3});       // +Y
+  add_planar_face(s, emap, n_xm, 0.0, {0, 5, 9, 4});       // -X
   s.reconstruct_shells();
   PHX_CHECK(is_watertight_manifold(s));
   PHX_CHECK(s.face_count() == 7);
@@ -896,9 +885,13 @@ void test_sliver_face_removal() {
 void test_periodic_seam_normalization() {
   BrepSession s;
   const double pts[4][3] = {
-      {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 1.0, 1.0}, {1.0, 0.0, 1.0},
+      {1.0, 0.0, 0.0},
+      {0.0, 1.0, 0.0},
+      {0.0, 1.0, 1.0},
+      {1.0, 0.0, 1.0},
   };
-  for (int i = 0; i < 4; ++i) s.add_vertex(pts[i]);
+  for (int i = 0; i < 4; ++i)
+    s.add_vertex(pts[i]);
   const int32_t e0 = s.add_edge(0, 1);
   const int32_t e1 = s.add_edge(1, 2);
   const int32_t e2 = s.add_edge(2, 3);
@@ -948,8 +941,8 @@ void test_shell_and_cavity_orientation() {
   BrepSession inverted;
   const double outer_lo[3] = {-2.0, -2.0, -2.0}, outer_hi[3] = {2.0, 2.0, 2.0};
   const double cav_lo[3] = {-1.0, -1.0, -1.0}, cav_hi[3] = {1.0, 1.0, 1.0};
-  append_box_to_session(inverted, outer_lo, outer_hi, true);   // Inverted outer (-64)
-  append_box_to_session(inverted, cav_lo, cav_hi, false);      // Inverted cavity (+8)
+  append_box_to_session(inverted, outer_lo, outer_hi, true);  // Inverted outer (-64)
+  append_box_to_session(inverted, cav_lo, cav_hi, false);     // Inverted cavity (+8)
   inverted.reconstruct_shells();
 
   HealingOptions opts;
@@ -1059,7 +1052,8 @@ void test_healing_and_pcurve_regressions() {
     s.add_vertex(p1);
     s.add_vertex(p2);
     s.add_vertex(p3);
-    // Face 0 uses curved edge (curve_node = 0), Face 1 uses straight edge (curve_node = -1) between same endpoints!
+    // Face 0 uses curved edge (curve_node = 0), Face 1 uses straight edge (curve_node = -1) between
+    // same endpoints!
     const int32_t e_arc = s.add_edge(0, 1, 0, 0.0, kPi, false);
     const int32_t e_str = s.add_edge(1, 0, -1, 0.0, 1.0, false);
     const int32_t e_a1 = s.add_edge(1, 2);
@@ -1088,7 +1082,8 @@ void test_healing_and_pcurve_regressions() {
     heal_brep_session(s, opts, out1, rep1);
     PHX_CHECK(rep1.edges_stitched == 0);
 
-    // Even WITH cad_nodes bound (unit semicircle of bow 1.0), arc vs straight chord MUST NOT stitch!
+    // Even WITH cad_nodes bound (unit semicircle of bow 1.0), arc vs straight chord MUST NOT
+    // stitch!
     ModelBuilder mb;
     mb.add_circle3(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0);
     s.cad_nodes().node_kinds = mb.node_kinds;
@@ -1112,7 +1107,8 @@ void test_healing_and_pcurve_regressions() {
         {1.0, 0.0, 0.0},  {-1.0, 0.0, 0.0},  {0.0, -1.0, 0.0},
         {1.0, 0.0, 2e-4}, {-1.0, 0.0, 2e-4}, {0.0, 1.0, 2e-4},
     };
-    for (int i = 0; i < 6; ++i) s.add_vertex(pts[i]);
+    for (int i = 0; i < 6; ++i)
+      s.add_vertex(pts[i]);
     const int32_t e0 = s.add_edge(0, 1, c0, 0.0, kPi, false);
     const int32_t e1 = s.add_edge(1, 2);
     const int32_t e2 = s.add_edge(2, 0);
@@ -1250,7 +1246,8 @@ void test_healing_and_pcurve_regressions() {
         {0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0},
         {0.0, 0.0, 1.0}, {1.0, 0.0, 1.0}, {0.0, 1.0, 1.0},
     };
-    for (int i = 0; i < 6; ++i) prism.add_vertex(pts[i]);
+    for (int i = 0; i < 6; ++i)
+      prism.add_vertex(pts[i]);
     phx::mc::KeyMap emap(32);
     const double n_bot[3] = {0, 0, -1}, n_xm[3] = {-1, 0, 0}, n_ym[3] = {0, -1, 0};
     const double is2 = 1.0 / std::sqrt(2.0);

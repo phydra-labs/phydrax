@@ -80,26 +80,24 @@ void triangle_envelope() {
   }
   for (int64_t cell = 0; cell < sizes[3]; ++cell) {
     const int64_t* t = tetrahedra.data() + 4 * cell;
-    PHX_CHECK(phx::mc::orient3d(volume_vertices.data() + 3 * t[0],
-                                volume_vertices.data() + 3 * t[1],
-                                volume_vertices.data() + 3 * t[2],
-                                volume_vertices.data() + 3 * t[3]) > 0);
+    PHX_CHECK(phx::mc::orient3d(
+                  volume_vertices.data() + 3 * t[0], volume_vertices.data() + 3 * t[1],
+                  volume_vertices.data() + 3 * t[2], volume_vertices.data() + 3 * t[3]) > 0);
   }
   std::vector<double> short_vertices(static_cast<std::size_t>(3 * (sizes[0] - 1)), -9.0);
   std::vector<int64_t> short_triangles(static_cast<std::size_t>(3 * sizes[1]), -9);
   std::vector<double> short_volume(static_cast<std::size_t>(3 * sizes[2]), -9.0);
   std::vector<int64_t> short_tets(static_cast<std::size_t>(4 * sizes[3]), -9);
-  PHX_CHECK(phx_mc_surface_envelope_arrays(
-                handle, sizes[0] - 1, sizes[1], sizes[2], sizes[3], short_vertices.data(),
-                short_triangles.data(), short_volume.data(), short_tets.data()) ==
-            PHX_MC_CAPACITY_EXCEEDED);
+  PHX_CHECK(phx_mc_surface_envelope_arrays(handle, sizes[0] - 1, sizes[1], sizes[2], sizes[3],
+                                           short_vertices.data(), short_triangles.data(),
+                                           short_volume.data(),
+                                           short_tets.data()) == PHX_MC_CAPACITY_EXCEEDED);
   PHX_CHECK(short_vertices.front() == -9.0);
   PHX_CHECK(short_triangles.front() == -9);
   phx_mc_surface_envelope_free(handle);
 }
 void source_tetrahedron_envelope() {
-  constexpr double vertices[] = {
-      0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+  constexpr double vertices[] = {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
   constexpr int64_t faces[] = {0, 2, 1, 0, 1, 3, 1, 2, 3, 2, 0, 3};
   void* handle = nullptr;
   std::array<double, 4> bounds{};
@@ -182,7 +180,8 @@ void source_tetrahedron_envelope() {
   for (std::size_t i = 0; i < surface_vertices.size(); ++i) {
     PHX_CHECK(surface_vertices[i] == volume_vertices[i]);
   }
-  for (int8_t used : referenced) PHX_CHECK(used != 0);
+  for (int8_t used : referenced)
+    PHX_CHECK(used != 0);
   // The source tetrahedron puts grid vertices at distance exactly 1.5 (the
   // offset) from its faces, e.g. (-1.5, 0.5, 0.5). Their sampled values round
   // next to the offset and used to collapse ~10 roots within 4e-14 of each
@@ -199,8 +198,7 @@ void source_tetrahedron_envelope() {
   }
   PHX_CHECK(closest >= request.spacing / 64);
 
-  const auto determinant = [](const double* a, const double* b,
-                              const double* c, const double* d) {
+  const auto determinant = [](const double* a, const double* b, const double* c, const double* d) {
     const double u0 = b[0] - a[0];
     const double u1 = b[1] - a[1];
     const double u2 = b[2] - a[2];
@@ -210,9 +208,7 @@ void source_tetrahedron_envelope() {
     const double w0 = d[0] - a[0];
     const double w1 = d[1] - a[1];
     const double w2 = d[2] - a[2];
-    return u0 * (v1 * w2 - v2 * w1) -
-           u1 * (v0 * w2 - v2 * w0) +
-           u2 * (v0 * w1 - v1 * w0);
+    return u0 * (v1 * w2 - v2 * w1) - u1 * (v0 * w2 - v2 * w0) + u2 * (v0 * w1 - v1 * w0);
   };
   double tetrahedra_volume6 = 0.0;
   for (int64_t cell = 0; cell < sizes[3]; ++cell) {
@@ -268,8 +264,7 @@ void source_tetrahedron_envelope() {
 // Remeshing keeps the certified band, closes an oriented 2-manifold, raises the
 // minimum angle, and drops the carrier.
 void remeshed_tetrahedron_envelope() {
-  constexpr double vertices[] = {
-      0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+  constexpr double vertices[] = {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
   constexpr int64_t faces[] = {0, 2, 1, 0, 1, 3, 1, 2, 3, 2, 0, 3};
   void* handle = nullptr;
   std::array<double, 4> created{};
@@ -300,8 +295,8 @@ void remeshed_tetrahedron_envelope() {
         }
         const double cosine = (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) /
                               (std::hypot(u[0], u[1], u[2]) * std::hypot(v[0], v[1], v[2]));
-        minimum = std::min(minimum, std::acos(std::clamp(cosine, -1.0, 1.0)) * 180.0 /
-                                        std::numbers::pi);
+        minimum =
+            std::min(minimum, std::acos(std::clamp(cosine, -1.0, 1.0)) * 180.0 / std::numbers::pi);
       }
     return minimum;
   };
@@ -323,8 +318,7 @@ void remeshed_tetrahedron_envelope() {
   read(before_points, before_tris, before_sizes);
   std::array<double, 4> remeshed{};
   std::array<int64_t, 5> counters{};
-  PHX_CHECK(phx_mc_surface_envelope_remesh(handle, remeshed.data(), counters.data()) ==
-            PHX_MC_OK);
+  PHX_CHECK(phx_mc_surface_envelope_remesh(handle, remeshed.data(), counters.data()) == PHX_MC_OK);
   read(after_points, after_tris, after_sizes);
   PHX_CHECK(remeshed[1] == created[1] && remeshed[2] == created[2] && remeshed[3] == created[3]);
   PHX_CHECK(remeshed[0] > 0.0 && std::isfinite(remeshed[0]));
@@ -335,7 +329,8 @@ void remeshed_tetrahedron_envelope() {
   // Closed oriented 2-manifold: every directed edge appears once, its reverse once.
   std::map<std::pair<int64_t, int64_t>, int> directed;
   for (size_t t = 0; t < after_tris.size(); t += 3)
-    for (int k = 0; k < 3; ++k) ++directed[{after_tris[t + k], after_tris[t + (k + 1) % 3]}];
+    for (int k = 0; k < 3; ++k)
+      ++directed[{after_tris[t + k], after_tris[t + (k + 1) % 3]}];
   for (const auto& [edge, count] : directed) {
     PHX_CHECK(count == 1);
     const auto reverse = directed.find({edge.second, edge.first});

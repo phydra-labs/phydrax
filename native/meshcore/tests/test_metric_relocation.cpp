@@ -60,8 +60,8 @@ void create(Source& source, double scale) {
   PHX_CHECK(phx_mc_metric_logarithms(4, tensors.data(), logarithms.data(), valid) == PHX_MC_OK);
   const int64_t cells[4] = {0, 1, 2, 3};
   PHX_CHECK(phx_mc_metric_source_create(4, source.points.data(), words.data(), offsets.data(),
-                                        signs.data(), 1, cells, tensors.data(),
-                                        logarithms.data(), &source.handle) == PHX_MC_OK);
+                                        signs.data(), 1, cells, tensors.data(), logarithms.data(),
+                                        &source.handle) == PHX_MC_OK);
 }
 
 // The star of a vertex inside the cell: its four corners as neighbors.
@@ -83,7 +83,8 @@ void measure(const std::vector<double>& points, const std::vector<double>& metri
   PHX_CHECK(phx_mc_metric_tetra_quality(4, cells.data(), 5, points.data(), metrics.data(),
                                         qualities) == PHX_MC_OK);
   quality = qualities[0];
-  for (const double value : qualities) quality = value < quality ? value : quality;
+  for (const double value : qualities)
+    quality = value < quality ? value : quality;
 }
 
 Star star_of(const Source& source, double scale, double x, double y, double z) {
@@ -92,7 +93,8 @@ Star star_of(const Source& source, double scale, double x, double y, double z) {
   star.points.insert(star.points.end(), source.points.begin(), source.points.end());
   star.metrics.assign(45, 0.0);
   for (std::size_t point = 0; point < 5; ++point) {
-    for (std::size_t axis = 0; axis < 3; ++axis) star.metrics[9 * point + 4 * axis] = scale;
+    for (std::size_t axis = 0; axis < 3; ++axis)
+      star.metrics[9 * point + 4 * axis] = scale;
   }
   measure(star.points, star.metrics, star.cells, star.lengths.data(), star.quality);
   return star;
@@ -115,11 +117,10 @@ struct Search {
   ~Search() { phx_mc_metric_relocation_free(handle); }
   Group next() {
     Group group;
-    PHX_CHECK(phx_mc_metric_relocation_next(handle, kRoom, group.rows.data(),
-                                            group.weights.data(), group.bits.data(),
-                                            group.points.data(), group.metrics.data(),
-                                            group.qualities.data(), group.lengths.data(),
-                                            &group.count, &group.end) == PHX_MC_OK);
+    PHX_CHECK(phx_mc_metric_relocation_next(
+                  handle, kRoom, group.rows.data(), group.weights.data(), group.bits.data(),
+                  group.points.data(), group.metrics.data(), group.qualities.data(),
+                  group.lengths.data(), &group.count, &group.end) == PHX_MC_OK);
     return group;
   }
 };
@@ -129,13 +130,12 @@ int32_t open(Search& search, const Source& source, const Star& star,
   return phx_mc_metric_relocation_create(
       source.handle, 5, star.points.data(), star.metrics.data(), star.measured.data(),
       star.lengths.data(), star.quality, 4, star.cells.data(), kFloor, kImprovement,
-      static_cast<int64_t>(pulls.size() / 3), pulls.data(), nullptr, nullptr, 0, nullptr,
-      nullptr, flags, &search.handle);
+      static_cast<int64_t>(pulls.size() / 3), pulls.data(), nullptr, nullptr, 0, nullptr, nullptr,
+      flags, &search.handle);
 }
 
-const std::vector<double> kPulls = {0.25,  0.0,  0.0,   0.0,  0.25, 0.0,  0.0,  0.0,
-                                    0.25,  -0.1, -0.1,  -0.1, 0.2,  0.15, 0.1,  0.25,
-                                    0.0,   0.0,  0.125, 0.25, 0.3};
+const std::vector<double> kPulls = {0.25, 0.0, 0.0,  0.0, 0.25, 0.0, 0.0, 0.0,   0.25, -0.1, -0.1,
+                                    -0.1, 0.2, 0.15, 0.1, 0.25, 0.0, 0.0, 0.125, 0.25, 0.3};
 
 // Every candidate of every group is what the measurement entries say of the
 // star with the vertex at the carrier, and is a carrier of the source.
@@ -170,7 +170,8 @@ std::int64_t drain_and_check(const Source& source, const Star& star, int32_t fla
         PHX_CHECK(group.metrics[9 * at + entry] == star.metrics[entry]);
       }
       std::vector<double> moved = star.points;
-      for (std::size_t axis = 0; axis < 3; ++axis) moved[axis] = group.points[3 * at + axis];
+      for (std::size_t axis = 0; axis < 3; ++axis)
+        moved[axis] = group.points[3 * at + axis];
       double lengths[4];
       double quality = 0.0;
       measure(moved, star.metrics, star.cells, lengths, quality);
@@ -222,7 +223,9 @@ void reversed_spoke_is_not_a_band_improvement() {
   const double x = std::nextafter(h, 1.0);
   std::vector<double> source_points{h, h, h, 0, 0, 0, 0, 1, 0, 1, 0, 0};
   std::vector<Dyadic> numerators;
-  for (double point : source_points) numerators.push_back(Dyadic(point).scaled_power(53));
+  numerators.reserve(source_points.size());
+  for (double point : source_points)
+    numerators.push_back(Dyadic(point).scaled_power(53));
   const metric::CarrierSource source(source_points, std::move(numerators),
                                      Dyadic(1.0).scaled_power(53), {0, 1, 2, 3});
   auto points = source_points;
@@ -237,16 +240,16 @@ void reversed_spoke_is_not_a_band_improvement() {
   }
   auto metrics = source_metrics;
   std::copy(neighbor.begin(), neighbor.end(), metrics.data() + 9);
-  const double before = metric::length(points.data() + 3, points.data(), neighbor.data(),
-                                        moving.data());
-  const double after = metric::length(points.data() + 3, source_points.data(), neighbor.data(),
-                                       moving.data());
-  const double reversed = metric::length(source_points.data(), points.data() + 3, moving.data(),
-                                          neighbor.data());
+  const double before =
+      metric::length(points.data() + 3, points.data(), neighbor.data(), moving.data());
+  const double after =
+      metric::length(points.data() + 3, source_points.data(), neighbor.data(), moving.data());
+  const double reversed =
+      metric::length(source_points.data(), points.data() + 3, moving.data(), neighbor.data());
   PHX_CHECK(before > metric::kUpperLength && after > metric::kUpperLength &&
             reversed <= metric::kUpperLength);
   const auto carriers = source.carriers(source_points.data(), points.data(), {}, -1,
-                                       metric::CarrierOrder::kCoarseFirst, 1);
+                                        metric::CarrierOrder::kCoarseFirst, 1);
   PHX_CHECK(carriers.size() == 1);
   const std::array<double, 3> goal{h, h, h};
   PHX_CHECK(!carriers.empty() && carriers.front().point == goal);
@@ -275,8 +278,8 @@ void reversed_spoke_is_not_a_band_improvement() {
   star.determinant_floor = kFloor;
   metric::RelocationMode mode;
   mode.band_only = true;
-  metric::RelocationSearch search(source, source_metrics.data(), source_logs.data(), star,
-                                  1, pull, nullptr, nullptr, {}, mode);
+  metric::RelocationSearch search(source, source_metrics.data(), source_logs.data(), star, 1, pull,
+                                  nullptr, nullptr, {}, mode);
   std::vector<metric::RelocationCandidate> group;
   std::vector<double> candidate_lengths;
   PHX_CHECK(search.next(group, candidate_lengths) == metric::RelocationEnd::kExhausted);
@@ -292,6 +295,7 @@ void shape_relocation_keeps_the_requested_lower_bound() {
   auto source_points = points;
   source_points[2] = goal_height;
   std::vector<Dyadic> numerators;
+  numerators.reserve(source_points.size());
   for (double coordinate : source_points) {
     numerators.push_back(Dyadic(coordinate).scaled_power(4));
   }
@@ -299,7 +303,8 @@ void shape_relocation_keeps_the_requested_lower_bound() {
                                      {0, 1, 2, 3});
   std::array<double, 36> tensors{}, logs{};
   for (std::size_t row = 0; row < 4; ++row) {
-    for (std::size_t axis = 0; axis < 3; ++axis) tensors[9 * row + 4 * axis] = 1.0;
+    for (std::size_t axis = 0; axis < 3; ++axis)
+      tensors[9 * row + 4 * axis] = 1.0;
   }
   const std::int8_t measured[]{1, 1, 1};
   const auto diagonal = std::hypot(side, old_height);
@@ -320,8 +325,8 @@ void shape_relocation_keeps_the_requested_lower_bound() {
   for (const double lower : {metric::kLowerLength, 0.9}) {
     metric::RelocationMode mode;
     mode.shape_lower = lower;
-    metric::RelocationSearch search(source, tensors.data(), logs.data(), star, 1, pull,
-                                    nullptr, nullptr, {}, mode);
+    metric::RelocationSearch search(source, tensors.data(), logs.data(), star, 1, pull, nullptr,
+                                    nullptr, {}, mode);
     std::vector<metric::RelocationCandidate> group;
     std::vector<double> candidate_lengths;
     const auto verdict = search.next(group, candidate_lengths);
@@ -339,18 +344,21 @@ void exhaustive_steps_reach_a_goal_beyond_the_coarse_prefix() {
   using phx::mc::Dyadic;
   const std::vector<double> source_points{0, 0, 1, 0, 0, 0, 0, 2, 0, 2, 0, 0};
   std::vector<Dyadic> numerators;
-  for (double coordinate : source_points) numerators.emplace_back(coordinate);
+  numerators.reserve(source_points.size());
+  for (double coordinate : source_points)
+    numerators.emplace_back(coordinate);
   const metric::CarrierSource source(source_points, std::move(numerators), Dyadic(1.0),
                                      {0, 1, 2, 3});
   auto points = source_points;
   points[2] = 1.0 / 8.0;
   std::array<double, 36> tensors{}, logs{};
   for (std::size_t row = 0; row < 4; ++row) {
-    for (std::size_t axis = 0; axis < 3; ++axis) tensors[9 * row + 4 * axis] = 1.0;
+    for (std::size_t axis = 0; axis < 3; ++axis)
+      tensors[9 * row + 4 * axis] = 1.0;
   }
   const std::int8_t measured[]{0, 1, 1};
-  const double length = metric::length(points.data(), points.data() + 6, tensors.data(),
-                                        tensors.data() + 18);
+  const double length =
+      metric::length(points.data(), points.data() + 6, tensors.data(), tensors.data() + 18);
   const double lengths[]{points[2], length, length};
   const std::int64_t cells[]{0, 1, 2, 3};
   const double pull[]{0, 0, -8};
@@ -394,19 +402,17 @@ void refuses() {
   PHX_CHECK(open(search, source, star, kPulls, -1) == PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(search.handle == nullptr);
   PHX_CHECK(phx_mc_metric_relocation_create(nullptr, 5, star.points.data(), star.metrics.data(),
-                                            star.measured.data(), star.lengths.data(),
-                                            star.quality, 4, star.cells.data(), kFloor,
-                                            kImprovement, 0, nullptr, nullptr, nullptr, 0,
-                                            nullptr, nullptr, 0,
+                                            star.measured.data(), star.lengths.data(), star.quality,
+                                            4, star.cells.data(), kFloor, kImprovement, 0, nullptr,
+                                            nullptr, nullptr, 0, nullptr, nullptr, 0,
                                             &search.handle) == PHX_MC_INVALID_ARGUMENT);
   // A frame is an origin and a projector together.
   const double origin[3] = {0.0, 0.0, 0.0};
-  PHX_CHECK(phx_mc_metric_relocation_create(source.handle, 5, star.points.data(),
-                                            star.metrics.data(), star.measured.data(),
-                                            star.lengths.data(), star.quality, 4,
-                                            star.cells.data(), kFloor, kImprovement, 0, nullptr,
-                                            origin, nullptr, 0, nullptr, nullptr, 0,
-                                            &search.handle) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_metric_relocation_create(
+                source.handle, 5, star.points.data(), star.metrics.data(), star.measured.data(),
+                star.lengths.data(), star.quality, 4, star.cells.data(), kFloor, kImprovement, 0,
+                nullptr, origin, nullptr, 0, nullptr, nullptr, 0,
+                &search.handle) == PHX_MC_INVALID_ARGUMENT);
   // A cell names an absent star row; a measured spoke has no finite length.
   Star absent = star;
   absent.cells[3] = 5;
@@ -423,11 +429,10 @@ void refuses() {
                                           group.points.data(), group.metrics.data(),
                                           group.qualities.data(), group.lengths.data(),
                                           &group.count, &group.end) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(phx_mc_metric_relocation_next(nullptr, kRoom, group.rows.data(),
-                                          group.weights.data(), group.bits.data(),
-                                          group.points.data(), group.metrics.data(),
-                                          group.qualities.data(), group.lengths.data(),
-                                          &group.count, &group.end) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_metric_relocation_next(
+                nullptr, kRoom, group.rows.data(), group.weights.data(), group.bits.data(),
+                group.points.data(), group.metrics.data(), group.qualities.data(),
+                group.lengths.data(), &group.count, &group.end) == PHX_MC_INVALID_ARGUMENT);
   phx_mc_metric_relocation_free(nullptr);
 }
 

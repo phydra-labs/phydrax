@@ -110,7 +110,8 @@ inline bool gradual_nearest_arithmetic() noexcept {
   const double product = least_normal * half;
   const double sum = least_subnormal + least_subnormal;
   return std::bit_cast<std::uint64_t>(above) == std::bit_cast<std::uint64_t>(0x1.0000000000001p0) &&
-         std::bit_cast<std::uint64_t>(below) == std::bit_cast<std::uint64_t>(-0x1.0000000000001p0) &&
+         std::bit_cast<std::uint64_t>(below) ==
+             std::bit_cast<std::uint64_t>(-0x1.0000000000001p0) &&
          std::bit_cast<std::uint64_t>(product) == std::bit_cast<std::uint64_t>(0x1p-1023) &&
          std::bit_cast<std::uint64_t>(sum) == std::bit_cast<std::uint64_t>(0x1p-1073);
 }

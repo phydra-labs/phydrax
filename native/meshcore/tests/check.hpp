@@ -30,22 +30,20 @@ inline int finish(const char* name) {
 
 }  // namespace phx::mc::test
 
-#define PHX_CHECK(expression)                                                \
-  do {                                                                       \
-    if (!(expression)) {                                                     \
-      ::phx::mc::test::record_failure(__FILE__, __LINE__, #expression);      \
-    }                                                                        \
+#define PHX_CHECK(expression)                                           \
+  do {                                                                  \
+    if (!(expression)) {                                                \
+      ::phx::mc::test::record_failure(__FILE__, __LINE__, #expression); \
+    }                                                                   \
   } while (false)
 
-#define PHX_CHECK_NEAR(actual, expected, tolerance)                          \
-  do {                                                                       \
-    const double phx_actual_ = (actual);                                     \
-    const double phx_expected_ = (expected);                                 \
-    const double phx_delta_ = phx_actual_ - phx_expected_;                   \
-    if (!(phx_delta_ <= (tolerance) && -phx_delta_ <= (tolerance))) {        \
-      std::fprintf(stderr, "  actual=%.17g expected=%.17g\n", phx_actual_,   \
-                   phx_expected_);                                           \
-      ::phx::mc::test::record_failure(__FILE__, __LINE__,                    \
-                                      #actual " ~= " #expected);             \
-    }                                                                        \
+#define PHX_CHECK_NEAR(actual, expected, tolerance)                                        \
+  do {                                                                                     \
+    const double phx_actual_ = (actual);                                                   \
+    const double phx_expected_ = (expected);                                               \
+    const double phx_delta_ = phx_actual_ - phx_expected_;                                 \
+    if (!(phx_delta_ <= (tolerance) && -phx_delta_ <= (tolerance))) {                      \
+      std::fprintf(stderr, "  actual=%.17g expected=%.17g\n", phx_actual_, phx_expected_); \
+      ::phx::mc::test::record_failure(__FILE__, __LINE__, #actual " ~= " #expected);       \
+    }                                                                                      \
   } while (false)

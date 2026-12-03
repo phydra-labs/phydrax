@@ -62,7 +62,8 @@ inline void bspline_basis_ders(const double* knots, int span, int degree, double
     }
     ndu[j][j] = saved;
   }
-  for (int j = 0; j <= degree; ++j) ders[0][j] = ndu[j][degree];
+  for (int j = 0; j <= degree; ++j)
+    ders[0][j] = ndu[j][degree];
   const int top = std::min(order, degree);
   double a[2][kMaxSplineDegree + 1];
   for (int r = 0; r <= degree; ++r) {
@@ -92,11 +93,13 @@ inline void bspline_basis_ders(const double* knots, int span, int degree, double
   }
   double factor = static_cast<double>(degree);
   for (int k = 1; k <= top; ++k) {
-    for (int j = 0; j <= degree; ++j) ders[k][j] *= factor;
+    for (int j = 0; j <= degree; ++j)
+      ders[k][j] *= factor;
     factor *= static_cast<double>(degree - k);
   }
   for (int k = top + 1; k <= order; ++k) {
-    for (int j = 0; j <= degree; ++j) ders[k][j] = 0.0;
+    for (int j = 0; j <= degree; ++j)
+      ders[k][j] = 0.0;
   }
 }
 
@@ -111,7 +114,8 @@ inline int bspline_axis_smoothness_over_interval(const double* knots, int64_t de
   while (i < nctrl) {
     const double kv = knots[i];
     int64_t mult = 1;
-    while (i + mult < nctrl && knots[i + mult] == kv) ++mult;
+    while (i + mult < nctrl && knots[i + mult] == kv)
+      ++mult;
     if (kv > strict_lo && kv < strict_hi) {
       const int cont = static_cast<int>(std::max<int64_t>(0, deg - mult));
       order = std::min(order, cont);
@@ -186,8 +190,10 @@ inline bool eval_surface_jet_periodic(const CadGeometry& geom, int32_t surface_n
       const double hi = uv_domain[a * 2 + 1];
       if (std::isfinite(lo) && std::isfinite(hi) && hi > lo) {
         double v = folded[a];
-        while (v < lo) v += periods[a];
-        while (v > hi) v -= periods[a];
+        while (v < lo)
+          v += periods[a];
+        while (v > hi)
+          v -= periods[a];
         if (v != folded[a]) {
           folded[a] = v;
           changed = true;

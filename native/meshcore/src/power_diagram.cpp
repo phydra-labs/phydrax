@@ -117,8 +117,7 @@ struct Input {
 };
 
 bool add_count(int64_t& total, int64_t count, int64_t width = 1) {
-  if (count < 0 || width < 0 || (width != 0 && count > (INT64_MAX - total) / width))
-    return false;
+  if (count < 0 || width < 0 || (width != 0 && count > (INT64_MAX - total) / width)) return false;
   total += count * width;
   return true;
 }
@@ -160,9 +159,8 @@ using Edge = std::pair<int32_t, int32_t>;
 using GroupKey = std::tuple<int32_t, int32_t, int32_t, int32_t, int32_t>;
 
 int32_t validate_layout(const Input& in) {
-  if (in.site_count < 1 || in.point_count < 4 || in.tet_count < 1 ||
-      in.site_count >= INT32_MAX || in.point_count >= INT32_MAX ||
-      in.tet_count > INT32_MAX / 4 ||
+  if (in.site_count < 1 || in.point_count < 4 || in.tet_count < 1 || in.site_count >= INT32_MAX ||
+      in.point_count >= INT32_MAX || in.tet_count > INT32_MAX / 4 ||
       !addressable(in.site_count, 3, sizeof(double)) ||
       !addressable(in.site_count, 1, sizeof(double)) ||
       !addressable(in.site_count, 1, sizeof(int8_t)) ||
@@ -223,7 +221,8 @@ int32_t validate(const Input& in) {
     }
   }
   for (int64_t site = 0; site < in.site_count; ++site) {
-    for (int64_t entry = in.neighbor_offsets[site]; entry < in.neighbor_offsets[site + 1]; ++entry) {
+    for (int64_t entry = in.neighbor_offsets[site]; entry < in.neighbor_offsets[site + 1];
+         ++entry) {
       const int32_t other = in.neighbors[entry];
       if (!std::binary_search(in.neighbors + in.neighbor_offsets[other],
                               in.neighbors + in.neighbor_offsets[other + 1],
@@ -285,8 +284,7 @@ class Builder {
       if (!inserted) {
         const int32_t other = found->second;
         if (other < 0 || pieces_[fragments_[other].piece].tet == piece.tet) {
-          return fail(kInconsistentFace, piece.site, piece.tet, PHX_MC_OK,
-                      PHX_MC_DEGENERATE_INPUT);
+          return fail(kInconsistentFace, piece.site, piece.tet, PHX_MC_OK, PHX_MC_DEGENERATE_INPUT);
         }
         fragment_mates_[index] = other;
         fragment_mates_[other] = index;
@@ -296,8 +294,7 @@ class Builder {
     for (const auto& [key, index] : pending) {
       if (index >= 0 && in_.selected_site_count < 0) {
         const Piece& piece = pieces_[fragments_[index].piece];
-        return fail(kMissingPiece, piece.site, piece.tet, PHX_MC_OK,
-                    PHX_MC_DEGENERATE_INPUT);
+        return fail(kMissingPiece, piece.site, piece.tet, PHX_MC_OK, PHX_MC_DEGENERATE_INPUT);
       }
     }
     return PHX_MC_OK;
@@ -328,7 +325,6 @@ class Builder {
   Key identity_key_;
   std::vector<int32_t> vertex_map_;
 
-
   int32_t fail(Failure reason, int64_t site, int64_t tet, int32_t clip_status, int32_t status) {
     out_.failure.reason = reason;
     out_.failure.site = site;
@@ -349,7 +345,6 @@ class Builder {
     return source == nullptr ? coordinate - site(index)[axis]
                              : (Expansion(coordinate) - source->exact[axis]).estimate();
   }
-
 
   int64_t piece_key(int32_t site_index, int32_t tet) const {
     return static_cast<int64_t>(site_index) * in_.tet_count + tet;
@@ -378,8 +373,7 @@ class Builder {
         }
         const int32_t other = found->second;
         if (other < 0 || in_.tet_face_facets[other] != in_.tet_face_facets[slot] ||
-            (in_.tet_face_facets[slot] < 0 &&
-             in_.tet_regions[other / 4] != in_.tet_regions[tet])) {
+            (in_.tet_face_facets[slot] < 0 && in_.tet_regions[other / 4] != in_.tet_regions[tet])) {
           return fail(kInvalidDomain, -1, tet, PHX_MC_OK, PHX_MC_INVALID_INPUT);
         }
         tet_neighbor_[slot] = other / 4;
@@ -395,7 +389,6 @@ class Builder {
     return PHX_MC_OK;
   }
 
-
   // Greedy descent of the power distance to x over the adjacency; the
   // distance strictly decreases, so the walk terminates.
   int32_t walk(int32_t start, const double* x, int32_t& owner) {
@@ -405,9 +398,9 @@ class Builder {
       int32_t best = current;
       for (int64_t e = in_.neighbor_offsets[current]; e < in_.neighbor_offsets[current + 1]; ++e) {
         const int32_t candidate = in_.neighbors[e];
-        if (TetrahedronClipper::point_power_side(
-                x, site(candidate), in_.weights[candidate], site(best), in_.weights[best],
-                exact_site(candidate), exact_site(best)) > 0) {
+        if (TetrahedronClipper::point_power_side(x, site(candidate), in_.weights[candidate],
+                                                 site(best), in_.weights[best],
+                                                 exact_site(candidate), exact_site(best)) > 0) {
           best = candidate;
           next = candidate;
         }
@@ -437,13 +430,14 @@ class Builder {
       const int32_t reconciled = reconcile_tet_faces();
       if (reconciled != PHX_MC_OK) return reconciled;
       std::vector<const Key*> vertex_keys(keys_.size(), nullptr);
-      for (const auto& [key, vertex] : keys_) vertex_keys[vertex] = &key;
+      for (const auto& [key, vertex] : keys_)
+        vertex_keys[vertex] = &key;
       std::set<int64_t> queued;
       std::deque<std::pair<int32_t, int32_t>> queue;
       const auto enqueue = [&](int32_t site, int32_t tet) {
         if (site < 0 || tet < 0 ||
-            std::binary_search(in_.selected_sites,
-                               in_.selected_sites + in_.selected_site_count, site))
+            std::binary_search(in_.selected_sites, in_.selected_sites + in_.selected_site_count,
+                               site))
           return;
         if (queued.insert(piece_key(site, tet)).second) queue.emplace_back(site, tet);
       };
@@ -554,10 +548,9 @@ class Builder {
         corners[3 * v + axis] = point(in_.tets[4 * tet + v])[axis];
       }
     }
-    const int32_t status = clipper_.clip_power(
-        corners, in_.sites, in_.weights, s, count == 0 ? nullptr : in_.neighbors + first,
-        count, polytope_,
-        in_.exact_coordinates);
+    const int32_t status = clipper_.clip_power(corners, in_.sites, in_.weights, s,
+                                               count == 0 ? nullptr : in_.neighbors + first, count,
+                                               polytope_, in_.exact_coordinates);
     if (status != PHX_MC_OK) {
       return fail(kClipFailure, s, tet, status, status);
     }
@@ -584,7 +577,7 @@ class Builder {
         fragment_vertices_.size() + poly.face_vertices.size() >= INT32_MAX) {
       return fail(kOutputCountOverflow, s, tet, PHX_MC_OK, PHX_MC_INDEX_RANGE_ERROR);
     }
-    std::vector<int32_t> & global = vertex_map_;
+    std::vector<int32_t>& global = vertex_map_;
     global.resize(static_cast<std::size_t>(vertex_count));
     if (identity_stamp_.empty()) {
       identity_stamp_.assign(static_cast<std::size_t>(in_.site_count), 0);
@@ -598,16 +591,16 @@ class Builder {
       const double* p = site(s);
       for (std::size_t cursor = 0; cursor < key.size(); ++cursor) {
         const int32_t equal_site = key[cursor];
-        for (int64_t e = in_.neighbor_offsets[equal_site];
-             e < in_.neighbor_offsets[equal_site + 1]; ++e) {
+        for (int64_t e = in_.neighbor_offsets[equal_site]; e < in_.neighbor_offsets[equal_site + 1];
+             ++e) {
           const int32_t other = in_.neighbors[e];
           if (identity_stamp_[other] == epoch) {
             continue;
           }
           identity_stamp_[other] = epoch;
-          const int side = clipper_.vertex_power_side(
-              v, p, in_.weights[s], site(other), in_.weights[other], exact_site(s),
-              exact_site(other));
+          const int side =
+              clipper_.vertex_power_side(v, p, in_.weights[s], site(other), in_.weights[other],
+                                         exact_site(s), exact_site(other));
           if (side < -1 || side > 1) {
             return fail(kClipFailure, s, tet, PHX_MC_INTERNAL_ERROR, PHX_MC_INTERNAL_ERROR);
           }
@@ -616,9 +609,7 @@ class Builder {
           }
         }
       }
-      std::sort(key.begin(), key.end(), [](int32_t a, int32_t b) {
-        return a < b;
-      });
+      std::sort(key.begin(), key.end(), [](int32_t a, int32_t b) { return a < b; });
       key.push_back(-1);
       const std::size_t carrier_begin = key.size();
       for (int k = 0; k < 4; ++k) {
@@ -639,7 +630,6 @@ class Builder {
       }
       auto [found, inserted] = keys_.try_emplace(key, static_cast<int32_t>(keys_.size()));
       if (inserted) {
-
         coordinates_.insert(coordinates_.end(), poly.vertices.begin() + 3 * v,
                             poly.vertices.begin() + 3 * v + 3);
         for (std::size_t k = 0; k < 4; ++k) {
@@ -661,7 +651,8 @@ class Builder {
     piece.tet = tet;
     piece.fragment_begin = static_cast<int32_t>(fragments_.size());
     piece.volume = poly.volume;
-    for (int axis = 0; axis < 3; ++axis) piece.moment[axis] = poly.moment[axis];
+    for (int axis = 0; axis < 3; ++axis)
+      piece.moment[axis] = poly.moment[axis];
     piece.second = second_moment(s);
     const int32_t index = static_cast<int32_t>(pieces_.size());
     for (int f = 0; f < face_count; ++f) {
@@ -721,26 +712,30 @@ class Builder {
       const int32_t end = poly.face_offsets[f + 1];
       double x0[3];
       for (int axis = 0; axis < 3; ++axis) {
-        x0[axis] = relative_site_coordinate(s, axis, poly.vertices[3 * poly.face_vertices[begin] + axis]);
+        x0[axis] =
+            relative_site_coordinate(s, axis, poly.vertices[3 * poly.face_vertices[begin] + axis]);
       }
       for (int32_t e = begin + 1; e + 1 < end; ++e) {
         double b[3];
         double c[3];
         for (int axis = 0; axis < 3; ++axis) {
-          b[axis] = relative_site_coordinate(s, axis, poly.vertices[3 * poly.face_vertices[e] + axis]);
-          c[axis] = relative_site_coordinate(s, axis, poly.vertices[3 * poly.face_vertices[e + 1] + axis]);
+          b[axis] =
+              relative_site_coordinate(s, axis, poly.vertices[3 * poly.face_vertices[e] + axis]);
+          c[axis] = relative_site_coordinate(s, axis,
+                                             poly.vertices[3 * poly.face_vertices[e + 1] + axis]);
         }
         const double u[3] = {x0[0] - o[0], x0[1] - o[1], x0[2] - o[2]};
         const double v[3] = {b[0] - o[0], b[1] - o[1], b[2] - o[2]};
         const double w[3] = {c[0] - o[0], c[1] - o[1], c[2] - o[2]};
-        const double volume = (u[0] * (v[1] * w[2] - v[2] * w[1]) -
-                               u[1] * (v[0] * w[2] - v[2] * w[0]) +
-                               u[2] * (v[0] * w[1] - v[1] * w[0])) /
-                              6.0;
+        const double volume =
+            (u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0]) +
+             u[2] * (v[0] * w[1] - v[1] * w[0])) /
+            6.0;
         double squares = 0.0;
         double sum[3] = {0.0, 0.0, 0.0};
-        for (const double* vertex : {static_cast<const double*>(o), static_cast<const double*>(x0),
-                                     static_cast<const double*>(b), static_cast<const double*>(c)}) {
+        for (const double* vertex :
+             {static_cast<const double*>(o), static_cast<const double*>(x0),
+              static_cast<const double*>(b), static_cast<const double*>(c)}) {
           for (int axis = 0; axis < 3; ++axis) {
             squares += vertex[axis] * vertex[axis];
             sum[axis] += vertex[axis];
@@ -756,7 +751,6 @@ class Builder {
     const auto found = piece_index_.find(piece_key(s, tet));
     return found == piece_index_.end() ? -1 : found->second;
   }
-
 
   // Connected components of the pieces of every unsplit site through
   // unconstrained tet faces.  A site whose component would meet itself across
@@ -802,8 +796,7 @@ class Builder {
         const int32_t index = static_cast<int32_t>(&fragment - fragments_.data());
         if (fragment_mates_[index] < 0) continue;
         const int32_t other = fragments_[fragment_mates_[index]].piece;
-        if (topology::find_root(parent, fragment.piece) ==
-            topology::find_root(parent, other)) {
+        if (topology::find_root(parent, fragment.piece) == topology::find_root(parent, other)) {
           split_[piece.site] = 1;
           resplit = true;
         }
@@ -829,8 +822,7 @@ class Builder {
       piece_cell_.assign(static_cast<std::size_t>(count), -1);
       cell_roots_ = std::move(roots);
       for (int32_t p = 0; p < count; ++p) {
-        const int32_t cell = cell_of_root[
-            topology::find_root(parent, p)];
+        const int32_t cell = cell_of_root[topology::find_root(parent, p)];
         piece_cell_[p] = cell;
       }
       output_cells_.assign(cell_roots_.size(), -1);
@@ -918,8 +910,7 @@ class Builder {
     if (loops.size() > 1) {
       double total[3] = {0.0, 0.0, 0.0};
       for (const int32_t index : group) {
-        newell(fragment_vertices_.data() + fragments_[index].start, fragments_[index].size,
-               total);
+        newell(fragment_vertices_.data() + fragments_[index].start, fragments_[index].size, total);
       }
       for (const auto& loop : loops) {
         double normal[3] = {0.0, 0.0, 0.0};
@@ -955,12 +946,11 @@ class Builder {
       bool common = true;
       for (int32_t k = 1; k < fragment.size && common; ++k) {
         const Key& key = *vertex_keys[fragment_vertices_[fragment.start + k]];
-        common = std::binary_search(key.begin(), std::find(key.begin(), key.end(), -1),
-                                    candidate);
+        common = std::binary_search(key.begin(), std::find(key.begin(), key.end(), -1), candidate);
       }
       if (common && TetrahedronClipper::point_power_side(
-              point(opposite), site(candidate), in_.weights[candidate],
-              site(best), in_.weights[best], exact_site(candidate), exact_site(best)) > 0)
+                        point(opposite), site(candidate), in_.weights[candidate], site(best),
+                        in_.weights[best], exact_site(candidate), exact_site(best)) > 0)
         best = candidate;
     }
     return best;
@@ -969,7 +959,8 @@ class Builder {
   int32_t assemble() {
     std::map<GroupKey, std::vector<int32_t>> groups;
     std::vector<const Key*> vertex_keys(keys_.size(), nullptr);
-    for (const auto& [key, vertex] : keys_) vertex_keys[vertex] = &key;
+    for (const auto& [key, vertex] : keys_)
+      vertex_keys[vertex] = &key;
     for (int32_t index = 0; index < static_cast<int32_t>(fragments_.size()); ++index) {
       const Fragment& fragment = fragments_[index];
       const Piece& piece = pieces_[fragment.piece];
@@ -982,8 +973,8 @@ class Builder {
         const int32_t q = find_piece(fragment.ref, piece.tet);
         if (q < 0) {
           if (in_.selected_site_count < 0 ||
-              std::binary_search(in_.selected_sites,
-                                 in_.selected_sites + in_.selected_site_count, fragment.ref))
+              std::binary_search(in_.selected_sites, in_.selected_sites + in_.selected_site_count,
+                                 fragment.ref))
             return fail(kMissingPiece, piece.site, piece.tet, PHX_MC_OK, PHX_MC_DEGENERATE_INPUT);
           other = -1;
           remote_site = fragment.ref;
@@ -1001,10 +992,9 @@ class Builder {
           if (fragment_mates_[index] < 0) {
             remote_site = remote_carrier_site(fragment, neighbor, vertex_keys);
             if (remote_site < 0 || remote_site == piece.site ||
-                std::binary_search(in_.selected_sites,
-                                   in_.selected_sites + in_.selected_site_count, remote_site))
-              return fail(kMissingPiece, piece.site, piece.tet, PHX_MC_OK,
-                          PHX_MC_DEGENERATE_INPUT);
+                std::binary_search(in_.selected_sites, in_.selected_sites + in_.selected_site_count,
+                                   remote_site))
+              return fail(kMissingPiece, piece.site, piece.tet, PHX_MC_OK, PHX_MC_DEGENERATE_INPUT);
             other = -1;
             remote_tet = neighbor;
           } else {
@@ -1035,9 +1025,8 @@ class Builder {
         for (Edge& edge : mirrored) {
           std::swap(edge.first, edge.second);
         }
-        std::sort(mirrored.begin(), mirrored.end(), [](const Edge& a, const Edge& b) {
-          return a < b;
-        });
+        std::sort(mirrored.begin(), mirrored.end(),
+                  [](const Edge& a, const Edge& b) { return a < b; });
         if (mirrored != edges) {
           return fail(kInconsistentFace, pieces_[cell_roots_[cell]].site, -1, PHX_MC_OK,
                       PHX_MC_DEGENERATE_INPUT);
@@ -1072,28 +1061,27 @@ class Builder {
             if (witness >= 0) break;
           }
           if (witness < 0)
-            return fail(kInconsistentFace, pieces_[cell_roots_[cell]].site, -1,
-                        PHX_MC_OK, PHX_MC_DEGENERATE_INPUT);
+            return fail(kInconsistentFace, pieces_[cell_roots_[cell]].site, -1, PHX_MC_OK,
+                        PHX_MC_DEGENERATE_INPUT);
           const Fragment& fragment = fragments_[witness];
           const Piece& piece = pieces_[fragment.piece];
           const int32_t remote_piece = fragment.kind == FragmentKind::kBisector
-              ? find_piece(fragment.ref, piece.tet)
-              : fragments_[fragment_mates_[witness]].piece;
+                                           ? find_piece(fragment.ref, piece.tet)
+                                           : fragments_[fragment_mates_[witness]].piece;
           output_remote_site = pieces_[remote_piece].site;
           output_remote_tet = pieces_[remote_piece].tet;
           output_other = -1;
         }
         loops.push_back(std::move(loop));
-        loop_owners.push_back({output_cells_[cell], output_other, facet,
-                               output_remote_site, output_remote_tet});
+        loop_owners.push_back(
+            {output_cells_[cell], output_other, facet, output_remote_site, output_remote_tet});
       }
     }
     return publish(loops, loop_owners);
   }
 
   int32_t reserve_output(const std::vector<std::vector<int32_t>>& loops,
-                         const std::vector<uint8_t>& removable,
-                         const std::vector<int32_t>& index,
+                         const std::vector<uint8_t>& removable, const std::vector<int32_t>& index,
                          const std::vector<const Key*>& ordered_keys) {
     int64_t vertex_count = 0;
     int64_t witness_count = 0;
@@ -1110,7 +1098,8 @@ class Builder {
     }
     for (const auto& loop : loops) {
       int64_t corners = 0;
-      for (const int32_t vertex : loop) corners += removable[vertex] == 0 ? 1 : 0;
+      for (const int32_t vertex : loop)
+        corners += removable[vertex] == 0 ? 1 : 0;
       if (!add_count(face_entries, corners)) return PHX_MC_INDEX_RANGE_ERROR;
     }
     if (!addressable(vertex_count, 3, sizeof(double)) ||
@@ -1178,16 +1167,15 @@ class Builder {
     std::vector<uint8_t> removable(vertex_total, 0);
     for (std::size_t v = 0; v < vertex_total; ++v) {
       auto& row = adjacent[v];
-      std::sort(row.begin(), row.end(), [](int32_t a, int32_t b) {
-        return a < b;
-      });
-      row.erase(std::unique(row.begin(), row.end(), [](int32_t a, int32_t b) {
-        return a == b;
-      }), row.end());
+      std::sort(row.begin(), row.end(), [](int32_t a, int32_t b) { return a < b; });
+      row.erase(std::unique(row.begin(), row.end(), [](int32_t a, int32_t b) { return a == b; }),
+                row.end());
       if (row.size() == 2) {
-        removable[v] = geometry::collinear(coordinates_.data() + 3 * row[0],
-                                           coordinates_.data() + 3 * v,
-                                           coordinates_.data() + 3 * row[1], 0) ? 1 : 0;
+        removable[v] =
+            geometry::collinear(coordinates_.data() + 3 * row[0], coordinates_.data() + 3 * v,
+                                coordinates_.data() + 3 * row[1], 0)
+                ? 1
+                : 0;
       }
     }
     bool changed = true;
@@ -1253,8 +1241,7 @@ class Builder {
       out_.piece_tets.push_back(pieces_[p].tet);
       out_.piece_cells.push_back(output_cells_[piece_cell_[p]]);
       out_.piece_volumes.push_back(pieces_[p].volume);
-      out_.piece_moments.insert(out_.piece_moments.end(), pieces_[p].moment,
-                                pieces_[p].moment + 3);
+      out_.piece_moments.insert(out_.piece_moments.end(), pieces_[p].moment, pieces_[p].moment + 3);
     }
     return PHX_MC_OK;
   }
@@ -1270,7 +1257,6 @@ struct phx_mc_power_cells {
 namespace phx::mc {
 namespace {
 
-
 struct ExactImageCoordinates {
   std::vector<Approx> approximate;
   std::vector<Expansion> exact;
@@ -1285,11 +1271,11 @@ struct ExactImageCoordinates {
 };
 
 int32_t validate_exact_image_layout(const phx_mc_restricted_power_cells_exact_request& in) {
-  if (in.original_site_count < 1 || in.original_site_count >= INT32_MAX ||
-      in.image_count < 1 || in.image_count >= INT32_MAX || in.component_count < 0 ||
-      in.original_sites == nullptr || in.original_weights == nullptr ||
-      in.image_site_owners == nullptr || in.image_coordinate_offsets == nullptr ||
-      in.failed_image_coordinate == nullptr || in.failed_component == nullptr ||
+  if (in.original_site_count < 1 || in.original_site_count >= INT32_MAX || in.image_count < 1 ||
+      in.image_count >= INT32_MAX || in.component_count < 0 || in.original_sites == nullptr ||
+      in.original_weights == nullptr || in.image_site_owners == nullptr ||
+      in.image_coordinate_offsets == nullptr || in.failed_image_coordinate == nullptr ||
+      in.failed_component == nullptr ||
       (in.component_count != 0 && in.image_coordinate_components == nullptr) ||
       in.selected_site_count < -1 || in.selected_site_count > in.image_count ||
       (in.selected_site_count > 0 && in.selected_sites == nullptr) ||
@@ -1322,11 +1308,10 @@ int32_t validate_image_coordinate(const phx_mc_restricted_power_cells_exact_requ
     const double value = in.image_coordinate_components[entry];
     const double magnitude = std::abs(value);
     const double quantum = std::ldexp(value, 172);
-    if (!std::isfinite(value) || value == 0.0 ||
-        magnitude > kCoordinateMaxMagnitude || !std::isfinite(quantum) ||
-        quantum != std::trunc(quantum)) return refuse_image_source(in, coordinate, entry);
-    if (entry != first &&
-        preceding > (magnitude - std::nextafter(magnitude, 0.0)) * 0.5) {
+    if (!std::isfinite(value) || value == 0.0 || magnitude > kCoordinateMaxMagnitude ||
+        !std::isfinite(quantum) || quantum != std::trunc(quantum))
+      return refuse_image_source(in, coordinate, entry);
+    if (entry != first && preceding > (magnitude - std::nextafter(magnitude, 0.0)) * 0.5) {
       return refuse_image_source(in, coordinate, entry);
     }
     preceding = magnitude;
@@ -1349,8 +1334,8 @@ int32_t validate_exact_image_source(const phx_mc_restricted_power_cells_exact_re
     return PHX_MC_INVALID_ARGUMENT;
   }
   for (int64_t image = 0; image < in.image_count; ++image) {
-    if (in.image_site_owners[image] < 0 ||
-        in.image_site_owners[image] >= in.original_site_count) return PHX_MC_INVALID_ARGUMENT;
+    if (in.image_site_owners[image] < 0 || in.image_site_owners[image] >= in.original_site_count)
+      return PHX_MC_INVALID_ARGUMENT;
     for (int axis = 0; axis < 3; ++axis) {
       const int64_t coordinate = 3 * image + axis;
       const int32_t status = validate_image_coordinate(in, coordinate);
@@ -1361,7 +1346,7 @@ int32_t validate_exact_image_source(const phx_mc_restricted_power_cells_exact_re
 }
 
 void prepare_exact_image_coordinates(const phx_mc_restricted_power_cells_exact_request& in,
-                                    ExactImageCoordinates& out) {
+                                     ExactImageCoordinates& out) {
   for (int64_t image = 0; image < in.image_count; ++image) {
     out.weights[image] = in.original_weights[in.image_site_owners[image]];
     out.coordinates[image] = {out.approximate.data() + 3 * image, out.exact.data() + 3 * image};
@@ -1393,19 +1378,26 @@ int32_t execute_power_builder(const Input& input, PowerCellsResult& out) {
 
 extern "C" {
 
-int32_t phx_mc_restricted_power_cells(
-    const phx_mc_restricted_power_cells_request* request) {
+int32_t phx_mc_restricted_power_cells(const phx_mc_restricted_power_cells_request* request) {
   if (request == nullptr) return PHX_MC_INVALID_ARGUMENT;
   return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
     if (request->result == nullptr) return PHX_MC_INVALID_ARGUMENT;
     *request->result = nullptr;
-    const phx::mc::Input input{
-        request->site_count, request->sites, request->weights, request->neighbor_offsets,
-        request->neighbors, request->split_sites, request->point_count, request->points,
-        request->tet_count, request->tets, request->tet_regions, request->tet_face_facets,
-        nullptr};
+    const phx::mc::Input input{request->site_count,
+                               request->sites,
+                               request->weights,
+                               request->neighbor_offsets,
+                               request->neighbors,
+                               request->split_sites,
+                               request->point_count,
+                               request->points,
+                               request->tet_count,
+                               request->tets,
+                               request->tet_regions,
+                               request->tet_face_facets,
+                               nullptr};
     int32_t status = phx::mc::validate_layout(input);
     if (status != PHX_MC_OK) return status;
     auto result = std::make_unique<phx_mc_power_cells>();
@@ -1429,7 +1421,8 @@ int32_t phx_mc_restricted_power_cells_exact(
     using namespace phx::mc;
     const auto& in = *request;
     if (in.result == nullptr || in.failed_image_coordinate == nullptr ||
-        in.failed_component == nullptr) return PHX_MC_INVALID_ARGUMENT;
+        in.failed_component == nullptr)
+      return PHX_MC_INVALID_ARGUMENT;
     *in.result = nullptr;
     *in.failed_image_coordinate = -1;
     *in.failed_component = -1;
@@ -1447,12 +1440,21 @@ int32_t phx_mc_restricted_power_cells_exact(
     if (status != PHX_MC_OK) return status;
     ExactImageCoordinates images(in.image_count);
     prepare_exact_image_coordinates(in, images);
-    const Input input{
-        in.image_count, nullptr, images.weights.data(), in.neighbor_offsets, in.neighbors,
-        in.split_sites, in.point_count, in.points, in.tet_count, in.tets,
-        in.tet_regions, in.tet_face_facets, images.coordinates.data(),
-        in.selected_site_count == in.image_count ? -1 : in.selected_site_count,
-        selected.data()};
+    const Input input{in.image_count,
+                      nullptr,
+                      images.weights.data(),
+                      in.neighbor_offsets,
+                      in.neighbors,
+                      in.split_sites,
+                      in.point_count,
+                      in.points,
+                      in.tet_count,
+                      in.tets,
+                      in.tet_regions,
+                      in.tet_face_facets,
+                      images.coordinates.data(),
+                      in.selected_site_count == in.image_count ? -1 : in.selected_site_count,
+                      selected.data()};
     status = validate_layout(input);
     if (status != PHX_MC_OK) return status;
     auto result = std::make_unique<phx_mc_power_cells>();
@@ -1474,19 +1476,20 @@ int32_t phx_mc_power_cells_sizes(const phx_mc_power_cells* result, int64_t* size
   sizes[4] = static_cast<int64_t>(r.piece_sites.size());
   return PHX_MC_OK;
 }
-int32_t phx_mc_power_cells_failure(const phx_mc_power_cells* result, int64_t* reason,
-                                   int64_t* site, int64_t* tet, int32_t* clip_status) {
+int32_t phx_mc_power_cells_failure(const phx_mc_power_cells* result, int64_t* reason, int64_t* site,
+                                   int64_t* tet, int32_t* clip_status) {
   if (result == nullptr || reason == nullptr || site == nullptr || tet == nullptr ||
-      clip_status == nullptr) return PHX_MC_INVALID_ARGUMENT;
+      clip_status == nullptr)
+    return PHX_MC_INVALID_ARGUMENT;
   *reason = result->result.failure.reason;
   *site = result->result.failure.site;
   *tet = result->result.failure.tet;
   *clip_status = result->result.failure.clip_status;
   return PHX_MC_OK;
 }
-int32_t phx_mc_power_cells_export_face_remotes(
-    const phx_mc_power_cells* result, int64_t face_capacity,
-    int32_t* remote_sites, int32_t* remote_tets) {
+int32_t phx_mc_power_cells_export_face_remotes(const phx_mc_power_cells* result,
+                                               int64_t face_capacity, int32_t* remote_sites,
+                                               int32_t* remote_tets) {
   if (result == nullptr || face_capacity < 0 ||
       !phx::mc::addressable(face_capacity, 1, sizeof(int32_t)))
     return PHX_MC_INVALID_ARGUMENT;
@@ -1506,12 +1509,12 @@ int64_t phx_mc_power_cells_site_witness_size(const phx_mc_power_cells* result) {
   return result == nullptr ? -1 : static_cast<int64_t>(result->result.vertex_sites.size());
 }
 
-int32_t phx_mc_power_cells_export_vertex_sites(
-    const phx_mc_power_cells* result, int64_t vertex_offset_capacity,
-    int64_t vertex_capacity, int64_t witness_capacity, int64_t* offsets, int32_t* sites) {
+int32_t phx_mc_power_cells_export_vertex_sites(const phx_mc_power_cells* result,
+                                               int64_t vertex_offset_capacity,
+                                               int64_t vertex_capacity, int64_t witness_capacity,
+                                               int64_t* offsets, int32_t* sites) {
   if (result == nullptr || vertex_offset_capacity < 0 || vertex_capacity < 0 ||
-      witness_capacity < 0 ||
-      !phx::mc::addressable(vertex_offset_capacity, 1, sizeof(int64_t)) ||
+      witness_capacity < 0 || !phx::mc::addressable(vertex_offset_capacity, 1, sizeof(int64_t)) ||
       !phx::mc::addressable(witness_capacity, 1, sizeof(int32_t))) {
     return PHX_MC_INVALID_ARGUMENT;
   }
@@ -1530,17 +1533,17 @@ int32_t phx_mc_power_cells_export_vertex_sites(
   return PHX_MC_OK;
 }
 
-int32_t phx_mc_power_cells_export(
-    const phx_mc_power_cells* result, int64_t vertex_capacity, int64_t face_offset_capacity,
-    int64_t face_capacity, int64_t face_entry_capacity, int64_t cell_capacity,
-    int64_t piece_capacity, double* vertices, int64_t* face_offsets, int32_t* face_vertices,
-    int32_t* face_cells, int32_t* face_facets, int32_t* cell_sites, int32_t* cell_regions,
-    double* cell_volumes, double* cell_moments, double* cell_second_moments,
-    int32_t* piece_sites, int32_t* piece_tets, int32_t* piece_cells,
-    double* piece_volumes, double* piece_moments) {
-  if (result == nullptr || vertex_capacity < 0 || face_offset_capacity < 0 ||
-      face_capacity < 0 || face_entry_capacity < 0 || cell_capacity < 0 ||
-      piece_capacity < 0 ||
+int32_t phx_mc_power_cells_export(const phx_mc_power_cells* result, int64_t vertex_capacity,
+                                  int64_t face_offset_capacity, int64_t face_capacity,
+                                  int64_t face_entry_capacity, int64_t cell_capacity,
+                                  int64_t piece_capacity, double* vertices, int64_t* face_offsets,
+                                  int32_t* face_vertices, int32_t* face_cells, int32_t* face_facets,
+                                  int32_t* cell_sites, int32_t* cell_regions, double* cell_volumes,
+                                  double* cell_moments, double* cell_second_moments,
+                                  int32_t* piece_sites, int32_t* piece_tets, int32_t* piece_cells,
+                                  double* piece_volumes, double* piece_moments) {
+  if (result == nullptr || vertex_capacity < 0 || face_offset_capacity < 0 || face_capacity < 0 ||
+      face_entry_capacity < 0 || cell_capacity < 0 || piece_capacity < 0 ||
       !phx::mc::addressable(vertex_capacity, 3, sizeof(double)) ||
       !phx::mc::addressable(face_offset_capacity, 1, sizeof(int64_t)) ||
       !phx::mc::addressable(face_capacity, 2, sizeof(int32_t)) ||
@@ -1567,12 +1570,12 @@ int32_t phx_mc_power_cells_export(
   if ((vertices_count > 0 && vertices == nullptr) || face_offsets == nullptr ||
       (entries_count > 0 && face_vertices == nullptr) ||
       (faces_count > 0 && (face_cells == nullptr || face_facets == nullptr)) ||
-      (cells_count > 0 && (cell_sites == nullptr || cell_regions == nullptr ||
-                           cell_volumes == nullptr || cell_moments == nullptr ||
-                           cell_second_moments == nullptr)) ||
-      (pieces_count > 0 && (piece_sites == nullptr || piece_tets == nullptr ||
-                            piece_cells == nullptr || piece_volumes == nullptr ||
-                            piece_moments == nullptr))) {
+      (cells_count > 0 &&
+       (cell_sites == nullptr || cell_regions == nullptr || cell_volumes == nullptr ||
+        cell_moments == nullptr || cell_second_moments == nullptr)) ||
+      (pieces_count > 0 &&
+       (piece_sites == nullptr || piece_tets == nullptr || piece_cells == nullptr ||
+        piece_volumes == nullptr || piece_moments == nullptr))) {
     return PHX_MC_INVALID_ARGUMENT;
   }
   if (vertices_count > 0) std::copy(r.vertices.begin(), r.vertices.end(), vertices);
@@ -1600,8 +1603,8 @@ int32_t phx_mc_power_cells_export(
 }
 
 int32_t phx_mc_power_cells_export_vertex_carriers(const phx_mc_power_cells* result,
-                                                 int64_t vertex_capacity,
-                                                 int32_t* vertex_carriers) {
+                                                  int64_t vertex_capacity,
+                                                  int32_t* vertex_carriers) {
   if (result == nullptr || vertex_capacity < 0 ||
       !phx::mc::addressable(vertex_capacity, 4, sizeof(int32_t))) {
     return PHX_MC_INVALID_ARGUMENT;

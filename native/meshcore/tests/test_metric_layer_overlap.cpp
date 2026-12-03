@@ -13,17 +13,18 @@ namespace {
 
 using phx::mc::Expansion;
 using phx::mc::TetrahedronClipper;
+using phx::mc::metric::layer_detail::certified_contact;
 using phx::mc::metric::layer_detail::CommonSigns;
 using phx::mc::metric::layer_detail::Contact;
+using phx::mc::metric::layer_detail::positive_overlap;
 using phx::mc::metric::layer_detail::StencilPoint;
 using phx::mc::metric::layer_detail::Tet;
-using phx::mc::metric::layer_detail::certified_contact;
-using phx::mc::metric::layer_detail::positive_overlap;
 using Coordinates = std::array<double, 12>;
 
 Tet references(const Coordinates& points) {
   Tet tet{{{points.data()}, {points.data() + 3}, {points.data() + 6}, {points.data() + 9}}};
-  const int orient = phx::mc::orient3d(tet[0].rounded, tet[1].rounded, tet[2].rounded, tet[3].rounded);
+  const int orient =
+      phx::mc::orient3d(tet[0].rounded, tet[1].rounded, tet[2].rounded, tet[3].rounded);
   PHX_CHECK(orient != 0);
   if (orient < 0) std::swap(tet[1], tet[2]);
   return tet;
@@ -128,7 +129,8 @@ int main() {
   const Coordinates lower{-2, 0, 0, 2, 0, 0, 0, 0.5, -0.5, 0, -0.5, -0.5};
   Coordinates upper{0, -2, 0.0625, 0, 2, 0.0625, 0.5, 0, 0.5625, -0.5, 0, 0.5625};
   check_pair(clipper, lower, upper, false, Contact::kDisjoint);
-  for (int j = 2; j < 12; j += 3) upper[j] -= 0.0625;
+  for (int j = 2; j < 12; j += 3)
+    upper[j] -= 0.0625;
   check_pair(clipper, lower, upper, false, Contact::kEdges);
 
   return phx::mc::test::finish("test_metric_layer_overlap");

@@ -302,8 +302,8 @@ std::optional<TetEditStatus> probe_validate_facets_and_segments(
   }
   // Replacement facets, in order, then the future facet IDs.
   for (const TetEditFacet& facet : operation.replacement_facets) {
-    if (facet.id == std::numeric_limits<std::uint64_t>::max() ||
-        banks.facet_index.used(facet.id) || facet.protected_facet || fixed) {
+    if (facet.id == std::numeric_limits<std::uint64_t>::max() || banks.facet_index.used(facet.id) ||
+        facet.protected_facet || fixed) {
       return facet.protected_facet || fixed ? TetEditStatus::kRejectedProtected : kTopology;
     }
     if (!face_valid(facet)) return face_refusal();
@@ -321,8 +321,9 @@ std::optional<TetEditStatus> probe_validate_facets_and_segments(
   // Removed and replacement segments, then the future segment IDs.
   for (std::uint64_t id : operation.removed_segment_ids) {
     if (!state.removed_segments.insert(id).second) return kTopology;
-    const auto found = std::find_if(banks.segments.begin(), banks.segments.end(),
-        [&](const TetSnapshotSegment& segment) { return segment.id == id; });
+    const auto found =
+        std::find_if(banks.segments.begin(), banks.segments.end(),
+                     [&](const TetSnapshotSegment& segment) { return segment.id == id; });
     if (found == banks.segments.end()) return kTopology;
     if (found->protected_segment || fixed) return TetEditStatus::kRejectedProtected;
   }
@@ -346,7 +347,8 @@ std::optional<TetEditStatus> probe_validate_facets_and_segments(
     }
   }
   for (const TetEditFacet& facet : operation.replacement_facets) {
-    state.future_facets.push_back({facet.id, facet.vertices, facet.source, facet.orientation, true});
+    state.future_facets.push_back(
+        {facet.id, facet.vertices, facet.source, facet.orientation, true});
   }
   std::sort(state.future_facets.begin(), state.future_facets.end(),
             [](const ProbeFutureFacet& a, const ProbeFutureFacet& b) { return a.id < b.id; });
@@ -662,20 +664,25 @@ std::optional<TetEditStatus> probe_validate_candidate_complex(
     if (slot >= 0) touched[static_cast<std::size_t>(slot)] = 1;
   };
   for (std::int32_t slot : state.removed_slots) {
-    for (std::int32_t vertex : mesh.tet(slot).v) touched[static_cast<std::size_t>(vertex)] = 1;
+    for (std::int32_t vertex : mesh.tet(slot).v)
+      touched[static_cast<std::size_t>(vertex)] = 1;
   }
   for (const std::array<std::int32_t, 4>& local : state.replacement_slots) {
-    for (std::int32_t vertex : local) touched[static_cast<std::size_t>(vertex)] = 1;
+    for (std::int32_t vertex : local)
+      touched[static_cast<std::size_t>(vertex)] = 1;
   }
   for (const std::array<std::int32_t, 3>& local : state.replacement_facet_slots) {
-    for (std::int32_t vertex : local) touched[static_cast<std::size_t>(vertex)] = 1;
+    for (std::int32_t vertex : local)
+      touched[static_cast<std::size_t>(vertex)] = 1;
   }
   for (const TetEditSegment& segment : operation.replacement_segments) {
-    for (std::uint64_t id : segment.vertices) touch(id);
+    for (std::uint64_t id : segment.vertices)
+      touch(id);
   }
   for (const TetSnapshotSegment& segment : segments) {
     if (state.removed_segments.contains(segment.id)) {
-      for (std::uint64_t id : segment.vertices) touch(id);
+      for (std::uint64_t id : segment.vertices)
+        touch(id);
     }
   }
   const auto touches = [&](std::int32_t vertex) {
@@ -701,7 +708,8 @@ std::optional<TetEditStatus> probe_validate_candidate_complex(
     }
     candidate_cells.insert(sorted_tet(cell.v));
     for (int a = 0; a < 4; ++a) {
-      for (int b = a + 1; b < 4; ++b) candidate_edges.insert(edge_key(cell.v[a], cell.v[b]));
+      for (int b = a + 1; b < 4; ++b)
+        candidate_edges.insert(edge_key(cell.v[a], cell.v[b]));
       std::int32_t face[3];
       oriented_facet(cell.v, a, face);
       if (!touches(face[0]) && !touches(face[1]) && !touches(face[2])) continue;
@@ -834,7 +842,8 @@ bool TetMesh::certify_replacement_probe(TetReplacementProbeCache& cache) const {
     if (!positive(cell.v)) return false;
     cells.push_back(sorted_tet(cell.v));
     for (int a = 0; a < 4; ++a) {
-      for (int b = a + 1; b < 4; ++b) edges.insert(edge_key(cell.v[a], cell.v[b]));
+      for (int b = a + 1; b < 4; ++b)
+        edges.insert(edge_key(cell.v[a], cell.v[b]));
       std::int32_t face[3];
       oriented_facet(cell.v, a, face);
       faces.push_back({sorted_face(face), FacetKey::of(face), slot, a});
@@ -849,7 +858,8 @@ bool TetMesh::certify_replacement_probe(TetReplacementProbeCache& cache) const {
   std::vector<std::pair<SortedFace, std::int32_t>> marked;
   for (std::size_t begin = 0; begin < faces.size();) {
     std::size_t end = begin + 1;
-    while (end < faces.size() && faces[end].key == faces[begin].key) ++end;
+    while (end < faces.size() && faces[end].key == faces[begin].key)
+      ++end;
     if (end - begin > 2) return false;
     const FaceRecord& first = faces[begin];
     const std::int32_t source = complex_.constraint(first.cell, first.slot);
@@ -863,8 +873,7 @@ bool TetMesh::certify_replacement_probe(TetReplacementProbeCache& cache) const {
           neighbor != second.cell) {
         return false;
       }
-    } else if (source == kNoConstraint || !complex_.live(neighbor) ||
-               !is_ghost(tet(neighbor))) {
+    } else if (source == kNoConstraint || !complex_.live(neighbor) || !is_ghost(tet(neighbor))) {
       return false;
     }
     if (source != kNoConstraint) marked.emplace_back(first.key, source);
@@ -874,8 +883,7 @@ bool TetMesh::certify_replacement_probe(TetReplacementProbeCache& cache) const {
   expected.reserve(facets_.size());
   for (std::size_t row = 0; row < facets_.size(); ++row) {
     const TetSnapshotFacet& facet = facets_[row];
-    if (!facet_index_.used(facet.id) ||
-        !cache.facet_row_by_id.emplace(facet.id, row).second) {
+    if (!facet_index_.used(facet.id) || !cache.facet_row_by_id.emplace(facet.id, row).second) {
       return false;
     }
     std::int32_t local[3];
@@ -894,8 +902,7 @@ bool TetMesh::certify_replacement_probe(TetReplacementProbeCache& cache) const {
     const std::int32_t a = vertex_slot(segment.vertices[0]);
     const std::int32_t b = vertex_slot(segment.vertices[1]);
     if (!segment_ids.insert(segment.id).second || !segment_index_.used(segment.id) ||
-        !live_vertex(a) || !live_vertex(b) ||
-        a == b || !edges.contains(edge_key(a, b))) {
+        !live_vertex(a) || !live_vertex(b) || a == b || !edges.contains(edge_key(a, b))) {
       return false;
     }
   }
@@ -912,12 +919,10 @@ bool TetMesh::probe_cavity_edit(const TetEdit& operation, TetReplacementProbeCac
   clear_implicit_facet_refusal();
   const bool collapse = operation.kind == TetEditKind::kCollapse;
   if (!collapse && operation.kind != TetEditKind::kFlip23 &&
-      operation.kind != TetEditKind::kFlip32 &&
-      operation.kind != TetEditKind::kRingReconnect) {
+      operation.kind != TetEditKind::kFlip32 && operation.kind != TetEditKind::kRingReconnect) {
     return false;
   }
-  if ((!collapse && (!operation.changed_vertices.empty() ||
-                     !operation.removed_vertex_ids.empty() ||
+  if ((!collapse && (!operation.changed_vertices.empty() || !operation.removed_vertex_ids.empty() ||
                      !operation.collapse_pairs.empty())) ||
       !operation.split_edges.empty() || !operation.periodic_members.empty() ||
       !operation.removed_periodic_orbit_ids.empty() ||
@@ -955,8 +960,8 @@ bool TetMesh::probe_cavity_edit(const TetEdit& operation, TetReplacementProbeCac
   if (const auto failed = probe_validate_removed_cells(*this, operation, state)) {
     return refuse(*failed);
   }
-  const ProbeEdgeParameterBanks edge_params{
-      vertex_has_edge_parameter_, vertex_edge_endpoints_, vertex_edge_parameters_};
+  const ProbeEdgeParameterBanks edge_params{vertex_has_edge_parameter_, vertex_edge_endpoints_,
+                                            vertex_edge_parameters_};
   if (const auto failed = probe_validate_collapse_and_vertices(
           *this, operation, vertex_index_, edge_params,
           [this](const TetEditVertex& vertex) { return source_carrier_valid(vertex); }, state)) {
@@ -982,9 +987,12 @@ bool TetMesh::probe_cavity_edit(const TetEdit& operation, TetReplacementProbeCac
     return refuse(*failed);
   }
   switch (probe_check_implicit_embedding(*this, operation, carrier, state)) {
-    case ImplicitProbeVerdict::kPass: break;
-    case ImplicitProbeVerdict::kRefuse: return refuse(TetEditStatus::kInvalidGeometry);
-    case ImplicitProbeVerdict::kDefer: return defer();
+    case ImplicitProbeVerdict::kPass:
+      break;
+    case ImplicitProbeVerdict::kRefuse:
+      return refuse(TetEditStatus::kInvalidGeometry);
+    case ImplicitProbeVerdict::kDefer:
+      return defer();
   }
   if (!probe_validate_regions_and_constraints(*this, operation, cache, facets_, state)) {
     return refuse(topology);
@@ -1011,9 +1019,8 @@ bool TetMesh::probe_cavity_edit(const TetEdit& operation, TetReplacementProbeCac
 bool TetMesh::probe_relocation_edit(const TetEdit& operation, TetEditStatus& status) const {
   clear_implicit_facet_refusal();
   if (operation.kind != TetEditKind::kRelocate || periodic_identity_.bound ||
-      !periodic_orbits_.empty() || !quotient_cells_.empty() ||
-      !periodic_entity_maps_.empty() || !operation.periodic_members.empty() ||
-      !operation.removed_periodic_orbit_ids.empty() ||
+      !periodic_orbits_.empty() || !quotient_cells_.empty() || !periodic_entity_maps_.empty() ||
+      !operation.periodic_members.empty() || !operation.removed_periodic_orbit_ids.empty() ||
       !operation.replacement_periodic_orbits.empty() ||
       !operation.removed_quotient_cell_ids.empty() ||
       !operation.replacement_quotient_cells.empty() ||
@@ -1141,9 +1148,8 @@ bool TetMesh::probe_relocation_edit(const TetEdit& operation, TetEditStatus& sta
     check.source = segment.source;
     if (!source_segment_valid(check, &overlay)) return refuse(TetEditStatus::kInvalidGeometry);
   }
-  if (implicit_source_ &&
-      !implicit_facets_embedded(facets_, implicit_source_->groups, nullptr,
-                                &changed_vertex_ids, &overlay)) {
+  if (implicit_source_ && !implicit_facets_embedded(facets_, implicit_source_->groups, nullptr,
+                                                    &changed_vertex_ids, &overlay)) {
     return refuse(TetEditStatus::kInvalidGeometry);
   }
   for (std::int32_t slot : removed_slots) {

@@ -57,7 +57,8 @@ inline double squared_distance3(const double* u, const double* v) noexcept {
 inline double box_distance(const double* point, const double* lower, const double* upper) noexcept {
   double total = 0.0;
   for (int axis = 0; axis < 3; ++axis) {
-    const double gap = std::max(0.0, std::max(lower[axis] - point[axis], point[axis] - upper[axis]));
+    const double gap =
+        std::max(0.0, std::max(lower[axis] - point[axis], point[axis] - upper[axis]));
     total += gap * gap;
   }
   return total;
@@ -66,7 +67,8 @@ inline double box_distance(const double* point, const double* lower, const doubl
 inline bool box_contains(const double* point, const double* lower, const double* upper,
                          double padding) noexcept {
   for (int axis = 0; axis < 3; ++axis) {
-    if (!(point[axis] >= lower[axis] - padding && point[axis] <= upper[axis] + padding)) return false;
+    if (!(point[axis] >= lower[axis] - padding && point[axis] <= upper[axis] + padding))
+      return false;
   }
   return true;
 }
@@ -87,7 +89,8 @@ inline double closest_on_segment(const double* point, const double* start, const
   subtract3(point, start, offset);
   double parameter = dot3(offset, direction) / dot3(direction, direction);
   parameter = std::min(std::max(parameter, 0.0), 1.0);
-  for (int axis = 0; axis < 3; ++axis) out[axis] = start[axis] + parameter * direction[axis];
+  for (int axis = 0; axis < 3; ++axis)
+    out[axis] = start[axis] + parameter * direction[axis];
   return parameter;
 }
 
@@ -105,7 +108,8 @@ Closest closest_on_triangle(const double* point, const double* a, const double* 
   subtract3(point, a, offset);
   const double height = dot3(offset, normal) / normal_squared;
   double projection[3];
-  for (int axis = 0; axis < 3; ++axis) projection[axis] = point[axis] - height * normal[axis];
+  for (int axis = 0; axis < 3; ++axis)
+    projection[axis] = point[axis] - height * normal[axis];
   double v2[3];
   subtract3(projection, a, v2);
   const double d00 = dot3(ab, ab);
@@ -126,7 +130,8 @@ Closest closest_on_triangle(const double* point, const double* a, const double* 
   parameters[2] = closest_on_segment(point, b, c, candidates[2]);
   parameters[3] = closest_on_segment(point, c, a, candidates[3]);
   double squared[4];
-  for (int slot = 0; slot < 4; ++slot) squared[slot] = squared_distance3(candidates[slot], point);
+  for (int slot = 0; slot < 4; ++slot)
+    squared[slot] = squared_distance3(candidates[slot], point);
   if (!inside) squared[0] = kInfinity;
   // First minimum, NaN first as in argmin.
   int selected = 0;
@@ -228,7 +233,8 @@ inline double distance_screen(const double* p, const double* a, const double* b,
   double q[3];
   if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
     const double v = d1 / (d1 - d3);
-    for (int axis = 0; axis < 3; ++axis) q[axis] = ap[axis] - v * ab[axis];
+    for (int axis = 0; axis < 3; ++axis)
+      q[axis] = ap[axis] - v * ab[axis];
     return dot3(q, q) - allowance;
   }
   double cp[3];
@@ -239,19 +245,22 @@ inline double distance_screen(const double* p, const double* a, const double* b,
   const double vb = d5 * d2 - d1 * d6;
   if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
     const double w = d2 / (d2 - d6);
-    for (int axis = 0; axis < 3; ++axis) q[axis] = ap[axis] - w * ac[axis];
+    for (int axis = 0; axis < 3; ++axis)
+      q[axis] = ap[axis] - w * ac[axis];
     return dot3(q, q) - allowance;
   }
   const double va = d3 * d6 - d5 * d4;
   if (va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0) {
     const double w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-    for (int axis = 0; axis < 3; ++axis) q[axis] = bp[axis] - w * (c[axis] - b[axis]);
+    for (int axis = 0; axis < 3; ++axis)
+      q[axis] = bp[axis] - w * (c[axis] - b[axis]);
     return dot3(q, q) - allowance;
   }
   const double denominator = 1.0 / (va + vb + vc);
   const double v = vb * denominator;
   const double w = vc * denominator;
-  for (int axis = 0; axis < 3; ++axis) q[axis] = ap[axis] - ab[axis] * v - ac[axis] * w;
+  for (int axis = 0; axis < 3; ++axis)
+    q[axis] = ap[axis] - ab[axis] * v - ac[axis] * w;
   return dot3(q, q) - allowance;
 }
 
@@ -272,7 +281,8 @@ void nearest_one(const phx_mc_bvh_tree_view& tree, const TriangleSoup& soup, con
     if (leaf < 0) {
       const int64_t left = tree.left[node];
       const int64_t right = tree.right[node];
-      const double left_bound = box_distance(point, tree.node_min + 3 * left, tree.node_max + 3 * left);
+      const double left_bound =
+          box_distance(point, tree.node_min + 3 * left, tree.node_max + 3 * left);
       const double right_bound =
           box_distance(point, tree.node_min + 3 * right, tree.node_max + 3 * right);
       if (left_bound <= right_bound) {
@@ -406,10 +416,11 @@ std::unique_ptr<int64_t[]> spatial_order(const double* points, int64_t count) {
     for (int axis = 0; axis < 3; ++axis) {
       const double value = points[3 * query + axis];
       double scaled = extent[axis] > 0.0
-          ? (value - lower[axis]) / extent[axis] * static_cast<double>(kSide) : 0.0;
+                          ? (value - lower[axis]) / extent[axis] * static_cast<double>(kSide)
+                          : 0.0;
       if (!(scaled >= 0.0)) scaled = 0.0;
-      bin = bin * kSide + static_cast<std::size_t>(
-          std::min(scaled, static_cast<double>(kSide - 1)));
+      bin =
+          bin * kSide + static_cast<std::size_t>(std::min(scaled, static_cast<double>(kSide - 1)));
     }
     key[query] = static_cast<std::uint16_t>(bin);
     ++offsets[bin + 1];
@@ -433,14 +444,14 @@ int32_t query_chunks(const double* points, int64_t count, int32_t parallelism,
     run_chunk(queries);
     return PHX_MC_OK;
   }
-  return parallel_for(
-      queries.size(), ParallelRequest{kQueryChunk, static_cast<uint32_t>(parallelism)},
-      [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-        const GradualNearestScope mode;
-        if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-        run_chunk(queries.subspan(begin, end - begin));
-        return PHX_MC_OK;
-      });
+  return parallel_for(queries.size(),
+                      ParallelRequest{kQueryChunk, static_cast<uint32_t>(parallelism)},
+                      [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+                        const GradualNearestScope mode;
+                        if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+                        run_chunk(queries.subspan(begin, end - begin));
+                        return PHX_MC_OK;
+                      });
 }
 
 }  // namespace
@@ -579,7 +590,8 @@ int32_t triangle_signed_distance(const phx_mc_bvh_tree_view& tree, const Triangl
       double away[3];
       subtract3(point, best.point, away);
       const double* normal =
-          feature_normals + 3 * (static_cast<int64_t>(best.face) * PHX_MC_BVH_FEATURE_COUNT + best.feature);
+          feature_normals +
+          3 * (static_cast<int64_t>(best.face) * PHX_MC_BVH_FEATURE_COUNT + best.feature);
       const double magnitude = std::sqrt(best.squared);
       distance[query] = dot3(away, normal) < 0.0 ? -magnitude : magnitude;
       faces[query] = best.face;
@@ -617,9 +629,10 @@ int32_t triangle_winding_exact(const phx_mc_bvh_tree_view& tree, const TriangleS
             const int64_t edge = offset + lane;
             const double angle =
                 edge < stop
-                    ? solid_angle(point, apex,
-                                  soup.vertices + 3 * static_cast<int64_t>(fans.edges[2 * edge]),
-                                  soup.vertices + 3 * static_cast<int64_t>(fans.edges[2 * edge + 1]))
+                    ? solid_angle(
+                          point, apex,
+                          soup.vertices + 3 * static_cast<int64_t>(fans.edges[2 * edge]),
+                          soup.vertices + 3 * static_cast<int64_t>(fans.edges[2 * edge + 1]))
                     : 0.0;
             chunk = lane == 0 ? angle : chunk + angle;
           }
@@ -691,7 +704,6 @@ struct Accepted {
   double reference[3];
 };
 
-
 using LocateRange = std::pair<std::size_t, std::size_t>;
 constexpr std::size_t kLocatePacket = 8;
 
@@ -720,7 +732,8 @@ LocateRange shared_range(const LocateTree& tree, const double* points,
     if (!overlaps(node)) return {0, 0};
     // Elide this node's check only when it contains every finite query.
     if (node.leaf >= 0 || !box_contains(lower, node.lower, node.upper, 0.0) ||
-        !box_contains(upper, node.lower, node.upper, 0.0)) break;
+        !box_contains(upper, node.lower, node.upper, 0.0))
+      break;
     const std::size_t left = first + 1;
     const std::size_t right = tree.nodes[left].escape;
     const bool hits_left = overlaps(tree.nodes[left]), hits_right = overlaps(tree.nodes[right]);
@@ -733,10 +746,9 @@ LocateRange shared_range(const LocateTree& tree, const double* points,
 }
 
 // Locates one finite point; returns its status.
-int32_t locate_one(const LocateItems& tree, const LocateTree& packed,
-                   const double* vertices, const int32_t* cells, const uint8_t* cell_mask,
-                   double tolerance, const double* point, LocateRange range,
-                   std::vector<Accepted>& accepted) {
+int32_t locate_one(const LocateItems& tree, const LocateTree& packed, const double* vertices,
+                   const int32_t* cells, const uint8_t* cell_mask, double tolerance,
+                   const double* point, LocateRange range, std::vector<Accepted>& accepted) {
   accepted.clear();
   if (tree.item_count == 0) return PHX_MC_LOCATE_OUTSIDE;
   bool candidate_seen = false;
@@ -824,15 +836,15 @@ void cell_evidence(const double* vertices, const int32_t* cell, const double* re
   cross3(e[0], e[1], rows[2]);
   const double determinant = dot3(e[0], rows[0]);
   const double jacobian = std::sqrt(dot3(e[0], e[0]) + dot3(e[1], e[1]) + dot3(e[2], e[2]));
-  const double adjugate = std::sqrt(dot3(rows[0], rows[0]) + dot3(rows[1], rows[1]) + dot3(rows[2], rows[2]));
+  const double adjugate =
+      std::sqrt(dot3(rows[0], rows[0]) + dot3(rows[1], rows[1]) + dot3(rows[2], rows[2]));
   condition = jacobian * (adjugate / determinant);
 }
 
 }  // namespace
 
-int32_t tetrahedron_locate(const LocateItems& tree, const LocateTree& nodes,
-                           const double* vertices, const int32_t* cells,
-                           const uint8_t* cell_mask, double tolerance,
+int32_t tetrahedron_locate(const LocateItems& tree, const LocateTree& nodes, const double* vertices,
+                           const int32_t* cells, const uint8_t* cell_mask, double tolerance,
                            int64_t count, const double* points, int32_t capacity,
                            const LocateOutput& output, int32_t parallelism) {
   const std::size_t width = static_cast<std::size_t>(capacity);
@@ -848,9 +860,9 @@ int32_t tetrahedron_locate(const LocateItems& tree, const LocateTree& nodes,
       double* reference = output.reference + 3 * query;
       const bool finite =
           std::isfinite(point[0]) && std::isfinite(point[1]) && std::isfinite(point[2]);
-      const int32_t status = finite
-          ? locate_one(tree, nodes, vertices, cells, cell_mask, tolerance, point, range, accepted)
-          : PHX_MC_LOCATE_NONFINITE;
+      const int32_t status = finite ? locate_one(tree, nodes, vertices, cells, cell_mask, tolerance,
+                                                 point, range, accepted)
+                                    : PHX_MC_LOCATE_NONFINITE;
       output.status[query] = status;
       if (status != PHX_MC_LOCATE_LOCATED) {
         output.cells[query] = -1;
@@ -866,19 +878,21 @@ int32_t tetrahedron_locate(const LocateItems& tree, const LocateTree& nodes,
       const std::size_t kept = std::min(width, accepted.size());
       for (std::size_t slot = 0; slot < kept; ++slot) {
         candidates[slot] = accepted[slot].cell;
-        std::copy(accepted[slot].reference, accepted[slot].reference + 3, candidate_reference + 3 * slot);
+        std::copy(accepted[slot].reference, accepted[slot].reference + 3,
+                  candidate_reference + 3 * slot);
       }
       const Accepted& lowest = accepted.front();
       output.cells[query] = lowest.cell;
       std::copy(lowest.reference, lowest.reference + 3, reference);
-      cell_evidence(vertices, cells + 4 * static_cast<int64_t>(lowest.cell), lowest.reference, point,
-                    output.residual[query], output.condition[query]);
+      cell_evidence(vertices, cells + 4 * static_cast<int64_t>(lowest.cell), lowest.reference,
+                    point, output.residual[query], output.condition[query]);
     };
     for (std::size_t first = 0; first < queries.size(); first += kLocatePacket) {
       const auto packet = queries.subspan(first, std::min(kLocatePacket, queries.size() - first));
-      const auto range = packet.size() == 1 ? LocateRange{0, nodes.size}
-                                            : shared_range(nodes, points, packet);
-      for (int64_t query : packet) locate(query, range);
+      const auto range =
+          packet.size() == 1 ? LocateRange{0, nodes.size} : shared_range(nodes, points, packet);
+      for (int64_t query : packet)
+        locate(query, range);
     }
   });
 }
@@ -903,17 +917,15 @@ inline bool ray_box_hit(const double* origin, const double* direction, const dou
       if (hi < t_far) t_far = hi;
     }
   }
-  const double bound =
-      std::isfinite(max_distance)
-          ? (max_distance + tie_tolerance * std::max(1.0, std::abs(max_distance)))
-          : kInfinity;
+  const double bound = std::isfinite(max_distance)
+                           ? (max_distance + tie_tolerance * std::max(1.0, std::abs(max_distance)))
+                           : kInfinity;
   near_out = t_near;
   return (t_far >= t_near) && (t_near <= bound);
 }
 
 bool in_ray_tie_band(double distance, double nearest, double tolerance) noexcept {
-  return std::isfinite(distance) &&
-         distance - nearest <= tolerance * std::max(1.0, nearest);
+  return std::isfinite(distance) && distance - nearest <= tolerance * std::max(1.0, nearest);
 }
 
 struct RayCandidate {
@@ -936,9 +948,8 @@ void merge_ray_hit(double distance, int32_t triangle, int32_t entity, double u, 
     best.tie_count = 0;
     best.ambiguous = false;
   }
-  const bool tied = std::isfinite(tie_anchor)
-                        ? in_ray_tie_band(distance, tie_anchor, tie_tolerance)
-                        : distance == best.nearest;
+  const bool tied = std::isfinite(tie_anchor) ? in_ray_tie_band(distance, tie_anchor, tie_tolerance)
+                                              : distance == best.nearest;
   if (!tied) {
     best.second_distance = std::min(best.second_distance, distance);
     return;
@@ -1015,12 +1026,12 @@ bool traverse_ray_pass(const phx_mc_bvh_tree_view& tree, const TriangleSoup& sou
     const int64_t right = tree.right[node];
     double left_near = 0.0;
     double right_near = 0.0;
-    const bool left_hit = ray_box_hit(origin, u_dir, tree.node_min + 3 * left,
-                                      tree.node_max + 3 * left, search_limit,
-                                      config.tie_tolerance, left_near);
-    const bool right_hit = ray_box_hit(origin, u_dir, tree.node_min + 3 * right,
-                                       tree.node_max + 3 * right, search_limit,
-                                       config.tie_tolerance, right_near);
+    const bool left_hit =
+        ray_box_hit(origin, u_dir, tree.node_min + 3 * left, tree.node_max + 3 * left, search_limit,
+                    config.tie_tolerance, left_near);
+    const bool right_hit =
+        ray_box_hit(origin, u_dir, tree.node_min + 3 * right, tree.node_max + 3 * right,
+                    search_limit, config.tie_tolerance, right_near);
     const auto push_count = static_cast<std::size_t>(left_hit) + right_hit;
     if (stack.size() + push_count > stack_cap) return false;
     if (left_near <= right_near) {
@@ -1062,8 +1073,7 @@ void ray_intersect_one(const phx_mc_bvh_tree_view& tree, const TriangleSoup& sou
       std::isfinite(max_distance) || (std::isinf(max_distance) && max_distance > 0.0);
   const bool finite = std::isfinite(origin[0]) && std::isfinite(origin[1]) &&
                       std::isfinite(origin[2]) && std::isfinite(direction[0]) &&
-                      std::isfinite(direction[1]) && std::isfinite(direction[2]) &&
-                      max_d_valid;
+                      std::isfinite(direction[1]) && std::isfinite(direction[2]) && max_d_valid;
   if (!finite) {
     write_failure(PHX_MC_RAY_NONFINITE_INPUT, 0, 0, 0);
     return;
@@ -1085,9 +1095,8 @@ void ray_intersect_one(const phx_mc_bvh_tree_view& tree, const TriangleSoup& sou
   constexpr int64_t max_steps = std::numeric_limits<int32_t>::max();
   const int64_t passes = !config.any_hit && config.tie_tolerance > 0.0 ? 2 : 1;
   const auto automatic_steps = std::min(max_steps, passes * std::min(tree.node_count, max_steps));
-  const int32_t step_limit = config.max_traversal_steps > 0
-                                 ? config.max_traversal_steps
-                                 : static_cast<int32_t>(automatic_steps);
+  const int32_t step_limit = config.max_traversal_steps > 0 ? config.max_traversal_steps
+                                                            : static_cast<int32_t>(automatic_steps);
   RayCandidate best;
   int32_t steps = 0;
   int32_t tests = 0;
@@ -1156,7 +1165,8 @@ int32_t triangle_ray_intersect(const phx_mc_bvh_tree_view& tree, const TriangleS
                                int32_t parallelism) {
   return query_chunks(origins, count, parallelism, [&](std::span<const int64_t> queries) {
     std::vector<int64_t> stack;
-    stack.reserve(static_cast<std::size_t>(std::min<int64_t>(tree.node_count, config.stack_capacity)));
+    stack.reserve(
+        static_cast<std::size_t>(std::min<int64_t>(tree.node_count, config.stack_capacity)));
     for (const int64_t query : queries) {
       const double max_d = max_distances != nullptr ? max_distances[query] : kInfinity;
       ray_intersect_one(tree, soup, entity_ids, origins + 3 * query, directions + 3 * query, max_d,

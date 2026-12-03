@@ -40,14 +40,14 @@ inline bool product_is_exact(double first, double second, double product) noexce
   const double second_scaled = kVeltkampSplitter * second;
   const double second_high = second_scaled - (second_scaled - second);
   const double second_low = second - second_high;
-  const double error = ((first_high * second_high - product) + first_high * second_low +
-                        first_low * second_high) +
-                       first_low * second_low;
+  const double error =
+      ((first_high * second_high - product) + first_high * second_low + first_low * second_high) +
+      first_low * second_low;
   const bool window = std::isfinite(product) && std::fabs(first) < kSplitMagnitudeLimit &&
                       std::fabs(second) < kSplitMagnitudeLimit &&
                       std::fabs(product) >= kProductMagnitudeFloor;
-  const bool zero_factor = (first == 0.0 && std::isfinite(second)) ||
-                           (second == 0.0 && std::isfinite(first));
+  const bool zero_factor =
+      (first == 0.0 && std::isfinite(second)) || (second == 0.0 && std::isfinite(first));
   return zero_factor || (window && error == 0.0);
 }
 

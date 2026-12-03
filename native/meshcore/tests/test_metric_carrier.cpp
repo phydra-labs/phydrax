@@ -27,7 +27,8 @@ struct Source {
 // The 32-bit limbs of value * 3^power, least significant first; none for zero.
 std::vector<std::uint32_t> limbs_of(std::uint64_t value, int power) {
   std::vector<std::uint32_t> limbs;
-  for (; value != 0; value >>= 32) limbs.push_back(static_cast<std::uint32_t>(value));
+  for (; value != 0; value >>= 32)
+    limbs.push_back(static_cast<std::uint32_t>(value));
   for (int step = 0; step < power && !limbs.empty(); ++step) {
     std::uint64_t carry = 0;
     for (std::uint32_t& limb : limbs) {
@@ -62,10 +63,10 @@ void create(Source& source, const std::vector<std::int64_t>& numerators, std::ui
   offsets.push_back(static_cast<std::int64_t>(words.size()));
   // The carriers do not read the tensors of the source.
   const std::vector<double> tensors(static_cast<std::size_t>(9 * point_count), 0.0);
-  PHX_CHECK(phx_mc_metric_source_create(
-                point_count, points.data(), words.data(), offsets.data(), signs.data(),
-                static_cast<std::int64_t>(cells.size() / 4), cells.data(), tensors.data(),
-                tensors.data(), &source.handle) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_metric_source_create(point_count, points.data(), words.data(), offsets.data(),
+                                        signs.data(), static_cast<std::int64_t>(cells.size() / 4),
+                                        cells.data(), tensors.data(), tensors.data(),
+                                        &source.handle) == PHX_MC_OK);
   PHX_CHECK(source.handle != nullptr);
 }
 
@@ -78,8 +79,9 @@ struct Found {
 };
 
 Found search(const Source& source, const double* target, const double* current,
-             const std::vector<std::int64_t>& simplex_rows, const std::vector<std::int8_t>& declared,
-             std::int32_t order, std::int64_t limit, std::int64_t cell = -1) {
+             const std::vector<std::int64_t>& simplex_rows,
+             const std::vector<std::int8_t>& declared, std::int32_t order, std::int64_t limit,
+             std::int64_t cell = -1) {
   Found found;
   const std::size_t room = static_cast<std::size_t>(limit);
   found.rows.resize(4 * room);
@@ -87,12 +89,11 @@ Found search(const Source& source, const double* target, const double* current,
   found.bits.resize(room);
   found.points.resize(3 * room);
   found.exact.resize(room);
-  PHX_CHECK(phx_mc_metric_source_carriers(source.handle, target, current, cell,
-                                          static_cast<std::int64_t>(declared.size()),
-                                          simplex_rows.data(), declared.data(), order, limit,
-                                          found.rows.data(), found.weights.data(),
-                                          found.bits.data(), found.points.data(),
-                                          found.exact.data(), &found.count) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_metric_source_carriers(
+                source.handle, target, current, cell, static_cast<std::int64_t>(declared.size()),
+                simplex_rows.data(), declared.data(), order, limit, found.rows.data(),
+                found.weights.data(), found.bits.data(), found.points.data(), found.exact.data(),
+                &found.count) == PHX_MC_OK);
   return found;
 }
 
@@ -134,7 +135,8 @@ void unit_cell() {
     PHX_CHECK(coarse.rows[slot] == static_cast<std::int64_t>(slot));
     PHX_CHECK(coarse.weights[slot] == 1);
   }
-  for (std::size_t axis = 0; axis < 3; ++axis) PHX_CHECK(coarse.points[axis] == 0.25);
+  for (std::size_t axis = 0; axis < 3; ++axis)
+    PHX_CHECK(coarse.points[axis] == 0.25);
   PHX_CHECK(coarse.exact[0] == 1);
   // The same exact point at every finer resolution, weights doubled each time.
   PHX_CHECK(coarse.weights[4] == 2 && coarse.points[3] == 0.25);
@@ -264,29 +266,29 @@ void guards_arguments() {
   const std::int64_t absent[3] = {0, 9, -1};
   const std::int8_t flag = 0;
   const double not_finite[3] = {0.25, 0.25, std::numeric_limits<double>::infinity()};
-  PHX_CHECK(phx_mc_metric_source_carriers(nullptr, target, current, -1, 0, nullptr, nullptr, 0,
-                                          1, rows, weights, &bits, points, &exact, &count) ==
-            PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(phx_mc_metric_source_carriers(source.handle, target, current, -1, 0, nullptr,
-                                          nullptr, 3, 1, rows, weights, &bits, points, &exact,
+  PHX_CHECK(phx_mc_metric_source_carriers(nullptr, target, current, -1, 0, nullptr, nullptr, 0, 1,
+                                          rows, weights, &bits, points, &exact,
                                           &count) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(phx_mc_metric_source_carriers(source.handle, target, current, -1, 0, nullptr,
-                                          nullptr, 0, 1, nullptr, weights, &bits, points, &exact,
+  PHX_CHECK(phx_mc_metric_source_carriers(source.handle, target, current, -1, 0, nullptr, nullptr,
+                                          3, 1, rows, weights, &bits, points, &exact,
                                           &count) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(phx_mc_metric_source_carriers(source.handle, target, current, -1, 1, absent, &flag,
-                                          0, 1, rows, weights, &bits, points, &exact, &count) ==
-            PHX_MC_INVALID_INPUT);
+  PHX_CHECK(phx_mc_metric_source_carriers(source.handle, target, current, -1, 0, nullptr, nullptr,
+                                          0, 1, nullptr, weights, &bits, points, &exact,
+                                          &count) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_metric_source_carriers(source.handle, target, current, -1, 1, absent, &flag, 0,
+                                          1, rows, weights, &bits, points, &exact,
+                                          &count) == PHX_MC_INVALID_INPUT);
   PHX_CHECK(phx_mc_metric_source_carriers(source.handle, not_finite, current, -1, 0, nullptr,
                                           nullptr, 0, 1, rows, weights, &bits, points, &exact,
                                           &count) == PHX_MC_NONFINITE_INPUT);
   // A cell that does not exist, and a cell together with simplices.
   const std::int64_t edge[3] = {0, 1, -1};
-  PHX_CHECK(phx_mc_metric_source_carriers(source.handle, target, current, 1, 0, nullptr, nullptr,
-                                          0, 1, rows, weights, &bits, points, &exact, &count) ==
-            PHX_MC_INVALID_INPUT);
-  PHX_CHECK(phx_mc_metric_source_carriers(source.handle, target, current, 0, 1, edge, &flag, 0,
-                                          1, rows, weights, &bits, points, &exact, &count) ==
-            PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_metric_source_carriers(source.handle, target, current, 1, 0, nullptr, nullptr, 0,
+                                          1, rows, weights, &bits, points, &exact,
+                                          &count) == PHX_MC_INVALID_INPUT);
+  PHX_CHECK(phx_mc_metric_source_carriers(source.handle, target, current, 0, 1, edge, &flag, 0, 1,
+                                          rows, weights, &bits, points, &exact,
+                                          &count) == PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(count == 7 && bits == 7 && exact == 7);
 
   // A cell naming an absent point and a zero denominator are refused.
@@ -299,8 +301,8 @@ void guards_arguments() {
   const std::int64_t cell[4] = {0, 1, 2, 3};
   const double tensors[36] = {};
   phx_mc_metric_source* refused = nullptr;
-  PHX_CHECK(phx_mc_metric_source_create(4, coordinates, words, offsets, signs, 1, bad_cell,
-                                        tensors, tensors, &refused) == PHX_MC_INVALID_INPUT);
+  PHX_CHECK(phx_mc_metric_source_create(4, coordinates, words, offsets, signs, 1, bad_cell, tensors,
+                                        tensors, &refused) == PHX_MC_INVALID_INPUT);
   PHX_CHECK(refused == nullptr);
   PHX_CHECK(phx_mc_metric_source_create(4, coordinates, words, zero_offsets, signs, 1, cell,
                                         tensors, tensors, &refused) == PHX_MC_INVALID_INPUT);
@@ -316,14 +318,14 @@ void guards_arguments() {
 // factor, so neither does any carrier, however long the integers are: about
 // 240 and about 1,110 bits of common factor here.
 void common_factor(std::int64_t denominator, std::int64_t y_sign) {
-  const std::vector<std::int64_t> numerators{
-      0, 0, 0, 9, 0, 0, 0, y_sign * 10, 0, 0, 0, 11, 8, y_sign * 9, 10};
+  const std::vector<std::int64_t> numerators{0, 0, 0, 9,  0, 0,          0, y_sign * 10,
+                                             0, 0, 0, 11, 8, y_sign * 9, 10};
   const std::vector<std::int64_t> cells = {4, 1, 2, 3, 0, 1, 2, 3};
   double points[5][3];
   for (std::size_t row = 0; row < 5; ++row) {
     for (std::size_t axis = 0; axis < 3; ++axis) {
-      points[row][axis] = static_cast<double>(numerators[3 * row + axis]) /
-                          static_cast<double>(denominator);
+      points[row][axis] =
+          static_cast<double>(numerators[3 * row + axis]) / static_cast<double>(denominator);
     }
   }
   Source plain;
@@ -387,22 +389,23 @@ void prepared_projection_box_preserves_carrier_order() {
   using phx::mc::metric::CarrierSource;
   // Two separated horizontal triangles followed by a sloped triangle.
   // The out-of-plane goal coordinate must not limit a projected lookup.
-  const std::vector<double> points{
-      0, 0, 0, 1, 0, 0, 0, 1, 0,
-      2, 0, 0, 3, 0, 0, 2, 1, 0,
-      4, 0, 0, 5, 0, 1, 4, 1, 0};
+  const std::vector<double> points{0, 0, 0, 1, 0, 0, 0, 1, 0, 2, 0, 0, 3, 0,
+                                   0, 2, 1, 0, 4, 0, 0, 5, 0, 1, 4, 1, 0};
   std::vector<Dyadic> numerators;
-  for (double value : points) numerators.emplace_back(value);
+  numerators.reserve(points.size());
+  for (double value : points)
+    numerators.emplace_back(value);
   const CarrierSource source(points, std::move(numerators), Dyadic(1.0), {});
-  const std::vector<CarrierSimplex> plain{
-      {{0, 1, 2}, 3}, {{3, 5, 4}, 3}, {{6, 7, 8}, 3}};
+  const std::vector<CarrierSimplex> plain{{{0, 1, 2}, 3}, {{3, 5, 4}, 3}, {{6, 7, 8}, 3}};
   std::vector<CarrierSimplex> prepared;
-  for (CarrierSimplex simplex : plain) prepared.push_back(source.prepare_simplex(simplex));
+  prepared.reserve(plain.size());
+  for (CarrierSimplex simplex : plain)
+    prepared.push_back(source.prepare_simplex(simplex));
 
   const std::array<double, 3> current{0, 0, 0};
   // The second goal projects exactly onto a chart edge.
-  const std::array<std::array<double, 3>, 3> goals{{
-      {2.25, 0.25, 4.0}, {2.0, 0.5, -4.0}, {3.75, 0.25, 0.75}}};
+  const std::array<std::array<double, 3>, 3> goals{
+      {{2.25, 0.25, 4.0}, {2.0, 0.5, -4.0}, {3.75, 0.25, 0.75}}};
   for (std::size_t row = 0; row < goals.size(); ++row) {
     const auto& target = goals[row];
     const auto expected =
@@ -431,10 +434,10 @@ void prepared_projection_box_preserves_carrier_order() {
   }
   const double endpoint[3]{1.0, 2.0, -3.0};
   const double beyond[3]{std::nextafter(1.0, 2.0), 2.0, -3.0};
-  PHX_CHECK(!source.carriers(endpoint, current.data(), {segment}, -1,
-                             CarrierOrder::kFineFirst, 1).empty());
-  PHX_CHECK(source.carriers(beyond, current.data(), {segment}, -1,
-                            CarrierOrder::kFineFirst, 1).empty());
+  PHX_CHECK(!source.carriers(endpoint, current.data(), {segment}, -1, CarrierOrder::kFineFirst, 1)
+                 .empty());
+  PHX_CHECK(
+      source.carriers(beyond, current.data(), {segment}, -1, CarrierOrder::kFineFirst, 1).empty());
 }
 
 void rounded_source_coordinates_do_not_hide_an_oblique_hull() {
@@ -447,8 +450,7 @@ void rounded_source_coordinates_do_not_hide_an_oblique_hull() {
   const Dyadic unit = Dyadic(1.0).scaled_power(54);
   const Dyadic zero;
   const CarrierSource source({0, 0, 1, 1, 0, 1, 0, 1, 1},
-                             {zero, zero, unit, unit, zero, unit + Dyadic(1.0),
-                              zero, unit, unit},
+                             {zero, zero, unit, unit, zero, unit + Dyadic(1.0), zero, unit, unit},
                              unit, {});
   const CarrierSimplex face{{0, 1, 2}, 3, true};
   const double target[3]{-0x1p-56, 0.25, 5.0};
@@ -480,17 +482,21 @@ void indexed_charts_preserve_exact_first_carrier_on_closed_boxes() {
   }
   const auto plain = chart.simplices;
   std::vector<Dyadic> numerators;
-  for (const double value : points) numerators.emplace_back(value);
+  numerators.reserve(points.size());
+  for (const double value : points)
+    numerators.emplace_back(value);
   const CarrierSource source(std::move(points), std::move(numerators), Dyadic(1.0), {});
   source.prepare_chart(chart);
   const double current[3]{-4, 3, 0};
-  const std::array<std::array<double, 3>, 4> targets{{
-      {0.25, 0.25, 5}, {1, 0, -5}, {std::nextafter(1.0, 2.0), 0, 5}, {40.25, 0.25, 5}}};
+  const std::array<std::array<double, 3>, 4> targets{
+      {{0.25, 0.25, 5}, {1, 0, -5}, {std::nextafter(1.0, 2.0), 0, 5}, {40.25, 0.25, 5}}};
   const std::array<double, 4> heights{1, 1, 2, 1};
   for (std::size_t row = 0; row < targets.size(); ++row) {
     const double* target = targets[row].data();
-    const auto expected = source.carriers(target, current, {plain}, -1, CarrierOrder::kFineFirst, 1);
-    const auto actual = source.carriers(target, current, chart.view(), -1, CarrierOrder::kFineFirst, 1);
+    const auto expected =
+        source.carriers(target, current, {plain}, -1, CarrierOrder::kFineFirst, 1);
+    const auto actual =
+        source.carriers(target, current, chart.view(), -1, CarrierOrder::kFineFirst, 1);
     PHX_CHECK(expected.size() == 1 && actual.size() == 1);
     if (expected.size() != 1 || actual.size() != 1) continue;
     PHX_CHECK(actual.front().point[2] == heights[row]);
@@ -509,7 +515,9 @@ void crowded_chart_still_searches_past_the_bucket_budget() {
   using phx::mc::metric::CarrierSource;
   std::vector<double> points{0, 0, 1, 1, 0, 1, 0, 1, 1, 1, 1, 2, 0, 1, 2, 1, 0, 2};
   std::vector<Dyadic> numerators;
-  for (const double value : points) numerators.emplace_back(value);
+  numerators.reserve(points.size());
+  for (const double value : points)
+    numerators.emplace_back(value);
   const CarrierSource source(std::move(points), std::move(numerators), Dyadic(1.0), {});
   CarrierChart chart;
   // The square boxes overlap everywhere, but only the last exact triangle
@@ -519,7 +527,8 @@ void crowded_chart_still_searches_past_the_bucket_budget() {
   source.prepare_chart(chart);
   const double target[3]{0.75, 0.75, 5};
   const double current[3]{0, 0, 0};
-  const auto found = source.carriers(target, current, chart.view(), -1, CarrierOrder::kFineFirst, 1);
+  const auto found =
+      source.carriers(target, current, chart.view(), -1, CarrierOrder::kFineFirst, 1);
   PHX_CHECK(found.size() == 1);
   if (found.size() == 1) {
     const std::array<double, 3> projected{0.75, 0.75, 2};
@@ -535,10 +544,10 @@ void axis_aligned_projection_retains_the_rounded_authored_coordinate() {
   const Dyadic denominator(3.0);
   const Dyadic exact_z(2.0);
   const double z = 2.0 / 3.0;
-  const CarrierSource source({0, 0, z, 1, 0, z, 0, 1, z},
-                             {zero, zero, exact_z, denominator, zero, exact_z,
-                              zero, denominator, exact_z},
-                             denominator, {});
+  const CarrierSource source(
+      {0, 0, z, 1, 0, z, 0, 1, z},
+      {zero, zero, exact_z, denominator, zero, exact_z, zero, denominator, exact_z}, denominator,
+      {});
   const std::array chart{source.prepare_simplex({{0, 1, 2}, 3, true})};
   const double target[3]{0.25, 0.25, 5};
   const auto result = source.carriers(target, target, {chart}, -1, CarrierOrder::kFineFirst, 1);

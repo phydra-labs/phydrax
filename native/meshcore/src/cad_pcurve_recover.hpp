@@ -50,10 +50,12 @@ struct PCurveRecoverResult {
 // outward-rounded interval jets over each span's Bernstein convex hull.
 // Fail-closed: returns kToleranceExceeded whenever certified_max_gap > max_healing_tolerance.
 // Bit-identical across parallelism = 1, 2, 4, 8, ...
-PCurveRecoverResult recover_certified_pcurve(
-    const CadGeometry& geom, int32_t curve_node, double t0, double t1, int32_t surface_node,
-    const double uv_lo[2], const double uv_hi[2], const double periods[2], const double* coeff_lo,
-    const double* coeff_hi, int64_t coeff_count, const PCurveRecoverOptions& opts = {});
+PCurveRecoverResult recover_certified_pcurve(const CadGeometry& geom, int32_t curve_node, double t0,
+                                             double t1, int32_t surface_node, const double uv_lo[2],
+                                             const double uv_hi[2], const double periods[2],
+                                             const double* coeff_lo, const double* coeff_hi,
+                                             int64_t coeff_count,
+                                             const PCurveRecoverOptions& opts = {});
 
 // Evaluates a recovered 2D B-spline p-curve (degree, knots, interleaved ctrl_uv) at t.
 bool eval_bspline_2d(int32_t degree, const std::vector<double>& knots,
@@ -87,10 +89,12 @@ WholeDomainCert certify_pcurve_whole_domain(
 // curve_node on surface_node over [t_lo, t_hi]. Uses the Bernstein convex hull route
 // when pcurve_node is a polynomial B-spline of degree 1..3, and direct outward-rounded
 // Taylor/mean-value interval jets for general analytic, rational, or composite p-curves.
-WholeDomainCert certify_pcurve_node_whole_domain(
-    const CadGeometry& geom, int32_t curve_node, int32_t pcurve_node, int32_t surface_node,
-    double t_lo, double t_hi, const double* coeff_lo, const double* coeff_hi, int64_t coeff_count,
-    double target_tol, int32_t max_depth, uint32_t parallelism);
+WholeDomainCert certify_pcurve_node_whole_domain(const CadGeometry& geom, int32_t curve_node,
+                                                 int32_t pcurve_node, int32_t surface_node,
+                                                 double t_lo, double t_hi, const double* coeff_lo,
+                                                 const double* coeff_hi, int64_t coeff_count,
+                                                 double target_tol, int32_t max_depth,
+                                                 uint32_t parallelism);
 
 // ------------------------------------ Displacement-Bounded Topology Healing
 

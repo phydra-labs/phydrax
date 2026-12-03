@@ -65,9 +65,8 @@ constexpr double kCandidateBand = 1e-6;
 constexpr double kUnprovedBand = 1e-10;
 
 // Hexahedron corner k sits at reference (kBit[0][k], kBit[1][k], kBit[2][k]).
-constexpr std::array<std::array<int, 8>, 3> kBit = {{{0, 1, 1, 0, 0, 1, 1, 0},
-                                                     {0, 0, 1, 1, 0, 0, 1, 1},
-                                                     {0, 0, 0, 0, 1, 1, 1, 1}}};
+constexpr std::array<std::array<int, 8>, 3> kBit = {
+    {{0, 1, 1, 0, 0, 1, 1, 0}, {0, 0, 1, 1, 0, 0, 1, 1}, {0, 0, 0, 0, 1, 1, 1, 1}}};
 // Hexahedron faces as corner cycles.
 constexpr std::array<std::array<int, 4>, 6> kHexFaces = {
     {{0, 3, 2, 1}, {4, 5, 6, 7}, {0, 1, 5, 4}, {1, 2, 6, 5}, {2, 3, 7, 6}, {3, 0, 4, 7}}};
@@ -124,7 +123,8 @@ class Bins {
   void build(const std::vector<Box>& boxes, bool use_x) {
     const int64_t count = static_cast<int64_t>(boxes.size());
     Box all = empty_box();
-    for (const Box& box : boxes) extend(all, box);
+    for (const Box& box : boxes)
+      extend(all, box);
     lo_ = all.lo;
     double product = 1.0;
     int dimensions = 0;
@@ -136,9 +136,10 @@ class Bins {
         ++dimensions;
       }
     }
-    const double side =
-        dimensions == 0 ? 1.0 : std::pow(product / static_cast<double>(std::max<int64_t>(count, 1)),
-                                         1.0 / dimensions);
+    const double side = dimensions == 0
+                            ? 1.0
+                            : std::pow(product / static_cast<double>(std::max<int64_t>(count, 1)),
+                                       1.0 / dimensions);
     for (int a = 0; a < 3; ++a) {
       n_[a] = 1;
       if ((a > 0 || use_x) && extent[a] > 0.0 && side > 0.0) {
@@ -147,7 +148,8 @@ class Bins {
     }
     while (n_[0] * n_[1] * n_[2] > 2 * count + 64) {
       int largest = 0;
-      for (int a = 1; a < 3; ++a) largest = n_[a] > n_[largest] ? a : largest;
+      for (int a = 1; a < 3; ++a)
+        largest = n_[a] > n_[largest] ? a : largest;
       n_[largest] = std::max<int64_t>(1, n_[largest] / 2);
     }
     for (int a = 0; a < 3; ++a) {
@@ -158,7 +160,8 @@ class Bins {
     for (const Box& box : boxes) {
       range(box, [&](int64_t bin) { ++start_[static_cast<size_t>(bin + 1)]; });
     }
-    for (int64_t bin = 0; bin < total; ++bin) start_[bin + 1] += start_[bin];
+    for (int64_t bin = 0; bin < total; ++bin)
+      start_[bin + 1] += start_[bin];
     items_.resize(static_cast<size_t>(start_[total]));
     std::vector<int64_t> cursor(start_.begin(), start_.end() - 1);
     for (int64_t item = 0; item < count; ++item) {
@@ -169,9 +172,10 @@ class Bins {
   template <class Visit>
   void visit_point(const double* p, Visit&& visit) const {
     if (items_.empty()) return;
-    const int64_t bin = (coordinate(2, p[2]) * n_[1] + coordinate(1, p[1])) * n_[0] +
-                        coordinate(0, p[0]);
-    for (int64_t k = start_[bin]; k < start_[bin + 1]; ++k) visit(items_[k]);
+    const int64_t bin =
+        (coordinate(2, p[2]) * n_[1] + coordinate(1, p[1])) * n_[0] + coordinate(0, p[0]);
+    for (int64_t k = start_[bin]; k < start_[bin + 1]; ++k)
+      visit(items_[k]);
   }
 
   // Items of every bin the box meets; an item may repeat.
@@ -179,7 +183,8 @@ class Bins {
   void visit_box(const Box& box, Visit&& visit) const {
     if (items_.empty()) return;
     range(box, [&](int64_t bin) {
-      for (int64_t k = start_[bin]; k < start_[bin + 1]; ++k) visit(items_[k]);
+      for (int64_t k = start_[bin]; k < start_[bin + 1]; ++k)
+        visit(items_[k]);
     });
   }
 
@@ -198,7 +203,8 @@ class Bins {
     const int64_t k0 = coordinate(2, box.lo[2]), k1 = coordinate(2, box.hi[2]);
     for (int64_t k = k0; k <= k1; ++k) {
       for (int64_t j = j0; j <= j1; ++j) {
-        for (int64_t i = i0; i <= i1; ++i) visit((k * n_[1] + j) * n_[0] + i);
+        for (int64_t i = i0; i <= i1; ++i)
+          visit((k * n_[1] + j) * n_[0] + i);
       }
     }
   }
@@ -282,13 +288,15 @@ struct Mesh {
   Box cell_box(int64_t cell) const {
     Box box = empty_box();
     const int32_t* r = row(cell);
-    for (int k = 0, n = corners(cell); k < n; ++k) extend(box, x(r[k]));
+    for (int k = 0, n = corners(cell); k < n; ++k)
+      extend(box, x(r[k]));
     return box;
   }
   int face_corners(int64_t face) const { return input->faces[4 * face + 3] >= 0 ? 4 : 3; }
   Box face_box(int64_t face) const {
     Box box = empty_box();
-    for (int k = 0, n = face_corners(face); k < n; ++k) extend(box, x(input->faces[4 * face + k]));
+    for (int k = 0, n = face_corners(face); k < n; ++k)
+      extend(box, x(input->faces[4 * face + k]));
     return box;
   }
 };
@@ -296,14 +304,16 @@ struct Mesh {
 void hex_corners(const Mesh& mesh, int64_t cell, double (&v)[8][3]) {
   const int32_t* r = mesh.row(cell);
   for (int k = 0; k < 8; ++k) {
-    for (int a = 0; a < 3; ++a) v[k][a] = mesh.x(r[k])[a];
+    for (int a = 0; a < 3; ++a)
+      v[k][a] = mesh.x(r[k])[a];
   }
 }
 
 void trilinear(const double (&v)[8][3], const double* xi, double* point, double (*jacobian)[3]) {
   for (int d = 0; d < 3; ++d) {
     point[d] = 0.0;
-    for (int a = 0; a < 3; ++a) jacobian[d][a] = 0.0;
+    for (int a = 0; a < 3; ++a)
+      jacobian[d][a] = 0.0;
   }
   for (int k = 0; k < 8; ++k) {
     double f[3], g[3];
@@ -315,7 +325,8 @@ void trilinear(const double (&v)[8][3], const double* xi, double* point, double 
     const double derivative[3] = {g[0] * f[1] * f[2], f[0] * g[1] * f[2], f[0] * f[1] * g[2]};
     for (int d = 0; d < 3; ++d) {
       point[d] += shape * v[k][d];
-      for (int a = 0; a < 3; ++a) jacobian[d][a] += derivative[a] * v[k][d];
+      for (int a = 0; a < 3; ++a)
+        jacobian[d][a] += derivative[a] * v[k][d];
     }
   }
 }
@@ -385,9 +396,8 @@ double hex_volume(const double (&v)[8][3]) {
 Interval ival(double value) { return remesh::point(value); }
 
 // Faces as corner cycles by (axis, side): the corners with that reference bit.
-constexpr int kBoundFaces[3][2][4] = {{{0, 3, 7, 4}, {1, 2, 6, 5}},
-                                      {{0, 1, 5, 4}, {3, 2, 6, 7}},
-                                      {{0, 1, 2, 3}, {4, 5, 6, 7}}};
+constexpr int kBoundFaces[3][2][4] = {
+    {{0, 3, 7, 4}, {1, 2, 6, 5}}, {{0, 1, 5, 4}, {3, 2, 6, 7}}, {{0, 1, 2, 3}, {4, 5, 6, 7}}};
 
 constexpr int kUndecided = 2;
 
@@ -439,8 +449,9 @@ int face_side(const double (&v)[8][3], const double* p, int axis, int side,
     // det(x, y, q) = q . (x x y).
     remesh::IntervalVector gradient;
     for (int k = 0; k < 3; ++k) {
-      gradient[k] = remesh::add(remesh::add(remesh::multiply(t, n0[k]), remesh::multiply(s1, n1[k])),
-                                remesh::multiply(s2, n2[k]));
+      gradient[k] =
+          remesh::add(remesh::add(remesh::multiply(t, n0[k]), remesh::multiply(s1, n1[k])),
+                      remesh::multiply(s2, n2[k]));
     }
     h = remesh::dot(gradient, derivative);
     ExactVector x1, x2, xg, xq;
@@ -487,7 +498,8 @@ Verdict krawczyk(const double (&v)[8][3], const double* p, const double* xt, dou
   Interval image[3] = {ival(0.0), ival(0.0), ival(0.0)};
   Interval jac[3][3];
   for (int d = 0; d < 3; ++d) {
-    for (int a = 0; a < 3; ++a) jac[d][a] = ival(0.0);
+    for (int a = 0; a < 3; ++a)
+      jac[d][a] = ival(0.0);
   }
   for (int k = 0; k < 8; ++k) {
     Interval f[3], fb[3];
@@ -497,9 +509,8 @@ Verdict krawczyk(const double (&v)[8][3], const double* p, const double* xt, dou
     }
     const Interval shape = remesh::multiply(remesh::multiply(f[0], f[1]), f[2]);
     const Interval shape_box = remesh::multiply(remesh::multiply(fb[0], fb[1]), fb[2]);
-    const Interval derivative[3] = {
-        remesh::multiply(fb[1], fb[2]), remesh::multiply(fb[0], fb[2]),
-        remesh::multiply(fb[0], fb[1])};
+    const Interval derivative[3] = {remesh::multiply(fb[1], fb[2]), remesh::multiply(fb[0], fb[2]),
+                                    remesh::multiply(fb[0], fb[1])};
     for (int d = 0; d < 3; ++d) {
       const Interval corner = ival(v[k][d]);
       residual[d] = remesh::add(residual[d], remesh::multiply(shape, corner));
@@ -510,7 +521,8 @@ Verdict krawczyk(const double (&v)[8][3], const double* p, const double* xt, dou
       }
     }
   }
-  for (int d = 0; d < 3; ++d) residual[d] = remesh::subtract(residual[d], ival(p[d]));
+  for (int d = 0; d < 3; ++d)
+    residual[d] = remesh::subtract(residual[d], ival(p[d]));
   Interval enclosure[3];
   for (int a = 0; a < 3; ++a) {
     Interval k = pt[a];
@@ -585,9 +597,8 @@ void tet_reference(const Mesh& mesh, int64_t cell, const double* p, Location& lo
     e[2][k] = d[k] - a[k];
     q[k] = p[k] - a[k];
   }
-  const double m[3][3] = {{e[0][0], e[1][0], e[2][0]},
-                          {e[0][1], e[1][1], e[2][1]},
-                          {e[0][2], e[1][2], e[2][2]}};
+  const double m[3][3] = {
+      {e[0][0], e[1][0], e[2][0]}, {e[0][1], e[1][1], e[2][1]}, {e[0][2], e[1][2], e[2][2]}};
   double inv[3][3];
   location.converged = inverse(m, inv);
   if (!location.converged) return;
@@ -604,8 +615,7 @@ void tet_reference(const Mesh& mesh, int64_t cell, const double* p, Location& lo
   }
   double residual = 0.0;
   for (int k = 0; k < 3; ++k) {
-    const double value =
-        (w[0] * a[k] + w[1] * b[k] + w[2] * c[k] + w[3] * d[k]) / total - p[k];
+    const double value = (w[0] * a[k] + w[1] * b[k] + w[2] * c[k] + w[3] * d[k]) / total - p[k];
     residual += value * value;
   }
   location.residual = std::sqrt(residual);
@@ -637,7 +647,8 @@ void locate(const Mesh& mesh, int64_t cell, const double* p, double band, bool k
   if (!location.converged) return;
   const double sum = location.reference[0] + location.reference[1] + location.reference[2];
   location.candidate = sum <= 1.0 + band;
-  for (double value : location.reference) location.candidate = location.candidate && value >= -band;
+  for (double value : location.reference)
+    location.candidate = location.candidate && value >= -band;
 }
 
 // Exact or certified containment (Verdict).
@@ -727,10 +738,12 @@ bool separated(const Mesh& mesh, int64_t cell, int64_t face) {
   const int32_t* r = mesh.row(cell);
   const int cell_count = mesh.corners(cell);
   const double* cell_points[8];
-  for (int k = 0; k < cell_count; ++k) cell_points[k] = mesh.x(r[k]);
+  for (int k = 0; k < cell_count; ++k)
+    cell_points[k] = mesh.x(r[k]);
   const int face_count = mesh.face_corners(face);
   const double* face_points[4];
-  for (int k = 0; k < face_count; ++k) face_points[k] = mesh.x(mesh.input->faces[4 * face + k]);
+  for (int k = 0; k < face_count; ++k)
+    face_points[k] = mesh.x(mesh.input->faces[4 * face + k]);
   // Wall planes: the triangle plane, or the corner-hull faces of a quad.
   if (face_count == 3) {
     if (supporting_plane_separates(face_points[0], face_points[1], face_points[2], face_points, 3,
@@ -804,16 +817,20 @@ class Assembly {
     cut_by_.clear();
 
     auto start = Clock::now();
-    for (int32_t part = 0; part < in_.part_count; ++part) prepare_walls(part);
-    for (int32_t part = 0; part < in_.part_count; ++part) hole_map(part);
+    for (int32_t part = 0; part < in_.part_count; ++part)
+      prepare_walls(part);
+    for (int32_t part = 0; part < in_.part_count; ++part)
+      hole_map(part);
     out_.stats[0] = seconds_since(start);
 
     start = Clock::now();
-    for (int32_t part = 0; part < in_.part_count; ++part) cut_cells(part);
+    for (int32_t part = 0; part < in_.part_count; ++part)
+      cut_cells(part);
     out_.stats[1] = seconds_since(start);
 
     start = Clock::now();
-    for (int32_t part = 0; part < in_.part_count; ++part) fringe(part);
+    for (int32_t part = 0; part < in_.part_count; ++part)
+      fringe(part);
     out_.stats[2] = seconds_since(start);
 
     start = Clock::now();
@@ -850,9 +867,9 @@ class Assembly {
   };
 
   int32_t part_of_vertex(int64_t vertex) const {
-    return static_cast<int32_t>(std::upper_bound(in_.vertex_offsets,
-                                                 in_.vertex_offsets + in_.part_count + 1, vertex) -
-                                in_.vertex_offsets - 1);
+    return static_cast<int32_t>(
+        std::upper_bound(in_.vertex_offsets, in_.vertex_offsets + in_.part_count + 1, vertex) -
+        in_.vertex_offsets - 1);
   }
 
   void prepare_walls(int32_t part) {
@@ -948,24 +965,24 @@ class Assembly {
       }
       if (cells.empty()) continue;
       std::vector<uint8_t> hit(cells.size(), 0);
-      const int32_t status = parallel_for(
-          cells.size(), ParallelRequest{kCutCellChunk, workers_},
-          [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-            const GradualNearestScope fp_scope;
-            if (!fp_scope.established()) return PHX_MC_INTERNAL_ERROR;
-            std::vector<int32_t> hits;
-            for (std::size_t k = begin; k < end; ++k) {
-              const int64_t cell = cells[k];
-              wall.bvh3d.query_box(boxes[k].lo.data(), boxes[k].hi.data(), 0.0, hits);
-              for (const int32_t item : hits) {
-                if (!separated(mesh_, cell, wall.faces[static_cast<size_t>(item)])) {
-                  hit[k] = 1;
-                  break;
-                }
-              }
-            }
-            return PHX_MC_OK;
-          });
+      const int32_t status =
+          parallel_for(cells.size(), ParallelRequest{kCutCellChunk, workers_},
+                       [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+                         const GradualNearestScope fp_scope;
+                         if (!fp_scope.established()) return PHX_MC_INTERNAL_ERROR;
+                         std::vector<int32_t> hits;
+                         for (std::size_t k = begin; k < end; ++k) {
+                           const int64_t cell = cells[k];
+                           wall.bvh3d.query_box(boxes[k].lo.data(), boxes[k].hi.data(), 0.0, hits);
+                           for (const int32_t item : hits) {
+                             if (!separated(mesh_, cell, wall.faces[static_cast<size_t>(item)])) {
+                               hit[k] = 1;
+                               break;
+                             }
+                           }
+                         }
+                         return PHX_MC_OK;
+                       });
       require_ok(status, "overset cut_cells parallel_for failed");
       for (size_t k = 0; k < cells.size(); ++k) {
         if (!hit[k]) continue;
@@ -984,7 +1001,8 @@ class Assembly {
       const uint8_t role = in_.face_roles[face];
       if (role != kRoleWall && role != kRoleBoundary) continue;
       auto& mark = role == kRoleWall ? protect : boundary;
-      for (int k = 0, n = mesh_.face_corners(face); k < n; ++k) mark[in_.faces[4 * face + k] - v0] = 1;
+      for (int k = 0, n = mesh_.face_corners(face); k < n; ++k)
+        mark[in_.faces[4 * face + k] - v0] = 1;
     }
     std::vector<uint8_t> cell_hole(static_cast<size_t>(c1 - c0), 0);
     std::vector<uint8_t> frontier(static_cast<size_t>(v1 - v0), 0);
@@ -994,7 +1012,8 @@ class Assembly {
       cell_hole[cell - c0] = hole;
       if (!hole) continue;
       const int32_t* r = mesh_.row(cell);
-      for (int k = 0, n = mesh_.corners(cell); k < n; ++k) frontier[r[k] - v0] = 1;
+      for (int k = 0, n = mesh_.corners(cell); k < n; ++k)
+        frontier[r[k] - v0] = 1;
     }
     int32_t* layers = out_.fringe_layer + v0;
     for (int64_t v = 0; v < v1 - v0; ++v) {
@@ -1009,9 +1028,11 @@ class Assembly {
         const int32_t* r = mesh_.row(cell);
         const int n = mesh_.corners(cell);
         bool touches = false;
-        for (int k = 0; k < n && !touches; ++k) touches = frontier[r[k] - v0] != 0;
+        for (int k = 0; k < n && !touches; ++k)
+          touches = frontier[r[k] - v0] != 0;
         if (!touches) continue;
-        for (int k = 0; k < n; ++k) grown[r[k] - v0] = 1;
+        for (int k = 0; k < n; ++k)
+          grown[r[k] - v0] = 1;
       }
       for (int64_t v = 0; v < v1 - v0; ++v) {
         frontier[v] = grown[v] && !hole_[v0 + v] && layers[v] == 0;
@@ -1091,7 +1112,8 @@ class Assembly {
       if (!out_.ambiguous[cell] || outer_built[wall_part]) continue;
       for (int64_t face = in_.face_offsets[wall_part]; face < in_.face_offsets[wall_part + 1];
            ++face) {
-        if (in_.face_roles[face] != kRoleWall) outer_boxes[wall_part].push_back(mesh_.face_box(face));
+        if (in_.face_roles[face] != kRoleWall)
+          outer_boxes[wall_part].push_back(mesh_.face_box(face));
       }
       outer[wall_part].build(outer_boxes[wall_part], true);
       outer_built[wall_part] = 1;
@@ -1130,7 +1152,8 @@ class Assembly {
       (void)wall_part;
       out_.ambiguous[cell] = 0;
     }
-    for (int64_t cell : still) out_.ambiguous[cell] = 1;
+    for (int64_t cell : still)
+      out_.ambiguous[cell] = 1;
   }
 
   void construct_donors() {
@@ -1214,7 +1237,8 @@ class Assembly {
             std::sort(local_cands.begin() + static_cast<std::ptrdiff_t>(local_begin),
                       local_cands.end(), candidate_before);
             int32_t seen = 0;
-            for (uint8_t flag : part_seen) seen += flag;
+            for (uint8_t flag : part_seen)
+              seen += flag;
             out_.candidate_parts[v] = seen;
             blocked_[slot] = blocked ? 1 : 0;
             receptor_located[slot] = located;
@@ -1316,7 +1340,8 @@ class Assembly {
           if (!dup) scratch.face_counts[key] += delta;
         }
       };
-      for (size_t i = 0; i < count; ++i) adjust_cell(i, 1);
+      for (size_t i = 0; i < count; ++i)
+        adjust_cell(i, 1);
       bool changed = true;
       while (changed) {
         changed = false;
@@ -1440,8 +1465,10 @@ class Assembly {
     out_.stats[14] = static_cast<double>(total.fringe_donors);
     out_.stats[15] = static_cast<double>(total.shared_faces);
     double holes = 0.0, ambiguous = 0.0;
-    for (uint8_t value : hole_) holes += value;
-    for (int64_t cell = 0; cell < in_.cell_offsets[in_.part_count]; ++cell) ambiguous += out_.ambiguous[cell];
+    for (uint8_t value : hole_)
+      holes += value;
+    for (int64_t cell = 0; cell < in_.cell_offsets[in_.part_count]; ++cell)
+      ambiguous += out_.ambiguous[cell];
     out_.stats[8] = holes;
     out_.stats[13] = ambiguous;
   }

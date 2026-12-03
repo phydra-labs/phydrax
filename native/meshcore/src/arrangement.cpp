@@ -97,8 +97,10 @@ bool FacetCoverageIndex::build(std::span<const std::array<int32_t, 4>> faces,
   bounds_ = bounds;
   order_.reserve(bounds.size());
   for (std::size_t row = 0; row < bounds.size(); ++row) {
-    if (bounds[row].nondegenerate) order_.push_back(row);
-    else degenerate_.push_back(row);
+    if (bounds[row].nondegenerate)
+      order_.push_back(row);
+    else
+      degenerate_.push_back(row);
   }
   if (!order_.empty()) {
     nodes_.reserve(order_.size());
@@ -174,9 +176,7 @@ namespace {
 using exact::det3;
 using exact::lift;
 
-
 // ------------------------------------------------------------ implicit points
-
 
 // kind 0: the plane through input vertices a, b, c; kind 1: the plane through
 // a and b (a < b) parallel to coordinate axis `axis`.
@@ -212,8 +212,7 @@ void plane_value(const double* coords, const PlaneDef& plane, T normal[3], T& of
   const T first[3] = {lift<T>(b[0]) - base[0], lift<T>(b[1]) - base[1], lift<T>(b[2]) - base[2]};
   if (plane.kind == 0) {
     const double* c = coords + 3 * plane.c;
-    const T second[3] = {lift<T>(c[0]) - base[0], lift<T>(c[1]) - base[1],
-                         lift<T>(c[2]) - base[2]};
+    const T second[3] = {lift<T>(c[0]) - base[0], lift<T>(c[1]) - base[1], lift<T>(c[2]) - base[2]};
     normal[0] = first[1] * second[2] - first[2] * second[1];
     normal[1] = first[2] * second[0] - first[0] * second[2];
     normal[2] = first[0] * second[1] - first[1] * second[0];
@@ -272,13 +271,11 @@ struct PoolPoint {
   double bound = 0.0;  // max-norm distance of x from the exact point
 
   double lower(int axis) const {
-    return bound == 0.0 ? x[axis]
-                        : geometry::next_down(x[axis] - bound);
+    return bound == 0.0 ? x[axis] : geometry::next_down(x[axis] - bound);
   }
 
   double upper(int axis) const {
-    return bound == 0.0 ? x[axis]
-                        : geometry::next_up(x[axis] + bound);
+    return bound == 0.0 ? x[axis] : geometry::next_up(x[axis] + bound);
   }
 };
 
@@ -484,17 +481,16 @@ class Kernel {
       }
       const int normal = cached;
       if (normal == 0 || edge_side(corner[0], corner[1]) != normal ||
-          edge_side(corner[1], corner[2]) != normal ||
-          edge_side(corner[2], corner[0]) != normal) {
+          edge_side(corner[1], corner[2]) != normal || edge_side(corner[2], corner[0]) != normal) {
         continue;
       }
       const int side_val = w_sign * decide([&]<class T>() -> T {
-        const T* h = center.template operator()<T>();
-        T n[3];
-        T offset;
-        plane_value(coords_, plane, n, offset);
-        return n[0] * h[0] + n[1] * h[1] + n[2] * h[2] - offset * h[3];
-      });
+                             const T* h = center.template operator()<T>();
+                             T n[3];
+                             T offset;
+                             plane_value(coords_, plane, n, offset);
+                             return n[0] * h[0] + n[1] * h[1] + n[2] * h[2] - offset * h[3];
+                           });
       if (side_val * normal < 0) {
         value += normal;
       }
@@ -547,8 +543,8 @@ class Kernel {
   // unknown).  Returns false when the centroid lies on one of the triangles,
   // where no winding number exists.
   bool winding(std::int64_t p, std::int64_t q, std::int64_t r, int axis,
-               const std::int64_t* triangles, const std::int64_t* faces,
-               std::size_t face_count, std::vector<std::int8_t>& normal_signs, int& value) {
+               const std::int64_t* triangles, const std::int64_t* faces, std::size_t face_count,
+               std::vector<std::int8_t>& normal_signs, int& value) {
     const int i = (axis + 1) % 3;
     const int j = (axis + 2) % 3;
     Approx approx[4];
@@ -611,17 +607,16 @@ class Kernel {
       }
       const int normal = cached;
       if (normal == 0 || edge_side(corner[0], corner[1]) != normal ||
-          edge_side(corner[1], corner[2]) != normal ||
-          edge_side(corner[2], corner[0]) != normal) {
+          edge_side(corner[1], corner[2]) != normal || edge_side(corner[2], corner[0]) != normal) {
         continue;
       }
       const int side = w_sign * decide([&]<class T>() -> T {
-        const T* h = center.template operator()<T>();
-        T n[3];
-        T offset;
-        plane_value(coords_, plane, n, offset);
-        return n[0] * h[0] + n[1] * h[1] + n[2] * h[2] - offset * h[3];
-      });
+                         const T* h = center.template operator()<T>();
+                         T n[3];
+                         T offset;
+                         plane_value(coords_, plane, n, offset);
+                         return n[0] * h[0] + n[1] * h[1] + n[2] * h[2] - offset * h[3];
+                       });
       if (side == 0) {
         return false;
       }
@@ -688,15 +683,13 @@ class Kernel {
     std::int64_t numerator_exponent = 0;
     std::int64_t denominator_exponent = 0;
     const double upper = upward(std::fabs(numerator.fraction(numerator_exponent)));
-    const double lower = std::nextafter(
-        std::fabs(denominator.fraction(denominator_exponent)), 0.0);
+    const double lower = std::nextafter(std::fabs(denominator.fraction(denominator_exponent)), 0.0);
     const double ratio = upward(upper / lower);
-    const auto shift = std::clamp<std::int64_t>(
-        numerator_exponent - denominator_exponent,
-        std::numeric_limits<int>::min(), std::numeric_limits<int>::max());
+    const auto shift =
+        std::clamp<std::int64_t>(numerator_exponent - denominator_exponent,
+                                 std::numeric_limits<int>::min(), std::numeric_limits<int>::max());
     return upward(std::ldexp(ratio, static_cast<int>(shift)));
   }
-
 
   // A canonical correctly rounded point avoids representation-dependent ULP
   // bias between equal LPI/TPI constructions. Its max-norm bound is computed
@@ -797,17 +790,19 @@ class LocalMesh {
 struct Output {
   std::vector<std::array<std::int64_t, 3>> fragments;  // pool ids
   std::vector<std::int64_t> fragment_faces;
-  std::vector<std::int8_t> fragment_frames;  // sign * (dropped axis + 1)
-  std::vector<std::array<std::int64_t, 2>> contact_edges;        // pool ids
-  std::vector<std::array<std::int64_t, 3>> coplanar;             // fragment, face, orientation
-  std::vector<std::array<std::int64_t, 3>> locations;            // pool id, face, feature code
+  std::vector<std::int8_t> fragment_frames;                // sign * (dropped axis + 1)
+  std::vector<std::array<std::int64_t, 2>> contact_edges;  // pool ids
+  std::vector<std::array<std::int64_t, 3>> coplanar;       // fragment, face, orientation
+  std::vector<std::array<std::int64_t, 3>> locations;      // pool id, face, feature code
 };
 
 class Arranger {
  public:
   Arranger(const double* coords, std::int64_t vertex_count, const std::int64_t* triangles,
            bool coverage_only = false)
-      : coords_(coords), triangles_(triangles), kernel_(coords, vertex_count),
+      : coords_(coords),
+        triangles_(triangles),
+        kernel_(coords, vertex_count),
         coverage_only_(coverage_only) {}
 
   Kernel& kernel() { return kernel_; }
@@ -994,10 +989,9 @@ class Arranger {
   }
 
   bool segment_boxes_disjoint(const Segment& first, const Segment& second) const {
-    const std::int64_t ids[4] = {points_[static_cast<std::size_t>(first.a)],
-                                 points_[static_cast<std::size_t>(first.b)],
-                                 points_[static_cast<std::size_t>(second.a)],
-                                 points_[static_cast<std::size_t>(second.b)]};
+    const std::int64_t ids[4] = {
+        points_[static_cast<std::size_t>(first.a)], points_[static_cast<std::size_t>(first.b)],
+        points_[static_cast<std::size_t>(second.a)], points_[static_cast<std::size_t>(second.b)]};
     for (int axis = 0; axis < 3; ++axis) {
       double low[2];
       double high[2];
@@ -1045,8 +1039,7 @@ class Arranger {
         construction = kEdgePlane;
       }
     } else {
-      def.planes = {triangle_plane(face_), triangle_plane(first.face),
-                    triangle_plane(second.face)};
+      def.planes = {triangle_plane(face_), triangle_plane(first.face), triangle_plane(second.face)};
     }
     return kernel_.intern(def, construction, face_);
   }
@@ -1068,10 +1061,9 @@ class Arranger {
         std::swap(segment.a, segment.b);
       }
     }
-    std::sort(segments_.begin(), segments_.end(),
-              [](const Segment& left, const Segment& right) {
-                return std::pair(left.a, left.b) < std::pair(right.a, right.b);
-              });
+    std::sort(segments_.begin(), segments_.end(), [](const Segment& left, const Segment& right) {
+      return std::pair(left.a, left.b) < std::pair(right.a, right.b);
+    });
     std::vector<Segment> unique;
     for (const Segment& segment : segments_) {
       if (!unique.empty() && unique.back().a == segment.a && unique.back().b == segment.b) {
@@ -1117,8 +1109,8 @@ class Arranger {
     std::vector<std::int64_t> kept;
     for (std::size_t p = 0; p < points_.size(); ++p) {
       const std::int64_t local = static_cast<std::int64_t>(p);
-      if (p < 3 || (orient(0, 1, local) >= 0 && orient(1, 2, local) >= 0 &&
-                    orient(2, 0, local) >= 0)) {
+      if (p < 3 ||
+          (orient(0, 1, local) >= 0 && orient(1, 2, local) >= 0 && orient(2, 0, local) >= 0)) {
         renumber[p] = static_cast<std::int64_t>(kept.size());
         kept.push_back(points_[p]);
       }
@@ -1180,8 +1172,7 @@ class Arranger {
 
   bool crosses(std::int64_t a, std::int64_t b, std::int64_t u, std::int64_t v) {
     if (u == a || u == b || v == a || v == b) return false;
-    return orient(a, b, u) * orient(a, b, v) < 0 &&
-           orient(u, v, a) * orient(u, v, b) < 0;
+    return orient(a, b, u) * orient(a, b, v) < 0 && orient(u, v, a) * orient(u, v, b) < 0;
   }
 
   // Sloan's constraint recovery: flip crossing edges of strictly convex
@@ -1215,19 +1206,17 @@ class Arranger {
       mesh.remove(second);
       mesh.add(w1, u, w2);
       mesh.add(w2, v, w1);
-      if (crosses(a, b, w1, w2))
-        crossing.emplace_back(std::min(w1, w2), std::max(w1, w2));
+      if (crosses(a, b, w1, w2)) crossing.emplace_back(std::min(w1, w2), std::max(w1, w2));
     }
-    if (mesh.find(a, b) < 0 && mesh.find(b, a) < 0)
-      throw Refusal{PHX_MC_INTERNAL_ERROR, face_};
+    if (mesh.find(a, b) < 0 && mesh.find(b, a) < 0) throw Refusal{PHX_MC_INTERNAL_ERROR, face_};
   }
 
   bool published_orientation(const LocalMesh::Triangle& triangle) {
-    return face_sign_ * kernel_.rounded_orient2d(
-                            points_[static_cast<std::size_t>(triangle[0])],
-                            points_[static_cast<std::size_t>(triangle[1])],
-                            points_[static_cast<std::size_t>(triangle[2])],
-                            first_axis_, second_axis_) > 0;
+    return face_sign_ * kernel_.rounded_orient2d(points_[static_cast<std::size_t>(triangle[0])],
+                                                 points_[static_cast<std::size_t>(triangle[1])],
+                                                 points_[static_cast<std::size_t>(triangle[2])],
+                                                 first_axis_, second_axis_) >
+           0;
   }
 
   bool publication_flip(LocalMesh& mesh, std::int64_t u, std::int64_t v) {
@@ -1245,8 +1234,9 @@ class Arranger {
     const std::int64_t b = LocalMesh::opposite(mesh.triangle(second), u, v);
     const LocalMesh::Triangle left{a, u, b};
     const LocalMesh::Triangle right{b, v, a};
-    if (orient(a, u, b) <= 0 || orient(b, v, a) <= 0 ||
-        !published_orientation(left) || !published_orientation(right)) return false;
+    if (orient(a, u, b) <= 0 || orient(b, v, a) <= 0 || !published_orientation(left) ||
+        !published_orientation(right))
+      return false;
     mesh.remove(first);
     mesh.remove(second);
     mesh.add(a, u, b);
@@ -1284,8 +1274,7 @@ class Arranger {
     std::vector<LocalMesh::Triangle> triangles;
     bool split = points_.size() > 3;
     for (const Segment& segment : segments_) {
-      split = split || !((segment.a == 0 && segment.b == 1) ||
-                         (segment.a == 1 && segment.b == 2) ||
+      split = split || !((segment.a == 0 && segment.b == 1) || (segment.a == 1 && segment.b == 2) ||
                          (segment.a == 0 && segment.b == 2));
     }
     if (split) {
@@ -1310,8 +1299,7 @@ class Arranger {
       for (std::size_t point = 0; point < points_.size(); ++point) {
         bool in = true;
         for (int k = 0; k < 3 && in; ++k)
-          in = orientation[c] *
-               orient_pool(uv[k], uv[(k + 1) % 3], points_[point]) >= 0;
+          in = orientation[c] * orient_pool(uv[k], uv[(k + 1) % 3], points_[point]) >= 0;
         inside[c][point] = in ? 1 : 0;
       }
     }
@@ -1355,7 +1343,6 @@ class Arranger {
 
 // ------------------------------------------------------------ welding
 
-
 // Exact clipping of a canonical physical reference triangle by three original
 // rational halfplanes. Positive denominator clearing supplies signed integers;
 // this reuses the arrangement's arbitrary-integer predicates, not binary64
@@ -1371,7 +1358,6 @@ struct ExactReferenceEntry {
   std::int32_t vertex = 0;
   std::int32_t incoming = 0;
 };
-
 
 using ExactReferencePlanes = std::array<std::array<Dyadic, 3>, 6>;
 
@@ -1391,7 +1377,9 @@ struct ExactReferenceClip {
     vertices[0] = {Dyadic(0.0), Dyadic(0.0), Dyadic(1.0), {0, 1}};
     vertices[1] = {Dyadic(1.0), Dyadic(0.0), Dyadic(1.0), {1, 2}};
     vertices[2] = {Dyadic(0.0), Dyadic(1.0), Dyadic(1.0), {2, 0}};
-    loop[0] = {0, 0}; loop[1] = {1, 1}; loop[2] = {2, 2};
+    loop[0] = {0, 0};
+    loop[1] = {1, 1};
+    loop[2] = {2, 2};
   }
 };
 
@@ -1400,8 +1388,7 @@ int32_t validate_reference_integers(const std::uint32_t* words, const std::int64
   for (int scalar = 0; scalar < 18; ++scalar) {
     const std::int64_t begin = offsets[scalar], end = offsets[scalar + 1];
     if (begin < 0 || end < begin || end > word_count || signs[scalar] < -1 || signs[scalar] > 1 ||
-        ((begin == end) != (signs[scalar] == 0)) ||
-        (end > begin && words[end - 1] == 0)) {
+        ((begin == end) != (signs[scalar] == 0)) || (end > begin && words[end - 1] == 0)) {
       return PHX_MC_INVALID_INPUT;
     }
   }
@@ -1437,8 +1424,8 @@ int32_t append_reference_entry(ExactReferenceClip& clip, std::int32_t& next_coun
 }
 
 int32_t construct_reference_intersection(ExactReferenceClip& clip,
-                                         const ExactReferencePlanes& planes,
-                                         int incoming, int clipping) {
+                                         const ExactReferencePlanes& planes, int incoming,
+                                         int clipping) {
   if (clip.used >= static_cast<std::int32_t>(clip.vertices.size())) return PHX_MC_INTERNAL_ERROR;
   const auto& first = planes[incoming];
   const auto& second = planes[clipping];
@@ -1451,8 +1438,8 @@ int32_t construct_reference_intersection(ExactReferenceClip& clip,
     x.negate();
     y.negate();
   }
-  clip.vertices[clip.used] = {std::move(x), std::move(y), std::move(determinant),
-                              {incoming, clipping}};
+  clip.vertices[clip.used] = {
+      std::move(x), std::move(y), std::move(determinant), {incoming, clipping}};
   return PHX_MC_OK;
 }
 
@@ -1470,9 +1457,9 @@ int32_t clip_reference_plane(ExactReferenceClip& clip, const ExactReferencePlane
     } else if (point.support[0] == clipping || point.support[1] == clipping) {
       sides[slot] = 0;
     } else {
-      sides[slot] = (planes[clipping][2] * point.w -
-                     planes[clipping][0] * point.x -
-                     planes[clipping][1] * point.y).sign();
+      sides[slot] = (planes[clipping][2] * point.w - planes[clipping][0] * point.x -
+                     planes[clipping][1] * point.y)
+                        .sign();
     }
     all_inside = all_inside && sides[slot] >= 0;
     all_outside = all_outside && sides[slot] < 0;
@@ -1497,12 +1484,12 @@ int32_t clip_reference_plane(ExactReferenceClip& clip, const ExactReferencePlane
     if (a_inside != b_inside) {
       int32_t status = construct_reference_intersection(clip, planes, b.incoming, clipping);
       if (status != PHX_MC_OK) return status;
-      const int endpoint = sides[slot] == 0 ? clip.loop[slot].vertex
-                           : sides[following] == 0 ? b.vertex : clip.used;
-      clip.identities[clip.used] =
-          endpoint == clip.used ? clip.used : clip.identities[endpoint];
-      status = append_reference_entry(
-          clip, next_count, {clip.used++, a_inside ? b.incoming : clipping});
+      const int endpoint = sides[slot] == 0        ? clip.loop[slot].vertex
+                           : sides[following] == 0 ? b.vertex
+                                                   : clip.used;
+      clip.identities[clip.used] = endpoint == clip.used ? clip.used : clip.identities[endpoint];
+      status =
+          append_reference_entry(clip, next_count, {clip.used++, a_inside ? b.incoming : clipping});
       if (status != PHX_MC_OK) return status;
     }
     if (b_inside) {
@@ -1518,14 +1505,13 @@ int32_t clip_reference_plane(ExactReferenceClip& clip, const ExactReferencePlane
   return PHX_MC_OK;
 }
 
-int32_t clip_reference_triangle_exact(
-    const std::uint32_t* words, std::int64_t word_count,
-    const std::int64_t* offsets, const std::int8_t* signs, std::int32_t capacity,
-    std::int32_t* supporting_planes, std::int32_t* edge_labels, std::int32_t* vertex_count) {
+int32_t clip_reference_triangle_exact(const std::uint32_t* words, std::int64_t word_count,
+                                      const std::int64_t* offsets, const std::int8_t* signs,
+                                      std::int32_t capacity, std::int32_t* supporting_planes,
+                                      std::int32_t* edge_labels, std::int32_t* vertex_count) {
   if (offsets == nullptr || signs == nullptr || vertex_count == nullptr || word_count < 0 ||
       capacity < 0 || (word_count > 0 && words == nullptr) || offsets[0] != 0 ||
-      offsets[18] != word_count ||
-      !addressable(capacity, 2, sizeof(std::int32_t)) ||
+      offsets[18] != word_count || !addressable(capacity, 2, sizeof(std::int32_t)) ||
       !addressable(capacity, 1, sizeof(std::int32_t)) ||
       (capacity > 0 && (supporting_planes == nullptr || edge_labels == nullptr))) {
     return PHX_MC_INVALID_ARGUMENT;
@@ -1577,12 +1563,13 @@ enum class PredicateCover : std::uint8_t { kCovered, kRefused, kUnknown };
 // partners as the arrangement. A configuration neither proof decides (an
 // overlap, a T-junction or boundary edge across the subject, a gap) is left to
 // the arrangement.
-PredicateCover predicate_facet_cover(
-    const double* subject, const double* original_points,
-    std::span<const std::array<int32_t, 4>> original_faces,
-    std::span<const int32_t> selected, std::vector<std::size_t>& covering,
-    std::span<const FacetCoverageBounds> bounds, const FacetCoverageIndex* index,
-    std::vector<std::size_t>* scratch) {
+PredicateCover predicate_facet_cover(const double* subject, const double* original_points,
+                                     std::span<const std::array<int32_t, 4>> original_faces,
+                                     std::span<const int32_t> selected,
+                                     std::vector<std::size_t>& covering,
+                                     std::span<const FacetCoverageBounds> bounds,
+                                     const FacetCoverageIndex* index,
+                                     std::vector<std::size_t>* scratch) {
   covering.clear();
   const auto corner = [&](std::size_t face, int k) {
     if (face == 0) return subject + 3 * k;
@@ -1607,18 +1594,18 @@ PredicateCover predicate_facet_cover(
   for (int a = 0; a < 3 && subject_orientation == 0; ++a) {
     axis = a;
     subject_shape = project(0);
-    subject_orientation = orient2d(subject_shape[0].data(), subject_shape[1].data(),
-                                   subject_shape[2].data());
+    subject_orientation =
+        orient2d(subject_shape[0].data(), subject_shape[1].data(), subject_shape[2].data());
   }
   if (subject_orientation == 0) return PredicateCover::kRefused;
   std::array<double, 3> subject_lower{};
   std::array<double, 3> subject_upper{};
   if (!bounds.empty()) {
     for (int coordinate = 0; coordinate < 3; ++coordinate) {
-      subject_lower[coordinate] = std::min({subject[coordinate], subject[3 + coordinate],
-                                             subject[6 + coordinate]});
-      subject_upper[coordinate] = std::max({subject[coordinate], subject[3 + coordinate],
-                                             subject[6 + coordinate]});
+      subject_lower[coordinate] =
+          std::min({subject[coordinate], subject[3 + coordinate], subject[6 + coordinate]});
+      subject_upper[coordinate] =
+          std::max({subject[coordinate], subject[3 + coordinate], subject[6 + coordinate]});
     }
   }
   // A regular coplanar triangle with a disjoint closed 3D box has no
@@ -1632,7 +1619,8 @@ PredicateCover predicate_facet_cover(
     if (!box.nondegenerate) return false;
     for (int coordinate = 0; coordinate < 3; ++coordinate) {
       if (box.upper[coordinate] < subject_lower[coordinate] ||
-          subject_upper[coordinate] < box.lower[coordinate]) return true;
+          subject_upper[coordinate] < box.lower[coordinate])
+        return true;
     }
     return false;
   };
@@ -1661,7 +1649,8 @@ PredicateCover predicate_facet_cover(
       continue;
     }
     bool coplanar = true;
-    for (int k = 0; k < 3 && coplanar; ++k) coplanar = on_subject_plane(corner(row, k));
+    for (int k = 0; k < 3 && coplanar; ++k)
+      coplanar = on_subject_plane(corner(row, k));
     if (!coplanar) continue;
     const Shape shape = project(row);
     const int orientation = orient2d(shape[0].data(), shape[1].data(), shape[2].data());
@@ -1691,8 +1680,9 @@ PredicateCover predicate_facet_cover(
     for (int k = 0; k < 3; ++k) {
       bool outside = true;
       for (int v = 0; v < 3 && outside; ++v) {
-        outside = first_orientation * orient2d(first[(k + 1) % 3].data(),
-                                               first[(k + 2) % 3].data(), second[v].data()) <= 0;
+        outside = first_orientation * orient2d(first[(k + 1) % 3].data(), first[(k + 2) % 3].data(),
+                                               second[v].data()) <=
+                  0;
       }
       if (outside) return true;
     }
@@ -1715,9 +1705,10 @@ PredicateCover predicate_facet_cover(
     bool inside = true;
     for (int v = 0; v < 3 && inside; ++v) {
       for (int k = 0; k < 3 && inside; ++k) {
-        inside = orientations[p] * orient2d(shapes[p][(k + 1) % 3].data(),
-                                            shapes[p][(k + 2) % 3].data(),
-                                            subject_shape[v].data()) >= 0;
+        inside =
+            orientations[p] * orient2d(shapes[p][(k + 1) % 3].data(), shapes[p][(k + 2) % 3].data(),
+                                       subject_shape[v].data()) >=
+            0;
       }
     }
     if (inside) found = p;
@@ -1782,19 +1773,20 @@ PredicateCover predicate_facet_cover(
       if (positive == 0 || negative == 0) continue;
       bool clear = false;
       for (int e = 0; e < 3 && !clear; ++e) {
-        clear = subject_orientation *
-                    orient2d(subject_shape[(e + 1) % 3].data(),
-                             subject_shape[(e + 2) % 3].data(), u) <= 0;
+        clear = subject_orientation * orient2d(subject_shape[(e + 1) % 3].data(),
+                                               subject_shape[(e + 2) % 3].data(), u) <=
+                0;
         if (clear) {
-          clear = subject_orientation *
-                      orient2d(subject_shape[(e + 1) % 3].data(),
-                               subject_shape[(e + 2) % 3].data(), w) <= 0;
+          clear = subject_orientation * orient2d(subject_shape[(e + 1) % 3].data(),
+                                                 subject_shape[(e + 2) % 3].data(), w) <=
+                  0;
         }
       }
       if (!clear) return PredicateCover::kUnknown;
     }
   }
-  for (std::size_t a : contributors) covering.push_back(partners[a] - 1);
+  for (std::size_t a : contributors)
+    covering.push_back(partners[a] - 1);
   return PredicateCover::kCovered;
 }
 
@@ -1804,17 +1796,17 @@ bool facet_coverage(const double* subject, const double* original_points,
                     std::span<const std::array<int32_t, 4>> original_faces,
                     std::span<const int32_t> rows, std::vector<int32_t>& contributors,
                     bool predicate_proof, std::span<const int64_t> epochs,
-                    std::span<const FacetCoverageBounds> bounds,
-                    const FacetCoverageIndex* index, std::vector<std::size_t>* scratch) {
+                    std::span<const FacetCoverageBounds> bounds, const FacetCoverageIndex* index,
+                    std::vector<std::size_t>* scratch) {
   contributors.clear();
   if (rows.empty()) return false;
   if (!bounds.empty() && bounds.size() != original_faces.size()) return false;
   const bool prepared = index != nullptr;
-  if (prepared && (!index->valid() || scratch == nullptr ||
-                   index->faces().data() != original_faces.data() ||
-                   index->faces().size() != original_faces.size() ||
-                   index->rows().data() != rows.data() || index->rows().size() != rows.size() ||
-                   index->bounds().data() != bounds.data())) return false;
+  if (prepared &&
+      (!index->valid() || scratch == nullptr || index->faces().data() != original_faces.data() ||
+       index->faces().size() != original_faces.size() || index->rows().data() != rows.data() ||
+       index->rows().size() != rows.size() || index->bounds().data() != bounds.data()))
+    return false;
   std::vector<int32_t> sorted;
   std::span<const int32_t> selected = rows;
   if (!prepared) {
@@ -1856,7 +1848,8 @@ bool facet_coverage(const double* subject, const double* original_points,
                                   bounds, index, scratch)) {
       case PredicateCover::kCovered:
         contributors.clear();
-        for (std::size_t index : covering) contributors.push_back(selected[index]);
+        for (std::size_t index : covering)
+          contributors.push_back(selected[index]);
         return true;
       case PredicateCover::kRefused:
         return false;
@@ -1871,7 +1864,8 @@ bool facet_coverage(const double* subject, const double* original_points,
   coordinates.reserve(3 * m);
   triangles.reserve(m);
   coordinates.insert(coordinates.end(), subject, subject + 9);
-  for (std::int64_t k = 0; k < 3; ++k) triangles.push_back(k);
+  for (std::int64_t k = 0; k < 3; ++k)
+    triangles.push_back(k);
   for (int32_t row : selected) {
     const auto& face = original_faces[static_cast<std::size_t>(row)];
     for (int corner = 0; corner < 3; ++corner) {
@@ -1899,9 +1893,10 @@ bool facet_coverage(const double* subject, const double* original_points,
       const auto face = static_cast<std::int64_t>(index + 1);
       const auto* corners = triangles.data() + 3 * face;
       if (kernel.side(plane, corners[0]) != 0 || kernel.side(plane, corners[1]) != 0 ||
-          kernel.side(plane, corners[2]) != 0) continue;
-      const int orientation = kernel.orient2d(
-          corners[0], corners[1], corners[2], (axis + 1) % 3, (axis + 2) % 3);
+          kernel.side(plane, corners[2]) != 0)
+        continue;
+      const int orientation =
+          kernel.orient2d(corners[0], corners[1], corners[2], (axis + 1) % 3, (axis + 2) % 3);
       if (orientation == 0) return false;
       partners.push_back(face);
     }
@@ -1919,8 +1914,8 @@ bool facet_coverage(const double* subject, const double* original_points,
       const auto fragment = static_cast<std::size_t>(record[0]);
       const auto index = static_cast<std::size_t>(record[1] - 1);
       if (epochs.empty()) {
-        if (owners[fragment] >= 0 ||
-            (source_orientation != 0 && record[2] != source_orientation)) return false;
+        if (owners[fragment] >= 0 || (source_orientation != 0 && record[2] != source_orientation))
+          return false;
         owners[fragment] = selected[index];
         source_orientation = record[2];
         continue;
@@ -1945,12 +1940,10 @@ bool facet_coverage(const double* subject, const double* original_points,
         source_orientation = orientation;
       }
     }
-    std::sort(owners.begin(), owners.end(), [](int32_t a, int32_t b) {
-      return a < b;
-    });
-    owners.erase(std::unique(owners.begin(), owners.end(), [](int32_t a, int32_t b) {
-      return a == b;
-    }), owners.end());
+    std::sort(owners.begin(), owners.end(), [](int32_t a, int32_t b) { return a < b; });
+    owners.erase(
+        std::unique(owners.begin(), owners.end(), [](int32_t a, int32_t b) { return a == b; }),
+        owners.end());
     contributors = std::move(owners);
     return true;
   } catch (const Refusal& refusal) {
@@ -1961,39 +1954,36 @@ bool facet_coverage(const double* subject, const double* original_points,
 
 }  // namespace
 
-bool exact_facet_coverage(
-    const double* subject, const double* original_points,
-    std::span<const std::array<int32_t, 4>> original_faces,
-    std::span<const int32_t> rows, std::vector<int32_t>& contributors,
-    std::span<const FacetCoverageBounds> bounds) {
-  return facet_coverage(subject, original_points, original_faces, rows, contributors,
-                        true, {}, bounds, nullptr, nullptr);
+bool exact_facet_coverage(const double* subject, const double* original_points,
+                          std::span<const std::array<int32_t, 4>> original_faces,
+                          std::span<const int32_t> rows, std::vector<int32_t>& contributors,
+                          std::span<const FacetCoverageBounds> bounds) {
+  return facet_coverage(subject, original_points, original_faces, rows, contributors, true, {},
+                        bounds, nullptr, nullptr);
 }
-bool exact_facet_coverage_prepared(
-    const double* subject, const double* original_points,
-    std::span<const std::array<int32_t, 4>> original_faces,
-    const FacetCoverageIndex& index, std::vector<std::size_t>& scratch,
-    std::vector<int32_t>& contributors) {
-  return facet_coverage(subject, original_points, original_faces, index.rows(), contributors,
-                        true, {}, index.bounds(), &index, &scratch);
-}
-
-
-bool exact_facet_coverage_by_arrangement(
-    const double* subject, const double* original_points,
-    std::span<const std::array<int32_t, 4>> original_faces,
-    std::span<const int32_t> rows, std::vector<int32_t>& contributors) {
-  return facet_coverage(subject, original_points, original_faces, rows, contributors,
-                        false, {}, {}, nullptr, nullptr);
+bool exact_facet_coverage_prepared(const double* subject, const double* original_points,
+                                   std::span<const std::array<int32_t, 4>> original_faces,
+                                   const FacetCoverageIndex& index,
+                                   std::vector<std::size_t>& scratch,
+                                   std::vector<int32_t>& contributors) {
+  return facet_coverage(subject, original_points, original_faces, index.rows(), contributors, true,
+                        {}, index.bounds(), &index, &scratch);
 }
 
-bool exact_facet_history_coverage(
-    const double* subject, const double* original_points,
-    std::span<const std::array<int32_t, 4>> original_faces,
-    std::span<const int32_t> rows, std::span<const int64_t> epochs,
-    std::vector<int32_t>& contributors) {
-  return facet_coverage(subject, original_points, original_faces, rows, contributors,
-                        false, epochs, {}, nullptr, nullptr);
+bool exact_facet_coverage_by_arrangement(const double* subject, const double* original_points,
+                                         std::span<const std::array<int32_t, 4>> original_faces,
+                                         std::span<const int32_t> rows,
+                                         std::vector<int32_t>& contributors) {
+  return facet_coverage(subject, original_points, original_faces, rows, contributors, false, {}, {},
+                        nullptr, nullptr);
+}
+
+bool exact_facet_history_coverage(const double* subject, const double* original_points,
+                                  std::span<const std::array<int32_t, 4>> original_faces,
+                                  std::span<const int32_t> rows, std::span<const int64_t> epochs,
+                                  std::vector<int32_t>& contributors) {
+  return facet_coverage(subject, original_points, original_faces, rows, contributors, false, epochs,
+                        {}, nullptr, nullptr);
 }
 
 int relative_orient3d_exact(const double* a, const double* b, const double* c, const double* d,
@@ -2006,10 +1996,9 @@ int relative_orient3d_exact(const double* a, const double* b, const double* c, c
       norms[column] = norms[column] + columns[column][axis] * columns[column][axis];
     }
   }
-  const Dyadic determinant = det3(
-      columns[0][0], columns[0][1], columns[0][2],
-      columns[1][0], columns[1][1], columns[1][2],
-      columns[2][0], columns[2][1], columns[2][2]);
+  const Dyadic determinant =
+      det3(columns[0][0], columns[0][1], columns[0][2], columns[1][0], columns[1][1], columns[1][2],
+           columns[2][0], columns[2][1], columns[2][2]);
   const Dyadic floor(relative_floor);
   const Dyadic numerator = determinant * determinant;
   const Dyadic threshold = floor * floor * norms[0] * norms[1] * norms[2];
@@ -2022,7 +2011,6 @@ int relative_orient3d_exact(const double* a, const double* b, const double* c, c
   *score = std::ldexp(nf / df, static_cast<int>(ne - de));
   return (numerator - threshold).sign();
 }
-
 
 }  // namespace phx::mc
 
@@ -2195,14 +2183,13 @@ void certify_publication_points(Kernel& kernel, const phx::mc::Output& out,
       continue;
     }
     const auto& point = kernel.point(used[index]);
-    if (!std::isfinite(point.bound) || !std::isfinite(point.x[0]) ||
-        !std::isfinite(point.x[1]) || !std::isfinite(point.x[2])) {
+    if (!std::isfinite(point.bound) || !std::isfinite(point.x[0]) || !std::isfinite(point.x[1]) ||
+        !std::isfinite(point.x[2])) {
       refuse_publication(out, used[index]);
     }
     if (previous != n) {
       const auto& before = kernel.point(used[previous]);
-      if (point.x[0] == before.x[0] && point.x[1] == before.x[1] &&
-          point.x[2] == before.x[2]) {
+      if (point.x[0] == before.x[0] && point.x[1] == before.x[1] && point.x[2] == before.x[2]) {
         refuse_publication(out, used[index]);
       }
     }
@@ -2239,8 +2226,7 @@ void publish_point_representatives(Kernel& kernel, ArrangementPublication& state
 }
 
 void publish_fragment_carrier(Kernel& kernel, const phx::mc::Output& out,
-                              const ArrangementPublication& state,
-                              phx_mc_arrangement& result) {
+                              const ArrangementPublication& state, phx_mc_arrangement& result) {
   const auto& used = state.used;
   const auto& published = state.published;
   result.fragments.reserve(3 * out.fragments.size());
@@ -2259,8 +2245,7 @@ void publish_fragment_carrier(Kernel& kernel, const phx::mc::Output& out,
     const int frame = out.fragment_frames[index];
     const int axis = std::abs(frame) - 1;
     const int orientation = kernel.rounded_orient2d(
-        representatives[0], representatives[1], representatives[2],
-        (axis + 1) % 3, (axis + 2) % 3);
+        representatives[0], representatives[1], representatives[2], (axis + 1) % 3, (axis + 2) % 3);
     if (orientation != (frame > 0 ? 1 : -1)) {
       throw phx::mc::Refusal{PHX_MC_UNRESOLVED, out.fragment_faces[index]};
     }
@@ -2268,8 +2253,7 @@ void publish_fragment_carrier(Kernel& kernel, const phx::mc::Output& out,
   result.fragment_faces.assign(out.fragment_faces.begin(), out.fragment_faces.end());
 }
 
-void publish_contact_relations(const phx::mc::Output& out,
-                               const ArrangementPublication& state,
+void publish_contact_relations(const phx::mc::Output& out, const ArrangementPublication& state,
                                phx_mc_arrangement& result) {
   std::vector<std::array<std::int64_t, 2>> edges;
   for (const auto& edge : out.contact_edges) {
@@ -2331,8 +2315,7 @@ void classify(phx_mc_arrangement& result, std::int64_t operand_count) {
     ++face_offsets[static_cast<std::size_t>(label) + 1];
   }
   for (std::size_t operand = 0; operand < operands; ++operand) {
-    if (face_offsets[operand + 1] == 0)
-      throw phx::mc::Refusal{PHX_MC_INVALID_INPUT, -1};
+    if (face_offsets[operand + 1] == 0) throw phx::mc::Refusal{PHX_MC_INVALID_INPUT, -1};
     face_offsets[operand + 1] += face_offsets[operand];
   }
   std::vector<std::int64_t> operand_faces(face_total);
@@ -2366,8 +2349,10 @@ void classify(phx_mc_arrangement& result, std::int64_t operand_count) {
       const std::size_t middle = first + (last - first) / 2;
       const std::int64_t a = result.contact_edges[2 * middle];
       const std::int64_t b = result.contact_edges[2 * middle + 1];
-      if (a < low || (a == low && b < high)) first = middle + 1;
-      else last = middle;
+      if (a < low || (a == low && b < high))
+        first = middle + 1;
+      else
+        last = middle;
     }
     return first < edge_count && result.contact_edges[2 * first] == low &&
            result.contact_edges[2 * first + 1] == high;
@@ -2378,7 +2363,8 @@ void classify(phx_mc_arrangement& result, std::int64_t operand_count) {
     const auto& before = sides[index - 1];
     const auto& side = sides[index];
     if (before[0] != side[0] || before[1] != side[1] || before[2] != side[2] ||
-        contact(side[0], side[1])) continue;
+        contact(side[0], side[1]))
+      continue;
     const std::int64_t a = phx::mc::topology::find_root(parent, before[3]);
     const std::int64_t b = phx::mc::topology::find_root(parent, side[3]);
     parent[static_cast<std::size_t>(std::max(a, b))] = std::min(a, b);
@@ -2421,9 +2407,8 @@ void classify(phx_mc_arrangement& result, std::int64_t operand_count) {
       const auto first = static_cast<std::size_t>(face_offsets[operand]);
       const auto last = static_cast<std::size_t>(face_offsets[operand + 1]);
       int value = 0;
-      if (!kernel.winding(corners[0], corners[1], corners[2], axis,
-                          result.input_triangles.data(), operand_faces.data() + first,
-                          last - first, normal_signs, value)) {
+      if (!kernel.winding(corners[0], corners[1], corners[2], axis, result.input_triangles.data(),
+                          operand_faces.data() + first, last - first, normal_signs, value)) {
         throw phx::mc::Refusal{PHX_MC_INTERNAL_ERROR, out.fragment_faces[fragment]};
       }
       windings[component * operands + operand] = value;
@@ -2471,8 +2456,7 @@ std::uint32_t soup_spread_bits(std::uint32_t v) {
 
 std::int64_t build_soup_bvh(const std::vector<SoupBox>& boxes,
                             const std::vector<SoupMortonItem>& items,
-                            std::vector<SoupBvhNode>& nodes, std::int64_t begin,
-                            std::int64_t end) {
+                            std::vector<SoupBvhNode>& nodes, std::int64_t begin, std::int64_t end) {
   const std::int64_t index = static_cast<std::int64_t>(nodes.size());
   nodes.push_back({});
   SoupBox bounds = boxes[static_cast<std::size_t>(items[static_cast<std::size_t>(begin)].face)];
@@ -2607,8 +2591,7 @@ double solid_angle_van_oosterom(const double* p, const double* a, const double* 
   const double lb = std::sqrt(bx * bx + by * by + bz * bz);
   const double lc = std::sqrt(cx * cx + cy * cy + cz * cz);
   if (la == 0.0 || lb == 0.0 || lc == 0.0) return 0.0;
-  const double det =
-      ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx);
+  const double det = ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx);
   const double ab = ax * bx + ay * by + az * bz;
   const double bc = bx * cx + by * cy + bz * cz;
   const double ca = cx * ax + cy * ay + cz * az;
@@ -2644,9 +2627,18 @@ std::vector<UniquePatch> deduplicate_arrangement_patches(const phx_mc_arrangemen
     std::array<std::int64_t, 3> v = {arr.fragments[3 * f], arr.fragments[3 * f + 1],
                                      arr.fragments[3 * f + 2]};
     std::int8_t parity = 1;
-    if (v[0] > v[1]) { std::swap(v[0], v[1]); parity = static_cast<std::int8_t>(-parity); }
-    if (v[1] > v[2]) { std::swap(v[1], v[2]); parity = static_cast<std::int8_t>(-parity); }
-    if (v[0] > v[1]) { std::swap(v[0], v[1]); parity = static_cast<std::int8_t>(-parity); }
+    if (v[0] > v[1]) {
+      std::swap(v[0], v[1]);
+      parity = static_cast<std::int8_t>(-parity);
+    }
+    if (v[1] > v[2]) {
+      std::swap(v[1], v[2]);
+      parity = static_cast<std::int8_t>(-parity);
+    }
+    if (v[0] > v[1]) {
+      std::swap(v[0], v[1]);
+      parity = static_cast<std::int8_t>(-parity);
+    }
     keys.push_back({v, static_cast<std::int64_t>(f), parity});
   }
   std::sort(keys.begin(), keys.end(), [](const FragKey& x, const FragKey& y) {
@@ -2688,24 +2680,32 @@ std::vector<UniquePatch> deduplicate_arrangement_patches(const phx_mc_arrangemen
 
 bool winding_is_inside(int value, std::int32_t rule) {
   switch (rule) {
-    case PHX_MC_WINDING_NONZERO: return value != 0;
-    case PHX_MC_WINDING_POSITIVE: return value > 0;
-    case PHX_MC_WINDING_EVEN_ODD: return (value & 1) != 0;
-    case PHX_MC_WINDING_GENERALIZED_HALF: return value > 0;
-    default: return value != 0;
+    case PHX_MC_WINDING_NONZERO:
+      return value != 0;
+    case PHX_MC_WINDING_POSITIVE:
+      return value > 0;
+    case PHX_MC_WINDING_EVEN_ODD:
+      return (value & 1) != 0;
+    case PHX_MC_WINDING_GENERALIZED_HALF:
+      return value > 0;
+    default:
+      return value != 0;
   }
 }
 
 bool generalized_is_inside(double value, std::int32_t rule) {
   switch (rule) {
-    case PHX_MC_WINDING_NONZERO: return std::fabs(value) > 0.5;
+    case PHX_MC_WINDING_NONZERO:
+      return std::fabs(value) > 0.5;
     case PHX_MC_WINDING_POSITIVE:
-    case PHX_MC_WINDING_GENERALIZED_HALF: return value > 0.5;
+    case PHX_MC_WINDING_GENERALIZED_HALF:
+      return value > 0.5;
     case PHX_MC_WINDING_EVEN_ODD: {
       const long long rounded = std::llround(value);
       return (rounded & 1LL) != 0;
     }
-    default: return value > 0.5;
+    default:
+      return value > 0.5;
   }
 }
 
@@ -2723,9 +2723,12 @@ void sort_radial_fan(Kernel& kernel, std::vector<RadialEntry>& fan) {
   std::vector<RadialEntry> lower;
   for (std::size_t i = 1; i < fan.size(); ++i) {
     const int s = ref.edge_normal_sign * kernel.side_pool(ref.plane, fan[i].opp_pool);
-    if (s > 0) upper.push_back(fan[i]);
-    else if (s == 0) opposite.push_back(fan[i]);
-    else lower.push_back(fan[i]);
+    if (s > 0)
+      upper.push_back(fan[i]);
+    else if (s == 0)
+      opposite.push_back(fan[i]);
+    else
+      lower.push_back(fan[i]);
   }
   const auto cmp = [&](const RadialEntry& a, const RadialEntry& b) {
     const int s = a.edge_normal_sign * kernel.side_pool(a.plane, b.opp_pool);
@@ -2781,7 +2784,8 @@ void audit_surface_topology(std::size_t vertex_count,
   const auto next_c = [](std::int64_t c) { return (c % 3 == 2) ? (c - 2) : (c + 1); };
   for (std::size_t i = 0; i < edges.size();) {
     std::size_t j = i + 1;
-    while (j < edges.size() && edges[j].u == edges[i].u && edges[j].v == edges[i].v) ++j;
+    while (j < edges.size() && edges[j].u == edges[i].u && edges[j].v == edges[i].v)
+      ++j;
     const std::size_t deg = j - i;
     if (deg == 1) {
       ++boundary_edges;
@@ -2807,8 +2811,10 @@ void audit_surface_topology(std::size_t vertex_count,
   for (std::size_t t = 0; t < n; ++t) {
     for (int k = 0; k < 3; ++k) {
       const std::size_t v = static_cast<std::size_t>(triangles[t][static_cast<std::size_t>(k)]);
-      const std::int64_t r = phx::mc::topology::find_root(parent, static_cast<std::int64_t>(3 * t + k));
-      if (first_root[v] == -1) first_root[v] = r;
+      const std::int64_t r =
+          phx::mc::topology::find_root(parent, static_cast<std::int64_t>(3 * t + k));
+      if (first_root[v] == -1)
+        first_root[v] = r;
       else if (first_root[v] >= 0 && first_root[v] != r) {
         ++nonmanifold_vertices;
         first_root[v] = -2;
@@ -2836,8 +2842,7 @@ void compact_surface_result(phx::mc::remesh::SurfaceResult& out) {
 }
 
 int32_t extract_solid_from_arrangement(const phx_mc_arrangement& arr, std::int32_t winding_rule,
-                                       bool split_pinches,
-                                       phx_mc_solid_extraction_report& report,
+                                       bool split_pinches, phx_mc_solid_extraction_report& report,
                                        phx::mc::remesh::SurfaceResult& out) {
   report = {};
   out.points.clear();
@@ -2874,8 +2879,9 @@ int32_t extract_solid_from_arrangement(const phx_mc_arrangement& arr, std::int32
       const std::int64_t opp_pool = p.pools[static_cast<std::size_t>((k + 2) % 3)];
       const std::int8_t dir = a < b ? 1 : -1;
       const std::int8_t ens = static_cast<std::int8_t>(dir * p.plane_sign);
-      incidents.push_back(
-          {std::min(a, b), std::max(a, b), {static_cast<std::int64_t>(t), opp_pool, plane, dir, ens}});
+      incidents.push_back({std::min(a, b),
+                           std::max(a, b),
+                           {static_cast<std::int64_t>(t), opp_pool, plane, dir, ens}});
     }
   }
   std::sort(incidents.begin(), incidents.end(), [](const RawIncident& x, const RawIncident& y) {
@@ -2903,7 +2909,8 @@ int32_t extract_solid_from_arrangement(const phx_mc_arrangement& arr, std::int32
       ++j;
     }
     fan_buf.clear();
-    for (std::size_t k = i; k < j; ++k) fan_buf.push_back(incidents[k].entry);
+    for (std::size_t k = i; k < j; ++k)
+      fan_buf.push_back(incidents[k].entry);
     sort_radial_fan(kernel, fan_buf);
     const std::size_t d = fan_buf.size();
     if (d == 1) ++arrangement_boundary_edges;
@@ -2951,8 +2958,8 @@ int32_t extract_solid_from_arrangement(const phx_mc_arrangement& arr, std::int32
   }
 
   std::vector<std::uint8_t> cell_inside(static_cast<std::size_t>(cell_count), 0);
-  bool exact_succeeded = (arrangement_boundary_edges == 0 &&
-                          winding_rule != PHX_MC_WINDING_GENERALIZED_HALF);
+  bool exact_succeeded =
+      (arrangement_boundary_edges == 0 && winding_rule != PHX_MC_WINDING_GENERALIZED_HALF);
   if (exact_succeeded) {
     const std::size_t input_face_count = arr.input_triangles.size() / 3;
     std::vector<std::int8_t> normal_signs(3 * input_face_count, 2);
@@ -2983,13 +2990,12 @@ int32_t extract_solid_from_arrangement(const phx_mc_arrangement& arr, std::int32
         exact_succeeded = false;
         break;
       }
-      const int w_ahead = kernel.winding_ahead(p.pools[0], p.pools[1], p.pools[2], best_axis,
-                                               arr.input_triangles.data(), input_face_count,
-                                               normal_signs);
+      const int w_ahead =
+          kernel.winding_ahead(p.pools[0], p.pools[1], p.pools[2], best_axis,
+                               arr.input_triangles.data(), input_face_count, normal_signs);
       const int front_axis_sign = static_cast<int>(p.plane_sign) * best_parent_sign;
-      const int seed_w = (front_axis_sign > 0)
-                             ? (is_front ? w_ahead : (w_ahead + p.multiplicity))
-                             : (is_front ? (w_ahead - p.multiplicity) : w_ahead);
+      const int seed_w = (front_axis_sign > 0) ? (is_front ? w_ahead : (w_ahead + p.multiplicity))
+                                               : (is_front ? (w_ahead - p.multiplicity) : w_ahead);
       visited[static_cast<std::size_t>(c)] = 1;
       cell_winding[static_cast<std::size_t>(c)] = seed_w;
       queue.push_back(c);
@@ -3035,13 +3041,12 @@ int32_t extract_solid_from_arrangement(const phx_mc_arrangement& arr, std::int32
         hi[d] = std::max(hi[d], arr.vertices[3 * v + static_cast<std::size_t>(d)]);
       }
     }
-    const double diag = std::sqrt((hi[0] - lo[0]) * (hi[0] - lo[0]) +
-                                  (hi[1] - lo[1]) * (hi[1] - lo[1]) +
-                                  (hi[2] - lo[2]) * (hi[2] - lo[2]));
+    const double diag =
+        std::sqrt((hi[0] - lo[0]) * (hi[0] - lo[0]) + (hi[1] - lo[1]) * (hi[1] - lo[1]) +
+                  (hi[2] - lo[2]) * (hi[2] - lo[2]));
     const double base_eps = std::max(1.0e-7 * diag, 1.0e-12);
-    const auto ray_hit_distance = [&](const double o[3], const double dir[3],
-                                      const double* a, const double* b,
-                                      const double* cv) -> double {
+    const auto ray_hit_distance = [&](const double o[3], const double dir[3], const double* a,
+                                      const double* b, const double* cv) -> double {
       const double e1[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
       const double e2[3] = {cv[0] - a[0], cv[1] - a[1], cv[2] - a[2]};
       const double pvec[3] = {dir[1] * e2[2] - dir[2] * e2[1], dir[2] * e2[0] - dir[0] * e2[2],
@@ -3053,8 +3058,7 @@ int32_t extract_solid_from_arrangement(const phx_mc_arrangement& arr, std::int32
       const double u = (tvec[0] * pvec[0] + tvec[1] * pvec[1] + tvec[2] * pvec[2]) * inv_det;
       constexpr double kBaryTol = 1.0e-9;
       if (u < -kBaryTol || u > 1.0 + kBaryTol) return std::numeric_limits<double>::infinity();
-      const double qvec[3] = {tvec[1] * e1[2] - tvec[2] * e1[1],
-                              tvec[2] * e1[0] - tvec[0] * e1[2],
+      const double qvec[3] = {tvec[1] * e1[2] - tvec[2] * e1[1], tvec[2] * e1[0] - tvec[0] * e1[2],
                               tvec[0] * e1[1] - tvec[1] * e1[0]};
       const double v = (dir[0] * qvec[0] + dir[1] * qvec[1] + dir[2] * qvec[2]) * inv_det;
       if (v < -kBaryTol || u + v > 1.0 + kBaryTol) return std::numeric_limits<double>::infinity();
@@ -3146,9 +3150,9 @@ int32_t extract_solid_from_arrangement(const phx_mc_arrangement& arr, std::int32
         const double hit = ray_hit_distance(o, dir, a2, b2, c2);
         if (hit < min_hit) min_hit = hit;
       }
-      const double cell_diag = std::sqrt((chi[0] - clo[0]) * (chi[0] - clo[0]) +
-                                         (chi[1] - clo[1]) * (chi[1] - clo[1]) +
-                                         (chi[2] - clo[2]) * (chi[2] - clo[2]));
+      const double cell_diag =
+          std::sqrt((chi[0] - clo[0]) * (chi[0] - clo[0]) + (chi[1] - clo[1]) * (chi[1] - clo[1]) +
+                    (chi[2] - clo[2]) * (chi[2] - clo[2]));
       double eps = base_eps;
       if (cell_diag > 0.0 && std::isfinite(cell_diag)) {
         eps = std::min(eps, 0.1 * cell_diag);
@@ -3212,7 +3216,8 @@ int32_t extract_solid_from_arrangement(const phx_mc_arrangement& arr, std::int32
         const RadialEntry& cur = fan.entries[active[idx]];
         const RadialEntry& nxt = fan.entries[active[(idx + 1) % active.size()]];
         const std::int64_t sector_hf = cur.dir > 0 ? (2 * cur.tri) : (2 * cur.tri + 1);
-        if (cell_inside[static_cast<std::size_t>(cell_of[static_cast<std::size_t>(sector_hf)])] == 0)
+        if (cell_inside[static_cast<std::size_t>(cell_of[static_cast<std::size_t>(sector_hf)])] ==
+            0)
           continue;
         const std::int64_t t1 = patch_to_out[static_cast<std::size_t>(cur.tri)];
         const std::int64_t t2 = patch_to_out[static_cast<std::size_t>(nxt.tri)];
@@ -3261,9 +3266,8 @@ extern "C" {
 
 int32_t phx_mc_arrange_triangles(int64_t vertex_count, const double* vertices,
                                  int64_t triangle_count, const int64_t* triangles,
-                                 const int32_t* surfaces, int64_t pair_count,
-                                 const int64_t* pairs, int64_t* failed_face,
-                                 phx_mc_arrangement** result) {
+                                 const int32_t* surfaces, int64_t pair_count, const int64_t* pairs,
+                                 int64_t* failed_face, phx_mc_arrangement** result) {
   return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
@@ -3346,8 +3350,7 @@ int32_t phx_mc_arrangement_classify(phx_mc_arrangement* result, int64_t operand_
   });
 }
 
-int32_t phx_mc_arrangement_classification_sizes(const phx_mc_arrangement* result,
-                                                int64_t* sizes) {
+int32_t phx_mc_arrangement_classification_sizes(const phx_mc_arrangement* result, int64_t* sizes) {
   return phx::mc::guarded([&]() -> int32_t {
     if (result == nullptr || sizes == nullptr) return PHX_MC_INVALID_ARGUMENT;
     sizes[0] = result->classified_component_count;
@@ -3392,13 +3395,12 @@ int32_t phx_mc_arrangement_sizes(const phx_mc_arrangement* result, int64_t* size
   });
 }
 
-
-int32_t phx_mc_arrangement_export(
-    const phx_mc_arrangement* result, int64_t vertex_capacity, int64_t fragment_capacity,
-    int64_t contact_edge_capacity, int64_t coplanar_capacity, int64_t location_capacity,
-    double* vertices, double* bounds, int8_t* constructions, int64_t* origins,
-    int64_t* fragments, int64_t* fragment_faces, int64_t* contact_edges,
-    int64_t* coplanar, int64_t* locations) {
+int32_t phx_mc_arrangement_export(const phx_mc_arrangement* result, int64_t vertex_capacity,
+                                  int64_t fragment_capacity, int64_t contact_edge_capacity,
+                                  int64_t coplanar_capacity, int64_t location_capacity,
+                                  double* vertices, double* bounds, int8_t* constructions,
+                                  int64_t* origins, int64_t* fragments, int64_t* fragment_faces,
+                                  int64_t* contact_edges, int64_t* coplanar, int64_t* locations) {
   return phx::mc::guarded([&]() -> int32_t {
     if (result == nullptr || vertex_capacity < 0 || fragment_capacity < 0 ||
         contact_edge_capacity < 0 || coplanar_capacity < 0 || location_capacity < 0 ||
@@ -3446,10 +3448,9 @@ int32_t phx_mc_arrangement_export(
 
 void phx_mc_arrangement_free(phx_mc_arrangement* result) { delete result; }
 
-int32_t phx_mc_arrange_soup(int64_t vertex_count, const double* vertices,
-                            int64_t triangle_count, const int64_t* triangles,
-                            int64_t pair_count, const int64_t* pairs, int64_t* failed_face,
-                            phx_mc_arrangement** result) {
+int32_t phx_mc_arrange_soup(int64_t vertex_count, const double* vertices, int64_t triangle_count,
+                            const int64_t* triangles, int64_t pair_count, const int64_t* pairs,
+                            int64_t* failed_face, phx_mc_arrangement** result) {
   return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
@@ -3563,7 +3564,8 @@ int32_t phx_mc_arrangement_boundary_edge_count(const phx_mc_arrangement* arrange
       std::sort(keys.begin(), keys.end());
       for (std::size_t i = 0; i < keys.size();) {
         std::size_t j = i + 1;
-        while (j < keys.size() && keys[j] == keys[i]) ++j;
+        while (j < keys.size() && keys[j] == keys[i])
+          ++j;
         if (j - i == 1) ++open_edges;
         i = j;
       }
@@ -3587,7 +3589,8 @@ int32_t phx_mc_arrangement_boundary_edge_count(const phx_mc_arrangement* arrange
       std::sort(keys.begin(), keys.end());
       for (std::size_t i = 0; i < keys.size();) {
         std::size_t j = i + 1;
-        while (j < keys.size() && keys[j] == keys[i]) ++j;
+        while (j < keys.size() && keys[j] == keys[i])
+          ++j;
         if (j - i == 1) ++open_edges;
         i = j;
       }
@@ -3597,16 +3600,16 @@ int32_t phx_mc_arrangement_boundary_edge_count(const phx_mc_arrangement* arrange
   });
 }
 
-int32_t phx_mc_clip_reference_triangle_exact(
-    const uint32_t* words, int64_t word_count, const int64_t* offsets, const int8_t* signs,
-    int32_t vertex_capacity, int32_t* supporting_planes, int32_t* edge_labels,
-    int32_t* vertex_count) {
+int32_t phx_mc_clip_reference_triangle_exact(const uint32_t* words, int64_t word_count,
+                                             const int64_t* offsets, const int8_t* signs,
+                                             int32_t vertex_capacity, int32_t* supporting_planes,
+                                             int32_t* edge_labels, int32_t* vertex_count) {
   return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-    return phx::mc::clip_reference_triangle_exact(
-        words, word_count, offsets, signs, vertex_capacity, supporting_planes, edge_labels,
-        vertex_count);
+    return phx::mc::clip_reference_triangle_exact(words, word_count, offsets, signs,
+                                                  vertex_capacity, supporting_planes, edge_labels,
+                                                  vertex_count);
   });
 }
 
@@ -3619,8 +3622,8 @@ int32_t phx_mc_clip_reference_tetrahedron_exact(
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
     phx::mc::ReferenceTetrahedronClip topology;
     const int32_t status = phx::mc::clip_reference_tetrahedron_exact(
-        request->words, request->word_count, request->offsets, request->signs,
-        request->plane_count, topology);
+        request->words, request->word_count, request->offsets, request->signs, request->plane_count,
+        topology);
     if (status != PHX_MC_OK) return status;
     auto handle = std::make_unique<phx_mc_reference_tetrahedron_clip>();
     handle->topology = std::move(topology);
@@ -3629,8 +3632,8 @@ int32_t phx_mc_clip_reference_tetrahedron_exact(
   });
 }
 
-int32_t phx_mc_reference_tetrahedron_clip_sizes(
-    const phx_mc_reference_tetrahedron_clip* result, int64_t* sizes) {
+int32_t phx_mc_reference_tetrahedron_clip_sizes(const phx_mc_reference_tetrahedron_clip* result,
+                                                int64_t* sizes) {
   return phx::mc::guarded([&]() -> int32_t {
     if (result == nullptr || sizes == nullptr) return PHX_MC_INVALID_ARGUMENT;
     const auto& topology = result->topology;
@@ -3644,16 +3647,14 @@ int32_t phx_mc_reference_tetrahedron_clip_sizes(
 
 int32_t phx_mc_reference_tetrahedron_clip_export(
     const phx_mc_reference_tetrahedron_clip* result, int64_t vertex_capacity,
-    int32_t* supporting_planes, int64_t incident_offset_capacity,
-    int32_t* vertex_incident_offsets, int64_t incident_plane_capacity,
-    int32_t* vertex_incident_planes, int64_t face_offset_capacity, int32_t* face_offsets,
-    int64_t face_plane_capacity, int32_t* face_planes, int64_t face_vertex_capacity,
-    int32_t* face_vertices) {
+    int32_t* supporting_planes, int64_t incident_offset_capacity, int32_t* vertex_incident_offsets,
+    int64_t incident_plane_capacity, int32_t* vertex_incident_planes, int64_t face_offset_capacity,
+    int32_t* face_offsets, int64_t face_plane_capacity, int32_t* face_planes,
+    int64_t face_vertex_capacity, int32_t* face_vertices) {
   return phx::mc::guarded([&]() -> int32_t {
     if (result == nullptr || vertex_capacity < 0 || incident_offset_capacity < 0 ||
         incident_plane_capacity < 0 || face_offset_capacity < 0 || face_plane_capacity < 0 ||
-        face_vertex_capacity < 0 ||
-        !phx::mc::addressable(vertex_capacity, 3, sizeof(int32_t)) ||
+        face_vertex_capacity < 0 || !phx::mc::addressable(vertex_capacity, 3, sizeof(int32_t)) ||
         !phx::mc::addressable(incident_offset_capacity, 1, sizeof(int32_t)) ||
         !phx::mc::addressable(incident_plane_capacity, 1, sizeof(int32_t)) ||
         !phx::mc::addressable(face_offset_capacity, 1, sizeof(int32_t)) ||
@@ -3730,17 +3731,20 @@ int32_t phx_mc_tetrahedra_arrangement_sizes(const phx_mc_tetrahedra_arrangement*
   });
 }
 
-int32_t phx_mc_tetrahedra_arrangement_export(
-    const phx_mc_tetrahedra_arrangement* result, int64_t vertex_capacity,
-    int64_t vertex_word_capacity, int64_t job_offset_capacity, int64_t face_offset_capacity,
-    int64_t face_capacity, int64_t face_entry_capacity, uint32_t* vertex_words,
-    int64_t* vertex_word_offsets, int8_t* vertex_signs, int32_t* vertex_input_index,
-    int64_t* cell_face_offsets, int64_t* face_offsets, int32_t* face_vertices,
-    int32_t* face_planes) {
+int32_t phx_mc_tetrahedra_arrangement_export(const phx_mc_tetrahedra_arrangement* result,
+                                             int64_t vertex_capacity, int64_t vertex_word_capacity,
+                                             int64_t job_offset_capacity,
+                                             int64_t face_offset_capacity, int64_t face_capacity,
+                                             int64_t face_entry_capacity, uint32_t* vertex_words,
+                                             int64_t* vertex_word_offsets, int8_t* vertex_signs,
+                                             int32_t* vertex_input_index,
+                                             int64_t* cell_face_offsets, int64_t* face_offsets,
+                                             int32_t* face_vertices, int32_t* face_planes) {
   return phx::mc::guarded([&]() -> int32_t {
     if (result == nullptr || vertex_capacity < 0 || vertex_word_capacity < 0 ||
         job_offset_capacity < 0 || face_offset_capacity < 0 || face_capacity < 0 ||
-        face_entry_capacity < 0 || vertex_capacity > (std::numeric_limits<int64_t>::max() - 1) / 4 ||
+        face_entry_capacity < 0 ||
+        vertex_capacity > (std::numeric_limits<int64_t>::max() - 1) / 4 ||
         !phx::mc::addressable(vertex_capacity, 4, sizeof(int64_t)) ||
         !phx::mc::addressable(4 * vertex_capacity + 1, 1, sizeof(int64_t)) ||
         !phx::mc::addressable(vertex_capacity, 4, sizeof(int8_t)) ||
@@ -3782,8 +3786,6 @@ int32_t phx_mc_tetrahedra_arrangement_export(
   });
 }
 
-void phx_mc_tetrahedra_arrangement_free(phx_mc_tetrahedra_arrangement* result) {
-  delete result;
-}
+void phx_mc_tetrahedra_arrangement_free(phx_mc_tetrahedra_arrangement* result) { delete result; }
 
 }  // extern "C"

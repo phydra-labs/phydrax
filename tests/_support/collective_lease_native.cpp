@@ -16,7 +16,7 @@ const char* mpi_library() {
   assert(dladdr(reinterpret_cast<void*>(&MPI_Get_library_version), &info));
   return info.dli_fname;
 }
-}
+}  // namespace
 
 // CUDA buffers are never used: qualify host admission independently of GPUs.
 extern "C" int MPIX_Query_cuda_support() { return 1; }
@@ -43,8 +43,7 @@ extern "C" int MPI_Comm_split_type(MPI_Comm comm, int type, int key, MPI_Info in
 }
 extern "C" int MPI_Comm_size(MPI_Comm comm, int* size) {
   const int status = PMPI_Comm_size(comm, size);
-  if (comm == shared_fixture && scenario == "size-error" && world_rank == 0)
-    return MPI_ERR_OTHER;
+  if (comm == shared_fixture && scenario == "size-error" && world_rank == 0) return MPI_ERR_OTHER;
   return status;
 }
 extern "C" int MPI_Comm_free(MPI_Comm* comm) {
@@ -77,13 +76,13 @@ int main(int argc, char** argv) {
   const int32_t process = world_rank == 1 ? 10 : 20;
   int64_t lease = 0;
   const int32_t wrong_process = world_rank == 1 ? 20 : 10;
-  assert(phx_collective_create(MPI_Comm_c2f(MPI_COMM_WORLD), wrong_process,
-      processes, ranks, 2, 41, "agreement", "configuration", 10.0, &lease) != 0);
+  assert(phx_collective_create(MPI_Comm_c2f(MPI_COMM_WORLD), wrong_process, processes, ranks, 2, 41,
+                               "agreement", "configuration", 10.0, &lease) != 0);
   assert(std::string(phx_collective_last_error()) ==
-      "local JAX process is not the declared initialized MPI rank participant");
+         "local JAX process is not the declared initialized MPI rank participant");
   assert(lease == 0 && live_communicators == 0);
-  const int status = phx_collective_create(MPI_Comm_c2f(MPI_COMM_WORLD), process,
-      processes, ranks, 2, 42, "agreement", "configuration", 10.0, &lease);
+  const int status = phx_collective_create(MPI_Comm_c2f(MPI_COMM_WORLD), process, processes, ranks,
+                                           2, 42, "agreement", "configuration", 10.0, &lease);
   const std::string error = phx_collective_last_error();
   int statuses[2] = {-1, -1};
   MPI_Allgather(&status, 1, MPI_INT, statuses, 1, MPI_INT, MPI_COMM_WORLD);
@@ -96,14 +95,15 @@ int main(int argc, char** argv) {
     assert(phx_collective_validate(lease) != 0);
   } else {
     assert(status != 0 && lease == 0);
-    assert(error == "collective lease requires every participating rank in one MPI shared-memory domain");
+    assert(error ==
+           "collective lease requires every participating rank in one MPI shared-memory domain");
     assert(phx_collective_validate(lease) != 0);
   }
   assert(live_communicators == 0);
   // A refused attempt must not poison MPI or publish an orphaned lease.
   scenario = "same-host";
-  assert(phx_collective_create(MPI_Comm_c2f(MPI_COMM_WORLD), process,
-      processes, ranks, 2, 43, "agreement", "configuration", 10.0, &lease) == 0);
+  assert(phx_collective_create(MPI_Comm_c2f(MPI_COMM_WORLD), process, processes, ranks, 2, 43,
+                               "agreement", "configuration", 10.0, &lease) == 0);
   assert(phx_collective_retire(lease) == 0);
   assert(live_communicators == 0);
   MPI_Finalize();

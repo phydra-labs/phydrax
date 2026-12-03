@@ -65,7 +65,8 @@ class ProtectionIndex {
     std::fill_n(high, 3, -std::numeric_limits<double>::infinity());
     for (std::size_t row = 0; row < size; ++row) {
       Box& box = boxes_[row];
-      const double* a = points + 3 * (arity > 1 ? static_cast<std::size_t>(cells[arity * row]) : row);
+      const double* a =
+          points + 3 * (arity > 1 ? static_cast<std::size_t>(cells[arity * row]) : row);
       bool unbounded = false;
       if (arity == 3) {
         const double* b = points + 3 * static_cast<std::size_t>(cells[3 * row + 1]);
@@ -95,8 +96,8 @@ class ProtectionIndex {
           const double c = points[3 * static_cast<std::size_t>(cells[3 * row + 2]) + axis];
           const double lower = std::min({a[axis], b, c});
           const double upper = std::max({a[axis], b, c});
-          const double margin = 0x1p-20 * (upper - lower) +
-                                0x1p-40 * std::max(std::fabs(lower), std::fabs(upper));
+          const double margin =
+              0x1p-20 * (upper - lower) + 0x1p-40 * std::max(std::fabs(lower), std::fabs(upper));
           const bool finite = !unbounded && std::isfinite(margin);
           box.lower[axis] = finite ? lower - margin : -std::numeric_limits<double>::infinity();
           box.upper[axis] = finite ? upper + margin : std::numeric_limits<double>::infinity();
@@ -120,7 +121,8 @@ class ProtectionIndex {
     // Cells of side `side` (the extent when it is not positive), coarsened
     // until there are at most eight cells and sixteen registrations per row.
     double extent = 0.0;
-    for (int axis = 0; axis < 3; ++axis) extent = std::max(extent, high[axis] - low[axis]);
+    for (int axis = 0; axis < 3; ++axis)
+      extent = std::max(extent, high[axis] - low[axis]);
     cell_ = side > 0.0 && std::isfinite(side) ? side : extent;
     if (!(cell_ > 0.0)) cell_ = 1.0;
     const double cap = 8.0 * static_cast<double>(size) + 64.0;
@@ -172,7 +174,8 @@ class ProtectionIndex {
         }
       }
       if (pass == 0) {
-        for (std::size_t at = 1; at < starts_.size(); ++at) starts_[at] += starts_[at - 1];
+        for (std::size_t at = 1; at < starts_.size(); ++at)
+          starts_[at] += starts_[at - 1];
         rows_.resize(starts_.back());
         cursor.assign(starts_.begin(), starts_.end() - 1);
       }
@@ -200,7 +203,8 @@ class ProtectionIndex {
       }
       if (!(squared >= 4.0 * reach * reach * (1.0 + 0x1p-40))) visit(static_cast<std::size_t>(row));
     };
-    for (const uint32_t row : unbounded_) take(row);
+    for (const uint32_t row : unbounded_)
+      take(row);
     if (starts_.empty()) return;
     // A box that is not far meets the cube of half side 2 reach (1 + 2^-20)
     // around the point on every axis; its bounds, widened by a relative
@@ -287,9 +291,7 @@ int closer(const Expansion& value, double first, double second) {
   return (a - b).sign();
 }
 
-bool even_significand(double x) {
-  return (std::bit_cast<std::uint64_t>(x) & 1U) == 0U;
-}
+bool even_significand(double x) { return (std::bit_cast<std::uint64_t>(x) & 1U) == 0U; }
 
 void clamp_simplex(double* parameters) {
   double& first = parameters[0];
@@ -322,8 +324,7 @@ std::vector<double> protection_radii(const double* points, int64_t point_count,
   if (affine_metric != nullptr && count != 0) {
     world_points.resize(3 * count);
     for (std::size_t v = 0; v < count; ++v) {
-      const double delta[3] = {points[3 * v] - points[0],
-                               points[3 * v + 1] - points[1],
+      const double delta[3] = {points[3 * v] - points[0], points[3 * v + 1] - points[1],
                                points[3 * v + 2] - points[2]};
       for (int axis = 0; axis < 3; ++axis) {
         world_points[3 * v + axis] = affine_metric[3 * axis] * delta[0] +
@@ -377,8 +378,8 @@ std::vector<double> protection_radii(const double* points, int64_t point_count,
     if (acute[v] == 0) continue;
     const double* p = points + 3 * v;
     for (std::size_t at = offsets[v]; at < offsets[v + 1]; ++at) {
-      reaches[v] = std::min(
-          reaches[v], distance(p, points + 3 * static_cast<std::size_t>(incident[at])) / 3.0);
+      reaches[v] = std::min(reaches[v],
+                            distance(p, points + 3 * static_cast<std::size_t>(incident[at])) / 3.0);
     }
     if (std::isfinite(reaches[v])) sample.push_back(reaches[v]);
   }
@@ -418,10 +419,11 @@ std::vector<double> protection_radii(const double* points, int64_t point_count,
       if (acute[static_cast<std::size_t>(vertex)] != 0 && first != second && first != vertex &&
           second != vertex) {
         double& reach = reaches[static_cast<std::size_t>(vertex)];
-        reach = std::min(reach, 0.5 * point_segment_distance(
-                                    points + 3 * static_cast<std::size_t>(vertex),
-                                    points + 3 * static_cast<std::size_t>(std::min(first, second)),
-                                    points + 3 * static_cast<std::size_t>(std::max(first, second))));
+        reach = std::min(reach,
+                         0.5 * point_segment_distance(
+                                   points + 3 * static_cast<std::size_t>(vertex),
+                                   points + 3 * static_cast<std::size_t>(std::min(first, second)),
+                                   points + 3 * static_cast<std::size_t>(std::max(first, second))));
       }
     }
   }
@@ -460,9 +462,10 @@ std::vector<double> protection_radii(const double* points, int64_t point_count,
       const std::size_t e = 2 * row;
       if (static_cast<std::size_t>(lone_edges[e]) != v &&
           static_cast<std::size_t>(lone_edges[e + 1]) != v) {
-        reach = std::min(reach, 0.5 * point_segment_distance(
-                                    p, points + 3 * static_cast<std::size_t>(lone_edges[e]),
-                                    points + 3 * static_cast<std::size_t>(lone_edges[e + 1])));
+        reach = std::min(
+            reach,
+            0.5 * point_segment_distance(p, points + 3 * static_cast<std::size_t>(lone_edges[e]),
+                                         points + 3 * static_cast<std::size_t>(lone_edges[e + 1])));
       }
     });
     // The minimum is independent of row order, so rows whose boxes are
@@ -472,8 +475,8 @@ std::vector<double> protection_radii(const double* points, int64_t point_count,
       const std::size_t b = static_cast<std::size_t>(triangles[3 * row + 1]);
       const std::size_t c = static_cast<std::size_t>(triangles[3 * row + 2]);
       if (a != v && b != v && c != v) {
-        reach = std::min(reach, 0.5 * point_triangle_distance(
-                                    p, points + 3 * a, points + 3 * b, points + 3 * c));
+        reach = std::min(reach, 0.5 * point_triangle_distance(p, points + 3 * a, points + 3 * b,
+                                                              points + 3 * c));
       }
     });
     radii[v] = reach;
@@ -498,15 +501,15 @@ bool source_parameters_valid(SourceStratum stratum, const double* parameters) {
   return false;
 }
 
-bool source_point(const double* const* corners, SourceStratum stratum,
-                  const double* parameters, Expansion* point) {
+bool source_point(const double* const* corners, SourceStratum stratum, const double* parameters,
+                  Expansion* point) {
   if (!source_parameters_valid(stratum, parameters)) return false;
   for (int k = 0; k < 3; ++k) {
     point[k] = Expansion(corners[0][k]) +
                Expansion::difference(corners[1][k], corners[0][k]).scaled(parameters[0]);
     if (stratum == SourceStratum::kFacet) {
-      point[k] = point[k] +
-                 Expansion::difference(corners[2][k], corners[0][k]).scaled(parameters[1]);
+      point[k] =
+          point[k] + Expansion::difference(corners[2][k], corners[0][k]).scaled(parameters[1]);
     }
   }
   return true;
@@ -538,7 +541,8 @@ double outward_magnitude(const Expansion& value) {
   const Expansion magnitude = value.sign() < 0 ? -value : value;
   if (magnitude.is_zero()) return 0.0;
   double bound = std::fabs(magnitude.estimate());
-  while ((Expansion(bound) - magnitude).sign() < 0) bound = geometry::next_up(bound);
+  while ((Expansion(bound) - magnitude).sign() < 0)
+    bound = geometry::next_up(bound);
   return bound;
 }
 
@@ -559,14 +563,14 @@ double outward_distance(const double* position, const Expansion* point) {
   return geometry::next_up(norm);
 }
 
-bool on_source_entity(const double* const* corners, SourceStratum stratum,
-                      const double* position) {
+bool on_source_entity(const double* const* corners, SourceStratum stratum, const double* position) {
   switch (stratum) {
     case SourceStratum::kSegment:
       if (!geometry::collinear(corners[0], corners[1], position)) return false;
       for (int k = 0; k < 3; ++k) {
         if (position[k] < std::min(corners[0][k], corners[1][k]) ||
-            position[k] > std::max(corners[0][k], corners[1][k])) return false;
+            position[k] > std::max(corners[0][k], corners[1][k]))
+          return false;
       }
       return true;
     case SourceStratum::kFacet: {
@@ -591,18 +595,20 @@ double source_deviation(const double* const* corners, SourceStratum stratum,
   return on_source_entity(corners, stratum, position) ? 0.0 : outward_distance(position, point);
 }
 
-bool source_carrier(const double* const* corners, SourceStratum stratum,
-                    const double* parameters, double* position, double& deviation) {
+bool source_carrier(const double* const* corners, SourceStratum stratum, const double* parameters,
+                    double* position, double& deviation) {
   Expansion point[3];
   if (!source_point(corners, stratum, parameters, point)) return false;
-  for (int k = 0; k < 3; ++k) position[k] = nearest_double(point[k]);
+  for (int k = 0; k < 3; ++k)
+    position[k] = nearest_double(point[k]);
   if (!geometry::point_in_domain(position)) return false;
-  deviation = on_source_entity(corners, stratum, position) ? 0.0 : outward_distance(position, point);
+  deviation =
+      on_source_entity(corners, stratum, position) ? 0.0 : outward_distance(position, point);
   return true;
 }
 
-void source_locator(const double* const* corners, SourceStratum stratum,
-                    const double* position, double* parameters, bool clamp) {
+void source_locator(const double* const* corners, SourceStratum stratum, const double* position,
+                    double* parameters, bool clamp) {
   const double* a = corners[0];
   const double* b = corners[1];
   if (stratum == SourceStratum::kSegment) {
@@ -618,7 +624,8 @@ void source_locator(const double* const* corners, SourceStratum stratum,
   const double n[3] = {u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2],
                        u[0] * v[1] - u[1] * v[0]};
   int axis = 0;
-  for (int k = 1; k < 3; ++k) if (std::fabs(n[k]) > std::fabs(n[axis])) axis = k;
+  for (int k = 1; k < 3; ++k)
+    if (std::fabs(n[k]) > std::fabs(n[axis])) axis = k;
   const int x = (axis + 1) % 3, y = (axis + 2) % 3;
   const double r[2] = {position[x] - a[x], position[y] - a[y]};
   const double area = u[x] * v[y] - u[y] * v[x];
@@ -641,16 +648,17 @@ void clamp_source_parameters(SourceStratum stratum, double* parameters) {
 namespace {
 
 void exact_point(const ExactPointRef& point, Expansion* coordinates) {
-  for (int axis = 0; axis < 3; ++axis) coordinates[axis] = coordinate(point, axis);
+  for (int axis = 0; axis < 3; ++axis)
+    coordinates[axis] = coordinate(point, axis);
 }
 
 // Upper bounds of |exact - carrier|, one per coordinate (0 for exact carriers).
 void carrier_deviation(const ExactPointRef& point, double* deviation) {
   for (int axis = 0; axis < 3; ++axis) {
-    deviation[axis] =
-        point.exact == nullptr     ? 0.0
-        : point.deviation != nullptr ? point.deviation[axis]
-                                     : outward_magnitude(point.exact[axis] - Expansion(point.carrier[axis]));
+    deviation[axis] = point.exact == nullptr ? 0.0
+                      : point.deviation != nullptr
+                          ? point.deviation[axis]
+                          : outward_magnitude(point.exact[axis] - Expansion(point.carrier[axis]));
   }
 }
 
@@ -720,8 +728,8 @@ int filtered_insphere(const ExactPointRef& a, const ExactPointRef& b, const Exac
       const double difference = rows[row]->carrier[axis] - e.carrier[axis];
       value[axis][row] = difference;
       magnitude[axis][row] = std::fabs(difference);
-      widened[axis][row] = magnitude[axis][row] + (0x1p-52 * magnitude[axis][row] +
-                                                   deviation[axis] + base[axis]);
+      widened[axis][row] =
+          magnitude[axis][row] + (0x1p-52 * magnitude[axis][row] + deviation[axis] + base[axis]);
       lift += difference * difference;
       lift_bound += widened[axis][row] * widened[axis][row];
     }
@@ -779,9 +787,9 @@ int filtered_insphere(const ExactPointRef& a, const ExactPointRef& b, const Exac
                         : orient3d_sos_sign(pa, pb, pc, pd, ids[0], ids[1], ids[2], ids[3]);
 }
 
-[[gnu::noinline, gnu::cold]] int exact_insphere_sos(
-    const ExactPointRef& a, const ExactPointRef& b, const ExactPointRef& c,
-    const ExactPointRef& d, const ExactPointRef& e, const int64_t* ids) {
+[[gnu::noinline, gnu::cold]] int exact_insphere_sos(const ExactPointRef& a, const ExactPointRef& b,
+                                                    const ExactPointRef& c, const ExactPointRef& d,
+                                                    const ExactPointRef& e, const int64_t* ids) {
   Expansion pa[3], pb[3], pc[3], pd[3], pe[3];
   exact_point(a, pa);
   exact_point(b, pb);
@@ -817,27 +825,26 @@ int orient3d_sos(const ExactPointRef& a, const ExactPointRef& b, const ExactPoin
 }
 
 int insphere_sos(const ExactPointRef& a, const ExactPointRef& b, const ExactPointRef& c,
-                 const ExactPointRef& d, const ExactPointRef& e, int64_t ia, int64_t ib,
-                 int64_t ic, int64_t id, int64_t ie) {
-  if (a.exact == nullptr && b.exact == nullptr && c.exact == nullptr &&
-      d.exact == nullptr && e.exact == nullptr) {
-    return insphere_sos(a.carrier, b.carrier, c.carrier, d.carrier, e.carrier, ia, ib, ic, id,
-                        ie);
+                 const ExactPointRef& d, const ExactPointRef& e, int64_t ia, int64_t ib, int64_t ic,
+                 int64_t id, int64_t ie) {
+  if (a.exact == nullptr && b.exact == nullptr && c.exact == nullptr && d.exact == nullptr &&
+      e.exact == nullptr) {
+    return insphere_sos(a.carrier, b.carrier, c.carrier, d.carrier, e.carrier, ia, ib, ic, id, ie);
   }
   if (const int sign = filtered_insphere(a, b, c, d, e); sign != 0) return sign;
   const int64_t ids[5] = {ia, ib, ic, id, ie};
   return exact_insphere_sos(a, b, c, d, e, ids);
 }
 
-int affine_insphere_sos(const double* linear, int orientation,
-                        const ExactPointRef& a, const ExactPointRef& b,
-                        const ExactPointRef& c, const ExactPointRef& d,
-                        const ExactPointRef& e, int64_t ia, int64_t ib,
-                        int64_t ic, int64_t id, int64_t ie) {
+int affine_insphere_sos(const double* linear, int orientation, const ExactPointRef& a,
+                        const ExactPointRef& b, const ExactPointRef& c, const ExactPointRef& d,
+                        const ExactPointRef& e, int64_t ia, int64_t ib, int64_t ic, int64_t id,
+                        int64_t ie) {
   const ExactPointRef* points[4] = {&a, &b, &c, &d};
   Expansion transformed[5][3];
   Expansion origin[3];
-  for (int axis = 0; axis < 3; ++axis) origin[axis] = coordinate(e, axis);
+  for (int axis = 0; axis < 3; ++axis)
+    origin[axis] = coordinate(e, axis);
   for (int vertex = 0; vertex < 4; ++vertex) {
     Expansion delta[3];
     for (int axis = 0; axis < 3; ++axis) {
@@ -845,14 +852,13 @@ int affine_insphere_sos(const double* linear, int orientation,
     }
     for (int row = 0; row < 3; ++row) {
       for (int col = 0; col < 3; ++col) {
-        transformed[vertex][row] = transformed[vertex][row] +
-            Expansion(linear[3 * row + col]) * delta[col];
+        transformed[vertex][row] =
+            transformed[vertex][row] + Expansion(linear[3 * row + col]) * delta[col];
       }
     }
   }
-  return orientation * insphere_sos_sign(
-      transformed[0], transformed[1], transformed[2], transformed[3],
-      transformed[4], ia, ib, ic, id, ie);
+  return orientation * insphere_sos_sign(transformed[0], transformed[1], transformed[2],
+                                         transformed[3], transformed[4], ia, ib, ic, id, ie);
 }
 
 int orient2d_projected(const ExactPointRef& a, const ExactPointRef& b, const ExactPointRef& c,
@@ -879,9 +885,9 @@ int orient2d_projected(const ExactPointRef& a, const ExactPointRef& b, const Exa
       const int coordinate_axis = column == 0 ? x : y;
       u[row][column] = rows[row]->carrier[coordinate_axis] - c.carrier[coordinate_axis];
       magnitude[row][column] = std::fabs(u[row][column]);
-      widened[row][column] =
-          magnitude[row][column] + (0x1p-52 * magnitude[row][column] +
-                                    deviation[row][coordinate_axis] + deviation[2][coordinate_axis]);
+      widened[row][column] = magnitude[row][column] +
+                             (0x1p-52 * magnitude[row][column] + deviation[row][coordinate_axis] +
+                              deviation[2][coordinate_axis]);
     }
   }
   const double determinant = u[0][0] * u[1][1] - u[0][1] * u[1][0];
@@ -932,8 +938,8 @@ int8_t locate_on_triangle(const ExactPointRef& x, const ExactPointRef* triangle,
     int signs[3];
     int zeros = 0;
     for (int k = 0; k < 3; ++k) {
-      signs[k] = orientation *
-                 orient2d_projected(triangle[(k + 1) % 3], triangle[(k + 2) % 3], x, axis);
+      signs[k] =
+          orientation * orient2d_projected(triangle[(k + 1) % 3], triangle[(k + 2) % 3], x, axis);
       if (signs[k] < 0) return kFeatureNone;
       zeros += signs[k] == 0 ? 1 : 0;
     }
@@ -950,8 +956,8 @@ int8_t locate_on_triangle(const ExactPointRef& x, const ExactPointRef* triangle,
 void segment_witness_position(const double* first, const double* second, double parameter,
                               Expansion* position) {
   for (int axis = 0; axis < 3; ++axis) {
-    position[axis] = Expansion(first[axis]) +
-                     Expansion::difference(second[axis], first[axis]).scaled(parameter);
+    position[axis] =
+        Expansion(first[axis]) + Expansion::difference(second[axis], first[axis]).scaled(parameter);
   }
 }
 

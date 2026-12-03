@@ -106,10 +106,10 @@ class MeshSource {
   }
   std::vector<Point> points_;
   std::vector<Triangle> triangles_;
-  std::vector<int64_t> twins_;  // twin corner of every corner; its triangle is twin / 3
+  std::vector<int64_t> twins_;           // twin corner of every corner; its triangle is twin / 3
   std::vector<int64_t> vertex_corners_;  // a corner whose tail is the vertex, -1 when none
   std::vector<Point> face_normals_, vertex_normals_;
-  std::vector<std::array<double, 4>> balls_;  // per triangle: centroid, radius
+  std::vector<std::array<double, 4>> balls_;              // per triangle: centroid, radius
   std::vector<std::array<double, 2>> vertex_curvatures_;  // (largest, smallest)
   double scale_ = 0;  // largest coordinate magnitude, for rounding margins
   Point origin_{0, 0, 0};

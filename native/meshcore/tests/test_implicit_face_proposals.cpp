@@ -25,14 +25,15 @@ std::array<double, 2> reference(const double* c, const double* point) {
   double x = 1.0 / 3.0, y = 1.0 / 3.0;
   for (int iteration = 0; iteration < 8; ++iteration) {
     const double values[3][10] = {
-        {1.0, x, y, x*x, x*y, y*y, x*x*x, x*x*y, x*y*y, y*y*y},
-        {0.0, 1.0, 0.0, 2.0*x, y, 0.0, 3.0*x*x, 2.0*x*y, y*y, 0.0},
-        {0.0, 0.0, 1.0, 0.0, x, 2.0*y, 0.0, x*x, 2.0*x*y, 3.0*y*y}};
+        {1.0, x, y, x * x, x * y, y * y, x * x * x, x * x * y, x * y * y, y * y * y},
+        {0.0, 1.0, 0.0, 2.0 * x, y, 0.0, 3.0 * x * x, 2.0 * x * y, y * y, 0.0},
+        {0.0, 0.0, 1.0, 0.0, x, 2.0 * y, 0.0, x * x, 2.0 * x * y, 3.0 * y * y}};
     double eval[3][3];
     for (int kind = 0; kind < 3; ++kind) {
       for (int axis = 0; axis < 3; ++axis) {
-        double sum = c[axis*10] * values[kind][0];
-        for (int k = 1; k < 10; ++k) sum = sum + c[axis*10+k] * values[kind][k];
+        double sum = c[axis * 10] * values[kind][0];
+        for (int k = 1; k < 10; ++k)
+          sum = sum + c[axis * 10 + k] * values[kind][k];
         eval[kind][axis] = sum;
       }
     }
@@ -47,11 +48,11 @@ std::array<double, 2> reference(const double* c, const double* point) {
     }
     r = -r;
     s = -s;
-    const double determinant = a*d - b*b;
+    const double determinant = a * d - b * b;
     const bool valid = std::isfinite(determinant) && determinant > 0.0;
     const double safe = valid ? determinant : 1.0;
-    const double dx = (r*d - s*b) / safe;
-    const double dy = (a*s - b*r) / safe;
+    const double dx = (r * d - s * b) / safe;
+    const double dy = (a * s - b * r) / safe;
     x = std::clamp(x + (valid ? dx : 0.0), 0.0, 1.0);
     y = std::clamp(y + (valid ? dy : 0.0), 0.0, 1.0);
     const double total = x + y;
@@ -75,8 +76,8 @@ void comparison(const std::array<double, 30>& coefficients, const std::array<dou
   double x = -11.0, y = -12.0;
   int32_t handled = -1;
   const auto expected = reference(coefficients.data(), point.data());
-  PHX_CHECK(phx_mc_implicit_face_proposals(coefficients.data(), 1, &face, point.data(), 1,
-                                           &x, &y, &handled) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_implicit_face_proposals(coefficients.data(), 1, &face, point.data(), 1, &x, &y,
+                                           &handled) == PHX_MC_OK);
   PHX_CHECK(handled == 1);
   PHX_CHECK(same(x, expected[0]));
   PHX_CHECK(same(y, expected[1]));
@@ -90,13 +91,14 @@ void ordinary_and_zero_coefficients() {
   const int64_t face = 0;
   double x = -1.0, y = -1.0;
   int32_t handled = -1;
-  PHX_CHECK(phx_mc_implicit_face_proposals(linear.data(), 1, &face, point.data(), 1,
-                                           &x, &y, &handled) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_implicit_face_proposals(linear.data(), 1, &face, point.data(), 1, &x, &y,
+                                           &handled) == PHX_MC_OK);
   PHX_CHECK(handled == 1 && same(x, 0.25) && same(y, 0.5));
   comparison(linear, point);
   comparison({}, point);
   std::array<double, 30> curved{};
-  for (int k = 0; k < 30; ++k) curved[k] = (k % 7 - 3) * 0.03125;
+  for (int k = 0; k < 30; ++k)
+    curved[k] = (k % 7 - 3) * 0.03125;
   curved[1] = 1.0;
   curved[12] = 1.0;
   for (int k = 0; k < 30; ++k) {
@@ -118,13 +120,13 @@ void refusal() {
   const int64_t face = 0;
   double x = 123.0, y = 456.0;
   int32_t handled = 9;
-  PHX_CHECK(phx_mc_implicit_face_proposals(coefficients.data(), 1, &face, point.data(), 1,
-                                           &x, &y, &handled) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_implicit_face_proposals(coefficients.data(), 1, &face, point.data(), 1, &x, &y,
+                                           &handled) == PHX_MC_OK);
   PHX_CHECK(handled == 0 && x == 123.0 && y == 456.0);
   coefficients[1] = std::numeric_limits<double>::infinity();
   handled = 9;
-  PHX_CHECK(phx_mc_implicit_face_proposals(coefficients.data(), 1, &face, point.data(), 1,
-                                           &x, &y, &handled) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_implicit_face_proposals(coefficients.data(), 1, &face, point.data(), 1, &x, &y,
+                                           &handled) == PHX_MC_OK);
   PHX_CHECK(handled == 0 && x == 123.0 && y == 456.0);
 
   std::array<double, 60> faces{};
@@ -134,8 +136,8 @@ void refusal() {
   const double points[6] = {0.25, 0.5, 0.0, 0.0, 0.0, 0.0};
   double first[2] = {123.0, 123.0}, second[2] = {456.0, 456.0};
   handled = 9;
-  PHX_CHECK(phx_mc_implicit_face_proposals(faces.data(), 2, indices, points, 2,
-                                           first, second, &handled) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_implicit_face_proposals(faces.data(), 2, indices, points, 2, first, second,
+                                           &handled) == PHX_MC_OK);
   PHX_CHECK(handled == 0 && first[0] == 0.25 && second[0] == 0.5);
   PHX_CHECK(first[1] == 123.0 && second[1] == 456.0);
 }
@@ -146,49 +148,69 @@ void validation() {
   int64_t index = 0;
   double first = 123.0, second = 456.0;
   int32_t handled = 9;
-  auto call = [&](const double* c, int64_t n, const int64_t* rows, const double* p,
-                  int64_t count, double* a, double* b, int32_t* h) {
+  auto call = [&](const double* c, int64_t n, const int64_t* rows, const double* p, int64_t count,
+                  double* a, double* b, int32_t* h) {
     return phx_mc_implicit_face_proposals(c, n, rows, p, count, a, b, h);
   };
-  PHX_CHECK(call(nullptr, 1, &index, point.data(), 1, &first, &second, &handled) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(call(coefficients.data(), -1, &index, point.data(), 1, &first, &second, &handled) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), -1, &first, &second, &handled) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(call(coefficients.data(), std::numeric_limits<int64_t>::max(), &index, point.data(), 1, &first, &second, &handled) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), std::numeric_limits<int64_t>::max(), &first, &second, &handled) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(call(coefficients.data(), 1, nullptr, point.data(), 1, &first, &second, &handled) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(call(coefficients.data(), 1, &index, nullptr, 1, &first, &second, &handled) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), 1, nullptr, &second, &handled) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), 1, &first, nullptr, &handled) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), 1, &first, &second, nullptr) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(call(nullptr, 1, &index, point.data(), 1, &first, &second, &handled) ==
+            PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(call(coefficients.data(), -1, &index, point.data(), 1, &first, &second, &handled) ==
+            PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), -1, &first, &second, &handled) ==
+            PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(call(coefficients.data(), std::numeric_limits<int64_t>::max(), &index, point.data(), 1,
+                 &first, &second, &handled) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), std::numeric_limits<int64_t>::max(),
+                 &first, &second, &handled) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(call(coefficients.data(), 1, nullptr, point.data(), 1, &first, &second, &handled) ==
+            PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(call(coefficients.data(), 1, &index, nullptr, 1, &first, &second, &handled) ==
+            PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), 1, nullptr, &second, &handled) ==
+            PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), 1, &first, nullptr, &handled) ==
+            PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), 1, &first, &second, nullptr) ==
+            PHX_MC_INVALID_ARGUMENT);
   index = -1;
-  PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), 1, &first, &second, &handled) == PHX_MC_INVALID_INPUT);
+  PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), 1, &first, &second, &handled) ==
+            PHX_MC_INVALID_INPUT);
   index = 1;
-  PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), 1, &first, &second, &handled) == PHX_MC_INVALID_INPUT);
+  PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), 1, &first, &second, &handled) ==
+            PHX_MC_INVALID_INPUT);
   index = 0;
   // Every output is checked against every input, including partial overlaps.
-  for (double* output : {coefficients.data() + 1, point.data() + 1,
-                         reinterpret_cast<double*>(&index)}) {
-    PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), 1, output, &second, &handled) == PHX_MC_INVALID_ARGUMENT);
-    PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), 1, &first, output, &handled) == PHX_MC_INVALID_ARGUMENT);
+  for (double* output :
+       {coefficients.data() + 1, point.data() + 1, reinterpret_cast<double*>(&index)}) {
+    PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), 1, output, &second, &handled) ==
+              PHX_MC_INVALID_ARGUMENT);
+    PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), 1, &first, output, &handled) ==
+              PHX_MC_INVALID_ARGUMENT);
   }
-  for (int32_t* output : {reinterpret_cast<int32_t*>(coefficients.data() + 1),
-                          reinterpret_cast<int32_t*>(point.data() + 1),
-                          reinterpret_cast<int32_t*>(&index),
-                          reinterpret_cast<int32_t*>(&first),
-                          reinterpret_cast<int32_t*>(&second)}) {
-    PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), 1, &first, &second, output) == PHX_MC_INVALID_ARGUMENT);
+  for (int32_t* output :
+       {reinterpret_cast<int32_t*>(coefficients.data() + 1),
+        reinterpret_cast<int32_t*>(point.data() + 1), reinterpret_cast<int32_t*>(&index),
+        reinterpret_cast<int32_t*>(&first), reinterpret_cast<int32_t*>(&second)}) {
+    PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), 1, &first, &second, output) ==
+              PHX_MC_INVALID_ARGUMENT);
   }
   const int64_t rows[2] = {0, 1};
   const double points[6] = {};
   double first_rows[2] = {123.0, 123.0}, second_rows[2] = {456.0, 456.0};
-  PHX_CHECK(call(coefficients.data(), 1, rows, points, 2, first_rows, second_rows, &handled) == PHX_MC_INVALID_INPUT);
-  PHX_CHECK(first_rows[0] == 123.0 && first_rows[1] == 123.0 &&
-            second_rows[0] == 456.0 && second_rows[1] == 456.0);
-  PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), 1, &first, &first, &handled) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), 1, coefficients.data(), &second, &handled) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), 1, &first, point.data(), &handled) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), 1, &first, &second, reinterpret_cast<int32_t*>(&index)) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), 1, &first, &second, reinterpret_cast<int32_t*>(&first)) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(call(coefficients.data(), 1, rows, points, 2, first_rows, second_rows, &handled) ==
+            PHX_MC_INVALID_INPUT);
+  PHX_CHECK(first_rows[0] == 123.0 && first_rows[1] == 123.0 && second_rows[0] == 456.0 &&
+            second_rows[1] == 456.0);
+  PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), 1, &first, &first, &handled) ==
+            PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), 1, coefficients.data(), &second,
+                 &handled) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), 1, &first, point.data(), &handled) ==
+            PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), 1, &first, &second,
+                 reinterpret_cast<int32_t*>(&index)) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(call(coefficients.data(), 1, &index, point.data(), 1, &first, &second,
+                 reinterpret_cast<int32_t*>(&first)) == PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(first == 123.0 && second == 456.0 && handled == 9);
   PHX_CHECK(call(nullptr, 0, nullptr, nullptr, 0, nullptr, nullptr, &handled) == PHX_MC_OK);
   PHX_CHECK(handled == 1);
@@ -203,8 +225,8 @@ void rounding_modes() {
     if (std::fesetround(mode) != 0) continue;
     double first = 123.0, second = 456.0;
     int32_t handled = 9;
-    PHX_CHECK(phx_mc_implicit_face_proposals(c.data(), 1, &index, point, 1,
-                                             &first, &second, &handled) == PHX_MC_OK);
+    PHX_CHECK(phx_mc_implicit_face_proposals(c.data(), 1, &index, point, 1, &first, &second,
+                                             &handled) == PHX_MC_OK);
     PHX_CHECK(handled == 0 && first == 123.0 && second == 456.0);
     PHX_CHECK(std::fegetround() == mode);
   }
@@ -220,13 +242,13 @@ void gradual_underflow_mode() {
 #if defined(__SSE__)
   const unsigned int original = _mm_getcsr();
   _mm_setcsr(original | (1u << 15));
-  PHX_CHECK(phx_mc_implicit_face_proposals(c.data(), 1, &index, point, 1,
-                                           &first, &second, &handled) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_implicit_face_proposals(c.data(), 1, &index, point, 1, &first, &second,
+                                           &handled) == PHX_MC_OK);
   PHX_CHECK(handled == 0 && first == 123.0 && second == 456.0);
   _mm_setcsr(original | (1u << 6));
   handled = 9;
-  PHX_CHECK(phx_mc_implicit_face_proposals(c.data(), 1, &index, point, 1,
-                                           &first, &second, &handled) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_implicit_face_proposals(c.data(), 1, &index, point, 1, &first, &second,
+                                           &handled) == PHX_MC_OK);
   PHX_CHECK(handled == 0 && first == 123.0 && second == 456.0);
   _mm_setcsr(original);
 #elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
@@ -234,8 +256,8 @@ void gradual_underflow_mode() {
   __asm__ volatile("mrs %0, fpcr" : "=r"(original));
   const std::uint64_t flush = original | (std::uint64_t{1} << 24);
   __asm__ volatile("msr fpcr, %0" : : "r"(flush));
-  PHX_CHECK(phx_mc_implicit_face_proposals(c.data(), 1, &index, point, 1,
-                                           &first, &second, &handled) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_implicit_face_proposals(c.data(), 1, &index, point, 1, &first, &second,
+                                           &handled) == PHX_MC_OK);
   PHX_CHECK(handled == 0 && first == 123.0 && second == 456.0);
   __asm__ volatile("msr fpcr, %0" : : "r"(original));
 #else

@@ -46,8 +46,8 @@
 #include "predicates.hpp"
 
 namespace {
-bool overlaps(const double* first, std::size_t first_bytes,
-              const double* second, std::size_t second_bytes) noexcept {
+bool overlaps(const double* first, std::size_t first_bytes, const double* second,
+              std::size_t second_bytes) noexcept {
   const auto a = reinterpret_cast<std::uintptr_t>(first);
   const auto b = reinterpret_cast<std::uintptr_t>(second);
   return a <= b ? b - a < first_bytes : a - b < second_bytes;
@@ -58,7 +58,6 @@ namespace phx::mc {
 namespace {
 
 constexpr double kUnitRoundoff = 0x1p-53;
-
 
 int8_t edge_feature(int k) { return static_cast<int8_t>(3 + k); }
 
@@ -113,8 +112,8 @@ Approx parameter(const Expansion& numerator, const Expansion& denominator) {
     return {0.5, 0.5};
   }
   // |N / D - n / d| <= (|N - n| + |n / d| |D - d|) / |D|, plus the division.
-  double bound = ((n.bound + std::fabs(t) * d.bound) / lower + kUnitRoundoff * std::fabs(t)) *
-                 (1.0 + 0x1p-50);
+  double bound =
+      ((n.bound + std::fabs(t) * d.bound) / lower + kUnitRoundoff * std::fabs(t)) * (1.0 + 0x1p-50);
   t = clip::clamp(t, 0.0, 1.0);
   return {t, std::min(bound, 1.0)};
 }
@@ -139,8 +138,7 @@ bool shared(const ContactPoint& point, const int64_t* first_ids, const int64_t* 
   if (!is_vertex_feature(point.first_feature) || !is_vertex_feature(point.second_feature)) {
     return false;
   }
-  return first_ids == nullptr ||
-         first_ids[point.first_feature] == second_ids[point.second_feature];
+  return first_ids == nullptr || first_ids[point.first_feature] == second_ids[point.second_feature];
 }
 
 // Distinct ids within each input; equal ids across inputs name one position.
@@ -390,8 +388,8 @@ class CoplanarClipper {
   int side(const ClipVertex& vertex, int q) const {
     switch (vertex.kind) {
       case ClipVertex::kSubject:
-        return clip_orientation_ * orient2d(clip_[(q + 1) % 3], clip_[(q + 2) % 3],
-                                            subject_[vertex.index]);
+        return clip_orientation_ *
+               orient2d(clip_[(q + 1) % 3], clip_[(q + 2) % 3], subject_[vertex.index]);
       case ClipVertex::kClip:
         return vertex.index == q ? 1 : 0;
       case ClipVertex::kCrossing:
@@ -551,8 +549,7 @@ void coplanar_points(const CoplanarClipper& clipper, const double* const subject
           contact.points[k] = constructed_point(
               subject[clipper.subject_line_start(vertex.line)],
               subject[clipper.subject_line_end(vertex.line)],
-              clipper.crossing_parameter(vertex.line, vertex.index), subject_feature,
-              clip_feature);
+              clipper.crossing_parameter(vertex.line, vertex.index), subject_feature, clip_feature);
         }
         break;
       }
@@ -656,8 +653,8 @@ void coplanar_triangles(const double* const first[3], const double* const second
       contact.kind = PHX_MC_DISJOINT;
       return;
     case 1:
-      contact.kind = shared(contact.points[0], first_ids, second_ids) ? PHX_MC_SHARED_VERTEX
-                                                                       : PHX_MC_TOUCHING;
+      contact.kind =
+          shared(contact.points[0], first_ids, second_ids) ? PHX_MC_SHARED_VERTEX : PHX_MC_TOUCHING;
       return;
     case 2:
       contact.kind = shared(contact.points[0], first_ids, second_ids) &&
@@ -677,8 +674,7 @@ void coplanar_triangles(const double* const first[3], const double* const second
 }
 
 void coplanar_segment(const double* const segment[2], const double* const triangle[3],
-                      const int64_t* segment_ids, const int64_t* triangle_ids,
-                      Contact& contact) {
+                      const int64_t* segment_ids, const int64_t* triangle_ids, Contact& contact) {
   CoplanarClipper clipper(segment, 2, triangle, projection_axis(triangle));
   clipper.run();
   int on_line[kMaxContactPoints];
@@ -689,7 +685,7 @@ void coplanar_segment(const double* const segment[2], const double* const triang
       return;
     case 1:
       contact.kind = shared(contact.points[0], segment_ids, triangle_ids) ? PHX_MC_SHARED_VERTEX
-                                                                           : PHX_MC_TOUCHING;
+                                                                          : PHX_MC_TOUCHING;
       return;
     default:
       break;
@@ -712,10 +708,10 @@ void reset(Contact& contact) {
 }  // namespace
 
 int32_t intersect_triangles(const double* const first[3], const double* const second[3],
-                            const int64_t* first_ids, const int64_t* second_ids,
-                            Contact& contact) {
+                            const int64_t* first_ids, const int64_t* second_ids, Contact& contact) {
   reset(contact);
-  if (geometry::collinear(first[0], first[1], first[2]) || geometry::collinear(second[0], second[1], second[2])) {
+  if (geometry::collinear(first[0], first[1], first[2]) ||
+      geometry::collinear(second[0], second[1], second[2])) {
     return PHX_MC_DEGENERATE_INPUT;
   }
   const int32_t status = check_ids(first, 3, first_ids, second, 3, second_ids);
@@ -755,11 +751,12 @@ int32_t intersect_triangles(const double* const first[3], const double* const se
   return PHX_MC_OK;
 }
 
-int32_t intersect_segment_triangle(const double* const segment[2],
-                                   const double* const triangle[3], const int64_t* segment_ids,
-                                   const int64_t* triangle_ids, Contact& contact) {
+int32_t intersect_segment_triangle(const double* const segment[2], const double* const triangle[3],
+                                   const int64_t* segment_ids, const int64_t* triangle_ids,
+                                   Contact& contact) {
   reset(contact);
-  if (geometry::same_point(segment[0], segment[1]) || geometry::collinear(triangle[0], triangle[1], triangle[2])) {
+  if (geometry::same_point(segment[0], segment[1]) ||
+      geometry::collinear(triangle[0], triangle[1], triangle[2])) {
     return PHX_MC_DEGENERATE_INPUT;
   }
   const int32_t status = check_ids(segment, 2, segment_ids, triangle, 3, triangle_ids);
@@ -881,15 +878,12 @@ int32_t contact_batch(int64_t count, int32_t minimum_capacity, const double* fir
                       const int64_t* second_ids, int8_t* classes, const ContactOutput& output,
                       int32_t* item_status, const Classify& classify) {
   const int64_t first_width = 3 * first_points;
-  if (count < 0 || output.capacity < 0 ||
-      !addressable(count, first_width, sizeof(double)) ||
-      !addressable(count, 9, sizeof(double)) ||
-      !addressable(count, 1, sizeof(int8_t)) ||
+  if (count < 0 || output.capacity < 0 || !addressable(count, first_width, sizeof(double)) ||
+      !addressable(count, 9, sizeof(double)) || !addressable(count, 1, sizeof(int8_t)) ||
       !addressable(count, 1, sizeof(int32_t)) || classes == nullptr || item_status == nullptr ||
       !output.consistent() || (first_ids == nullptr) != (second_ids == nullptr) ||
-      (first_ids != nullptr &&
-       (!addressable(count, first_points, sizeof(int64_t)) ||
-        !addressable(count, 3, sizeof(int64_t))))) {
+      (first_ids != nullptr && (!addressable(count, first_points, sizeof(int64_t)) ||
+                                !addressable(count, 3, sizeof(int64_t))))) {
     return PHX_MC_INVALID_ARGUMENT;
   }
   if (output.present()) {
@@ -948,36 +942,32 @@ int32_t specified_distance(const double* p, const double* t, double& out) {
 
 extern "C" {
 
-int32_t phx_mc_triangle_intersections(int64_t count, int32_t point_capacity,
-                                      const double* first, const double* second,
-                                      const int64_t* first_ids, const int64_t* second_ids,
-                                      int8_t* classes, int32_t* point_counts, double* points,
-                                      double* point_bounds, int8_t* point_features,
-                                      int32_t* item_status) {
+int32_t phx_mc_triangle_intersections(int64_t count, int32_t point_capacity, const double* first,
+                                      const double* second, const int64_t* first_ids,
+                                      const int64_t* second_ids, int8_t* classes,
+                                      int32_t* point_counts, double* points, double* point_bounds,
+                                      int8_t* point_features, int32_t* item_status) {
   return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
     const phx::mc::ContactOutput output{point_counts, points, point_bounds, point_features,
                                         point_capacity};
-    return phx::mc::contact_batch(
-        count, phx::mc::kMaxContactPoints, first, 3, second, first_ids, second_ids, classes,
-        output, item_status,
-        [](const double* a, const double* b, const int64_t* a_ids, const int64_t* b_ids,
-           phx::mc::Contact& contact) {
-          const double* const ta[3] = {a, a + 3, a + 6};
-          const double* const tb[3] = {b, b + 3, b + 6};
-          return phx::mc::intersect_triangles(ta, tb, a_ids, b_ids, contact);
-        });
+    return phx::mc::contact_batch(count, phx::mc::kMaxContactPoints, first, 3, second, first_ids,
+                                  second_ids, classes, output, item_status,
+                                  [](const double* a, const double* b, const int64_t* a_ids,
+                                     const int64_t* b_ids, phx::mc::Contact& contact) {
+                                    const double* const ta[3] = {a, a + 3, a + 6};
+                                    const double* const tb[3] = {b, b + 3, b + 6};
+                                    return phx::mc::intersect_triangles(ta, tb, a_ids, b_ids,
+                                                                        contact);
+                                  });
   });
 }
 
-int32_t phx_mc_segment_triangle_intersections(int64_t count, int32_t point_capacity,
-                                              const double* segments, const double* triangles,
-                                              const int64_t* segment_ids,
-                                              const int64_t* triangle_ids, int8_t* classes,
-                                              int32_t* point_counts, double* points,
-                                              double* point_bounds, int8_t* point_features,
-                                              int32_t* item_status) {
+int32_t phx_mc_segment_triangle_intersections(
+    int64_t count, int32_t point_capacity, const double* segments, const double* triangles,
+    const int64_t* segment_ids, const int64_t* triangle_ids, int8_t* classes, int32_t* point_counts,
+    double* points, double* point_bounds, int8_t* point_features, int32_t* item_status) {
   return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
@@ -995,15 +985,16 @@ int32_t phx_mc_segment_triangle_intersections(int64_t count, int32_t point_capac
 }
 
 int32_t phx_mc_point_triangle_locations(int64_t count, const double* points,
-                                        const double* triangles, int8_t* sides,
-                                        int8_t* features, int32_t* item_status) {
+                                        const double* triangles, int8_t* sides, int8_t* features,
+                                        int32_t* item_status) {
   return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
     if (count < 0 || !phx::mc::addressable(count, 9, sizeof(double)) ||
         !phx::mc::addressable(count, 1, sizeof(int8_t)) ||
-        !phx::mc::addressable(count, 1, sizeof(int32_t)) || sides == nullptr || features == nullptr ||
-        item_status == nullptr || (count > 0 && (points == nullptr || triangles == nullptr))) {
+        !phx::mc::addressable(count, 1, sizeof(int32_t)) || sides == nullptr ||
+        features == nullptr || item_status == nullptr ||
+        (count > 0 && (points == nullptr || triangles == nullptr))) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     for (int64_t item = 0; item < count; ++item) {
@@ -1061,7 +1052,8 @@ int32_t phx_mc_point_triangle_distances(int64_t count, const double* points,
       const double* p = points + 3 * item;
       const double* t = triangles + 9 * item;
       if (phx::mc::clip::check_finite(p, 3) != PHX_MC_OK ||
-          phx::mc::clip::check_finite(t, 9) != PHX_MC_OK) return PHX_MC_NONFINITE_INPUT;
+          phx::mc::clip::check_finite(t, 9) != PHX_MC_OK)
+        return PHX_MC_NONFINITE_INPUT;
       const int32_t status = phx::mc::specified_distance(p, t, distances[item]);
       if (status != PHX_MC_OK) return status;
     }
@@ -1075,8 +1067,8 @@ int32_t phx_mc_point_triangle_distances(int64_t count, const double* points,
 // rounding is monotone, so the node's computed L bounds every computed L,
 // hence every S, below it).
 int32_t phx_mc_point_triangle_nearest_distances(int64_t count, const double* points,
-                                                int64_t triangle_count,
-                                                const double* triangles, double* distances) {
+                                                int64_t triangle_count, const double* triangles,
+                                                double* distances) {
   return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;

@@ -129,10 +129,10 @@ double seconds_since(Clock::time_point start) {
   return std::chrono::duration<double>(Clock::now() - start).count();
 }
 
-constexpr double kSpacing = 0.75;  // surface sample spacing r / h
-constexpr double kDepth = 0.3;     // seed depth d / r
-constexpr double kReach = 1.2;     // lattice clearance and reflection reach / r
-constexpr double kShift = 0.15;    // curvature shift of the mirror plane
+constexpr double kSpacing = 0.75;        // surface sample spacing r / h
+constexpr double kDepth = 0.3;           // seed depth d / r
+constexpr double kReach = 1.2;           // lattice clearance and reflection reach / r
+constexpr double kShift = 0.15;          // curvature shift of the mirror plane
 constexpr double kResolution = 0x1p-14;  // nearly cospherical circumcenters / h
 constexpr double kNudge = 0x1p-10;       // seed move off a circumsphere / h
 constexpr double kPi = 3.14159265358979323846;
@@ -218,8 +218,8 @@ struct Failure : std::exception {
 // ------------------------------------------------------------------ surface
 struct Surface {
   const Input* in = nullptr;
-  std::vector<int32_t> edges;           // two vertices per undirected edge
-  std::vector<int64_t> edge_offsets;    // incident triangles per edge (CSR)
+  std::vector<int32_t> edges;         // two vertices per undirected edge
+  std::vector<int64_t> edge_offsets;  // incident triangles per edge (CSR)
   std::vector<int32_t> edge_items;
   std::vector<uint8_t> edge_feature;
   // Classes of edge-adjacent, exactly coplanar triangles of one facet and
@@ -244,7 +244,8 @@ struct Surface {
 };
 
 int32_t find_root(std::vector<int32_t>& parent, int32_t a) {
-  while (parent[a] != a) a = parent[a] = parent[parent[a]];
+  while (parent[a] != a)
+    a = parent[a] = parent[parent[a]];
   return a;
 }
 void unite(std::vector<int32_t>& parent, int32_t a, int32_t b) {
@@ -256,7 +257,8 @@ void unite(std::vector<int32_t>& parent, int32_t a, int32_t b) {
 void build_surface(const Input& in, Surface& s) {
   s.in = &in;
   const int64_t m = in.triangle_count;
-  for (int k = 0; k < 3; ++k) s.lower[k] = s.upper[k] = in.vertices[k];
+  for (int k = 0; k < 3; ++k)
+    s.lower[k] = s.upper[k] = in.vertices[k];
   for (int64_t v = 0; v < in.vertex_count; ++v) {
     for (int k = 0; k < 3; ++k) {
       s.lower[k] = std::min(s.lower[k], in.vertices[3 * v + k]);
@@ -273,17 +275,21 @@ void build_surface(const Input& in, Surface& s) {
     geometry::cross(ab, ac, n);
     const double length = geometry::length(n);
     if (!(length > 0.0)) throw Failure(PHX_MC_DEGENERATE_INPUT);
-    for (int k = 0; k < 3; ++k) s.normals[3 * t + k] = n[k] / length;
+    for (int k = 0; k < 3; ++k)
+      s.normals[3 * t + k] = n[k] / length;
     s.areas[t] = 0.5 * length;
   }
   s.star_offsets.assign(in.vertex_count + 1, 0);
-  for (int64_t k = 0; k < 3 * m; ++k) ++s.star_offsets[in.triangles[k] + 1];
-  for (int64_t v = 0; v < in.vertex_count; ++v) s.star_offsets[v + 1] += s.star_offsets[v];
+  for (int64_t k = 0; k < 3 * m; ++k)
+    ++s.star_offsets[in.triangles[k] + 1];
+  for (int64_t v = 0; v < in.vertex_count; ++v)
+    s.star_offsets[v + 1] += s.star_offsets[v];
   s.star.resize(3 * m);
   {
     std::vector<int64_t> cursor(s.star_offsets.begin(), s.star_offsets.end() - 1);
     for (int64_t t = 0; t < m; ++t)
-      for (int k = 0; k < 3; ++k) s.star[cursor[in.triangles[3 * t + k]]++] = static_cast<int32_t>(t);
+      for (int k = 0; k < 3; ++k)
+        s.star[cursor[in.triangles[3 * t + k]]++] = static_cast<int32_t>(t);
   }
   // Undirected edges by sorting (a, b, triangle, corner).
   std::vector<std::array<int32_t, 4>> rows;
@@ -304,10 +310,12 @@ void build_surface(const Input& in, Surface& s) {
   const double cosine = std::cos(in.feature_angle);
   for (std::size_t r = 0; r < rows.size();) {
     std::size_t e = r;
-    while (e < rows.size() && rows[e][0] == rows[r][0] && rows[e][1] == rows[r][1]) ++e;
+    while (e < rows.size() && rows[e][0] == rows[r][0] && rows[e][1] == rows[r][1])
+      ++e;
     s.edges.push_back(rows[r][0]);
     s.edges.push_back(rows[r][1]);
-    for (std::size_t x = r; x < e; ++x) s.edge_items.push_back(rows[x][2]);
+    for (std::size_t x = r; x < e; ++x)
+      s.edge_items.push_back(rows[x][2]);
     s.edge_offsets.push_back(static_cast<int64_t>(s.edge_items.size()));
     uint8_t feature = e - r == 2 ? 0 : 1;
     if (e - r == 2) {
@@ -339,7 +347,8 @@ void closest_point(const double* p, const double* a, const double* b, const doub
   const double ap[3] = {p[0] - a[0], p[1] - a[1], p[2] - a[2]};
   const auto set = [&](const double* x) { std::copy_n(x, 3, q); };
   const auto along = [&](const double* x, const double* d, double t) {
-    for (int k = 0; k < 3; ++k) q[k] = x[k] + t * d[k];
+    for (int k = 0; k < 3; ++k)
+      q[k] = x[k] + t * d[k];
   };
   const double d1 = geometry::dot(ab, ap), d2 = geometry::dot(ac, ap);
   if (d1 <= 0.0 && d2 <= 0.0) return set(a);
@@ -360,7 +369,8 @@ void closest_point(const double* p, const double* a, const double* b, const doub
   }
   const double denominator = va + vb + vc;
   const double v = vb / denominator, w = vc / denominator;
-  for (int k = 0; k < 3; ++k) q[k] = a[k] + ab[k] * v + ac[k] * w;
+  for (int k = 0; k < 3; ++k)
+    q[k] = a[k] + ab[k] * v + ac[k] * w;
 }
 
 // Uniform grid of triangles by bounding box.
@@ -385,7 +395,8 @@ struct TriangleGrid {
   void build(const Surface& surface, double requested) {
     s = &surface;
     double extent = 0.0;
-    for (int k = 0; k < 3; ++k) extent = std::max(extent, s->upper[k] - s->lower[k]);
+    for (int k = 0; k < 3; ++k)
+      extent = std::max(extent, s->upper[k] - s->lower[k]);
     cell = std::max({requested, extent / 256.0, 1e-300});
     for (int k = 0; k < 3; ++k) {
       origin[k] = s->lower[k];
@@ -426,7 +437,8 @@ struct TriangleGrid {
       }
       if (pass == 0) {
         offsets.assign(total + 1, 0);
-        for (int64_t c = 0; c < total; ++c) offsets[c + 1] = offsets[c] + counts[c + 1];
+        for (int64_t c = 0; c < total; ++c)
+          offsets[c + 1] = offsets[c] + counts[c + 1];
         items.assign(offsets[total], 0);
         std::fill(counts.begin(), counts.end(), 0);
       }
@@ -463,9 +475,8 @@ struct TriangleGrid {
   bool any_within(const double* p, double radius) const {
     bool found = false;
     visit(p, radius, [&](int32_t t) {
-      if (!found &&
-          geometry::point_triangle_distance(p, s->corner(t, 0), s->corner(t, 1), s->corner(t, 2)) <
-              radius) {
+      if (!found && geometry::point_triangle_distance(p, s->corner(t, 0), s->corner(t, 1),
+                                                      s->corner(t, 2)) < radius) {
         found = true;
       }
     });
@@ -557,7 +568,8 @@ struct ColumnGrid {
       }
       if (pass == 0) {
         offsets.assign(total + 1, 0);
-        for (int64_t c = 0; c < total; ++c) offsets[c + 1] = offsets[c] + counts[c + 1];
+        for (int64_t c = 0; c < total; ++c)
+          offsets[c + 1] = offsets[c] + counts[c + 1];
         items.assign(offsets[total], 0);
         std::fill(counts.begin(), counts.end(), 0);
       }
@@ -637,7 +649,8 @@ uint64_t morton(const double* p, const double* lower, double scale) {
     q[a] = x <= 0.0 ? 0u : (x >= 2097151.0 ? 2097151u : static_cast<uint32_t>(x));
   }
   for (int bit = 20; bit >= 0; --bit) {
-    for (int a = 0; a < 3; ++a) key = (key << 1) | ((q[a] >> bit) & 1u);
+    for (int a = 0; a < 3; ++a)
+      key = (key << 1) | ((q[a] >> bit) & 1u);
   }
   return key;
 }
@@ -691,8 +704,8 @@ struct PointGrid {
   void add(const double* p, int32_t id) {
     const uint32_t node = static_cast<uint32_t>(entries.size());
     entries.push_back({id, kEmpty});
-    auto [it, inserted] = bins.try_emplace(
-        CellKey{index(p[0], 0), index(p[1], 1), index(p[2], 2)}, Bucket{node, node});
+    auto [it, inserted] = bins.try_emplace(CellKey{index(p[0], 0), index(p[1], 1), index(p[2], 2)},
+                                           Bucket{node, node});
     if (!inserted) {
       entries[it->second.tail].next = node;
       it->second.tail = node;
@@ -798,7 +811,8 @@ class Seeder {
           for (int side = 0; side < 2; ++side) {
             const double sign = side == 0 ? -1.0 : 1.0;
             double q[3];
-            for (int k = 0; k < 3; ++k) q[k] = sample.p[k] + (shift_[t] + sign * depth_) * n[k];
+            for (int k = 0; k < 3; ++k)
+              q[k] = sample.p[k] + (shift_[t] + sign * depth_) * n[k];
             sides[side] = add(q, side == 0 ? s_.back(t) : s_.front(t));
           }
           if (sides[0] >= 0 && sides[1] >= 0)
@@ -883,11 +897,13 @@ class Seeder {
     geometry::difference(p, q, d);
     const double height = geometry::dot(d, n) - shift_[t];
     const int32_t region = seeds.regions[i];
-    if (height > 0.0 ? s_.front(t) != region || s_.back(t) != -1
-                     : height < 0.0 ? s_.back(t) != region || s_.front(t) != -1 : true) {
+    if (height > 0.0   ? s_.front(t) != region || s_.back(t) != -1
+        : height < 0.0 ? s_.back(t) != region || s_.front(t) != -1
+                       : true) {
       return false;
     }
-    for (int k = 0; k < 3; ++k) g[k] = p[k] - 2.0 * height * n[k];
+    for (int k = 0; k < 3; ++k)
+      g[k] = p[k] - 2.0 * height * n[k];
     snap(g);
     if (region_at(s_, columns_, g) != -1) return false;
     // A mirror is as far from the surface as its seed; near a reflex edge a
@@ -904,7 +920,8 @@ class Seeder {
     double d[3];
     geometry::difference(p, s_.corner(t, 0), d);
     const double height = geometry::dot(d, n) - shift_[t];
-    for (int k = 0; k < 3; ++k) g[k] = p[k] - 2.0 * height * n[k];
+    for (int k = 0; k < 3; ++k)
+      g[k] = p[k] - 2.0 * height * n[k];
     snap(g);
   }
 
@@ -928,9 +945,8 @@ class Seeder {
         f.d = std::sqrt(geometry::squared_distance(p, f.q));
         if (f.d <= reach_) feet.push_back(f);
       });
-      std::sort(feet.begin(), feet.end(), [](const Foot& a, const Foot& b) {
-        return a.d != b.d ? a.d < b.d : a.t < b.t;
-      });
+      std::sort(feet.begin(), feet.end(),
+                [](const Foot& a, const Foot& b) { return a.d != b.d ? a.d < b.d : a.t < b.t; });
       accepted.clear();
       for (std::size_t k = 0; k < feet.size(); ++k) {
         const double* n = s_.normal(feet[k].t);
@@ -941,8 +957,7 @@ class Seeder {
         // A local minimum: no nearer foot of a similar normal close by.
         bool dominated = false;
         for (std::size_t j = 0; j < k && !dominated; ++j) {
-          dominated = feet[j].d < feet[k].d &&
-                      geometry::dot(n, s_.normal(feet[j].t)) >= cluster_ &&
+          dominated = feet[j].d < feet[k].d && geometry::dot(n, s_.normal(feet[j].t)) >= cluster_ &&
                       geometry::squared_distance(feet[j].q, feet[k].q) < 0.09 * r_ * r_;
         }
         if (dominated) continue;
@@ -991,7 +1006,7 @@ class Seeder {
   TriangleGrid triangles_;
   ColumnGrid columns_;
   std::vector<Sample> samples_;
-  std::vector<double> shift_;  // per triangle
+  std::vector<double> shift_;             // per triangle
   std::vector<int64_t> feature_offsets_;  // feature edges per vertex (CSR)
   std::vector<int32_t> feature_edges_;
 
@@ -1008,7 +1023,8 @@ class Seeder {
       ++adjacency_offsets[s_.edges[2 * e] + 1];
       ++adjacency_offsets[s_.edges[2 * e + 1] + 1];
     }
-    for (int64_t v = 0; v < in.vertex_count; ++v) adjacency_offsets[v + 1] += adjacency_offsets[v];
+    for (int64_t v = 0; v < in.vertex_count; ++v)
+      adjacency_offsets[v + 1] += adjacency_offsets[v];
     std::vector<int32_t> adjacency(adjacency_offsets[in.vertex_count]);
     {
       std::vector<int64_t> cursor(adjacency_offsets.begin(), adjacency_offsets.end() - 1);
@@ -1079,7 +1095,8 @@ class Seeder {
         const double piece = std::sqrt(geometry::squared_distance(a, b));
         const double u = piece > 0.0 ? std::clamp((target - traveled) / piece, 0.0, 1.0) : 0.0;
         double p[3];
-        for (int k = 0; k < 3; ++k) p[k] = a[k] + u * (b[k] - a[k]);
+        for (int k = 0; k < 3; ++k)
+          p[k] = a[k] + u * (b[k] - a[k]);
         if (!near(p, 0.5 * r_)) push(p, kEdge, chain_edges[segment - 1]);
       }
     };
@@ -1102,8 +1119,8 @@ class Seeder {
     for (int64_t t = 0; t < m; ++t) {
       double longest = 0.0;
       for (int k = 0; k < 3; ++k)
-        longest =
-            std::max(longest, geometry::squared_distance(s_.corner(t, k), s_.corner(t, (k + 1) % 3)));
+        longest = std::max(longest,
+                           geometry::squared_distance(s_.corner(t, k), s_.corner(t, (k + 1) % 3)));
       // Interior barycentric points; a triangle of at most twice the
       // candidate spacing offers its centroid.
       const int64_t K =
@@ -1117,7 +1134,8 @@ class Seeder {
       const auto offer = [&](const double* w) {
         Candidate c{};
         for (int a = 0; a < 3; ++a)
-          c.p[a] = w[0] * s_.corner(t, 0)[a] + w[1] * s_.corner(t, 1)[a] + w[2] * s_.corner(t, 2)[a];
+          c.p[a] =
+              w[0] * s_.corner(t, 0)[a] + w[1] * s_.corner(t, 1)[a] + w[2] * s_.corner(t, 2)[a];
         c.key = morton(c.p, s_.lower, scale);
         c.index = static_cast<int64_t>(candidates.size());
         c.triangle = static_cast<int32_t>(t);
@@ -1200,7 +1218,8 @@ class Seeder {
     double tangent[3];
     geometry::difference(b, a, tangent);
     const double length = geometry::length(tangent);
-    for (double& x : tangent) x /= length;
+    for (double& x : tangent)
+      x /= length;
     // An orthonormal frame (b1, b2) of the normal plane, b1 x b2 = tangent.
     double b1[3] = {0, 0, 0}, b2[3];
     int axis = 0;
@@ -1208,9 +1227,11 @@ class Seeder {
       if (std::fabs(tangent[k]) < std::fabs(tangent[axis])) axis = k;
     b1[axis] = 1.0;
     const double along = geometry::dot(b1, tangent);
-    for (int k = 0; k < 3; ++k) b1[k] -= along * tangent[k];
+    for (int k = 0; k < 3; ++k)
+      b1[k] -= along * tangent[k];
     const double b1_length = geometry::length(b1);
-    for (double& x : b1) x /= b1_length;
+    for (double& x : b1)
+      x /= b1_length;
     geometry::cross(tangent, b1, b2);
     struct Wing {
       double angle;
@@ -1229,13 +1250,13 @@ class Seeder {
       const double x = geometry::dot(d, b1), y = geometry::dot(d, b2);
       // Rotating the wing direction by +90 degrees about the tangent.
       double rotated[3];
-      for (int c = 0; c < 3; ++c) rotated[c] = -y * b1[c] + x * b2[c];
+      for (int c = 0; c < 3; ++c)
+        rotated[c] = -y * b1[c] + x * b2[c];
       const bool front = geometry::dot(s_.normal(t), rotated) > 0.0;
       wings.push_back({std::atan2(y, x), front ? s_.front(t) : s_.back(t)});
     }
-    std::sort(wings.begin(), wings.end(), [](const Wing& x, const Wing& y) {
-      return x.angle < y.angle;
-    });
+    std::sort(wings.begin(), wings.end(),
+              [](const Wing& x, const Wing& y) { return x.angle < y.angle; });
     const std::size_t count = wings.size();
     double smallest = 2.0 * kPi;
     for (std::size_t k = 0; k < count; ++k) {
@@ -1250,11 +1271,11 @@ class Seeder {
       const double start = wings[k].angle;
       const double end = k + 1 < count ? wings[k + 1].angle : wings[0].angle + 2.0 * kPi;
       const double inner = end - start - 2.0 * offset;
-      const int64_t gaps =
-          inner > 1e-9 ? static_cast<int64_t>(std::ceil(inner / (0.5 * kPi))) : 0;
+      const int64_t gaps = inner > 1e-9 ? static_cast<int64_t>(std::ceil(inner / (0.5 * kPi))) : 0;
       for (int64_t g = 0; g <= gaps; ++g) {
         const double angle =
-            start + offset + (gaps ? inner * static_cast<double>(g) / static_cast<double>(gaps) : 0.0);
+            start + offset +
+            (gaps ? inner * static_cast<double>(g) / static_cast<double>(gaps) : 0.0);
         double q[3];
         for (int c = 0; c < 3; ++c)
           q[c] = sample.p[c] + radius * (std::cos(angle) * b1[c] + std::sin(angle) * b2[c]);
@@ -1275,7 +1296,8 @@ class Seeder {
       geometry::difference(s_.point(w), s_.point(v), u);
       const double length = geometry::length(u);
       Sample near{};
-      for (int c = 0; c < 3; ++c) near.p[c] = sample.p[c] + std::min(depth_, 0.5 * length) * u[c] / length;
+      for (int c = 0; c < 3; ++c)
+        near.p[c] = sample.p[c] + std::min(depth_, 0.5 * length) * u[c] / length;
       near.kind = kEdge;
       near.element = e;
       edge_seeds(near, add);
@@ -1372,8 +1394,8 @@ class Builder {
   const Surface& s_;
   const Seeder& seeder_;
   std::vector<double> seeds_;
-  std::vector<int32_t> regions_;  // -1 ghost, -2 box
-  std::vector<int32_t> mirror_offsets_;  // seeds before the box
+  std::vector<int32_t> regions_;                           // -1 ghost, -2 box
+  std::vector<int32_t> mirror_offsets_;                    // seeds before the box
   std::vector<std::pair<int32_t, int32_t>> mirror_items_;  // (mirror seed, triangle)
   double h_;
   bool boundary_exact_ = true;
@@ -1386,7 +1408,7 @@ class Builder {
   std::vector<int32_t> star_;
   std::vector<int32_t> tet_root_;
   std::vector<int32_t> tet_vertex_;
-  std::vector<int32_t> vertex_tets_;  // representative tet per vertex
+  std::vector<int32_t> vertex_tets_;      // representative tet per vertex
   std::vector<double> scanned_distance_;  // -1 for vertices not visited by the leak check
   std::vector<int32_t> cell_of_seed_;
   std::vector<int32_t> face_owner_seed_;
@@ -1415,7 +1437,8 @@ class Builder {
         upper[k] = std::max(upper[k], seed(i)[k]);
       }
     double extent = 0.0;
-    for (int k = 0; k < 3; ++k) extent = std::max(extent, upper[k] - lower[k]);
+    for (int k = 0; k < 3; ++k)
+      extent = std::max(extent, upper[k] - lower[k]);
     const double margin = std::max(4.0 * extent, 8.0 * h_);
     for (int corner = 0; corner < 8; ++corner) {
       double p[3];
@@ -1461,12 +1484,15 @@ class Builder {
     }
     star_offsets_.assign(n + 1, 0);
     for (int64_t t = 0; t < count; ++t)
-      for (int a = 0; a < 4; ++a) ++star_offsets_[tets_[4 * t + a] + 1];
-    for (int64_t v = 0; v < n; ++v) star_offsets_[v + 1] += star_offsets_[v];
+      for (int a = 0; a < 4; ++a)
+        ++star_offsets_[tets_[4 * t + a] + 1];
+    for (int64_t v = 0; v < n; ++v)
+      star_offsets_[v + 1] += star_offsets_[v];
     star_.resize(star_offsets_[n]);
     std::vector<int64_t> cursor(star_offsets_.begin(), star_offsets_.end() - 1);
     for (int64_t t = 0; t < count; ++t)
-      for (int a = 0; a < 4; ++a) star_[cursor[tets_[4 * t + a]]++] = static_cast<int32_t>(t);
+      for (int a = 0; a < 4; ++a)
+        star_[cursor[tets_[4 * t + a]]++] = static_cast<int32_t>(t);
   }
 
   bool relevant(int32_t t) const {
@@ -1487,7 +1513,8 @@ class Builder {
     geometry::cross(a, b, ab);
     const double det = 2.0 * geometry::dot(a, bc);
     const double la = geometry::dot(a, a), lb = geometry::dot(b, b), lc = geometry::dot(c, c);
-    for (int k = 0; k < 3; ++k) out[k] = p0[k] + (la * bc[k] + lb * ca[k] + lc * ab[k]) / det;
+    for (int k = 0; k < 3; ++k)
+      out[k] = p0[k] + (la * bc[k] + lb * ca[k] + lc * ab[k]) / det;
   }
 
   // Exact circumcenter p0 + (|a|^2 b x c + |b|^2 c x a + |c|^2 a x b) / (2 a . b x c).
@@ -1496,7 +1523,8 @@ class Builder {
     const double* p0 = seed(tet[0]);
     std::array<std::array<Expansion, 3>, 3> e;
     for (int r = 0; r < 3; ++r)
-      for (int k = 0; k < 3; ++k) e[r][k] = Expansion::difference(seed(tet[r + 1])[k], p0[k]);
+      for (int k = 0; k < 3; ++k)
+        e[r][k] = Expansion::difference(seed(tet[r + 1])[k], p0[k]);
     const auto cross = [](const std::array<Expansion, 3>& x, const std::array<Expansion, 3>& y) {
       return std::array<Expansion, 3>{x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2],
                                       x[0] * y[1] - x[1] * y[0]};
@@ -1514,14 +1542,16 @@ class Builder {
     const Expansion lb = compressed(dot(e[1], e[1]));
     const Expansion lc = compressed(dot(e[2], e[2]));
     d = compressed(dot(e[0], bc).scaled(2.0));
-    for (int k = 0; k < 3; ++k) n[k] = compressed(d.scaled(p0[k]) + la * bc[k] + lb * ca[k] + lc * ab[k]);
+    for (int k = 0; k < 3; ++k)
+      n[k] = compressed(d.scaled(p0[k]) + la * bc[k] + lb * ca[k] + lc * ab[k]);
   }
 
   void rounded_circumcenter(int32_t t, double* out) const {
     std::array<Expansion, 3> n;
     Expansion d;
     exact_circumcenter(t, n, d);
-    for (int k = 0; k < 3; ++k) out[k] = rounded_quotient(n[k], d);
+    for (int k = 0; k < 3; ++k)
+      out[k] = rounded_quotient(n[k], d);
   }
 
   // Whether the exact vertex v lies on the plane of input triangle t.
@@ -1589,8 +1619,8 @@ class Builder {
   // Published cells and faces (loops over tet-class vertices).
   std::vector<int32_t> loops_;
   std::vector<int64_t> loop_offsets_{0};
-  std::vector<int32_t> loop_cells_;   // owner cell, neighbor cell (-1 exterior)
-  std::vector<int32_t> loop_seeds_;   // owner seed, neighbor seed
+  std::vector<int32_t> loop_cells_;  // owner cell, neighbor cell (-1 exterior)
+  std::vector<int32_t> loop_seeds_;  // owner seed, neighbor seed
   std::vector<int32_t> cell_seed_list_;
 
   int32_t vertex_of(int32_t t) {
@@ -1610,7 +1640,8 @@ class Builder {
     std::iota(tet_root_.begin(), tet_root_.end(), 0);
     tet_vertex_.assign(count, -1);
     std::vector<uint8_t> relevant_tet(count, 0);
-    for (int64_t t = 0; t < count; ++t) relevant_tet[t] = relevant(static_cast<int32_t>(t));
+    for (int64_t t = 0; t < count; ++t)
+      relevant_tet[t] = relevant(static_cast<int32_t>(t));
     for (int64_t t = 0; t < count; ++t) {
       if (!relevant_tet[t]) continue;
       for (int k = 0; k < 4; ++k) {
@@ -1654,12 +1685,13 @@ class Builder {
           double ray[3];
           geometry::difference(seed(s), c, ray);
           const double length = geometry::length(ray);
-          for (int k3 = 0; k3 < 3; ++k3) shift[k3] = kNudge * h_ * ray[k3] / length;
+          for (int k3 = 0; k3 < 3; ++k3)
+            shift[k3] = kNudge * h_ * ray[k3] / length;
           return length > 0.0;
         };
         const bool l_first = regions_[l] == -1 && regions_[m] != -1 ? true
-                             : regions_[m] == -1                     ? false
-                                                                     : l > m;
+                             : regions_[m] == -1                    ? false
+                                                                    : l > m;
         // The apex seeds (preferred order), then the seeds of the shared face.
         int32_t candidates[5] = {l_first ? l : m, l_first ? m : l, -1, -1, -1};
         for (int j = 0, n = 2; j < 4; ++j)
@@ -1730,7 +1762,8 @@ class Builder {
           const int32_t v = vertex_of(t);
           if (loop.empty() || loop.back() != v) loop.push_back(v);
         }
-        while (loop.size() > 1 && loop.front() == loop.back()) loop.pop_back();
+        while (loop.size() > 1 && loop.front() == loop.back())
+          loop.pop_back();
         if (loop.size() < 3) continue;
         loops_.insert(loops_.end(), loop.begin(), loop.end());
         loop_offsets_.push_back(static_cast<int64_t>(loops_.size()));
@@ -1769,7 +1802,8 @@ void Builder::scan_leaks(phx_mc_voronoi_cells& out) {
       double& distance = scanned_distance_[v];
       if (distance < 0.0) {
         exact_circumcenter(vertex_tets_[v], numerator, denominator);
-        for (int k = 0; k < 3; ++k) x[k] = rounded_quotient(numerator[k], denominator);
+        for (int k = 0; k < 3; ++k)
+          x[k] = rounded_quotient(numerator[k], denominator);
         double foot[3];
         distance = 0.0;
         out.vertex_triangles[v] = grid.nearest(x, reach, foot, &distance);
@@ -1824,7 +1858,8 @@ void Builder::publish(phx_mc_voronoi_cells& out) {
     for (int64_t q = begin; q < end; ++q) {
       const int32_t v = loops_[q];
       const double* x = out.vertices.data() + 3 * static_cast<int64_t>(v);
-      for (int k = 0; k < 3; ++k) centroid[k] += x[k] / static_cast<double>(end - begin);
+      for (int k = 0; k < 3; ++k)
+        centroid[k] += x[k] / static_cast<double>(end - begin);
       if (out.vertex_triangles[v] < 0) {
         double foot[3], d = 0.0;
         out.vertex_triangles[v] = grid.nearest(x, reach, foot, &d);
@@ -1836,15 +1871,18 @@ void Builder::publish(phx_mc_voronoi_cells& out) {
   }
   boundary_exact_ = true;
   for (int32_t v = 0; v < vertex_count && boundary_exact_; ++v)
-    if (out.vertex_triangles[v] >= 0 && !on_plane(v, out.vertex_triangles[v])) boundary_exact_ = false;
+    if (out.vertex_triangles[v] >= 0 && !on_plane(v, out.vertex_triangles[v]))
+      boundary_exact_ = false;
   boundary_cells_ = 0;
-  for (const uint8_t b : boundary_cell) boundary_cells_ += b;
+  for (const uint8_t b : boundary_cell)
+    boundary_cells_ += b;
   const std::size_t cells = cell_seed_list_.size();
   out.cell_seeds = cell_seed_list_;
   out.cell_regions.resize(cells);
   out.cell_volumes.assign(cells, 0.0);
   out.cell_centroids.assign(3 * cells, 0.0);
-  for (std::size_t c = 0; c < cells; ++c) out.cell_regions[c] = regions_[cell_seed_list_[c]];
+  for (std::size_t c = 0; c < cells; ++c)
+    out.cell_regions[c] = regions_[cell_seed_list_[c]];
   // Volumes and centroids by fans from each cell's seed.
   for (int64_t f = 0; f < faces; ++f) {
     const int64_t begin = loop_offsets_[f], end = loop_offsets_[f + 1];
@@ -1865,7 +1903,8 @@ void Builder::publish(phx_mc_voronoi_cells& out) {
         const double volume = sign * geometry::dot(a, bc) / 6.0;
         out.cell_volumes[cell] += volume;
         volume_magnitude_ += std::fabs(volume);
-        for (int k = 0; k < 3; ++k) out.cell_centroids[3 * cell + k] += volume * (a[k] + b[k] + c[k]) / 4.0;
+        for (int k = 0; k < 3; ++k)
+          out.cell_centroids[3 * cell + k] += volume * (a[k] + b[k] + c[k]) / 4.0;
       }
     }
   }
@@ -1873,7 +1912,8 @@ void Builder::publish(phx_mc_voronoi_cells& out) {
     const double* o = seed(cell_seed_list_[c]);
     for (int k = 0; k < 3; ++k) {
       out.cell_centroids[3 * c + k] =
-          o[k] + (out.cell_volumes[c] != 0.0 ? out.cell_centroids[3 * c + k] / out.cell_volumes[c] : 0.0);
+          o[k] +
+          (out.cell_volumes[c] != 0.0 ? out.cell_centroids[3 * c + k] / out.cell_volumes[c] : 0.0);
     }
   }
   out.seeds.assign(seeds_.begin(), seeds_.begin() + 3 * static_cast<int64_t>(count_));
@@ -1889,7 +1929,8 @@ void Builder::publish(phx_mc_voronoi_cells& out) {
 double Builder::piece_bound(const double* a, const double* b, const double* c) const {
   const TriangleGrid& grid = seeder_.triangles();
   double centroid[3], foot[3], d = 0.0;
-  for (int k = 0; k < 3; ++k) centroid[k] = (a[k] + b[k] + c[k]) / 3.0;
+  for (int k = 0; k < 3; ++k)
+    centroid[k] = (a[k] + b[k] + c[k]) / 3.0;
   const int32_t t = grid.nearest(centroid, seeder_.reach(), foot, &d);
   if (t < 0) return HUGE_VAL;
   lower_ = std::max(lower_, d);
@@ -1900,9 +1941,9 @@ double Builder::piece_bound(const double* a, const double* b, const double* c) c
   // Rounding of the computed distances (a few ulps of the coordinates).
   const double rounding = 0x1p-40 * (s_.diameter + h_);
   bound += rounding;
-  const double size = std::sqrt(std::max({geometry::squared_distance(a, b),
-                                          geometry::squared_distance(b, c),
-                                          geometry::squared_distance(c, a)}));
+  const double size =
+      std::sqrt(std::max({geometry::squared_distance(a, b), geometry::squared_distance(b, c),
+                          geometry::squared_distance(c, a)}));
   if (bound <= lower_ * (1.0 + 1.0 / 16.0) + 2.0 * rounding || size <= 0.125 * seeder_.spacing()) {
     return bound;
   }
@@ -2019,7 +2060,7 @@ int32_t build(const Input& in, phx_mc_voronoi_cells& out) {
   const double seeding = seconds_since(clock);
   double certification = 0.0;
   int32_t repairs = 0;
-  std::vector<std::pair<int32_t, int32_t>> used;      // (seed, triangle) repairs
+  std::vector<std::pair<int32_t, int32_t>> used;  // (seed, triangle) repairs
   // Nearly cospherical apex pairs and the stage of their next move.
   std::vector<std::pair<std::pair<int32_t, int32_t>, int>> resolved;
   while (true) {
@@ -2077,7 +2118,8 @@ int32_t build(const Input& in, phx_mc_voronoi_cells& out) {
         staged.reserve(1 + p.mirrors.size());
         std::array<double, 3> root_pos{};
         const double* old_root = seeds.points.data() + 3 * static_cast<int64_t>(p.seed);
-        for (int a = 0; a < 3; ++a) root_pos[a] = old_root[a] + p.shift[a];
+        for (int a = 0; a < 3; ++a)
+          root_pos[a] = old_root[a] + p.shift[a];
         seeder.snap(root_pos.data());
         staged.emplace_back(p.seed, root_pos);
         const auto staged_point = [&](int32_t id) -> const double* {
@@ -2171,8 +2213,10 @@ int32_t build(const Input& in, phx_mc_voronoi_cells& out) {
       magnitude += std::fabs(volume);
     }
     double total = 0.0, achieved = 0.0;
-    for (const auto& [reg_id, v] : expected) total += v;
-    for (const double v : out.cell_volumes) achieved += v;
+    for (const auto& [reg_id, v] : expected)
+      total += v;
+    for (const double v : out.cell_volumes)
+      achieved += v;
 
     // Map published vertices, exact rational expansions, centroids, and seeds
     // back to the caller's world coordinate frame when localized.
@@ -2186,8 +2230,8 @@ int32_t build(const Input& in, phx_mc_voronoi_cells& out) {
       for (int64_t v = 0; v < v_count; ++v) {
         const int64_t d_begin = out.exact_offsets[4 * v + 3];
         const int64_t d_end = out.exact_offsets[4 * v + 4];
-        const Expansion denom = Expansion::from_components(
-            out.exact_values.data() + d_begin, static_cast<int>(d_end - d_begin));
+        const Expansion denom = Expansion::from_components(out.exact_values.data() + d_begin,
+                                                           static_cast<int>(d_end - d_begin));
         for (int k = 0; k < 3; ++k) {
           const int64_t n_begin = out.exact_offsets[4 * v + k];
           const int64_t n_end = out.exact_offsets[4 * v + k + 1];
@@ -2210,10 +2254,12 @@ int32_t build(const Input& in, phx_mc_voronoi_cells& out) {
       out.exact_offsets = std::move(world_exact_offsets);
       out.exact_values = std::move(world_exact_values);
       for (std::size_t c = 0; c < out.cell_centroids.size(); c += 3) {
-        for (int k = 0; k < 3; ++k) out.cell_centroids[c + static_cast<std::size_t>(k)] += origin[k];
+        for (int k = 0; k < 3; ++k)
+          out.cell_centroids[c + static_cast<std::size_t>(k)] += origin[k];
       }
       for (std::size_t i = 0; i < out.seeds.size(); i += 3) {
-        for (int k = 0; k < 3; ++k) out.seeds[i + static_cast<std::size_t>(k)] += origin[k];
+        for (int k = 0; k < 3; ++k)
+          out.seeds[i + static_cast<std::size_t>(k)] += origin[k];
       }
     }
 
@@ -2243,8 +2289,9 @@ int32_t build(const Input& in, phx_mc_voronoi_cells& out) {
     stats[22] = h;
     stats[23] = seeder.spacing();
     stats[24] = builder.boundary_exact() ? 1.0 : 0.0;
-    stats[25] = total != 0.0 ? (std::fabs(achieved - total) + 0x1p-40 * magnitude) / std::fabs(total)
-                             : HUGE_VAL;
+    stats[25] = total != 0.0
+                    ? (std::fabs(achieved - total) + 0x1p-40 * magnitude) / std::fabs(total)
+                    : HUGE_VAL;
     if (!builder.leaks().empty()) return PHX_MC_UNRESOLVED;
     return !local_in.prove || builder.certified() ? PHX_MC_OK : PHX_MC_UNRESOLVED;
   }
@@ -2297,8 +2344,12 @@ int32_t phx_mc_conforming_voronoi(const phx_mc_conforming_voronoi_request* reque
     const int32_t status = validate(request);
     if (status != PHX_MC_OK) return status;
     const phx::mc::conforming_voronoi::Input input{
-        request->vertex_count,     request->vertices,        request->triangle_count,
-        request->triangles,        request->triangle_regions, request->triangle_facets,
+        request->vertex_count,
+        request->vertices,
+        request->triangle_count,
+        request->triangles,
+        request->triangle_regions,
+        request->triangle_facets,
         request->size,
         request->feature_angle_degrees * (3.14159265358979323846 / 180.0),
         request->prove != 0};
@@ -2341,7 +2392,8 @@ int32_t phx_mc_conforming_voronoi_export(const phx_mc_voronoi_cells* result,
     return PHX_MC_INVALID_ARGUMENT;
   }
   std::copy(result->vertices.begin(), result->vertices.end(), arrays->vertices);
-  std::copy(result->vertex_triangles.begin(), result->vertex_triangles.end(), arrays->vertex_triangles);
+  std::copy(result->vertex_triangles.begin(), result->vertex_triangles.end(),
+            arrays->vertex_triangles);
   std::copy(result->face_offsets.begin(), result->face_offsets.end(), arrays->face_offsets);
   std::copy(result->face_vertices.begin(), result->face_vertices.end(), arrays->face_vertices);
   std::copy(result->face_cells.begin(), result->face_cells.end(), arrays->face_cells);

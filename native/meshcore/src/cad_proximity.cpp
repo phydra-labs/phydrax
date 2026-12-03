@@ -27,39 +27,46 @@ double triangle_distance(const double* p, const double* t) {
   const double d1 = dot3(ab, ap), d2 = dot3(ac, ap);
   const auto at = [&](const double* x) {
     double e = 0;
-    for (int k = 0; k < 3; ++k) e += (p[k] - x[k]) * (p[k] - x[k]);
+    for (int k = 0; k < 3; ++k)
+      e += (p[k] - x[k]) * (p[k] - x[k]);
     return std::sqrt(e);
   };
   if (d1 <= 0 && d2 <= 0) return at(a);
   double bp[3];
-  for (int k = 0; k < 3; ++k) bp[k] = p[k] - b[k];
+  for (int k = 0; k < 3; ++k)
+    bp[k] = p[k] - b[k];
   const double d3 = dot3(ab, bp), d4 = dot3(ac, bp);
   if (d3 >= 0 && d4 <= d3) return at(b);
   const double vc = d1 * d4 - d3 * d2;
   if (vc <= 0 && d1 >= 0 && d3 <= 0) {
     const double v = d1 / (d1 - d3);
-    for (int k = 0; k < 3; ++k) q[k] = a[k] + v * ab[k];
+    for (int k = 0; k < 3; ++k)
+      q[k] = a[k] + v * ab[k];
     return at(q);
   }
   double cp[3];
-  for (int k = 0; k < 3; ++k) cp[k] = p[k] - c[k];
+  for (int k = 0; k < 3; ++k)
+    cp[k] = p[k] - c[k];
   const double d5 = dot3(ab, cp), d6 = dot3(ac, cp);
   if (d6 >= 0 && d5 <= d6) return at(c);
   const double vb = d5 * d2 - d1 * d6;
   if (vb <= 0 && d2 >= 0 && d6 <= 0) {
     const double w = d2 / (d2 - d6);
-    for (int k = 0; k < 3; ++k) q[k] = a[k] + w * ac[k];
+    for (int k = 0; k < 3; ++k)
+      q[k] = a[k] + w * ac[k];
     return at(q);
   }
   const double va = d3 * d6 - d5 * d4;
   if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) {
     const double w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-    for (int k = 0; k < 3; ++k) q[k] = b[k] + w * (c[k] - b[k]);
+    for (int k = 0; k < 3; ++k)
+      q[k] = b[k] + w * (c[k] - b[k]);
     return at(q);
   }
   const double denominator = 1.0 / (va + vb + vc);
   const double v = vb * denominator, w = vc * denominator;
-  for (int k = 0; k < 3; ++k) q[k] = a[k] + v * ab[k] + w * ac[k];
+  for (int k = 0; k < 3; ++k)
+    q[k] = a[k] + v * ab[k] + w * ac[k];
   return at(q);
 }
 
@@ -126,7 +133,8 @@ void ProximityField::Set::nearest(int32_t index, const double* p, double& best,
 double proxy_deviation(double circumradius, double kappa, double tolerance) {
   const double kr = kappa * circumradius;
   if (!(kr < 1.0)) return tolerance;
-  return std::min(tolerance, kappa * circumradius * circumradius / (1.0 + std::sqrt(1.0 - kr * kr)));
+  return std::min(tolerance,
+                  kappa * circumradius * circumradius / (1.0 + std::sqrt(1.0 - kr * kr)));
 }
 
 int32_t ProximityField::build(const std::vector<ProximityControl>& controls,
@@ -159,7 +167,8 @@ int32_t ProximityField::build(const std::vector<ProximityControl>& controls,
       Set& set = s ? entry.target : entry.source;
       std::array<double, 9> corners;
       for (int j = 0; j < 3; ++j)
-        for (int k = 0; k < 3; ++k) corners[3 * j + k] = points[triangles[t][j]][k];
+        for (int k = 0; k < 3; ++k)
+          corners[3 * j + k] = points[triangles[t][j]][k];
       double u[3], v[3], n[3];
       for (int k = 0; k < 3; ++k) {
         u[k] = corners[3 + k] - corners[k];

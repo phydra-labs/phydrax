@@ -91,15 +91,17 @@ void band_edge() {
   const double inside = 0x1.6a09e667f3bccp+0;
   const double outside = 0x1.6a09e667f3bcep+0;
   const Verdicts out = evaluate_unit(
-      star, {1.0, 0, 0, inside, 0, 0, kUpper, 0, 0, outside, 0, 0, kUpper * (1.0 + 0x1p-20), 0,
-             0, 3.0, 0, 0, 0.0, 0, 0});
+      star, {1.0, 0, 0,   inside, 0, 0,   kUpper, 0, 0, outside, 0, 0, kUpper * (1.0 + 0x1p-20),
+             0,   0, 3.0, 0,      0, 0.0, 0,      0});
   const std::int32_t expected[7] = {0, 0, 0, 2, 2, 2, 1};
-  for (std::size_t row = 0; row < 7; ++row) PHX_CHECK(out.verdicts[row] == expected[row]);
+  for (std::size_t row = 0; row < 7; ++row)
+    PHX_CHECK(out.verdicts[row] == expected[row]);
   // Unit metric along an axis: the spoke length is the coordinate.
   PHX_CHECK(out.lengths[0] == 1.0 && out.lengths[1] == inside && out.lengths[2] == kUpper);
   PHX_CHECK(out.lengths[3] == outside && out.lengths[5] == 3.0);
   PHX_CHECK(out.lengths[6] == 0.0);
-  for (std::size_t row = 0; row < 3; ++row) PHX_CHECK(out.qualities[row] > 0.0);
+  for (std::size_t row = 0; row < 3; ++row)
+    PHX_CHECK(out.qualities[row] > 0.0);
 }
 
 void violation_order() {
@@ -163,8 +165,8 @@ void unmeasured_and_domain() {
   const std::vector<double> positions = {1, 0, 0, 0, 0, 0};
   // A length before the collapse that was not measured: no verdict for a
   // position with spokes to measure, coincidence still first.
-  for (const double length : {0.0, std::numeric_limits<double>::infinity(),
-                              std::numeric_limits<double>::quiet_NaN()}) {
+  for (const double length :
+       {0.0, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
     star.before = {3.0, length};
     const Verdicts out = evaluate_unit(star, positions);
     PHX_CHECK(out.verdicts[0] == 5 && out.verdicts[1] == 1);
@@ -216,8 +218,8 @@ void create(Source& source, const std::vector<std::int64_t>& integers,
   }
   source.logarithms.resize(source.metrics.size());
   std::vector<std::int8_t> valid(static_cast<std::size_t>(point_count));
-  PHX_CHECK(phx_mc_metric_logarithms(point_count, source.metrics.data(),
-                                     source.logarithms.data(), valid.data()) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_metric_logarithms(point_count, source.metrics.data(), source.logarithms.data(),
+                                     valid.data()) == PHX_MC_OK);
   PHX_CHECK(phx_mc_metric_source_create(
                 point_count, source.points.data(), words.data(), offsets.data(), signs.data(),
                 static_cast<std::int64_t>(cells.size() / 4), cells.data(), source.metrics.data(),
@@ -248,8 +250,7 @@ Search search(const Source& source, const Star& star, const std::vector<std::int
   const std::size_t spokes = static_cast<std::size_t>(star.spoke_count());
   std::vector<std::int32_t> goals(room), bits(room);
   std::vector<std::int64_t> rows(4 * room), weights(4 * room);
-  std::vector<double> points(3 * room), metrics(9 * room), qualities(room),
-      lengths(room * spokes);
+  std::vector<double> points(3 * room), metrics(9 * room), qualities(room), lengths(room * spokes);
   std::int64_t count = -1;
   Search out;
   const std::int32_t status = phx_mc_metric_source_survivor_moves(
@@ -257,9 +258,8 @@ Search search(const Source& source, const Star& star, const std::vector<std::int
       star.spoke_count(), star.spokes.data(), static_cast<std::int64_t>(star.before.size()),
       star.before.data(), static_cast<std::int64_t>(star.cells.size() / 4), star.cells.data(),
       star.floor, static_cast<std::int64_t>(declared.size()), simplices.data(), declared.data(),
-      every_resolution ? 1 : 0, kCapacity, goals.data(), rows.data(), weights.data(),
-      bits.data(), points.data(), metrics.data(), qualities.data(), lengths.data(), &count,
-      &out.end);
+      every_resolution ? 1 : 0, kCapacity, goals.data(), rows.data(), weights.data(), bits.data(),
+      points.data(), metrics.data(), qualities.data(), lengths.data(), &count, &out.end);
   PHX_CHECK(status == PHX_MC_OK);
   // A refused search wrote no entries: nothing to read, and the comparisons of
   // the caller fail on the missing ones.
@@ -273,8 +273,10 @@ Search search(const Source& source, const Star& star, const std::vector<std::int
       entry.rows[slot] = rows[4 * index + slot];
       entry.weights[slot] = weights[4 * index + slot];
     }
-    for (std::size_t axis = 0; axis < 3; ++axis) entry.point[axis] = points[3 * index + axis];
-    for (std::size_t slot = 0; slot < 9; ++slot) entry.metric[slot] = metrics[9 * index + slot];
+    for (std::size_t axis = 0; axis < 3; ++axis)
+      entry.point[axis] = points[3 * index + axis];
+    for (std::size_t slot = 0; slot < 9; ++slot)
+      entry.metric[slot] = metrics[9 * index + slot];
     entry.lengths.assign(lengths.begin() + static_cast<std::ptrdiff_t>(index * spokes),
                          lengths.begin() + static_cast<std::ptrdiff_t>((index + 1) * spokes));
     out.entries.push_back(entry);
@@ -287,8 +289,7 @@ bool same3(const double* a, const double* b) {
 }
 
 // The search by its definition, from the public entries.
-Search composed(const Source& source, const Star& star,
-                const std::vector<std::int64_t>& simplices,
+Search composed(const Source& source, const Star& star, const std::vector<std::int64_t>& simplices,
                 const std::vector<std::int8_t>& declared, bool every_resolution) {
   Search out;
   out.end = 0;
@@ -306,10 +307,9 @@ Search composed(const Source& source, const Star& star,
   }
   double goals[9];
   std::int8_t valid[3];
-  PHX_CHECK(phx_mc_metric_survivor_goals(star.point_count(), star.points.data(),
-                                         star.metrics.data(), corner_count,
-                                         corner_count == 0 ? nullptr : corners, goals,
-                                         valid) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_metric_survivor_goals(
+                star.point_count(), star.points.data(), star.metrics.data(), corner_count,
+                corner_count == 0 ? nullptr : corners, goals, valid) == PHX_MC_OK);
   const std::int64_t limit = every_resolution ? 53 : 1;
   for (std::int32_t goal = 0; goal < 3; ++goal) {
     if (valid[goal] == 0) {
@@ -320,10 +320,10 @@ Search composed(const Source& source, const Star& star,
     std::int32_t bits[53];
     double points[3 * 53];
     std::int8_t exact[53];
-    PHX_CHECK(phx_mc_metric_source_carriers(
-                  source.handle, goals + 3 * goal, star.points.data(), -1,
-                  static_cast<std::int64_t>(declared.size()), simplices.data(), declared.data(),
-                  0, limit, rows, weights, bits, points, exact, &count) == PHX_MC_OK);
+    PHX_CHECK(phx_mc_metric_source_carriers(source.handle, goals + 3 * goal, star.points.data(), -1,
+                                            static_cast<std::int64_t>(declared.size()),
+                                            simplices.data(), declared.data(), 0, limit, rows,
+                                            weights, bits, points, exact, &count) == PHX_MC_OK);
     for (std::int64_t index = 0; index < count; ++index) {
       Entry entry;
       entry.goal = goal;
@@ -352,15 +352,15 @@ Search composed(const Source& source, const Star& star,
                                           source.metrics.data(), source.logarithms.data(),
                                           entry.metric, &has_metric) == PHX_MC_OK);
       if (has_metric == 0) continue;
-      const Verdicts verdict =
-          evaluate(star, {entry.point[0], entry.point[1], entry.point[2]},
-                   std::vector<double>(entry.metric, entry.metric + 9));
+      const Verdicts verdict = evaluate(star, {entry.point[0], entry.point[1], entry.point[2]},
+                                        std::vector<double>(entry.metric, entry.metric + 9));
       entry.lengths = verdict.lengths;
       if (verdict.verdicts[0] == 0) {
         entry.quality = verdict.qualities[0];
         out.entries.push_back(entry);
         bool long_spoke = false;
-        for (const double length : entry.lengths) long_spoke = long_spoke || length > kUpper;
+        for (const double length : entry.lengths)
+          long_spoke = long_spoke || length > kUpper;
         if (!long_spoke) {
           out.end = 1;
           return out;
@@ -386,7 +386,8 @@ void check_same(const Search& found, const Search& expected) {
     for (std::size_t slot = 0; slot < 4; ++slot) {
       PHX_CHECK(a.rows[slot] == b.rows[slot] && a.weights[slot] == b.weights[slot]);
     }
-    for (std::size_t slot = 0; slot < 9; ++slot) PHX_CHECK(a.metric[slot] == b.metric[slot]);
+    for (std::size_t slot = 0; slot < 9; ++slot)
+      PHX_CHECK(a.metric[slot] == b.metric[slot]);
     // Quality and lengths of an entry that is not a move are not specified.
     const bool move = index + 1 < found.entries.size() || found.end < 3;
     if (!move) continue;
@@ -417,7 +418,8 @@ void search_moves() {
   for (const Entry& entry : found.entries) {
     // A move is an exact dyadic combination of source points.
     std::int64_t total = 0;
-    for (const std::int64_t weight : entry.weights) total += weight;
+    for (const std::int64_t weight : entry.weights)
+      total += weight;
     PHX_CHECK(total == (std::int64_t{1} << entry.bits));
     PHX_CHECK(entry.quality > 0.0);
   }
@@ -475,7 +477,8 @@ void search_on_simplices() {
   for (const std::int8_t flag : {std::int8_t{0}, std::int8_t{1}}) {
     const Search found = search(source, star, triangle, {flag}, false);
     check_same(found, composed(source, star, triangle, {flag}, false));
-    for (const Entry& entry : found.entries) PHX_CHECK(entry.point[0] == 0.0);
+    for (const Entry& entry : found.entries)
+      PHX_CHECK(entry.point[0] == 0.0);
   }
   const Search all = search(source, star, triangle, {1}, true);
   check_same(all, composed(source, star, triangle, {1}, true));
@@ -498,11 +501,8 @@ void reversed_survivor_spoke_is_not_an_improvement() {
   namespace metric = phx::mc::metric;
   constexpr double h = 0x1.b7f92f0969ff9p-1;
   const double points[12]{h, h, h, 0, 0, 0, 0, 1, 0, 1, 0, 0};
-  const double tensors[36]{
-      1.25, 0, 0, 0, 1.25, 0, 0, 0, 1.25,
-      0.64, 0, 0, 0, 0.64, 0, 0, 0, 0.64,
-      1.25, 0, 0, 0, 1.25, 0, 0, 0, 1.25,
-      1.25, 0, 0, 0, 1.25, 0, 0, 0, 1.25};
+  const double tensors[36]{1.25, 0, 0, 0, 1.25, 0, 0, 0, 1.25, 0.64, 0, 0, 0, 0.64, 0, 0, 0, 0.64,
+                           1.25, 0, 0, 0, 1.25, 0, 0, 0, 1.25, 1.25, 0, 0, 0, 1.25, 0, 0, 0, 1.25};
   const double before = metric::length(points + 3, points, tensors + 9, tensors);
   PHX_CHECK(before > kUpper && metric::length(points, points + 3, tensors, tensors + 9) <= kUpper);
   const std::int64_t spokes[1]{1};
@@ -575,9 +575,8 @@ void guards_arguments() {
         handle, s.point_count(), s.points.data(), s.metrics.data(), s.spoke_count(),
         s.spokes.data(), static_cast<std::int64_t>(s.before.size()), s.before.data(),
         static_cast<std::int64_t>(s.cells.size() / 4), s.cells.data(), s.floor, simplex_count,
-        simplex_rows, declared, 1, capacity, goals.data(), rows.data(), weights.data(),
-        bits.data(), points.data(), metrics.data(), qualities.data(), spoke.data(), &count,
-        &end);
+        simplex_rows, declared, 1, capacity, goals.data(), rows.data(), weights.data(), bits.data(),
+        points.data(), metrics.data(), qualities.data(), spoke.data(), &count, &end);
   };
   PHX_CHECK(moves(nullptr, star, 0, nullptr, nullptr, kCapacity) == PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(moves(source.handle, star, 0, nullptr, nullptr, kCapacity - 1) ==
@@ -592,8 +591,7 @@ void guards_arguments() {
   lone.metrics.resize(9);
   lone.spokes.clear();
   lone.cells = {0, 0, 0, 0};
-  PHX_CHECK(moves(source.handle, lone, 0, nullptr, nullptr, kCapacity) ==
-            PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(moves(source.handle, lone, 0, nullptr, nullptr, kCapacity) == PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(count == 7 && end == 7);
 }
 

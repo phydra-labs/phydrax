@@ -27,7 +27,6 @@ using phx::mc::cad::EvaluationWorkspace;
 using phx::mc::cad::template_index;
 
 constexpr double kEpsilon = std::numeric_limits<double>::epsilon();
-constexpr double kPi = 3.141592653589793;
 
 using Vector = std::array<double, 3>;
 
@@ -116,7 +115,8 @@ Vector cross(const Vector& a, const Vector& b) {
 }
 std::vector<double> concat(std::initializer_list<std::vector<double>> parts) {
   std::vector<double> out;
-  for (const auto& part : parts) out.insert(out.end(), part.begin(), part.end());
+  for (const auto& part : parts)
+    out.insert(out.end(), part.begin(), part.end());
   return out;
 }
 std::vector<double> v3(const Vector& a) { return {a[0], a[1], a[2]}; }
@@ -132,7 +132,8 @@ using CurveMap = std::function<std::vector<double>(double)>;
 
 double scale_of(const std::vector<double>& values) {
   double scale = 1.0;
-  for (double v : values) scale = std::max(scale, std::fabs(v));
+  for (double v : values)
+    scale = std::max(scale, std::fabs(v));
   return scale;
 }
 
@@ -144,7 +145,9 @@ double first_difference(const F& f, double h) {
 }
 template <class F>
 double second_difference(const F& f, double h) {
-  const auto central = [&](double step) { return (f(step) - 2 * f(0.0) + f(-step)) / (step * step); };
+  const auto central = [&](double step) {
+    return (f(step) - 2 * f(0.0) + f(-step)) / (step * step);
+  };
   return (4 * central(0.5 * h) - central(h)) / 3;
 }
 
@@ -152,8 +155,8 @@ constexpr double kStep = 1e-3;
 
 // Values within 4 ulp of the scale; first and second derivatives against
 // extrapolated central differences of the closed form (relative 1e-7).
-void check_surface(const CadGeometry& geometry, int32_t node, const SurfaceMap& closed,
-                   double u0, double u1, double v0, double v1, int samples = 200) {
+void check_surface(const CadGeometry& geometry, int32_t node, const SurfaceMap& closed, double u0,
+                   double u1, double v0, double v1, int samples = 200) {
   std::mt19937_64 random(1234);
   std::uniform_real_distribution<double> uu(u0, u1), vv(v0, v1);
   EvaluationWorkspace workspace;
@@ -163,7 +166,8 @@ void check_surface(const CadGeometry& geometry, int32_t node, const SurfaceMap& 
     PHX_CHECK(geometry.jets(node, point, 2, jet, workspace));
     const Vector x = closed(point[0], point[1]);
     const double scale = scale_of({x[0], x[1], x[2]});
-    for (int i = 0; i < 3; ++i) PHX_CHECK_NEAR(jet[i], x[i], 4.0 * kEpsilon * scale);
+    for (int i = 0; i < 3; ++i)
+      PHX_CHECK_NEAR(jet[i], x[i], 4.0 * kEpsilon * scale);
     for (int i = 0; i < 3; ++i) {
       const auto f = [&](double du, double dv) { return closed(point[0] + du, point[1] + dv)[i]; };
       const auto along_u = [&](double s) { return f(s, 0.0); };
@@ -192,7 +196,8 @@ void check_curve(const CadGeometry& geometry, int32_t node, const CurveMap& clos
     PHX_CHECK(geometry.jets(node, &t, 2, jet, workspace));
     const std::vector<double> x = closed(t);
     const double scale = scale_of(x);
-    for (int i = 0; i < d; ++i) PHX_CHECK_NEAR(jet[i], x[i], value_slack * kEpsilon * scale);
+    for (int i = 0; i < d; ++i)
+      PHX_CHECK_NEAR(jet[i], x[i], value_slack * kEpsilon * scale);
     for (int i = 0; i < d; ++i) {
       const auto f = [&](double s) { return closed(t + s)[static_cast<std::size_t>(i)]; };
       PHX_CHECK_NEAR(jet[d + i], first_difference(f, kStep), 1e-7 * scale);
@@ -201,7 +206,9 @@ void check_curve(const CadGeometry& geometry, int32_t node, const CurveMap& clos
   }
 }
 
-Vector radial(double angle) { return add(scaled(std::cos(angle), kE1), scaled(std::sin(angle), kE2)); }
+Vector radial(double angle) {
+  return add(scaled(std::cos(angle), kE1), scaled(std::sin(angle), kE2));
+}
 
 void quadric_templates() {
   Builder b;
@@ -209,8 +216,8 @@ void quadric_templates() {
   const int32_t plane = b.add_template("plane", concat({v3(kOrigin), v3(kE1), v3(kE2)}));
   const int32_t cylinder =
       b.add_template("cylinder", concat({v3(kOrigin), v3(kE1), v3(kE2), v3(kAxis), {radius}}));
-  const int32_t cone = b.add_template(
-      "cone", concat({v3(kOrigin), v3(kE1), v3(kE2), v3(kAxis), {r0}, {angle}}));
+  const int32_t cone =
+      b.add_template("cone", concat({v3(kOrigin), v3(kE1), v3(kE2), v3(kAxis), {r0}, {angle}}));
   const int32_t sphere =
       b.add_template("sphere", concat({v3(kOrigin), v3(kE1), v3(kE2), v3(kAxis), {radius}}));
   const int32_t torus = b.add_template(
@@ -219,23 +226,36 @@ void quadric_templates() {
   phx_mc_cad_model model = b.model();
   CadGeometry geometry;
   PHX_CHECK(geometry.bind(model) == PHX_MC_OK);
-  check_surface(geometry, plane, [](double u, double v) {
-    return add(kOrigin, add(scaled(u, kE1), scaled(v, kE2)));
-  }, -2, 2, -2, 2);
-  check_surface(geometry, cylinder, [&](double u, double v) {
-    return add(kOrigin, add(scaled(radius, radial(u)), scaled(v, kAxis)));
-  }, -7, 7, -2, 2);
-  check_surface(geometry, cone, [&](double u, double v) {
-    return add(kOrigin, add(scaled(v, kAxis), scaled(r0 + v * std::tan(angle), radial(u))));
-  }, -7, 7, -2, 2);
-  check_surface(geometry, sphere, [&](double u, double v) {
-    return add(kOrigin, scaled(radius, add(scaled(std::cos(v), radial(u)),
-                                           scaled(std::sin(v), kAxis))));
-  }, -7, 7, -1.5, 1.5);
-  check_surface(geometry, torus, [&](double u, double v) {
-    return add(kOrigin, add(scaled(radius + minor * std::cos(v), radial(u)),
-                            scaled(minor * std::sin(v), kAxis)));
-  }, -7, 7, -7, 7);
+  check_surface(
+      geometry, plane,
+      [](double u, double v) { return add(kOrigin, add(scaled(u, kE1), scaled(v, kE2))); }, -2, 2,
+      -2, 2);
+  check_surface(
+      geometry, cylinder,
+      [&](double u, double v) {
+        return add(kOrigin, add(scaled(radius, radial(u)), scaled(v, kAxis)));
+      },
+      -7, 7, -2, 2);
+  check_surface(
+      geometry, cone,
+      [&](double u, double v) {
+        return add(kOrigin, add(scaled(v, kAxis), scaled(r0 + v * std::tan(angle), radial(u))));
+      },
+      -7, 7, -2, 2);
+  check_surface(
+      geometry, sphere,
+      [&](double u, double v) {
+        return add(kOrigin,
+                   scaled(radius, add(scaled(std::cos(v), radial(u)), scaled(std::sin(v), kAxis))));
+      },
+      -7, 7, -1.5, 1.5);
+  check_surface(
+      geometry, torus,
+      [&](double u, double v) {
+        return add(kOrigin, add(scaled(radius + minor * std::cos(v), radial(u)),
+                                scaled(minor * std::sin(v), kAxis)));
+      },
+      -7, 7, -7, 7);
 }
 
 // The closed-form evaluators against the generic route (template programs and
@@ -253,8 +273,8 @@ void closed_forms_match_programs() {
   const int32_t plane = b.add_template("plane", concat({v3(kOrigin), v3(kE1), v3(kE2)}));
   const int32_t cylinder =
       b.add_template("cylinder", concat({v3(kOrigin), v3(kE1), v3(kE2), v3(kAxis), {radius}}));
-  const int32_t cone = b.add_template(
-      "cone", concat({v3(kOrigin), v3(kE1), v3(kE2), v3(kAxis), {r0}, {angle}}));
+  const int32_t cone =
+      b.add_template("cone", concat({v3(kOrigin), v3(kE1), v3(kE2), v3(kAxis), {r0}, {angle}}));
   const int32_t sphere =
       b.add_template("sphere", concat({v3(kOrigin), v3(kE1), v3(kE2), v3(kAxis), {radius}}));
   const int32_t torus = b.add_template(
@@ -273,10 +293,9 @@ void closed_forms_match_programs() {
   const int32_t placed_revolution = b.add(PHX_MC_CAD_NODE_AFFINE, {revolution, 3}, placement);
   const int32_t placed_torus = b.add(PHX_MC_CAD_NODE_AFFINE, {torus, 3}, placement);
   const int32_t twice = b.add(PHX_MC_CAD_NODE_AFFINE, {placed_torus, 3}, placement);
-  const std::vector<int32_t> nodes{plane,           cylinder,          cone,
-                                   sphere,          torus,             revolution,
-                                   exact_revolution, placed_revolution, placed_torus,
-                                   twice};
+  const std::vector<int32_t> nodes{
+      plane,        cylinder, cone, sphere, torus, revolution, exact_revolution, placed_revolution,
+      placed_torus, twice};
   b.surfaces = nodes;
   phx_mc_cad_model model = b.model();
   CadGeometry closed, programs;
@@ -312,53 +331,74 @@ void curve_templates() {
   const int32_t line = b.add_template("line3", concat({v3(kOrigin), v3(kE1)}));
   const int32_t exact_line = b.add_template("exact_line2", {0.5, -1.0, 2.0, 3.0});
   const int32_t circle = b.add_template("circle3", concat({v3(kOrigin), v3(kE1), v3(kE2), {1.25}}));
-  const int32_t ellipse =
-      b.add_template("ellipse2", {0.5, -0.25, 0.6, 0.8, -0.8, 0.6, 2.0, 0.75});
-  const int32_t parabola = b.add_template("parabola3", concat({v3(kOrigin), v3(kE1), v3(kE2), {0.5}}));
+  const int32_t ellipse = b.add_template("ellipse2", {0.5, -0.25, 0.6, 0.8, -0.8, 0.6, 2.0, 0.75});
+  const int32_t parabola =
+      b.add_template("parabola3", concat({v3(kOrigin), v3(kE1), v3(kE2), {0.5}}));
   const int32_t hyperbola =
       b.add_template("hyperbola2", {0.5, -0.25, 0.6, 0.8, -0.8, 0.6, 2.0, 0.75});
   const int32_t root_line = b.add_template("conic_root_line", {0.9, 0.25, 1.5});
   const int32_t rooted = b.add_template("torus_rooted_circle_reverse", {0.75, 0.9});
-  const int32_t section = b.add_template(
-      "plane_cylinder_section", {0.1, 0.2, 0.3, -0.4, 0.5, 0.6, -0.7, 0.8, 0.25});
+  const int32_t section =
+      b.add_template("plane_cylinder_section", {0.1, 0.2, 0.3, -0.4, 0.5, 0.6, -0.7, 0.8, 0.25});
   phx_mc_cad_model model = b.model();
   CadGeometry geometry;
   PHX_CHECK(geometry.bind(model) == PHX_MC_OK);
   const auto as_vector = [](const Vector& x) { return std::vector<double>{x[0], x[1], x[2]}; };
-  check_curve(geometry, line, [&](double t) { return as_vector(add(kOrigin, scaled(t, kE1))); }, -3, 3);
-  check_curve(geometry, exact_line, [](double t) {
-    return std::vector<double>{(1 - t) * 0.5 + t * 2.0, (1 - t) * -1.0 + t * 3.0};
-  }, -1, 2);
-  check_curve(geometry, circle, [&](double t) {
-    return as_vector(add(kOrigin, scaled(1.25, radial(t))));
-  }, -7, 7);
-  check_curve(geometry, ellipse, [](double t) {
-    return std::vector<double>{0.5 + 2.0 * std::cos(t) * 0.6 + 0.75 * std::sin(t) * -0.8,
-                               -0.25 + 2.0 * std::cos(t) * 0.8 + 0.75 * std::sin(t) * 0.6};
-  }, -7, 7);
-  check_curve(geometry, parabola, [&](double t) {
-    return as_vector(add(kOrigin, add(scaled(t * t / 2.0, kE1), scaled(t, kE2))));
-  }, -3, 3);
-  check_curve(geometry, hyperbola, [](double t) {
-    return std::vector<double>{0.5 + 2.0 * std::cosh(t) * 0.6 + 0.75 * std::sinh(t) * -0.8,
-                               -0.25 + 2.0 * std::cosh(t) * 0.8 + 0.75 * std::sinh(t) * 0.6};
-  }, -2, 2, 8.0);
-  check_curve(geometry, root_line, [](double t) { return std::vector<double>{0.9, 0.25 + 1.5 * t}; }, -2, 2);
-  check_curve(geometry, rooted, [](double t) { return std::vector<double>{-t + 0.75, 0.9}; }, -2, 2);
-  check_curve(geometry, section, [](double t) {
-    return std::vector<double>{0.1 + t * 0.3 + std::cos(t) * 0.5 + std::sin(t) * -0.7 + 0.25,
-                               0.2 + t * -0.4 + std::cos(t) * 0.6 + std::sin(t) * 0.8};
-  }, -3, 3);
+  check_curve(
+      geometry, line, [&](double t) { return as_vector(add(kOrigin, scaled(t, kE1))); }, -3, 3);
+  check_curve(
+      geometry, exact_line,
+      [](double t) {
+        return std::vector<double>{(1 - t) * 0.5 + t * 2.0, (1 - t) * -1.0 + t * 3.0};
+      },
+      -1, 2);
+  check_curve(
+      geometry, circle, [&](double t) { return as_vector(add(kOrigin, scaled(1.25, radial(t)))); },
+      -7, 7);
+  check_curve(
+      geometry, ellipse,
+      [](double t) {
+        return std::vector<double>{0.5 + 2.0 * std::cos(t) * 0.6 + 0.75 * std::sin(t) * -0.8,
+                                   -0.25 + 2.0 * std::cos(t) * 0.8 + 0.75 * std::sin(t) * 0.6};
+      },
+      -7, 7);
+  check_curve(
+      geometry, parabola,
+      [&](double t) {
+        return as_vector(add(kOrigin, add(scaled(t * t / 2.0, kE1), scaled(t, kE2))));
+      },
+      -3, 3);
+  check_curve(
+      geometry, hyperbola,
+      [](double t) {
+        return std::vector<double>{0.5 + 2.0 * std::cosh(t) * 0.6 + 0.75 * std::sinh(t) * -0.8,
+                                   -0.25 + 2.0 * std::cosh(t) * 0.8 + 0.75 * std::sinh(t) * 0.6};
+      },
+      -2, 2, 8.0);
+  check_curve(
+      geometry, root_line, [](double t) { return std::vector<double>{0.9, 0.25 + 1.5 * t}; }, -2,
+      2);
+  check_curve(
+      geometry, rooted, [](double t) { return std::vector<double>{-t + 0.75, 0.9}; }, -2, 2);
+  check_curve(
+      geometry, section,
+      [](double t) {
+        return std::vector<double>{0.1 + t * 0.3 + std::cos(t) * 0.5 + std::sin(t) * -0.7 + 0.25,
+                                   0.2 + t * -0.4 + std::cos(t) * 0.6 + std::sin(t) * 0.8};
+      },
+      -3, 3);
 }
 
 // Swept, mapped, offset and placed nodes reproduce the quadric they describe.
 void composite_nodes() {
   Builder b;
   const double radius = 1.5;
-  const int32_t line = b.add_template("line3", concat({v3(add(kOrigin, scaled(radius, kE1))), v3(kAxis)}));
+  const int32_t line =
+      b.add_template("line3", concat({v3(add(kOrigin, scaled(radius, kE1))), v3(kAxis)}));
   const int32_t revolution =
       b.add(PHX_MC_CAD_NODE_REVOLUTION, {line}, concat({v3(kOrigin), v3(kAxis)}));
-  const int32_t circle = b.add_template("circle3", concat({v3(kOrigin), v3(kE1), v3(kE2), {radius}}));
+  const int32_t circle =
+      b.add_template("circle3", concat({v3(kOrigin), v3(kE1), v3(kE2), {radius}}));
   const int32_t extrusion = b.add(PHX_MC_CAD_NODE_EXTRUSION, {circle}, v3(kAxis));
   const int32_t top =
       b.add_template("circle3", concat({v3(add(kOrigin, kAxis)), v3(kE1), v3(kE2), {radius}}));
@@ -375,10 +415,11 @@ void composite_nodes() {
   const int32_t iso = b.add(PHX_MC_CAD_NODE_ISOPARAMETRIC, {sphere, 1}, {0.4});
   const int32_t offset_curve = b.add(PHX_MC_CAD_NODE_OFFSET_CURVE, {circle2, 0}, {0.5});
   // Rotation by a quarter turn about z and a translation.
-  const int32_t placed = b.add(PHX_MC_CAD_NODE_AFFINE, {revolution, 3},
-                               {0, -1, 0, 1, 0, 0, 0, 0, 1, 1.0, 2.0, 3.0});
+  const int32_t placed =
+      b.add(PHX_MC_CAD_NODE_AFFINE, {revolution, 3}, {0, -1, 0, 1, 0, 0, 0, 0, 1, 1.0, 2.0, 3.0});
   const int32_t reversed = b.add(PHX_MC_CAD_NODE_REPARAMETERIZED, {circle, 1}, {0.5, 2.5});
-  const int32_t chain = b.add(PHX_MC_CAD_NODE_AFFINE, {offset_curve, 2}, {1, 0, 0, 1, 0.0, 6.2831853071795862});
+  const int32_t chain =
+      b.add(PHX_MC_CAD_NODE_AFFINE, {offset_curve, 2}, {1, 0, 0, 1, 0.0, 6.2831853071795862});
   b.surfaces = {revolution, extrusion, ruled, offset, placed, nested};
   phx_mc_cad_model model = b.model();
   CadGeometry geometry;
@@ -394,8 +435,8 @@ void composite_nodes() {
     const int variables = node == offset_curve ? 1 : 2;
     for (int order = 0; order <= 2; ++order) {
       double lower[18], upper[18], jet[18];
-      const auto interval_status = geometry.interval_jets(node, box_lo, box_hi, order, lower, upper,
-                                                          interval_workspace);
+      const auto interval_status =
+          geometry.interval_jets(node, box_lo, box_hi, order, lower, upper, interval_workspace);
       PHX_CHECK(interval_status == PHX_MC_OK);
       if (interval_status != PHX_MC_OK) continue;
       for (int i = 0; i <= 10; ++i)
@@ -419,42 +460,67 @@ void composite_nodes() {
   check_surface(geometry, revolution, cylinder, -7, 7, -2, 2);
   check_surface(geometry, extrusion, cylinder, -7, 7, -2, 2);
   check_surface(geometry, ruled, cylinder, -7, 7, -2, 2);
-  check_surface(geometry, offset, [&](double u, double v) {
-    return add(kOrigin, scaled(radius + 0.25, add(scaled(std::cos(v), radial(u)),
-                                                  scaled(std::sin(v), kAxis))));
-  }, -7, 7, -1.4, 1.4);
-  check_surface(geometry, nested, [&](double u, double v) {
-    return add(kOrigin, scaled(radius + 0.75, add(scaled(std::cos(v), radial(u)),
-                                                  scaled(std::sin(v), kAxis))));
-  }, -7, 7, -1.4, 1.4);
-  check_surface(geometry, placed, [&](double u, double v) {
-    const Vector x = cylinder(u, v);
-    return Vector{-x[1] + 1.0, x[0] + 2.0, x[2] + 3.0};
-  }, -7, 7, -2, 2);
+  check_surface(
+      geometry, offset,
+      [&](double u, double v) {
+        return add(kOrigin, scaled(radius + 0.25, add(scaled(std::cos(v), radial(u)),
+                                                      scaled(std::sin(v), kAxis))));
+      },
+      -7, 7, -1.4, 1.4);
+  check_surface(
+      geometry, nested,
+      [&](double u, double v) {
+        return add(kOrigin, scaled(radius + 0.75, add(scaled(std::cos(v), radial(u)),
+                                                      scaled(std::sin(v), kAxis))));
+      },
+      -7, 7, -1.4, 1.4);
+  check_surface(
+      geometry, placed,
+      [&](double u, double v) {
+        const Vector x = cylinder(u, v);
+        return Vector{-x[1] + 1.0, x[0] + 2.0, x[2] + 3.0};
+      },
+      -7, 7, -2, 2);
   const auto as_vector = [](const Vector& x) { return std::vector<double>{x[0], x[1], x[2]}; };
-  check_curve(geometry, mapped, [&](double t) {
-    return as_vector(add(kOrigin, add(scaled(radius * std::cos(t), kE1),
-                                      scaled(radius * std::sin(t), kE2))));
-  }, -7, 7);
-  check_curve(geometry, iso, [&](double t) {
-    return as_vector(add(kOrigin, scaled(radius, add(scaled(std::cos(0.4), radial(t)),
-                                                     scaled(std::sin(0.4), kAxis)))));
-  }, -7, 7);
-  check_curve(geometry, offset_curve, [&](double t) {
-    return std::vector<double>{(radius + 0.5) * std::cos(t), (radius + 0.5) * std::sin(t)};
-  }, -7, 7, 8.0);
-  check_curve(geometry, chain, [&](double t) {
-    return std::vector<double>{(radius + 0.5) * std::cos(t),
-                               (radius + 0.5) * std::sin(t) + 6.2831853071795862};
-  }, -7, 7, 8.0);
-  check_curve(geometry, reversed, [&](double t) {
-    return as_vector(add(kOrigin, scaled(radius, radial(0.5 + (1.0 - t) * 2.0))));
-  }, -1, 2);
+  check_curve(
+      geometry, mapped,
+      [&](double t) {
+        return as_vector(add(
+            kOrigin, add(scaled(radius * std::cos(t), kE1), scaled(radius * std::sin(t), kE2))));
+      },
+      -7, 7);
+  check_curve(
+      geometry, iso,
+      [&](double t) {
+        return as_vector(add(kOrigin, scaled(radius, add(scaled(std::cos(0.4), radial(t)),
+                                                         scaled(std::sin(0.4), kAxis)))));
+      },
+      -7, 7);
+  check_curve(
+      geometry, offset_curve,
+      [&](double t) {
+        return std::vector<double>{(radius + 0.5) * std::cos(t), (radius + 0.5) * std::sin(t)};
+      },
+      -7, 7, 8.0);
+  check_curve(
+      geometry, chain,
+      [&](double t) {
+        return std::vector<double>{(radius + 0.5) * std::cos(t),
+                                   (radius + 0.5) * std::sin(t) + 6.2831853071795862};
+      },
+      -7, 7, 8.0);
+  check_curve(
+      geometry, reversed,
+      [&](double t) {
+        return as_vector(add(kOrigin, scaled(radius, radial(0.5 + (1.0 - t) * 2.0))));
+      },
+      -1, 2);
 }
 
 double bernstein(int degree, int index, double t) {
   double binomial = 1.0;
-  for (int k = 1; k <= index; ++k) binomial = binomial * (degree - index + k) / k;
+  for (int k = 1; k <= index; ++k)
+    binomial = binomial * (degree - index + k) / k;
   return binomial * std::pow(t, index) * std::pow(1.0 - t, degree - index);
 }
 
@@ -471,16 +537,16 @@ void spline_nodes() {
   const int32_t bilinear = b.add(
       PHX_MC_CAD_NODE_BSPLINE_SURFACE, {1, 1, 2, 2},
       concat({{0, 0, 1, 1}, {0, 0, 2, 2}, {0, 0, 0, 2, 1, 3, 0, 0.5, 3, 2, 2, 0}, {1, 1, 1, 1}}));
-  const int32_t rational = b.add(
-      PHX_MC_CAD_NODE_BSPLINE_SURFACE, {2, 1, 3, 2},
-      concat({{0, 0, 0, 1, 1, 1},
-              {0, 0, 1, 1},
-              {1, 0, 0, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 0, 0, 1, 1},
-              {1, 1, w, w, 1, 1}}));
+  const int32_t rational = b.add(PHX_MC_CAD_NODE_BSPLINE_SURFACE, {2, 1, 3, 2},
+                                 concat({{0, 0, 0, 1, 1, 1},
+                                         {0, 0, 1, 1},
+                                         {1, 0, 0, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 0, 0, 1, 1},
+                                         {1, 1, w, w, 1, 1}}));
   // One bicubic Bezier piece (identity extraction) and its mirror piece.
   std::vector<double> operators(2 * 16 * 16, 0.0);
   for (int piece = 0; piece < 2; ++piece)
-    for (int l = 0; l < 16; ++l) operators[256 * piece + 16 * l + l] = 1.0;
+    for (int l = 0; l < 16; ++l)
+      operators[256 * piece + 16 * l + l] = 1.0;
   std::vector<double> controls, weights;
   std::vector<int64_t> rows{2, 32, 16};
   for (int l = 0; l < 32; ++l) {
@@ -489,7 +555,8 @@ void spline_nodes() {
     controls.insert(controls.end(), {shift + a / 3.0, c / 3.0, std::sin(0.3 * l)});
     weights.push_back(1.0 + 0.1 * (l % 5));
   }
-  for (int64_t l = 0; l < 32; ++l) rows.push_back(l);
+  for (int64_t l = 0; l < 32; ++l)
+    rows.push_back(l);
   const int32_t tspline = b.add(PHX_MC_CAD_NODE_TSPLINE_SURFACE, rows,
                                 concat({{0, 1, 0, 1, 1, 2, 0, 1}, operators, controls, weights}));
   b.surfaces = {bilinear, rational, tspline};
@@ -497,12 +564,16 @@ void spline_nodes() {
   CadGeometry geometry;
   PHX_CHECK(geometry.bind(model) == PHX_MC_OK);
   EvaluationWorkspace workspace;
-  check_curve(geometry, bezier, [&](double t) {
-    std::vector<double> x(3, 0.0);
-    for (int i = 0; i < 4; ++i)
-      for (int k = 0; k < 3; ++k) x[k] += bernstein(3, i, t / 2.0) * bezier_points[3 * i + k];
-    return x;
-  }, 0.0001, 1.9999);
+  check_curve(
+      geometry, bezier,
+      [&](double t) {
+        std::vector<double> x(3, 0.0);
+        for (int i = 0; i < 4; ++i)
+          for (int k = 0; k < 3; ++k)
+            x[k] += bernstein(3, i, t / 2.0) * bezier_points[3 * i + k];
+        return x;
+      },
+      0.0001, 1.9999);
   for (double t = 0.0; t <= 1.0; t += 0.03125) {
     double jet[6];
     PHX_CHECK(geometry.jets(quarter, &t, 2, jet, workspace));
@@ -513,15 +584,18 @@ void spline_nodes() {
   const double outside = 1.5;
   double jet[9];
   PHX_CHECK(!geometry.jets(quarter, &outside, 0, jet, workspace));
-  check_surface(geometry, bilinear, [](double u, double v) {
-    const double s = v / 2.0;
-    const Vector p00{0, 0, 0}, p01{2, 1, 3}, p10{0, 0.5, 3}, p11{2, 2, 0};
-    Vector x{};
-    for (int k = 0; k < 3; ++k)
-      x[k] = (1 - u) * (1 - s) * p00[k] + (1 - u) * s * p01[k] + u * (1 - s) * p10[k] +
-             u * s * p11[k];
-    return x;
-  }, 0.001, 0.999, 0.001, 1.999);
+  check_surface(
+      geometry, bilinear,
+      [](double u, double v) {
+        const double s = v / 2.0;
+        const Vector p00{0, 0, 0}, p01{2, 1, 3}, p10{0, 0.5, 3}, p11{2, 2, 0};
+        Vector x{};
+        for (int k = 0; k < 3; ++k)
+          x[k] = (1 - u) * (1 - s) * p00[k] + (1 - u) * s * p01[k] + u * (1 - s) * p10[k] +
+                 u * s * p11[k];
+        return x;
+      },
+      0.001, 0.999, 0.001, 1.999);
   for (double u = 0.0; u <= 1.0; u += 0.0625) {
     const double point[2] = {u, 0.5};
     double surface[18];
@@ -545,7 +619,8 @@ void spline_nodes() {
         const int l = base + 4 * a + c;
         const double basis = bernstein(3, a, s) * bernstein(3, c, v) * weights[l];
         denominator += basis;
-        for (int k = 0; k < 3; ++k) numerator[k] += basis * controls[3 * l + k];
+        for (int k = 0; k < 3; ++k)
+          numerator[k] += basis * controls[3 * l + k];
       }
     return scaled(1.0 / denominator, numerator);
   };
@@ -556,7 +631,8 @@ void spline_nodes() {
   double value[3];
   PHX_CHECK(geometry.jets(tspline, seam, 0, value, workspace));
   const Vector expected = bezier_patch(1.0, 0.25);
-  for (int k = 0; k < 3; ++k) PHX_CHECK_NEAR(value[k], expected[k], 8 * kEpsilon);
+  for (int k = 0; k < 3; ++k)
+    PHX_CHECK_NEAR(value[k], expected[k], 8 * kEpsilon);
   const double beyond[2] = {2.5, 0.5};
   PHX_CHECK(!geometry.jets(tspline, beyond, 0, value, workspace));
   // Interval jets contain point jets on boxes inside a piece and across the break.
@@ -569,8 +645,8 @@ void spline_nodes() {
     const double lo[2] = {box[0], box[2]}, hi[2] = {box[1], box[3]};
     for (int order = 0; order <= 2; ++order) {
       double lower[18], upper[18], jet[18];
-      PHX_CHECK(geometry.interval_jets(tspline, lo, hi, order, lower, upper,
-                                       interval_workspace) == PHX_MC_OK);
+      PHX_CHECK(geometry.interval_jets(tspline, lo, hi, order, lower, upper, interval_workspace) ==
+                PHX_MC_OK);
       const int count = 3 * (order + 1) * (order + 2) / 2;
       for (int i = 0; i <= 12; ++i)
         for (int j = 0; j <= 12; ++j) {
@@ -590,10 +666,8 @@ void spline_nodes() {
 // (sqrt(1 - 0.36 cos^2), 0.6 cos, 0.6 sin).
 void intersection_chart() {
   Builder b;
-  const int32_t large = b.add_template(
-      "cylinder", {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1.0});
-  const int32_t small = b.add_template(
-      "cylinder", {0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0.6});
+  const int32_t large = b.add_template("cylinder", {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1.0});
+  const int32_t small = b.add_template("cylinder", {0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0.6});
   const auto closed = [](double theta) {
     const double y = 0.6 * std::cos(theta), z = 0.6 * std::sin(theta);
     return Vector{std::sqrt(1.0 - y * y), y, z};
@@ -614,7 +688,8 @@ void intersection_chart() {
   reals.insert(reals.end(), end.begin(), end.end());
   reals.insert(reals.end(), {-1.0, -1.0, theta0, 0.5, 1.0, 1.0, theta1, 1.0});
   reals.insert(reals.end(), inverse, inverse + 9);
-  const int32_t point = b.add(PHX_MC_CAD_NODE_INTERSECTION, {large, small, 1, 0, -1, -1, 0, 2}, reals);
+  const int32_t point =
+      b.add(PHX_MC_CAD_NODE_INTERSECTION, {large, small, 1, 0, -1, -1, 0, 2}, reals);
   const int32_t first_uv =
       b.add(PHX_MC_CAD_NODE_INTERSECTION, {large, small, 1, 1, 0, -1, 0, 2}, reals);
   std::vector<double> reversed_reals = reals;
@@ -625,18 +700,27 @@ void intersection_chart() {
   CadGeometry geometry;
   PHX_CHECK(geometry.bind(model) == PHX_MC_OK);
   const auto theta = [&](double t) { return theta0 + t * (theta1 - theta0); };
-  check_curve(geometry, point, [&](double t) {
-    const Vector x = closed(theta(t));
-    return std::vector<double>{x[0], x[1], x[2]};
-  }, 0.0, 1.0, 8.0);
-  check_curve(geometry, first_uv, [&](double t) {
-    const auto q = coordinates(theta(t));
-    return std::vector<double>{q[0], q[1]};
-  }, 0.0, 1.0, 8.0);
-  check_curve(geometry, second_uv, [&](double t) {
-    const auto q = coordinates(theta(1.0 - t));
-    return std::vector<double>{q[2], q[3]};
-  }, 0.0, 1.0, 8.0);
+  check_curve(
+      geometry, point,
+      [&](double t) {
+        const Vector x = closed(theta(t));
+        return std::vector<double>{x[0], x[1], x[2]};
+      },
+      0.0, 1.0, 8.0);
+  check_curve(
+      geometry, first_uv,
+      [&](double t) {
+        const auto q = coordinates(theta(t));
+        return std::vector<double>{q[0], q[1]};
+      },
+      0.0, 1.0, 8.0);
+  check_curve(
+      geometry, second_uv,
+      [&](double t) {
+        const auto q = coordinates(theta(1.0 - t));
+        return std::vector<double>{q[2], q[3]};
+      },
+      0.0, 1.0, 8.0);
   EvaluationWorkspace workspace;
   const double outside = 1.25;
   double jet[9];
@@ -664,7 +748,8 @@ void intersection_chart() {
         }
         if (node == point) {
           const Vector x = closed(theta(range[0]));
-          for (int k = 0; k < 3; ++k) PHX_CHECK(lower[k] <= x[k] && x[k] <= upper[k]);
+          for (int k = 0; k < 3; ++k)
+            PHX_CHECK(lower[k] <= x[k] && x[k] <= upper[k]);
         }
       }
   }
@@ -683,12 +768,12 @@ void intersection_chart() {
 void spline_interval_nodes() {
   Builder b;
   const std::vector<double> knots{0, 0, 0, 0.5, 1, 1, 1};
-  const int32_t curve = b.add(PHX_MC_CAD_NODE_BSPLINE_CURVE, {2, 4, 3},
-      concat({knots, {0, 0, 0, 0.2, 0.7, 0.1, 0.8, 0.4, 0.3, 1, 1, 0},
-              {1, 0.7, 1.2, 1}}));
-  const int32_t surface = b.add(PHX_MC_CAD_NODE_BSPLINE_SURFACE, {1, 1, 2, 2},
-      {0, 0, 1, 1, 0, 0, 1, 1,
-       0, 0, 0, 0, 1, 0.2, 1, 0, 0.3, 1, 1, 0.5, 1, 0.7, 1.2, 1});
+  const int32_t curve =
+      b.add(PHX_MC_CAD_NODE_BSPLINE_CURVE, {2, 4, 3},
+            concat({knots, {0, 0, 0, 0.2, 0.7, 0.1, 0.8, 0.4, 0.3, 1, 1, 0}, {1, 0.7, 1.2, 1}}));
+  const int32_t surface =
+      b.add(PHX_MC_CAD_NODE_BSPLINE_SURFACE, {1, 1, 2, 2},
+            {0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0.2, 1, 0, 0.3, 1, 1, 0.5, 1, 0.7, 1.2, 1});
   b.surfaces = {surface};
   b.curves = {curve};
   const phx_mc_cad_model model = b.model();
@@ -703,13 +788,11 @@ void spline_interval_nodes() {
   for (int node : {curve, surface}) {
     for (int order = 0; order <= 2; ++order) {
       double lower[18], upper[18], jet[18];
-      PHX_CHECK(geometry.interval_jets(node, lo, hi, order, lower, upper, workspace) ==
-                PHX_MC_OK);
+      PHX_CHECK(geometry.interval_jets(node, lo, hi, order, lower, upper, workspace) == PHX_MC_OK);
       const int count = 3 * (node == curve ? order + 1 : (order + 1) * (order + 2) / 2);
       for (int i = 0; i <= 20; ++i)
         for (int j = 0; j <= (node == curve ? 0 : 20); ++j) {
-          const double uv[2] = {lo[0] + (hi[0] - lo[0]) * i / 20,
-                                lo[1] + (hi[1] - lo[1]) * j / 20};
+          const double uv[2] = {lo[0] + (hi[0] - lo[0]) * i / 20, lo[1] + (hi[1] - lo[1]) * j / 20};
           PHX_CHECK(geometry.jets(node, uv, order, jet, point_workspace));
           for (int k = 0; k < count; ++k) {
             PHX_CHECK(lower[k] <= jet[k]);
@@ -727,16 +810,16 @@ void spline_bernstein_enclosure_reference() {
   const double third = 1.0 / 3.0;
   Builder b;
   const int32_t surface = b.add(PHX_MC_CAD_NODE_BSPLINE_SURFACE, {1, 1, 2, 2},
-      {0, 0, 1, 1, 0, 0, 1, 1, 0, 0, third, 0, 1, third,
-       1, 0, third, 1, 1, third, 1, third, 2 * third, 1});
+                                {0, 0,     1, 1, 0,     0, 1, 1,     0, 0,     third,     0,
+                                 1, third, 1, 0, third, 1, 1, third, 1, third, 2 * third, 1});
   b.surfaces = {surface};
   const phx_mc_cad_model model = b.model();
   CadGeometry geometry;
   PHX_CHECK(geometry.bind(model) == PHX_MC_OK);
   std::vector<double> lower_coefficients = b.reals, upper_coefficients = b.reals;
   for (int i : {10, 13, 16, 19, 21, 22})
-    upper_coefficients[i] = std::nextafter(upper_coefficients[i],
-                                           std::numeric_limits<double>::infinity());
+    upper_coefficients[i] =
+        std::nextafter(upper_coefficients[i], std::numeric_limits<double>::infinity());
   phx::mc::cad::IntervalEvaluationWorkspace workspace;
   workspace.coefficient_lower = lower_coefficients.data();
   workspace.coefficient_upper = upper_coefficients.data();
@@ -745,8 +828,8 @@ void spline_bernstein_enclosure_reference() {
   const double box_upper[2][2] = {{1, 0.5}, {0.5, 1}};
   for (int row = 0; row < 2; ++row) {
     double lower[18], upper[18];
-    PHX_CHECK(geometry.interval_jets(surface, box_lower[row], box_upper[row], 2,
-                                     lower, upper, workspace) == PHX_MC_OK);
+    PHX_CHECK(geometry.interval_jets(surface, box_lower[row], box_upper[row], 2, lower, upper,
+                                     workspace) == PHX_MC_OK);
     // The native denominator uses the positive-weight convex hull.
     PHX_CHECK(lower_coefficients[21] <= reference[row][0]);
     PHX_CHECK(upper_coefficients[20] >= reference[row][1]);
@@ -766,7 +849,8 @@ void entry_point() {
       b.add_template("cylinder", concat({v3(kOrigin), v3(kE1), v3(kE2), v3(kAxis), {radius}}));
   const int32_t torus = b.add_template(
       "torus", concat({v3(kOrigin), v3(kE1), v3(kE2), v3(kAxis), {radius}, {minor}}));
-  const int32_t circle = b.add_template("circle3", concat({v3(kOrigin), v3(kE1), v3(kE2), {radius}}));
+  const int32_t circle =
+      b.add_template("circle3", concat({v3(kOrigin), v3(kE1), v3(kE2), {radius}}));
   const int32_t pcurve = b.add_template("line2", {0.0, 0.0, 1.0, 0.5});
   b.surfaces = {sphere, cylinder, torus};
   b.curves = {circle};
@@ -802,24 +886,24 @@ void entry_point() {
   PHX_CHECK(out[0] == 0.7 && out[1] == 0.35 && out[2] == 1.0 && out[3] == 0.5 && out[4] == 0.0);
   PHX_CHECK(phx_mc_cad_geometry_evaluate(&model, PHX_MC_CAD_PCURVE, 0, 1, &t,
                                          PHX_MC_CAD_DIFFERENTIAL, out) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(phx_mc_cad_geometry_evaluate(&model, PHX_MC_CAD_SURFACE, 3, 1, uv,
-                                         PHX_MC_CAD_VALUE, out) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(phx_mc_cad_geometry_evaluate(nullptr, PHX_MC_CAD_SURFACE, 0, 1, uv,
-                                         PHX_MC_CAD_VALUE, out) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_cad_geometry_evaluate(&model, PHX_MC_CAD_SURFACE, 3, 1, uv, PHX_MC_CAD_VALUE,
+                                         out) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_cad_geometry_evaluate(nullptr, PHX_MC_CAD_SURFACE, 0, 1, uv, PHX_MC_CAD_VALUE,
+                                         out) == PHX_MC_INVALID_ARGUMENT);
   // A child that does not precede its parent, and a template of the wrong arity.
   Builder bad;
   bad.add(PHX_MC_CAD_NODE_OFFSET_SURFACE, {1}, {0.5});
   bad.add_template("sphere", concat({v3(kOrigin), v3(kE1), v3(kE2), v3(kAxis), {radius}}));
   bad.surfaces = {0};
   phx_mc_cad_model broken = bad.model();
-  PHX_CHECK(phx_mc_cad_geometry_evaluate(&broken, PHX_MC_CAD_SURFACE, 0, 1, uv,
-                                         PHX_MC_CAD_VALUE, out) == PHX_MC_INVALID_INPUT);
+  PHX_CHECK(phx_mc_cad_geometry_evaluate(&broken, PHX_MC_CAD_SURFACE, 0, 1, uv, PHX_MC_CAD_VALUE,
+                                         out) == PHX_MC_INVALID_INPUT);
   Builder short_template;
   short_template.add_template("sphere", {0.0, 1.0});
   short_template.surfaces = {0};
   phx_mc_cad_model truncated = short_template.model();
-  PHX_CHECK(phx_mc_cad_geometry_evaluate(&truncated, PHX_MC_CAD_SURFACE, 0, 1, uv,
-                                         PHX_MC_CAD_VALUE, out) == PHX_MC_INVALID_INPUT);
+  PHX_CHECK(phx_mc_cad_geometry_evaluate(&truncated, PHX_MC_CAD_SURFACE, 0, 1, uv, PHX_MC_CAD_VALUE,
+                                         out) == PHX_MC_INVALID_INPUT);
 }
 
 }  // namespace

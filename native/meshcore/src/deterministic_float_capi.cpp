@@ -18,15 +18,15 @@ namespace {
 using phx::mc::addressable;
 
 template <class Kernel>
-int32_t map_scalars(int64_t count, const double* values, double* results,
-                    Kernel kernel) noexcept {
+int32_t map_scalars(int64_t count, const double* values, double* results, Kernel kernel) noexcept {
   if (!addressable(count, 1, sizeof(double)) ||
       (count > 0 && (values == nullptr || results == nullptr))) {
     return PHX_MC_INVALID_ARGUMENT;
   }
   const phx::mc::GradualNearestScope mode;
   if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-  for (int64_t row = 0; row < count; ++row) results[row] = kernel(values[row]);
+  for (int64_t row = 0; row < count; ++row)
+    results[row] = kernel(values[row]);
   return PHX_MC_OK;
 }
 
@@ -51,17 +51,15 @@ int32_t phx_mc_deterministic_log(int64_t count, const double* values, double* re
   return map_scalars(count, values, results, phx::mc::deterministic::log);
 }
 
-int32_t phx_mc_deterministic_pow_two_thirds(int64_t count, const double* values,
-                                            double* results) {
+int32_t phx_mc_deterministic_pow_two_thirds(int64_t count, const double* values, double* results) {
   return map_scalars(count, values, results, phx::mc::deterministic::pow_two_thirds);
 }
 
-int32_t phx_mc_deterministic_symmetric_eigen3(int64_t count, const double* matrices,
-                                              double* values, double* vectors,
-                                              int8_t* converged) {
+int32_t phx_mc_deterministic_symmetric_eigen3(int64_t count, const double* matrices, double* values,
+                                              double* vectors, int8_t* converged) {
   if (!addressable(count, 9, sizeof(double)) ||
-      (count > 0 && (matrices == nullptr || values == nullptr || vectors == nullptr ||
-                     converged == nullptr))) {
+      (count > 0 &&
+       (matrices == nullptr || values == nullptr || vectors == nullptr || converged == nullptr))) {
     return PHX_MC_INVALID_ARGUMENT;
   }
   const phx::mc::GradualNearestScope mode;

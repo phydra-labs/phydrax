@@ -58,27 +58,28 @@ constexpr double kArctangentHalfLow = 0x1.a2b7f222f65e2p-56;
 
 // c_1, c_3, ..., c_25 and c_2, c_4, ..., c_26 of the arcsine series, each the
 // binary64 value nearest the rational.
-constexpr double kEven[13] = {
-    0x1.5555555555555p-3, 0x1.6db6db6db6db7p-5, 0x1.6e8ba2e8ba2e9p-6, 0x1.c99999999999ap-7,
-    0x1.3fde50d79435ep-7, 0x1.df3bd37a6f4dfp-8, 0x1.782dda12f684cp-8, 0x1.31683bdef7bdfp-8,
-    0x1.fcaf8fb6db6dbp-9, 0x1.b026f57b13b14p-9, 0x1.750de64d7d05fp-9, 0x1.464c0950f7d47p-9,
-    0x1.208d3570ae5a6p-9};
-constexpr double kOdd[13] = {
-    0x1.3333333333333p-4, 0x1.f1c71c71c71c7p-6, 0x1.1c4ec4ec4ec4fp-6, 0x1.7a87878787878p-7,
-    0x1.12ef3cf3cf3cfp-7, 0x1.a6863d70a3d71p-8, 0x1.51ba308d3dcb1p-8, 0x1.15ee9d45d1746p-8,
-    0x1.d3d2a8e0dd67dp-9, 0x1.90cb77f60c7cep-9, 0x1.5c5f56efaaaabp-9, 0x1.3275586c5f2f0p-9,
-    0x1.1052bc5fa960ap-9};
+constexpr double kEven[13] = {0x1.5555555555555p-3, 0x1.6db6db6db6db7p-5, 0x1.6e8ba2e8ba2e9p-6,
+                              0x1.c99999999999ap-7, 0x1.3fde50d79435ep-7, 0x1.df3bd37a6f4dfp-8,
+                              0x1.782dda12f684cp-8, 0x1.31683bdef7bdfp-8, 0x1.fcaf8fb6db6dbp-9,
+                              0x1.b026f57b13b14p-9, 0x1.750de64d7d05fp-9, 0x1.464c0950f7d47p-9,
+                              0x1.208d3570ae5a6p-9};
+constexpr double kOdd[13] = {0x1.3333333333333p-4, 0x1.f1c71c71c71c7p-6, 0x1.1c4ec4ec4ec4fp-6,
+                             0x1.7a87878787878p-7, 0x1.12ef3cf3cf3cfp-7, 0x1.a6863d70a3d71p-8,
+                             0x1.51ba308d3dcb1p-8, 0x1.15ee9d45d1746p-8, 0x1.d3d2a8e0dd67dp-9,
+                             0x1.90cb77f60c7cep-9, 0x1.5c5f56efaaaabp-9, 0x1.3275586c5f2f0p-9,
+                             0x1.1052bc5fa960ap-9};
 // 1/3, -1/5, 1/7, ..., -1/29.
 constexpr double kArctangent[14] = {
-    0x1.5555555555555p-2,  -0x1.999999999999ap-3, 0x1.2492492492492p-3,  -0x1.c71c71c71c71cp-4,
-    0x1.745d1745d1746p-4,  -0x1.3b13b13b13b14p-4, 0x1.1111111111111p-4,  -0x1.e1e1e1e1e1e1ep-5,
-    0x1.af286bca1af28p-5,  -0x1.8618618618618p-5, 0x1.642c8590b2164p-5,  -0x1.47ae147ae147bp-5,
-    0x1.2f684bda12f68p-5,  -0x1.1a7b9611a7b96p-5};
+    0x1.5555555555555p-2, -0x1.999999999999ap-3, 0x1.2492492492492p-3, -0x1.c71c71c71c71cp-4,
+    0x1.745d1745d1746p-4, -0x1.3b13b13b13b14p-4, 0x1.1111111111111p-4, -0x1.e1e1e1e1e1e1ep-5,
+    0x1.af286bca1af28p-5, -0x1.8618618618618p-5, 0x1.642c8590b2164p-5, -0x1.47ae147ae147bp-5,
+    0x1.2f684bda12f68p-5, -0x1.1a7b9611a7b96p-5};
 
 template <std::size_t Count>
 double horner(const double (&coefficients)[Count], double z) noexcept {
   double total = coefficients[Count - 1];
-  for (std::size_t index = Count - 1; index-- > 0;) total = total * z + coefficients[index];
+  for (std::size_t index = Count - 1; index-- > 0;)
+    total = total * z + coefficients[index];
   return total;
 }
 
@@ -146,9 +147,8 @@ double between(double across, double along) noexcept {
 double arctangent2(double ordinate, double abscissa) noexcept {
   if (!std::isfinite(ordinate) || !std::isfinite(abscissa)) return kNaN;
   const double magnitude = std::fabs(ordinate);
-  const double angle = magnitude == 0.0 && abscissa == 0.0
-                           ? (std::signbit(abscissa) ? kPi : 0.0)
-                           : between(magnitude, abscissa);
+  const double angle = magnitude == 0.0 && abscissa == 0.0 ? (std::signbit(abscissa) ? kPi : 0.0)
+                                                           : between(magnitude, abscissa);
   return std::copysign(angle, ordinate);
 }
 

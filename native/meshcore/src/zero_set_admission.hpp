@@ -60,9 +60,9 @@ class IntervalBoxProgram {
   // bound events and required continuity are cleared.
   int32_t bind(const int64_t* instructions, int64_t instruction_count, const int64_t* indices,
                int64_t index_count, const double* parameters, int64_t parameter_count,
-               const double* workspace_lower, const double* workspace_upper,
-               int64_t workspace_size, const int64_t* outputs, int64_t output_count,
-               const int64_t* guards, int64_t guard_count);
+               const double* workspace_lower, const double* workspace_upper, int64_t workspace_size,
+               const int64_t* outputs, int64_t output_count, const int64_t* guards,
+               int64_t guard_count);
   // Binds f's branch-evidence events (rows over this program's workspace,
   // one box) once, validated; PHX_MC_OK or the refusal status.
   int32_t bind_events(const int64_t* events, int64_t event_count);
@@ -158,10 +158,9 @@ class ZeroSetBandAdmission final {
   // One unsplit piece: the residual/gradient bound over its (widened) box.
   double piece_distance(const Point& a, const Point& b, const Point& c,
                         const std::array<VertexEvidence, 3>& evidence) const;
-  bool translated_field(const Point& a, const Point& b, const Point& c,
-                        const Point& displacement, double sign, Interval& field) const;
-  double extrusion_distance(const Point& a, const Point& b, const Point& c,
-                            double radius) const;
+  bool translated_field(const Point& a, const Point& b, const Point& c, const Point& displacement,
+                        double sign, Interval& field) const;
+  double extrusion_distance(const Point& a, const Point& b, const Point& c, double radius) const;
   // Certified: no point of the piece lies within the tolerance of Z.
   bool piece_refuted(const Point& a, const Point& b, const Point& c) const;
   // No piece proof certifies this single point (see the definition).

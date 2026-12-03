@@ -29,17 +29,21 @@ bool outside(const Triangle& a, const Triangle& b) {
   }
   return false;
 }
-bool overlap(const Triangle& a, const Triangle& b) {
-  return !outside(a, b) && !outside(b, a);
-}
+bool overlap(const Triangle& a, const Triangle& b) { return !outside(a, b) && !outside(b, a); }
 struct Fraction {
-  int64_t n;
-  int64_t d;
-  Fraction(int64_t numerator = 0, int64_t denominator = 1) : n(numerator), d(denominator) {
+  int64_t n = 0;
+  int64_t d = 1;
+  Fraction() = default;
+  explicit Fraction(int64_t numerator) : n(numerator), d(1) {}
+  Fraction(int64_t numerator, int64_t denominator) : n(numerator), d(denominator) {
     PHX_CHECK(d != 0);
-    if (d < 0) { n = -n; d = -d; }
+    if (d < 0) {
+      n = -n;
+      d = -d;
+    }
     const int64_t divisor = std::gcd(n < 0 ? -n : n, d);
-    n /= divisor; d /= divisor;
+    n /= divisor;
+    d /= divisor;
   }
 };
 Fraction operator+(Fraction a, Fraction b) { return {a.n * b.d + b.n * a.d, a.d * b.d}; }
@@ -47,7 +51,9 @@ Fraction operator-(Fraction a, Fraction b) { return {a.n * b.d - b.n * a.d, a.d 
 Fraction operator*(Fraction a, Fraction b) { return {a.n * b.n, a.d * b.d}; }
 Fraction operator/(Fraction a, Fraction b) { return {a.n * b.d, a.d * b.n}; }
 bool operator==(Fraction a, Fraction b) { return a.n == b.n && a.d == b.d; }
-struct RationalPoint { Fraction x, y; };
+struct RationalPoint {
+  Fraction x, y;
+};
 Fraction orient(RationalPoint a, RationalPoint b, RationalPoint c) {
   return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
 }
@@ -63,7 +69,8 @@ Fraction area(const std::vector<RationalPoint>& polygon) {
 }
 std::vector<RationalPoint> points(const Triangle& triangle) {
   std::vector<RationalPoint> out;
-  for (const Point& p : triangle) out.push_back({Fraction(p[0]), Fraction(p[1])});
+  for (const Point& p : triangle)
+    out.push_back({Fraction(p[0]), Fraction(p[1])});
   return out;
 }
 Fraction intersection(const Triangle& subject, const Triangle& clip) {
@@ -95,12 +102,15 @@ Fraction intersection(const Triangle& subject, const Triangle& clip) {
 std::array<int64_t, 3> reference(const std::vector<Triangle>& rows,
                                  const std::vector<Triangle>& declared) {
   Fraction target_area, source_area;
-  for (const auto& t : rows) target_area = target_area + area(points(t));
-  for (const auto& t : declared) source_area = source_area + area(points(t));
+  for (const auto& t : rows)
+    target_area = target_area + area(points(t));
+  for (const auto& t : declared)
+    source_area = source_area + area(points(t));
   if (declared.empty() || !(target_area == source_area)) return {1, -1, -1};
   for (std::size_t row = 0; row < rows.size(); ++row) {
     Fraction covered;
-    for (const auto& source : declared) covered = covered + intersection(rows[row], source);
+    for (const auto& source : declared)
+      covered = covered + intersection(rows[row], source);
     if (!(covered == area(points(rows[row])))) return {2, static_cast<int64_t>(row), -1};
   }
   for (std::size_t first = 0; first < rows.size(); ++first)
@@ -109,9 +119,8 @@ std::array<int64_t, 3> reference(const std::vector<Triangle>& rows,
         return {3, static_cast<int64_t>(first), static_cast<int64_t>(second)};
   return {0, -1, -1};
 }
-std::array<int64_t, 3> run(const std::vector<Triangle>& rows,
-                           const std::vector<Triangle>& declared, int shift = 0,
-                           int64_t denominator = 1, bool bad_bounds = false) {
+std::array<int64_t, 3> run(const std::vector<Triangle>& rows, const std::vector<Triangle>& declared,
+                           int shift = 0, int64_t denominator = 1, bool bad_bounds = false) {
   std::vector<uint32_t> words;
   std::vector<int64_t> offsets{0};
   std::vector<int8_t> signs;
@@ -119,7 +128,8 @@ std::array<int64_t, 3> run(const std::vector<Triangle>& rows,
   const auto put = [&](int64_t value) {
     const uint64_t magnitude = static_cast<uint64_t>(value < 0 ? -value : value);
     if (magnitude != 0) {
-      for (int i = 0; i < shift / 32; ++i) words.push_back(0);
+      for (int i = 0; i < shift / 32; ++i)
+        words.push_back(0);
       const uint64_t shifted = magnitude << (shift % 32);
       words.push_back(static_cast<uint32_t>(shifted));
       if (shifted >> 32) words.push_back(static_cast<uint32_t>(shifted >> 32));
@@ -130,14 +140,19 @@ std::array<int64_t, 3> run(const std::vector<Triangle>& rows,
     for (const Triangle& triangle : *bank) {
       for (int axis = 0; axis < 2; ++axis) {
         int64_t lo = triangle[0][axis], hi = lo;
-        for (const Point& point : triangle) { lo = std::min(lo, point[axis]); hi = std::max(hi, point[axis]); }
+        for (const Point& point : triangle) {
+          lo = std::min(lo, point[axis]);
+          hi = std::max(hi, point[axis]);
+        }
         const double infinity = std::numeric_limits<double>::infinity();
         lower.push_back(denominator == 1 ? static_cast<double>(lo) : -infinity);
         upper.push_back(denominator == 1 ? static_cast<double>(hi) : infinity);
       }
-      for (const Point& point : triangle) for (int64_t value : point) {
-        signs.push_back(value < 0 ? -1 : 1); put(value);
-      }
+      for (const Point& point : triangle)
+        for (int64_t value : point) {
+          signs.push_back(value < 0 ? -1 : 1);
+          put(value);
+        }
     }
   }
   put(denominator);
@@ -151,10 +166,10 @@ std::array<int64_t, 3> run(const std::vector<Triangle>& rows,
   }
   int32_t verdict = -1;
   int64_t first = -1, second = -1;
-  const int32_t status = phx_mc_planar_partition(static_cast<int64_t>(rows.size()),
-      static_cast<int64_t>(declared.size()), static_cast<int64_t>(words.size()),
-      words.data(), offsets.data(), signs.data(), lower.data(), upper.data(),
-      &verdict, &first, &second);
+  const int32_t status = phx_mc_planar_partition(
+      static_cast<int64_t>(rows.size()), static_cast<int64_t>(declared.size()),
+      static_cast<int64_t>(words.size()), words.data(), offsets.data(), signs.data(), lower.data(),
+      upper.data(), &verdict, &first, &second);
   if (bad_bounds) {
     PHX_CHECK(status == PHX_MC_INVALID_ARGUMENT);
   } else {
@@ -168,20 +183,23 @@ void test_generated() {
     std::vector<Triangle> triangles;
     while (triangles.size() < 4) {
       Triangle t{};
-      for (Point& p : t) for (int64_t& x : p) x = static_cast<int64_t>(generator() % 9) - 4;
+      for (Point& p : t)
+        for (int64_t& x : p)
+          x = static_cast<int64_t>(generator() % 9) - 4;
       if (cross(t[0], t[1], t[2]) != 0) triangles.push_back(t);
     }
     int64_t first = -1;
     for (std::size_t i = 0; i < triangles.size(); ++i) {
       for (std::size_t j = 0; j < triangles.size(); ++j) {
         if (i != j && overlap(triangles[i], triangles[j])) {
-          first = static_cast<int64_t>(i); break;
+          first = static_cast<int64_t>(i);
+          break;
         }
       }
       if (first >= 0) break;
     }
-    const std::array<int64_t, 3> expected = first < 0 ? std::array<int64_t, 3>{0, -1, -1}
-                                                        : std::array<int64_t, 3>{2, first, -1};
+    const std::array<int64_t, 3> expected =
+        first < 0 ? std::array<int64_t, 3>{0, -1, -1} : std::array<int64_t, 3>{2, first, -1};
     PHX_CHECK(run(triangles, triangles) == expected);
   }
 }
@@ -204,7 +222,7 @@ void test_distinct_banks() {
   const Triangle d{{Point{0, 0}, Point{4, 4}, Point{0, 4}}};
   const Triangle outside_overlap{{Point{1, 0}, Point{5, 0}, Point{1, 4}}};
   const std::vector<Triangle> declared{a, b};
-  for (const std::vector<Triangle> rows :
+  for (const std::vector<Triangle>& rows :
        {std::vector<Triangle>{c, d}, std::vector<Triangle>{a, c},
         std::vector<Triangle>{a, outside_overlap}}) {
     const auto expected = reference(rows, declared);
@@ -220,11 +238,13 @@ void test_distinct_banks() {
     while (source.size() < 2) {
       Triangle triangle{};
       for (Point& p : triangle)
-        for (int64_t& x : p) x = static_cast<int64_t>(generator() % 5) - 2;
+        for (int64_t& x : p)
+          x = static_cast<int64_t>(generator() % 5) - 2;
       if (cross(triangle[0], triangle[1], triangle[2]) != 0) source.push_back(triangle);
     }
     auto rows = source;
-    for (Point& p : rows[trial % 2]) p[0] += 1;
+    for (Point& p : rows[trial % 2])
+      p[0] += 1;
     PHX_CHECK(run(rows, source, 0, trial % 2 == 0 ? 3 : 1) == reference(rows, source));
   }
 }
@@ -241,14 +261,18 @@ void test_high_offset_low_sign_bits() {
   std::vector<uint32_t> words;
   std::vector<int64_t> offsets{0};
   std::vector<int8_t> signs;
-  for (const auto& triangle : bank) for (const auto& point : triangle) {
-    for (const int64_t value : point) {
-      words.push_back(static_cast<uint32_t>(value));
-      words.push_back(0); words.push_back(0); words.push_back(0); words.push_back(1);
-      offsets.push_back(static_cast<int64_t>(words.size()));
-      signs.push_back(1);
+  for (const auto& triangle : bank)
+    for (const auto& point : triangle) {
+      for (const int64_t value : point) {
+        words.push_back(static_cast<uint32_t>(value));
+        words.push_back(0);
+        words.push_back(0);
+        words.push_back(0);
+        words.push_back(1);
+        offsets.push_back(static_cast<int64_t>(words.size()));
+        signs.push_back(1);
+      }
     }
-  }
   words.push_back(1);
   offsets.push_back(static_cast<int64_t>(words.size()));
   std::vector<double> lower(8, -std::numeric_limits<double>::infinity());
@@ -256,16 +280,18 @@ void test_high_offset_low_sign_bits() {
   int32_t verdict = -1;
   int64_t first = -1, second = -1;
   PHX_CHECK(phx_mc_planar_partition(2, 2, static_cast<int64_t>(words.size()), words.data(),
-      offsets.data(), signs.data(), lower.data(), upper.data(), &verdict, &first, &second) ==
-      PHX_MC_OK);
+                                    offsets.data(), signs.data(), lower.data(), upper.data(),
+                                    &verdict, &first, &second) == PHX_MC_OK);
   PHX_CHECK(verdict == 3 && first == 0 && second == 1);
 }
 // The true determinant is 2^255 + 2^127. A signed 256-bit wrapped
 // determinant is negative even though the exact orientation is positive.
 void test_overflowed_predicate_sign() {
   const std::array<std::array<int, 6>, 4> bank{{
-      {{0, 0, 1, 0, 0, 1}}, {{0, 0, 1, 0, 1, 1}},
-      {{0, 0, 1, 0, 0, 1}}, {{1, 1, 0, 1, 1, 0}},
+      {{0, 0, 1, 0, 0, 1}},
+      {{0, 0, 1, 0, 1, 1}},
+      {{0, 0, 1, 0, 0, 1}},
+      {{1, 1, 0, 1, 1, 0}},
   }};
   std::vector<uint32_t> words;
   std::vector<int64_t> offsets{0};
@@ -274,7 +300,8 @@ void test_overflowed_predicate_sign() {
     for (std::size_t coordinate = 0; coordinate < triangle.size(); ++coordinate) {
       const bool positive = triangle[coordinate] != 0;
       words.push_back(positive && coordinate % 2 == 1 ? 1 : 0);
-      words.push_back(0); words.push_back(0);
+      words.push_back(0);
+      words.push_back(0);
       words.push_back(positive && coordinate % 2 == 0 ? uint32_t{1} << 31 : 0);
       words.push_back(positive && coordinate % 2 == 1 ? 1 : 0);
       offsets.push_back(static_cast<int64_t>(words.size()));
@@ -288,8 +315,8 @@ void test_overflowed_predicate_sign() {
   int32_t verdict = -1;
   int64_t first = -1, second = -1;
   PHX_CHECK(phx_mc_planar_partition(2, 2, static_cast<int64_t>(words.size()), words.data(),
-      offsets.data(), signs.data(), lower.data(), upper.data(), &verdict, &first, &second) ==
-      PHX_MC_OK);
+                                    offsets.data(), signs.data(), lower.data(), upper.data(),
+                                    &verdict, &first, &second) == PHX_MC_OK);
   PHX_CHECK(verdict == 3 && first == 0 && second == 1);
 }
 void test_each_screen_bound() {
@@ -307,8 +334,8 @@ void test_each_screen_bound() {
         int32_t verdict = -1;
         int64_t first = -1, second = -1;
         const int32_t status = phx_mc_planar_partition(
-            1, 1, static_cast<int64_t>(words.size()), words.data(), offsets.data(),
-            signs.data(), lower.data(), upper.data(), &verdict, &first, &second);
+            1, 1, static_cast<int64_t>(words.size()), words.data(), offsets.data(), signs.data(),
+            lower.data(), upper.data(), &verdict, &first, &second);
         PHX_CHECK(status == PHX_MC_INVALID_ARGUMENT);
       }
     }

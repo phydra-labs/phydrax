@@ -26,10 +26,10 @@
 struct phx_mc_mesh {
   int32_t dimension = 0;
   int64_t input_point_count = 0;
-  std::vector<double> points;          // point_count x dimension
-  std::vector<int32_t> cells;          // cell_count x (dimension + 1)
-  std::vector<int32_t> vertex_map;     // input_point_count
-  std::vector<int32_t> cell_segments;  // cell_count x 3 (CDT) or empty
+  std::vector<double> points;               // point_count x dimension
+  std::vector<int32_t> cells;               // cell_count x (dimension + 1)
+  std::vector<int32_t> vertex_map;          // input_point_count
+  std::vector<int32_t> cell_segments;       // cell_count x 3 (CDT) or empty
   std::vector<int32_t> constraint_sources;  // input segment per constrained Steiner point
   std::vector<int32_t> constraint_parents;  // two endpoints of the split parent edge per point
   std::vector<double> constraint_ratios;    // split parameter from constraint_parents[2 * i]
@@ -172,7 +172,8 @@ inline std::pair<int32_t, std::vector<int32_t>> deduplicated_insertion_order(
   std::size_t start = 0;
   while (start < keys.size()) {
     std::size_t stop = start + 1;
-    while (stop < keys.size() && keys[stop].key == keys[start].key) ++stop;
+    while (stop < keys.size() && keys[stop].key == keys[start].key)
+      ++stop;
     if (stop == start + 1) {
       vertex_map[static_cast<std::size_t>(keys[start].index)] = keys[start].index;
       kept[written++] = keys[start];
@@ -186,7 +187,8 @@ inline std::pair<int32_t, std::vector<int32_t>> deduplicated_insertion_order(
     std::size_t first = start;
     while (first < stop) {
       std::size_t last = first + 1;
-      while (last < stop && same(keys[first].index, keys[last].index)) ++last;
+      while (last < stop && same(keys[first].index, keys[last].index))
+        ++last;
       std::size_t winner = first;
       if (weights != nullptr) {
         for (std::size_t k = first + 1; k < last; ++k) {
@@ -197,17 +199,15 @@ inline std::pair<int32_t, std::vector<int32_t>> deduplicated_insertion_order(
       for (std::size_t k = first; k < last; ++k) {
         const int32_t member = keys[k].index;
         vertex_map[static_cast<std::size_t>(member)] =
-            weights == nullptr || weights[member] == weights[representative] ? representative
-                                                                             : -1;
+            weights == nullptr || weights[member] == weights[representative] ? representative : -1;
       }
       kept[written++] = keys[winner];
       first = last;
     }
-    std::sort(kept.begin() + static_cast<std::ptrdiff_t>(run_written),
-              kept.begin() + static_cast<std::ptrdiff_t>(written),
-              [](const SpatialKey& left, const SpatialKey& right) {
-                return left.index < right.index;
-              });
+    std::sort(
+        kept.begin() + static_cast<std::ptrdiff_t>(run_written),
+        kept.begin() + static_cast<std::ptrdiff_t>(written),
+        [](const SpatialKey& left, const SpatialKey& right) { return left.index < right.index; });
     start = stop;
   }
   // A stable counting sort of the representatives by round (below 62),
@@ -220,7 +220,8 @@ inline std::pair<int32_t, std::vector<int32_t>> deduplicated_insertion_order(
   }
   std::partial_sum(starts.begin(), starts.end(), starts.begin());
   std::vector<int32_t> order(written);
-  for (std::size_t k = 0; k < written; ++k) order[starts[kept[k].round]++] = kept[k].index;
+  for (std::size_t k = 0; k < written; ++k)
+    order[starts[kept[k].round]++] = kept[k].index;
   return {PHX_MC_OK, std::move(order)};
 }
 
@@ -296,7 +297,8 @@ inline void canonicalize_triangles(phx_mc_mesh& mesh) {
   int32_t* cells = mesh.cells.data();
   int32_t* segments = mesh.cell_segments.data();
   int32_t largest = 0;
-  for (std::size_t k = 0; k < 3 * count; ++k) largest = std::max(largest, cells[k]);
+  for (std::size_t k = 0; k < 3 * count; ++k)
+    largest = std::max(largest, cells[k]);
   // Group bounds fit 32 bits: there are at most 2 kMaxMeshPoints triangles.
   std::vector<std::uint32_t> offsets(static_cast<std::size_t>(largest) + 2, 0);
   // The rotation that brings the smallest of three distinct values first,
@@ -339,7 +341,8 @@ inline void canonicalize_triangles(phx_mc_mesh& mesh) {
         const std::uint32_t cell = order[at];
         const std::uint64_t key = rest(cell);
         std::size_t to = at;
-        for (; to > begin && rest(order[to - 1]) > key; --to) order[to] = order[to - 1];
+        for (; to > begin && rest(order[to - 1]) > key; --to)
+          order[to] = order[to - 1];
         order[to] = cell;
       }
     }
@@ -371,27 +374,29 @@ inline int32_t canonicalize_cells(phx_mc_mesh& mesh, int32_t parallelism) {
   // place in a cell is unpredictable).
   const auto smallest = [](const int32_t* values, int size) {
     int position = 0;
-    for (int k = 1; k < size; ++k) position = values[k] < values[position] ? k : position;
+    for (int k = 1; k < size; ++k)
+      position = values[k] < values[position] ? k : position;
     return position;
   };
   const ParallelRequest request{65536, static_cast<uint32_t>(parallelism)};
-  int32_t status = parallel_for(count, request, [&](std::size_t first, std::size_t last,
-                                                    ChunkContext&) {
-    for (std::size_t cell = first; cell < last; ++cell) {
-      int32_t* v = mesh.cells.data() + cell * 4;
-      // Even permutations of a tetrahedron: the double transposition that
-      // brings the minimum to slot 0, then the rotation of the remaining
-      // three that brings their minimum to slot 1.
-      static constexpr int kLead[4][4] = {{0, 1, 2, 3}, {1, 0, 3, 2}, {2, 3, 0, 1}, {3, 2, 1, 0}};
-      const int* lead = kLead[smallest(v, 4)];
-      const int32_t w[4] = {v[lead[0]], v[lead[1]], v[lead[2]], v[lead[3]]};
-      const int second = smallest(w + 1, 3);
-      v[0] = w[0];
-      v[1] = w[1 + second];
-      v[2] = w[1 + (second + 1) % 3];
-      v[3] = w[1 + (second + 2) % 3];
-    }
-  });
+  int32_t status =
+      parallel_for(count, request, [&](std::size_t first, std::size_t last, ChunkContext&) {
+        for (std::size_t cell = first; cell < last; ++cell) {
+          int32_t* v = mesh.cells.data() + cell * 4;
+          // Even permutations of a tetrahedron: the double transposition that
+          // brings the minimum to slot 0, then the rotation of the remaining
+          // three that brings their minimum to slot 1.
+          static constexpr int kLead[4][4] = {
+              {0, 1, 2, 3}, {1, 0, 3, 2}, {2, 3, 0, 1}, {3, 2, 1, 0}};
+          const int* lead = kLead[smallest(v, 4)];
+          const int32_t w[4] = {v[lead[0]], v[lead[1]], v[lead[2]], v[lead[3]]};
+          const int second = smallest(w + 1, 3);
+          v[0] = w[0];
+          v[1] = w[1 + second];
+          v[2] = w[1 + (second + 1) % 3];
+          v[3] = w[1 + (second + 2) % 3];
+        }
+      });
   if (status != PHX_MC_OK) return status;
   // Lexicographic order: a counting sort of the rows by first vertex, then
   // each first vertex's few rows ordered by the other three (distinct) by
@@ -400,9 +405,11 @@ inline int32_t canonicalize_cells(phx_mc_mesh& mesh, int32_t parallelism) {
   constexpr std::size_t kRankGroup = 64;
   const int32_t* cells = mesh.cells.data();
   int32_t largest = 1;
-  for (std::size_t k = 0; k < 4 * count; ++k) largest = std::max(largest, cells[k]);
+  for (std::size_t k = 0; k < 4 * count; ++k)
+    largest = std::max(largest, cells[k]);
   int bits = 1;
-  while ((std::uint64_t{1} << bits) <= static_cast<std::uint64_t>(largest)) ++bits;
+  while ((std::uint64_t{1} << bits) <= static_cast<std::uint64_t>(largest))
+    ++bits;
   const auto vertices = static_cast<std::size_t>(largest) + 1;
   std::vector<std::uint32_t> offsets(vertices + 1, 0);
   for (std::size_t cell = 0; cell < count; ++cell) {
@@ -417,23 +424,22 @@ inline int32_t canonicalize_cells(phx_mc_mesh& mesh, int32_t parallelism) {
       std::copy_n(row, 4, sorted.data() + 4 * cursor[static_cast<std::size_t>(row[0])]++);
     }
   }
-  status = parallel_for(
-      vertices, ParallelRequest{4096, static_cast<uint32_t>(parallelism)},
-      [&](std::size_t first, std::size_t last, ChunkContext&) {
-        std::vector<int32_t> scratch;
-        std::vector<std::size_t> digits;
-        for (std::size_t vertex = first; vertex < last; ++vertex) {
-          const std::size_t begin = offsets[vertex];
-          const std::size_t size = offsets[vertex + 1] - begin;
-          int32_t* rows = sorted.data() + 4 * begin;
-          if (size > kRankGroup) {
-            scratch.resize(4 * size);
-            radix_sort_rows<4>(rows, scratch.data(), size, 1, 4, bits, digits);
-          } else if (size > 1) {
-            rank_sort_group<4, kRankGroup>(rows, size, 4);
-          }
-        }
-      });
+  status = parallel_for(vertices, ParallelRequest{4096, static_cast<uint32_t>(parallelism)},
+                        [&](std::size_t first, std::size_t last, ChunkContext&) {
+                          std::vector<int32_t> scratch;
+                          std::vector<std::size_t> digits;
+                          for (std::size_t vertex = first; vertex < last; ++vertex) {
+                            const std::size_t begin = offsets[vertex];
+                            const std::size_t size = offsets[vertex + 1] - begin;
+                            int32_t* rows = sorted.data() + 4 * begin;
+                            if (size > kRankGroup) {
+                              scratch.resize(4 * size);
+                              radix_sort_rows<4>(rows, scratch.data(), size, 1, 4, bits, digits);
+                            } else if (size > 1) {
+                              rank_sort_group<4, kRankGroup>(rows, size, 4);
+                            }
+                          }
+                        });
   if (status != PHX_MC_OK) return status;
   mesh.cells.swap(sorted);
   return PHX_MC_OK;
@@ -448,8 +454,7 @@ int32_t triangulate_2d(int64_t point_count, const double* points, const double* 
 // An explicit finite-cell budget is checked during serial insertion, before
 // export. Exceeding it refuses with PHX_MC_CAPACITY_EXCEEDED and no mesh.
 int32_t triangulate_3d(int64_t point_count, const double* points, const double* weights,
-                       bool weighted, bool canonical, phx_mc_mesh** mesh,
-                       int32_t parallelism,
+                       bool weighted, bool canonical, phx_mc_mesh** mesh, int32_t parallelism,
                        std::size_t finite_limit = std::numeric_limits<std::size_t>::max());
 
 }  // namespace phx::mc

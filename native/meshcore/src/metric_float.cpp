@@ -54,7 +54,7 @@ double distance(const double* p, const double* q) noexcept {
 
 // det(p1 - p0, p2 - p0, p3 - p0) by cofactors of the first row.
 double corner_determinant(const double* a, const double* b, const double* c,
-                         const double* d) noexcept {
+                          const double* d) noexcept {
   const double* corners[3] = {b, c, d};
   double rows[9];
   for (std::size_t row = 0; row < 3; ++row) {
@@ -74,7 +74,8 @@ bool logarithm(const double* metric, double* logarithm) noexcept {
     mapped[index] = deterministic::log(eigen.values[index]);
   }
   const std::array<double, 9> result = deterministic::symmetric_function3(eigen, mapped);
-  for (std::size_t index = 0; index < 9; ++index) logarithm[index] = result[index];
+  for (std::size_t index = 0; index < 9; ++index)
+    logarithm[index] = result[index];
   return true;
 }
 
@@ -89,7 +90,8 @@ bool exponential(const double* logarithm, double* metric) noexcept {
   for (const double value : result) {
     if (!finite(value)) return false;
   }
-  for (std::size_t index = 0; index < 9; ++index) metric[index] = result[index];
+  for (std::size_t index = 0; index < 9; ++index)
+    metric[index] = result[index];
   return true;
 }
 
@@ -109,7 +111,8 @@ bool interpolate(std::int64_t count, const double* weights, const double* metric
     // unchanged, once the kernel finds it a metric as it would for the mean.
     double unused[9];
     if (!logarithm(metrics, unused)) return false;
-    for (std::size_t index = 0; index < 9; ++index) metric[index] = metrics[index];
+    for (std::size_t index = 0; index < 9; ++index)
+      metric[index] = metrics[index];
     return true;
   }
   // sum_k w_k log M_k, the support in order; the lower triangle mirrors the upper.
@@ -154,12 +157,10 @@ void band_quanta(double length, double& above, double& below) noexcept {
   above = 0.0;
   below = 0.0;
   if (length > kUpperLength) {
-    const double quanta =
-        ceiling(deterministic::log(length / kUpperLength) * kViolationQuanta);
+    const double quanta = ceiling(deterministic::log(length / kUpperLength) * kViolationQuanta);
     above = quanta > 1.0 ? quanta : 1.0;
   } else if (length < kLowerLength) {
-    const double quanta =
-        ceiling(deterministic::log(kLowerLength / length) * kViolationQuanta);
+    const double quanta = ceiling(deterministic::log(kLowerLength / length) * kViolationQuanta);
     below = quanta > 1.0 ? quanta : 1.0;
   }
 }
@@ -178,8 +179,7 @@ void band_quanta(double length, double& above, double& below) noexcept {
 // Together 8 u S <= 48 u R. The rows are the edges at corner 0, so R is the
 // product of the edge lengths there, at most the largest corner product; the
 // stated 50 u covers the rounding of that product and the higher orders.
-void relative_determinant(const double* corners, double& determinant,
-                          double& relative) noexcept {
+void relative_determinant(const double* corners, double& determinant, double& relative) noexcept {
   determinant = canonical(corner_determinant(corners, corners + 3, corners + 6, corners + 9));
   double largest = 0.0;
   bool products_finite = true;
@@ -251,19 +251,18 @@ double tetra_quality(const double* corners, const double* metrics,
   bool first_edge = true;
   for (std::size_t first = 0; first < 4; ++first) {
     for (std::size_t second = first + 1; second < 4; ++second) {
-      const double edge = length(corners + 3 * first, corners + 3 * second,
-                                 metrics + 9 * first, metrics + 9 * second);
+      const double edge = length(corners + 3 * first, corners + 3 * second, metrics + 9 * first,
+                                 metrics + 9 * second);
       const double square = edge * edge;
       squares = first_edge ? square : squares + square;
       first_edge = false;
     }
   }
-  return finish_tetra_quality(
-      corner_determinant(corners, corners + 3, corners + 6, corners + 9), squares, average_log);
+  return finish_tetra_quality(corner_determinant(corners, corners + 3, corners + 6, corners + 9),
+                              squares, average_log);
 }
 
-void tensor_properties(const double* tensor, bool& symmetric,
-                       bool& positive_definite) noexcept {
+void tensor_properties(const double* tensor, bool& symmetric, bool& positive_definite) noexcept {
   symmetric = false;
   positive_definite = false;
   double defect = 0.0;
@@ -332,8 +331,7 @@ void congruence_defect(const double* linear, const double* metric, const double*
     if (reference_sum > largest_reference) largest_reference = reference_sum;
   }
   error = defined ? largest_error : nan();
-  scale = defined ? (largest_image > largest_reference ? largest_image : largest_reference)
-                  : nan();
+  scale = defined ? (largest_image > largest_reference ? largest_image : largest_reference) : nan();
 }
 
 }  // namespace phx::mc::metric

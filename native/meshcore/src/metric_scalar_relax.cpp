@@ -48,14 +48,16 @@ double condition(const std::vector<BoxPoint>& points, const std::int32_t* ids,
   double extent = 0.0;
   for (std::size_t k = 1; k < N; ++k) {
     offset[k] = geometry::difference(points[ids[k]], origin);
-    for (const double d : offset[k]) extent = std::max(extent, std::abs(d));
+    for (const double d : offset[k])
+      extent = std::max(extent, std::abs(d));
   }
   if (!positive_finite(extent)) return 0.0;
   int exponent;
   std::frexp(extent, &exponent);
   const double inverse = std::ldexp(1.0, -exponent);
   for (std::size_t k = 1; k < N; ++k) {
-    for (auto& d : offset[k]) d *= inverse;
+    for (auto& d : offset[k])
+      d *= inverse;
   }
   return std::ldexp(1.0, exponent);
 }
@@ -65,7 +67,8 @@ double condition(const std::vector<BoxPoint>& points, const std::int32_t* ids,
 template <int D>
 double weighted_measure(double measure, double scale, double rate) {
   const double metric_scale = scale * rate;
-  for (int k = 0; k < D; ++k) measure *= metric_scale;
+  for (int k = 0; k < D; ++k)
+    measure *= metric_scale;
   return (measure * rate) * rate;
 }
 
@@ -116,7 +119,8 @@ bool face_moments(const ScalarBoxSites& sites, const Face& face, unsigned wall,
   center[j] = (a[i] * bb - aa * b[i]) / det;
   if (!std::isfinite(center[i]) || !std::isfinite(center[j])) return false;
   const double mean = (sites.samples[face[0]].log_rate + sites.samples[face[1]].log_rate +
-                       sites.samples[face[2]].log_rate) / 3.0;
+                       sites.samples[face[2]].log_rate) /
+                      3.0;
   const double weight = weighted_measure<2>(std::abs(det), scale, deterministic::exp(mean));
   if (!positive_finite(weight)) return false;
   for (std::size_t k = 0; k < face.size(); ++k) {
@@ -130,7 +134,8 @@ bool seam_moments(const ScalarBoxSites& sites, const Segment& edge,
   const auto [a, b] = edge;
   const unsigned seam = walls[a] & walls[b];
   int axis = 0;
-  while ((seam & (3u << (2 * axis))) != 0) ++axis;
+  while ((seam & (3u << (2 * axis))) != 0)
+    ++axis;
   const double delta = sites.points[b][axis] - sites.points[a][axis];
   const double mean = 0.5 * (sites.samples[a].log_rate + sites.samples[b].log_rate);
   const double weight = weighted_measure<1>(1.0, std::abs(delta), deterministic::exp(mean));
@@ -204,7 +209,8 @@ bool relax_scalar_box(const ScalarBoxField& field, ScalarBoxSites& sites, int sw
       const auto* ids = mesh->cells.data() + 4 * row;
       const unsigned t[4] = {walls[ids[0]], walls[ids[1]], walls[ids[2]], walls[ids[3]]};
       if ((t[0] == 0 || t[1] == 0 || t[2] == 0 || t[3] == 0) &&
-          !volume_moments(sites, ids, walls, moments)) return false;
+          !volume_moments(sites, ids, walls, moments))
+        return false;
       // A triple in a single supporting box plane is a hull facet. Find
       // just these faces, without sorting the entire volume incidence.
       for (const auto& f : kFace) {
@@ -218,7 +224,8 @@ bool relax_scalar_box(const ScalarBoxField& field, ScalarBoxSites& sites, int sw
     for (const auto& face : faces) {
       const unsigned wall = walls[face[0]] & walls[face[1]] & walls[face[2]];
       if ((walls[face[0]] == wall || walls[face[1]] == wall || walls[face[2]] == wall) &&
-          !face_moments(sites, face, wall, walls, moments)) return false;
+          !face_moments(sites, face, wall, walls, moments))
+        return false;
       for (const auto& e : kEdge) {
         const auto a = face[e[0]], b = face[e[1]];
         const unsigned seam = walls[a] & walls[b];
@@ -248,8 +255,8 @@ bool relax_scalar_box(const ScalarBoxField& field, ScalarBoxSites& sites, int sw
         const double old = point[axis];
         // An already free site that starts within the relative margin must
         // not be pushed farther than its clipped step just to reach it.
-        point[axis] = std::clamp(old + std::clamp(delta, -limit, limit),
-                                 std::min(old, lower[axis]), std::max(old, upper[axis]));
+        point[axis] = std::clamp(old + std::clamp(delta, -limit, limit), std::min(old, lower[axis]),
+                                 std::max(old, upper[axis]));
       }
       if (!field.sample(point, sample)) return false;
       if (!last) std::copy(point.begin(), point.end(), coordinates.data() + 3 * v);

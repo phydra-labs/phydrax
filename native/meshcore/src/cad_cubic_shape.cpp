@@ -22,7 +22,8 @@ constexpr int kEdges[6][2]{{0, 1}, {0, 2}, {0, 3}, {1, 2}, {1, 3}, {2, 3}};
 
 constexpr auto node_exponents() {
   std::array<Exponents, 20> result{};
-  for (int i = 0; i < 4; ++i) result[i][i] = 3;
+  for (int i = 0; i < 4; ++i)
+    result[i][i] = 3;
   for (int i = 0; i < 6; ++i) {
     const int a = kEdges[i][0], b = kEdges[i][1];
     result[4 + 2 * i][a] = result[5 + 2 * i][b] = 2;
@@ -39,10 +40,14 @@ constexpr auto kExponents = node_exponents();
 std::array<double, 2> factor(int degree, double site) {
   const double z = 3 * site;
   switch (degree) {
-    case 0: return {1, 0};
-    case 1: return {z, 3};
-    case 2: return {z * (z - 1) / 2, 1.5 * (2 * z - 1)};
-    default: return {z * (z - 1) * (z - 2) / 6, (3 * z * (z - 2) + 2) / 2};
+    case 0:
+      return {1, 0};
+    case 1:
+      return {z, 3};
+    case 2:
+      return {z * (z - 1) / 2, 1.5 * (2 * z - 1)};
+    default:
+      return {z * (z - 1) * (z - 2) / 6, (3 * z * (z - 2) + 2) / 2};
   }
 }
 
@@ -54,7 +59,8 @@ Point gradient(const Exponents& node, const Barycentric& site) {
     derivative[i] = term[1];
   }
   for (int i = 0; i < 4; ++i) {
-    for (int j = 0; j < 4; ++j) if (j != i) derivative[i] *= value[j];
+    for (int j = 0; j < 4; ++j)
+      if (j != i) derivative[i] *= value[j];
   }
   return {derivative[1] - derivative[0], derivative[2] - derivative[0],
           derivative[3] - derivative[0]};
@@ -72,7 +78,8 @@ struct Stencil {
       } else {
         site[kEdges[anchor - 4][0]] = site[kEdges[anchor - 4][1]] = 0.5;
       }
-      for (int node = 1; node < 20; ++node) derivatives[anchor][node] = gradient(kExponents[node], site);
+      for (int node = 1; node < 20; ++node)
+        derivatives[anchor][node] = gradient(kExponents[node], site);
     }
     std::size_t sample = 0;
     for (int a = 0; a <= 6; ++a) {
@@ -80,8 +87,10 @@ struct Stencil {
         for (int c = 0; c <= 6 - a - b; ++c) {
           const Barycentric site{(6 - a - b - c) / 6.0, a / 6.0, b / 6.0, c / 6.0};
           auto& row = weights[sample++];
-          for (int i = 0; i < 4; ++i) row[i] = site[i] * (2 * site[i] - 1);
-          for (int i = 0; i < 6; ++i) row[4 + i] = 4 * site[kEdges[i][0]] * site[kEdges[i][1]];
+          for (int i = 0; i < 4; ++i)
+            row[i] = site[i] * (2 * site[i] - 1);
+          for (int i = 0; i < 6; ++i)
+            row[4 + i] = 4 * site[kEdges[i][0]] * site[kEdges[i][1]];
         }
       }
     }
@@ -91,7 +100,8 @@ struct Stencil {
 void accumulate(Matrix& matrix, const Point& point, const Point& derivative) {
   for (int column = 0; column < 3; ++column) {
     if (derivative[column] == 0) continue;
-    for (int axis = 0; axis < 3; ++axis) matrix[column][axis] += derivative[column] * point[axis];
+    for (int axis = 0; axis < 3; ++axis)
+      matrix[column][axis] += derivative[column] * point[axis];
   }
 }
 
@@ -117,9 +127,10 @@ Shape affine_shape_bound(const Map& points) {
   for (int node = 4; node < 20; ++node) {
     Point offset = points[node];
     for (int axis = 0; axis < 3; ++axis) {
-      offset[axis] -= (kExponents[node][1] * affine[0][axis] +
-                      kExponents[node][2] * affine[1][axis] +
-                      kExponents[node][3] * affine[2][axis]) / 3.0;
+      offset[axis] -=
+          (kExponents[node][1] * affine[0][axis] + kExponents[node][2] * affine[1][axis] +
+           kExponents[node][3] * affine[2][axis]) /
+          3.0;
     }
     residual += geometry::length(offset);
   }
@@ -146,11 +157,13 @@ Shape sample_cell(const Map& points, const Stencil& stencil) {
     for (std::size_t a = 0; a < weights.size(); ++a) {
       if (weights[a] == 0.0) continue;
       for (int column = 0; column < 3; ++column) {
-        for (int axis = 0; axis < 3; ++axis) map[column][axis] += weights[a] * anchors[a][column][axis];
+        for (int axis = 0; axis < 3; ++axis)
+          map[column][axis] += weights[a] * anchors[a][column][axis];
       }
     }
     const double d = determinant(map);
-    const double norm = geometry::length(map[0]) * geometry::length(map[1]) * geometry::length(map[2]);
+    const double norm =
+        geometry::length(map[0]) * geometry::length(map[1]) * geometry::length(map[2]);
     if (!(d > 0.0 && norm > 0.0 && std::isfinite(d) && std::isfinite(norm))) return {};
     scaled = std::min(scaled, std::sqrt(2.0) * (d / norm));
     lower = std::min(lower, d);
@@ -162,7 +175,7 @@ Shape sample_cell(const Map& points, const Stencil& stencil) {
 }  // namespace
 
 CadCubicShape sample_cad_cubic_shape(const CadQuadraticInput& input, const CadCubicMesh& mesh,
-                                    std::span<const std::int64_t> cells) {
+                                     std::span<const std::int64_t> cells) {
   static const Stencil stencil;
   CadCubicShape result;
   const std::size_t count = cells.empty() ? mesh.cell_nodes.size() : cells.size();
@@ -172,14 +185,14 @@ CadCubicShape sample_cad_cubic_shape(const CadQuadraticInput& input, const CadCu
     double scale = 0.0;
     const double* origin = input.points + 3 * static_cast<std::int64_t>(input.tetrahedra[4 * cell]);
     for (int node = 1; node < 20; ++node) {
-      const double* source = node < 4
-          ? input.points + 3 * static_cast<std::int64_t>(input.tetrahedra[4 * cell + node])
-          : mesh.nodes[static_cast<std::size_t>(mesh.cell_nodes[cell][node - 4])].data();
+      const double* source =
+          node < 4 ? input.points + 3 * static_cast<std::int64_t>(input.tetrahedra[4 * cell + node])
+                   : mesh.nodes[static_cast<std::size_t>(mesh.cell_nodes[cell][node - 4])].data();
       for (int axis = 0; axis < 3; ++axis) {
         const double delta = source[axis] - origin[axis];
         points[node][axis] = delta;
         scale = std::max(scale, std::isfinite(delta) ? std::abs(delta)
-                                                      : std::numeric_limits<double>::infinity());
+                                                     : std::numeric_limits<double>::infinity());
       }
     }
     Shape shape{};
@@ -201,7 +214,8 @@ CadCubicShape sample_cad_cubic_shape(const CadQuadraticInput& input, const CadCu
     const bool missed_ratio = shape.ratio < input.sampled_minimum_determinant_ratio;
     result.unmet[0] += missed_scaled;
     result.unmet[1] += missed_ratio;
-    if (missed_scaled || missed_ratio) result.failing_cells.push_back(static_cast<std::int64_t>(cell));
+    if (missed_scaled || missed_ratio)
+      result.failing_cells.push_back(static_cast<std::int64_t>(cell));
     result.minimum_scaled = std::min(result.minimum_scaled, shape.scaled);
     result.minimum_ratio = std::min(result.minimum_ratio, shape.ratio);
   }

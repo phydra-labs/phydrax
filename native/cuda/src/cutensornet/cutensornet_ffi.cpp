@@ -62,7 +62,9 @@ Tensor tensor(Tokens& tokens, std::map<int32_t, int64_t>& dimensions, bool outpu
   const int64_t rank = tokens.next();
   if (rank < 0 || rank > kMaxRank) throw std::invalid_argument("Tensor rank must be in [0,64]");
   Tensor result;
-  result.extents.resize(rank); result.strides.resize(rank); result.modes.resize(rank);
+  result.extents.resize(rank);
+  result.strides.resize(rank);
+  result.modes.resize(rank);
   for (auto& extent : result.extents) {
     extent = tokens.next();
     if (extent <= 0) throw std::invalid_argument("Tensor extents must be positive");
@@ -76,7 +78,8 @@ Tensor tensor(Tokens& tokens, std::map<int32_t, int64_t>& dimensions, bool outpu
     if (!seen.emplace(result.modes[i], true).second)
       throw std::invalid_argument("Repeated modes must be normalized before cuTensorNet");
     const auto found = dimensions.find(result.modes[i]);
-    if (output && found == dimensions.end()) throw std::invalid_argument("Output mode absent from inputs");
+    if (output && found == dimensions.end())
+      throw std::invalid_argument("Output mode absent from inputs");
     if (found != dimensions.end() && found->second != result.extents[i])
       throw std::invalid_argument("Shared mode extents disagree");
     dimensions.emplace(result.modes[i], result.extents[i]);
@@ -100,11 +103,13 @@ Recipe parse(std::string_view text, bool planner) {
     throw std::invalid_argument("Tensor recipe must contain at most 1 MiB");
   Tokens tokens{text};
   const int64_t count = tokens.next();
-  if (count < 1 || count > kMaxInputs) throw std::invalid_argument("Input count must be in [1,4096]");
+  if (count < 1 || count > kMaxInputs)
+    throw std::invalid_argument("Input count must be in [1,4096]");
   Recipe result;
   result.inputs.reserve(count);
   std::map<int32_t, int64_t> dimensions;
-  for (int64_t i = 0; i < count; ++i) result.inputs.push_back(tensor(tokens, dimensions, false));
+  for (int64_t i = 0; i < count; ++i)
+    result.inputs.push_back(tensor(tokens, dimensions, false));
   result.output = tensor(tokens, dimensions, true);
   const int64_t steps = tokens.next();
   if (steps < 0 || steps > count) throw std::invalid_argument("Invalid contraction path length");
@@ -129,14 +134,16 @@ Recipe parse(std::string_view text, bool planner) {
 }
 std::optional<Recipe> unit_axis_recipe(const Recipe& recipe) {
   const bool needs_unit = recipe.output.modes.empty() ||
-      std::any_of(recipe.inputs.begin(), recipe.inputs.end(),
-          [](const Tensor& input) { return input.modes.empty(); });
+                          std::any_of(recipe.inputs.begin(), recipe.inputs.end(),
+                                      [](const Tensor& input) { return input.modes.empty(); });
   if (!needs_unit) return std::nullopt;
   std::set<int32_t> used;
-  for (const auto& input : recipe.inputs) used.insert(input.modes.begin(), input.modes.end());
+  for (const auto& input : recipe.inputs)
+    used.insert(input.modes.begin(), input.modes.end());
   int64_t candidate = 0;
   while (candidate <= std::numeric_limits<int32_t>::max() &&
-         used.find(static_cast<int32_t>(candidate)) != used.end()) ++candidate;
+         used.find(static_cast<int32_t>(candidate)) != used.end())
+    ++candidate;
   if (candidate > std::numeric_limits<int32_t>::max())
     throw std::invalid_argument("cuTensorNet has no free private unit-axis label");
   Recipe lifted = recipe;
@@ -144,7 +151,9 @@ std::optional<Recipe> unit_axis_recipe(const Recipe& recipe) {
   // Rank-zero inputs are not accepted by NetworkAppendTensor. A retained shared
   // unit axis lifts every descriptor without changing storage or contraction.
   for (auto& input : lifted.inputs) {
-    input.extents.push_back(1); input.strides.push_back(1); input.modes.push_back(mode);
+    input.extents.push_back(1);
+    input.strides.push_back(1);
+    input.modes.push_back(mode);
   }
   lifted.output.extents.push_back(1);
   lifted.output.strides.push_back(1);
@@ -157,18 +166,24 @@ struct Type {
 };
 Type type(ffi::DataType value) {
   switch (value) {
-    case ffi::DataType::F32: return {CUDA_R_32F, CUTENSORNET_COMPUTE_32F};
-    case ffi::DataType::F64: return {CUDA_R_64F, CUTENSORNET_COMPUTE_64F};
-    case ffi::DataType::C64: return {CUDA_C_32F, CUTENSORNET_COMPUTE_32F};
-    case ffi::DataType::C128: return {CUDA_C_64F, CUTENSORNET_COMPUTE_64F};
-    default: throw std::invalid_argument("cuTensorNet supports only float32/64 and complex64/128");
+    case ffi::DataType::F32:
+      return {CUDA_R_32F, CUTENSORNET_COMPUTE_32F};
+    case ffi::DataType::F64:
+      return {CUDA_R_64F, CUTENSORNET_COMPUTE_64F};
+    case ffi::DataType::C64:
+      return {CUDA_C_32F, CUTENSORNET_COMPUTE_32F};
+    case ffi::DataType::C128:
+      return {CUDA_C_64F, CUTENSORNET_COMPUTE_64F};
+    default:
+      throw std::invalid_argument("cuTensorNet supports only float32/64 and complex64/128");
   }
 }
 void validate(ffi::AnyBuffer buffer, const Tensor& expected, ffi::DataType dtype) {
   const auto shape = buffer.dimensions();
   if (buffer.element_type() != dtype || shape.size() != expected.extents.size() ||
       !std::equal(shape.begin(), shape.end(), expected.extents.begin()))
-    throw std::invalid_argument("cuTensorNet buffer shape or homogeneous dtype disagrees with recipe");
+    throw std::invalid_argument(
+        "cuTensorNet buffer shape or homogeneous dtype disagrees with recipe");
 }
 struct Budget {
   const int64_t workspace_limit, cache_limit, capacity;
@@ -181,7 +196,9 @@ struct Budget {
     std::lock_guard<std::mutex> lock(mutex);
     if (cleanup_failed) throw std::runtime_error("cuTensorNet partition scratch cleanup failed");
     if (bytes < 0 || bytes > cache_limit - used)
-      throw std::invalid_argument("cuTensorNet retained device scratch exceeds partition cache_limit_bytes, including active evicted leases");
+      throw std::invalid_argument(
+          "cuTensorNet retained device scratch exceeds partition cache_limit_bytes, including "
+          "active evicted leases");
     used += bytes;
   }
   void release(int64_t bytes) noexcept {
@@ -231,9 +248,15 @@ struct Entry {
     cleanup_error(operation, cutensornetGetErrorString(status));
     return false;
   }
-  bool get_device(int& value) noexcept { return cuda_cleanup(cudaGetDevice(&value), "cudaGetDevice(cuTensorNet cleanup)"); }
-  bool set_device(int value) noexcept { return cuda_cleanup(cudaSetDevice(value), "cudaSetDevice(cuTensorNet cleanup)"); }
-  bool drain() noexcept { return cuda_cleanup(cudaDeviceSynchronize(), "cudaDeviceSynchronize(cuTensorNet cleanup)"); }
+  bool get_device(int& value) noexcept {
+    return cuda_cleanup(cudaGetDevice(&value), "cudaGetDevice(cuTensorNet cleanup)");
+  }
+  bool set_device(int value) noexcept {
+    return cuda_cleanup(cudaSetDevice(value), "cudaSetDevice(cuTensorNet cleanup)");
+  }
+  bool drain() noexcept {
+    return cuda_cleanup(cudaDeviceSynchronize(), "cudaDeviceSynchronize(cuTensorNet cleanup)");
+  }
   ~Entry() noexcept { close(); }
   void close() noexcept {
     if (cleanup_started) return;
@@ -244,10 +267,14 @@ struct Entry {
       host_buffer.release();
       return;
     }
-    if ((workspace && !vendor_cleanup(cutensornetDestroyWorkspaceDescriptor(workspace), "cutensornetDestroyWorkspaceDescriptor")) ||
-        (config && !vendor_cleanup(cutensornetDestroyContractionOptimizerConfig(config), "cutensornetDestroyContractionOptimizerConfig")) ||
-        (info && !vendor_cleanup(cutensornetDestroyContractionOptimizerInfo(info), "cutensornetDestroyContractionOptimizerInfo")) ||
-        (network && !vendor_cleanup(cutensornetDestroyNetwork(network), "cutensornetDestroyNetwork")) ||
+    if ((workspace && !vendor_cleanup(cutensornetDestroyWorkspaceDescriptor(workspace),
+                                      "cutensornetDestroyWorkspaceDescriptor")) ||
+        (config && !vendor_cleanup(cutensornetDestroyContractionOptimizerConfig(config),
+                                   "cutensornetDestroyContractionOptimizerConfig")) ||
+        (info && !vendor_cleanup(cutensornetDestroyContractionOptimizerInfo(info),
+                                 "cutensornetDestroyContractionOptimizerInfo")) ||
+        (network &&
+         !vendor_cleanup(cutensornetDestroyNetwork(network), "cutensornetDestroyNetwork")) ||
         (handle && !vendor_cleanup(cutensornetDestroy(handle), "cutensornetDestroy"))) {
       // An opaque owner may still reference either workspace. Abandon host
       // ownership so member destruction cannot free it; retain the device charge.
@@ -255,8 +282,11 @@ struct Entry {
       host_buffer.release();
       return;
     }
-    cleanup.release_scratch(device_buffer, charged_bytes,
-        [this](void* pointer) noexcept { return cuda_cleanup(cudaFree(pointer), "cudaFree(cuTensorNet scratch)"); },
+    cleanup.release_scratch(
+        device_buffer, charged_bytes,
+        [this](void* pointer) noexcept {
+          return cuda_cleanup(cudaFree(pointer), "cudaFree(cuTensorNet scratch)");
+        },
         [this](int64_t bytes) noexcept { budget->release(bytes); });
     // Host storage has no device budget charge and no surviving opaque owner.
     host_buffer.reset();
@@ -279,11 +309,18 @@ std::vector<MemoId>& index() {
 }
 void prune_index() {
   auto& items = index();
-  items.erase(std::remove_if(items.begin(), items.end(), [](const MemoId& item) {
-    return item.entry.expired() || registry().find_device(item.partition, item.id) != item.device;
-  }), items.end());
+  items.erase(std::remove_if(items.begin(), items.end(),
+                             [](const MemoId& item) {
+                               return item.entry.expired() ||
+                                      registry().find_device(item.partition, item.id) !=
+                                          item.device;
+                             }),
+              items.end());
 }
-std::mutex& index_mutex() { static auto* value = new std::mutex; return *value; }
+std::mutex& index_mutex() {
+  static auto* value = new std::mutex;
+  return *value;
+}
 using BudgetKey = std::pair<int, int64_t>;
 std::map<BudgetKey, std::shared_ptr<Budget>>& budgets() {
   static auto* value = new std::map<BudgetKey, std::shared_ptr<Budget>>;
@@ -295,34 +332,37 @@ void prune_budgets() {
     std::lock_guard<std::mutex> lock(budget->mutex);
     if (budget.use_count() == 2 && budget->used == 0 && !budget->cleanup_failed)
       it = budgets().erase(it);
-    else ++it;
+    else
+      ++it;
   }
 }
 std::shared_ptr<Budget> partition_budget(int device, int64_t partition, int64_t workspace,
-                                       int64_t cache, int64_t capacity) {
+                                         int64_t cache, int64_t capacity) {
   prune_budgets();
   const BudgetKey key{device, partition};
   const auto found = budgets().find(key);
   auto value = found == budgets().end() ? nullptr : found->second;
   if (value) {
     std::lock_guard<std::mutex> lock(value->mutex);
-    if (value->cleanup_failed) throw std::runtime_error("cuTensorNet partition scratch cleanup failed");
-    if (value->workspace_limit != workspace || value->cache_limit != cache || value->capacity != capacity)
-      throw std::invalid_argument("cuTensorNet partition workspace/cache/capacity policies are immutable while entries or active leases exist");
+    if (value->cleanup_failed)
+      throw std::runtime_error("cuTensorNet partition scratch cleanup failed");
+    if (value->workspace_limit != workspace || value->cache_limit != cache ||
+        value->capacity != capacity)
+      throw std::invalid_argument(
+          "cuTensorNet partition workspace/cache/capacity policies are immutable while entries or "
+          "active leases exist");
     return value;
   }
   value = std::make_shared<Budget>(workspace, cache, capacity);
   budgets()[key] = value;
   return value;
 }
-void tensor_status(cutensornetStatus_t status, const char* operation,
-                   const Entry& entry, const Tensor& tensor, int64_t slot,
-                   cudaDataType_t dtype) {
+void tensor_status(cutensornetStatus_t status, const char* operation, const Entry& entry,
+                   const Tensor& tensor, int64_t slot, cudaDataType_t dtype) {
   if (status == CUTENSORNET_STATUS_SUCCESS) return;
   std::ostringstream context;
-  context << operation << ": " << cutensornetGetErrorString(status)
-          << "; device=" << entry.device << " tensor_slot=" << slot
-          << " role=" << (slot < 0 ? "output" : "input")
+  context << operation << ": " << cutensornetGetErrorString(status) << "; device=" << entry.device
+          << " tensor_slot=" << slot << " role=" << (slot < 0 ? "output" : "input")
           << " cuda_dtype=" << static_cast<int>(dtype)
           << " shared_unit_axis=" << entry.lifted_recipe.has_value() << " extents=[";
   for (size_t axis = 0; axis < tensor.extents.size(); ++axis) {
@@ -351,43 +391,51 @@ void create_network(Entry& entry, Type dtype) {
   for (size_t i = 0; i < entry.recipe.inputs.size(); ++i) {
     const auto& input = descriptors.inputs[i];
     tensor_status(cutensornetNetworkAppendTensor(entry.handle, entry.network,
-        static_cast<int32_t>(input.modes.size()), input.extents.data(), input.modes.data(),
-        &qualifiers, dtype.storage, &entry.tensor_ids[i]),
-        "cutensornetNetworkAppendTensor", entry, input, i, dtype.storage);
+                                                 static_cast<int32_t>(input.modes.size()),
+                                                 input.extents.data(), input.modes.data(),
+                                                 &qualifiers, dtype.storage, &entry.tensor_ids[i]),
+                  "cutensornetNetworkAppendTensor", entry, input, i, dtype.storage);
   }
   const auto& output = descriptors.output;
   tensor_status(cutensornetNetworkSetOutputTensor(entry.handle, entry.network,
-      static_cast<int32_t>(output.modes.size()), output.modes.data(), dtype.storage),
-      "cutensornetNetworkSetOutputTensor", entry, output, -1, dtype.storage);
+                                                  static_cast<int32_t>(output.modes.size()),
+                                                  output.modes.data(), dtype.storage),
+                "cutensornetNetworkSetOutputTensor", entry, output, -1, dtype.storage);
   PHX_CUTN_CHECK(cutensornetNetworkSetAttribute(entry.handle, entry.network,
-      CUTENSORNET_NETWORK_COMPUTE_TYPE, &dtype.compute, sizeof(dtype.compute)));
-  PHX_CUTN_CHECK(cutensornetCreateContractionOptimizerInfo(entry.handle, entry.network, &entry.info));
+                                                CUTENSORNET_NETWORK_COMPUTE_TYPE, &dtype.compute,
+                                                sizeof(dtype.compute)));
+  PHX_CUTN_CHECK(
+      cutensornetCreateContractionOptimizerInfo(entry.handle, entry.network, &entry.info));
 }
 void check_unsliced(Entry& entry) {
   int64_t slices = 0;
   int32_t modes = -1;
-  PHX_CUTN_CHECK(cutensornetContractionOptimizerInfoGetAttribute(entry.handle, entry.info,
-      CUTENSORNET_CONTRACTION_OPTIMIZER_INFO_NUM_SLICES, &slices, sizeof(slices)));
-  PHX_CUTN_CHECK(cutensornetContractionOptimizerInfoGetAttribute(entry.handle, entry.info,
-      CUTENSORNET_CONTRACTION_OPTIMIZER_INFO_NUM_SLICED_MODES, &modes, sizeof(modes)));
+  PHX_CUTN_CHECK(cutensornetContractionOptimizerInfoGetAttribute(
+      entry.handle, entry.info, CUTENSORNET_CONTRACTION_OPTIMIZER_INFO_NUM_SLICES, &slices,
+      sizeof(slices)));
+  PHX_CUTN_CHECK(cutensornetContractionOptimizerInfoGetAttribute(
+      entry.handle, entry.info, CUTENSORNET_CONTRACTION_OPTIMIZER_INFO_NUM_SLICED_MODES, &modes,
+      sizeof(modes)));
   if (slices != 1 || modes != 0) throw std::runtime_error("cuTensorNet slicing is forbidden");
 }
 std::vector<cutensornetNodePair_t> read_path(Entry& entry) {
   std::vector<cutensornetNodePair_t> result(entry.recipe.inputs.size() - 1);
   cutensornetContractionPath_t path{static_cast<int32_t>(result.size()), result.data()};
-  PHX_CUTN_CHECK(cutensornetContractionOptimizerInfoGetAttribute(entry.handle, entry.info,
-      CUTENSORNET_CONTRACTION_OPTIMIZER_INFO_PATH, &path, sizeof(path)));
+  PHX_CUTN_CHECK(cutensornetContractionOptimizerInfoGetAttribute(
+      entry.handle, entry.info, CUTENSORNET_CONTRACTION_OPTIMIZER_INFO_PATH, &path, sizeof(path)));
   if (path.numContractions != static_cast<int32_t>(result.size()))
     throw std::runtime_error("cuTensorNet returned an unexpected path length");
   return result;
 }
 void inject_path(Entry& entry) {
-  cutensornetContractionPath_t path{static_cast<int32_t>(entry.recipe.path.size()), entry.recipe.path.data()};
-  PHX_CUTN_CHECK(cutensornetContractionOptimizerInfoSetAttribute(entry.handle, entry.info,
-      CUTENSORNET_CONTRACTION_OPTIMIZER_INFO_PATH, &path, sizeof(path)));
+  cutensornetContractionPath_t path{static_cast<int32_t>(entry.recipe.path.size()),
+                                    entry.recipe.path.data()};
+  PHX_CUTN_CHECK(cutensornetContractionOptimizerInfoSetAttribute(
+      entry.handle, entry.info, CUTENSORNET_CONTRACTION_OPTIMIZER_INFO_PATH, &path, sizeof(path)));
   const cutensornetSlicingConfig_t slicing{0, nullptr};
-  PHX_CUTN_CHECK(cutensornetContractionOptimizerInfoSetAttribute(entry.handle, entry.info,
-      CUTENSORNET_CONTRACTION_OPTIMIZER_INFO_SLICING_CONFIG, &slicing, sizeof(slicing)));
+  PHX_CUTN_CHECK(cutensornetContractionOptimizerInfoSetAttribute(
+      entry.handle, entry.info, CUTENSORNET_CONTRACTION_OPTIMIZER_INFO_SLICING_CONFIG, &slicing,
+      sizeof(slicing)));
   check_unsliced(entry);
   const auto imported = read_path(entry);
   for (size_t i = 0; i < imported.size(); ++i)
@@ -397,7 +445,8 @@ void inject_path(Entry& entry) {
   PHX_CUTN_CHECK(cutensornetCreateWorkspaceDescriptor(entry.handle, &entry.workspace));
 }
 void bind(Entry& entry, ffi::RemainingArgs inputs, ffi::AnyBuffer output) {
-  if (inputs.size() != entry.recipe.inputs.size()) throw std::invalid_argument("Incorrect input count");
+  if (inputs.size() != entry.recipe.inputs.size())
+    throw std::invalid_argument("Incorrect input count");
   const auto dtype = output.element_type();
   validate(output, entry.recipe.output, dtype);
   for (size_t i = 0; i < entry.recipe.inputs.size(); ++i) {
@@ -405,64 +454,80 @@ void bind(Entry& entry, ffi::RemainingArgs inputs, ffi::AnyBuffer output) {
     if (!input.has_value()) throw std::invalid_argument(input.error().message());
     validate(*input, entry.recipe.inputs[i], dtype);
     const auto& descriptor = entry.descriptors().inputs[i];
-    tensor_status(cutensornetNetworkSetInputTensorMemory(entry.handle, entry.network, entry.tensor_ids[i],
-        input->untyped_data(), descriptor.strides.data()),
+    tensor_status(
+        cutensornetNetworkSetInputTensorMemory(entry.handle, entry.network, entry.tensor_ids[i],
+                                               input->untyped_data(), descriptor.strides.data()),
         "cutensornetNetworkSetInputTensorMemory", entry, descriptor, i, type(dtype).storage);
   }
   const auto& descriptor = entry.descriptors().output;
-  tensor_status(cutensornetNetworkSetOutputTensorMemory(entry.handle, entry.network,
-      output.untyped_data(), descriptor.strides.data()),
-      "cutensornetNetworkSetOutputTensorMemory", entry, descriptor, -1, type(dtype).storage);
+  tensor_status(cutensornetNetworkSetOutputTensorMemory(
+                    entry.handle, entry.network, output.untyped_data(), descriptor.strides.data()),
+                "cutensornetNetworkSetOutputTensorMemory", entry, descriptor, -1,
+                type(dtype).storage);
 }
 void set_memory(Entry& entry, cutensornetMemspace_t space, cutensornetWorkspaceKind_t kind,
                 void* pointer, int64_t bytes) {
-  PHX_CUTN_CHECK(cutensornetWorkspaceSetMemory(entry.handle, entry.workspace, space, kind, pointer, bytes));
+  PHX_CUTN_CHECK(
+      cutensornetWorkspaceSetMemory(entry.handle, entry.workspace, space, kind, pointer, bytes));
 }
 void prepare(Entry& entry, int64_t limit) {
   if (!entry.prepared) {
-    PHX_CUTN_CHECK(cutensornetWorkspaceComputeContractionSizes(entry.handle, entry.network, entry.info, entry.workspace));
-    PHX_CUTN_CHECK(cutensornetWorkspaceGetMemorySize(entry.handle, entry.workspace, CUTENSORNET_WORKSIZE_PREF_MIN,
-        CUTENSORNET_MEMSPACE_DEVICE, CUTENSORNET_WORKSPACE_SCRATCH, &entry.device_scratch));
-    PHX_CUTN_CHECK(cutensornetWorkspaceGetMemorySize(entry.handle, entry.workspace, CUTENSORNET_WORKSIZE_PREF_MIN,
-        CUTENSORNET_MEMSPACE_HOST, CUTENSORNET_WORKSPACE_SCRATCH, &entry.host_scratch));
+    PHX_CUTN_CHECK(cutensornetWorkspaceComputeContractionSizes(entry.handle, entry.network,
+                                                               entry.info, entry.workspace));
+    PHX_CUTN_CHECK(cutensornetWorkspaceGetMemorySize(
+        entry.handle, entry.workspace, CUTENSORNET_WORKSIZE_PREF_MIN, CUTENSORNET_MEMSPACE_DEVICE,
+        CUTENSORNET_WORKSPACE_SCRATCH, &entry.device_scratch));
+    PHX_CUTN_CHECK(cutensornetWorkspaceGetMemorySize(
+        entry.handle, entry.workspace, CUTENSORNET_WORKSIZE_PREF_MIN, CUTENSORNET_MEMSPACE_HOST,
+        CUTENSORNET_WORKSPACE_SCRATCH, &entry.host_scratch));
   }
   if (entry.device_scratch < 0 || entry.host_scratch < 0 || entry.device_scratch > limit ||
       entry.host_scratch > limit - entry.device_scratch)
-    throw std::invalid_argument("cuTensorNet actual minimum host+device scratch exceeds workspace_limit_bytes");
+    throw std::invalid_argument(
+        "cuTensorNet actual minimum host+device scratch exceeds workspace_limit_bytes");
   if (!entry.prepared) {
     entry.host_buffer.reset(entry.host_scratch ? new unsigned char[entry.host_scratch] : nullptr);
     entry.budget->reserve(entry.device_scratch);
     entry.charged_bytes = entry.device_scratch;
     if (entry.device_scratch) cuda_check(cudaMalloc(&entry.device_buffer, entry.device_scratch));
-    set_memory(entry, CUTENSORNET_MEMSPACE_DEVICE, CUTENSORNET_WORKSPACE_SCRATCH, entry.device_buffer, entry.device_scratch);
-    set_memory(entry, CUTENSORNET_MEMSPACE_HOST, CUTENSORNET_WORKSPACE_SCRATCH, entry.host_buffer.get(), entry.host_scratch);
+    set_memory(entry, CUTENSORNET_MEMSPACE_DEVICE, CUTENSORNET_WORKSPACE_SCRATCH,
+               entry.device_buffer, entry.device_scratch);
+    set_memory(entry, CUTENSORNET_MEMSPACE_HOST, CUTENSORNET_WORKSPACE_SCRATCH,
+               entry.host_buffer.get(), entry.host_scratch);
     set_memory(entry, CUTENSORNET_MEMSPACE_DEVICE, CUTENSORNET_WORKSPACE_CACHE, nullptr, 0);
     set_memory(entry, CUTENSORNET_MEMSPACE_HOST, CUTENSORNET_WORKSPACE_CACHE, nullptr, 0);
-    PHX_CUTN_CHECK(cutensornetNetworkPrepareContraction(entry.handle, entry.network, entry.workspace));
+    PHX_CUTN_CHECK(
+        cutensornetNetworkPrepareContraction(entry.handle, entry.network, entry.workspace));
     entry.prepared = true;
   }
 }
 void contract(Entry& entry, cudaStream_t stream) {
   try {
-    PHX_CUTN_CHECK(cutensornetWorkspacePurgeCache(entry.handle, entry.workspace, CUTENSORNET_MEMSPACE_DEVICE));
-    PHX_CUTN_CHECK(cutensornetWorkspacePurgeCache(entry.handle, entry.workspace, CUTENSORNET_MEMSPACE_HOST));
-    PHX_CUTN_CHECK(cutensornetNetworkContract(entry.handle, entry.network, 0, entry.workspace, nullptr, stream));
+    PHX_CUTN_CHECK(
+        cutensornetWorkspacePurgeCache(entry.handle, entry.workspace, CUTENSORNET_MEMSPACE_DEVICE));
+    PHX_CUTN_CHECK(
+        cutensornetWorkspacePurgeCache(entry.handle, entry.workspace, CUTENSORNET_MEMSPACE_HOST));
+    PHX_CUTN_CHECK(cutensornetNetworkContract(entry.handle, entry.network, 0, entry.workspace,
+                                              nullptr, stream));
     const auto status = cudaStreamSynchronize(stream);
     entry.cuda_cleanup(status, "cudaStreamSynchronize(cuTensorNet)");
     cuda_check(status);
-    PHX_CUTN_CHECK(cutensornetWorkspacePurgeCache(entry.handle, entry.workspace, CUTENSORNET_MEMSPACE_DEVICE));
-    PHX_CUTN_CHECK(cutensornetWorkspacePurgeCache(entry.handle, entry.workspace, CUTENSORNET_MEMSPACE_HOST));
+    PHX_CUTN_CHECK(
+        cutensornetWorkspacePurgeCache(entry.handle, entry.workspace, CUTENSORNET_MEMSPACE_DEVICE));
+    PHX_CUTN_CHECK(
+        cutensornetWorkspacePurgeCache(entry.handle, entry.workspace, CUTENSORNET_MEMSPACE_HOST));
   } catch (const std::exception& error) {
     const auto status = cudaStreamSynchronize(stream);
     entry.cuda_cleanup(status, "cudaStreamSynchronize(cuTensorNet error cleanup)");
     if (status != cudaSuccess)
-      throw std::runtime_error(std::string(error.what()) + "; stream drain: " + cudaGetErrorString(status));
+      throw std::runtime_error(std::string(error.what()) +
+                               "; stream drain: " + cudaGetErrorString(status));
     throw;
   }
 }
 std::shared_ptr<Entry> memo(int device, int64_t partition, int64_t capacity,
-                           int64_t workspace_limit, int64_t cache_limit,
-                           std::string_view recipe, ffi::DataType dtype) {
+                            int64_t workspace_limit, int64_t cache_limit, std::string_view recipe,
+                            ffi::DataType dtype) {
   std::lock_guard<std::mutex> lock(index_mutex());
   auto budget = partition_budget(device, partition, workspace_limit, cache_limit, capacity);
   // Names and descriptor ownership remain solely in canonical registry entries.
@@ -471,7 +536,8 @@ std::shared_ptr<Entry> memo(int device, int64_t partition, int64_t capacity,
   for (auto& item : index()) {
     if (item.device != device || item.partition != partition) continue;
     if (item.capacity != capacity)
-      throw std::invalid_argument("cuTensorNet partition capacity is immutable while entries are resident");
+      throw std::invalid_argument(
+          "cuTensorNet partition capacity is immutable while entries are resident");
     auto candidate = item.entry.lock();
     if (item.dtype != dtype || !candidate || candidate->recipe_text != recipe) continue;
     auto resident = registry().find(device, partition, item.id);
@@ -490,21 +556,27 @@ std::shared_ptr<Entry> memo(int device, int64_t partition, int64_t capacity,
   index().push_back({device, partition, capacity, dtype, id, entry});
   return entry;
 }
-ffi::Error Contract(cudaStream_t stream, ffi::RemainingArgs inputs, ffi::Result<ffi::AnyBuffer> output,
-                    std::string_view recipe, int64_t workspace_limit_bytes, int64_t cache_limit_bytes,
-                    int64_t partition, int64_t capacity) {
+ffi::Error Contract(cudaStream_t stream, ffi::RemainingArgs inputs,
+                    ffi::Result<ffi::AnyBuffer> output, std::string_view recipe,
+                    int64_t workspace_limit_bytes, int64_t cache_limit_bytes, int64_t partition,
+                    int64_t capacity) {
   std::shared_ptr<Entry> entry;
   try {
-    if (workspace_limit_bytes < 0 || cache_limit_bytes < 0 || partition <= 0 || capacity < 1 || capacity > 4096)
-      throw std::invalid_argument("cuTensorNet requires nonnegative byte limits and positive partition/capacity <=4096");
-    if (recipe.empty() || recipe.size() > kMaxRecipeBytes) throw std::invalid_argument("Invalid tensor recipe size");
-    int device = 0; cuda_check(cudaGetDevice(&device));
-    entry = memo(device, partition, capacity, workspace_limit_bytes, cache_limit_bytes,
-                      recipe, output->element_type());
+    if (workspace_limit_bytes < 0 || cache_limit_bytes < 0 || partition <= 0 || capacity < 1 ||
+        capacity > 4096)
+      throw std::invalid_argument(
+          "cuTensorNet requires nonnegative byte limits and positive partition/capacity <=4096");
+    if (recipe.empty() || recipe.size() > kMaxRecipeBytes)
+      throw std::invalid_argument("Invalid tensor recipe size");
+    int device = 0;
+    cuda_check(cudaGetDevice(&device));
+    entry = memo(device, partition, capacity, workspace_limit_bytes, cache_limit_bytes, recipe,
+                 output->element_type());
     std::lock_guard<std::mutex> lock(entry->mutex);
     // Scratch is reused under the entry lock. Its partition budget includes
     // evicted active leases; opaque vendor host descriptor bytes remain unknown.
-    if (entry->invalid.load()) throw std::runtime_error("cuTensorNet memo was invalidated by a concurrent failure");
+    if (entry->invalid.load())
+      throw std::runtime_error("cuTensorNet memo was invalidated by a concurrent failure");
     try {
       bind(*entry, inputs, *output);
       prepare(*entry, workspace_limit_bytes);
@@ -516,25 +588,33 @@ ffi::Error Contract(cudaStream_t stream, ffi::RemainingArgs inputs, ffi::Result<
       const auto drain = cudaStreamSynchronize(stream);
       entry->cuda_cleanup(drain, "cudaStreamSynchronize(cuTensorNet invocation cleanup)");
       if (drain != cudaSuccess)
-        throw std::runtime_error(std::string("cuTensorNet failure; stream drain: ") + cudaGetErrorString(drain));
+        throw std::runtime_error(std::string("cuTensorNet failure; stream drain: ") +
+                                 cudaGetErrorString(drain));
       throw;
     }
     return ffi::Error::Success();
   } catch (const std::exception& error) {
     const auto drain = cudaStreamSynchronize(stream);
     if (drain != cudaSuccess) {
-      if (entry) entry->cuda_cleanup(drain, "cudaStreamSynchronize(cuTensorNet failure cleanup)");
-      else phx::cuda::set_cleanup_error("cudaStreamSynchronize(cuTensorNet failure cleanup)", cudaGetErrorString(drain));
+      if (entry)
+        entry->cuda_cleanup(drain, "cudaStreamSynchronize(cuTensorNet failure cleanup)");
+      else
+        phx::cuda::set_cleanup_error("cudaStreamSynchronize(cuTensorNet failure cleanup)",
+                                     cudaGetErrorString(drain));
     }
     std::string message = error.what();
-    if (drain != cudaSuccess) message += std::string("; stream drain: ") + cudaGetErrorString(drain);
+    if (drain != cudaSuccess)
+      message += std::string("; stream drain: ") + cudaGetErrorString(drain);
     phx::cuda::set_last_error(message);
-    if (dynamic_cast<const std::invalid_argument*>(&error)) return ffi::Error::InvalidArgument(message);
+    if (dynamic_cast<const std::invalid_argument*>(&error))
+      return ffi::Error::InvalidArgument(message);
     return ffi::Error::Internal(message);
   }
 }
-void configure(Entry& entry, cutensornetContractionOptimizerConfigAttributes_t attr, int32_t value) {
-  PHX_CUTN_CHECK(cutensornetContractionOptimizerConfigSetAttribute(entry.handle, entry.config, attr, &value, sizeof(value)));
+void configure(Entry& entry, cutensornetContractionOptimizerConfigAttributes_t attr,
+               int32_t value) {
+  PHX_CUTN_CHECK(cutensornetContractionOptimizerConfigSetAttribute(entry.handle, entry.config, attr,
+                                                                   &value, sizeof(value)));
 }
 void optimize(Entry& entry, int64_t workspace_limit, int32_t iterations, int32_t seed) {
   PHX_CUTN_CHECK(cutensornetCreateContractionOptimizerConfig(entry.handle, &entry.config));
@@ -542,21 +622,26 @@ void optimize(Entry& entry, int64_t workspace_limit, int32_t iterations, int32_t
   configure(entry, CUTENSORNET_CONTRACTION_OPTIMIZER_CONFIG_HYPER_NUM_SAMPLES, iterations);
   configure(entry, CUTENSORNET_CONTRACTION_OPTIMIZER_CONFIG_HYPER_NUM_THREADS, 1);
   configure(entry, CUTENSORNET_CONTRACTION_OPTIMIZER_CONFIG_RECONFIG_NUM_ITERATIONS, iterations);
-  configure(entry, CUTENSORNET_CONTRACTION_OPTIMIZER_CONFIG_GRAPH_NUM_ITERATIONS, std::min(iterations, 500));
+  configure(entry, CUTENSORNET_CONTRACTION_OPTIMIZER_CONFIG_GRAPH_NUM_ITERATIONS,
+            std::min(iterations, 500));
   configure(entry, CUTENSORNET_CONTRACTION_OPTIMIZER_CONFIG_GRAPH_NUM_CUTS, 1);
   configure(entry, CUTENSORNET_CONTRACTION_OPTIMIZER_CONFIG_SIMPLIFICATION_DISABLE_DR, 1);
   configure(entry, CUTENSORNET_CONTRACTION_OPTIMIZER_CONFIG_SEED, seed);
   const cutensornetSmartOption_t smart = CUTENSORNET_SMART_OPTION_DISABLED;
-  PHX_CUTN_CHECK(cutensornetContractionOptimizerConfigSetAttribute(entry.handle, entry.config,
-      CUTENSORNET_CONTRACTION_OPTIMIZER_CONFIG_SMART_OPTION, &smart, sizeof(smart)));
+  PHX_CUTN_CHECK(cutensornetContractionOptimizerConfigSetAttribute(
+      entry.handle, entry.config, CUTENSORNET_CONTRACTION_OPTIMIZER_CONFIG_SMART_OPTION, &smart,
+      sizeof(smart)));
   const cutensornetMemoryModel_t memory = CUTENSORNET_MEMORY_MODEL_HEURISTIC;
-  PHX_CUTN_CHECK(cutensornetContractionOptimizerConfigSetAttribute(entry.handle, entry.config,
-      CUTENSORNET_CONTRACTION_OPTIMIZER_CONFIG_SLICER_MEMORY_MODEL, &memory, sizeof(memory)));
+  PHX_CUTN_CHECK(cutensornetContractionOptimizerConfigSetAttribute(
+      entry.handle, entry.config, CUTENSORNET_CONTRACTION_OPTIMIZER_CONFIG_SLICER_MEMORY_MODEL,
+      &memory, sizeof(memory)));
   const cutensornetOptimizerCost_t objective = CUTENSORNET_OPTIMIZER_COST_FLOPS;
-  PHX_CUTN_CHECK(cutensornetContractionOptimizerConfigSetAttribute(entry.handle, entry.config,
-      CUTENSORNET_CONTRACTION_OPTIMIZER_CONFIG_COST_FUNCTION_OBJECTIVE, &objective, sizeof(objective)));
+  PHX_CUTN_CHECK(cutensornetContractionOptimizerConfigSetAttribute(
+      entry.handle, entry.config, CUTENSORNET_CONTRACTION_OPTIMIZER_CONFIG_COST_FUNCTION_OBJECTIVE,
+      &objective, sizeof(objective)));
   PHX_CUTN_CHECK(cutensornetContractionOptimize(entry.handle, entry.network, entry.config,
-      static_cast<uint64_t>(workspace_limit), entry.info));
+                                                static_cast<uint64_t>(workspace_limit),
+                                                entry.info));
   check_unsliced(entry);
 }
 }  // namespace
@@ -593,51 +678,67 @@ int32_t component_shutdown() {
 // Planner recipes prefix the numerical recipe with dtype 0=F32,1=F64,2=C64,3=C128.
 // The only supported objective is FLOPS; no CUDA runtime APIs are called here.
 extern "C" PHX_CUDA_EXPORT int32_t phydrax_cutensornet_plan(
-    const char* recipe, int64_t workspace_limit_bytes, int64_t max_search_iterations,
-    int64_t seed, int32_t* pair_path, int64_t pair_capacity, int64_t* pair_count,
-    char* error, int64_t error_capacity) {
+    const char* recipe, int64_t workspace_limit_bytes, int64_t max_search_iterations, int64_t seed,
+    int32_t* pair_path, int64_t pair_capacity, int64_t* pair_count, char* error,
+    int64_t error_capacity) {
   if (pair_count) *pair_count = 0;
   if (error && error_capacity > 0) error[0] = '\0';
   try {
     if (!recipe || !pair_count || pair_capacity < 0 || (pair_capacity && !pair_path) ||
         workspace_limit_bytes < 0 || max_search_iterations < 1 || max_search_iterations > 10000 ||
         seed < 0 || seed > std::numeric_limits<int32_t>::max() || error_capacity < 0 ||
-        (error_capacity && !error)) throw std::invalid_argument("Invalid cuTensorNet planner arguments");
+        (error_capacity && !error))
+      throw std::invalid_argument("Invalid cuTensorNet planner arguments");
     size_t length = 0;
-    while (length <= kMaxRecipeBytes && recipe[length] != '\0') ++length;
+    while (length <= kMaxRecipeBytes && recipe[length] != '\0')
+      ++length;
     if (length > kMaxRecipeBytes) throw std::invalid_argument("Planner recipe exceeds 1 MiB");
     Tokens tokens{std::string_view(recipe, length)};
     const int64_t dtype_code = tokens.next();
     Type dtype;
     switch (dtype_code) {
-      case 0: dtype = type(ffi::DataType::F32); break;
-      case 1: dtype = type(ffi::DataType::F64); break;
-      case 2: dtype = type(ffi::DataType::C64); break;
-      case 3: dtype = type(ffi::DataType::C128); break;
-      default: throw std::invalid_argument("Invalid planner dtype code");
+      case 0:
+        dtype = type(ffi::DataType::F32);
+        break;
+      case 1:
+        dtype = type(ffi::DataType::F64);
+        break;
+      case 2:
+        dtype = type(ffi::DataType::C64);
+        break;
+      case 3:
+        dtype = type(ffi::DataType::C128);
+        break;
+      default:
+        throw std::invalid_argument("Invalid planner dtype code");
     }
     Entry entry(-1, parse(tokens.text, true));
     const int64_t count = static_cast<int64_t>(entry.recipe.inputs.size()) - 1;
-    if (pair_capacity < 2 * count) throw std::invalid_argument("Planner pair output capacity is too small");
+    if (pair_capacity < 2 * count)
+      throw std::invalid_argument("Planner pair output capacity is too small");
     create_network(entry, dtype);
-    optimize(entry, workspace_limit_bytes, static_cast<int32_t>(max_search_iterations), static_cast<int32_t>(seed));
+    optimize(entry, workspace_limit_bytes, static_cast<int32_t>(max_search_iterations),
+             static_cast<int32_t>(seed));
     const auto path = read_path(entry);
     int64_t live = static_cast<int64_t>(entry.recipe.inputs.size());
     for (size_t i = 0; i < path.size(); ++i) {
-      if (path[i].first < 0 || path[i].second < 0 || path[i].first >= live || path[i].second >= live ||
-          path[i].first == path[i].second) throw std::runtime_error("Optimizer returned invalid live-list path");
-      pair_path[2 * i] = path[i].first; pair_path[2 * i + 1] = path[i].second;
+      if (path[i].first < 0 || path[i].second < 0 || path[i].first >= live ||
+          path[i].second >= live || path[i].first == path[i].second)
+        throw std::runtime_error("Optimizer returned invalid live-list path");
+      pair_path[2 * i] = path[i].first;
+      pair_path[2 * i + 1] = path[i].second;
       --live;
     }
     entry.close();
-    if (entry.cleanup_failed)
-      throw std::runtime_error("cuTensorNet planner cleanup failed");
+    if (entry.cleanup_failed) throw std::runtime_error("cuTensorNet planner cleanup failed");
     *pair_count = count;
     return 0;
   } catch (const std::exception& failure) {
     if (error && error_capacity > 0) {
-      const size_t length = std::min(std::strlen(failure.what()), static_cast<size_t>(error_capacity - 1));
-      std::memcpy(error, failure.what(), length); error[length] = '\0';
+      const size_t length =
+          std::min(std::strlen(failure.what()), static_cast<size_t>(error_capacity - 1));
+      std::memcpy(error, failure.what(), length);
+      error[length] = '\0';
     }
     phx::cuda::set_last_error(failure.what());
     return dynamic_cast<const std::invalid_argument*>(&failure) ? 1 : 2;
@@ -647,8 +748,14 @@ extern "C" PHX_CUDA_EXPORT int32_t phydrax_cutensornet_plan(
 extern "C" {
 PHX_CUDA_EXPORT XLA_FFI_Error* phydrax_cutensornet_contract(XLA_FFI_CallFrame*);
 XLA_FFI_DEFINE_HANDLER_SYMBOL(phydrax_cutensornet_contract, Contract,
-    ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>().RemainingArgs().Ret<ffi::AnyBuffer>()
-        .Attr<std::string_view>("recipe").Attr<int64_t>("workspace_limit_bytes")
-        .Attr<int64_t>("cache_limit_bytes").Attr<int64_t>("partition").Attr<int64_t>("capacity"));
+                              ffi::Ffi::Bind()
+                                  .Ctx<ffi::PlatformStream<cudaStream_t>>()
+                                  .RemainingArgs()
+                                  .Ret<ffi::AnyBuffer>()
+                                  .Attr<std::string_view>("recipe")
+                                  .Attr<int64_t>("workspace_limit_bytes")
+                                  .Attr<int64_t>("cache_limit_bytes")
+                                  .Attr<int64_t>("partition")
+                                  .Attr<int64_t>("capacity"));
 }
 PHX_CUDA_HANDLER_TABLE({"phydrax_cutensornet_contract", phydrax_cutensornet_contract})

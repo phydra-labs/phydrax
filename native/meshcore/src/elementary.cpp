@@ -105,13 +105,15 @@ double error_bound(DoubleWord value, double scale, double absolute = 0.0) noexce
 
 DoubleWord horner(DoubleWord z, const DoubleWord* table, int first, int terms) noexcept {
   DoubleWord sum = table[first + terms - 1];
-  for (int n = terms - 2; n >= 0; --n) sum = add(table[first + n], multiply(z, sum));
+  for (int n = terms - 2; n >= 0; --n)
+    sum = add(table[first + n], multiply(z, sum));
   return sum;
 }
 
 DoubleWord horner_stride(DoubleWord z, const DoubleWord* table, int first, int terms) noexcept {
   DoubleWord sum = table[first + 2 * (terms - 1)];
-  for (int n = terms - 2; n >= 0; --n) sum = add(table[first + 2 * n], multiply(z, sum));
+  for (int n = terms - 2; n >= 0; --n)
+    sum = add(table[first + 2 * n], multiply(z, sum));
   return sum;
 }
 
@@ -155,8 +157,8 @@ constexpr double kInverseLn2 = 0x1.71547652b82fep0;
 constexpr double kRoundingShift = 0x1.8p52;
 constexpr int kExpTerms = 23;
 constexpr double kExpBound = 0x1p-99;
-constexpr double kExpOverflow = 709.79;    // > ln(DBL_MAX) = 709.7827128933840
-constexpr double kExpUnderflow = -745.2;   // < ln(2^-1075) = -745.1332191019412
+constexpr double kExpOverflow = 709.79;   // > ln(DBL_MAX) = 709.7827128933840
+constexpr double kExpUnderflow = -745.2;  // < ln(2^-1075) = -745.1332191019412
 
 struct ScaledWord {
   DoubleWord value;  // e^r with relative error <= 24.1u^2
@@ -287,7 +289,7 @@ Enclosure log_point(double x) noexcept {  // x > 0
 // exact sign of x; on the Payne-Hanek path the fraction is known to within
 // 6.1u^2 relative plus 2^-200 absolute, so a sign is trusted only beyond
 // 2^-199. Undecided means contained.
-constexpr double kQuarterPi = 0x1.921fb54442d18p-1;  // RN(pi/4) < pi/4
+constexpr double kQuarterPi = 0x1.921fb54442d18p-1;         // RN(pi/4) < pi/4
 constexpr double kTwoOverPiRounded = 0x1.45f306dc9c883p-1;  // RN(2/pi)
 constexpr int kTrigonometricTerms = 14;
 constexpr double kSineBound = 0x1p-98;
@@ -388,15 +390,18 @@ Reduction reduce_large(double magnitude) noexcept {
     chunks[chunk] = static_cast<std::uint32_t>(chunk % 2 == 0 ? limb >> 32 : limb);
   }
   int leading = 0;
-  while (leading < 2 * kLimbs && chunks[leading] == 0) ++leading;
+  while (leading < 2 * kLimbs && chunks[leading] == 0)
+    ++leading;
   DoubleWord fraction = {0.0, 0.0};
   if (leading < 2 * kLimbs) {
     const auto term = [&](int chunk) {
-      return chunk < 2 * kLimbs ? static_cast<double>(chunks[chunk]) * power_of_two(-32 * (chunk + 1))
-                                : 0.0;
+      return chunk < 2 * kLimbs
+                 ? static_cast<double>(chunks[chunk]) * power_of_two(-32 * (chunk + 1))
+                 : 0.0;
     };
     fraction = two_sum(term(leading), term(leading + 1));
-    for (int chunk = leading + 2; chunk < leading + 5; ++chunk) fraction = add(fraction, term(chunk));
+    for (int chunk = leading + 2; chunk < leading + 5; ++chunk)
+      fraction = add(fraction, term(chunk));
   }
   if (round_up) fraction = negate(fraction);
   return {quadrant, fraction, multiply(fraction, kHalfPi), kFractionMargin, kArgumentTail};
@@ -439,8 +444,7 @@ Enclosure periodic_point(Function function, double x, const Reduction& reduced) 
     const DoubleWord cosine = cosine_word(reduced.argument);
     const DoubleWord value =
         quadrant % 2 == 0 ? divide(sine, cosine) : negate(divide(cosine, sine));
-    const double slope = reduced.tail == 0.0 ? 0.0
-                                             : add_up(1.0, value.high * value.high) * 2.0;
+    const double slope = reduced.tail == 0.0 ? 0.0 : add_up(1.0, value.high * value.high) * 2.0;
     return enclose(value, error_bound(value, kTangentBound, reduced.tail * slope));
   }
   // sin x = sin r, cos r, -sin r, -cos r and cos x = cos r, -sin r, -cos r, sin r
@@ -475,9 +479,8 @@ Enclosure periodic(Function function, double lower, double upper) noexcept {
   // Lift the upper quadrant by whole periods: the true value of `periods` is
   // within 1e-14 of the integer n_upper - n_lower, so rounding recovers it.
   const double periods =
-      0.25 * (width * kTwoOverPiRounded -
-              (static_cast<double>(last.quadrant - first.quadrant) +
-               (last.fraction.high - first.fraction.high)));
+      0.25 * (width * kTwoOverPiRounded - (static_cast<double>(last.quadrant - first.quadrant) +
+                                           (last.fraction.high - first.fraction.high)));
   const int top = last.quadrant + 4 * (static_cast<int>(periods + 8.5) - 8);
   bool maximum = false;
   bool minimum = false;
@@ -556,7 +559,8 @@ template <Function F>
   // The high word is strictly positive away from the tiny-argument path.
   const auto bits = std::bit_cast<std::uint64_t>(result.high);
   const double neighbor = std::bit_cast<double>(below ? bits - 1 : bits + 1);
-  const Enclosure pair = below ? Enclosure{neighbor, result.high} : Enclosure{result.high, neighbor};
+  const Enclosure pair =
+      below ? Enclosure{neighbor, result.high} : Enclosure{result.high, neighbor};
   if constexpr (F == Function::kSin) {
     return x < 0.0 ? negate(pair) : pair;
   }
@@ -715,9 +719,9 @@ DoubleWord twice(DoubleWord x) noexcept { return {2.0 * x.high, 2.0 * x.low}; }
 Enclosure asin_point(double x) noexcept {  // x in [-1, 1]
   const double magnitude = std::fabs(x);
   if (magnitude < kTinyArgument) return away_from_zero(x);
-  const DoubleWord value =
-      magnitude <= 0.5 ? arcsine_core({magnitude, 0.0})
-                       : add(kHalfPi, negate(twice(arcsine_half_complement(magnitude))));
+  const DoubleWord value = magnitude <= 0.5
+                               ? arcsine_core({magnitude, 0.0})
+                               : add(kHalfPi, negate(twice(arcsine_half_complement(magnitude))));
   const Enclosure result = enclose(value, error_bound(value, kArcsineBound));
   return x < 0.0 ? negate(result) : result;
 }
@@ -900,8 +904,8 @@ int32_t phx_mc_interval_elementary(int32_t function, int64_t count, const double
         parallelism < 1 || !phx::mc::addressable(count, 1, sizeof(double))) {
       return PHX_MC_INVALID_ARGUMENT;
     }
-    if (count > 0 && (lower == nullptr || upper == nullptr || out_lower == nullptr ||
-                      out_upper == nullptr)) {
+    if (count > 0 &&
+        (lower == nullptr || upper == nullptr || out_lower == nullptr || out_upper == nullptr)) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     const auto selected = static_cast<phx::mc::elementary::Function>(function);

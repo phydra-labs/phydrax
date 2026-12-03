@@ -30,7 +30,8 @@ struct Input final {
   void derivative(int column, int power, const std::array<double, 3>& value,
                   std::int32_t weight = 1) {
     const int node = next_node++;
-    for (int row = 0; row < 3; ++row) nodes[3 * node + row] = value[row];
+    for (int row = 0; row < 3; ++row)
+      nodes[3 * node + row] = value[row];
     derivative_weights[(column * 4 + power) * 10 + node] = weight;
   }
 };
@@ -44,9 +45,9 @@ struct Result final {
 
 Result call(const Input& input, double floor = 0.0) {
   Result result;
-  result.status = phx_mc_quadratic_tetrahedron_validity(
-      1, input.nodes.data(), input.derivative_weights.data(), floor, &result.decision,
-      &result.lower, &result.upper);
+  result.status =
+      phx_mc_quadratic_tetrahedron_validity(1, input.nodes.data(), input.derivative_weights.data(),
+                                            floor, &result.decision, &result.lower, &result.upper);
   // Verdicts only (the binary64 screen may decide): same status and verdict.
   std::int32_t verdict = 77;
   const std::int32_t status = phx_mc_quadratic_tetrahedron_validity(
@@ -195,13 +196,13 @@ void extreme_values_and_input_validation() {
   PHX_CHECK(invalid_floor.decision == 77 && invalid_floor.lower == -123.0 &&
             invalid_floor.upper == 456.0);
 
-  const std::int32_t empty = phx_mc_quadratic_tetrahedron_validity(
-      0, nullptr, nullptr, 0.0, nullptr, nullptr, nullptr);
+  const std::int32_t empty =
+      phx_mc_quadratic_tetrahedron_validity(0, nullptr, nullptr, 0.0, nullptr, nullptr, nullptr);
   PHX_CHECK(empty == PHX_MC_OK);
   const std::int32_t overflow = phx_mc_quadratic_tetrahedron_validity(
       std::numeric_limits<std::int64_t>::max(), identity_input.nodes.data(),
-      identity_input.derivative_weights.data(), 0.0, &invalid_floor.decision,
-      &invalid_floor.lower, &invalid_floor.upper);
+      identity_input.derivative_weights.data(), 0.0, &invalid_floor.decision, &invalid_floor.lower,
+      &invalid_floor.upper);
   PHX_CHECK(overflow == PHX_MC_INVALID_ARGUMENT);
 }
 
@@ -228,8 +229,7 @@ void floating_point_hazards() {
   subnormal.derivative(1, 0, {0.0, tiny, 0.0});
   subnormal.derivative(2, 0, {0.0, 0.0, tiny});
   const Result subnormal_reference = call(subnormal);
-  PHX_CHECK(subnormal_reference.status == PHX_MC_OK &&
-            subnormal_reference.decision == kValid);
+  PHX_CHECK(subnormal_reference.status == PHX_MC_OK && subnormal_reference.decision == kValid);
   PHX_CHECK(subnormal_reference.lower == 0.0 && subnormal_reference.upper == tiny);
   // A negative subnormal relative floor is rejected before any evaluation.
   const Result negative_floor = call(identity(), -0x1p-1074);
@@ -275,8 +275,8 @@ std::array<std::int32_t, 120> p2_derivative_weights() {
 void screen_agrees_with_exact_path() {
   const auto weights = p2_derivative_weights();
   constexpr int kFamilies = 6;
-  const char* names[kFamilies] = {"generic", "nearly_flat", "scaled", "offset", "near_boundary",
-                                  "bisected_boundary"};
+  const char* names[kFamilies] = {"generic", "nearly_flat",   "scaled",
+                                  "offset",  "near_boundary", "bisected_boundary"};
   std::mt19937_64 random(0x5eed2026);
   std::uniform_real_distribution<double> unit(-1.0, 1.0);
   std::uniform_real_distribution<double> fraction(0.0, 1.0);
@@ -284,9 +284,11 @@ void screen_agrees_with_exact_path() {
   const auto base = [&](double height) {
     Cell cell{};
     for (int i = 0; i < 4; ++i)
-      for (int c = 0; c < 3; ++c) cell[3 * i + c] = unit(random);
+      for (int c = 0; c < 3; ++c)
+        cell[3 * i + c] = unit(random);
     if (height > 0.0) {
-      for (int i = 0; i < 3; ++i) cell[3 * i + 2] = 0.0;
+      for (int i = 0; i < 3; ++i)
+        cell[3 * i + 2] = 0.0;
       cell[11] = height;
     }
     const double* p = cell.data();
@@ -294,7 +296,8 @@ void screen_agrees_with_exact_path() {
     const double bx = p[6] - p[0], by = p[7] - p[1], bz = p[8] - p[2];
     const double cx = p[9] - p[0], cy = p[10] - p[1], cz = p[11] - p[2];
     if (ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx) < 0.0) {
-      for (int c = 0; c < 3; ++c) std::swap(cell[3 + c], cell[6 + c]);
+      for (int c = 0; c < 3; ++c)
+        std::swap(cell[3 + c], cell[6 + c]);
     }
     constexpr int corners[6][2] = {{0, 1}, {0, 2}, {0, 3}, {1, 2}, {1, 3}, {2, 3}};
     for (int e = 0; e < 6; ++e)
@@ -303,11 +306,13 @@ void screen_agrees_with_exact_path() {
     return cell;
   };
   const auto displace = [&](Cell& cell, const Cell& direction, double scale) {
-    for (int k = 12; k < 30; ++k) cell[k] += scale * direction[k];
+    for (int k = 12; k < 30; ++k)
+      cell[k] += scale * direction[k];
   };
   const auto random_direction = [&] {
     Cell direction{};
-    for (int k = 12; k < 30; ++k) direction[k] = unit(random);
+    for (int k = 12; k < 30; ++k)
+      direction[k] = unit(random);
     return direction;
   };
   const auto log_uniform = [&](double low, double high) {
@@ -344,14 +349,16 @@ void screen_agrees_with_exact_path() {
       cell = base(0.0);
       displace(cell, random_direction(), log_uniform(1e-6, 0.5));
       const double scale = std::ldexp(1.0, static_cast<int>(fraction(random) * 2060.0) - 1050);
-      for (double& value : cell) value *= scale;
+      for (double& value : cell)
+        value *= scale;
     } else if (family == 3) {
       cell = base(0.0);
       displace(cell, random_direction(), log_uniform(1e-6, 0.5));
       const std::array<double, 3> offset{unit(random) * log_uniform(1e3, 1e15),
                                          unit(random) * log_uniform(1e3, 1e15),
                                          unit(random) * log_uniform(1e3, 1e15)};
-      for (int k = 0; k < 30; ++k) cell[k] += offset[k % 3];
+      for (int k = 0; k < 30; ++k)
+        cell[k] += offset[k % 3];
     } else {
       cell = base(0.0);
       displace(cell, random_direction(), log_uniform(1e-3, 3.0));
@@ -400,7 +407,7 @@ void screen_agrees_with_exact_path() {
       ++cells[family];
       valid[family] += exact[k] == kValid;
       if (phx::mc::quadratic_affine_neighborhood_screen(nodes[floor].data() + 30 * k,
-                                                       kFloors[floor])) {
+                                                        kFloors[floor])) {
         ++affine_neighborhood_screened;
         PHX_CHECK(exact[k] == kValid);
       }
@@ -428,11 +435,11 @@ void screen_agrees_with_exact_path() {
   std::int32_t decision = 77;
   double bound = 0.0;
   PHX_CHECK(phx_mc_quadratic_tetrahedron_validity(1, nodes[0].data(), weights.data(), 0.0,
-                                                  &decision, nullptr, &bound) ==
-            PHX_MC_INVALID_ARGUMENT);
+                                                  &decision, nullptr,
+                                                  &bound) == PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(phx_mc_quadratic_tetrahedron_validity(1, nodes[0].data(), weights.data(), 0.0,
-                                                  &decision, &bound, nullptr) ==
-            PHX_MC_INVALID_ARGUMENT);
+                                                  &decision, &bound,
+                                                  nullptr) == PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(decision == 77 && bound == 0.0);
 }
 

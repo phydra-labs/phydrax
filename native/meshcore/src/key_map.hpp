@@ -19,7 +19,8 @@ class KeyMap {
   int64_t& slot(std::uint64_t key) {
     if (2 * (size_ + 1) > keys_.size()) grow();
     std::size_t index = hash(key) & (keys_.size() - 1);
-    while (keys_[index] != kEmpty && keys_[index] != key) index = (index + 1) & (keys_.size() - 1);
+    while (keys_[index] != kEmpty && keys_[index] != key)
+      index = (index + 1) & (keys_.size() - 1);
     if (keys_[index] == kEmpty) {
       keys_[index] = key;
       ++size_;
@@ -45,7 +46,8 @@ class KeyMap {
   }
   void allocate(std::size_t expected) {
     std::size_t capacity = 16;
-    while (capacity < 2 * expected + 16) capacity *= 2;
+    while (capacity < 2 * expected + 16)
+      capacity *= 2;
     keys_.assign(capacity, kEmpty);
     values_.assign(capacity, -1);
     size_ = 0;

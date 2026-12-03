@@ -14,11 +14,9 @@ namespace {
 using namespace phx::mc;
 
 void test_exact_partition_and_arrangement_reference_agree() {
-  const double points[] = {0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
-                           0.0, 1.0, 0.0, 0.5, 0.5, 0.0};
+  const double points[] = {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.5, 0.5, 0.0};
   const double subject[] = {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0};
-  const std::array<std::array<int32_t, 4>, 2> faces{{
-      {0, 1, 3, 7}, {0, 3, 2, 7}}};
+  const std::array<std::array<int32_t, 4>, 2> faces{{{0, 1, 3, 7}, {0, 3, 2, 7}}};
   const std::array<int32_t, 2> rows{0, 1};
   std::vector<int32_t> fast, reference;
   PHX_CHECK(exact_facet_coverage(subject, points, faces, rows, fast));
@@ -33,14 +31,10 @@ void test_exact_partition_and_arrangement_reference_agree() {
 
 void test_noncontiguous_rows_and_disjoint_degenerate_partner() {
   const double subject[] = {0, 0, 0, 1, 0, 0, 0, 1, 0};
-  const double points[] = {
-      0, 0, 1, 1, 0, 1, 0, 1, 1,
-      2, 0, 0, 3, 0, 0, 4, 0, 0,
-      0, 1, 0, 0, 0, 0, 1, 0, 0,
-      2, 2, 0, 3, 2, 0, 2, 3, 0,
-      1, 0, 0, 2, 0, 0, 1, 1, 0};
-  const std::array<std::array<int32_t, 4>, 5> faces{{
-      {0, 1, 2, 0}, {3, 4, 5, 0}, {7, 8, 6, 0}, {9, 10, 11, 0}, {12, 13, 14, 0}}};
+  const double points[] = {0, 0, 1, 1, 0, 1, 0, 1, 1, 2, 0, 0, 3, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0,
+                           0, 1, 0, 0, 2, 2, 0, 3, 2, 0, 2, 3, 0, 1, 0, 0, 2, 0, 0, 1, 1, 0};
+  const std::array<std::array<int32_t, 4>, 5> faces{
+      {{0, 1, 2, 0}, {3, 4, 5, 0}, {7, 8, 6, 0}, {9, 10, 11, 0}, {12, 13, 14, 0}}};
   const std::array<FacetCoverageBounds, 5> bounds{{
       {{{0, 0, 1}}, {{1, 1, 1}}, true},
       {{{2, 0, 0}}, {{4, 0, 0}}, false},
@@ -92,12 +86,11 @@ void test_indexed_coverage_preserves_disjoint_and_degenerate_rows() {
       const double x = 3.0 * row;
       const bool regular = !(with_degenerate && row == 63);
       const int32_t first = static_cast<int32_t>(points.size() / 3);
-      points.insert(points.end(), {x, 0, 0, x + 1, 0, 0,
-                                   regular ? x : x + 2, regular ? 1.0 : 0.0, 0});
+      points.insert(points.end(),
+                    {x, 0, 0, x + 1, 0, 0, regular ? x : x + 2, regular ? 1.0 : 0.0, 0});
       faces.push_back({first, first + 1, first + 2, row});
       rows.push_back(row);
-      bounds.push_back({{x, 0, 0}, {x + (regular ? 1.0 : 2.0), regular ? 1.0 : 0.0, 0},
-                        regular});
+      bounds.push_back({{x, 0, 0}, {x + (regular ? 1.0 : 2.0), regular ? 1.0 : 0.0, 0}, regular});
     }
     FacetCoverageIndex index;
     PHX_CHECK(index.build(faces, rows, bounds));
@@ -108,8 +101,8 @@ void test_indexed_coverage_preserves_disjoint_and_degenerate_rows() {
         const double subject[]{x, 0, z, x + 1, 0, z, x, 1, z};
         std::vector<int32_t> reference, indexed;
         const bool expected = exact_facet_coverage(subject, points.data(), faces, rows, reference);
-        const bool actual = exact_facet_coverage_prepared(subject, points.data(), faces, index,
-                                                         scratch, indexed);
+        const bool actual =
+            exact_facet_coverage_prepared(subject, points.data(), faces, index, scratch, indexed);
         PHX_CHECK(actual == expected);
         PHX_CHECK(indexed == reference);
       }
@@ -118,11 +111,9 @@ void test_indexed_coverage_preserves_disjoint_and_degenerate_rows() {
 }
 
 void test_history_supersedes_only_older_covered_fragments() {
-  const double points[] = {0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
-                           0.0, 1.0, 0.0, 0.5, 0.5, 0.0};
+  const double points[] = {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.5, 0.5, 0.0};
   const double subject[] = {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0};
-  const std::array<std::array<int32_t, 4>, 3> faces{{
-      {0, 1, 3, 7}, {0, 3, 2, 7}, {0, 1, 2, 7}}};
+  const std::array<std::array<int32_t, 4>, 3> faces{{{0, 1, 3, 7}, {0, 3, 2, 7}, {0, 1, 2, 7}}};
   const std::array<int32_t, 3> rows{0, 1, 2};
   const std::array<int64_t, 3> epochs{0, 0, 1};
   std::vector<int32_t> contributors;
@@ -130,8 +121,8 @@ void test_history_supersedes_only_older_covered_fragments() {
   PHX_CHECK(contributors == std::vector<int32_t>({2}));
 
   const std::array<int64_t, 3> overlapping_epoch{0, 0, 0};
-  PHX_CHECK(!exact_facet_history_coverage(subject, points, faces, rows,
-                                           overlapping_epoch, contributors));
+  PHX_CHECK(
+      !exact_facet_history_coverage(subject, points, faces, rows, overlapping_epoch, contributors));
   PHX_CHECK(contributors.empty());
 }
 

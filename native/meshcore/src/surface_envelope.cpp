@@ -24,8 +24,6 @@
 namespace {
 using V = std::array<double, 3>;
 using F = std::array<int64_t, 3>;
-using std::map;
-using std::vector;
 using phx::mc::geometry::cross;
 using phx::mc::geometry::difference;
 using phx::mc::geometry::dot;
@@ -33,6 +31,8 @@ using phx::mc::geometry::length;
 using phx::mc::geometry::next_down;
 using phx::mc::geometry::next_up;
 using phx::mc::geometry::point_in_domain;
+using std::map;
+using std::vector;
 using C = std::array<int64_t, 4>;
 struct EnvelopeData {
   std::vector<V> surface_points, volume_points;
@@ -51,14 +51,15 @@ V point(const double* p, int64_t i) { return {p[3 * i], p[3 * i + 1], p[3 * i + 
 double upper_sum(double a, double b) { return next_up(a + b); }
 double distance(const V& p, const std::vector<V>& cloud) {
   double result = std::numeric_limits<double>::infinity();
-  for (const V& q : cloud) result = std::min(result, length(difference(p, q)));
+  for (const V& q : cloud)
+    result = std::min(result, length(difference(p, q)));
   return result;
 }
 
 struct Carrier {
   std::vector<C> cells;
   std::vector<int8_t> grid_used;
-  Carrier(int64_t total) : grid_used(static_cast<size_t>(total), 0) {}
+  explicit Carrier(int64_t total) : grid_used(static_cast<size_t>(total), 0) {}
 };
 
 template <class Location, class Root, class PointAt>
@@ -137,7 +138,8 @@ int32_t cut_cell(const C& tet, const std::vector<double>& field, double offset,
     return PHX_MC_OK;
   };
   int inside = 0;
-  for (int64_t id : tet) inside += field[id] < offset;
+  for (int64_t id : tet)
+    inside += field[id] < offset;
   if (inside == 0) return PHX_MC_OK;
   if (inside == 4) {
     C cell = tet;
@@ -204,15 +206,13 @@ int32_t cut_cell(const C& tet, const std::vector<double>& field, double offset,
       }
     }
   }
-  if (vertex_count < 4 ||
-      static_cast<int64_t>(vertex_count) - static_cast<int64_t>(edge_count) +
-              static_cast<int64_t>(boundary_count) !=
-          2) {
+  if (vertex_count < 4 || static_cast<int64_t>(vertex_count) - static_cast<int64_t>(edge_count) +
+                                  static_cast<int64_t>(boundary_count) !=
+                              2) {
     return PHX_MC_CONSTRAINT_INTERSECTION;
   }
   for (size_t edge = 0; edge < edge_count; ++edge)
-    if (edges[edge].uses != 2 || edges[edge].direction != 0)
-      return PHX_MC_CONSTRAINT_INTERSECTION;
+    if (edges[edge].uses != 2 || edges[edge].direction != 0) return PHX_MC_CONSTRAINT_INTERSECTION;
   std::array<uint8_t, 10> connected{};
   connected[0] = 1;
   for (size_t step = 0; step < boundary_count; ++step) {
@@ -235,21 +235,18 @@ int32_t cut_cell(const C& tet, const std::vector<double>& field, double offset,
     const V a1 = point_at(boundary[first][1]);
     const V a2 = point_at(boundary[first][2]);
     const double* first_points[3] = {a0.data(), a1.data(), a2.data()};
-    const int64_t first_ids[3] = {
-        boundary[first][0], boundary[first][1], boundary[first][2]};
+    const int64_t first_ids[3] = {boundary[first][0], boundary[first][1], boundary[first][2]};
     for (size_t second = first + 1; second < boundary_count; ++second) {
       const V b0 = point_at(boundary[second][0]);
       const V b1 = point_at(boundary[second][1]);
       const V b2 = point_at(boundary[second][2]);
       const double* second_points[3] = {b0.data(), b1.data(), b2.data()};
-      const int64_t second_ids[3] = {
-          boundary[second][0], boundary[second][1], boundary[second][2]};
+      const int64_t second_ids[3] = {boundary[second][0], boundary[second][1], boundary[second][2]};
       phx::mc::Contact contact;
-      const int32_t contact_status = phx::mc::intersect_triangles(
-          first_points, second_points, first_ids, second_ids, contact);
+      const int32_t contact_status =
+          phx::mc::intersect_triangles(first_points, second_points, first_ids, second_ids, contact);
       if (contact_status != PHX_MC_OK) return contact_status;
-      if (contact.kind != PHX_MC_DISJOINT &&
-          contact.kind != PHX_MC_SHARED_VERTEX &&
+      if (contact.kind != PHX_MC_DISJOINT && contact.kind != PHX_MC_SHARED_VERTEX &&
           contact.kind != PHX_MC_SHARED_EDGE) {
         return PHX_MC_CONSTRAINT_INTERSECTION;
       }
@@ -313,7 +310,8 @@ int32_t prepare_envelope_grid(const phx_mc_surface_envelope_create_request& requ
     if (request.faces[i] < 0 || request.faces[i] >= request.vertex_count)
       return PHX_MC_INVALID_INPUT;
   double scale = request.offset + request.spacing;
-  for (int d = 0; d < 3; ++d) scale = std::max({scale, std::abs(grid.lo[d]), std::abs(grid.hi[d])});
+  for (int d = 0; d < 3; ++d)
+    scale = std::max({scale, std::abs(grid.lo[d]), std::abs(grid.hi[d])});
   // A nonzero absolute floor also covers underflow-rounding when the source
   // coordinates and the declared sampling scales are finite subnormals.
   grid.roundoff = next_up(std::max(256 * std::numeric_limits<double>::epsilon() * scale,
@@ -401,7 +399,8 @@ int32_t separate_field_from_offset(const phx_mc_surface_envelope_create_request&
   const double below = next_down(offset - band);
   const double above = next_up(offset + band);
   const double shift = next_up(std::max(offset - below, above - offset));
-  for (double& value : field) value = value < offset ? std::min(value, below) : std::max(value, above);
+  for (double& value : field)
+    value = value < offset ? std::min(value, below) : std::max(value, above);
   grid.error = upper_sum(grid.error, shift);
   if (!std::isfinite(grid.error) || !(offset > grid.error)) return PHX_MC_RANGE_ERROR;
   return PHX_MC_OK;
@@ -472,8 +471,8 @@ int32_t extract_envelope_carrier(const phx_mc_surface_envelope_create_request& r
           if (ni == 0) continue;
           const size_t skin_begin = triangles.size();
           if (ni == 4) {
-            const int32_t status = cut_cell(tet, field, request.offset, result,
-                                            triangles, skin_begin, location, root, carrier);
+            const int32_t status = cut_cell(tet, field, request.offset, result, triangles,
+                                            skin_begin, location, root, carrier);
             if (status != PHX_MC_OK) return status;
             continue;
           }
@@ -491,8 +490,8 @@ int32_t extract_envelope_carrier(const phx_mc_surface_envelope_create_request& r
             ok = emit_quad({a, b, d, c}, outward);
           }
           if (!ok) return PHX_MC_INTERNAL_ERROR;
-          const int32_t status = cut_cell(tet, field, request.offset, result,
-                                          triangles, skin_begin, location, root, carrier);
+          const int32_t status = cut_cell(tet, field, request.offset, result, triangles, skin_begin,
+                                          location, root, carrier);
           if (status != PHX_MC_OK) return status;
         }
       }
@@ -510,7 +509,8 @@ int32_t assemble_envelope_carrier(EnvelopeGrid& grid, EnvelopeData* data, Carrie
   std::vector<int64_t> remap(result.size(), -1), root_volume(result.size(), -1);
   std::vector<int8_t> root_used(result.size(), 0);
   for (const F& t : triangles)
-    for (int64_t id : t) remap[id] = 0;
+    for (int64_t id : t)
+      remap[id] = 0;
   for (const C& cell : carrier.cells)
     for (int64_t id : cell)
       if (id < 0) root_used[-id - 1] = 1;
@@ -539,7 +539,8 @@ int32_t assemble_envelope_carrier(EnvelopeGrid& grid, EnvelopeData* data, Carrie
     if (remap[i] >= 0) result[remap[i]] = result[i];
   result.resize(static_cast<size_t>(kept));
   for (F& t : triangles)
-    for (int64_t& id : t) id = remap[id];
+    for (int64_t& id : t)
+      id = remap[id];
   return PHX_MC_OK;
 }
 
@@ -564,7 +565,8 @@ int32_t certify_envelope(const phx_mc_surface_envelope_create_request& request,
   bounds[2] = next_down(request.offset - grid.error);
   bounds[3] = grid.error;
   if (!std::isfinite(bounds[0]) || !std::isfinite(bounds[1]) || !std::isfinite(bounds[3]) ||
-      !(bounds[2] > 0)) return PHX_MC_RANGE_ERROR;
+      !(bounds[2] > 0))
+    return PHX_MC_RANGE_ERROR;
   return PHX_MC_OK;
 }
 }  // namespace
@@ -610,8 +612,7 @@ phx_mc_surface_envelope_create(const phx_mc_surface_envelope_create_request* req
   });
 }
 
-extern "C" PHX_MC_API int32_t phx_mc_surface_envelope_sizes(const void* handle,
-                                                             int64_t* sizes) {
+extern "C" PHX_MC_API int32_t phx_mc_surface_envelope_sizes(const void* handle, int64_t* sizes) {
   if (handle == nullptr || sizes == nullptr) return PHX_MC_INVALID_ARGUMENT;
   const auto& data = *static_cast<const EnvelopeData*>(handle);
   sizes[0] = static_cast<int64_t>(data.surface_points.size());
@@ -713,7 +714,8 @@ struct PointIndex {
       slot[i] = flat(coordinates(values[i]));
       ++start[static_cast<size_t>(slot[i] + 1)];
     }
-    for (int64_t i = 0; i < total; ++i) start[i + 1] += start[i];
+    for (int64_t i = 0; i < total; ++i)
+      start[i + 1] += start[i];
     items.resize(values.size());
     std::vector<int64_t> fill(start.begin(), start.end() - 1);
     for (size_t i = 0; i < values.size(); ++i)
@@ -744,13 +746,14 @@ struct PointIndex {
         for (int64_t j = std::max<int64_t>(0, c[1] - r); j <= std::min(shape[1] - 1, c[1] + r);
              ++j) {
           const bool shell = std::abs(i - c[0]) == r || std::abs(j - c[1]) == r;
-          for (int64_t k = std::max<int64_t>(0, c[2] - r);
-               k <= std::min(shape[2] - 1, c[2] + r); ++k) {
+          for (int64_t k = std::max<int64_t>(0, c[2] - r); k <= std::min(shape[2] - 1, c[2] + r);
+               ++k) {
             if (!shell && std::abs(k - c[2]) != r) continue;
             const int64_t cell_index = flat({i, j, k});
             for (int64_t s = start[static_cast<size_t>(cell_index)];
                  s < start[static_cast<size_t>(cell_index + 1)]; ++s)
-              best = std::min(best, length(difference(x, (*points)[static_cast<size_t>(items[s])])));
+              best =
+                  std::min(best, length(difference(x, (*points)[static_cast<size_t>(items[s])])));
           }
         }
     }
@@ -770,8 +773,8 @@ struct PointIndex {
         for (int64_t j = std::max<int64_t>(0, c[1] - r); j <= std::min(shape[1] - 1, c[1] + r);
              ++j) {
           const bool shell = std::abs(i - c[0]) == r || std::abs(j - c[1]) == r;
-          for (int64_t k = std::max<int64_t>(0, c[2] - r);
-               k <= std::min(shape[2] - 1, c[2] + r); ++k) {
+          for (int64_t k = std::max<int64_t>(0, c[2] - r); k <= std::min(shape[2] - 1, c[2] + r);
+               ++k) {
             if (!shell && std::abs(k - c[2]) != r) continue;
             const int64_t cell_index = flat({i, j, k});
             for (int64_t s = start[static_cast<size_t>(cell_index)];
@@ -858,8 +861,7 @@ class EnvelopeOracle final : public phx::mc::remesh::SurfaceOracle {
     out.curvature_first = out.curvature_second = 1 / data.offset;
     return true;
   }
-  void project_all(const std::vector<V>& positions,
-                   std::vector<phx::mc::remesh::SurfacePoint>& out,
+  void project_all(const std::vector<V>& positions, std::vector<phx::mc::remesh::SurfacePoint>& out,
                    std::vector<uint8_t>& found) const override {
     out.assign(positions.size(), {});
     found.assign(positions.size(), 0);
@@ -914,8 +916,7 @@ int32_t remesh_envelope(EnvelopeData& data, std::array<int64_t, 5>& counters) {
   double source_upper = 0;
   for (const V& p : data.cloud)
     source_upper = std::max(source_upper,
-                            upper_sum(upper_sum(next_up(vertices.nearest(p)),
-                                                data.covering_radius),
+                            upper_sum(upper_sum(next_up(vertices.nearest(p)), data.covering_radius),
                                       data.arithmetic_error));
   if (!std::isfinite(source_upper)) return PHX_MC_RANGE_ERROR;
   data.bounds[0] = next_up(source_upper);
@@ -929,9 +930,8 @@ int32_t remesh_envelope(EnvelopeData& data, std::array<int64_t, 5>& counters) {
 }  // namespace
 
 extern "C" PHX_MC_API int32_t phx_mc_surface_envelope_remesh(void* handle, double* bounds,
-                                                              int64_t* counters) {
-  if (handle == nullptr || bounds == nullptr || counters == nullptr)
-    return PHX_MC_INVALID_ARGUMENT;
+                                                             int64_t* counters) {
+  if (handle == nullptr || bounds == nullptr || counters == nullptr) return PHX_MC_INVALID_ARGUMENT;
   return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;

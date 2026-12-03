@@ -67,8 +67,7 @@ Point closest_point(const Point& p, const Point& a, const Point& b, const Point&
   const double denominator = 1 / (va + vb + vc);
   const double v = vb * denominator, w = vc * denominator;
   weights = {1 - v - w, v, w};
-  return {a[0] + ab[0] * v + ac[0] * w, a[1] + ab[1] * v + ac[1] * w,
-          a[2] + ab[2] * v + ac[2] * w};
+  return {a[0] + ab[0] * v + ac[0] * w, a[1] + ab[1] * v + ac[1] * w, a[2] + ab[2] * v + ac[2] * w};
 }
 
 }  // namespace
@@ -108,33 +107,34 @@ int32_t MeshSource::bind(std::vector<Point> points, std::vector<Triangle> triang
       const Point w = sub(points_[static_cast<size_t>(f[(k + 2) % 3])], p);
       const double angle = std::atan2(norm(cross(u, w)), dot(u, w));
       Point& sum = vertex_normals_[static_cast<size_t>(f[k])];
-      for (int d = 0; d < 3; ++d) sum[d] += angle * face_normals_[t][d];
+      for (int d = 0; d < 3; ++d)
+        sum[d] += angle * face_normals_[t][d];
     }
     double extent = 0;
     for (int d = 0; d < 3; ++d)
-      extent = std::max(extent, std::max(std::max(a[d], b[d]), c[d]) -
-                                    std::min(std::min(a[d], b[d]), c[d]));
+      extent = std::max(
+          extent, std::max(std::max(a[d], b[d]), c[d]) - std::min(std::min(a[d], b[d]), c[d]));
     extents += extent;
     const Point centroid{(a[0] + b[0] + c[0]) / 3, (a[1] + b[1] + c[1]) / 3,
                          (a[2] + b[2] + c[2]) / 3};
-    const double radius =
-        std::sqrt(std::max(std::max(dot(sub(a, centroid), sub(a, centroid)),
-                                    dot(sub(b, centroid), sub(b, centroid))),
-                           dot(sub(c, centroid), sub(c, centroid))));
+    const double radius = std::sqrt(std::max(
+        std::max(dot(sub(a, centroid), sub(a, centroid)), dot(sub(b, centroid), sub(b, centroid))),
+        dot(sub(c, centroid), sub(c, centroid))));
     balls_[t] = {centroid[0], centroid[1], centroid[2], radius};
   }
   for (Point& normal : vertex_normals_) {
     const double length = norm(normal);
     if (length > 0)
-      for (double& x : normal) x /= length;
+      for (double& x : normal)
+        x /= length;
   }
   // Normal curvature along each edge d = x_w - x_v, (n_w - n_v) . d / |d|^2
   // (positive where the surface bends away from its normal); by Euler's
   // theorem the largest and smallest over a vertex's ring estimate its two
   // principal curvatures. The value is the same (bitwise) in either
   // direction, so each edge is taken once, from its lower corner.
-  vertex_curvatures_.assign(n, {-std::numeric_limits<double>::infinity(),
-                                std::numeric_limits<double>::infinity()});
+  vertex_curvatures_.assign(
+      n, {-std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()});
   vertex_corners_.assign(n, -1);
   for (size_t c = 0; c < 3 * m; ++c) {
     const Triangle& f = triangles_[c / 3];
@@ -161,7 +161,8 @@ int32_t MeshSource::bind(std::vector<Point> points, std::vector<Triangle> triang
       top[d] = std::max(top[d], p[d]);
     }
   cell_ = 2.0 * extents / static_cast<double>(m);
-  for (int d = 0; d < 3; ++d) cell_ = std::max(cell_, (top[d] - origin_[d]) * 0x1p-10);
+  for (int d = 0; d < 3; ++d)
+    cell_ = std::max(cell_, (top[d] - origin_[d]) * 0x1p-10);
   if (!(cell_ > 0)) cell_ = 1;
   // The cells are a dense array over the bounding box: coarsened (doubled)
   // until it holds at most kCellsPerTriangle cells per triangle, so a long
@@ -170,12 +171,14 @@ int32_t MeshSource::bind(std::vector<Point> points, std::vector<Triangle> triang
   int64_t total = 1;
   for (;;) {
     double cells = 1;
-    for (int d = 0; d < 3; ++d) cells *= std::floor((top[d] - origin_[d]) / cell_) + 1;
+    for (int d = 0; d < 3; ++d)
+      cells *= std::floor((top[d] - origin_[d]) / cell_) + 1;
     if (cells <= kCellsPerTriangle * static_cast<double>(m)) break;
     cell_ *= 2;
   }
   for (int d = 0; d < 3; ++d) {
-    shape_[static_cast<size_t>(d)] = static_cast<int64_t>(std::floor((top[d] - origin_[d]) / cell_)) + 1;
+    shape_[static_cast<size_t>(d)] =
+        static_cast<int64_t>(std::floor((top[d] - origin_[d]) / cell_)) + 1;
     total *= shape_[static_cast<size_t>(d)];
   }
   std::vector<std::array<int64_t, 6>> ranges(m);
@@ -191,9 +194,11 @@ int32_t MeshSource::bind(std::vector<Point> points, std::vector<Triangle> triang
     ranges[t] = {low[0], low[1], low[2], high[0], high[1], high[2]};
     for (int64_t i = low[0]; i <= high[0]; ++i)
       for (int64_t j = low[1]; j <= high[1]; ++j)
-        for (int64_t k = low[2]; k <= high[2]; ++k) ++start_[static_cast<size_t>(flat({i, j, k})) + 1];
+        for (int64_t k = low[2]; k <= high[2]; ++k)
+          ++start_[static_cast<size_t>(flat({i, j, k})) + 1];
   }
-  for (int64_t c = 0; c < total; ++c) start_[static_cast<size_t>(c) + 1] += start_[static_cast<size_t>(c)];
+  for (int64_t c = 0; c < total; ++c)
+    start_[static_cast<size_t>(c) + 1] += start_[static_cast<size_t>(c)];
   items_.resize(static_cast<size_t>(start_.back()));
   std::vector<int64_t> fill(start_.begin(), start_.end() - 1);
   for (size_t t = 0; t < m; ++t) {
@@ -257,8 +262,8 @@ MeshSource::Nearest MeshSource::nearest(const Point& position) const {
     // Every triangle within (r - 1) * cell + inner of the position meets a
     // cell within ring r - 1 of the position's (clamped) cell, all scanned.
     if (r > 0 && best.distance <= static_cast<double>(r - 1) * cell_ + inner) break;
-    for (int64_t i = std::max<int64_t>(0, center[0] - r); i <= std::min(shape_[0] - 1, center[0] + r);
-         ++i)
+    for (int64_t i = std::max<int64_t>(0, center[0] - r);
+         i <= std::min(shape_[0] - 1, center[0] + r); ++i)
       for (int64_t j = std::max<int64_t>(0, center[1] - r);
            j <= std::min(shape_[1] - 1, center[1] + r); ++j) {
         const bool shell = std::abs(i - center[0]) == r || std::abs(j - center[1]) == r;
@@ -517,16 +522,14 @@ double overlap_gap_bound(const std::array<Planar, 3>& own, const std::array<Poin
           (own_map.condition * (own_map.norm * planar_scale + space_scale) +
            other_map.condition * (other_map.norm * planar_scale + space_scale)) +
       8 * kUnit * space_scale +
-      3 * (own_map.relative * own_map.norm + other_map.relative * other_map.norm) *
-          planar_scale;
+      3 * (own_map.relative * own_map.norm + other_map.relative * other_map.norm) * planar_scale;
   double bound = 0;
   // A nonfinite value refuses (+inf), never drops out of the maximum.
   for (size_t k = 0; k < count; ++k) {
     const double value =
         norm(sub(evaluate(own_map, vertices[k].at), evaluate(other_map, vertices[k].at))) +
         slope * vertices[k].offset + evaluation;
-    bound = std::isfinite(value) ? std::max(bound, value)
-                                 : std::numeric_limits<double>::infinity();
+    bound = std::isfinite(value) ? std::max(bound, value) : std::numeric_limits<double>::infinity();
   }
   return bound * (1 + 0x1p-40);
 }
@@ -539,8 +542,8 @@ double MeshSource::triangle_bound(const Point& a, const Point& b, const Point& c
   const Point cross_ab_ac = cross(sub(b, a), sub(c, a));
   const double twice_area = norm(cross_ab_ac);
   if (!(twice_area > 0) || !std::isfinite(twice_area)) return kInfinity;
-  const Nearest start = nearest({(a[0] + b[0] + c[0]) / 3, (a[1] + b[1] + c[1]) / 3,
-                                 (a[2] + b[2] + c[2]) / 3});
+  const Nearest start =
+      nearest({(a[0] + b[0] + c[0]) / 3, (a[1] + b[1] + c[1]) / 3, (a[2] + b[2] + c[2]) / 3});
   if (start.triangle < 0) return kInfinity;
   Point direction{};
   switch (projection) {
@@ -555,12 +558,12 @@ double MeshSource::triangle_bound(const Point& a, const Point& b, const Point& c
   const Point helper = std::abs(direction[0]) < 0.6 ? Point{1, 0, 0} : Point{0, 1, 0};
   const Point across = cross(helper, direction);
   const double across_length = norm(across);
-  const Point e1{across[0] / across_length, across[1] / across_length,
-                 across[2] / across_length};
+  const Point e1{across[0] / across_length, across[1] / across_length, across[2] / across_length};
   const Point e2 = cross(direction, e1);
   double scale = scale_;
   for (const Point* p : {&a, &b, &c})
-    for (const double x : *p) scale = std::max(scale, std::abs(x));
+    for (const double x : *p)
+      scale = std::max(scale, std::abs(x));
   // Projections are compared with `margin` (far above their rounding): a
   // patch triangle is excluded only when certainly apart from T's.
   const double margin = 0x1p-32 * scale;
@@ -576,10 +579,11 @@ double MeshSource::triangle_bound(const Point& a, const Point& b, const Point& c
   }
   bool in_domain = true;
   const auto admit = [&](const Planar& x) {
-    in_domain = in_domain && phx::mc::coordinate_in_domain(x[0]) &&
-                phx::mc::coordinate_in_domain(x[1]);
+    in_domain =
+        in_domain && phx::mc::coordinate_in_domain(x[0]) && phx::mc::coordinate_in_domain(x[1]);
   };
-  for (const Planar& x : corner) admit(x);
+  for (const Planar& x : corner)
+    admit(x);
   if (!in_domain) return kInfinity;
   const int corner_side = exact_orient(corner[0], corner[1], corner[2]);
   if (corner_side == 0) return kInfinity;
@@ -684,8 +688,8 @@ double MeshSource::triangle_bound(const Point& a, const Point& b, const Point& c
     const std::array<Point, 3> source_space{points_[static_cast<size_t>(f[0])],
                                             points_[static_cast<size_t>(f[1])],
                                             points_[static_cast<size_t>(f[2])]};
-    bound = std::max(bound, std::min(extreme, overlap_gap_bound(corner, space, planar(t),
-                                                                source_space)));
+    bound = std::max(bound,
+                     std::min(extreme, overlap_gap_bound(corner, space, planar(t), source_space)));
   }
   return bound;
 }
@@ -728,7 +732,8 @@ void MeshSourceOracle::project_all(const std::vector<Point>& positions,
 void MeshSourceOracle::distances(const std::vector<Point>& positions,
                                  std::vector<double>& out) const {
   out.resize(positions.size());
-  for (size_t i = 0; i < positions.size(); ++i) out[i] = source_.nearest(positions[i]).distance;
+  for (size_t i = 0; i < positions.size(); ++i)
+    out[i] = source_.nearest(positions[i]).distance;
 }
 
 namespace {
@@ -743,10 +748,12 @@ bool read_surface(const double* vertices, int64_t vertex_count, const int64_t* t
     return false;
   points.resize(static_cast<size_t>(vertex_count));
   for (size_t v = 0; v < points.size(); ++v)
-    for (size_t d = 0; d < 3; ++d) points[v][d] = vertices[3 * v + d];
+    for (size_t d = 0; d < 3; ++d)
+      points[v][d] = vertices[3 * v + d];
   faces.resize(static_cast<size_t>(triangle_count));
   for (size_t t = 0; t < faces.size(); ++t)
-    for (size_t k = 0; k < 3; ++k) faces[t][k] = triangles[3 * t + k];
+    for (size_t k = 0; k < 3; ++k)
+      faces[t][k] = triangles[3 * t + k];
   return true;
 }
 
@@ -775,10 +782,12 @@ std::vector<Point> denoised(const std::vector<Point>& points,
       if (f[k] < 0 || static_cast<size_t>(f[k]) >= n) return {};
       ++start[static_cast<size_t>(f[k]) + 1];
     }
-  for (size_t v = 0; v < n; ++v) start[v + 1] += start[v];
+  for (size_t v = 0; v < n; ++v)
+    start[v + 1] += start[v];
   std::vector<int64_t> ring(3 * triangles.size()), fill(start.begin(), start.end() - 1);
   for (const Triangle& f : triangles)
-    for (size_t k = 0; k < 3; ++k) ring[static_cast<size_t>(fill[static_cast<size_t>(f[k])]++)] = f[(k + 1) % 3];
+    for (size_t k = 0; k < 3; ++k)
+      ring[static_cast<size_t>(fill[static_cast<size_t>(f[k])]++)] = f[(k + 1) % 3];
   double edges = 0;
   for (size_t v = 0; v < n; ++v)
     for (int64_t s = start[v]; s < start[v + 1]; ++s)
@@ -791,18 +800,21 @@ std::vector<Point> denoised(const std::vector<Point>& points,
       if (count == 0) continue;
       Point sum{0, 0, 0};
       for (int64_t s = start[v]; s < start[v + 1]; ++s)
-        for (size_t d = 0; d < 3; ++d) sum[d] += x[static_cast<size_t>(ring[static_cast<size_t>(s)])][d];
-      for (size_t d = 0; d < 3; ++d) out[v][d] = sum[d] / static_cast<double>(count) - x[v][d];
+        for (size_t d = 0; d < 3; ++d)
+          sum[d] += x[static_cast<size_t>(ring[static_cast<size_t>(s)])][d];
+      for (size_t d = 0; d < 3; ++d)
+        out[v][d] = sum[d] / static_cast<double>(count) - x[v][d];
     }
   };
   // Area-weighted vertex normals and the normal component of L(x).
   std::vector<Point> normals(n, Point{0, 0, 0}), first, step;
   for (const Triangle& f : triangles) {
     const Point& a = points[static_cast<size_t>(f[0])];
-    const Point area = cross(sub(points[static_cast<size_t>(f[1])], a),
-                             sub(points[static_cast<size_t>(f[2])], a));
+    const Point area =
+        cross(sub(points[static_cast<size_t>(f[1])], a), sub(points[static_cast<size_t>(f[2])], a));
     for (const int64_t v : f)
-      for (size_t d = 0; d < 3; ++d) normals[static_cast<size_t>(v)][d] += area[d];
+      for (size_t d = 0; d < 3; ++d)
+        normals[static_cast<size_t>(v)][d] += area[d];
   }
   laplacian(points, first);
   std::vector<Point> along(n, Point{0, 0, 0});
@@ -812,7 +824,8 @@ std::vector<Point> denoised(const std::vector<Point>& points,
   }
   laplacian(along, step);
   double rough = 0;
-  for (const Point& p : step) rough += std::abs(p[0]);
+  for (const Point& p : step)
+    rough += std::abs(p[0]);
   rough /= static_cast<double>(n);
   if (!(rough > 0.02 * tolerance) || !(mean_edge > 0)) return {};
   const double ratio = edge_length / (2 * mean_edge);
@@ -822,14 +835,16 @@ std::vector<Point> denoised(const std::vector<Point>& points,
     for (const double weight : {0.5, -0.53}) {
       laplacian(x, step);
       for (size_t v = 0; v < n; ++v)
-        for (size_t d = 0; d < 3; ++d) x[v][d] += weight * step[v][d];
+        for (size_t d = 0; d < 3; ++d)
+          x[v][d] += weight * step[v][d];
     }
   const double limit = tolerance / 2;
   for (size_t v = 0; v < n; ++v) {
     const Point moved = sub(x[v], points[v]);
     const double length = norm(moved);
     if (length > limit)
-      for (size_t d = 0; d < 3; ++d) x[v][d] = points[v][d] + moved[d] * (limit / length);
+      for (size_t d = 0; d < 3; ++d)
+        x[v][d] = points[v][d] + moved[d] * (limit / length);
   }
   return x;
 }
@@ -854,10 +869,9 @@ int32_t reverse_bound(const MeshSource& source, const std::vector<Point>& points
   refused = 0;
   flagged.assign(triangles.size(), 0);
   for (const Triangle& f : source.triangles()) {
-    const double bound = surface.triangle_bound(source.points()[static_cast<size_t>(f[0])],
-                                                source.points()[static_cast<size_t>(f[1])],
-                                                source.points()[static_cast<size_t>(f[2])],
-                                                Projection::kSourceNormal);
+    const double bound = surface.triangle_bound(
+        source.points()[static_cast<size_t>(f[0])], source.points()[static_cast<size_t>(f[1])],
+        source.points()[static_cast<size_t>(f[2])], Projection::kSourceNormal);
     largest = std::max(largest, bound);
     if (bound <= tolerance) continue;
     ++refused;
@@ -881,8 +895,7 @@ extern "C" PHX_MC_API int32_t phx_mc_mesh_remesh(const phx_mc_mesh_remesh_reques
     std::vector<Triangle> triangles;
     if (!read_surface(request->vertices, request->vertex_count, request->triangles,
                       request->triangle_count, points, triangles) ||
-        !valid_targets(request->tolerance, request->edge_length,
-                       request->minimum_angle_degrees))
+        !valid_targets(request->tolerance, request->edge_length, request->minimum_angle_degrees))
       return PHX_MC_INVALID_ARGUMENT;
     // Construction projects onto the denoised source when the input is
     // rough at this tolerance (or onto the input when smoothing leaves a
@@ -930,8 +943,7 @@ extern "C" PHX_MC_API int32_t phx_mc_mesh_certify(const phx_mc_mesh_certify_requ
                       source_triangles) ||
         !read_surface(request->vertices, request->vertex_count, request->triangles,
                       request->triangle_count, points, triangles) ||
-        !valid_targets(request->tolerance, request->edge_length,
-                       request->minimum_angle_degrees))
+        !valid_targets(request->tolerance, request->edge_length, request->minimum_angle_degrees))
       return PHX_MC_INVALID_ARGUMENT;
     MeshSource source;
     const int32_t bound = source.bind(std::move(source_points), std::move(source_triangles));
@@ -970,9 +982,8 @@ extern "C" PHX_MC_API int32_t phx_mc_mesh_certify(const phx_mc_mesh_certify_requ
     };
     for (int pass = 0;; ++pass) {
       CertifyCounters counters;
-      const int32_t status =
-          certify_surface(points, triangles, oracle, targets, certifier, CarrierEvidence{},
-                          nullptr, false, counters);
+      const int32_t status = certify_surface(points, triangles, oracle, targets, certifier,
+                                             CarrierEvidence{}, nullptr, false, counters);
       if (status != PHX_MC_OK && status != PHX_MC_UNRESOLVED) return status;
       request->distances[0] = counters.distance;
       request->distances[1] = std::numeric_limits<double>::infinity();

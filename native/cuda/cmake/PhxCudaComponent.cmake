@@ -14,11 +14,12 @@ function(phx_cuda_add_component name)
   if(WIN32)
     target_compile_definitions(${target} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     target_compile_options(${target} PRIVATE
-      $<$<COMPILE_LANGUAGE:CXX>:/EHsc;/bigobj;/utf-8>)
+      $<$<COMPILE_LANGUAGE:CXX>:/EHsc;/bigobj;/utf-8> ${PHX_CUDA_CXX_WARNING_FLAGS})
     target_link_options(${target} PRIVATE "LINKER:/MAP:${CMAKE_BINARY_DIR}/${target}.map")
     install(TARGETS ${target} RUNTIME DESTINATION "phydrax_cuda13/lib")
     install(FILES "${CMAKE_BINARY_DIR}/${target}.map" DESTINATION "phydrax_cuda13/lib")
   else()
+    target_compile_options(${target} PRIVATE ${PHX_CUDA_CXX_WARNING_FLAGS})
     target_link_options(${target} PRIVATE
       "LINKER:--version-script=${PHX_CUDA_SOURCE_DIR}/src/common/exports.map"
       "LINKER:--exclude-libs,ALL" "LINKER:-z,defs" "LINKER:--enable-new-dtags")

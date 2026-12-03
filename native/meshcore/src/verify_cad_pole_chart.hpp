@@ -61,12 +61,14 @@ inline bool series(const di::Interval& q, int offset, int order, di::Interval& o
   di::Interval value = di::point(1.0);
   int n = 0;
   for (int k = 0; k <= kSeriesTerms; ++k) {
-    while (n < 2 * k + offset) value = divide_by(value, static_cast<double>(++n));
+    while (n < 2 * k + offset)
+      value = divide_by(value, static_cast<double>(++n));
     inverse[k] = value;
   }
   const auto falling = [&](int k) {
     double f = 1.0;
-    for (int j = 0; j < order; ++j) f *= static_cast<double>(k - j);  // exact small integers
+    for (int j = 0; j < order; ++j)
+      f *= static_cast<double>(k - j);  // exact small integers
     return f;
   };
   di::Interval sum = di::point(0.0);
@@ -76,7 +78,8 @@ inline bool series(const di::Interval& q, int offset, int order, di::Interval& o
     sum = di::add(di::multiply(sum, q), coefficient);
   }
   di::Interval power = di::point(1.0);
-  for (int j = 0; j < kSeriesTerms - order; ++j) power = di::multiply(power, di::point(q.upper));
+  for (int j = 0; j < kSeriesTerms - order; ++j)
+    power = di::multiply(power, di::point(q.upper));
   const double first =
       di::multiply(di::multiply(di::point(falling(kSeriesTerms)), inverse[kSeriesTerms]), power)
           .upper;
@@ -112,8 +115,8 @@ inline double pole_value(const SphereFrame& frame, int sigma) {
 // `radius_squared`: an upper bound on x^2 + y^2 over the points of interest
 // when they lie in a disk smaller than the box (the box's own bound applies
 // otherwise).
-inline bool jets(const SphereFrame& frame, int sigma, const di::Interval& x,
-                 const di::Interval& y, int first, int last, di::Interval out[4][3],
+inline bool jets(const SphereFrame& frame, int sigma, const di::Interval& x, const di::Interval& y,
+                 int first, int last, di::Interval out[4][3],
                  double radius_squared = std::numeric_limits<double>::infinity()) {
   using di::add, di::multiply;
   const di::Interval xx = square(x), yy = square(y);
@@ -126,9 +129,10 @@ inline bool jets(const SphereFrame& frame, int sigma, const di::Interval& x,
   if (frame.flat) {
     for (int i = 0; i < 3; ++i) {
       if (first == 0)
-        out[0][i] = add(frame.o[i],
-                        multiply(s, add(multiply(x, frame.e1[i]), multiply(y, frame.e2[i]))));
-      for (int t = 1; t <= 3; ++t) out[t][i] = di::point(0.0);
+        out[0][i] =
+            add(frame.o[i], multiply(s, add(multiply(x, frame.e1[i]), multiply(y, frame.e2[i]))));
+      for (int t = 1; t <= 3; ++t)
+        out[t][i] = di::point(0.0);
       if (first == 0 && !di::finite(out[0][i])) return false;
     }
     return true;
@@ -145,8 +149,7 @@ inline bool jets(const SphereFrame& frame, int sigma, const di::Interval& x,
   }
   if (last < 1) return true;
   di::Interval g1, g2, h1, h2;
-  if (!series(q, 1, 1, g1) || !series(q, 1, 2, g2) || !series(q, 0, 1, h1) ||
-      !series(q, 0, 2, h2))
+  if (!series(q, 1, 1, g1) || !series(q, 1, 2, g2) || !series(q, 0, 1, h1) || !series(q, 0, 2, h2))
     return false;
   const di::Interval two = di::point(2.0), four = di::point(4.0);
   const di::Interval xy = multiply(x, y);
@@ -161,10 +164,10 @@ inline bool jets(const SphereFrame& frame, int sigma, const di::Interval& x,
     const di::Interval sa = multiply(s, frame.a[i]);
     const di::Interval xx_term =
         add(add(multiply(gx, w), multiply(g1x, frame.e1[i])), multiply(hx, sa));
-    const di::Interval xy_term =
-        add(add(multiply(gm, w),
-                multiply(multiply(two, g1), add(multiply(x, frame.e2[i]), multiply(y, frame.e1[i])))),
-            multiply(hm, sa));
+    const di::Interval xy_term = add(
+        add(multiply(gm, w),
+            multiply(multiply(two, g1), add(multiply(x, frame.e2[i]), multiply(y, frame.e1[i])))),
+        multiply(hm, sa));
     const di::Interval yy_term =
         add(add(multiply(gy, w), multiply(g1y, frame.e2[i])), multiply(hy, sa));
     out[1][i] = multiply(frame.r, xx_term);
