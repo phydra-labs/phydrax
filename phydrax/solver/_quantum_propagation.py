@@ -25,9 +25,9 @@ from ..metrix import (
 from ..operators.quantum._propagation import unitarity_residual
 from ..typing import parse
 from ._differential import DifferentialProblem, DifferentialSolution
-from ._diffrax_backend import solve_diffrax
-from ._diffrax_state_packing import DiffraxComplexStatePolicy
+from ._differential_solve import solve_differential
 from ._geometric import CommutatorFreeSolver
+from ._state_packing import ComplexStatePolicy
 from ._temporal_precision import TemporalPrecisionPolicy
 
 
@@ -281,7 +281,7 @@ def solve_unitary_propagator(
         args=None,
         state_geometry=geometry,
     )
-    solution = solve_diffrax(
+    solution = solve_differential(
         differential_problem,
         save_times=save_times,
         solver=CommutatorFreeSolver(geometry),
@@ -289,7 +289,7 @@ def solve_unitary_propagator(
         max_steps=max_steps,
         throw=False,
         precision=precision_,
-        complex_state_policy=DiffraxComplexStatePolicy("native"),
+        complex_state_policy=ComplexStatePolicy("native"),
     )
     geometry_precision = problem.geometry_precision
     unitarity = geometry_precision.decision(

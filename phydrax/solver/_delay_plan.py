@@ -2,12 +2,13 @@
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
 
+"""Static capability planning and solver resolution for native delay execution."""
+
 from __future__ import annotations
 
 from math import ceil, isfinite
-from typing import Any, Literal, TypeAlias
+from typing import Any, final, Literal, TypeAlias
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -27,12 +28,21 @@ from ._delay import (
     StateDependentDelay,
 )
 from ._geometric import AbstractGeometricSolver, RKMK, SRKMK
+from ._temporal_solvers import (
+    AbstractTemporalSolver,
+    Euler,
+    EulerHeun,
+    Tsit5,
+)
 
 
 DelayExecutionMode: TypeAlias = Literal["whole", "segmented"]
 DelayHistoryMode: TypeAlias = Literal["full", "rolling"]
 
+type _DelayProblemContract = DelayDifferentialProblem | NeutralDelayProblem
 
+
+@final
 class DelayHistoryRequirements(StrictModule):
     """Static channels required from every accepted delay-history entry."""
 
@@ -42,12 +52,13 @@ class DelayHistoryRequirements(StrictModule):
     jump_limits: bool = eqx.field(static=True)
 
 
+@final
 class DelayExecutionPlan(StrictModule):
-    """Compiled, immutable capabilities for one delay solve.
+    """Compiled, immutable capabilities for one native delay solve.
 
-    This object contains no mutable numerical state. Backends construct it once before
-    tracing and use it as the single source of truth for solver, history, geometry,
-    discontinuity, and driver requirements.
+    This object contains no mutable numerical state. Delay engines construct it
+    once before tracing and use it as the single source of truth for solver,
+    history, geometry, discontinuity, and driver requirements.
     """
 
     minimum_delay: Array
@@ -73,40 +84,49 @@ class DelayExecutionPlan(StrictModule):
     supports_segmented: bool = eqx.field(static=True)
 
 
-_DelayProblemContract: TypeAlias = DelayDifferentialProblem | NeutralDelayProblem
-
-
-def stage_time_extent(solver: dfx.AbstractSolver, /) -> Array:
-    """Return a certified positive bound for every solver stage abscissa."""
-
-    if isinstance(solver, dfx.AbstractWrappedSolver):
-        return stage_time_extent(solver.solver)
-    if isinstance(solver, AbstractGeometricSolver):
-        nodes = solver.stage_abscissae
-        extent = solver.causal_stage_extent
-        if not nodes or any(not isfinite(node) or node < 0.0 for node in nodes):
-            raise ValueError(
-                "Geometric solver stage_abscissae must be finite and nonnegative."
-            )
-        if not isfinite(extent) or extent <= 0.0 or any(node > extent for node in nodes):
-            raise ValueError(
-                "Geometric solver causal_stage_extent must be finite, positive, and bound every stage abscissa."
-            )
-        return jnp.asarray(extent)
-    if isinstance(solver, (dfx.Euler, dfx.EulerHeun, dfx.ImplicitEuler)):
-        return jnp.asarray(1.0)
-    if not isinstance(solver, dfx.AbstractRungeKutta):
+def _validate_stage_abscissae(
+    nodes: tuple[float, ...],
+    extent: float,
+    owner: str,
+    /,
+    *,
+    floor_one: bool,
+) -> Array:
+    if not nodes or any(not isfinite(node) or node < 0.0 for node in nodes):
+        raise ValueError(f"{owner} stage_abscissae must be finite and nonnegative.")
+    if not isfinite(extent) or extent <= 0.0 or any(node > extent for node in nodes):
         raise ValueError(
-            "Delay execution requires a solver with declared causal stage times."
+            f"{owner} causal_stage_extent must be finite, positive, and bound every stage abscissa."
         )
-    tableau = solver.tableau
-    if isinstance(tableau, dfx.MultiButcherTableau):
-        stages = jnp.concatenate(
-            tuple(jnp.asarray(component.c) for component in tableau.tableaus)
+    resolved = max(1.0, extent) if floor_one else extent
+    return jnp.asarray(resolved, dtype=jnp.float64)
+
+
+def stage_time_extent(solver: AbstractTemporalSolver, /) -> Array:
+    """Return a certified positive bound for every solver stage abscissa."""
+    if not isinstance(solver, AbstractTemporalSolver):
+        raise TypeError(
+            "solver must be a native AbstractTemporalSolver; "
+            f"got {type(solver).__name__}."
         )
-    else:
-        stages = jnp.asarray(tableau.c)
-    return jnp.maximum(1.0, jnp.max(stages))
+    if isinstance(solver, AbstractGeometricSolver):
+        return _validate_stage_abscissae(
+            solver.stage_abscissae,
+            solver.causal_stage_extent,
+            "Geometric solver",
+            floor_one=False,
+        )
+    capabilities = solver.capabilities
+    if capabilities.history_depth != 1 or not capabilities.stage_abscissae:
+        raise ValueError(
+            "Delay execution requires a one-step solver with declared causal stage times."
+        )
+    return _validate_stage_abscissae(
+        capabilities.stage_abscissae,
+        capabilities.causal_stage_extent,
+        type(solver).__name__,
+        floor_one=True,
+    )
 
 
 def _requires_geometric_solver(problem: _DelayProblemContract, /) -> bool:
@@ -127,9 +147,8 @@ def resolve_delay_solver(
     problem: _DelayProblemContract,
     solver: Any | None,
     /,
-) -> dfx.AbstractSolver:
-    """Resolve the default solver without duplicating backend-specific policy."""
-
+) -> AbstractTemporalSolver:
+    """Resolve the default native temporal solver for a delay problem."""
     if solver is None:
         geometry = problem.state_geometry
         if geometry is not None and _requires_geometric_solver(problem):
@@ -141,16 +160,16 @@ def resolve_delay_solver(
                 )
             return SRKMK(geometry)
         if problem.stochastic:
-            return dfx.Euler() if problem.interpretation == "ito" else dfx.EulerHeun()
-        return dfx.Tsit5()
-    if not isinstance(solver, dfx.AbstractSolver):
-        raise TypeError("solver must be a Diffrax AbstractSolver or None.")
+            return Euler() if problem.interpretation == "ito" else EulerHeun()
+        return Tsit5()
+    if not isinstance(solver, AbstractTemporalSolver):
+        raise TypeError("solver must be a native AbstractTemporalSolver or None.")
     return solver
 
 
 def _validate_geometry(
     problem: _DelayProblemContract,
-    solver: dfx.AbstractSolver,
+    solver: AbstractTemporalSolver,
     /,
 ) -> None:
     geometry = problem.state_geometry
@@ -182,20 +201,16 @@ def _validate_geometry(
             )
 
 
-def compile_delay_execution_plan(
+def _collect_delay_metadata(
     problem: _DelayProblemContract,
-    solver: dfx.AbstractSolver,
     /,
-    *,
-    execution: DelayExecutionMode,
-    history_mode: DelayHistoryMode,
-) -> DelayExecutionPlan:
-    """Validate and compile all static capabilities for one delay execution."""
-
-    execution = parse(execution, DelayExecutionMode, "execution")
-    history_mode = parse(history_mode, DelayHistoryMode, "history_mode")
-    _validate_geometry(problem, solver)
-
+) -> tuple[
+    tuple[Array, ...],
+    tuple[StateDependentDelay, ...],
+    bool,
+    bool,
+    bool,
+]:
     constant_lags: list[Array] = []
     state_dependent: list[StateDependentDelay] = []
     has_distributed = False
@@ -220,13 +235,45 @@ def compile_delay_execution_plan(
                 state_dependent.append(term.delay)
         else:
             raise TypeError(f"Unsupported delay term {type(term).__name__}.")
+    return (
+        tuple(constant_lags),
+        tuple(state_dependent),
+        has_distributed,
+        has_functional,
+        requires_derivatives,
+    )
+
+
+def compile_delay_execution_plan(
+    problem: _DelayProblemContract,
+    solver: AbstractTemporalSolver,
+    /,
+    *,
+    execution: DelayExecutionMode,
+    history_mode: DelayHistoryMode,
+    allow_unbounded_override: bool = False,
+) -> DelayExecutionPlan:
+    """Validate and compile all static capabilities for one native delay solve."""
+    execution = parse(execution, DelayExecutionMode, "execution")
+    history_mode = parse(history_mode, DelayHistoryMode, "history_mode")
+    _validate_geometry(problem, solver)
+
+    (
+        constant_lags,
+        state_dependent,
+        has_distributed,
+        has_functional,
+        requires_derivatives,
+    ) = _collect_delay_metadata(problem)
 
     maximum_delay = problem.maximum_delay
     has_infinite_memory = any(
         isinstance(term, FunctionalDelay) and term.infinite_memory
         for term in problem.delay_terms
     )
-    bounded = maximum_delay is not None and not has_infinite_memory
+    bounded = (
+        maximum_delay is not None and not has_infinite_memory
+    ) or allow_unbounded_override
     if (history_mode == "rolling" or execution == "segmented") and not bounded:
         raise ValueError(
             "Rolling and segmented delay execution require every term to declare a finite maximum delay."
@@ -247,8 +294,8 @@ def compile_delay_execution_plan(
         minimum_delay=jnp.asarray(problem.minimum_delay),
         maximum_delay=(None if maximum_delay is None else jnp.asarray(maximum_delay)),
         stage_time_extent=stage_time_extent(solver),
-        constant_lags=tuple(constant_lags),
-        state_dependent_delays=tuple(state_dependent),
+        constant_lags=constant_lags,
+        state_dependent_delays=state_dependent,
         history=DelayHistoryRequirements(
             values=True,
             derivatives=requires_derivatives,
@@ -273,6 +320,45 @@ def compile_delay_execution_plan(
     )
 
 
+def _prepare_host_scalar(value: ArrayLike, name: str, /) -> float:
+    host = float(jax.device_get(jnp.asarray(value, dtype=jnp.float64)))
+    if not np.isfinite(host):
+        raise ValueError(f"{name} must be finite.")
+    return host
+
+
+def _prepare_breakpoint_extra(
+    breakpoints: ArrayLike,
+    origin: float,
+    step: float,
+    lag: float,
+    /,
+) -> int:
+    values = np.asarray(jax.device_get(jnp.asarray(breakpoints, dtype=jnp.float64)))
+    if values.ndim != 1:
+        raise ValueError("history-capacity breakpoints must be rank-1.")
+    finite = np.unique(values[np.isfinite(values) & (values > origin)])
+    additional: list[float] = []
+    previous = origin
+    epsilon = 100.0 * np.finfo(np.float64).eps
+    for breakpoint in finite:
+        bp = float(breakpoint)
+        step_count = (bp - previous) / step
+        tolerance = epsilon * max(1.0, abs(step_count))
+        if abs(step_count - round(step_count)) > tolerance:
+            additional.append(bp)
+        previous = bp
+    if not additional:
+        return 0
+    additional_array = np.asarray(additional, dtype=np.float64)
+    left = np.searchsorted(
+        additional_array,
+        additional_array - lag,
+        side="left",
+    )
+    return int(np.max(np.arange(1, additional_array.size + 1) - left))
+
+
 def fixed_delay_history_capacity(
     maximum_lag: ArrayLike,
     nominal_step: ArrayLike,
@@ -283,41 +369,20 @@ def fixed_delay_history_capacity(
     initial_time: ArrayLike = 0.0,
 ) -> int:
     """Exact fixed-step lag-window count including declared step breakpoints."""
-
     if not isinstance(margin, int) or isinstance(margin, bool) or margin < 1:
         raise ValueError("history margin must be a positive integer.")
-    lag = float(jax.device_get(jnp.asarray(maximum_lag, dtype=jnp.float64)))
-    step = float(jax.device_get(jnp.asarray(nominal_step, dtype=jnp.float64)))
-    if not np.isfinite(lag) or lag <= 0.0:
+    lag = _prepare_host_scalar(maximum_lag, "maximum_lag")
+    step = _prepare_host_scalar(nominal_step, "nominal_step")
+    if lag <= 0.0:
         raise ValueError("maximum_lag must be finite and positive.")
-    if not np.isfinite(step) or step <= 0.0:
+    if step <= 0.0:
         raise ValueError("nominal_step must be finite and positive.")
-    origin = float(jax.device_get(jnp.asarray(initial_time, dtype=jnp.float64)))
-    if not np.isfinite(origin):
-        raise ValueError("initial_time must be finite.")
-    extra = 0
-    if breakpoints is not None:
-        values = np.asarray(jax.device_get(jnp.asarray(breakpoints, dtype=jnp.float64)))
-        if values.ndim != 1:
-            raise ValueError("history-capacity breakpoints must be rank-1.")
-        finite = np.unique(values[np.isfinite(values) & (values > origin)])
-        additional = []
-        previous = origin
-        epsilon = 100.0 * np.finfo(np.float64).eps
-        for breakpoint in finite:
-            step_count = (breakpoint - previous) / step
-            tolerance = epsilon * max(1.0, abs(step_count))
-            if abs(step_count - round(step_count)) > tolerance:
-                additional.append(breakpoint)
-            previous = breakpoint
-        if additional:
-            additional_array = np.asarray(additional)
-            left = np.searchsorted(
-                additional_array,
-                additional_array - lag,
-                side="left",
-            )
-            extra = int(np.max(np.arange(1, len(additional) + 1) - left))
+    origin = _prepare_host_scalar(initial_time, "initial_time")
+    extra = (
+        0
+        if breakpoints is None
+        else _prepare_breakpoint_extra(breakpoints, origin, step, lag)
+    )
     return ceil(lag / step) + extra + margin
 
 

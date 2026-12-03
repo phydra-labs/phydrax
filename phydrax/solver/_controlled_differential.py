@@ -5,13 +5,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, final
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from jax import Array
+import numpy as np
+from jax import Array, core as jax_core
 from jax.typing import ArrayLike
 
 from .._frozendict import frozendict
@@ -20,30 +20,74 @@ from ..linalg import AbstractRealCoordinateMap
 from ..stochastic import AbstractRoughControl
 from ..typing import checked
 from ._differential import DifferentialProblem, DifferentialSolution
-from ._diffrax_backend import solve_diffrax
-from ._diffrax_state_packing import (
-    DiffraxComplexStatePolicy,
-)
+from ._differential_solve import NativeEventInput, solve_differential
 from ._driving_path import (
     AbstractDifferentiableDrivingPath,
     CallableDrivingPath,
+    DrivingPathSide,
 )
 from ._rough import RoughDifferentialProblem
+from ._state_packing import ComplexStatePolicy
+from ._temporal_adjoint import (
+    AbstractTemporalAdjoint,
+    FrozenScheduleReplayAdjoint,
+    OnlineBinomialAdjoint,
+)
+from ._temporal_controllers import (
+    AbstractAdaptiveDifferentialStepController,
+    AbstractDifferentialStepController,
+    ClipStepSizeController,
+    PIDController,
+)
+from ._temporal_solvers import AbstractTemporalSolver
 
 
+@final
 class _ControlledVectorField(StrictModule):
     problem: RoughDifferentialProblem
     path: AbstractDifferentiableDrivingPath
 
-    def __call__(self, time: Array, state: Array, args: Any) -> Array:
+    def _evaluate(
+        self,
+        time: Array,
+        state: Array,
+        args: Any,
+        side: DrivingPathSide,
+        /,
+    ) -> Array:
         drift = jnp.asarray(self.problem.drift(time, state, args))
         fields = jnp.asarray(self.problem.vector_fields(time, state, args))
-        derivative = jnp.asarray(self.path.derivative(time, "right"))
-        return drift + jnp.tensordot(fields, derivative, axes=((-1,), (0,)))
+        derivative = jnp.asarray(self.path.derivative(time, side))
+        out_dtype = np.result_type(drift.dtype, fields.dtype, derivative.dtype)
+        return drift.astype(out_dtype) + jnp.tensordot(
+            fields.astype(out_dtype),
+            derivative.astype(out_dtype),
+            axes=((-1,), (0,)),
+        )
+
+    def __call__(self, time: Array, state: Array, args: Any) -> Array:
+        return self._evaluate(time, state, args, "right")
+
+    def evaluate_sided(
+        self,
+        time: Array,
+        state: Array,
+        args: Any,
+        /,
+        *,
+        right: Array,
+    ) -> Array:
+        return jax.lax.cond(
+            jnp.asarray(right, dtype=jnp.bool_),
+            lambda _: self._evaluate(time, state, args, "right"),
+            lambda _: self._evaluate(time, state, args, "left"),
+            None,
+        )
 
 
+@final
 class ControlledDifferentialSolution(StrictModule):
-    """A Diffrax solution with its differentiable control and lowering provenance."""
+    """A native differential solution with its differentiable control and provenance."""
 
     differential_solution: DifferentialSolution
     path: AbstractDifferentiableDrivingPath
@@ -54,6 +98,7 @@ class ControlledDifferentialSolution(StrictModule):
     path_interpolation: str = eqx.field(static=True)
     control_dimension: int = eqx.field(static=True)
     problem_id: str = eqx.field(static=True)
+    _state_geometry_id: str | None = eqx.field(static=True)
 
     @checked
     def __init__(
@@ -64,6 +109,7 @@ class ControlledDifferentialSolution(StrictModule):
         *,
         problem_id: str,
         metadata: Mapping[str, Any] | None = None,
+        state_geometry_id: str | None = None,
     ) -> None:
         identifier = str(problem_id)
         if not identifier:
@@ -81,8 +127,13 @@ class ControlledDifferentialSolution(StrictModule):
         self.metadata = frozendict({} if metadata is None else dict(metadata))
         self.path_id = path.path_id
         self.path_interpolation = type(path).__name__
-        self.control_dimension = int(path.value_shape[0])
+        self.control_dimension = path.value_shape[0]
         self.problem_id = identifier
+        self._state_geometry_id = (
+            differential_solution.state_geometry_id
+            if state_geometry_id is None
+            else str(state_geometry_id)
+        )
 
     @property
     def times(self) -> Array:
@@ -146,7 +197,7 @@ class ControlledDifferentialSolution(StrictModule):
 
     @property
     def state_geometry_id(self) -> str | None:
-        return self.differential_solution.state_geometry_id
+        return self._state_geometry_id
 
     @property
     def successful(self) -> Array:
@@ -163,7 +214,7 @@ class ControlledDifferentialSolution(StrictModule):
         *,
         left: bool = True,
     ) -> Array:
-        """Evaluate the wrapped dense Diffrax interpolation."""
+        """Evaluate the wrapped dense native interpolation."""
         return self.differential_solution.evaluate(query_times, left=left)
 
 
@@ -200,79 +251,110 @@ def _continuity_checked_initial_state(
     )
 
 
-def _jump_schedule(path: AbstractDifferentiableDrivingPath, /) -> Array:
-    breakpoints = jax.lax.stop_gradient(jnp.asarray(path.breakpoints, dtype=jnp.float64))
-    mask = jax.lax.stop_gradient(jnp.asarray(path.breakpoint_mask, dtype=jnp.bool_))
+def _active_interior_breakpoints(
+    path: AbstractDifferentiableDrivingPath, /
+) -> np.ndarray | None:
+    if path.breakpoints.size == 0:
+        return None
     start, end = path.support
-    active = mask & (breakpoints > start) & (breakpoints < end)
-    inactive = jnp.asarray(jnp.inf, dtype=breakpoints.dtype)
-    return jnp.sort(jnp.where(active, breakpoints, inactive))
+    if any(
+        isinstance(value, jax_core.Tracer)
+        for value in (path.breakpoints, path.breakpoint_mask, start, end)
+    ):
+        raise ValueError(
+            "Active driving-path breakpoints and support must be concrete host values."
+        )
+    breakpoints = np.asarray(jax.device_get(path.breakpoints), dtype=np.float64)
+    mask = np.asarray(jax.device_get(path.breakpoint_mask), dtype=np.bool_)
+    start_host = float(np.asarray(jax.device_get(start), dtype=np.float64))
+    end_host = float(np.asarray(jax.device_get(end), dtype=np.float64))
+    active = breakpoints[mask]
+    interior = active[np.isfinite(active) & (active > start_host) & (active < end_host)]
+    if interior.size == 0:
+        return None
+    return np.unique(interior)
 
 
 def _discontinuity_controller(
     path: AbstractDifferentiableDrivingPath,
-    controller: Any | None,
+    controller: AbstractDifferentialStepController | None,
     /,
     *,
     rtol: float,
     atol: float,
-) -> dfx.AbstractStepSizeController | None:
-    if path.breakpoints.size == 0:
+) -> AbstractDifferentialStepController | None:
+    schedule = _active_interior_breakpoints(path)
+    if schedule is None:
         return controller
-    inner = (
-        dfx.PIDController(rtol=float(rtol), atol=float(atol))
-        if controller is None
-        else controller
-    )
-    if not isinstance(inner, dfx.AbstractAdaptiveStepSizeController):
-        raise TypeError(
-            "solve_diffrax_cde requires an adaptive Diffrax stepsize controller so "
-            "every path-derivative discontinuity is treated as an exact jump; use "
-            "diffrax.PIDController."
+    with jax.ensure_compile_time_eval():
+        inner: AbstractDifferentialStepController = (
+            PIDController(rtol=float(rtol), atol=float(atol))
+            if controller is None
+            else controller
         )
-    schedule = _jump_schedule(path)
-    return dfx.ClipStepSizeController(
-        inner,
-        step_ts=schedule,
-        jump_ts=schedule,
-    )
+        if not isinstance(inner, AbstractAdaptiveDifferentialStepController):
+            raise TypeError(
+                "solve_controlled_differential requires an adaptive native stepsize "
+                "controller so every path-derivative discontinuity is treated as an "
+                "exact jump; use PIDController."
+            )
+        return ClipStepSizeController(
+            inner,
+            step_ts=schedule,
+            jump_ts=schedule,
+        )
 
 
-def solve_diffrax_cde(
+def _resolve_cde_adjoint(
+    adjoint: AbstractTemporalAdjoint | None,
+    max_steps: int | None,
+    /,
+) -> AbstractTemporalAdjoint:
+    if adjoint is not None:
+        return adjoint
+    if max_steps is not None:
+        return FrozenScheduleReplayAdjoint()
+    return OnlineBinomialAdjoint(checkpoints=64)
+
+
+def solve_controlled_differential(
     problem: RoughDifferentialProblem,
     path: AbstractDifferentiableDrivingPath | AbstractRoughControl,
     /,
     *,
     save_times: ArrayLike,
-    solver: Any | None = None,
-    stepsize_controller: Any | None = None,
-    adjoint: Any | None = None,
+    solver: AbstractTemporalSolver | None = None,
+    stepsize_controller: AbstractDifferentialStepController | None = None,
+    adjoint: AbstractTemporalAdjoint | None = None,
     dt0: ArrayLike | None = None,
-    event: Any | None = None,
+    event: NativeEventInput = None,
     rtol: float = 1e-6,
     atol: float = 1e-8,
     dense: bool = False,
     max_steps: int | None = 4096,
     throw: bool = False,
-    complex_state_policy: DiffraxComplexStatePolicy | None = None,
+    complex_state_policy: ComplexStatePolicy | None = None,
     state_coordinates: AbstractRealCoordinateMap | None = None,
 ) -> ControlledDifferentialSolution:
-    """Solve a smooth controlled differential equation through ``solve_diffrax``.
+    """Solve a smooth controlled differential equation through ``solve_differential``.
 
     Only differentiable first-level controls belong on this execution path. Finite
     rough controls carry nontrivial second-level information and must instead be
     integrated with :func:`solve_rough_differential`.
     """
     if not isinstance(problem, RoughDifferentialProblem):
-        raise TypeError("solve_diffrax_cde requires a RoughDifferentialProblem.")
+        raise TypeError(
+            "solve_controlled_differential requires a RoughDifferentialProblem."
+        )
     if isinstance(path, AbstractRoughControl):
         raise TypeError(
-            "solve_diffrax_cde accepts differentiable first-level paths only; pass "
-            "rough or second-level controls to solve_rough_differential."
+            "solve_controlled_differential accepts differentiable first-level paths "
+            "only; pass rough or second-level controls to solve_rough_differential."
         )
     if not isinstance(path, AbstractDifferentiableDrivingPath):
         raise TypeError(
-            "path must be an AbstractDifferentiableDrivingPath; rough controls belong in solve_rough_differential."
+            "path must be an AbstractDifferentiableDrivingPath; rough controls belong "
+            "in solve_rough_differential."
         )
     if tuple(path.value_shape) != (problem.driver_dimension,):
         raise ValueError(
@@ -281,13 +363,17 @@ def solve_diffrax_cde(
         )
 
     start, end = path.support
+    trivial_euclidean = (
+        problem.geometry.trivial
+        and problem.state_shape == problem.local_shape == problem.tangent_shape
+    )
     lowered = DifferentialProblem(
         _ControlledVectorField(problem, path),
         _continuity_checked_initial_state(problem.initial_state, path),
         t0=start,
         t1=end,
         args=problem.args,
-        state_geometry=problem.geometry,
+        state_geometry=None if trivial_euclidean else problem.geometry,
     )
     controller = _discontinuity_controller(
         path,
@@ -295,12 +381,13 @@ def solve_diffrax_cde(
         rtol=rtol,
         atol=atol,
     )
-    solution = solve_diffrax(
+    selected_adjoint = _resolve_cde_adjoint(adjoint, max_steps)
+    solution = solve_differential(
         lowered,
         save_times=save_times,
         solver=solver,
         stepsize_controller=controller,
-        adjoint=adjoint,
+        adjoint=selected_adjoint,
         dt0=dt0,
         event=event,
         rtol=rtol,
@@ -315,15 +402,16 @@ def solve_diffrax_cde(
         solution,
         path,
         problem_id=problem.problem_id,
+        state_geometry_id=problem.geometry.geometry_id,
         metadata={
             "lowering": "differentiable-control-to-ode",
             "control_level": 1,
             "driver_dimension": problem.driver_dimension,
             "path_id": path.path_id,
             "path_interpolation": type(path).__name__,
-            "derivative_discontinuity_policy": "diffrax-jump-landing",
+            "derivative_discontinuity_policy": "native-jump-landing",
         },
     )
 
 
-__all__ = ["ControlledDifferentialSolution", "solve_diffrax_cde"]
+__all__ = ["ControlledDifferentialSolution", "solve_controlled_differential"]

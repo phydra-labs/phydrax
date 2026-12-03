@@ -7,7 +7,6 @@ from __future__ import annotations
 from math import isfinite
 from typing import Any, Literal, TypeAlias
 
-import diffrax as dfx
 import equinox as eqx
 
 from .._differentiation import (
@@ -497,78 +496,50 @@ def qualified_type_name(value: Any, /) -> str:
 def configuration_id(value: Any, /, *, prefix: str) -> str:
     """Fingerprint one static numerical configuration.
 
-    Built-in Equinox/Diffrax modules have deterministic representations. Callers using
-    custom objects with process-local representations must provide an explicit outer
-    configuration ID instead of treating this digest as portable provenance.
+    Built-in Phydrax/Equinox modules (and optional Diffrax interop modules) have
+    deterministic representations. Callers using custom objects with process-local
+    representations must provide an explicit outer configuration ID instead of
+    treating this digest as portable provenance.
     """
     return f"{prefix}:{canonical_fingerprint({'type': qualified_type_name(value), 'representation': repr(value)})}"
 
 
-def diffrax_differentiation_evidence(
+def temporal_method_capabilities(solver: Any, /) -> TemporalMethodCapabilities:
+    """Return verified capabilities for any native temporal solver or ``DiffraxMethod``."""
+    from ._temporal_solvers import AbstractTemporalSolver
+
+    if isinstance(solver, AbstractTemporalSolver):
+        return solver.capabilities
+    raise TypeError(
+        "temporal_method_capabilities requires an AbstractTemporalSolver "
+        f"(including DiffraxMethod); got {type(solver).__name__}."
+    )
+
+
+def temporal_differentiation_evidence(
     adjoint: Any,
     /,
     *,
     adaptive: bool,
     has_event: bool,
-    stochastic: bool,
-    maximum_steps: int | None,
+    event_aware: bool = False,
+    stochastic: bool = False,
+    maximum_steps: int | None = None,
 ) -> TemporalDifferentiationEvidence:
-    """Classify one Diffrax derivative route without probing numerical execution."""
-    implementation_id = configuration_id(adjoint, prefix="adjoint")
-    decision_semantics: TemporalDecisionSemantics = (
-        "frozen-adaptive-schedule" if adaptive else "fixed-grid"
-    )
-    stochastic_semantics: TemporalStochasticSemantics = (
-        "fixed-realization-pathwise" if stochastic else "deterministic"
-    )
-    event_semantics: TemporalEventSemantics = (
-        "backend-branchwise-unqualified" if has_event else "none"
-    )
-    checkpoint_count: int | None = None
-    verified = True
-    if isinstance(adjoint, dfx.RecursiveCheckpointAdjoint):
-        form: TemporalDifferentiationForm = "discretize-then-optimize"
-        orientations: tuple[TemporalDifferentiationOrientation, ...] = ("reverse",)
-        checkpointing: TemporalCheckpointing = "online-binomial"
-        checkpoint_count = adjoint.checkpoints
-        verified = checkpoint_count is not None or maximum_steps is not None
-    elif isinstance(adjoint, dfx.ForwardMode):
-        form = "discretize-then-optimize"
-        orientations = ("forward",)
-        checkpointing = "none"
-    elif isinstance(adjoint, dfx.DirectAdjoint):
-        form = "discretize-then-optimize"
-        orientations = ("forward", "reverse")
-        checkpointing = "bounded-rematerialization"
-        verified = maximum_steps is not None
-    elif isinstance(adjoint, dfx.ImplicitAdjoint):
-        form = "implicit-solution-map"
-        orientations = ("reverse",)
-        checkpointing = "backend-defined"
-    elif isinstance(adjoint, dfx.BacksolveAdjoint):
-        form = "optimize-then-discretize"
-        orientations = ("reverse",)
-        checkpointing = "none"
-        event_semantics = "unsupported" if has_event else "none"
-        verified = not has_event and not stochastic
-    else:
-        form = "unknown"
-        orientations = ()
-        checkpointing = "backend-defined"
-        decision_semantics = "backend-defined"
-        event_semantics = "unknown" if has_event else "none"
-        stochastic_semantics = "unknown" if stochastic else "deterministic"
-        verified = False
-    return TemporalDifferentiationEvidence(
-        form=form,
-        orientations=orientations,
-        checkpointing=checkpointing,
-        checkpoint_count=checkpoint_count,
-        decision_semantics=decision_semantics,
-        event_semantics=event_semantics,
-        stochastic_semantics=stochastic_semantics,
-        implementation_id=implementation_id,
-        verified=verified,
+    """Return static differentiation evidence for any native temporal adjoint."""
+    from ._temporal_adjoint import AbstractTemporalAdjoint
+
+    if isinstance(adjoint, AbstractTemporalAdjoint):
+        return adjoint.differentiation_evidence(
+            adaptive=adaptive,
+            has_event=has_event,
+            event_aware=event_aware,
+            stochastic=stochastic,
+            maximum_steps=maximum_steps,
+        )
+    raise TypeError(
+        "temporal_differentiation_evidence requires an AbstractTemporalAdjoint; "
+        f"got {type(adjoint).__name__}."
     )
 
 
@@ -593,331 +564,6 @@ def native_differentiation_evidence(
     )
 
 
-def _capabilities(
-    name: str,
-    method_class: TemporalMethodClass,
-    forms: tuple[TemporalEquationForm, ...],
-    order: int | None,
-    *,
-    embedded: int | None = None,
-    dense: int | None = None,
-    adaptive: bool,
-    a_stable: bool = False,
-    l_stable: bool = False,
-    stiffly_accurate: bool = False,
-    symplectic: bool = False,
-    reversible: bool = False,
-    noise_requirement: NoiseRequirement = "none",
-    strong_orders: tuple[tuple[NoiseRequirement, float], ...] = (),
-    levy_area: str | None = None,
-) -> TemporalMethodCapabilities:
-    return TemporalMethodCapabilities(
-        equation_forms=forms,
-        method_class=method_class,
-        order=order,
-        embedded_order=embedded,
-        dense_order=dense,
-        strong_orders=strong_orders,
-        adaptive=adaptive,
-        a_stable=a_stable,
-        l_stable=l_stable,
-        stiffly_accurate=stiffly_accurate,
-        symplectic=symplectic,
-        reversible=reversible,
-        noise_requirement=noise_requirement,
-        levy_area=levy_area,
-        method_id=f"temporal:diffrax:{name}",
-    )
-
-
-def diffrax_method_capabilities(solver: Any, /) -> TemporalMethodCapabilities:
-    """Return verified capabilities for a built-in Diffrax solver."""
-    explicit = ("explicit-ode",)
-    explicit_sde = ("explicit-ode", "sde")
-    additive = ("additive-ode",)
-    if isinstance(solver, dfx.Euler):
-        return _capabilities(
-            "Euler",
-            "erk",
-            explicit_sde,
-            1,
-            dense=1,
-            adaptive=False,
-            strong_orders=(("general", 0.5),),
-            noise_requirement="general",
-        )
-    if isinstance(solver, dfx.Heun):
-        return _capabilities(
-            "Heun",
-            "erk",
-            explicit_sde,
-            2,
-            embedded=1,
-            dense=2,
-            adaptive=True,
-            strong_orders=(("general", 0.5),),
-            noise_requirement="general",
-        )
-    if isinstance(solver, dfx.Midpoint):
-        return _capabilities(
-            "Midpoint",
-            "erk",
-            explicit_sde,
-            2,
-            embedded=1,
-            dense=2,
-            adaptive=True,
-            strong_orders=(("general", 0.5),),
-            noise_requirement="general",
-        )
-    if isinstance(solver, dfx.Ralston):
-        return _capabilities(
-            "Ralston",
-            "erk",
-            explicit_sde,
-            2,
-            embedded=1,
-            dense=2,
-            adaptive=True,
-            strong_orders=(("general", 0.5),),
-            noise_requirement="general",
-        )
-    if isinstance(solver, dfx.Bosh3):
-        return _capabilities(
-            "Bosh3", "erk", explicit, 3, embedded=2, dense=3, adaptive=True
-        )
-    if isinstance(solver, dfx.Tsit5):
-        return _capabilities(
-            "Tsit5", "erk", explicit, 5, embedded=4, dense=5, adaptive=True
-        )
-    if isinstance(solver, dfx.Dopri5):
-        return _capabilities(
-            "Dopri5", "erk", explicit, 5, embedded=4, dense=5, adaptive=True
-        )
-    if isinstance(solver, dfx.Dopri8):
-        return _capabilities(
-            "Dopri8", "erk", explicit, 8, embedded=7, dense=8, adaptive=True
-        )
-    if isinstance(solver, dfx.ImplicitEuler):
-        return _capabilities(
-            "ImplicitEuler",
-            "dirk",
-            explicit,
-            1,
-            embedded=2,
-            dense=1,
-            adaptive=True,
-            a_stable=True,
-            l_stable=True,
-            stiffly_accurate=True,
-        )
-    if isinstance(solver, dfx.Kvaerno3):
-        return _capabilities(
-            "Kvaerno3",
-            "dirk",
-            explicit,
-            3,
-            embedded=2,
-            dense=3,
-            adaptive=True,
-            a_stable=True,
-            l_stable=True,
-            stiffly_accurate=True,
-        )
-    if isinstance(solver, dfx.Kvaerno4):
-        return _capabilities(
-            "Kvaerno4",
-            "dirk",
-            explicit,
-            4,
-            embedded=3,
-            dense=3,
-            adaptive=True,
-            a_stable=True,
-            l_stable=True,
-            stiffly_accurate=True,
-        )
-    if isinstance(solver, dfx.Kvaerno5):
-        return _capabilities(
-            "Kvaerno5",
-            "dirk",
-            explicit,
-            5,
-            embedded=4,
-            dense=3,
-            adaptive=True,
-            a_stable=True,
-            l_stable=True,
-            stiffly_accurate=True,
-        )
-    if isinstance(solver, dfx.KenCarp3):
-        return _capabilities(
-            "KenCarp3",
-            "ark",
-            additive,
-            3,
-            embedded=2,
-            dense=2,
-            adaptive=True,
-            a_stable=True,
-            l_stable=True,
-            stiffly_accurate=True,
-        )
-    if isinstance(solver, dfx.KenCarp4):
-        return _capabilities(
-            "KenCarp4",
-            "ark",
-            additive,
-            4,
-            embedded=3,
-            dense=3,
-            adaptive=True,
-            a_stable=True,
-            l_stable=True,
-            stiffly_accurate=True,
-        )
-    if isinstance(solver, dfx.KenCarp5):
-        return _capabilities(
-            "KenCarp5",
-            "ark",
-            additive,
-            5,
-            embedded=4,
-            dense=3,
-            adaptive=True,
-            a_stable=True,
-            l_stable=True,
-            stiffly_accurate=True,
-        )
-    if isinstance(solver, dfx.Sil3):
-        return _capabilities(
-            "Sil3", "ark", additive, 2, embedded=2, dense=2, adaptive=True, a_stable=True
-        )
-    if isinstance(solver, dfx.SemiImplicitEuler):
-        return _capabilities(
-            "SemiImplicitEuler",
-            "partitioned",
-            ("partitioned",),
-            1,
-            dense=1,
-            adaptive=False,
-            symplectic=True,
-        )
-    if isinstance(solver, dfx.LeapfrogMidpoint):
-        return _capabilities(
-            "LeapfrogMidpoint",
-            "partitioned",
-            explicit,
-            2,
-            dense=1,
-            adaptive=False,
-            reversible=True,
-        )
-    if isinstance(solver, dfx.ReversibleHeun):
-        return _capabilities(
-            "ReversibleHeun",
-            "erk",
-            explicit_sde,
-            2,
-            embedded=1,
-            dense=1,
-            adaptive=True,
-            reversible=True,
-            strong_orders=(("general", 0.5),),
-            noise_requirement="general",
-        )
-    if isinstance(solver, dfx.EulerHeun):
-        return _capabilities(
-            "EulerHeun",
-            "stochastic-rk",
-            ("sde",),
-            1,
-            dense=1,
-            adaptive=False,
-            strong_orders=(("general", 0.5),),
-            noise_requirement="general",
-        )
-    if isinstance(solver, (dfx.ItoMilstein, dfx.StratonovichMilstein)):
-        return _capabilities(
-            type(solver).__name__,
-            "stochastic-rk",
-            ("sde",),
-            1,
-            dense=1,
-            adaptive=False,
-            strong_orders=(("additive", 1.0), ("commutative", 1.0)),
-            noise_requirement="commutative",
-        )
-    if isinstance(solver, dfx.SEA):
-        return _capabilities(
-            "SEA",
-            "stochastic-rk",
-            ("sde",),
-            1,
-            dense=1,
-            adaptive=False,
-            strong_orders=(("additive", 1.0),),
-            noise_requirement="additive",
-            levy_area="space_time",
-        )
-    if isinstance(solver, (dfx.SRA1, dfx.ShARK)):
-        return _capabilities(
-            type(solver).__name__,
-            "stochastic-rk",
-            ("sde",),
-            1,
-            dense=1,
-            adaptive=False,
-            strong_orders=(("additive", 1.5),),
-            noise_requirement="additive",
-            levy_area="space_time",
-        )
-    if isinstance(solver, dfx.SlowRK):
-        return _capabilities(
-            "SlowRK",
-            "stochastic-rk",
-            ("sde",),
-            1,
-            dense=1,
-            adaptive=False,
-            strong_orders=(("additive", 1.5), ("commutative", 1.5), ("general", 0.5)),
-            noise_requirement="general",
-            levy_area="space_time",
-        )
-    if isinstance(solver, dfx.GeneralShARK):
-        return _capabilities(
-            "GeneralShARK",
-            "stochastic-rk",
-            ("sde",),
-            1,
-            dense=1,
-            adaptive=False,
-            strong_orders=(("additive", 1.5), ("commutative", 1.0), ("general", 0.5)),
-            noise_requirement="general",
-            levy_area="space_time",
-        )
-    if isinstance(solver, dfx.SPaRK):
-        return _capabilities(
-            "SPaRK",
-            "stochastic-rk",
-            ("sde",),
-            1,
-            dense=1,
-            adaptive=True,
-            strong_orders=(("additive", 1.5), ("commutative", 1.0), ("general", 0.5)),
-            noise_requirement="general",
-            levy_area="space_time",
-        )
-    return TemporalMethodCapabilities(
-        equation_forms=("explicit-ode",),
-        method_class="unknown",
-        order=None,
-        adaptive=isinstance(solver, dfx.AbstractAdaptiveSolver),
-        method_id=f"temporal:diffrax:unknown:{qualified_type_name(solver)}",
-        verified=False,
-    )
-
-
 __all__ = [
     "NoiseRequirement",
     "TemporalCheckpointing",
@@ -932,8 +578,8 @@ __all__ = [
     "TemporalSolveEvidence",
     "TemporalStochasticSemantics",
     "configuration_id",
-    "diffrax_differentiation_evidence",
-    "diffrax_method_capabilities",
     "native_differentiation_evidence",
     "qualified_type_name",
+    "temporal_differentiation_evidence",
+    "temporal_method_capabilities",
 ]

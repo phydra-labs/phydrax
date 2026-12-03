@@ -11,6 +11,14 @@ from .._event_layout import (
     PyTreeEventLayout,
 )
 from . import path_sampling
+from ._brownian_tree import (
+    AbstractBrownianIncrement,
+    BrownianDType,
+    BrownianIncrement,
+    SpaceTimeLevyArea,
+    SpaceTimeTimeLevyArea,
+    VirtualBrownianTree,
+)
 from ._bsde import (
     autodiff_bsde_control,
     bsde_diagnostics,
@@ -727,6 +735,12 @@ __all__ = [
     "TransitionSample",
     "TerminalSetEvent",
     "ThresholdCrossingEvent",
+    "AbstractBrownianIncrement",
+    "BrownianDType",
+    "BrownianIncrement",
+    "SpaceTimeLevyArea",
+    "SpaceTimeTimeLevyArea",
+    "VirtualBrownianTree",
     "WienerAlgorithm",
     "WienerRealization",
     "wiener_measure_change",

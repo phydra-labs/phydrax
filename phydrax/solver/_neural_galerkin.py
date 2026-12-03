@@ -8,7 +8,6 @@ from collections.abc import Callable, Mapping, Sequence
 from math import isclose, isfinite
 from typing import Any, Literal, NamedTuple, TypeAlias
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -59,12 +58,18 @@ from ..linalg import (
 from ..nn.parameters import ParameterSubspace
 from ..typing import checked, parse, PRNGKey
 from ._differential import DifferentialProblem, DifferentialSolution
-from ._diffrax_backend import solve_diffrax
+from ._differential_solve import solve_differential
 from ._hybrid_event import HybridReplayPolicy
+from ._temporal_adjoint import AbstractTemporalAdjoint, BacksolveAdjoint
+from ._temporal_controllers import AbstractDifferentialStepController
 from ._temporal_precision import TemporalPrecisionPolicy
+from ._temporal_solvers import AbstractTemporalSolver
 
 
 TangentFormulation: TypeAlias = Literal["rectangular", "gram"]
+NeuralGalerkinAdjointMode: TypeAlias = Literal[
+    "recursive_checkpoint", "certified_backsolve"
+]
 
 _COMPONENT_EVALUATION_ADDRESS = SampleAddress(
     "neural-galerkin", "field-projection", target="component", role="evaluation"
@@ -281,28 +286,25 @@ class NeuralTangentSolvePolicy(StrictModule):
 class NeuralGalerkinAdjointPolicy(StrictModule):
     """Explicit recursive-checkpoint or certified implicit-backsolve contract."""
 
-    mode: Literal["recursive_checkpoint", "certified_backsolve"] = eqx.field(static=True)
+    mode: NeuralGalerkinAdjointMode = eqx.field(static=True)
     maximum_primal_residual: float = eqx.field(static=True)
     maximum_adjoint_residual: float = eqx.field(static=True)
 
     def __init__(
         self,
-        mode: Literal[
-            "recursive_checkpoint", "certified_backsolve"
-        ] = "recursive_checkpoint",
+        mode: NeuralGalerkinAdjointMode = "recursive_checkpoint",
         *,
         maximum_primal_residual: float = 1.0e-6,
         maximum_adjoint_residual: float = 1.0e-6,
     ) -> None:
-        if mode not in ("recursive_checkpoint", "certified_backsolve"):
-            raise ValueError("Unknown neural Galerkin adjoint policy.")
+        resolved_mode = parse(mode, NeuralGalerkinAdjointMode, "mode")
         primal = float(maximum_primal_residual)
         adjoint = float(maximum_adjoint_residual)
         if min(primal, adjoint) <= 0.0 or not all(
             isfinite(value) for value in (primal, adjoint)
         ):
             raise ValueError("Adjoint residual tolerances must be finite and positive.")
-        self.mode = mode
+        self.mode = resolved_mode
         self.maximum_primal_residual = primal
         self.maximum_adjoint_residual = adjoint
 
@@ -537,7 +539,7 @@ def _checked_coefficient(coefficient: cx.AxisArray, /) -> cx.AxisArray:
     if jnp.iscomplexobj(data):
         raise TypeError("Projection coefficients must be real.")
     data = eqx.error_if(
-        data.astype("float64"),
+        data.astype(jnp.float64),
         jnp.any(~jnp.isfinite(data)) | jnp.any(data < 0.0),
         "Projection coefficients must be finite and non-negative.",
     )
@@ -842,7 +844,7 @@ def _implicit_tangent_rate_bwd(
 
 
 class NeuralFieldEvolutionResult(StrictModule):
-    """Diffrax parameter trajectory plus independently audited field projection."""
+    """Native parameter trajectory plus independently audited field projection."""
 
     problem: NeuralGalerkinProblem
     parameter_solution: DifferentialSolution
@@ -887,44 +889,98 @@ class NeuralFieldEvolutionResult(StrictModule):
         return self.problem.ansatz(parameters)
 
 
-def _invalid_audit(parameters: Array, /) -> _TangentEvaluation:
-    nan = jnp.asarray(jnp.nan, dtype=jnp.asarray(parameters).real.dtype)
-    zero = jnp.asarray(0, dtype=jnp.int32)
+def _invalid_audit_like(spec: _TangentEvaluation, /) -> _TangentEvaluation:
     return _TangentEvaluation(
-        rate=jnp.full_like(parameters, jnp.nan),
-        status=jnp.asarray(-1, dtype=jnp.int32),
-        iterations=zero,
-        matvec_count=zero,
-        adjoint_matvec_count=zero,
-        linear_residual_norm=nan,
-        rate_norm=nan,
-        parameter_rate_norm=nan,
-        projection_defect=nan,
-        relative_projection_defect=nan,
-        accepted=jnp.asarray(False),
+        rate=jnp.full(spec.rate.shape, jnp.nan, dtype=spec.rate.dtype),
+        status=jnp.asarray(-1, dtype=spec.status.dtype),
+        iterations=jnp.asarray(0, dtype=spec.iterations.dtype),
+        matvec_count=jnp.asarray(0, dtype=spec.matvec_count.dtype),
+        adjoint_matvec_count=jnp.asarray(0, dtype=spec.adjoint_matvec_count.dtype),
+        linear_residual_norm=jnp.full(
+            spec.linear_residual_norm.shape,
+            jnp.nan,
+            dtype=spec.linear_residual_norm.dtype,
+        ),
+        rate_norm=jnp.full(spec.rate_norm.shape, jnp.nan, dtype=spec.rate_norm.dtype),
+        parameter_rate_norm=jnp.full(
+            spec.parameter_rate_norm.shape,
+            jnp.nan,
+            dtype=spec.parameter_rate_norm.dtype,
+        ),
+        projection_defect=jnp.full(
+            spec.projection_defect.shape,
+            jnp.nan,
+            dtype=spec.projection_defect.dtype,
+        ),
+        relative_projection_defect=jnp.full(
+            spec.relative_projection_defect.shape,
+            jnp.nan,
+            dtype=spec.relative_projection_defect.dtype,
+        ),
+        accepted=jnp.asarray(False, dtype=spec.accepted.dtype),
     )
 
 
-def _stack_audits(values: Sequence[_TangentEvaluation], /) -> NeuralGalerkinAudit:
+def _audit_saved_nodes(
+    vector_field: _NeuralGalerkinVectorField,
+    solution: DifferentialSolution,
+    initial_parameters: Array,
+    /,
+) -> NeuralGalerkinAudit:
+    # Invalid save nodes must not reach the user field or the native tangent
+    # solver, including under jax.vmap where lax.cond lowers to select and evaluates
+    # both branches. Sanitize invalid inputs before cond so NaNs never enter rate.
+    node_valid = (
+        jnp.asarray(solution.valid, dtype=jnp.bool_)
+        & jnp.isfinite(solution.times)
+        & jnp.all(jnp.isfinite(solution.states), axis=-1)
+    )
+    audit_spec = jax.eval_shape(
+        vector_field.evaluate,
+        jax.ShapeDtypeStruct(solution.times.shape[1:], solution.times.dtype),
+        jax.ShapeDtypeStruct(solution.states.shape[1:], solution.states.dtype),
+    )
+    safe_t0 = jnp.where(
+        jnp.isfinite(solution.times[0]),
+        solution.times[0],
+        jnp.asarray(0.0, dtype=solution.times.dtype),
+    )
+
+    def _audit_one(
+        carry: None,
+        item: tuple[Array, Array, Array],
+    ) -> tuple[None, _TangentEvaluation]:
+        time, parameters, valid = item
+        safe_t = jnp.where(valid, time, safe_t0)
+        safe_p = jax.tree.map(
+            lambda p, p0: jnp.where(valid, p, p0),
+            parameters,
+            initial_parameters,
+        )
+        evaluated = jax.lax.cond(
+            valid,
+            lambda pair: vector_field.evaluate(pair[0], pair[1]),
+            lambda _pair: _invalid_audit_like(audit_spec),
+            (safe_t, safe_p),
+        )
+        return carry, evaluated
+
+    _, stacked = jax.lax.scan(
+        _audit_one,
+        None,
+        (solution.times, solution.states, node_valid),
+    )
     return NeuralGalerkinAudit(
-        status=jnp.stack(tuple(value.status for value in values)),
-        iterations=jnp.stack(tuple(value.iterations for value in values)),
-        matvec_count=jnp.stack(tuple(value.matvec_count for value in values)),
-        adjoint_matvec_count=jnp.stack(
-            tuple(value.adjoint_matvec_count for value in values)
-        ),
-        linear_residual_norm=jnp.stack(
-            tuple(value.linear_residual_norm for value in values)
-        ),
-        rate_norm=jnp.stack(tuple(value.rate_norm for value in values)),
-        parameter_rate_norm=jnp.stack(
-            tuple(value.parameter_rate_norm for value in values)
-        ),
-        projection_defect=jnp.stack(tuple(value.projection_defect for value in values)),
-        relative_projection_defect=jnp.stack(
-            tuple(value.relative_projection_defect for value in values)
-        ),
-        accepted=jnp.stack(tuple(value.accepted for value in values)),
+        status=stacked.status,
+        iterations=stacked.iterations,
+        matvec_count=stacked.matvec_count,
+        adjoint_matvec_count=stacked.adjoint_matvec_count,
+        linear_residual_norm=stacked.linear_residual_norm,
+        rate_norm=stacked.rate_norm,
+        parameter_rate_norm=stacked.parameter_rate_norm,
+        projection_defect=stacked.projection_defect,
+        relative_projection_defect=stacked.relative_projection_defect,
+        accepted=stacked.accepted,
     )
 
 
@@ -934,9 +990,9 @@ def solve_neural_galerkin(
     /,
     *,
     tangent: NeuralTangentSolvePolicy | None = None,
-    solver: Any | None = None,
-    stepsize_controller: Any | None = None,
-    adjoint: Any | None = None,
+    solver: AbstractTemporalSolver | None = None,
+    stepsize_controller: AbstractDifferentialStepController | None = None,
+    adjoint: AbstractTemporalAdjoint | None = None,
     adjoint_policy: NeuralGalerkinAdjointPolicy | None = None,
     dt0: ArrayLike | None = None,
     rtol: float = 1e-6,
@@ -946,7 +1002,7 @@ def solve_neural_galerkin(
     throw: bool = False,
     precision: TemporalPrecisionPolicy | None = None,
 ) -> NeuralFieldEvolutionResult:
-    """Evolve a fixed-measure neural field manifold through Diffrax."""
+    """Evolve a fixed-measure neural field manifold through the native temporal solver."""
     if not isinstance(problem, NeuralGalerkinProblem):
         raise TypeError("problem must be a NeuralGalerkinProblem.")
     if not isinstance(time_grid, TimeGrid):
@@ -959,7 +1015,7 @@ def solve_neural_galerkin(
     )
     if not isinstance(selected_adjoint_policy, NeuralGalerkinAdjointPolicy):
         raise TypeError("adjoint_policy must be NeuralGalerkinAdjointPolicy or None.")
-    if isinstance(adjoint, dfx.BacksolveAdjoint) and (
+    if isinstance(adjoint, BacksolveAdjoint) and (
         selected_adjoint_policy.mode != "certified_backsolve"
     ):
         raise ValueError(
@@ -980,7 +1036,7 @@ def solve_neural_galerkin(
         args=None,
         problem_id=problem.problem_id,
     )
-    solution = solve_diffrax(
+    solution = solve_differential(
         differential,
         save_times=time_grid.times,
         solver=solver,
@@ -994,24 +1050,10 @@ def solve_neural_galerkin(
         throw=throw,
         precision=precision,
     )
-    # Invalid save nodes must not reach the user field or the native tangent
-    # solver. Stage the complete time-grid mask once, then keep the exact
-    # independent (possibly mixed-precision) tangent audits for valid nodes.
-    node_valid = jax.device_get(
-        solution.valid
-        & jnp.isfinite(solution.times)
-        & jnp.all(jnp.isfinite(solution.states), axis=-1)
-    )
-    audits = [
-        vector_field.evaluate(time, parameters) if valid else _invalid_audit(parameters)
-        for time, parameters, valid in zip(
-            solution.times, solution.states, node_valid, strict=True
-        )
-    ]
     return NeuralFieldEvolutionResult(
         problem=problem,
         parameter_solution=solution,
-        audit=_stack_audits(audits),
+        audit=_audit_saved_nodes(vector_field, solution, initial),
     )
 
 

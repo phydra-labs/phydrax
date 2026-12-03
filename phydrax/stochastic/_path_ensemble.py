@@ -8,7 +8,7 @@ from dataclasses import fields, is_dataclass
 from enum import Enum
 from math import isfinite
 from types import BuiltinFunctionType, FunctionType
-from typing import Any, Literal, TypeAlias
+from typing import Any, final, Literal, TypeAlias
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -30,14 +30,11 @@ from ._wiener import LevyAreaKind, WienerRealization
 _CANONICAL_CONFIGURATION_MODULES = frozenset(
     {
         "builtins",
-        "diffrax",
         "equinox",
         "jax",
         "jaxlib",
-        "lineax",
         "numpy",
         "operator",
-        "optimistix",
         "phydrax",
     }
 )
@@ -72,31 +69,9 @@ def _opaque_configuration(
     }
 
 
-def _configuration_payload(
-    value: Any,
-    /,
-    *,
-    owner: str,
-    identity_name: str,
-    caller_identity: str | None,
-) -> dict[str, Any]:
+def _primitive_configuration_payload(value: Any, /) -> dict[str, Any] | None:
     if value is None:
         return {"kind": "none"}
-    if isinstance(value, Enum):
-        enum_type = type(value)
-        module = enum_type.__module__
-        if not _configuration_module_is_canonical(module):
-            return _opaque_configuration(
-                value,
-                owner=owner,
-                identity_name=identity_name,
-                caller_identity=caller_identity,
-            )
-        return {
-            "kind": "enum",
-            "type": _qualified_type_name(value),
-            "name": value.name,
-        }
     if isinstance(value, np.dtype):
         return {"kind": "dtype", "value": value.str}
     if isinstance(value, np.generic) or eqx.is_array(value):
@@ -104,25 +79,38 @@ def _configuration_payload(
             "kind": "array",
             "content": array_tree_fingerprint(np.asarray(value)),
         }
-    if type(value) is bool:
+    value_type = type(value)
+    if value_type is bool:
         return {"kind": "bool", "value": value}
-    if type(value) is int:
+    if value_type is int:
         return {"kind": "int", "value": str(value)}
-    if type(value) is float:
+    if value_type is float:
         return {"kind": "float", "value": value.hex()}
-    if type(value) is complex:
+    if value_type is complex:
         return {
             "kind": "complex",
             "real": value.real.hex(),
             "imag": value.imag.hex(),
         }
-    if type(value) is str:
+    if value_type is str:
         return {"kind": "str", "value": value}
-    if type(value) is bytes:
+    if value_type is bytes:
         return {"kind": "bytes", "value": value.hex()}
-    if type(value) is tuple:
+    return None
+
+
+def _container_configuration_payload(
+    value: Any,
+    /,
+    *,
+    owner: str,
+    identity_name: str,
+    caller_identity: str | None,
+) -> dict[str, Any] | None:
+    value_type = type(value)
+    if value_type is tuple or value_type is list:
         return {
-            "kind": "tuple",
+            "kind": "tuple" if value_type is tuple else "list",
             "items": [
                 _configuration_payload(
                     item,
@@ -133,20 +121,7 @@ def _configuration_payload(
                 for index, item in enumerate(value)
             ],
         }
-    if type(value) is list:
-        return {
-            "kind": "list",
-            "items": [
-                _configuration_payload(
-                    item,
-                    owner=f"{owner}[{index}]",
-                    identity_name=identity_name,
-                    caller_identity=caller_identity,
-                )
-                for index, item in enumerate(value)
-            ],
-        }
-    if type(value) is set or type(value) is frozenset:
+    if value_type is set or value_type is frozenset:
         items = [
             _configuration_payload(
                 item,
@@ -158,10 +133,10 @@ def _configuration_payload(
         ]
         items.sort(key=canonical_json)
         return {
-            "kind": "set" if type(value) is set else "frozenset",
+            "kind": "set" if value_type is set else "frozenset",
             "items": items,
         }
-    if type(value) is dict:
+    if value_type is dict:
         entries = [
             (
                 _configuration_payload(
@@ -187,13 +162,35 @@ def _configuration_payload(
                 for key_payload, item_payload in entries
             ],
         }
+    return None
+
+
+def _object_configuration_payload(
+    value: Any,
+    /,
+    *,
+    owner: str,
+    identity_name: str,
+    caller_identity: str | None,
+) -> dict[str, Any]:
+    if isinstance(value, Enum):
+        module = type(value).__module__
+        if _configuration_module_is_canonical(module):
+            return {
+                "kind": "enum",
+                "type": _qualified_type_name(value),
+                "name": value.name,
+            }
+        return _opaque_configuration(
+            value,
+            owner=owner,
+            identity_name=identity_name,
+            caller_identity=caller_identity,
+        )
     if isinstance(value, type):
         module = value.__module__
         if _configuration_module_is_canonical(module) and "<" not in value.__qualname__:
-            return {
-                "kind": "type",
-                "value": f"{module}.{value.__qualname__}",
-            }
+            return {"kind": "type", "value": f"{module}.{value.__qualname__}"}
         return _opaque_configuration(
             value,
             owner=owner,
@@ -202,29 +199,29 @@ def _configuration_payload(
         )
     if is_dataclass(value):
         module = type(value).__module__
-        if not _configuration_module_is_canonical(module):
-            return _opaque_configuration(
-                value,
-                owner=owner,
-                identity_name=identity_name,
-                caller_identity=caller_identity,
-            )
-        return {
-            "kind": "module",
-            "type": _qualified_type_name(value),
-            "fields": [
-                {
-                    "name": field.name,
-                    "value": _configuration_payload(
-                        getattr(value, field.name),
-                        owner=f"{owner}.{field.name}",
-                        identity_name=identity_name,
-                        caller_identity=caller_identity,
-                    ),
-                }
-                for field in fields(value)
-            ],
-        }
+        if _configuration_module_is_canonical(module):
+            return {
+                "kind": "module",
+                "type": _qualified_type_name(value),
+                "fields": [
+                    {
+                        "name": field.name,
+                        "value": _configuration_payload(
+                            getattr(value, field.name),
+                            owner=f"{owner}.{field.name}",
+                            identity_name=identity_name,
+                            caller_identity=caller_identity,
+                        ),
+                    }
+                    for field in fields(value)
+                ],
+            }
+        return _opaque_configuration(
+            value,
+            owner=owner,
+            identity_name=identity_name,
+            caller_identity=caller_identity,
+        )
     if isinstance(value, (FunctionType, BuiltinFunctionType)):
         module = value.__module__
         qualname = value.__qualname__
@@ -256,6 +253,33 @@ def _configuration_payload(
             ),
         }
     return _opaque_configuration(
+        value,
+        owner=owner,
+        identity_name=identity_name,
+        caller_identity=caller_identity,
+    )
+
+
+def _configuration_payload(
+    value: Any,
+    /,
+    *,
+    owner: str,
+    identity_name: str,
+    caller_identity: str | None,
+) -> dict[str, Any]:
+    primitive = _primitive_configuration_payload(value)
+    if primitive is not None:
+        return primitive
+    container = _container_configuration_payload(
+        value,
+        owner=owner,
+        identity_name=identity_name,
+        caller_identity=caller_identity,
+    )
+    if container is not None:
+        return container
+    return _object_configuration_payload(
         value,
         owner=owner,
         identity_name=identity_name,
@@ -298,13 +322,15 @@ PATH_ENSEMBLE_BACKEND_FAILURE: PathEnsembleStatus = 1
 PATH_ENSEMBLE_NONFINITE: PathEnsembleStatus = 2
 
 
+@final
 class StochasticPathEnsemblePlan(StrictModule):
     """Fixed-output, fixed-capacity policy for a keyed stochastic path ensemble.
 
-    Adaptive steps remain internal to the selected Diffrax method. The public state
-    shape, output mesh, path count, maximum step count, and Wiener construction are
-    immutable for one prepared execution epoch. Canonical library configurations are
-    fingerprinted structurally; opaque settings require their corresponding ``*_id``.
+    Adaptive steps remain internal to the selected native differential method.
+    The public state shape, output mesh, path count, maximum step count, and
+    Wiener construction are immutable for one prepared execution epoch.
+    Canonical library configurations are fingerprinted structurally; opaque
+    settings require their corresponding ``*_id``.
     """
 
     time_grid: TimeGrid
@@ -462,6 +488,7 @@ class StochasticPathEnsemblePlan(StrictModule):
         )
 
 
+@final
 class PreparedStochasticPathEnsemble(StrictModule):
     """Validated path-ensemble inputs bound to one fixed Wiener realization.
 
@@ -480,6 +507,7 @@ class PreparedStochasticPathEnsemble(StrictModule):
     prepared_id: str = eqx.field(static=True)
 
 
+@final
 class StochasticPathEnsembleResult(StrictModule):
     """Fixed-grid paths with per-path backend and temporal evidence."""
 
@@ -595,13 +623,13 @@ def prepare_stochastic_path_ensemble(
 def solve_stochastic_path_ensemble(
     prepared: PreparedStochasticPathEnsemble, /
 ) -> StochasticPathEnsembleResult:
-    """Execute a prepared ensemble through the canonical Diffrax backend."""
-    from ..solver._diffrax_backend import solve_diffrax_ensemble
+    """Execute a prepared ensemble through the canonical differential solver."""
+    from ..solver._differential_solve import solve_differential_ensemble
 
     if not isinstance(prepared, PreparedStochasticPathEnsemble):
         raise TypeError("prepared must be a PreparedStochasticPathEnsemble.")
     plan = prepared.plan
-    solution = solve_diffrax_ensemble(
+    solution = solve_differential_ensemble(
         prepared.problem,
         save_times=plan.time_grid.times,
         realization=prepared.realization,

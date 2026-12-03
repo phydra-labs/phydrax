@@ -7,9 +7,8 @@ from __future__ import annotations
 import hashlib
 import types
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, TypeAlias
+from typing import Any, final, TypeAlias
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -19,7 +18,6 @@ from jax.typing import ArrayLike
 
 from phydrax._strict import StrictModule
 
-from .._fingerprint import iter_array_bytes
 from ..linalg import (
     ArraySpace,
     FunctionLinearOperator,
@@ -29,12 +27,25 @@ from ..linalg import (
 from ..linalg.krylov import KrylovBreakdownStatus
 from ..metrix import LocalRetraction
 from ..stochastic import AbstractRoughControl, LogSignatureControl, PrimitiveBasis
+from ._differential import DifferentialProblem
+from ._differential_solve import solve_differential
 from ._rough import (
     _fractional_hurst,
     AbstractRoughSolver,
     RoughDifferentialProblem,
 )
 from ._rough_lift import lift_rough_vector_fields, LiftedRoughVectorFields
+from ._temporal_adjoint import AbstractTemporalAdjoint, OnlineBinomialAdjoint
+from ._temporal_controllers import (
+    AbstractDifferentialStepController,
+    ConstantStepSize,
+    PIDController,
+)
+from ._temporal_solvers import (
+    AbstractAdaptiveTemporalSolver,
+    AbstractTemporalSolver,
+    Tsit5,
+)
 
 
 _LINEAR_LOGODE_SUCCESS = 0
@@ -58,42 +69,26 @@ def _callable_identifier(value: Callable[..., Any], /) -> str:
     return _class_identifier(value)
 
 
-def _update_configuration_digest(digest: hashlib._Hash, value: Any, /) -> None:
-    digest.update(_class_identifier(value).encode("utf-8"))
-    digest.update(b"\0")
-    for leaf in jax.tree.leaves(value):
-        if eqx.is_array(leaf):
-            # Preserve the original scalar-as-one-element-vector framing.
-            array = np.atleast_1d(np.asarray(jax.device_get(leaf)))
-            digest.update(str(array.dtype).encode("ascii"))
-            digest.update(repr(array.shape).encode("ascii"))
-            for chunk in iter_array_bytes(array):
-                digest.update(chunk)
-        elif callable(leaf):
-            digest.update(_callable_identifier(leaf).encode("utf-8"))
-        elif isinstance(leaf, (str, bool, int, float, complex, np.generic)):
-            digest.update(type(leaf).__name__.encode("ascii"))
-            digest.update(repr(leaf).encode("utf-8"))
-        else:
-            digest.update(_class_identifier(leaf).encode("utf-8"))
-        digest.update(b"\0")
-
-
 def _logode_solver_id(
-    ode_solver: Any,
-    stepsize_controller: Any,
-    adjoint: Any,
+    ode_solver: AbstractTemporalSolver,
+    stepsize_controller: AbstractDifferentialStepController,
+    adjoint: AbstractTemporalAdjoint,
     dt0: float | None,
     max_steps: int,
     explicit_fields: LiftedRoughVectorFields | None,
     /,
 ) -> str:
     digest = hashlib.sha256(b"phydrax-rough-solver:logode\0")
-    _update_configuration_digest(digest, ode_solver)
-    _update_configuration_digest(digest, stepsize_controller)
-    _update_configuration_digest(digest, adjoint)
+    digest.update(ode_solver.solver_id.encode("utf-8"))
+    digest.update(b"\0")
+    digest.update(stepsize_controller.controller_id.encode("utf-8"))
+    digest.update(b"\0")
+    digest.update(adjoint.adjoint_id.encode("utf-8"))
+    digest.update(b"\0")
     digest.update(repr(dt0).encode("ascii"))
+    digest.update(b"\0")
     digest.update(str(max_steps).encode("ascii"))
+    digest.update(b"\0")
     if explicit_fields is None:
         digest.update(b"automatic-lift")
     else:
@@ -243,12 +238,13 @@ def _explicit_log_field(
     return jnp.tensordot(lifted, coefficients, axes=((-1,), (0,)))
 
 
+@final
 class LogODE(AbstractRoughSolver):
-    """Solve each log-signature interval as a configurable Diffrax ODE."""
+    """Solve each log-signature interval as a configurable native ODE."""
 
-    ode_solver: Any
-    stepsize_controller: Any
-    adjoint: Any
+    ode_solver: AbstractTemporalSolver
+    stepsize_controller: AbstractDifferentialStepController
+    adjoint: AbstractTemporalAdjoint
     explicit_fields: LiftedRoughVectorFields | None
     dt0: float | None = eqx.field(static=True)
     max_steps: int = eqx.field(static=True)
@@ -259,9 +255,9 @@ class LogODE(AbstractRoughSolver):
     def __init__(
         self,
         *,
-        ode_solver: Any = dfx.Tsit5(),
-        stepsize_controller: Any = dfx.PIDController(rtol=1e-7, atol=1e-9),
-        adjoint: Any = dfx.RecursiveCheckpointAdjoint(),
+        ode_solver: AbstractTemporalSolver | None = None,
+        stepsize_controller: AbstractDifferentialStepController | None = None,
+        adjoint: AbstractTemporalAdjoint | None = None,
         dt0: float | None = None,
         max_steps: int = 4096,
         explicit_fields: LiftedRoughVectorFields | None = None,
@@ -270,19 +266,48 @@ class LogODE(AbstractRoughSolver):
             raise ValueError("max_steps must be positive.")
         if explicit_fields is not None and not callable(explicit_fields):
             raise TypeError("explicit_fields must be callable or None.")
+        resolved_solver: AbstractTemporalSolver = (
+            Tsit5() if ode_solver is None else ode_solver
+        )
+        if not isinstance(resolved_solver, AbstractTemporalSolver):
+            raise TypeError(
+                "ode_solver must be an AbstractTemporalSolver or None; "
+                f"got {type(resolved_solver).__name__}."
+            )
+        if stepsize_controller is None:
+            resolved_controller: AbstractDifferentialStepController = (
+                PIDController(rtol=1e-7, atol=1e-9)
+                if isinstance(resolved_solver, AbstractAdaptiveTemporalSolver)
+                else ConstantStepSize()
+            )
+        else:
+            if not isinstance(stepsize_controller, AbstractDifferentialStepController):
+                raise TypeError(
+                    "stepsize_controller must be an AbstractDifferentialStepController "
+                    f"or None; got {type(stepsize_controller).__name__}."
+                )
+            resolved_controller = stepsize_controller
+        resolved_adjoint: AbstractTemporalAdjoint = (
+            OnlineBinomialAdjoint() if adjoint is None else adjoint
+        )
+        if not isinstance(resolved_adjoint, AbstractTemporalAdjoint):
+            raise TypeError(
+                "adjoint must be an AbstractTemporalAdjoint or None; "
+                f"got {type(resolved_adjoint).__name__}."
+            )
         resolved_dt0 = None if dt0 is None else float(dt0)
         resolved_max_steps = int(max_steps)
-        self.ode_solver = ode_solver
-        self.stepsize_controller = stepsize_controller
-        self.adjoint = adjoint
+        self.ode_solver = resolved_solver
+        self.stepsize_controller = resolved_controller
+        self.adjoint = resolved_adjoint
         self.explicit_fields = explicit_fields
         self.dt0 = resolved_dt0
         self.max_steps = resolved_max_steps
         self.solver_name = "LogODE"
         self.solver_id = _logode_solver_id(
-            ode_solver,
-            stepsize_controller,
-            adjoint,
+            resolved_solver,
+            resolved_controller,
+            resolved_adjoint,
             resolved_dt0,
             resolved_max_steps,
             explicit_fields,
@@ -304,7 +329,7 @@ class LogODE(AbstractRoughSolver):
             def advance(
                 state: Array, item: _LogODEScanItem
             ) -> tuple[Array, _LogODEScanOutput]:
-                left_time, right_time, coefficients = item
+                left_time, _right_time, coefficients = item
                 retraction = problem.geometry.local_retraction(state)
                 local_zero = jnp.zeros(problem.local_shape, dtype=state.dtype).reshape(
                     (local_size,)
@@ -338,27 +363,30 @@ class LogODE(AbstractRoughSolver):
                         self.explicit_fields,
                     )
 
-                native = dfx.diffeqsolve(
-                    dfx.ODETerm(vector_field),
-                    self.ode_solver,
+                inner_problem = DifferentialProblem(
+                    vector_field,
+                    initial_coordinates,
                     t0=0.0,
                     t1=1.0,
-                    dt0=self.dt0,
-                    y0=initial_coordinates,
-                    saveat=dfx.SaveAt(t1=True),
+                )
+                native = solve_differential(
+                    inner_problem,
+                    save_times=jnp.asarray([1.0], dtype=jnp.float64),
+                    solver=self.ode_solver,
                     stepsize_controller=self.stepsize_controller,
                     adjoint=self.adjoint,
+                    dt0=self.dt0,
                     max_steps=self.max_steps,
                     throw=False,
                 )
-                final_coordinates = native.ys[0]
+                final_coordinates = native.states[0]
                 final_local = (
                     final_coordinates[1:].reshape(problem.local_shape)
                     if log_control.joint_time
                     else final_coordinates.reshape(problem.local_shape)
                 )
                 next_state = retraction(final_local)
-                status = jnp.asarray(native.result._value, dtype=jnp.int32)
+                status = jnp.asarray(native.backend_result, dtype=jnp.int32)
                 stats = (
                     jnp.asarray(native.stats["num_steps"], dtype=jnp.int32),
                     jnp.asarray(native.stats["num_accepted_steps"], dtype=jnp.int32),
@@ -456,6 +484,7 @@ def _lift_linear_operators(
     return tuple(lifted)
 
 
+@final
 class LinearLogODE(AbstractRoughSolver):
     """Explicit linear/operator log-ODE specialization using commutator lifts."""
 

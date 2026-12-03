@@ -5,7 +5,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import Any, Literal, TYPE_CHECKING, TypeAlias
+from math import prod
+from typing import Any, final, Literal, TYPE_CHECKING, TypeAlias
 
 import equinox as eqx
 import jax
@@ -26,7 +27,11 @@ from ._state_space import (
     StateSpaceStepContext,
     TransitionSample,
 )
-from ._state_space_input import SampledStateSpaceInput
+from ._state_space_input import (
+    AbstractStateSpaceInput,
+    InputEvaluation,
+    SampledStateSpaceInput,
+)
 
 
 if TYPE_CHECKING:
@@ -35,6 +40,7 @@ if TYPE_CHECKING:
         DifferentialVectorField,
         WienerCoefficient,
     )
+    from ..solver._temporal_controllers import AbstractDifferentialStepController
     from ..solver.coupling import PreparedCoupledTransition
 
 
@@ -80,8 +86,90 @@ def _array_interval(t0: ArrayLike, t1: ArrayLike, /) -> tuple[Array, Array]:
     return start, end
 
 
+@final
+class _SidedZeroOrderHoldInput(AbstractStateSpaceInput):
+    """Exact one-sided view of a zero-order-hold sampled input signal."""
+
+    signal: SampledStateSpaceInput
+    right: Array
+
+    def __init__(self, signal: SampledStateSpaceInput, right: Array, /) -> None:
+        self.signal = signal
+        self.right = jnp.asarray(right, dtype=jnp.bool_)
+        self.input_shape = signal.input_shape
+        self.case_shape = signal.case_shape
+        self.input_id = signal.input_id
+
+    def evaluate(
+        self,
+        time: ArrayLike,
+        case_index: ArrayLike,
+        /,
+    ) -> InputEvaluation:
+        case_count = prod(self.case_shape) if self.case_shape else 1
+        case_idx = jnp.asarray(case_index, dtype=jnp.int32).reshape(())
+        case_idx = eqx.error_if(
+            case_idx,
+            (case_idx < 0) | (case_idx >= case_count),
+            "State-space input physical case index is out of bounds.",
+        )
+        safe_case = jnp.clip(case_idx, 0, max(case_count - 1, 0))
+        num_knots = self.signal.num_knots
+        times_row = self.signal.times.reshape((case_count, num_knots))[safe_case]
+        valid_row = self.signal.knot_valid.reshape((case_count, num_knots))[safe_case]
+        values_row = self.signal.values.reshape(
+            (case_count, num_knots) + self.input_shape
+        )[safe_case]
+        dtype = jnp.result_type(times_row.dtype, jnp.asarray(time).dtype)
+        query = jnp.asarray(time, dtype=dtype).reshape(())
+        times_cast = times_row.astype(dtype)
+        length = jnp.sum(valid_row, dtype=jnp.int32)
+        safe_times = jnp.where(valid_row, times_cast, jnp.asarray(jnp.inf, dtype=dtype))
+        first = times_cast[0]
+        last = times_cast[jnp.maximum(length - jnp.int32(1), jnp.int32(0))]
+        support = (query >= first) & (query <= last)
+        clamped = jnp.clip(query, first, last)
+        max_idx = jnp.maximum(length - jnp.int32(1), jnp.int32(0))
+        idx_right = jnp.clip(
+            jnp.searchsorted(safe_times, clamped, side="right").astype(jnp.int32)
+            - jnp.int32(1),
+            jnp.int32(0),
+            max_idx,
+        )
+        idx_left = jnp.clip(
+            jnp.searchsorted(safe_times, clamped, side="left").astype(jnp.int32)
+            - jnp.int32(1),
+            jnp.int32(0),
+            max_idx,
+        )
+        selected = jnp.where(self.right, idx_right, idx_left)
+        return InputEvaluation(value=values_row[selected], valid=support)
+
+    def breakpoints(
+        self,
+        t0: ArrayLike,
+        t1: ArrayLike,
+        case_index: ArrayLike,
+        /,
+    ) -> tuple[Array, Array]:
+        return self.signal.breakpoints(t0, t1, case_index)
+
+
+def _sided_step_context(args: Any, right: Array, /) -> Any:
+    """Attach an exact one-sided view when ``args`` carries a ZOH sampled input."""
+    if (
+        isinstance(args, StateSpaceStepContext)
+        and isinstance(args.input_signal, SampledStateSpaceInput)
+        and args.input_signal.interpolation == "zero-order-hold"
+    ):
+        sided_input = _SidedZeroOrderHoldInput(args.input_signal, right)
+        return eqx.tree_at(lambda ctx: ctx.input_signal, args, sided_input)
+    return args
+
+
+@final
 class _NormalizedDrift(StrictModule):
-    function: DifferentialVectorField = eqx.field(static=True)
+    function: DifferentialVectorField
     start: Array
     duration: Array
 
@@ -89,9 +177,19 @@ class _NormalizedDrift(StrictModule):
         physical_time = self.start + self.duration * time
         return self.duration * jnp.asarray(self.function(physical_time, state, args))
 
+    def evaluate_sided(
+        self, time: Array, state: Array, args: Any, /, *, right: Array
+    ) -> Array:
+        physical_time = self.start + self.duration * time
+        sided_args = _sided_step_context(args, right)
+        return self.duration * jnp.asarray(
+            self.function(physical_time, state, sided_args)
+        )
 
+
+@final
 class _NormalizedWienerCoefficient(StrictModule):
-    coefficient: WienerCoefficient = eqx.field(static=True)
+    coefficient: WienerCoefficient
     start: Array
     duration: Array
 
@@ -100,6 +198,7 @@ class _NormalizedWienerCoefficient(StrictModule):
         return jnp.sqrt(self.duration) * self.coefficient(physical_time, state, args)
 
 
+@final
 class _NormalizedJumpProcess(AbstractJumpProcess):
     process: AbstractJumpProcess
     start: Array
@@ -203,9 +302,31 @@ def _transition_sample(
     )
 
 
+def _make_dynamic_breakpoint_controller(
+    controller: AbstractDifferentialStepController,
+    *,
+    step_ts: Array | None = None,
+    jump_ts: Array | None = None,
+) -> AbstractDifferentialStepController:
+    from ..solver._temporal_controllers import DynamicBreakpointController
+
+    return DynamicBreakpointController(controller, step_ts=step_ts, jump_ts=jump_ts)
+
+
+def _is_step_to_controller(controller: Any, /) -> bool:
+    from ..solver._temporal_controllers import ClipStepSizeController, StepTo
+
+    if isinstance(controller, StepTo):
+        return True
+    if isinstance(controller, ClipStepSizeController):
+        return _is_step_to_controller(controller.controller)
+    return False
+
+
 def _input_controller(
     context: StateSpaceStepContext,
     controller: Any,
+    solver: Any,
     dt0: Array | None,
     start: Array,
     end: Array,
@@ -216,43 +337,46 @@ def _input_controller(
     atol: float,
 ) -> tuple[Any, Array | None]:
     """Map physical input breakpoints onto one normalized solver interval."""
-    import diffrax as dfx
+    from ..solver._temporal_controllers import ConstantStepSize, PIDController
+    from ..solver._temporal_solvers import AbstractAdaptiveTemporalSolver
 
     duration = end - start
     normalized_dt0 = None if dt0 is None else dt0 / duration
     resolved = controller
-    if isinstance(resolved, dfx.StepTo):
+    if _is_step_to_controller(resolved):
         raise ValueError(
             "Dynamic solver transitions do not support StepTo; use an adaptive "
             "or constant-step controller."
         )
-    if context.input_signal is None:
+    if context.input_signal is None or context.input_breakpoints.shape[0] == 0:
         return resolved, normalized_dt0
 
     if resolved is None:
-        resolved = (
-            dfx.ConstantStepSize()
-            if stochastic
-            else dfx.PIDController(rtol=rtol, atol=atol)
+        is_adaptive_default = not stochastic and (
+            solver is None or isinstance(solver, AbstractAdaptiveTemporalSolver)
         )
+        if is_adaptive_default:
+            with jax.ensure_compile_time_eval():
+                resolved = PIDController(rtol=rtol, atol=atol)
+        else:
+            resolved = ConstantStepSize()
     breakpoints = (context.input_breakpoints - start) / duration
     breakpoint_mask = context.input_breakpoint_valid
-    safe_breakpoints = jnp.where(breakpoint_mask, breakpoints, jnp.inf)
+    safe_breakpoints = jnp.sort(
+        jnp.where(
+            breakpoint_mask,
+            breakpoints,
+            jnp.asarray(jnp.inf, dtype=breakpoints.dtype),
+        )
+    )
+    safe_breakpoints = jax.lax.stop_gradient(safe_breakpoints)
     signal = context.input_signal
     discontinuous = (
         isinstance(signal, SampledStateSpaceInput)
         and signal.interpolation == "zero-order-hold"
     )
-    if discontinuous:
-        safe_breakpoints = jnp.concatenate(
-            (
-                jnp.nextafter(safe_breakpoints, -jnp.inf),
-                jnp.nextafter(safe_breakpoints, jnp.inf),
-            )
-        )
-    safe_breakpoints = jax.lax.stop_gradient(safe_breakpoints)
     return (
-        dfx.ClipStepSizeController(
+        _make_dynamic_breakpoint_controller(
             resolved,
             jump_ts=safe_breakpoints if discontinuous else None,
             step_ts=None if discontinuous else safe_breakpoints,
@@ -261,8 +385,9 @@ def _input_controller(
     )
 
 
+@final
 class DifferentialTransitionKernel(AbstractTransitionKernel):
-    """One-interval ODE/SDE transition evaluated by the canonical Diffrax backend."""
+    """One-interval ODE/SDE transition evaluated by the canonical differential solver."""
 
     drift: DifferentialVectorField
     wiener_terms: tuple[Any, ...]
@@ -297,17 +422,19 @@ class DifferentialTransitionKernel(AbstractTransitionKernel):
         rtol: float = 1e-6,
         atol: float = 1e-8,
         max_steps: int = 4096,
-        approximation_id: str = "diffrax-transition",
+        approximation_id: str = "differential-transition",
     ) -> None:
         from ..solver import WienerTerm
+        from ..solver._differential import DifferentialInterpretation
 
         if not callable(drift):
             raise TypeError("drift must be callable.")
         terms = tuple(wiener_terms)
         if any(not isinstance(term, WienerTerm) for term in terms):
             raise TypeError("wiener_terms must contain only WienerTerm objects.")
-        if interpretation not in ("ito", "stratonovich"):
-            raise ValueError("interpretation must be 'ito' or 'stratonovich'.")
+        interpretation = parse(
+            interpretation, DifferentialInterpretation, "interpretation"
+        )
         tolerance = float(wiener_tolerance)
         if not np.isfinite(tolerance) or tolerance <= 0.0:
             raise ValueError("wiener_tolerance must be finite and positive.")
@@ -347,7 +474,9 @@ class DifferentialTransitionKernel(AbstractTransitionKernel):
         context: StateSpaceStepContext,
         /,
     ) -> TransitionSample:
-        from ..solver import DifferentialProblem, solve_diffrax
+        from ..solver import DifferentialProblem
+        from ..solver._differential_solve import solve_differential
+        from ..solver._temporal_status import TemporalStatus
         from ._wiener import WienerRealization
 
         state_array = jnp.asarray(state)
@@ -362,6 +491,7 @@ class DifferentialTransitionKernel(AbstractTransitionKernel):
         controller, dt0 = _input_controller(
             context,
             self.stepsize_controller,
+            self.solver,
             self.dt0,
             start,
             end,
@@ -396,7 +526,7 @@ class DifferentialTransitionKernel(AbstractTransitionKernel):
             if problem.stochastic
             else None
         )
-        solution = solve_diffrax(
+        solution = solve_differential(
             problem,
             save_times=jnp.asarray([normalized_end]),
             realization=realization,
@@ -410,11 +540,25 @@ class DifferentialTransitionKernel(AbstractTransitionKernel):
             throw=False,
         )
         values = solution.states[-1]
-        valid = context.input_valid & solution.valid[-1] & jnp.all(jnp.isfinite(values))
+        valid = (
+            context.input_valid
+            & solution.backend_successful
+            & solution.valid[-1]
+            & jnp.all(jnp.isfinite(values))
+        )
+        status = jnp.where(
+            valid,
+            jnp.int32(TemporalStatus.SUCCESS),
+            jnp.where(
+                solution.backend_successful,
+                jnp.int32(1),
+                jnp.asarray(solution.backend_result, dtype=jnp.int32),
+            ),
+        )
         return _transition_sample(
             values,
             valid,
-            jnp.where(valid, 0, 1),
+            status,
             process_id=self.process_id,
             approximation_id=self.approximation_id,
         )
@@ -432,6 +576,7 @@ class DifferentialTransitionKernel(AbstractTransitionKernel):
         raise ValueError("Differential solver transitions do not provide a density.")
 
 
+@final
 class JumpTransitionKernel(AbstractTransitionKernel):
     """One-interval finite-activity pure-jump transition."""
 
@@ -550,6 +695,7 @@ class JumpTransitionKernel(AbstractTransitionKernel):
         raise ValueError("Jump solver transitions do not provide a density.")
 
 
+@final
 class JumpDifferentialTransitionKernel(AbstractTransitionKernel):
     """One-interval ODE/SDE plus finite-activity jump transition."""
 
@@ -597,6 +743,7 @@ class JumpDifferentialTransitionKernel(AbstractTransitionKernel):
         approximation_id: str = "jump-differential-transition",
     ) -> None:
         from ..solver import WienerTerm
+        from ..solver._differential import DifferentialInterpretation
         from ._jump import AbstractJumpProcess
 
         if not callable(drift):
@@ -609,8 +756,9 @@ class JumpDifferentialTransitionKernel(AbstractTransitionKernel):
         terms = tuple(wiener_terms)
         if any(not isinstance(term, WienerTerm) for term in terms):
             raise TypeError("wiener_terms must contain only WienerTerm objects.")
-        if interpretation not in ("ito", "stratonovich"):
-            raise ValueError("interpretation must be 'ito' or 'stratonovich'.")
+        interpretation = parse(
+            interpretation, DifferentialInterpretation, "interpretation"
+        )
         capacity = int(max_events_per_channel)
         if capacity < 1:
             raise ValueError("max_events_per_channel must be positive.")
@@ -681,6 +829,7 @@ class JumpDifferentialTransitionKernel(AbstractTransitionKernel):
         controller, dt0 = _input_controller(
             context,
             self.stepsize_controller,
+            self.solver,
             self.dt0,
             start,
             end,
@@ -775,6 +924,7 @@ class JumpDifferentialTransitionKernel(AbstractTransitionKernel):
         raise ValueError("Hybrid solver transitions do not provide a density.")
 
 
+@final
 class FiniteStateTransitionKernel(AbstractTransitionKernel):
     """Exact matrix-exponential transition law for a closed finite-state generator."""
 
@@ -889,6 +1039,7 @@ class FiniteStateTransitionKernel(AbstractTransitionKernel):
         )
 
 
+@final
 class PathwiseTransitionKernel(AbstractTransitionKernel):
     """Adapter from an explicit-driver pathwise law to a sampled Markov kernel."""
 
@@ -983,6 +1134,7 @@ class PathwiseTransitionKernel(AbstractTransitionKernel):
         raise ValueError("Sampled pathwise transitions do not provide a density.")
 
 
+@final
 class CoupledTransitionKernel(AbstractTransitionKernel):
     """Accepted coupled transient step with declared additive Gaussian process noise.
 

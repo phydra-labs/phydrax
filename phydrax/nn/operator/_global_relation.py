@@ -932,8 +932,6 @@ class BoundaryCompletedOperator(AbstractOperatorModel):
     case_conditioned_nonlinear: bool = eqx.field(static=True)
     _nonlinear_arity: int = eqx.field(static=True)
     _max_grid_index: int = eqx.field(static=True)
-    in_size: ModelInputSize = eqx.field(static=True)
-    out_size: int | tuple[int, ...] | Literal["scalar"] = eqx.field(static=True)
     operator_id: Identifier = eqx.field(static=True)
 
     @checked
@@ -1027,9 +1025,17 @@ class BoundaryCompletedOperator(AbstractOperatorModel):
         self.case_conditioned_nonlinear = case_cond
         self._nonlinear_arity = nl_arity
         self._max_grid_index = max_grid_idx
-        self.in_size = base_operator.in_size
-        self.out_size = base_operator.out_size
         self.operator_id = parse(resolved_id, Identifier, "operator_id")
+
+    @property
+    def in_size(self) -> ModelInputSize:
+        """Preserve the wrapped operator's declared input size."""
+        return self.base_operator.in_size
+
+    @property
+    def out_size(self) -> int | tuple[int, ...] | Literal["scalar"]:
+        """Preserve the wrapped operator's declared output size."""
+        return self.base_operator.out_size
 
     @property
     def prepared_relation(self) -> PreparedGlobalRelation:

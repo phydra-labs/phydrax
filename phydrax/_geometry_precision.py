@@ -63,6 +63,11 @@ def _effective_dtype(
         "float64",
     ):
         return complex_precision_dtype(requested)
+    if observed in ("float32", "float64") and requested in (
+        "complex64",
+        "complex128",
+    ):
+        return "float32" if requested == "complex64" else "float64"
     return precision_dtype_name(requested)
 
 
@@ -220,7 +225,7 @@ class GeometryPrecisionPolicy(StrictModule, NonTrainableState):
 
     def norm(self, value: Any, /, *, axis: Any = None, keepdims: bool = False) -> Any:
         accumulated = self.accumulation(value)
-        squared = self.sum(jnp.abs(accumulated) ** 2, axis=axis, keepdims=keepdims)
+        squared = jnp.sum(jnp.abs(accumulated) ** 2, axis=axis, keepdims=keepdims)
         return self.decision(jnp.sqrt(squared))
 
     def evidence_for(

@@ -1354,7 +1354,10 @@ def _symmetric_matrix_logarithm_primal(value: Array, /) -> Array:
     eigenvalues, eigenvectors = jnp.linalg.eigh(_symmetric(value))
     safe = jnp.maximum(eigenvalues, jnp.finfo(value.dtype).tiny)
     return _symmetric(
-        (eigenvectors * jnp.expand_dims(jnp.log(safe), axis=-2))
+        (
+            eigenvectors
+            * jnp.expand_dims(jnp.log(safe).astype(eigenvectors.dtype), axis=-2)
+        )
         @ _transpose(eigenvectors)
     )
 
@@ -1390,7 +1393,11 @@ def _symmetric_matrix_logarithm_jvp(
         divided_difference,
     )
     transformed = _transpose(eigenvectors) @ _symmetric(tangent) @ eigenvectors
-    derivative = eigenvectors @ (coefficient * transformed) @ _transpose(eigenvectors)
+    derivative = (
+        eigenvectors
+        @ (coefficient.astype(transformed.dtype) * transformed)
+        @ _transpose(eigenvectors)
+    )
     return _symmetric_matrix_logarithm_primal(value), _symmetric(derivative)
 
 
@@ -1398,7 +1405,8 @@ def _symmetric_matrix_square_root_primal(value: Array, /) -> Array:
     eigenvalues, eigenvectors = jnp.linalg.eigh(_symmetric(value))
     roots = jnp.sqrt(jnp.maximum(eigenvalues, jnp.finfo(value.dtype).tiny))
     return _symmetric(
-        (eigenvectors * jnp.expand_dims(roots, axis=-2)) @ _transpose(eigenvectors)
+        (eigenvectors * jnp.expand_dims(roots.astype(eigenvectors.dtype), axis=-2))
+        @ _transpose(eigenvectors)
     )
 
 
@@ -1419,7 +1427,11 @@ def _symmetric_matrix_square_root_jvp(
     right = jnp.expand_dims(roots, axis=-2)
     coefficient = 1.0 / (left + right)
     transformed = _transpose(eigenvectors) @ _symmetric(tangent) @ eigenvectors
-    derivative = eigenvectors @ (coefficient * transformed) @ _transpose(eigenvectors)
+    derivative = (
+        eigenvectors
+        @ (coefficient.astype(transformed.dtype) * transformed)
+        @ _transpose(eigenvectors)
+    )
     return _symmetric_matrix_square_root_primal(value), _symmetric(derivative)
 
 
@@ -1638,7 +1650,8 @@ class SpecialOrthogonalStateGeometry(AbstractStateGeometry):
             right_hand_side_norm,
             jnp.finfo(matrix.dtype).tiny,
         )
-        normalized_body_velocity = body_velocity / scale
+        scale_typed = scale.astype(body_velocity.dtype)
+        normalized_body_velocity = body_velocity / scale_typed
         space = la.ArraySpace(
             (self.dimension, self.dimension),
             dtype=matrix.dtype,
@@ -1665,7 +1678,7 @@ class SpecialOrthogonalStateGeometry(AbstractStateGeometry):
             ),
             initial_guess=normalized_body_velocity,
         )
-        velocity = scale * jnp.asarray(linear_result.value)
+        velocity = scale_typed * jnp.asarray(linear_result.value)
         residual = differential(velocity) - body_velocity
         residual_norm = jnp.linalg.norm(residual)
         relative_residual = residual_norm / scale

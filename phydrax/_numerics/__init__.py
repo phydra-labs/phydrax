@@ -69,6 +69,15 @@ from ._least_squares import (
     solve_weighted_least_squares,
     WeightedLeastSquaresResult,
 )
+from ._online_checkpoint import (
+    CheckpointBudgetStrategy,
+    online_checkpointed_buffered_loop,
+    online_checkpointed_while_loop,
+    resolve_checkpoint_count,
+    unvmap_all,
+    unvmap_any,
+    write_once,
+)
 from ._quadrature_rules import (
     clenshaw_curtis_data,
     fejer_first_data,
@@ -105,6 +114,7 @@ from ._weighted_moments import (
 __all__ = [
     "AdaptiveCubatureFamily",
     "AdaptiveCubatureRuleData",
+    "CheckpointBudgetStrategy",
     "GENZ_MALIK_DEGREES",
     "LEAST_SQUARES_INSUFFICIENT_SAMPLES",
     "LEAST_SQUARES_NONFINITE",
@@ -162,6 +172,8 @@ __all__ = [
     "seed_from_key",
     "normalize_anisotropy",
     "normalize_axis_rules",
+    "online_checkpointed_buffered_loop",
+    "online_checkpointed_while_loop",
     "precision_dtype_name",
     "precision_itemsize",
     "prepare_precision_rewrite",
@@ -169,6 +181,7 @@ __all__ = [
     "quantize_mx",
     "real_precision_dtype_name",
     "reduced_product_cycles",
+    "resolve_checkpoint_count",
     "signed_logsumexp",
     "solve_normalized_least_squares",
     "solve_weighted_least_squares",
@@ -176,6 +189,8 @@ __all__ = [
     "tanh_sinh_data",
     "two_product_fma",
     "two_sum",
+    "unvmap_all",
+    "unvmap_any",
     "smolyak_axis_data",
     "smolyak_terms_for_index_set",
     "sparse_index",
@@ -183,4 +198,5 @@ __all__ = [
     "weight_ess",
     "weighted_diagnostics",
     "weighted_total_degree_indices",
+    "write_once",
 ]
