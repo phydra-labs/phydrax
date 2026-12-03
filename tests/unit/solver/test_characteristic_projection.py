@@ -2,21 +2,20 @@
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
 
-import diffrax as dfx
 import jax.numpy as jnp
 import pytest
 
 import phydrax as phx
 
 
-def test_diffrax_characteristics_recover_constant_velocity_foot() -> None:
+def test_native_characteristics_recover_constant_velocity_foot() -> None:
     terminal = jnp.asarray([[0.8], [0.2]])
     result = phx.solver.trace_characteristics(
         lambda _time, points, _args: jnp.ones_like(points),
         terminal,
         0.0,
         0.5,
-        solver=dfx.Tsit5(),
+        solver=phx.solver.Tsit5(),
         rtol=1e-8,
         atol=1e-10,
     )
@@ -50,7 +49,7 @@ def test_characteristic_projection_advances_fixed_field_over_time_grid() -> None
         grid,
         inner_num_iter=1,
         optim=phx.optim.sgd(1e-2),
-        characteristic_solver=dfx.Euler(),
+        characteristic_solver=phx.solver.Euler(),
         characteristic_dt0=0.01,
         log_every=0,
     )
@@ -77,7 +76,7 @@ def test_characteristic_trace_and_projection_validate_shapes_and_labels() -> Non
             jnp.ones((2, 1)),
             0.0,
             1.0,
-            solver=dfx.Euler(),
+            solver=phx.solver.Euler(),
             dt0=0.1,
         )
 

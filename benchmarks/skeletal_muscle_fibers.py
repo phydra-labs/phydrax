@@ -19,20 +19,21 @@ from phydrax.applications.skeletal_muscle.fibers import (
 
 
 _SOLVER_STRUCTURE = {
-    "integrator": "Diffrax Kvaerno5 implicit ESDIRK",
+    "integrator": "Phydrax native Kvaerno5 implicit ESDIRK",
     "nonlinear_solver": (
-        "Diffrax VeryChord with one full-state Jacobian linearization per solver step"
+        "Phydrax ImplicitStagePolicy modified Newton with cached Jacobian/LU reuse "
+        "(dense_threshold=256) and matrix-free JVP Newton-Krylov above threshold"
     ),
     "linear_solver": (
-        "Lineax AutoLinearSolver(well_posed=None), which selects dense LU for the "
-        "untagged square full-state Jacobian"
+        "phydrax.linalg DenseLU up to dense_threshold=256 and matrix-free "
+        "phydrax.linalg GMRES above threshold"
     ),
     "matrix_free": False,
 }
 
 
 def _case(fiber_count: int, node_count: int) -> dict[str, object]:
-    mask = jnp.zeros((1, fiber_count, node_count), dtype="bool").at[0, :, 0].set(True)
+    mask = jnp.zeros((1, fiber_count, node_count), dtype=jnp.bool_).at[0, :, 0].set(True)
     schedule = PrescribedFiberStimulusSchedule(
         jnp.asarray([0.0]),
         jnp.asarray([0.05]),

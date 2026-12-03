@@ -10,7 +10,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-import diffrax as dfx
 import jax
 import jax.numpy as jnp
 
@@ -32,7 +31,9 @@ def _exact_foot(points: Any, duration: Any) -> Any:
 def _run(solver_name: str, count: int) -> dict[str, object]:
     angles = 2.0 * jnp.pi * jnp.arange(count) / count
     points = jnp.stack((jnp.cos(angles), jnp.sin(angles)), axis=-1)
-    selected = dfx.Tsit5() if solver_name == "tsit5" else dfx.Dopri5()
+    selected: phx.solver.AbstractTemporalSolver = (
+        phx.solver.Tsit5() if solver_name == "tsit5" else phx.solver.Dopri5()
+    )
     started = time.perf_counter()
     result = phx.solver.trace_characteristics(
         _rotation_velocity,

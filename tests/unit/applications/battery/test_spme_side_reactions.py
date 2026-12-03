@@ -5,15 +5,14 @@
 
 from typing import Any
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 from phydrax.applications.battery._experiment import (
-    BatteryDiffraxSolvePlan,
     BatteryExperimentPlan,
+    BatteryODESolvePlan,
     BatteryOutputPlan,
     BatteryRuntimeInputs,
 )
@@ -46,6 +45,7 @@ from phydrax.applications.battery._spme_side_reactions import (
     BrosaPlanellaSpmeSeiPlan,
     BrosaPlanellaSpmeSeiState,
 )
+from phydrax.solver import StepTo
 
 
 FARADAY = 96485.33212
@@ -490,8 +490,8 @@ def test_orchestration_closes_lithium_charge_product_film_and_porosity_ledgers()
                 "sei_lithium_mol",
             )
         ),
-        BatteryDiffraxSolvePlan(
-            stepsize_controller=dfx.StepTo(ts=save_times),
+        BatteryODESolvePlan(
+            stepsize_controller=StepTo(ts=save_times),
             relative_tolerance=1.0e-8,
             absolute_tolerance=1.0e-11,
         ),

@@ -100,7 +100,7 @@ away from source hard branches. Ten first-order membrane gates also expose the
 exact frozen-voltage Rush--Larsen update through `exact_gate_update`. Source
 comparison shows that exact gates alone do not remove the much faster
 Stern--Rios and calcium-buffer reactions, so the prepared complete-cell route
-uses PhydraX's differential-solver owner with Diffrax Kvaerno5. The time grid
+uses PhydraX's native differential solver (`solve_differential`) with `Kvaerno5`. The time grid
 must contain every stimulus start and end in its support, preventing an
 adaptive step from hiding a pulse edge.
 

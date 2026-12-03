@@ -3,7 +3,7 @@
 This page covers two complementary stochastic workflows:
 
 1. **learn an equation solution** with backward-Kolmogorov or Fokker--Planck residual conditions;
-2. **simulate paths** after spatial semidiscretization with a finite-rank Wiener process and Diffrax.
+2. **simulate paths** after spatial semidiscretization with a finite-rank Wiener process and Phydrax's native temporal SDE solver (`solve_differential_ensemble`).
 
 They solve different problems. A stochastic PINN represents an observable or density as a
 `DomainFunction`; a path solver returns realizations of a finite-dimensional SDE. Do not
@@ -317,7 +317,7 @@ VE process, `DenoisingScoreMatchingTerm` offers a derivative-free alternative wh
 the exact Gaussian transition score is known. A trained score becomes a stochastic
 generator only after composition with `phx.transport.ReverseDiffusion`; it becomes a
 deterministic density flow only after `probability_flow_system` is composed with
-`DiffraxEvolution`, `ContinuousTransport`, and `ContinuousFlowLaw`. Neither
+`ContinuousEvolution`, `ContinuousTransport`, and `ContinuousFlowLaw`. Neither
 composition certifies model error, and a finite-time Gaussian terminal reference
 remains explicitly exact, asymptotic, or external.
 
@@ -368,7 +368,7 @@ realization = heat.wiener_realization(
     tolerance=1e-4,
     label="stochastic-heat-0",
 )
-paths = phx.solver.solve_diffrax_ensemble(
+paths = phx.solver.solve_differential_ensemble(
     heat.problem,
     save_times=jnp.linspace(0.0, 0.2, 21),
     realization=realization,
@@ -429,11 +429,13 @@ at physical boundaries. Fourier noise modes are projections of real
 weighted-orthonormal eigenfunctions, so their complex columns preserve conjugate
 symmetry under real Wiener coefficients.
 
-The returned trajectories remain complex modal arrays. Internally, the standard
-Diffrax backend stacks real and imaginary components along one leading size-two axis,
-uses the same real Wiener increment for both, and removes that axis before returning
-the solution. `solution.temporal_evidence.state_coordinates` records this realized
-real-coordinate representation.
+The returned trajectories remain complex modal arrays. Native Phydrax temporal solvers
+integrate complex modal states directly under the default `ComplexStatePolicy("native")`;
+opting into `ComplexStatePolicy("real_coordinates")` instead stacks real and imaginary
+components into isometric real coordinates using the same real Wiener increment for both,
+and removes that axis before returning the solution.
+`solution.temporal_evidence.state_coordinates` records the realized coordinate
+representation.
 
 Uniform periodic finite differences use `periodic_finite_difference`; bounded FD2
 operators can use `diagonalize_fd_laplacian`. `EigenbasisDiscretization` reuses a

@@ -12,12 +12,14 @@ continues to install the base JAX dependency, which also supports CPU execution.
 Neither command removes existing accelerator plugins or forces CPU execution;
 set `JAX_PLATFORMS=cpu` before numerical imports to select CPU at runtime.
 
-Core installation depends on **10 direct packages**: `cryptography`, `diffrax`,
-`equinox`, `h5py`, `jax`, `mpmath`, `numpy`, `pyyaml`, `scipy`, and
-`typing-extensions`. Built-in native implementations cover structured logging
-(Python stdlib `logging`), Ed25519 signing and mTLS (`cryptography`), tensor
-contractions and contraction path planning (`phydrax.ein` and
-`phydrax.tensor_network`), spherical harmonic and Wigner-D transforms, first-order
+Core installation depends on **9 direct packages**: `cryptography`, `equinox`,
+`h5py`, `jax`, `mpmath`, `numpy`, `pyyaml`, `scipy`, and `typing-extensions`.
+Built-in native implementations cover structured logging (Python stdlib
+`logging`), Ed25519 signing and mTLS (`cryptography`), tensor contractions and
+contraction path planning (`phydrax.ein` and `phydrax.tensor_network`),
+spherical harmonic and Wigner-D transforms, temporal differential/SDE/CDE/delay
+integration and dyadic `VirtualBrownianTree` sampling (`phydrax.solver` and
+`phydrax.stochastic`, without `diffrax`, `lineax`, or `optimistix`), first-order
 and L-BFGS optimization (`phydrax.optim`), MCMC/SMC/Pathfinder sampling and
 Vehtari split-$\hat{R}$/ESS diagnostics (`phydrax.uq`), DP-SGD training
 (`phydrax.privacy`), sparse QP/MPC (`NativeHomogeneousConic`), FMI 2.0
@@ -28,7 +30,7 @@ atomistic structure stores.
 
 ## Optional extras
 
-All 33 public optional extras are conflict-free across domain bundles and
+All 34 public optional extras are conflict-free across domain bundles and
 toolchains. The five execution platform extras (`cpu`, `cuda13`, `metal`,
 `rocm10`, `tpu`) are mutually exclusive.
 
@@ -51,7 +53,8 @@ toolchains. The five execution platform extras (`cpu`, `cuda13`, `metal`,
 | | `root` | `awkward`, `uproot` | HEP ROOT columnar trees and radiation-biophysics `dnadamage1` ROOT import |
 | | `solvers` | `clarabel`, `pyscipopt` | Clarabel host conic solver and SCIP host MILP solver |
 | | `uq` | `arviz`, `blackjax` | ArviZ `InferenceData` export (`to_arviz`) and optional `BlackJAXKernel` interop |
-| **Isolated toolchains (12)** | `grib` | `cfgrib`, `eccodes` | GRIB geophysical datasets (requires system `libeccodes`) |
+| **Isolated toolchains (13)** | `diffrax` | `diffrax` (transitive `lineax`, `optimistix`) | Optional external Diffrax solver interop via `phydrax.solver.DiffraxMethod` (core ODE/SDE/CDE/delay integration is native) |
+| | `grib` | `cfgrib`, `eccodes` | GRIB geophysical datasets (requires system `libeccodes`) |
 | | `ipopt` | `cyipopt` | IPOPT nonlinear programming bridge (requires system `libipopt` + C compiler) |
 | | `iree` | `iree-base-compiler`, `iree-base-runtime` | Matched IREE AOT compiler and runtime |
 | | `layout` | `gdstk` | GDSII and OASIS planar layout interchange |
@@ -72,6 +75,14 @@ Install `phydrax[ml]` to convert fitted scikit-learn estimators with
 `phydrax.ml.interop.from_sklearn` (admitting scikit-learn 1.9.1 through 1.10.x)
 or to pass external Optax gradient transformations alongside Phydrax's native
 `phydrax.optim` optimizers.
+
+Core differential, stochastic, controlled, and delay solvers run 100% natively
+out of the box (`phydrax.solver` and `phydrax.stochastic.VirtualBrownianTree`);
+`diffrax` (and transitive `lineax`/`optimistix`) is no longer a core dependency.
+Install `phydrax[diffrax]` only when you want to delegate `solve_differential`
+or `solve_differential_ensemble` to a custom `diffrax.AbstractSolver` or
+Diffrax-only stochastic Runge–Kutta method via
+`solver=phydrax.solver.DiffraxMethod(...)`.
 
 The core wheel carries the PNPL `LICENSE`, its one-line `NOTICE`, and applicable
 third-party license texts in `.dist-info/licenses/`. A source distribution also

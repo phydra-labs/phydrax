@@ -7,7 +7,10 @@ import phydrax as phx
 
 def test_delay_solver_families_are_public_and_declared_once() -> None:
     expected = {
+        "AdaptiveStochasticDelayPolicy",
+        "BacksolveDelayAdjoint",
         "CaputoFractionalProblem",
+        "CertifiedTruncatedFunctionalDelay",
         "CheckpointedDelayAdjoint",
         "ConstantDelay",
         "ConvolutionKernel",
@@ -16,6 +19,7 @@ def test_delay_solver_families_are_public_and_declared_once() -> None:
         "DelayHistoryWindow",
         "DelayJumpMap",
         "DistributedDelay",
+        "ExponentialConvolutionDelay",
         "FunctionalDelay",
         "JumpDelayBackendResult",
         "JumpDelayProblem",
@@ -25,10 +29,11 @@ def test_delay_solver_families_are_public_and_declared_once() -> None:
         "RoughDelayVectorFields",
         "SegmentedDelayAdjoint",
         "StateDependentDelay",
+        "TemporalStatus",
         "solve_caputo_fractional",
         "solve_convolution_volterra",
-        "solve_diffrax_delay",
-        "solve_diffrax_delay_segmented",
+        "solve_delay",
+        "solve_delay_segmented",
         "solve_jump_delay",
         "solve_rough_delay",
     }

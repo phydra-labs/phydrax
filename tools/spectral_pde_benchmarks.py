@@ -52,7 +52,7 @@ class SpectralPDEBenchmarkRecord:
     packed_backend_shape: tuple[int, ...]
     packed_public_bytes: int
     packed_backend_bytes: int
-    packed_diffrax_wall_ms: float
+    packed_differential_wall_ms: float
     explicit_real_wall_ms: float
     packed_pathwise_defect: float
     finite: bool
@@ -206,16 +206,17 @@ def run_spectral_pde_benchmark(
         t1=0.05,
     )
     packed_started = time.perf_counter()
-    packed_solution = phx.solver.solve_diffrax(
+    packed_solution = phx.solver.solve_differential(
         complex_problem,
         save_times=jnp.asarray([0.05]),
         rtol=1e-8,
         atol=1e-10,
+        complex_state_policy=phx.solver.ComplexStatePolicy("real_coordinates"),
     )
     jax.block_until_ready(packed_solution.states)
     packed_wall = 1e3 * (time.perf_counter() - packed_started)
     real_started = time.perf_counter()
-    real_solution = phx.solver.solve_diffrax(
+    real_solution = phx.solver.solve_differential(
         real_problem,
         save_times=jnp.asarray([0.05]),
         rtol=1e-8,
@@ -232,7 +233,7 @@ def run_spectral_pde_benchmark(
     coordinates = packed_solution.temporal_evidence.state_coordinates
     if coordinates is None:
         raise RuntimeError(
-            "Complex Diffrax benchmark did not prepare real state coordinates."
+            "Complex differential benchmark did not prepare real state coordinates."
         )
     backend_itemsize = jnp.dtype(coordinates.coordinate_dtype).itemsize
     public_bytes = state.size * state.dtype.itemsize
@@ -263,7 +264,7 @@ def run_spectral_pde_benchmark(
         packed_backend_shape=coordinates.coordinate_shape,
         packed_public_bytes=int(public_bytes),
         packed_backend_bytes=int(backend_bytes),
-        packed_diffrax_wall_ms=float(packed_wall),
+        packed_differential_wall_ms=float(packed_wall),
         explicit_real_wall_ms=float(real_wall),
         packed_pathwise_defect=float(packed_defect),
         finite=finite,

@@ -14,15 +14,14 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-import diffrax as dfx
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 from phydrax._fingerprint import canonical_fingerprint
 from phydrax.applications.battery._experiment import (
-    BatteryDiffraxSolvePlan,
     BatteryExperimentPlan,
+    BatteryODESolvePlan,
     BatteryOutputPlan,
 )
 from phydrax.applications.battery._protocol import (
@@ -46,6 +45,7 @@ from phydrax.applications.battery._spme_marquis2019 import (
     Marquis2019SpmePlan,
 )
 from phydrax.qualification import ReferenceArtifactManifest
+from phydrax.solver import FrozenScheduleReplayAdjoint, StepTo
 from tools._battery_spme_references import (
     FARADAY,
     native_parameters,
@@ -137,9 +137,9 @@ def _prepare_experiment(
         adapter,
         protocol,
         BatteryOutputPlan(OBSERVABLES),
-        BatteryDiffraxSolvePlan(
-            stepsize_controller=dfx.StepTo(ts=jnp.linspace(0.0, 1.0, steps + 1)),
-            adjoint=dfx.DirectAdjoint(),
+        BatteryODESolvePlan(
+            stepsize_controller=StepTo(ts=jnp.linspace(0.0, 1.0, steps + 1)),
+            adjoint=FrozenScheduleReplayAdjoint(),
             maximum_steps=steps + 8,
             relative_tolerance=1e-10,
             absolute_tolerance=1e-12,

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-import diffrax as dfx
 import jax.numpy as jnp
 
 import phydrax as phx
@@ -249,11 +248,11 @@ def run_memory_particle_reference_benchmark(
         t1=0.8,
         problem_id="piecewise-polynomial-delay-reference",
     )
-    delay_solution = phx.solver.solve_diffrax_delay(
+    delay_solution = phx.solver.solve_delay(
         delay_problem,
         save_times=delay_times,
-        solver=dfx.Euler(),
-        stepsize_controller=dfx.ConstantStepSize(),
+        solver=phx.solver.Euler(),
+        stepsize_controller=phx.solver.ConstantStepSize(),
         dt0=0.01,
         max_steps=96,
     )

@@ -5,7 +5,6 @@
 
 from typing import Any
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -29,8 +28,8 @@ from phydrax.applications.battery._data import (
     preprocess_battery_time_series,
 )
 from phydrax.applications.battery._experiment import (
-    BatteryDiffraxSolvePlan,
     BatteryExperimentPlan,
+    BatteryODESolvePlan,
     BatteryOutputPlan,
 )
 from phydrax.applications.battery._identifiability import (
@@ -44,7 +43,7 @@ from phydrax.applications.battery._results import BatteryModelOutput
 from phydrax.artifacts import ArtifactManifest
 from phydrax.linalg import RankPolicy
 from phydrax.qualification import CapabilityProfile, SupportTuple
-from phydrax.solver import DifferentialProblem
+from phydrax.solver import DifferentialProblem, ForwardModeAdjoint, Tsit5
 from phydrax.uq import IdentityBijector, ParameterSpace
 
 
@@ -231,9 +230,9 @@ def _prepared(record: Any) -> Any:
         CurrentAffineAdapter(),
         protocol,
         BatteryOutputPlan(("voltage_v",)),
-        BatteryDiffraxSolvePlan(
-            solver=dfx.Tsit5(),
-            adjoint=dfx.ForwardMode(),
+        BatteryODESolvePlan(
+            solver=Tsit5(),
+            adjoint=ForwardModeAdjoint(),
             dt0=0.25,
             relative_tolerance=1.0e-7,
             absolute_tolerance=1.0e-9,

@@ -28,7 +28,7 @@ def lorenz(time, state, args):
 
 
 system = phx.dynamics.ContinuousSystem(lorenz, state_layout=layout, system_id="lorenz-63")
-evolution = phx.solver.DiffraxEvolution(system, rtol=1e-8, atol=1e-10)
+evolution = phx.solver.ContinuousEvolution(system, rtol=1e-8, atol=1e-10)
 grid = phx.dynamics.TimeGrid(
     jnp.linspace(0.0, 25.0, 251), time_id="lorenz-observation-grid"
 )
@@ -494,7 +494,7 @@ delay_problem = phx.solver.DelayDifferentialProblem(
     t1=0.2,
 )
 save_times = jnp.linspace(0.0, 0.2, 5)
-delay_solution = phx.solver.solve_diffrax_delay(
+delay_solution = phx.solver.solve_delay(
     delay_problem,
     save_times=save_times,
     rtol=1e-5,

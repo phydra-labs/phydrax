@@ -286,7 +286,7 @@ def stochastic_heat_transition_data(
             tolerance=min(0.5 * float(dt0), 1e-3),
             label=f"heat-case-{case}",
         )
-        solution = phx.solver.solve_diffrax_ensemble(
+        solution = phx.solver.solve_differential_ensemble(
             spde.problem,
             save_times=save_time,
             realization=realization,
@@ -380,7 +380,7 @@ def allen_cahn_transition_data(
             tolerance=min(0.5 * float(dt0), 1e-3),
             label=f"allen-cahn-case-{case}",
         )
-        solution = phx.solver.solve_diffrax_ensemble(
+        solution = phx.solver.solve_differential_ensemble(
             spde.problem,
             save_times=jnp.asarray([duration]),
             realization=realization,

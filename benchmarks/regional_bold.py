@@ -2,19 +2,18 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 import argparse
 import json
 from pathlib import Path
+from typing import Any
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 from _runtime import capture_environment, measure_lower_and_compile, measure_repeated
 
+import phydrax as phx
 from phydrax.applications import neuroscience as ns
 
 
@@ -38,7 +37,7 @@ def main() -> None:
     ):
         raise ValueError("Regions/samples/repeats and physical times must be positive.")
 
-    weights = np.zeros((args.regions, args.regions))
+    weights = np.zeros((args.regions, args.regions), dtype=np.float64)
     delays = np.zeros_like(weights)
     for target in range(args.regions):
         weights[target, (target - 1) % args.regions] = 0.5
@@ -49,11 +48,11 @@ def main() -> None:
         tuple(f"region-{index}" for index in range(args.regions)), weights, delays
     )
 
-    def history(time_s: Any, user_args: Any) -> Any:
+    def history(time_s: jax.Array, user_args: Any) -> jax.Array:
         del time_s, user_args
-        return jnp.zeros((args.regions, 2))
+        return jnp.zeros((args.regions, 2), dtype=jnp.float64)
 
-    def drive(time_s: Any, neural: Any, user_args: Any) -> Any:
+    def drive(time_s: jax.Array, neural: jax.Array, user_args: Any) -> jax.Array:
         del user_args
         pulse = 0.2 * jnp.exp(-jnp.square((time_s - 0.25) / 0.08))
         return jnp.zeros_like(neural).at[0, 0].set(pulse)
@@ -63,20 +62,24 @@ def main() -> None:
         ns.Hopf(a_per_s=-0.4, frequency_hz=0.1, coupling_per_s=0.6),
         history,
         ns.BalloonWindkessel(),
-        ns.NeuralBOLDDrive([1.0, 0.0], [0.0, 0.0], gain=0.5),
+        ns.NeuralBOLDDrive(
+            jnp.asarray([1.0, 0.0], dtype=jnp.float64),
+            jnp.asarray([0.0, 0.0], dtype=jnp.float64),
+            gain=0.5,
+        ),
         t0=0.0,
         t1=args.duration,
         drive=drive,
     )
-    times = jnp.linspace(0.0, args.duration, args.samples)
+    times = jnp.linspace(0.0, args.duration, args.samples, dtype=jnp.float64)
 
-    def evaluate(gain: Any) -> Any:
+    def evaluate(gain: jax.Array) -> tuple[jax.Array, jax.Array]:
         problem = eqx.tree_at(lambda value: value.args.model.coupling_per_s, base, gain)
         result = ns.solve_regional(
             problem,
             save_times=times,
-            solver=dfx.Heun(),
-            stepsize_controller=dfx.ConstantStepSize(),
+            solver=phx.solver.Heun(),
+            stepsize_controller=phx.solver.ConstantStepSize(),
             dt0=args.dt,
             max_steps=int(np.ceil(args.duration / args.dt)) + 16,
         )
@@ -84,8 +87,8 @@ def main() -> None:
             raise RuntimeError("Joint regional problem omitted BOLD samples.")
         return result.bold.values, result.bold.sample_valid
 
-    gain = jnp.asarray(0.6)
-    forward = eqx.filter_jit(evaluate)
+    gain = jnp.asarray(0.6, dtype=jnp.float64)
+    forward = jax.jit(evaluate)
     forward_compiled, forward_compilation = measure_lower_and_compile(
         lambda: forward.lower(gain), lambda lowered: lowered.compile()
     )
@@ -93,8 +96,10 @@ def main() -> None:
         lambda: forward_compiled(gain), warmup=args.warmup, repeats=args.repeats
     )
 
-    objective = lambda value: jnp.sum(evaluate(value)[0][-1])
-    value_and_grad = eqx.filter_jit(jax.value_and_grad(objective))
+    def objective(value: jax.Array) -> jax.Array:
+        return jnp.sum(evaluate(value)[0][-1])
+
+    value_and_grad = jax.jit(jax.value_and_grad(objective))
     gradient_compiled, gradient_compilation = measure_lower_and_compile(
         lambda: value_and_grad.lower(gain), lambda lowered: lowered.compile()
     )

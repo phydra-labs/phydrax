@@ -1,10 +1,12 @@
+#
+# Copyright © 2026 PHYDRA, Inc. All rights reserved.
+#
+
 from typing import Any
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import optimistix as optx
 import pytest
 
 import phydrax as phx
@@ -69,7 +71,7 @@ def test_state_dependent_tracker_finds_manufactured_known_root_and_restarts() ->
         minimum_delay=0.5,
         maximum_delay=0.6,
     )
-    solution = phx.solver.solve_diffrax_delay(
+    solution = phx.solver.solve_delay(
         problem,
         save_times=jnp.asarray([0.9]),
         dense=True,
@@ -78,7 +80,7 @@ def test_state_dependent_tracker_finds_manufactured_known_root_and_restarts() ->
     interpolation = solution.interpolation
     assert interpolation is not None
     history = interpolation.computed_history
-    accepted_ends = history.ends[: history.size]
+    accepted_ends = history.ends[: int(history.size)]
 
     assert bool(solution.successful)
     assert solution.stats["state_dependent_tracking"] == "high-order-dynamic-roots"
@@ -103,7 +105,7 @@ def test_state_dependent_root_capacity_is_enforced_at_runtime() -> None:
         (ValueError, eqx.EquinoxRuntimeError),
         match="exceed|max_discontinuities|capacity",
     ):
-        phx.solver.solve_diffrax_delay(
+        phx.solver.solve_delay(
             problem,
             save_times=jnp.asarray([0.8]),
             max_discontinuities=1,
@@ -123,7 +125,7 @@ def test_state_dependent_lag_bound_violation_fails_explicitly() -> None:
         (ValueError, eqx.EquinoxRuntimeError),
         match="violated its declared bounds",
     ):
-        phx.solver.solve_diffrax_delay(
+        phx.solver.solve_delay(
             problem,
             save_times=jnp.asarray([0.5]),
             max_steps=256,
@@ -139,14 +141,14 @@ def test_state_dependent_solution_agrees_with_a_highly_refined_reference() -> No
         minimum_delay=0.4,
         maximum_delay=0.5,
     )
-    reference = phx.solver.solve_diffrax_delay(
+    reference = phx.solver.solve_delay(
         problem,
         save_times=jnp.asarray([1.5]),
         rtol=2e-11,
         atol=2e-13,
         max_steps=4096,
     )
-    candidate = phx.solver.solve_diffrax_delay(
+    candidate = phx.solver.solve_delay(
         problem,
         save_times=jnp.asarray([1.5]),
         rtol=2e-7,
@@ -169,7 +171,7 @@ def test_multiple_state_delays_deduplicate_a_simultaneous_root() -> None:
         minimum_delay=0.5,
         maximum_delay=0.5,
     )
-    solution = phx.solver.solve_diffrax_delay(
+    solution = phx.solver.solve_delay(
         problem,
         save_times=jnp.asarray([0.8]),
         max_steps=512,
@@ -195,20 +197,20 @@ def test_fixed_and_adaptive_state_dependent_solves_converge() -> None:
     exact = jnp.exp(2.0 * rate)
     fixed_errors = []
     for step in (0.2, 0.1, 0.05):
-        solution = phx.solver.solve_diffrax_delay(
+        solution = phx.solver.solve_delay(
             problem,
             save_times=jnp.asarray([2.0]),
-            solver=dfx.Euler(),
-            stepsize_controller=dfx.ConstantStepSize(),
+            solver=phx.solver.Euler(),
+            stepsize_controller=phx.solver.ConstantStepSize(),
             dt0=step,
             max_steps=1024,
         )
         fixed_errors.append(jnp.abs(solution.states[0, 0] - exact))
-    fixed_errors = jnp.stack(fixed_errors)
+    fixed_errors_arr = jnp.stack(fixed_errors)
 
     adaptive_errors = []
     for tolerance in (1e-4, 1e-6, 1e-8):
-        solution = phx.solver.solve_diffrax_delay(
+        solution = phx.solver.solve_delay(
             problem,
             save_times=jnp.asarray([2.0]),
             rtol=tolerance,
@@ -216,12 +218,12 @@ def test_fixed_and_adaptive_state_dependent_solves_converge() -> None:
             max_steps=2048,
         )
         adaptive_errors.append(jnp.abs(solution.states[0, 0] - exact))
-    adaptive_errors = jnp.stack(adaptive_errors)
+    adaptive_errors_arr = jnp.stack(adaptive_errors)
 
-    assert jnp.all(fixed_errors[1:] < fixed_errors[:-1])
-    assert fixed_errors[-1] < 0.6 * fixed_errors[0]
-    assert jnp.all(adaptive_errors[1:] < adaptive_errors[:-1])
-    assert adaptive_errors[-1] < 0.05 * adaptive_errors[0]
+    assert jnp.all(fixed_errors_arr[1:] < fixed_errors_arr[:-1])
+    assert fixed_errors_arr[-1] < 0.6 * fixed_errors_arr[0]
+    assert jnp.all(adaptive_errors_arr[1:] < adaptive_errors_arr[:-1])
+    assert adaptive_errors_arr[-1] < 0.05 * adaptive_errors_arr[0]
 
 
 def test_user_events_before_and_after_an_internal_root_are_distinguished() -> None:
@@ -235,11 +237,10 @@ def test_user_events_before_and_after_an_internal_root_are_distinguished() -> No
     )
 
     def solve_until(level: Any) -> Any:
-        event = dfx.Event(
-            lambda t, y, args, **kwargs: y[0] - level,
-            root_finder=optx.Newton(rtol=1e-10, atol=1e-10),
+        event = phx.solver.DifferentialEvent(
+            phx.solver.DifferentialEventCondition(lambda t, y, args: y[0] - level)
         )
-        return phx.solver.solve_diffrax_delay(
+        return phx.solver.solve_delay(
             problem,
             save_times=jnp.asarray([0.2, 0.4, 0.6, 0.9]),
             event=event,
@@ -264,14 +265,14 @@ def test_dynamic_tracking_recovers_high_order_across_a_delayed_discontinuity() -
         minimum_delay=1.0,
         maximum_delay=1.0,
     )
-    tracked = phx.solver.solve_diffrax_delay(
+    tracked = phx.solver.solve_delay(
         problem,
         save_times=jnp.asarray([2.0]),
         rtol=1e-8,
         atol=1e-10,
         max_steps=2048,
     )
-    untracked = phx.solver.solve_diffrax_delay(
+    untracked = phx.solver.solve_delay(
         problem,
         save_times=jnp.asarray([2.0]),
         discontinuity_depth=0,
@@ -312,14 +313,14 @@ def test_nonmonotone_tracking_isolates_forward_and_reverse_crossings() -> None:
         monotone_argument=False,
         root_isolation_step=0.025,
     )
-    solution = phx.solver.solve_diffrax_delay(
+    solution = phx.solver.solve_delay(
         problem,
         save_times=jnp.asarray([1.5]),
         dt0=0.1,
         max_steps=4096,
         max_discontinuities=64,
     )
-    segmented = phx.solver.solve_diffrax_delay_segmented(
+    segmented = phx.solver.solve_delay_segmented(
         problem,
         save_times=jnp.asarray([1.5]),
         dt0=0.1,
@@ -362,7 +363,7 @@ def test_lag_parameter_gradient_away_from_a_topology_change() -> None:
             maximum_delay=0.6,
             args=delay,
         )
-        return phx.solver.solve_diffrax_delay(
+        return phx.solver.solve_delay(
             problem,
             save_times=jnp.asarray([terminal_time]),
             dt0=0.02,

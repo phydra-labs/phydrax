@@ -287,7 +287,7 @@ def minnaert_and_coated_resonance() -> Record:
         - 2.0 * initial / radius
         + 4.0 * elasticity * radius / buckling**2
     )
-    exact_coated = np.sqrt(stiffness / (DENSITY * radius**2))
+    exact_coated = float(np.sqrt(stiffness / (DENSITY * radius**2)))
     coated_error = abs(float(coated.natural_frequency[0]) / exact_coated - 1.0)
     native_successful = all(successful)
     return {
@@ -867,10 +867,9 @@ def epstein_plesset() -> Record:
     closed_error = abs(float(quasi.evidence.lifetime) / (lifetime * (1.0 - 1.0e-6)) - 1.0)
     laplace = bd.GasSolutionProperties(2.0e-9, 0.6, 0.8, 0.072, AMBIENT, TEMPERATURE)
     horizon = 20.0
-    # Kvaerno5 needs about 15.5k accepted and 15.6k rejected steps to reach R/R0 = 1e-3
-    # here. The step count is dominated by the stiff history modes and the final
-    # Laplace-driven collapse, so the plan's default budget of 16384 ends in MAX_STEPS
-    # at R/R0 = 0.01.
+    # Native Kvaerno5 with max-norm PID control solves the stiff history modes and
+    # final Laplace-driven collapse cleanly inside the default budget; keep an
+    # explicit generous cap for safety across platforms.
     history_plan = bd.EpsteinPlessetPlan(
         laplace,
         np.linspace(0.0, horizon, 5),

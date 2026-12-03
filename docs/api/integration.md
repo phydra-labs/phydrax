@@ -774,12 +774,12 @@ downward-closed Smolyak topology refinement. The returned realization is
 immutable and JAX-safe; frontier selection is outside differentiation and its
 indicator is not a universal error bound.
 
-## Diffrax collocation quadrature
+## Temporal collocation quadrature
 
-`DiffraxCollocationQuadraturePlan` binds fixed-capacity physical collocation
-nodes and weights to an explicit Diffrax `solver_id` and scalar success
+`TemporalCollocationQuadraturePlan` binds fixed-capacity physical collocation
+nodes and weights to an explicit temporal `solver_id` and scalar success
 evidence. It participates in the ordinary `IntegrationPlan`,
 `materialize`/`reduce`/`integrate` lifecycle. Inactive padded slots retain a
 Boolean mask and zero weight; solver failure is a typed nonconverged
-`DiffraxCollocationDiagnostics` outcome and is never relabeled as quadrature
+`TemporalCollocationDiagnostics` outcome and is never relabeled as quadrature
 convergence.

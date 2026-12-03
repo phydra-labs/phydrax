@@ -129,8 +129,8 @@ loops and branches remain admitted. The refusal is not a GPU eigendecomposition,
 QR, or SVD capability.
 
 The temporal qualification and benchmark use a fixed interval, save schedule, and
-step size, with dynamic state and rate parameters. Dynamically supplied Diffrax
-time bounds can introduce wide sentinel arithmetic and are not qualified here.
+step size, with dynamic state and rate parameters. Dynamically supplied time bounds
+in `solve_differential` are not qualified here.
 
 Prepared-neighbor measurements use
 `tools/spatial_query_benchmarks.py --scenario nearest --route morton`. The generic

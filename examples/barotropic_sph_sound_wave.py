@@ -58,7 +58,7 @@ ivp = compiled.as_differential_problem(
     t0=0.0,
     t1=end_time,
 )
-solution = phx.solver.solve_diffrax(
+solution = phx.solver.solve_differential(
     ivp,
     save_times=jnp.asarray([0.0, end_time]),
     solver=phx.solver.StormerVerlet(1),

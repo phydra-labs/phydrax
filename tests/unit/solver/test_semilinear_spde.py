@@ -583,3 +583,31 @@ def test_exponential_milstein_matches_one_step_factor_jvp_and_is_higher_order() 
     )
     assert milstein_fine_error < 0.7 * milstein_coarse_error
     assert milstein_fine_error < 0.4 * euler_error
+
+
+def test_semilinear_native_fallback_solves_and_rejects_legacy_selector() -> None:
+    spde, _ = _geometric_spde(duration=0.1, structure="general")
+    realization = spde.wiener_realization(jr.key(34), tolerance=1e-5)
+
+    solution = phx.solver.solve_semilinear_spde(
+        spde,
+        save_times=jnp.asarray([0.1]),
+        realization=realization,
+        dt=0.01,
+        scheme="exponential_milstein",
+        fallback="native",
+    )
+    assert bool(solution.successful)
+    assert solution.temporal_evidence is not None
+    assert solution.temporal_evidence.backend_id == "backend:native"
+
+    with pytest.raises(ValueError, match="fallback"):
+        phx.solver.solve_semilinear_spde(
+            spde,
+            save_times=jnp.asarray([0.1]),
+            realization=realization,
+            dt=0.01,
+            scheme="exponential_milstein",
+            # ty: ignore[invalid-argument-type]
+            fallback="diffrax",
+        )

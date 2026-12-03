@@ -36,7 +36,7 @@ def test_stochastic_contracts() -> None:
         tolerance=1e-4,
         label="heat-moments",
     )
-    solution = phx.solver.solve_diffrax_ensemble(
+    solution = phx.solver.solve_differential_ensemble(
         spde.problem,
         save_times=jnp.asarray([duration]),
         realization=realization,
@@ -115,13 +115,13 @@ def test_stochastic_contracts() -> None:
         sample_shape=(32,),
         tolerance=1e-4,
     )
-    first = phx.solver.solve_diffrax_ensemble(
+    first = phx.solver.solve_differential_ensemble(
         spde.problem,
         save_times=jnp.asarray([0.02, 0.04]),
         realization=realization,
         dt0=1e-3,
     )
-    replay = phx.solver.solve_diffrax_ensemble(
+    replay = phx.solver.solve_differential_ensemble(
         spde.problem,
         save_times=jnp.asarray([0.02, 0.04]),
         realization=realization,
@@ -141,8 +141,8 @@ def test_stochastic_contracts() -> None:
     assert jnp.array_equal(first.states, replay.states)
     assert jnp.max(jnp.abs(jnp.imag(physical_states))) < 1e-10
     assert first.temporal_evidence is not None
-    assert first.temporal_evidence.state_coordinates is not None
-    assert first.temporal_evidence.state_coordinates.domain_kind == "full"
+    assert first.temporal_evidence.backend_id == "backend:native"
+    assert first.temporal_evidence.state_coordinates is None
 
 
 def test_semidiscrete_heat_replays_realization_and_changes_with_key() -> None:
@@ -168,7 +168,7 @@ def test_semidiscrete_heat_replays_realization_and_changes_with_key() -> None:
     )
 
     def solve(selected_realization: Any) -> Any:
-        return phx.solver.solve_diffrax_ensemble(
+        return phx.solver.solve_differential_ensemble(
             spde.problem,
             save_times=jnp.asarray([0.03]),
             realization=selected_realization,
@@ -219,7 +219,7 @@ def test_two_dimensional_tensor_state_preserves_channels_and_noise_axes() -> Non
         kappa=0.01,
         noise_basis=basis,
     )
-    solution = phx.solver.solve_diffrax_ensemble(
+    solution = phx.solver.solve_differential_ensemble(
         spde.problem,
         save_times=jnp.asarray([0.01]),
         realization=spde.wiener_realization(
@@ -272,7 +272,7 @@ def test_semidiscrete_stratonovich_geometric_noise_matches_analytic_moments() ->
         basis_id="geometric-state-noise",
         interpretation="stratonovich",
     )
-    solution = phx.solver.solve_diffrax_ensemble(
+    solution = phx.solver.solve_differential_ensemble(
         spde.problem,
         save_times=jnp.asarray([duration]),
         realization=spde.wiener_realization(

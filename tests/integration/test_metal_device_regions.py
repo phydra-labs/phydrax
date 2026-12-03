@@ -17,7 +17,7 @@ import pytest
 from jax import lax
 from jax.experimental import io_callback
 
-from phydrax import sparse
+from phydrax import solver, sparse
 from phydrax._jax_config import default_device
 from tests._support.metal_qualification import metal_device, record_metal_execution
 
@@ -814,33 +814,45 @@ def test_cooperative_slab_sram_promotion_and_bitwise_replay(
 
 
 @pytest.mark.parametrize("batch_size", [2, 16], ids=["batch-2", "batch-16"])
-def test_batched_cooperative_slab_vmap_diffrax_primal_and_grad(
+def test_batched_cooperative_slab_vmap_differential_primal_and_grad(
     device: jax.Device, record_property: RecordProperty, batch_size: int
 ) -> None:
-    """Verify BatchedCooperativeSlab on vmap(diffrax.diffeqsolve) primal & grad."""
-    import diffrax
-
+    """Verify BatchedCooperativeSlab on vmap(solve_differential) primal & grad."""
     n_steps = 16
     dt = np.float32(1.0 / n_steps)
     rng = np.random.default_rng(2027 + batch_size)
     y0_host = rng.uniform(0.5, 2.0, size=(batch_size, 16)).astype(np.float32)
     rates_host = rng.uniform(0.25, 1.5, size=(batch_size, 16)).astype(np.float32)
+    precision = solver.TemporalPrecisionPolicy(
+        coefficient_dtype="float32",
+        state_dtype="float32",
+        stage_dtype="float32",
+        accumulation_dtype="float32",
+        residual_dtype="float32",
+        decision_dtype="float32",
+        checkpoint_dtype="float32",
+        output_dtype="float32",
+    )
 
     def solve_one(y0: jax.Array, rate: jax.Array) -> jax.Array:
-        term = diffrax.ODETerm(lambda _t, y, r: -r * y)
-        sol = diffrax.diffeqsolve(
-            term,
-            diffrax.Heun(),
-            t0=np.float32(0.0),
-            t1=np.float32(1.0),
-            dt0=dt,
-            y0=y0,
+        problem = solver.DifferentialProblem(
+            lambda _t, y, r: -r * y,
+            y0,
+            t0=jnp.asarray(0.0, dtype=jnp.float32),
+            t1=jnp.asarray(1.0, dtype=jnp.float32),
             args=rate,
+        )
+        sol = solver.solve_differential(
+            problem,
+            save_times=jnp.asarray([1.0], dtype=jnp.float32),
+            solver=solver.Heun(),
+            stepsize_controller=solver.ConstantStepSize(),
+            dt0=dt,
             max_steps=32,
             throw=False,
+            precision=precision,
         )
-        assert sol.ys is not None
-        return sol.ys[-1]
+        return sol.states[-1]
 
     batched_solve = jax.jit(jax.vmap(solve_one))
 

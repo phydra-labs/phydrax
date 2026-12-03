@@ -19,7 +19,7 @@ def _oscillator_evolution() -> Any:
         state_layout=layout,
         system_id="harmonic-oscillator",
     )
-    return layout, phx.solver.DiffraxEvolution(
+    return layout, phx.solver.ContinuousEvolution(
         system,
         rtol=1e-10,
         atol=1e-12,

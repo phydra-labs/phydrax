@@ -70,17 +70,17 @@ dY_r/dr = -f(Y_r, T-r) + 0.5 g(T-r)^2 s(Y_r, T-r).
 ```
 
 `probability_flow_system` returns an ordinary autonomous `ContinuousSystem` with no
-external input layout. Compose it explicitly with `DiffraxEvolution`,
+external input layout. Compose it explicitly with `ContinuousEvolution`,
 `ContinuousTransport`, and `ContinuousFlowLaw`:
 
-```text
+```python
 system = phx.transport.probability_flow_system(
     process,
     score,
     state_layout=phx.dynamics.StateLayout(process.state_shape),
     score_id="trained-score",
 )
-evolution = phx.solver.DiffraxEvolution(system)
+evolution = phx.solver.ContinuousEvolution(system)
 transport = phx.transport.ContinuousTransport(
     terminal_reference.law,
     evolution,

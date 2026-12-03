@@ -1,7 +1,9 @@
-import warnings
+#
+# Copyright © 2026 PHYDRA, Inc. All rights reserved.
+#
+
 from typing import Any
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -37,7 +39,7 @@ class _LinearField(eqx.Module):
 def _declared_path(
     value: Any, derivative: Any, *, dimension: Any, path_id: Any, breakpoints: Any = ()
 ) -> Any:
-    points = jnp.asarray(breakpoints, dtype="float64")
+    points = jnp.asarray(breakpoints, dtype=jnp.float64)
     return phx.solver.CallableDrivingPath(
         value,
         derivative,
@@ -45,7 +47,7 @@ def _declared_path(
         value_shape=(dimension,),
         path_id=path_id,
         breakpoints=points,
-        breakpoint_mask=jnp.ones(points.shape, dtype="bool"),
+        breakpoint_mask=jnp.ones(points.shape, dtype=jnp.bool_),
     )
 
 
@@ -65,7 +67,7 @@ def test_smooth_cde_matches_analytic_solution_and_preserves_provenance() -> None
     )
     times = jnp.asarray([0.0, 0.2, 0.7, 1.0])
 
-    solution = phx.solver.solve_diffrax_cde(
+    solution = phx.solver.solve_controlled_differential(
         problem,
         path,
         save_times=times,
@@ -106,7 +108,7 @@ def test_smooth_cde_agrees_with_refined_geometric_rough_solve() -> None:
         dimension=1,
         path_id="identity-smooth-control",
     )
-    cde = phx.solver.solve_diffrax_cde(
+    cde = phx.solver.solve_controlled_differential(
         problem,
         path,
         save_times=jnp.asarray([1.0]),
@@ -144,7 +146,7 @@ def test_drift_and_multidimensional_control_contract_along_driver_axis() -> None
         drift=lambda time, state, args: drift,
     )
 
-    solution = phx.solver.solve_diffrax_cde(
+    solution = phx.solver.solve_controlled_differential(
         problem,
         path,
         save_times=jnp.asarray([1.0]),
@@ -160,8 +162,8 @@ def test_piecewise_linear_derivative_knot_is_declared_and_landed() -> None:
     path = phx.solver.PiecewiseLinearDrivingPath(
         jnp.asarray([0.0, 0.3, 1.0]),
         jnp.asarray([[0.0], [0.3], [3.1]]),
-        time_mask=jnp.ones((3,), dtype="bool"),
-        value_mask=jnp.ones((3, 1), dtype="bool"),
+        time_mask=jnp.ones((3,), dtype=jnp.bool_),
+        value_mask=jnp.ones((3, 1), dtype=jnp.bool_),
         path_id="one-knot-control",
     )
     problem = phx.solver.RoughDifferentialProblem(
@@ -170,7 +172,7 @@ def test_piecewise_linear_derivative_knot_is_declared_and_landed() -> None:
         driver_dimension=1,
     )
 
-    solution = phx.solver.solve_diffrax_cde(
+    solution = phx.solver.solve_controlled_differential(
         problem,
         path,
         save_times=jnp.asarray([0.3, 1.0]),
@@ -181,7 +183,7 @@ def test_piecewise_linear_derivative_knot_is_declared_and_landed() -> None:
 
     assert jnp.array_equal(solution.derivative_discontinuities, jnp.asarray([0.3]))
     assert jnp.array_equal(solution.derivative_discontinuity_mask, jnp.asarray([True]))
-    assert solution.metadata["derivative_discontinuity_policy"] == "diffrax-jump-landing"
+    assert solution.metadata["derivative_discontinuity_policy"] == "native-jump-landing"
     assert int(solution.stats["num_accepted_steps"]) >= 2
     assert jnp.allclose(solution.states[:, 0], jnp.asarray([0.3, 3.1]), atol=2e-6)
 
@@ -189,8 +191,8 @@ def test_piecewise_linear_derivative_knot_is_declared_and_landed() -> None:
 def test_callable_value_jumps_and_nonfinite_breakpoint_limits_are_rejected() -> None:
     for right_offset in [1.0, jnp.nan]:
 
-        def value(time: Any, side: Any) -> Any:
-            offset = jnp.where(time == 0.5, right_offset, 0.0) if side == "right" else 0.0
+        def value(time: Any, side: Any, offset_val: Any = right_offset) -> Any:
+            offset = jnp.where(time == 0.5, offset_val, 0.0) if side == "right" else 0.0
             return jnp.asarray([time + offset])
 
         path = _declared_path(
@@ -207,7 +209,7 @@ def test_callable_value_jumps_and_nonfinite_breakpoint_limits_are_rejected() -> 
         )
 
         with pytest.raises(Exception, match="finite matching left/right"):
-            solution = phx.solver.solve_diffrax_cde(
+            solution = phx.solver.solve_controlled_differential(
                 problem,
                 path,
                 save_times=jnp.asarray([1.0]),
@@ -215,20 +217,7 @@ def test_callable_value_jumps_and_nonfinite_breakpoint_limits_are_rejected() -> 
             jax.block_until_ready(solution.states)
 
 
-def test_callable_derivative_jump_works_and_inactive_capacity_is_not_terminal_jump(
-    monkeypatch: Any,
-) -> None:
-    captured = {}
-    clip_controller = dfx.ClipStepSizeController
-
-    class CaptureSchedule(clip_controller):
-        def __init__(self, controller: Any, *args: Any, **kwargs: Any) -> None:
-            captured["step_ts"] = kwargs["step_ts"]
-            captured["jump_ts"] = kwargs["jump_ts"]
-            super().__init__(controller, *args, **kwargs)
-
-    monkeypatch.setattr(dfx, "ClipStepSizeController", CaptureSchedule)
-
+def test_callable_derivative_jump_lands_exactly_ignoring_inactive_capacity() -> None:
     def value(time: Any, side: Any) -> Any:
         del side
         return jnp.asarray([jnp.where(time <= 0.5, time, 2.0 * time - 0.5)])
@@ -252,20 +241,18 @@ def test_callable_derivative_jump_works_and_inactive_capacity_is_not_terminal_ju
         driver_dimension=1,
     )
 
-    solution = phx.solver.solve_diffrax_cde(
+    solution = phx.solver.solve_controlled_differential(
         problem,
         path,
-        save_times=jnp.asarray([1.0]),
+        save_times=jnp.asarray([0.5, 1.0]),
         dt0=1.0,
         rtol=0.5,
         atol=0.5,
     )
 
     assert bool(solution.successful)
-    assert jnp.allclose(solution.states[0, 0], 1.5, atol=2e-6)
-    assert jnp.array_equal(captured["step_ts"], captured["jump_ts"])
-    assert jnp.allclose(captured["step_ts"][0], 0.5)
-    assert jnp.isposinf(captured["step_ts"][1])
+    assert int(solution.stats["num_accepted_steps"]) == 2
+    assert jnp.allclose(solution.states[:, 0], jnp.asarray([0.5, 1.5]), atol=1e-12)
 
 
 def test_gradients_flow_through_vector_field_and_path_coefficients() -> None:
@@ -281,7 +268,7 @@ def test_gradients_flow_through_vector_field_and_path_coefficients() -> None:
             jnp.asarray([1.0]),
             driver_dimension=1,
         )
-        return phx.solver.solve_diffrax_cde(
+        return phx.solver.solve_controlled_differential(
             problem,
             path,
             save_times=jnp.asarray([1.0]),
@@ -310,14 +297,15 @@ def test_rough_second_level_control_is_rejected_with_rde_direction() -> None:
     )
 
     with pytest.raises(TypeError, match="solve_rough_differential"):
-        phx.solver.solve_diffrax_cde(
+        phx.solver.solve_controlled_differential(
             problem,
             rough_path,
             save_times=jnp.asarray([1.0]),
         )
 
 
-def test_complex_cde_uses_declared_real_coordinates() -> None:
+@pytest.mark.strict_jax
+def test_complex_cde_supports_native_and_real_coordinate_policies() -> None:
     path = _declared_path(
         lambda time, side: jnp.asarray([time]),
         lambda time, side: jnp.asarray([1.0]),
@@ -325,32 +313,39 @@ def test_complex_cde_uses_declared_real_coordinates() -> None:
         path_id="complex-identity-control",
     )
     problem = phx.solver.RoughDifferentialProblem(
-        lambda time, state, args: 1j * state[..., None],
+        lambda time, state, args: jnp.asarray(1j, dtype=state.dtype) * state[..., None],
         jnp.asarray([1.0 + 0.0j]),
         driver_dimension=1,
     )
-
-    with warnings.catch_warnings():
-        warnings.filterwarnings(
-            "error",
-            message="Complex dtype support in Diffrax.*",
-        )
-        solution = phx.solver.solve_diffrax_cde(
-            problem,
-            path,
-            save_times=jnp.asarray([0.5, 1.0]),
-            rtol=1e-9,
-            atol=1e-11,
-        )
-
-    evidence = solution.differential_solution.temporal_evidence
-    assert evidence is not None
-    assert evidence.state_coordinates is not None
-    assert evidence.state_coordinates.domain_kind == "full"
-    assert solution.states.dtype == jnp.complex128
-    assert jnp.allclose(
-        solution.states[:, 0],
-        jnp.exp(1j * jnp.asarray([0.5, 1.0])),
-        rtol=2e-7,
-        atol=2e-9,
+    times = jnp.asarray([0.5, 1.0])
+    expected = jnp.exp(
+        jnp.asarray(1j, dtype=jnp.complex128) * times.astype(jnp.complex128)
     )
+
+    native_solution = phx.solver.solve_controlled_differential(
+        problem,
+        path,
+        save_times=times,
+        rtol=1e-9,
+        atol=1e-11,
+    )
+    native_evidence = native_solution.differential_solution.temporal_evidence
+    assert native_evidence is not None
+    assert native_evidence.state_coordinates is None
+    assert native_solution.states.dtype == jnp.complex128
+    assert jnp.allclose(native_solution.states[:, 0], expected, rtol=2e-7, atol=2e-9)
+
+    packed_solution = phx.solver.solve_controlled_differential(
+        problem,
+        path,
+        save_times=times,
+        rtol=1e-9,
+        atol=1e-11,
+        complex_state_policy=phx.solver.ComplexStatePolicy("real_coordinates"),
+    )
+    packed_evidence = packed_solution.differential_solution.temporal_evidence
+    assert packed_evidence is not None
+    assert packed_evidence.state_coordinates is not None
+    assert packed_evidence.state_coordinates.domain_kind == "full"
+    assert packed_solution.states.dtype == jnp.complex128
+    assert jnp.allclose(packed_solution.states[:, 0], expected, rtol=2e-7, atol=2e-9)

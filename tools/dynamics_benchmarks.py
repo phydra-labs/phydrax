@@ -12,7 +12,6 @@ import time
 from collections.abc import Callable, Sequence
 from typing import Any
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -992,15 +991,15 @@ def _sensitivity_benchmark(
         state_layout=temporal_layout,
         system_id="benchmark:sensitivity:decay",
     )
-    fixed_evolution = phx.solver.DiffraxEvolution(
+    fixed_evolution = phx.solver.ContinuousEvolution(
         temporal_system,
-        solver=dfx.Tsit5(),
-        stepsize_controller=dfx.ConstantStepSize(),
+        solver=phx.solver.Tsit5(),
+        stepsize_controller=phx.solver.ConstantStepSize(),
         dt0=1.0 / (64 if quick else 256),
         rtol=1e-9,
         atol=1e-11,
     )
-    reference_evolution = phx.solver.DiffraxEvolution(
+    reference_evolution = phx.solver.ContinuousEvolution(
         temporal_system,
         rtol=1e-11,
         atol=1e-13,

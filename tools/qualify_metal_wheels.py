@@ -636,7 +636,7 @@ REQUIRED_FILES: Mapping[str, RequiredFile] = {
             "test_pure_case_inlining_and_unselected_branch_isolation",
             "test_cooperative_slab_sram_promotion_and_bitwise_replay",
             *_cases(
-                "test_batched_cooperative_slab_vmap_diffrax_primal_and_grad",
+                "test_batched_cooperative_slab_vmap_differential_primal_and_grad",
                 "batch-2",
                 "batch-16",
             ),

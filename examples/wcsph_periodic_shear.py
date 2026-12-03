@@ -54,7 +54,7 @@ compiled = phx.equations.compile_weakly_compressible_sph_problem(
 )
 initial_state = compiled.initialize_state(initial_position, initial_velocity)
 initial_diagnostics = compiled.dynamics.diagnostics(0.0, initial_state, None)
-solution = phx.solver.solve_diffrax(
+solution = phx.solver.solve_differential(
     compiled.as_differential_problem(
         initial_position,
         initial_velocity,

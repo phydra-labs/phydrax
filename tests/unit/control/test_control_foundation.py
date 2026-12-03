@@ -4,7 +4,6 @@
 
 from typing import Any
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -21,6 +20,7 @@ from phydrax.control import (
     PiecewiseLinearControlParameterization,
 )
 from phydrax.dynamics import TimeGrid
+from phydrax.solver import temporal_status_message, TemporalStatus
 from tests._control_systems import (
     make_differential_control_dynamics,
     make_discrete_control_dynamics,
@@ -233,7 +233,7 @@ def test_differential_rollout_is_differentiable_and_propagates_backend_failure()
     trajectory = problem.rollout(parameterization, coefficients, dt0=0.05)
     assert np.allclose(np.asarray(trajectory.states[:, 0]), [0.0, 0.5, 1.0])
     assert int(trajectory.status) == CONTROL_SUCCESS
-    assert trajectory.backend_id == "backend:diffrax"
+    assert trajectory.backend_id == "backend:native"
     assert trajectory.method_id.startswith("temporal-configuration:")
 
     batched_problem = ControlProblem(
@@ -278,7 +278,10 @@ def test_differential_rollout_is_differentiable_and_propagates_backend_failure()
     assert int(failed.status) == CONTROL_DYNAMICS_FAILED
     assert not bool(failed.successful)
     assert not bool(jnp.all(failed.valid))
-    assert "maximum number of solver steps" in str(failed.backend_status)
+    assert int(failed.backend_status) == int(TemporalStatus.MAX_STEPS_REACHED)
+    assert "maximum number of integration steps" in temporal_status_message(
+        int(failed.backend_status)
+    )
 
 
 def test_differential_failed_feedback_reconstruction_masks_invalid_states() -> None:
@@ -357,7 +360,7 @@ def test_differential_rollout_solves_declared_cases_independently() -> None:
     np.testing.assert_array_equal(trajectory.status == CONTROL_SUCCESS, expected_success)
     np.testing.assert_array_equal(jnp.all(trajectory.valid, axis=-1), expected_success)
     np.testing.assert_array_equal(
-        trajectory.backend_status == dfx.RESULTS.successful,
+        trajectory.backend_status == int(TemporalStatus.SUCCESS),
         expected_success,
     )
     assert trajectory.states.shape == (2, 2, grid.num_times, 1)

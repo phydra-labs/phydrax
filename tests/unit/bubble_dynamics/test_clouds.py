@@ -177,7 +177,9 @@ def test_dense_coupled_accelerations_match_a_direct_reference() -> None:
         forcing[index] = float(single.acceleration) * inertia[index]
     separation = np.linalg.norm(points[:, None] - points[None], axis=-1)
     kernel = np.where(
-        np.eye(5, dtype=bool), 0.0, 1.0 / np.where(np.eye(5, dtype=bool), 1.0, separation)
+        np.eye(5, dtype=np.bool_),
+        0.0,
+        1.0 / np.where(np.eye(5, dtype=np.bool_), 1.0, separation),
     )
     matrix = np.diag(inertia) + kernel * initial[None, :] ** 2
     reference = np.linalg.solve(matrix, forcing - kernel @ (2.0 * initial * velocity**2))
@@ -444,6 +446,24 @@ def test_dense_packing_is_refused_by_the_retarded_stability_guard() -> None:
     result = bd.solve_bubble_cloud(prepared)
     assert int(result.status) == int(bd.BubbleDynamicsStatus.NEUTRAL_UNSTABLE)
     del condition
+
+
+def test_retarded_cloud_reports_max_steps_failure_cleanly() -> None:
+    times = np.linspace(0.0, 6.0e-6, 13)[1:]
+    drive = bd.HarmonicPressureDrive(3.0e4, 2.0 * np.pi * 2.0e5)
+    group = bd.BubbleSpeciesGroup(
+        _model(tension=0.072),
+        np.array([10.0e-6, 8.0e-6]),
+        np.array([[0.0, 0.0, 0.0], [80.0e-6, 0.0, 0.0]]),
+        bubble_ids=(0, 1),
+    )
+    plan = bd.BubbleCloudPlan(
+        (group,), drive, times, coupling="retarded", maximum_steps=4
+    )
+    result = bd.solve_bubble_cloud(plan.prepare())
+    assert int(result.status) == int(bd.BubbleDynamicsStatus.MAX_STEPS)
+    assert not bool(result.successful)
+    assert np.all(np.isfinite(np.asarray(result.terminal_state.groups[0].radius)))
 
 
 def test_member_models_batch_into_one_group_like_separate_groups() -> None:

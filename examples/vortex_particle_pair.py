@@ -39,7 +39,7 @@ problem = compiled.as_differential_problem(
     t0=0.0,
     t1=0.01,
 )
-solution = phx.solver.solve_diffrax(
+solution = phx.solver.solve_differential(
     problem,
     save_times=jnp.asarray((0.0, 0.01)),
     solver=phx.solver.SSPRK33(),

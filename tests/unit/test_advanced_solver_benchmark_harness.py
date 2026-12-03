@@ -6,9 +6,8 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from importlib import import_module
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pytest
@@ -24,7 +23,6 @@ from benchmarks.advanced_solvers.adapters.base import (
     SolveResult,
     Tolerances,
 )
-from benchmarks.advanced_solvers.adapters.optimistix import _root_solver
 from benchmarks.advanced_solvers.certificates import independent_certificate
 from benchmarks.advanced_solvers.cli import main as benchmark_main
 from benchmarks.advanced_solvers.control_campaign import run_control_horizon_campaign
@@ -351,39 +349,58 @@ def test_phydrax_nonlinear_adapter_uses_prepared_refresh_lifecycle() -> None:
     validate_row(row)
 
 
-def test_matched_dense_and_matrix_free_root_modes_run_end_to_end() -> None:
-    problem = nonlinear_root(size=4, seed=23)
-    expected_methods = {
-        ("phydrax", "dense"): "newton+dense-lu",
-        ("phydrax", "matrix-free"): "newton+matrix-free-gmres",
-        ("optimistix", "dense"): "optimistix-newton+dense-lu",
-        (
+@pytest.mark.parametrize(
+    ("adapter_name", "solver_mode", "method"),
+    [
+        pytest.param("phydrax", "dense", "newton+dense-lu", id="phydrax-dense"),
+        pytest.param(
+            "phydrax",
+            "matrix-free",
+            "newton+matrix-free-gmres",
+            id="phydrax-matrix-free",
+        ),
+        pytest.param(
+            "optimistix",
+            "dense",
+            "optimistix-newton+dense-lu",
+            id="optimistix-dense",
+        ),
+        pytest.param(
             "optimistix",
             "matrix-free",
-        ): "optimistix-newton+matrix-free-gmres",
-    }
+            "optimistix-newton+matrix-free-gmres",
+            id="optimistix-matrix-free",
+        ),
+    ],
+)
+def test_matched_dense_and_matrix_free_root_modes_run_end_to_end(
+    adapter_name: str,
+    solver_mode: Literal["default", "dense", "matrix-free", "sparse"],
+    method: str,
+) -> None:
+    if adapter_name == "optimistix":
+        pytest.importorskip("optimistix")
+        pytest.importorskip("lineax")
+    problem = nonlinear_root(size=4, seed=23)
+    row = execute_case(
+        load_adapter(adapter_name),
+        CaseSpec(
+            f"nonlinear-root-{solver_mode}",
+            problem,
+            Tolerances(relative=1e-8, absolute=1e-10, max_steps=20),
+            solver_mode=solver_mode,
+        ),
+        environment=_environment(),
+        warmup=0,
+        repeats=1,
+    )
 
-    for (adapter_name, solver_mode), method in expected_methods.items():
-        row = execute_case(
-            load_adapter(adapter_name),
-            CaseSpec(
-                f"nonlinear-root-{solver_mode}",
-                problem,
-                Tolerances(relative=1e-8, absolute=1e-10, max_steps=20),
-                # ty: ignore[invalid-argument-type]
-                solver_mode=solver_mode,
-            ),
-            environment=_environment(),
-            warmup=0,
-            repeats=1,
-        )
-
-        assert row["implementation"]["method"] == method
-        assert row["outcome"]["status"] == "success"
-        assert row["certificate"]["relative_residual"] < 1e-8
-        assert row["timing"]["differentiation_compilation"]["count"] == 1
-        assert row["timing"]["differentiation"]["count"] == 1
-        validate_row(row)
+    assert row["implementation"]["method"] == method
+    assert row["outcome"]["status"] == "success"
+    assert row["certificate"]["relative_residual"] < 1e-8
+    assert row["timing"]["differentiation_compilation"]["count"] == 1
+    assert row["timing"]["differentiation"]["count"] == 1
+    validate_row(row)
 
 
 def test_phydrax_sparse_root_runs_prepared_numeric_refresh_lifecycle() -> None:
@@ -446,6 +463,10 @@ def test_phydrax_program_runs_compiled_prepared_refresh_lifecycle() -> None:
 
 
 def test_optimistix_sparse_reference_uses_dimension_scaled_linear_budget() -> None:
+    optx = pytest.importorskip("optimistix")
+    lx = pytest.importorskip("lineax")
+    from benchmarks.advanced_solvers.adapters.optimistix import _root_solver
+
     problem = semilinear_poisson_root(size=128, seed=24)
     spec = CaseSpec(
         "nonlinear-root-sparse-pde",
@@ -454,18 +475,20 @@ def test_optimistix_sparse_reference_uses_dimension_scaled_linear_budget() -> No
         solver_mode="sparse",
     )
     state = load_adapter("optimistix").setup(spec)
-    solver = _root_solver(
-        state,
-        import_module("optimistix"),
-        import_module("lineax"),
-    )
+    solver = _root_solver(state, optx, lx)
     linear_solver = solver.linear_solver
 
     assert linear_solver.restart == 16
     assert linear_solver.max_steps * linear_solver.restart == problem.initial.size
 
 
-def test_root_differentiation_matches_analytic_implicit_sensitivity() -> None:
+@pytest.mark.parametrize("adapter_name", ["phydrax", "optimistix"])
+def test_root_differentiation_matches_analytic_implicit_sensitivity(
+    adapter_name: str,
+) -> None:
+    if adapter_name == "optimistix":
+        pytest.importorskip("optimistix")
+        pytest.importorskip("lineax")
     problem = nonlinear_root(size=2, seed=31)
     spec = CaseSpec(
         "nonlinear-root",
@@ -474,28 +497,27 @@ def test_root_differentiation_matches_analytic_implicit_sensitivity() -> None:
     )
     expected = np.diag(0.5 / np.sqrt(problem.target))
 
-    for adapter_name in ("phydrax", "optimistix"):
-        adapter = load_adapter(adapter_name)
-        assert adapter.availability(spec.capability).available
-        state = adapter.setup(spec)
-        compilation_applicable = adapter.compilation_applicable(state)
-        compile_after_preparation = (
-            compilation_applicable and adapter.compilation_after_preparation(state)
-        )
-        if compilation_applicable and not compile_after_preparation:
-            state = adapter.compile(state)
-        if adapter.preparation_applicable(state):
-            state = adapter.prepare(state)
-        if compile_after_preparation:
-            state = adapter.compile(state)
-        assert adapter.differentiation_applicable(state)
-        state = adapter.compile_differentiation(state)
-        derivative = np.asarray(adapter.differentiate(state))
+    adapter = load_adapter(adapter_name)
+    assert adapter.availability(spec.capability).available
+    state = adapter.setup(spec)
+    compilation_applicable = adapter.compilation_applicable(state)
+    compile_after_preparation = (
+        compilation_applicable and adapter.compilation_after_preparation(state)
+    )
+    if compilation_applicable and not compile_after_preparation:
+        state = adapter.compile(state)
+    if adapter.preparation_applicable(state):
+        state = adapter.prepare(state)
+    if compile_after_preparation:
+        state = adapter.compile(state)
+    assert adapter.differentiation_applicable(state)
+    state = adapter.compile_differentiation(state)
+    derivative = np.asarray(adapter.differentiate(state))
 
-        assert derivative.shape == expected.shape
-        assert derivative.dtype == expected.dtype
-        assert np.all(np.isfinite(derivative))
-        assert np.allclose(derivative, expected, rtol=1e-8, atol=1e-10)
+    assert derivative.shape == expected.shape
+    assert derivative.dtype == expected.dtype
+    assert np.all(np.isfinite(derivative))
+    assert np.allclose(derivative, expected, rtol=1e-8, atol=1e-10)
 
 
 def test_scipy_vi_memory_counts_initial_target_bounds_and_diagonal() -> None:

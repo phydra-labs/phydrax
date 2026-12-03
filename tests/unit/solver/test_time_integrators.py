@@ -1,6 +1,5 @@
 from typing import Any
 
-import diffrax as dfx
 import jax
 import jax.numpy as jnp
 import pytest
@@ -35,16 +34,18 @@ def _decay_dae(rate: Any = 1.0) -> Any:
     )
 
 
-def test_diffrax_preflight_resolves_fixed_solver_and_records_configuration() -> None:
-    solution = phx.solver.solve_diffrax(
+def test_differential_preflight_resolves_fixed_solver_and_records_configuration() -> None:
+    solution = phx.solver.solve_differential(
         _decay_problem(),
         save_times=jnp.asarray([0.0, 1.0]),
-        solver=dfx.Euler(),
+        solver=phx.solver.Euler(),
         dt0=0.001,
     )
 
     assert solution.successful
+    assert solution.solver_id == "solver:native:Euler"
     assert solution.temporal_evidence is not None
+    assert solution.temporal_evidence.backend_id == "backend:native"
     assert not solution.temporal_evidence.adaptive
     differentiation = solution.temporal_evidence.differentiation
     assert differentiation.form == "discretize-then-optimize"
@@ -57,12 +58,12 @@ def test_diffrax_preflight_resolves_fixed_solver_and_records_configuration() -> 
     assert solution.problem_id == "test-decay-1.0-1.0"
     assert jnp.allclose(solution.states[-1, 0], jnp.exp(-1.0), rtol=8e-4)
 
-    with pytest.raises(ValueError, match="does not provide an error estimate"):
-        phx.solver.solve_diffrax(
+    with pytest.raises(ValueError, match="does not provide an embedded error estimate"):
+        phx.solver.solve_differential(
             _decay_problem(),
             save_times=jnp.asarray([1.0]),
-            solver=dfx.Euler(),
-            stepsize_controller=dfx.PIDController(rtol=1e-4, atol=1e-6),
+            solver=phx.solver.Euler(),
+            stepsize_controller=phx.solver.PIDController(rtol=1e-4, atol=1e-6),
             dt0=0.01,
         )
 
@@ -125,7 +126,7 @@ def test_split_differential_problem_unlocks_kencarp_and_gradients() -> None:
         args=jnp.asarray([1.0, -10.0]),
         problem_id="test-imex-decay",
     )
-    solution = phx.solver.solve_diffrax(
+    solution = phx.solver.solve_differential(
         problem,
         save_times=jnp.asarray([0.0, 1.0]),
         dt0=0.01,
@@ -135,7 +136,7 @@ def test_split_differential_problem_unlocks_kencarp_and_gradients() -> None:
 
     assert solution.successful
     assert solution.solver_name == "KenCarp4"
-    # ty: ignore[missing-union-attribute]
+    assert solution.temporal_evidence is not None
     assert solution.temporal_evidence.equation_form == "additive-ode"
     assert jnp.allclose(solution.states[-1, 0], jnp.exp(-9.0), rtol=2e-4)
 
@@ -149,7 +150,7 @@ def test_split_differential_problem_unlocks_kencarp_and_gradients() -> None:
             args=explicit_rate,
             problem_id="test-imex-gradient",
         )
-        return phx.solver.solve_diffrax(
+        return phx.solver.solve_differential(
             candidate,
             save_times=jnp.asarray([0.2]),
             dt0=0.01,

@@ -2,11 +2,9 @@
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
 
-
 from math import factorial
 from typing import Any
 
-import diffrax as dfx
 import jax
 import jax.numpy as jnp
 import pytest
@@ -42,10 +40,10 @@ def test_rough_delay_euler_reduces_to_fixed_step_dde_on_smooth_driver() -> None:
         t0=0.0,
         t1=1.0,
     )
-    dde = phx.solver.solve_diffrax_delay(
+    dde = phx.solver.solve_delay(
         dde_problem,
         save_times=times,
-        solver=dfx.Euler(),
+        solver=phx.solver.Euler(),
         dt0=0.05,
         max_steps=64,
     )

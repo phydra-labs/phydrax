@@ -175,14 +175,11 @@ def _synthetic_source_root(directory: Path) -> Path:
 
 def _synthetic_runtime_lock(directory: Path) -> tuple[Path, dict[str, str]]:
     versions = {
-        "diffrax": "1.0.1",
         "equinox": "1.0.2",
         "jax": "1.0.3",
         "jaxlib": "1.0.4",
         "jaxtyping": "1.0.5",
-        "lineax": "1.0.6",
         "numpy": "1.0.7",
-        "optimistix": "1.0.8",
     }
     root = directory / "runtime-lock-root"
     root.mkdir()
@@ -796,8 +793,8 @@ def test_runtime_identity_requires_installed_versions_to_match_lock(
         )
 
     missing = dict(versions)
-    del missing["diffrax"]
-    with pytest.raises(ValueError, match="diffrax.*not installed"):
+    del missing["equinox"]
+    with pytest.raises(ValueError, match="equinox.*not installed"):
         battery_qualification.capture_runtime_identity(
             source_root=source_root,
             installed_versions=missing,

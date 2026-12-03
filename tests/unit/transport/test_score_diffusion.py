@@ -114,7 +114,7 @@ def test_probability_flow_reuses_continuous_density_contract() -> None:
     )
     transport = phx.transport.ContinuousTransport(
         terminal.law,
-        phx.solver.DiffraxEvolution(system, rtol=1e-9, atol=1e-11),
+        phx.solver.ContinuousEvolution(system, rtol=1e-9, atol=1e-11),
         source_coordinate=0.0,
         target_coordinate=process.terminal_time,
     )
@@ -137,3 +137,26 @@ def test_asymptotic_terminal_reference_remains_explicit() -> None:
     assert reference.relationship == "asymptotic"
     assert reference.residual_signal_scale > 0.0
     assert reference.law.event_shape == (2,)
+
+
+def test_reverse_diffusion_supports_native_higher_order_additive_sde_solver() -> None:
+    process, mean, variance, score, terminal, _ = _problem()
+    reverse = phx.transport.ReverseDiffusion(
+        process,
+        score,
+        terminal,
+        score_id="analytic-vp-score-sra1",
+        dt0=0.05,
+        wiener_tolerance=1e-4,
+        solver=phx.solver.SRA1(),
+        stepsize_controller=phx.solver.ConstantStepSize(),
+    )
+    realization = reverse.realize(jr.key(7), (256,))
+    result = reverse.solve(realization)
+    samples = result.final_states[:, 0]
+
+    assert realization.wiener.levy_area == "space_time"
+    assert result.successful
+    assert result.solution.solver_name == "SRA1"
+    assert jnp.abs(jnp.mean(samples) - mean[0]) < 0.15
+    assert jnp.abs(jnp.var(samples) - variance[0]) < 0.2

@@ -5,15 +5,14 @@
 
 from typing import Any
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 from phydrax.applications.battery._experiment import (
-    BatteryDiffraxSolvePlan,
     BatteryExperimentPlan,
+    BatteryODESolvePlan,
     BatteryOutputPlan,
     BatteryRuntimeInputs,
 )
@@ -46,6 +45,7 @@ from phydrax.applications.battery._tspme_brosa_planella import (
     BrosaPlanellaTspmePlan,
     BrosaPlanellaTspmeState,
 )
+from phydrax.solver import StepTo
 
 
 def _constant(
@@ -585,8 +585,8 @@ def test_protocol_orchestration_returns_separate_thermal_and_electrochemical_led
                 "current_a",
             )
         ),
-        BatteryDiffraxSolvePlan(
-            stepsize_controller=dfx.StepTo(ts=save_times),
+        BatteryODESolvePlan(
+            stepsize_controller=StepTo(ts=save_times),
             relative_tolerance=1.0e-8,
             absolute_tolerance=1.0e-10,
         ),

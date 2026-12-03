@@ -1,7 +1,8 @@
 # Delay and functional differential equations
 
 Phydrax represents causal delay equations with a declared memory contract and solves
-them through Diffrax. A problem has the form
+them through its native JAX temporal delay engine (`backend:native`). A problem has
+the form
 
 \[
 \mathrm dY_t = f(t, Y_t, M_t, a)\,\mathrm dt
@@ -44,46 +45,46 @@ array leaves.
 
 ## Causal method of steps
 
-`solve_diffrax_delay` wraps a compatible Diffrax solver. Every accepted step contributes
-its native local interpolation to delay history. Rejected candidate steps never become
-queryable. For a method whose largest stage abscissa is `c_max`, Phydrax enforces
+`solve_delay` executes a compatible native `AbstractTemporalSolver`. Every accepted
+step contributes its native `AbstractLocalInterpolation` to delay history. Rejected
+candidate steps never become queryable. For a method whose largest stage abscissa is
+`c_max`, Phydrax enforces
 
 \[
 \Delta t \leq \tau_{\min} / c_{\max},
 \]
 
-where `tau_min` is the certified smallest queried lag. Adaptive controllers are capped;
-fixed solves require `diffrax.ConstantStepSize()` and an explicit `dt0`. Known
-constant-delay discontinuities are propagated additively and steps are shortened at
-their locations.
+where `tau_min` is the certified smallest queried lag. Adaptive controllers
+(`PIDController`) are capped; fixed solves require `phx.solver.ConstantStepSize()` and
+an explicit `dt0`. Known constant-delay discontinuities are propagated additively and
+steps are shortened at their locations.
 
 ```python
-import diffrax as dfx
-
 save_times = jnp.linspace(0.0, 2.0, 101)
 
-adaptive = phx.solver.solve_diffrax_delay(
+adaptive = phx.solver.solve_delay(
     problem,
     save_times=save_times,
-    solver=dfx.Tsit5(),
+    solver=phx.solver.Tsit5(),
     rtol=1e-6,
     atol=1e-8,
     dense=True,
 )
 
-fixed = phx.solver.solve_diffrax_delay(
+fixed = phx.solver.solve_delay(
     problem,
     save_times=save_times,
-    solver=dfx.Heun(),
-    stepsize_controller=dfx.ConstantStepSize(),
+    solver=phx.solver.Heun(),
+    stepsize_controller=phx.solver.ConstantStepSize(),
     dt0=0.01,
 )
 ```
 
-Implicit fixed-step methods require an explicitly tolerance-configured Optimistix root
-finder, as in ordinary Diffrax. `BacksolveAdjoint` is not a retarded adjoint and is
-rejected. Use `CheckpointedDelayAdjoint`, `RecursiveCheckpointAdjoint`, or
-`DirectAdjoint`.
+Implicit solvers (`ImplicitEuler`, `Kvaerno3`--`Kvaerno5`) configure their stage root
+solves through `ImplicitStagePolicy` and `StageJacobianReusePolicy`.
+`BacksolveAdjoint` (the ordinary ODE reverse-time adjoint) is not a retarded adjoint
+and is rejected. Use `CheckpointedDelayAdjoint`, `OnlineBinomialAdjoint`,
+`FrozenScheduleReplayAdjoint`, `ForwardModeAdjoint`, or `BacksolveDelayAdjoint`.
 
 ## Delay terms
 
@@ -153,11 +154,13 @@ Non-Euclidean derivative terms require explicit tangent transport.
 
 `NeutralDelayProblem` handles the more general transformed equation
 `d(y - N_retarded - N_endpoint)/dt = F`. The retarded neutral functional receives
-named constant-delay values. An optional endpoint-dependent neutral functional is
-inverted by an Optimistix root solve at every stage and accepted endpoint. The
-transformed state, physical state, recovery tolerances, and recovery solver are
-reported explicitly. This family currently uses Euclidean states, constant point
-delays, deterministic `diffrax.Euler`, and an explicit `dt0`.
+named delay values (constant, state-dependent, distributed, or functional). An
+optional endpoint-dependent neutral functional is inverted by a native
+`phydrax.nonlinear` root solve (`AbstractNonlinearMethod` and `NonlinearTermination`)
+at every stage and accepted endpoint. The transformed state, physical state, recovery
+tolerances, and recovery solver are reported explicitly. This family requires
+Euclidean states and deterministic native temporal solvers (fixed-step `Euler` or
+higher-order explicit/implicit solvers).
 
 Brownian neutral equations are rejected: a pathwise delayed state derivative is not
 defined for Brownian trajectories.
@@ -197,19 +200,19 @@ realization = phx.stochastic.WienerRealization(
     noise_id="forcing-basis",
 )
 
-stochastic_solution = phx.solver.solve_diffrax_delay(
+stochastic_solution = phx.solver.solve_delay(
     stochastic_problem,
     save_times=jnp.linspace(0.0, 1.0, 101),
-    solver=dfx.Euler(),
-    stepsize_controller=dfx.ConstantStepSize(),
+    solver=phx.solver.Euler(),
+    stepsize_controller=phx.solver.ConstantStepSize(),
     dt0=0.01,
     realization=realization,
 )
 ```
 
-Certified Euclidean methods are fixed-step `diffrax.Euler` for Itô equations and
-`diffrax.EulerHeun` for Stratonovich equations. Both require
-`diffrax.ConstantStepSize`, an explicit `dt0`, and a compatible global realization.
+Certified Euclidean methods are fixed-step `phx.solver.Euler` for Itô equations and
+`phx.solver.EulerHeun` for Stratonovich equations. Both require
+`phx.solver.ConstantStepSize`, an explicit `dt0`, and a compatible global realization.
 Constant, distributed, functional, and state-dependent retarded terms share the same
 path-consistent accepted history. State-dependent stochastic lags use the declared
 positive bound but do not propagate random discontinuity roots path by path.
@@ -238,28 +241,28 @@ adaptive or traced execution. Fixed-step eager execution can derive the exact ri
 capacity from the maximum lag, `dt0`, and scheduled breakpoints.
 
 ```python
-rolling = phx.solver.solve_diffrax_delay(
+rolling = phx.solver.solve_delay(
     problem,
     save_times=jnp.asarray([2.0]),
-    solver=dfx.Heun(),
-    stepsize_controller=dfx.ConstantStepSize(),
+    solver=phx.solver.Heun(),
+    stepsize_controller=phx.solver.ConstantStepSize(),
     dt0=0.01,
     history_mode="rolling",
 )
 ```
 
-`solve_diffrax_delay_segmented` additionally bounds each compiled Diffrax loop. The host
-driver resumes exact solver, controller, discontinuity-tracker, neutral-recovery, and
-Wiener-path state across windows. Rejected candidates never enter the rolling ring.
-Setting `dense=True` archives completed interpolations on the host; without it, only
-requested values and the live continuation state remain.
+`solve_delay_segmented` additionally bounds each compiled native temporal loop. The
+host driver resumes exact solver, controller, discontinuity-tracker, neutral-recovery,
+and Wiener-path state across windows. Rejected candidates never enter the rolling
+ring. Setting `dense=True` archives completed interpolations on the host; without it,
+only requested values and the live continuation state remain.
 
 ```python
-segmented = phx.solver.solve_diffrax_delay_segmented(
+segmented = phx.solver.solve_delay_segmented(
     problem,
     save_times=jnp.asarray([2.0]),
-    solver=dfx.Heun(),
-    stepsize_controller=dfx.ConstantStepSize(),
+    solver=phx.solver.Heun(),
+    stepsize_controller=phx.solver.ConstantStepSize(),
     dt0=0.01,
     max_steps_per_segment=64,
 )
@@ -383,16 +386,16 @@ can configure the tangent and transpose solves for either method.
 
 | Equation class | Execution | Required numerical contract |
 | --- | --- | --- |
-| Constant, distributed, or functional retarded; deterministic | Fixed or adaptive Diffrax | Transformable local interpolation; positive causal lag bound |
+| Constant, distributed, or functional retarded; deterministic | Fixed or adaptive native temporal (`solve_delay`) | Transformable `AbstractLocalInterpolation`; positive causal lag bound |
 | Infinite-memory functional; deterministic or Wiener | Full accepted history | User prehistory on the full negative-time domain; finite queried lags |
 | State-dependent retarded; deterministic | Tracked method of steps | Positive certified lag bound; dynamic-root and discontinuity capacities |
-| Retarded Wiener equation | Fixed Euler/Euler--Heun | Global Wiener realization; path-consistent accepted interpolation |
+| Retarded Wiener equation | Fixed `Euler` / `EulerHeun` | Global Wiener realization; path-consistent accepted interpolation |
 | Intrinsic Stratonovich retarded equation | Fixed `SRKMK` | Matching geometry; tangent diffusion; geometric Wiener interpolation |
 | Geometric retarded; deterministic | Fixed geometric methods | Matching geometry; manifold-valued interpolation; reducer/transport where required |
-| Transformed neutral; deterministic | Fixed Euler | Constant point delays; Euclidean state; recovery root contract |
-| Long-horizon finite-memory equation | Rolling or segmented | Finite maximum lag; adequate active-history capacity |
+| Transformed neutral; deterministic | Fixed or adaptive native temporal | Euclidean state; native `phydrax.nonlinear` recovery root contract |
+| Long-horizon finite-memory equation | Rolling or segmented (`solve_delay_segmented`) | Finite maximum lag; adequate active-history capacity |
 | Rough retarded equation | RoughEuler or Davie | Geometric rough control; Davie delay/partition alignment |
-| Prescribed jump-delay equation | Host hybrid Diffrax intervals | Successful unbatched event stream; interior, strictly ordered times |
+| Prescribed jump-delay equation | Host hybrid native temporal intervals | Successful unbatched event stream; interior, strictly ordered times |
 | Translation-invariant Volterra equation | Direct causal convolution | Explicit left accumulation; optional global Wiener realization |
 | Caputo fractional equation | Product integration | Order in `(0, 2]`; initial derivative above one |
 | Advanced or mixed future/past equation | Global functional collocation | Finite represented interval; boundary/periodic/phase constraints |
@@ -418,8 +421,8 @@ uv run python tools/delay_benchmarks.py --repeats 10
 ```
 
 The JSON report separates lowering/compilation (`compile_ms`), first execution, and
-steady execution. Its baseline compares ordinary and retarded smooth/stiff Diffrax
-solves. Family records exercise functional and transformed-neutral method-of-steps,
+steady execution. Its baseline compares ordinary and retarded smooth/stiff native
+temporal solves. Family records exercise functional and transformed-neutral method-of-steps,
 Davie rough delay, prescribed jumps, translation-invariant Volterra convolution, and
 Caputo product integration. Both whole-solve rolling and host-segmented short/long
 horizon records expose history capacity and allocated bytes, testing bounded active
@@ -432,11 +435,11 @@ inside a solve loop creates distinct static JAX programs and recompiles them.
 
 ## Result and provenance
 
-Causal Diffrax, convolution, fractional, and jump-delay solves return
+Causal native delay, convolution, fractional, and jump-delay solves return
 `MemoryEquationSolution`. It records saved values and validity, accepted/rejected work,
 controller and causal-step policy, history occupancy, discontinuity tracking,
 delay-term and functional contracts, geometry, quadrature or memory-kernel metadata,
-driver/realization identity, solver ID, and resolved method. `solve_rough_delay` returns
+driver/realization identity, solver ID (`solver:native:{Name}`), and resolved method. `solve_rough_delay` returns
 `RoughDifferentialSolution`, with interval statuses, rough-control statistics, and the
 same solver/geometry provenance. Dense evaluation is available only when explicitly
 requested and only over the archived solved interval.
@@ -495,7 +498,7 @@ requested and only over the archived solved interval.
 
 ---
 
-::: phydrax.solver.solve_diffrax_delay
+::: phydrax.solver.solve_delay
 
 ---
 
@@ -515,7 +518,7 @@ requested and only over the archived solved interval.
 
 ---
 
-::: phydrax.solver.solve_diffrax_delay_segmented
+::: phydrax.solver.solve_delay_segmented
 
 ---
 
@@ -578,14 +581,14 @@ requested and only over the archived solved interval.
 Stochastic-delay interpolation is capability typed.
 `ItoEulerDelayInterpolation`, `StratonovichEulerHeunDelayInterpolation`, and
 `SRKMKDelayInterpolation` declare interpretation, strong order, causal replay,
-Levy-area, geometry, and noise-structure requirements. Untyped arbitrary Diffrax
-interpolation remains unsupported. `adaptive_stochastic_delay_step_doubling`
+Lévy-area, geometry, and noise-structure requirements. Untyped arbitrary stochastic
+interpolations remain unsupported. `adaptive_stochastic_delay_step_doubling`
 compares one full step with two half steps on the identical Brownian increments,
 accepts only the two-half history, and records fixed-capacity attempt/accept
 evidence. Rejection never resamples or enters causal history.
 
-`BacksolveDelayAdjoint` is not `diffrax.BacksolveAdjoint`. It integrates the
-continuous advanced adjoint only for smooth deterministic retarded constant point
+`BacksolveDelayAdjoint` is distinct from `phx.solver.BacksolveAdjoint`. It integrates
+the continuous advanced adjoint only for smooth deterministic retarded constant point
 delays (and statically represented quadrature terms) from a matching
 `DelayPrimalTape`. Tape construction requires the exact `solve_start_time`; every
 active tape node must cover all delayed primal queries before that solve boundary.
@@ -602,7 +605,7 @@ nonnegative, and below tolerance. Arbitrary `FunctionalDelay(..., upper=inf)`
 without either representation still requires full history.
 
 An explicit `FixedCapacitySegmentPolicy` on
-`solve_diffrax_delay_segmented` selects the whole-solve fixed-shape route and
+`solve_delay_segmented` selects the whole-solve fixed-shape route and
 emits `FixedCapacitySegmentEvidence`. Unknown unbounded segment counts retain the
 host-streaming route. Reaching a segment/step/event cap is failure, never partial
 success.

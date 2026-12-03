@@ -1,6 +1,5 @@
 from typing import Any
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -150,7 +149,7 @@ def test_irregular_typed_inputs_preserve_case_axes_and_physical_times() -> None:
         case_axes=("experiment",),
         case_shape=(2,),
         case_ids=("first", "second"),
-        observation_mask=jnp.zeros((2, 2, 1), dtype="bool"),
+        observation_mask=jnp.zeros((2, 2, 1), dtype=jnp.bool_),
         sequence_id="typed-input-data",
     )
     prior = phx.stochastic.GaussianStatePrior(
@@ -275,7 +274,7 @@ def test_nonfinite_solver_output_has_precedence_without_fallback() -> None:
     result = phx.uq.continuous_discrete_gaussian_filter(problem, method="extended")
 
     assert result.status[0] == phx.uq.CONTINUOUS_DISCRETE_GAUSSIAN_NONFINITE
-    assert result.solver_status[0] == 1
+    assert result.solver_status[0] == int(phx.solver.TemporalStatus.MAX_STEPS_REACHED)
     assert not result.valid[0]
     assert result.incremental_log_likelihood[0] == -jnp.inf
     assert not result.successful
@@ -294,7 +293,7 @@ def test_nonfinite_analytic_covariance_has_precedence_and_no_solver_code() -> No
 
 
 def test_incompatible_pathwise_sde_solver_is_rejected_before_dispatch() -> None:
-    problem = _differential_problem(solver=dfx.ItoMilstein())
+    problem = _differential_problem(solver=phx.solver.ItoMilstein())
 
     with pytest.raises(ValueError, match="deterministic ODE-compatible"):
         phx.uq.continuous_discrete_gaussian_filter(problem)
@@ -428,7 +427,7 @@ def _provided_transition_problem(covariance: Any) -> Any:
     )
 
 
-def test_diffrax_backend_result_code_is_retained() -> None:
+def test_temporal_status_code_is_retained() -> None:
     signal = phx.stochastic.SampledStateSpaceInput(
         jnp.asarray([0.0, 5.0, 10.0]),
         jnp.zeros((3, 1)),
@@ -451,7 +450,7 @@ def test_diffrax_backend_result_code_is_retained() -> None:
         method="cubature",
     )
 
-    assert result.solver_status[0] == dfx.RESULTS.max_steps_reached._value
+    assert result.solver_status[0] == int(phx.solver.TemporalStatus.MAX_STEPS_REACHED)
     assert result.status[0] == phx.uq.CONTINUOUS_DISCRETE_GAUSSIAN_NONFINITE
 
 
@@ -530,7 +529,7 @@ def test_skipped_active_step_preserves_original_backend_provenance() -> None:
 
     result = phx.uq.continuous_discrete_gaussian_filter(problem)
 
-    expected = dfx.RESULTS.max_steps_reached._value
+    expected = int(phx.solver.TemporalStatus.MAX_STEPS_REACHED)
     assert jnp.array_equal(result.solver_status, jnp.asarray([expected, expected]))
     assert jnp.array_equal(
         result.status,

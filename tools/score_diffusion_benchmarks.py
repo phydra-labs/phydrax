@@ -34,15 +34,16 @@ class _GaussianMarginalScore(eqx.Module):
             integrated = self.process.beta_minimum * time + 0.5 * slope * time**2
             mean_scale = jnp.exp(-0.5 * integrated)
             noise_variance = -jnp.expm1(-integrated)
-        else:
+        elif isinstance(self.process, phx.stochastic.VarianceExplodingDiffusion):
             mean_scale = jnp.asarray(1.0, dtype=state.dtype)
-            # ty: ignore[missing-attribute]
             reference = self.process.initial_scale * jnp.exp(
-                # ty: ignore[missing-attribute]
                 self.process.log_scale_ratio * time / self.process.terminal_time
             )
-            # ty: ignore[missing-attribute]
             noise_variance = reference**2 - self.process.initial_scale**2
+        else:
+            raise TypeError(
+                f"Unsupported Gaussian diffusion process {type(self.process).__name__}."
+            )
         marginal_mean = mean_scale * self.mean
         marginal_variance = mean_scale**2 * self.variance + noise_variance
         return -(state - marginal_mean) / marginal_variance
@@ -151,7 +152,7 @@ def benchmark_process(process: Any, *, sample_count: int, seed: int, quick: bool
         state_layout=phx.dynamics.StateLayout(process.state_shape),
         score_id=f"analytic-score:{process.process_id}",
     )
-    evolution = phx.solver.DiffraxEvolution(
+    evolution = phx.solver.ContinuousEvolution(
         system,
         rtol=1e-8,
         atol=1e-10,
@@ -192,7 +193,9 @@ def benchmark_process(process: Any, *, sample_count: int, seed: int, quick: bool
         "dimension": dimension,
         "sample_count": sample_count,
         "denoising_objective": float(score_diagnostics.objective),
-        "reverse_valid_fraction": float(jnp.mean(reverse_result.valid.astype("float64"))),
+        "reverse_valid_fraction": float(
+            jnp.mean(reverse_result.valid.astype(jnp.float64))
+        ),
         "reverse_mean_error": float(mean_error),
         "reverse_variance_relative_error": float(variance_error),
         "reverse_seconds": reverse_seconds,

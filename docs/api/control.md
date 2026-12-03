@@ -74,9 +74,10 @@ The stable foundation status codes are:
 
 `DiscreteControlDynamics` scans the declared intervals and calls the transition once per
 case. `DifferentialControlDynamics` lowers a controlled vector field to the canonical
-Diffrax-backed differential problem, saves only on the shared control grid, and exposes
-the backend result. Differential solver choices and tolerances are forwarded explicitly;
-a failed integration is reported rather than retried with another solver.
+native `DifferentialProblem` (`solve_differential`), saves only on the shared control
+grid, and exposes the backend result. Differential solver choices and tolerances are
+forwarded explicitly; a failed integration is reported rather than retried with another
+solver.
 
 `DiscreteTransition` and `DifferentialControlVectorField` are the public callback type
 aliases for the context-last signatures described above.

@@ -44,7 +44,7 @@ Incident-energy closure is checked separately when leakage is known. Unreported 
 
 `prepare_calorimeter_corpus` requires immutable rights manifests, exact source lineage, fixed geometry, visible/leakage/dead/outside/unmapped ledgers, and group-disjoint train/validation/test partitions. Identical showers cannot cross partitions.
 
-`ConditionalCalorimeterVelocity` uses one shared cell network plus sparse neighbor aggregation over the declared geometry. `fit_calorimeter_flow` reuses Phydrax `FlowMatchingTerm` and `FunctionalSolver`; `prepare_calorimeter_sampler` reuses the continuous-system and Diffrax evolution substrate. Sampling refuses conditions outside the training envelope and nonfinite or negative decoded cell energies.
+`ConditionalCalorimeterVelocity` uses one shared cell network plus sparse neighbor aggregation over the declared geometry. `fit_calorimeter_flow` reuses Phydrax `FlowMatchingTerm` and `FunctionalSolver`; `prepare_calorimeter_sampler` reuses the continuous-system and native `ContinuousEvolution` substrate. Sampling refuses conditions outside the training envelope and nonfinite or negative decoded cell energies.
 
 CaloChallenge profiles are the primary broad benchmark; CaloGAN is a historical profile. Neither alone qualifies a named detector deployment.
 

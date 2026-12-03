@@ -5,8 +5,8 @@
 
 from typing import Any
 
-import diffrax as dfx
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import jax.random as jr
 import pytest
@@ -39,7 +39,7 @@ def _constant_growth_problem(*, initial: Any = 1.0) -> Any:
     return domain, batch, problem
 
 
-def test_diffrax_neural_galerkin_evolves_and_reconstructs_constant_field() -> None:
+def test_native_neural_galerkin_evolves_and_reconstructs_constant_field() -> None:
     _domain, batch, problem = _constant_growth_problem()
     grid = phx.dynamics.TimeGrid(
         jnp.asarray([0.0, 0.1, 0.2]),
@@ -48,7 +48,7 @@ def test_diffrax_neural_galerkin_evolves_and_reconstructs_constant_field() -> No
     result = phx.solver.solve_neural_galerkin(
         problem,
         grid,
-        solver=dfx.Euler(),
+        solver=phx.solver.Euler(),
         dt0=0.01,
         tangent=phx.solver.NeuralTangentSolvePolicy(damping=0.0),
         dense=True,
@@ -63,6 +63,103 @@ def test_diffrax_neural_galerkin_evolves_and_reconstructs_constant_field() -> No
     assert jnp.all(jnp.isfinite(dense.data))
     assert jnp.all(result.audit.accepted)
     assert jnp.max(result.audit.relative_projection_defect) < 1e-10
+
+
+def test_neural_galerkin_zero_sync_jit_and_invalid_node_masking() -> None:
+    _domain, _batch, problem = _constant_growth_problem()
+    grid = phx.dynamics.TimeGrid(
+        jnp.asarray([0.0, 0.1, 0.2]),
+        time_id="jit-zero-sync-grid",
+    )
+
+    @eqx.filter_jit
+    def run_valid(p: Any) -> Any:
+        return phx.solver.solve_neural_galerkin(
+            p,
+            grid,
+            solver=phx.solver.Euler(),
+            dt0=0.02,
+            tangent=phx.solver.NeuralTangentSolvePolicy(damping=0.0),
+        )
+
+    compiled = run_valid(problem)
+    assert bool(compiled.successful)
+    assert jnp.all(compiled.audit.accepted)
+
+    @eqx.filter_jit
+    def run_step_limited(p: Any) -> Any:
+        return phx.solver.solve_neural_galerkin(
+            p,
+            grid,
+            solver=phx.solver.Euler(),
+            dt0=0.01,
+            max_steps=1,
+            tangent=phx.solver.NeuralTangentSolvePolicy(damping=0.0),
+        )
+
+    failed = run_step_limited(problem)
+    assert not bool(failed.successful)
+    assert bool(failed.audit.accepted[0])
+    assert not bool(failed.audit.accepted[-1])
+    assert int(failed.audit.status[-1]) == -1
+
+
+def test_neural_galerkin_vmap_audit_sanitizes_invalid_trailing_nodes() -> None:
+    domain = phx.domain.Interval1d(0.0, 1.0)
+    component = domain.component()
+    batch = component.sample(
+        phx.domain.PointSampling(
+            8,
+            layout=phx.domain.SampleLayout((("x",),)),
+            design="uniform",
+        ),
+        key=jr.key(2),
+    )
+    realization = phx.integration.from_samples(
+        phx.integration.mean_over(component),
+        batch,
+    )
+    grid = phx.dynamics.TimeGrid(
+        jnp.asarray([0.0, 0.1, 0.2]),
+        time_id="vmap-nan-guard-grid",
+    )
+
+    def checked_rate(time: jax.Array, functions: Any, args: Any) -> dict[str, Any]:
+        field = functions["u"]
+        val = field.func.value
+        checked_value = eqx.error_if(
+            val,
+            ~jnp.isfinite(time) | jnp.any(~jnp.isfinite(val)),
+            "rate received non-finite parameters from an invalid audit node",
+        )
+        return {"u": domain.Parameter(args * checked_value)}
+
+    metric = phx.solver.FieldProjectionMetric("u", realization)
+    tangent = phx.solver.NeuralTangentSolvePolicy(damping=0.0)
+    base_problem = phx.solver.NeuralGalerkinProblem(
+        {"u": domain.Parameter(jnp.asarray(1.0))},
+        checked_rate,
+        (metric,),
+        args=jnp.asarray(1.0),
+        problem_id="vmap-nan-guard",
+    )
+
+    def run_one(scale: jax.Array) -> tuple[jax.Array, jax.Array]:
+        problem = eqx.tree_at(lambda p: p.args, base_problem, scale)
+        result = phx.solver.solve_neural_galerkin(
+            problem,
+            grid,
+            solver=phx.solver.Euler(),
+            dt0=0.01,
+            max_steps=1,
+            tangent=tangent,
+        )
+        return result.audit.accepted, result.audit.status
+
+    accepted, status = jax.jit(jax.vmap(run_one))(jnp.asarray([1.0, 2.0, 3.0]))
+    assert bool(jnp.all(accepted[:, 0]))
+    assert bool(jnp.all(~accepted[:, -1]))
+    assert bool(jnp.all(status[:, -1] == -1))
 
 
 def test_default_tsit5_neural_galerkin_matches_exponential_growth() -> None:
@@ -109,7 +206,7 @@ def test_gram_neural_galerkin_accepts_randomized_nystrom_preconditioning() -> No
         problem,
         grid,
         tangent=tangent,
-        solver=dfx.Euler(),
+        solver=phx.solver.Euler(),
         dt0=0.01,
     )
 
@@ -155,21 +252,21 @@ def test_neural_contracts() -> None:
         phx.solver.solve_neural_galerkin(
             bad,
             grid,
-            solver=dfx.Euler(),
+            solver=phx.solver.Euler(),
             dt0=0.1,
         )
     with pytest.raises(ValueError, match="certified_backsolve"):
         phx.solver.solve_neural_galerkin(
             problem,
             grid,
-            adjoint=dfx.BacksolveAdjoint(),
+            adjoint=phx.solver.BacksolveAdjoint(),
         )
     result = phx.solver.solve_neural_galerkin(
         problem,
         grid,
-        solver=dfx.Euler(),
+        solver=phx.solver.Euler(),
         dt0=0.1,
-        adjoint=dfx.BacksolveAdjoint(),
+        adjoint=phx.solver.BacksolveAdjoint(),
         adjoint_policy=phx.solver.NeuralGalerkinAdjointPolicy("certified_backsolve"),
     )
     assert bool(result.successful)
@@ -189,13 +286,13 @@ def test_neural_contracts() -> None:
     )
     solved = phx.solver.solve_neural_galerkin_epochs(
         plan,
-        solver=dfx.Euler(),
+        solver=phx.solver.Euler(),
         dt0=0.01,
     )
     replayed = phx.solver.replay_neural_galerkin_epochs(
         plan,
         solved.replay_journal,
-        solver=dfx.Euler(),
+        solver=phx.solver.Euler(),
         dt0=0.01,
     )
     assert jnp.array_equal(
@@ -211,7 +308,7 @@ def test_neural_contracts() -> None:
         phx.solver.replay_neural_galerkin_epochs(
             plan,
             changed,
-            solver=dfx.Euler(),
+            solver=phx.solver.Euler(),
             dt0=0.01,
         )
     _domain, _batch, problem = _constant_growth_problem()
@@ -222,7 +319,7 @@ def test_neural_contracts() -> None:
     result = phx.solver.solve_neural_galerkin(
         problem,
         grid,
-        solver=dfx.Euler(),
+        solver=phx.solver.Euler(),
         dt0=0.05,
     )
 

@@ -9,7 +9,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optimistix as optx
 import pytest
 
 import phydrax as phx
@@ -185,6 +184,8 @@ def test_implicit_derivative_matches_centered_finite_difference() -> None:
 
 
 def test_native_implicit_derivative_agrees_with_optimistix() -> None:
+    optx = pytest.importorskip("optimistix")
+
     def objective(state: Any, target: Any) -> Any:
         return jnp.sum((state - target) ** 2)
 

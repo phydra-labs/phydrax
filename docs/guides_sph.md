@@ -81,7 +81,7 @@ ivp = compiled.as_differential_problem(
     t0=0.0,
     t1=0.01,
 )
-solution = phx.solver.solve_diffrax(
+solution = phx.solver.solve_differential(
     ivp,
     save_times=jnp.asarray([0.0, 0.01]),
     solver=phx.solver.StormerVerlet(1),
@@ -128,8 +128,8 @@ Kernel support, periodic images, cell IDs, sorting, and packed edge choices are
 almost-everywhere branches; geometry and kernel weights remain differentiable
 on the selected routes. Use a fixed step schedule for inverse problems and avoid
 configurations exactly on a cell boundary, kernel cutoff, or half-box tie.
-`RecursiveCheckpointAdjoint` remains available through the standard temporal
-solver interface.
+`OnlineBinomialAdjoint` and `FrozenScheduleReplayAdjoint` remain available
+through the standard temporal solver interface (`solve_differential`).
 
 ## Runtime population and inflow emission
 

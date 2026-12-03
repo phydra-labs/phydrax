@@ -30,7 +30,7 @@ states implicitly interpolable.
 |---|---|---|
 | Declare a flow or map | `ContinuousSystem`, `DiscreteSystem` | Local law with a `StateLayout`, optional `InputLayout`, and stable system ID. |
 | Evolve a map | `DiscreteEvolution`, `evolve` | One transition per `IterationGrid` segment with node and backend status. |
-| Evolve a flow | `solver.DiffraxEvolution`, `evolve` | Diffrax-backed path on a `TimeGrid`; solver and tolerance provenance remain explicit. |
+| Evolve a flow | `solver.ContinuousEvolution`, `evolve` | Native temporal path (`backend:native`) on a `TimeGrid`; solver and tolerance provenance remain explicit. |
 | Normalize trajectory sources | `trajectory_data_from_*` | Preserves solver, control, stochastic-realization, and reset masks rather than treating padding as observations. |
 | Linear reduced dynamics | `fit_dmd`, `fit_edmd` | Diagnosed rank, conditioning, residual, decoder, and optional controlled map. |
 | Sparse governing equations | `fit_sindy` | Strong, discrete, integral, or weak formulation with a declared feature library and sparse regressor. |
@@ -115,12 +115,14 @@ name or from matching shapes.
 `AbstractDifferentiableEvolution` exposes prepared state and argument
 linearizations. `EvolutionJacobianAction` and
 `EvolutionArgumentJacobianAction` reuse their matrix-free pushforwards and
-pullbacks instead of materializing Jacobians. `DiffraxEvolution` keeps three
-derivative routes explicit: a bidirectional composite route for ordinary nested
-JAX transformations, `ForwardMode` for prepared pushforwards, and checkpointed
-reverse mode for prepared pullbacks. Their `TemporalDifferentiationEvidence`
-records orientation, checkpointing, adaptive-decision, event, and stochastic
-semantics separately.
+pullbacks instead of materializing Jacobians. `ContinuousEvolution` uses the
+native temporal adjoint policies explicitly: `FrozenScheduleReplayAdjoint` by
+default for bounded `max_steps` (supporting bidirectional JVP/VJP and prepared
+linearizations), `OnlineBinomialAdjoint` for checkpointed reverse mode (including
+unbounded `max_steps=None` with `checkpoints >= 1`), `ForwardModeAdjoint` for
+forward-mode actions, and `BacksolveAdjoint` or `ImplicitAdjoint` when selected.
+Its `TemporalDifferentiationEvidence` records orientation, checkpointing,
+adaptive-decision, event, and stochastic semantics separately.
 
 `certify_evolution_sensitivity` audits one local derivative against centered
 finite differences, Taylor remainders, transpose duality, and an optional
@@ -158,7 +160,7 @@ proof for a parameter domain.
 
 ::: phydrax.dynamics.DiscreteEvolution
 
-::: phydrax.solver.DiffraxEvolution
+::: phydrax.solver.ContinuousEvolution
 
 ::: phydrax.dynamics.EvolutionStep
 
@@ -808,7 +810,7 @@ environment, and one aggregate `passed` flag. It never constructs a dense
 Jacobian in the high-dimensional case. The checked reference run is stored at
 `benchmarks/dynamics_substrate.json`.
 
-`--scenarios sensitivity` adds a local Diffrax derivative certificate and a
+`--scenarios sensitivity` adds a local `ContinuousEvolution` derivative certificate and a
 high-dimensional affine shadowing case. It reports NILSS/NILSAS timing,
 tangent-adjoint duality and analytic errors, retained/workspace bytes, and
 action counts demonstrating that the adjoint parameter-action count does not

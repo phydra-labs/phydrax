@@ -73,7 +73,7 @@ def _experiment(times: Any, *, native: Any, terminal: Any = False) -> Any:
         adapter = battery.ThermalEquivalentCircuitAdapter(
             battery.ThermalEquivalentCircuitPlan(1)
         )
-        numerical = battery.BatteryDiffraxSolvePlan(
+        numerical = battery.BatteryODESolvePlan(
             relative_tolerance=1e-10, absolute_tolerance=1e-12
         )
         profile, support = battery.THERMAL_ECM_CANDIDATE, battery.THERMAL_ECM_SUPPORT

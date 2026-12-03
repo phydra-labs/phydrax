@@ -152,9 +152,9 @@ result = bd.solve_single_bubble(plan.prepare(2.0e-6))
 `SingleBubblePlan.prepare` fixes the gas content from the Laplace balance at the
 equilibrium radius (a negative gas pressure is `INVALID_EQUILIBRIUM`) and
 nondimensionalizes the state with inertial scales. `solve_single_bubble`
-integrates with `solver.solve_diffrax`. Terminal events (minimum radius,
+integrates with `solver.solve_differential`. Terminal events (minimum radius,
 hard-core reach, wall Mach limit, invalid law state, drive support exit) are
-native Diffrax events localized by Newton root finding. A piecewise shell is
+native `DifferentialEvent` guards localized by scalar root finding. A piecewise shell is
 integrated as a fixed-capacity sequence of smooth segments: every segment ends
 at a localized regime guard, the regime changes, and the next segment restarts
 from the exact event state. Each regime guard carries a declared hysteresis
@@ -405,7 +405,7 @@ Translation requires the dense route.
 `Σ_j Q̇_j(t − d_ij/c)/d_ij`. The delayed accelerations make this a neutral
 delay equation. It is solved with the native delay substrate in its
 derivative-delay form: one `DerivativeDelay` per unordered pair,
-`solve_diffrax_delay` with the full dense delay history (bounded by the plan's
+`solve_delay` with the full dense delay history (bounded by the plan's
 `maximum_steps`), which also serves the saved-row fields and emission.
 `NeutralDelayProblem`'s
 transformed-state form needs a state-independent neutral coefficient. Here

@@ -89,7 +89,7 @@ def _acoustic_problem(count: Any, backend: Any) -> Any:
 def _solve(
     compiled: Any, position: Any, velocity: Any, final_time: Any, step: Any
 ) -> Any:
-    return phx.solver.solve_diffrax(
+    return phx.solver.solve_differential(
         compiled.as_differential_problem(position, velocity, t0=0.0, t1=final_time),
         save_times=jnp.asarray([final_time]),
         solver=phx.solver.SSPRK33(),

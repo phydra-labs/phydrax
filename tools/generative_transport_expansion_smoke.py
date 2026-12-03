@@ -259,7 +259,7 @@ def _structured_wiener_case(
         sample_shape=(4,),
         tolerance=1e-4,
     )
-    solution = phx.solver.solve_diffrax_ensemble(
+    solution = phx.solver.solve_differential_ensemble(
         problem,
         save_times=jnp.asarray([0.05]),
         realization=realization,

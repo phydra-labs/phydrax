@@ -1,14 +1,15 @@
 # Differential equation integration
 
-The differential backend integrates finite-dimensional initial-value problems through
-[Diffrax](https://docs.kidger.site/diffrax/). It is separate from `FunctionalSolver`:
-`FunctionalSolver` minimizes a physics/data functional, while `solve_diffrax` numerically
-integrates a supplied drift and optional named stochastic terms.
+The native differential backend integrates finite-dimensional initial-value problems
+purely in JAX (`backend:native`, provenance `solver:native:{Name}` and
+`temporal:native:{Name}`). It is separate from `FunctionalSolver`:
+`FunctionalSolver` minimizes a physics/data functional, while `solve_differential`
+numerically integrates a supplied drift and optional named stochastic terms.
 
 Implicit residuals `F(t, y, ydot, args) = 0` use the separate native
 [differential-algebraic solver](differential_algebraic.md). That path owns consistent
 initialization, BDF1--BDF5, and endpoint theta rather than encoding a singular mass
-matrix as an explicit Diffrax vector field.
+matrix as an explicit vector field.
 
 ## Problem, Wiener terms, and realization contract
 
@@ -32,8 +33,8 @@ retain float32 saved times rather than promoting them to float64. This does not
 change the clock contracts of DAE, jump, Lévy, memory, or rough solutions.
 
 For a fixed-step recurrence, explicitly pass
-`stepsize_controller=diffrax.ConstantStepSize()`. An embedded method such as
-Heun otherwise uses the backend's adaptive default controller; `dt0` alone does
+`stepsize_controller=phx.solver.ConstantStepSize()`. An embedded method such as
+`Heun` otherwise uses the native adaptive default (`PIDController`); `dt0` alone does
 not request a fixed step or guarantee a particular step count.
 
 The default `representation="dense"` requires a coefficient with shape
@@ -45,8 +46,8 @@ the state-shaped diagonal. `representation="operator"` requires an explicit
 shapes match the declared noise and complete state.
 
 `WienerNoiseLayout` records every named scalar or tensor Brownian block and its stable
-flattened slice. The canonical Diffrax backend combines arbitrary dense, diagonal, and
-operator blocks into one matrix-free block-column action; it does not materialize
+flattened slice. The native differential backend combines arbitrary dense, diagonal,
+and operator blocks into one matrix-free block-column action; it does not materialize
 diagonal identities or concatenate structured factors. Backends without structured
 noise support reject those terms explicitly. `DifferentialSolution` retains the named
 control slices.
@@ -107,7 +108,8 @@ randomness is required.
 
 ## ODE solve
 
-The default deterministic solver is `diffrax.Tsit5` with a PID step-size controller.
+The default deterministic solver is native `phx.solver.Tsit5()` with
+`phx.solver.PIDController(rtol=rtol, atol=atol)` and `OnlineBinomialAdjoint()`.
 The result remains differentiable with respect to array-valued initial states,
 parameters, and vector-field leaves.
 
@@ -122,13 +124,13 @@ problem = phx.solver.DifferentialProblem(
     t1=2.0,
     args=jnp.asarray(0.4),
 )
-solution = phx.solver.solve_diffrax(
+solution = phx.solver.solve_differential(
     problem,
     save_times=jnp.linspace(0.0, 2.0, 21),
 )
 ```
 
-::: phydrax.solver.solve_diffrax
+::: phydrax.solver.solve_differential
 
 ::: phydrax.solver.TemporalDifferentiationEvidence
 
@@ -136,12 +138,269 @@ solution = phx.solver.solve_diffrax(
 
 ::: phydrax.solver.TemporalPrecisionPolicy
 
+## Native temporal solvers, controllers, events, adjoints, and interpolations
+
+Phydrax runs 100% natively out of the box without `diffrax`, `lineax`, or
+`optimistix`. Native temporal components emit canonical provenance (`backend:native`,
+`solver:native:{Name}`, `temporal:native:{Name}`) and portable `TemporalStatus` codes.
+
+### Solvers and implicit stage policies
+
+- **Abstract bases**: `AbstractTemporalSolver`, `AbstractAdaptiveTemporalSolver`,
+  `AbstractImplicitTemporalSolver`, and `AbstractStochasticTemporalSolver`.
+- **Explicit Runge--Kutta**: `Euler`, `Heun`, `ExplicitMidpoint`, `Ralston`, `Bosh3`,
+  `Tsit5`, `Dopri5`, `Dopri8`, and `ReversibleHeun`.
+- **Strong-stability-preserving Runge--Kutta**: `SSPRK33` and `SSPRK54`.
+- **Implicit ESDIRK**: `ImplicitEuler`, `Kvaerno3`, `Kvaerno4`, and `Kvaerno5`.
+- **Additive IMEX / ARK**: `KenCarp3`, `KenCarp4`, `KenCarp5`, and `Sil3`.
+- **Partitioned / symplectic**: `SemiImplicitEuler`, `LeapfrogMidpoint`, and
+  `StormerVerlet`.
+- **Geometric / manifold**: `GeometricEuler`, `RKMK`, `CommutatorFreeSolver`, and
+  `SRKMK`.
+- **Stochastic Runge--Kutta**: `Euler` (Itô), `EulerHeun` (Stratonovich),
+  `ItoMilstein`, `StratonovichMilstein`, `SRA1`, `ShARK`, and `ReversibleHeun`.
+- **Implicit stage linear/nonlinear configuration**: `ImplicitStagePolicy` and
+  `StageJacobianReusePolicy` configure modified-Newton stage solves, Jacobian reuse,
+  and native `phydrax.linalg` linear solvers for ESDIRK and IMEX methods.
+
+::: phydrax.solver.AbstractTemporalSolver
+
+---
+
+::: phydrax.solver.AbstractAdaptiveTemporalSolver
+
+---
+
+::: phydrax.solver.AbstractImplicitTemporalSolver
+
+---
+
+::: phydrax.solver.AbstractStochasticTemporalSolver
+
+---
+
+::: phydrax.solver.ImplicitStagePolicy
+
+---
+
+::: phydrax.solver.StageJacobianReusePolicy
+
+---
+
+::: phydrax.solver.Tsit5
+
+---
+
+::: phydrax.solver.Kvaerno5
+
+---
+
+::: phydrax.solver.KenCarp4
+
+---
+
+::: phydrax.solver.EulerHeun
+
+---
+
+::: phydrax.solver.ItoMilstein
+
+---
+
+::: phydrax.solver.StratonovichMilstein
+
+---
+
+::: phydrax.solver.SRA1
+
+---
+
+::: phydrax.solver.ShARK
+
+### Step-size controllers
+
+`AbstractDifferentialStepController` and `AbstractAdaptiveDifferentialStepController`
+define the step-proposal and adaptation interface:
+
+- `ConstantStepSize`: fixed-step controller with optional explicit `step_ts` / `jump_ts`
+  landing times; requires `dt0`.
+- `StepTo`: exact prescribed step-node schedule `ts` with optional `jump_ts`.
+- `PIDController`: embedded proportional-integral-derivative adaptive step controller
+  with WRMS or max norm, `dtmin`/`dtmax`, and `step_ts`/`jump_ts` clipping.
+- `ClipStepSizeController`: wraps any controller to force exact landings and restarts
+  on declared `step_ts` and `jump_ts` schedules.
+
+::: phydrax.solver.AbstractDifferentialStepController
+
+---
+
+::: phydrax.solver.AbstractAdaptiveDifferentialStepController
+
+---
+
+::: phydrax.solver.ConstantStepSize
+
+---
+
+::: phydrax.solver.StepTo
+
+---
+
+::: phydrax.solver.PIDController
+
+---
+
+::: phydrax.solver.ClipStepSizeController
+
+### Continuous events and terminal status
+
+- `DifferentialEventCondition` declares a scalar guard `guard(t, y, args)`, crossing
+  direction, priority, terminal flag, and optional state reset / `HybridEventPlan`.
+- `SteadyStateCondition` terminates when the weighted vector-field norm falls below
+  declared tolerances.
+- `DifferentialEvent` combines a PyTree of event conditions with native scalar root
+  localization (`phydrax.nonlinear`), grazing/simultaneous-crossing detection, and
+  deterministic save/dense rollback.
+- `TemporalStatus` enumerates portable `int32` terminal status codes (`SUCCESS`,
+  `EVENT_OCCURRED`, `MAX_STEPS_REACHED`, `DT_MIN_REACHED`, `NONLINEAR_SOLVE_FAILED`,
+  `LINEAR_SOLVE_FAILED`, `NONFINITE_STATE`, `EVENT_ROOT_FAILED`,
+  `EVENT_CAPACITY_EXCEEDED`, `HISTORY_OVERFLOW`, `SEGMENT_LIMIT_REACHED`,
+  `ITERATION_STOPPED`, `GEOMETRY_VIOLATED`). `is_temporal_okay` and `is_temporal_event`
+  provide JAX-compatible predicates.
+
+::: phydrax.solver.DifferentialEventCondition
+
+---
+
+::: phydrax.solver.SteadyStateCondition
+
+---
+
+::: phydrax.solver.DifferentialEvent
+
+---
+
+::: phydrax.solver.TemporalStatus
+
+---
+
+::: phydrax.solver.is_temporal_okay
+
+---
+
+::: phydrax.solver.is_temporal_event
+
+### Temporal adjoints
+
+`AbstractTemporalAdjoint` owns differentiation semantics across native solves:
+
+- `OnlineBinomialAdjoint`: default reverse-mode discretize-then-optimize policy using
+  two-phase online binomial checkpointing. Supports both bounded `max_steps` and
+  unbounded loops (`max_steps=None`) when an explicit `checkpoints >= 1` budget is
+  declared.
+- `FrozenScheduleReplayAdjoint`: records accepted steps in one adaptive pass and
+  replays that frozen schedule via checkpointed scan (`replay_mode="block"`,
+  `"full"`, `"step"`, or `"scheduled"`), supporting JVP, VJP, and higher-order AD;
+  requires bounded `max_steps`.
+- `ForwardModeAdjoint`: exact forward-mode JVP differentiation through bounded or
+  unbounded loops.
+- `BacksolveAdjoint`: continuous reverse-time augmented ODE adjoint (optimize-then-discretize;
+  deterministic event-free ODEs with `dense=False`).
+- `ImplicitAdjoint`: steady-state implicit function theorem differentiation using a
+  native `LinearSolvePolicy` for deterministic steady-state solves.
+
+::: phydrax.solver.AbstractTemporalAdjoint
+
+---
+
+::: phydrax.solver.OnlineBinomialAdjoint
+
+---
+
+::: phydrax.solver.FrozenScheduleReplayAdjoint
+
+---
+
+::: phydrax.solver.ForwardModeAdjoint
+
+---
+
+::: phydrax.solver.BacksolveAdjoint
+
+---
+
+::: phydrax.solver.ImplicitAdjoint
+
+### Local and dense interpolations
+
+Every accepted step produces a typed `AbstractLocalInterpolation`:
+
+- `LocalLinearInterpolation`: piecewise-linear endpoint interpolation (`Euler`,
+  `ReversibleHeun`, `ImplicitEuler`, `SSPRK33`, `SSPRK54`, partitioned and SRK methods).
+- `ThirdOrderHermiteInterpolation`: cubic Hermite interpolation (`Bosh3`, `Kvaerno3`--`Kvaerno5`, `Sil3`).
+- `PolynomialRKInterpolation`: dense Runge--Kutta polynomial (`Tsit5`, `Dopri5`,
+  `Dopri8`, `KenCarp3`--`KenCarp5`).
+- `GeometricLocalInterpolation`: intrinsic manifold retraction interpolation
+  (`GeometricEuler`, `StormerVerlet`, `RKMK`, `CommutatorFreeSolver`, `SRKMK`).
+- `NativeDenseInterpolation`: vectorized whole-trajectory query wrapper returned on
+  `DifferentialSolution.interpolation` when `dense=True`.
+
+::: phydrax.solver.AbstractLocalInterpolation
+
+---
+
+::: phydrax.solver.LocalLinearInterpolation
+
+---
+
+::: phydrax.solver.ThirdOrderHermiteInterpolation
+
+---
+
+::: phydrax.solver.PolynomialRKInterpolation
+
+---
+
+::: phydrax.solver.NativeDenseInterpolation
+
+---
+
+::: phydrax.solver.GeometricLocalInterpolation
+
+### Optional Diffrax interop (`phydrax[diffrax]`)
+
+`diffrax` (together with transitive `lineax` and `optimistix`) is an optional extra,
+not a core dependency. Install `pip install "phydrax[diffrax]"` when you need to pass
+an arbitrary custom `diffrax.AbstractSolver` or a Diffrax-only stochastic Runge--Kutta
+method to `solve_differential` or `solve_differential_ensemble` via `DiffraxMethod`:
+
+```python
+import diffrax as dfx
+import jax.numpy as jnp
+import phydrax as phx
+
+problem = phx.solver.DifferentialProblem(
+    lambda t, y, rate: -rate * y,
+    jnp.asarray([1.0]),
+    t0=0.0,
+    t1=2.0,
+    args=jnp.asarray(0.4),
+)
+solution = phx.solver.solve_differential(
+    problem,
+    save_times=jnp.linspace(0.0, 2.0, 21),
+    solver=phx.solver.DiffraxMethod(dfx.Tsit5()),
+)
+```
+
+::: phydrax.solver.DiffraxMethod
+
 ## Additive IMEX solve
 
 `SplitDifferentialProblem` preserves `y' = f_explicit + f_implicit` as two terms.
-`solve_diffrax` defaults this form to `diffrax.KenCarp4`; Sil3 and
-KenCarp3/4/5 may be selected explicitly. Passing an ordinary explicit or implicit
-solver rejects rather than silently summing the terms.
+`solve_differential` defaults this form to native `phx.solver.KenCarp4()`; `Sil3` and
+`KenCarp3`/`KenCarp4`/`KenCarp5` may be selected explicitly. Passing an ordinary
+explicit or implicit solver rejects rather than silently summing the terms.
 
 ::: phydrax.solver.SplitDifferentialProblem
 
@@ -172,12 +431,14 @@ from the time integrator's order and stability capabilities.
 
 For adaptive solves, `"frozen-adaptive-schedule"` means the accepted discrete
 schedule is differentiated branchwise; it is not a derivative of the
-accept/reject decision surface. Eventful Diffrax solves are likewise marked
-`"backend-branchwise-unqualified"` unless a method owns stronger replay
-semantics. Stochastic solves report fixed-realization pathwise differentiation,
-not a distributional derivative. Backsolve, checkpointed reverse, forward-mode,
-and bidirectional direct routes therefore remain distinguishable in persisted
-evidence.
+accept/reject decision surface. Eventful solves are marked `"implicit-event-replay"`
+under event-aware native differentiation, or `"backend-branchwise-unqualified"` when
+an external adapter does not own replay semantics. Stochastic solves report
+fixed-realization pathwise differentiation, not a distributional derivative.
+Backsolve (`BacksolveAdjoint`), online-binomial checkpointed reverse
+(`OnlineBinomialAdjoint`), frozen-schedule replay (`FrozenScheduleReplayAdjoint`),
+forward-mode (`ForwardModeAdjoint`), and steady-state implicit (`ImplicitAdjoint`)
+routes therefore remain distinguishable in persisted evidence.
 
 `TemporalDifferentiationEvidence.derivative_contract` restates those semantics
 as a canonical `DerivativeContract` on the initial state (`PRIMAL_STATE`) and
@@ -195,41 +456,46 @@ undeclared because the vector field's regularity is not known to the solve.
 
 `TemporalPrecisionPolicy` separates coefficient, stored-state, stage, accumulation,
 residual, acceptance-decision, checkpoint, and returned-output precision. The
-Phydrax SSP, Rosenbrock-W, Gauss--Legendre IRK, multirate, generalized-alpha, and
-Störmer--Verlet paths apply supported placements and retain effective evidence.
-Diffrax promotes state against its time dtype, so its coefficient precision must
-match the real component of state precision; unsupported requests fail before the
-solve. Native implicit methods likewise require coefficient, stage, and residual
-precision to match storage while permitting wider accumulation and decisions.
-Dense output applies the declared output dtype instead of leaking backend storage.
+Phydrax SSP, Rosenbrock-W, Gauss--Legendre IRK, multirate, generalized-alpha,
+Störmer--Verlet, and native `solve_differential` paths apply supported placements and
+retain effective evidence. Optional `DiffraxMethod` promotes state against its time
+dtype, so its coefficient precision must match the real component of state precision;
+unsupported requests fail before the solve. Native implicit methods likewise require
+coefficient, stage, and residual precision to match storage while permitting wider
+accumulation and decisions. Dense output applies the declared output dtype instead of
+leaking backend storage.
 
-### Declared real-coordinate Diffrax execution
+### Complex states and declared real-coordinate execution
 
-`solve_diffrax`, `solve_diffrax_ensemble`, and `solve_diffrax_cde` preserve their
-public complex Euclidean state while the safe route presents only real floating
-coordinates to Diffrax. Pass any `AbstractRealCoordinateMap` through
-`state_coordinates`; a single complex array defaults to
-`ComplexCartesianCoordinates`. Algebra coordinates, Hermitian spectral coordinates,
-and `PreparedRealCoordinateTree` therefore share one substrate rather than separate
-solver policies.
+`solve_differential`, `solve_differential_ensemble`, and
+`solve_controlled_differential` preserve their public complex Euclidean state. Native
+Phydrax temporal solvers integrate complex states directly without coordinate packing,
+while an optional `AbstractRealCoordinateMap` passed through `state_coordinates`
+executes the solve in declared isometric real coordinates (`ComplexCartesianCoordinates`
+by default when `"real_coordinates"` is selected for a single complex array). Algebra
+coordinates, Hermitian spectral coordinates, and `PreparedRealCoordinateTree` therefore
+share one substrate rather than separate solver policies.
 
-Drift, split terms, diffusion columns, event callbacks, dense interpolation, and saved
-states are reconstructed at the public boundary and mapped back through the same linear
-action. Both components of a complex diffusion receive the same real Wiener increment.
-Map shape/dtype/domain defects and any complex backend leaf fail closed.
+When real-coordinate packing is active, drift, split terms, diffusion columns, event
+callbacks, dense interpolation, and saved states are reconstructed at the public
+boundary and mapped back through the same linear action. Both components of a complex
+diffusion receive the same real Wiener increment. Map shape/dtype/domain defects and
+any complex backend leaf fail closed.
 
-`DiffraxComplexStatePolicy` provides three strategies:
+`ComplexStatePolicy` provides three strategies (`ComplexStateStrategy`):
 
-- `"real_coordinates"` is the default safe adapter;
-- `"native"` explicitly opts into Diffrax native complex execution;
+- `"native"` is the default on native Phydrax solvers and integrates complex states
+  directly without packing;
+- `"real_coordinates"` packs complex states into isometric real coordinates (also the
+  safe coordinate route when delegating to external real-only solvers via
+  `DiffraxMethod`);
 - `"reject"` refuses a complex initial state.
 
 Real states without a coordinate map retain native execution. Nontrivial state geometry
 requires an explicit linear map. `TemporalSolveEvidence.state_coordinates` stores the
-canonical `RealCoordinateEvidence`; the removed complex/algebra packing evidence and
-parallel algebra policy are not retained as compatibility aliases.
+canonical `RealCoordinateEvidence`.
 
-::: phydrax.solver.DiffraxComplexStatePolicy
+::: phydrax.solver.ComplexStatePolicy
 
 ---
 
@@ -360,7 +626,7 @@ Use an inexact dtype for coefficients that participate in gradients.
 
 ### CDE solve and the CDE/RDE boundary
 
-`solve_diffrax_cde` solves the differentiable first-level equation
+`solve_controlled_differential` solves the differentiable first-level equation
 `dY = Canonical(t, Y, args) dt + V(t, Y, args) dX`. Construct its dynamics with
 `RoughDifferentialProblem`: `vector_fields(time, state, args)` returns
 `state_shape + (driver_dimension,)`, and an optional
@@ -371,24 +637,23 @@ last callback argument. The path must have exact shape
 This is deliberately not the rough path solver. A differentiable path supplies
 only first-level values and derivatives. An `AbstractRoughControl` with
 nontrivial second-level information must go to `solve_rough_differential`;
-`solve_diffrax_cde` rejects it rather than discard its lift. Conversely, do not
-replace the Phydrax adapter with an ordinary `diffrax.ControlTerm`.
-`solve_diffrax_cde` lowers the declared CDE to a Phydrax
+`solve_controlled_differential` rejects it rather than discard its lift.
+`solve_controlled_differential` lowers the declared CDE to a Phydrax
 `DifferentialProblem`, retains the path and problem IDs, and returns a
 `ControlledDifferentialSolution` with the underlying
 `DifferentialSolution`, interpolation class, control dimension, derivative
 schedule, and lowering metadata.
 
 Derivative breakpoints are exact integration boundaries. Active interior
-breakpoints are passed to `diffrax.ClipStepSizeController` as both `step_ts`
+breakpoints are passed to `ClipStepSizeController` as both `step_ts`
 and `jump_ts`, so a step lands on the knot and restarts with the selected
 one-sided derivative. A path with breakpoint capacity therefore requires an
-adaptive Diffrax controller, normally `diffrax.PIDController`; a fixed-step
+adaptive native controller, normally `PIDController`; a fixed-step
 controller is rejected even if the requested grid happens to contain the
 knots. The schedule is stop-gradient discrete data. There is no hidden
 fallback that ignores or perturbs a breakpoint.
 
-All ordinary `solve_diffrax` controls remain explicit: solver, step-size
+All ordinary `solve_differential` controls remain explicit: solver, step-size
 controller, adjoint, initial step, event, tolerances, dense output, step
 capacity, and throw policy. `ControlledDifferentialSolution.valid`,
 `successful`, solver and geometry provenance, event information, and dense
@@ -398,7 +663,7 @@ capacity, and throw policy. `ControlledDifferentialSolution.valid`,
 
 ---
 
-::: phydrax.solver.solve_diffrax_cde
+::: phydrax.solver.solve_controlled_differential
 
 ### Neural CDE loss, training, and exact resume
 
@@ -416,8 +681,8 @@ evaluate to the physical observation time; this prevents an implicit index
 axis from replacing physical time. Invalid observations remain masked rather
 than imputed. Stable `case_ids` and `data_id` retain data provenance.
 
-`neural_cde_loss` solves each selected case through `solve_diffrax_cde` at its
-own valid physical observation times and returns mean squared error over valid
+`neural_cde_loss` solves each selected case through `solve_controlled_differential`
+at its own valid physical observation times and returns mean squared error over valid
 state scalars. `solve_options` cannot override those save times.
 `train_neural_cde` applies deterministic Optax mini-batches through PhydraX's
 internal training kernel. It uses MODEL authority and one unrolled rollout
@@ -457,8 +722,8 @@ reshuffle, skipped batch, or compatibility repair.
 ## Probabilistic ODE filtering
 
 `solve_probabilistic_ode` applies a native-JAX Gaussian ODE filter to a real,
-deterministic, Euclidean `DifferentialProblem`; it does not dispatch to
-Diffrax. `ProbabilisticODEMethod` chooses integrated-Wiener order one through
+deterministic, Euclidean `DifferentialProblem`; it is separate from the deterministic
+Runge--Kutta `solve_differential` path. `ProbabilisticODEMethod` chooses integrated-Wiener order one through
 four, EK0 or EK1 residual linearization, fixed capacity, optional smoothing,
 factorization and covariance representation, diffusion calibration,
 tolerances, explicit covariance regularization, stiffness threshold, and a
@@ -557,8 +822,9 @@ Stratonovich semantics and `SRKMK`. All geometric methods are fixed-step and
 require `dt0`.
 
 The solver's geometry ID must equal the problem's. The solution retains
-`state_geometry_id`, stable `solver_id`, and `resolved_method`. Geometric local
-interpolation is also used by dense queries and Diffrax root-finding events.
+`state_geometry_id`, stable `solver_id`, and `resolved_method`.
+`GeometricLocalInterpolation` is also used by dense queries and native continuous
+root-finding events.
 
 ::: phydrax.solver.GeometricEuler
 
@@ -584,12 +850,12 @@ interpolation is also used by dense queries and Diffrax root-finding events.
 
 ## Dense vector interpolation
 
-Pass `dense=True` to retain Diffrax's local interpolants and enable
-`DifferentialSolution.evaluate`. Query times may be a scalar or an arbitrarily shaped
-array:
+Pass `dense=True` to retain native `NativeDenseInterpolation` local interpolants and
+enable `DifferentialSolution.evaluate`. Query times may be a scalar or an arbitrarily
+shaped array:
 
 ```python
-solution = phx.solver.solve_diffrax(
+solution = phx.solver.solve_differential(
     problem,
     save_times=jnp.asarray([0.0, 2.0]),
     dense=True,
@@ -605,18 +871,21 @@ evaluated on the same query array without flattening either the process or query
 Scalar query times omit the query axis. Dense evaluation remains JAX-transformable and
 differentiable through the solve.
 
-Dense output is opt-in because it retains per-step interpolation data. Query times must
-be non-empty, finite, and inside the interval available to every realization; this is
-the common interval when event termination differs across an ensemble. The `left`
-argument selects the left or right limit at a jump. `has_dense_interpolation` reports
-whether evaluation is available. The vectorization is implemented internally by
-Phydrax and requires no interpolation package beyond Diffrax.
+Dense output is opt-in because it retains per-step interpolation data (and requires a
+bounded `max_steps`). Query times must be non-empty, finite, and inside the interval
+available to every realization; this is the common interval when event termination
+differs across an ensemble. The `left` argument selects the left or right limit at a
+jump. `has_dense_interpolation` reports whether evaluation is available. Both the
+local interpolants and vectorized evaluation are implemented natively in Phydrax.
 
 ## SDE solve and process ensemble
 
-The default Itô solver is fixed-step Euler--Maruyama (`diffrax.Euler`); the default
-Stratonovich solver is `diffrax.EulerHeun`. SDE calls require a
-`WienerRealization` and explicit `dt0`. Before entering Diffrax, Phydrax validates:
+The default Itô solver is fixed-step Euler--Maruyama (`phx.solver.Euler`); the default
+Stratonovich solver is `phx.solver.EulerHeun`. Higher-order native SDE solvers
+(`ItoMilstein`, `StratonovichMilstein`, `SRA1`, `ShARK`, and `ReversibleHeun`) are
+selected explicitly. SDE calls require a `WienerRealization` (backed by Phydrax's
+native `VirtualBrownianTree`) and explicit `dt0`. Before integration begins, Phydrax
+validates:
 
 - the problem interval lies inside the realization's global support,
 - combined noise shape and basis identity agree,
@@ -657,7 +926,7 @@ realization = phx.stochastic.WienerRealization(
     noise_id="state-space",
     label="run-0",
 )
-ensemble = phx.solver.solve_diffrax_ensemble(
+ensemble = phx.solver.solve_differential_ensemble(
     problem,
     save_times=jnp.linspace(0.0, 1.0, 11),
     realization=realization,
@@ -670,7 +939,7 @@ predictive = ensemble.to_predictive(
 )
 ```
 
-The realization owns the sample shape; `solve_diffrax_ensemble` does not accept a
+The realization owns the sample shape; `solve_differential_ensemble` does not accept a
 separate path count. By default every realization starts at
 `DifferentialProblem.initial_state`. Optional `initial_states` may instead supply one
 state per path with exact shape `sample_shape + state_shape`; it does not create a
@@ -680,7 +949,7 @@ Results have shape `sample_shape + (num_times,) + state_shape`. `to_predictive`
 currently requires one sample axis and labels it as `process` uncertainty by default.
 It does not reinterpret discretization or solver error as process uncertainty.
 
-::: phydrax.solver.solve_diffrax_ensemble
+::: phydrax.solver.solve_differential_ensemble
 
 ## Finite-activity jump and hybrid solves
 
@@ -731,7 +1000,7 @@ solution = phx.solver.solve_next_reaction(
 `JumpDifferentialProblem` combines the jump process with a
 `DifferentialProblem`. `solve_jump_differential` integrates each
 state-dependent cumulative hazard and localizes threshold crossings with a
-Diffrax event root. Between crossings, the continuous component may be an ODE
+native `DifferentialEvent` root. Between crossings, the continuous component may be an ODE
 or SDE. For an SDE, pass one global `WienerRealization`; the result retains a
 `CompositeStochasticRealization` containing the Wiener and Poisson drivers.
 After event localization, the stochastic segment is evaluated at the exact
@@ -914,7 +1183,7 @@ realization = spde.wiener_realization(
     tolerance=1e-4,
     label="allen-cahn-0",
 )
-ensemble = phx.solver.solve_diffrax_ensemble(
+ensemble = phx.solver.solve_differential_ensemble(
     spde.problem,
     save_times=jnp.linspace(0.0, 0.2, 21),
     realization=realization,
@@ -933,8 +1202,8 @@ the prepared dealiasing schedule, and gives that callable a stable semantic
 eagerly.
 
 Both Itô and Stratonovich interpretations pass into `DifferentialProblem`.
-Phydrax validates interpretation and Lévy-area compatibility before calling Diffrax.
-These APIs solve a finite-rank semidiscrete system. They do not
+Phydrax validates interpretation and Lévy-area compatibility before entering the native
+temporal backend. These APIs solve a finite-rank semidiscrete system. They do not
 claim direct infinite-dimensional white-noise integration or automatic
 discretization-error uncertainty.
 
@@ -957,8 +1226,8 @@ specializes to fixed-step exponential Euler with exact
 compatible modal stochastic convolution for additive finite-rank Itô noise.
 `phydrax.linalg.MatrixFunctionPolicy` selects exact spectral, Chebyshev, Lanczos,
 or Arnoldi actions without requiring a global operator matrix. Unsupported
-specializations use the validated Diffrax backend unless `fallback="error"` is
-requested.
+specializations use the native `solve_differential` backend (`fallback="native"`)
+unless `fallback="error"` is requested (`SemilinearFallback = Literal["native", "error"]`).
 
 ::: phydrax.solver.SemilinearDrift
 

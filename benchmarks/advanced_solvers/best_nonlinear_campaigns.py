@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import importlib.util
 import json
 import math
@@ -118,7 +119,7 @@ def _peer_spec(implementation: str) -> Any:
 
 @dataclass(frozen=True, slots=True)
 class _RawObservation:
-    family: str
+    family: Family
     case_id: str
     implementation: str
     available: bool
@@ -142,7 +143,7 @@ class _RawObservation:
 
 
 def _unavailable(
-    family: str,
+    family: Family,
     case_id: str,
     implementation: str,
     *,
@@ -861,9 +862,30 @@ def _run_root(case_id: Any, implementation: Any) -> Any:
             {"residual_evaluations": float(result.nfev)},
         )
     if implementation == "optimistix-newton":
-        if importlib.util.find_spec("optimistix") is None:
-            return _unavailable("root", case_id, implementation)
-        optx = __import__("optimistix")
+        if (
+            importlib.util.find_spec("optimistix") is None
+            or importlib.util.find_spec("lineax") is None
+        ):
+            return _unavailable(
+                "root",
+                case_id,
+                implementation,
+                reason="dependency-missing",
+                detail=(
+                    "Optional peer 'optimistix' (and its 'lineax' dependency) "
+                    "is not installed."
+                ),
+            )
+        try:
+            optx = importlib.import_module("optimistix")
+        except ImportError as error:
+            return _unavailable(
+                "root",
+                case_id,
+                implementation,
+                reason="dependency-missing",
+                detail=f"Optional peer 'optimistix' could not be imported: {error}",
+            )
         solver = optx.Newton(rtol=0.0, atol=termination.absolute_residual)
         start = time.perf_counter()
         result = optx.root_find(
@@ -1476,12 +1498,15 @@ def _run_global(case_id: Any, implementation: Any) -> Any:
     jax.block_until_ready(result.parameters)
     elapsed = time.perf_counter() - start
     gradient = jax.grad(objective)(result.parameters)
-    projected = problem.bounds.projected_gradient(
+    bounds = problem.bounds
+    if bounds is None:
+        raise RuntimeError("Global benchmark problem requires explicit bounds.")
+    projected = bounds.projected_gradient(
         result.parameters,
         gradient,
     )
     stationarity = float(jnp.linalg.norm(projected, ord=jnp.inf))
-    feasibility = float(problem.bounds.violation(result.parameters))
+    feasibility = float(bounds.violation(result.parameters))
     objective_value = float(result.objective)
     certificate = abs(objective_value)
     independently_certified = (
@@ -2155,12 +2180,22 @@ def _timed_observation(
             warmup_seconds=(),
             steady_seconds=(),
         )
+    warmup_seconds = tuple(
+        float(seconds) for row in warm_rows if (seconds := row.steady_seconds) is not None
+    )
+    steady_seconds = tuple(
+        float(seconds)
+        for row in steady_rows
+        if (seconds := row.steady_seconds) is not None
+    )
+    if len(warmup_seconds) != len(warm_rows) or len(steady_seconds) != len(steady_rows):
+        raise RuntimeError("Available timing sample omitted steady_seconds.")
     return _to_observation(
         steady_rows[-1],
         initial_fingerprint,
         cold_seconds=cold.steady_seconds,
-        warmup_seconds=tuple(float(row.steady_seconds) for row in warm_rows),
-        steady_seconds=tuple(float(row.steady_seconds) for row in steady_rows),
+        warmup_seconds=warmup_seconds,
+        steady_seconds=steady_seconds,
     )
 
 
@@ -2300,11 +2335,11 @@ def performance_profile(
                     for row in rows
                 }
                 eligible_values = [
-                    float(values[row.implementation])
+                    float(value)
                     for row in rows
                     if row.backend_success is True
                     and row.certified is True
-                    and values[row.implementation] is not None
+                    and (value := values[row.implementation]) is not None
                 ]
                 if len(rows) < 2 or not eligible_values:
                     continue

@@ -113,7 +113,7 @@ def test_multiple_structured_wiener_blocks_solve_without_dense_concatenation() -
             ),
         ),
     )
-    # ty: ignore[missing-union-attribute]
+    assert problem.noise_layout is not None
     assert problem.noise_layout.total_size == 4
     realization = phx.stochastic.WienerRealization.independent(
         jr.key(0),
@@ -122,7 +122,7 @@ def test_multiple_structured_wiener_blocks_solve_without_dense_concatenation() -
         sample_shape=(3,),
         tolerance=1e-4,
     )
-    result = phx.solver.solve_diffrax_ensemble(
+    result = phx.solver.solve_differential_ensemble(
         problem,
         save_times=jnp.asarray([0.05]),
         realization=realization,
@@ -168,7 +168,7 @@ def test_categorical_diffusion_exact_posterior_normalizes_and_respects_absorbing
     noisy = schedule.corrupt(clean, timestep, jr.key(4))
     posterior = schedule.posterior_probabilities(clean, noisy, timestep)
     clean_logits = jnp.where(
-        jax.nn.one_hot(clean, schedule.num_classes).astype("bool"),
+        jax.nn.one_hot(clean, schedule.num_classes).astype(jnp.bool_),
         0.0,
         -jnp.inf,
     )

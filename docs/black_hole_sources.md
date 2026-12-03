@@ -177,7 +177,7 @@ Regge--Wheeler and polar Zerilli fundamental solves. Neither sector borrows the 
 matching, asymptotic or Chebyshev ODE evidence.
 
 The runtime manifest binds the qualification runner SHA-256, installed Phydrax Python
-source-tree SHA-256, exact Diffrax/Equinox/JAX/JAXlib/NumPy versions, Python
+source-tree SHA-256, exact Equinox/JAX/JAXlib/NumPy versions, Python
 implementation/version, OS/release, machine, byte order, JAX backend/process
 count/index, every device identity, and precision disposition. Scientific controls use
 float64; production and native electromagnetic controls use float32. Every profile

@@ -199,14 +199,11 @@ _PERFORMANCE_ENVIRONMENT_KEYS = (
     "JAX_COMPILATION_CACHE_DIR",
 )
 _RUNTIME_DISTRIBUTIONS = (
-    "diffrax",
     "equinox",
     "jax",
     "jaxlib",
     "jaxtyping",
-    "lineax",
     "numpy",
-    "optimistix",
 )
 
 

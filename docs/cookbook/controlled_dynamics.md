@@ -5,7 +5,7 @@ This recipe uses only the public Phydrax adapters for two related workflows:
 1. integrate a differentiable controlled path, including exact landing at path-derivative breakpoints;
 2. quantify numerical and declared model uncertainty for an ODE, then estimate the deterministic flow's finite-time Lyapunov spectrum.
 
-A CDE and an RDE are not interchangeable. `solve_diffrax_cde` accepts a differentiable first-level `AbstractDifferentiableDrivingPath`. A rough control with second-level information belongs to `solve_rough_differential`. Do not replace the Phydrax adapter with an ordinary Diffrax `ControlTerm`: that would bypass path IDs, breakpoint masks, landing policy, and solution provenance.
+A CDE and an RDE are not interchangeable. `solve_controlled_differential` accepts a differentiable first-level `AbstractDifferentiableDrivingPath`. A rough control with second-level information belongs to `solve_rough_differential`. Use `solve_controlled_differential` rather than lowering controls manually so path IDs, breakpoint masks, landing policy, and solution provenance remain intact.
 
 ## A sampled controlled differential equation
 
@@ -50,7 +50,7 @@ problem = phx.solver.RoughDifferentialProblem(
     args={"gain": jnp.asarray(0.4)},
     problem_id="bounded-controlled-state",
 )
-solution = phx.solver.solve_diffrax_cde(
+solution = phx.solver.solve_controlled_differential(
     problem,
     path,
     save_times=sample_times,
@@ -65,7 +65,7 @@ assert solution.states.shape == (sample_times.size, 1)
 assert solution.path_id == path.path_id
 ```
 
-`controlled_field(time, state, context)` is context-last and returns the exact physical shape `state_shape + (driver_dimension,)`, here `(1, 2)`. The active interior samples appear in `path.breakpoints` with an aligned Boolean `breakpoint_mask`. `solve_diffrax_cde` wraps the adaptive controller so every active derivative jump is both a step boundary and a jump boundary. It never smooths, shifts, or skips a knot.
+`controlled_field(time, state, context)` is context-last and returns the exact physical shape `state_shape + (driver_dimension,)`, here `(1, 2)`. The active interior samples appear in `path.breakpoints` with an aligned Boolean `breakpoint_mask`. `solve_controlled_differential` wraps the adaptive controller with `ClipStepSizeController` so every active derivative jump is both a step boundary and a jump boundary. It never smooths, shifts, or skips a knot.
 
 For trainable controls, use `FixedBSplineDrivingPath`: its validated grid is non-trainable topology and its finite inexact coefficient array is a differentiable JAX leaf. Gradients preserve the leading spline-basis axis and all payload axes. For neural CDEs, `NeuralCDETrainingData` retains physical irregular times and validity per case, while `train_neural_cde` resumes only from a matching `NeuralCDETrainingState`; it does not reset optimizer or batch position.
 
@@ -119,7 +119,7 @@ flow = phx.dynamics.ContinuousSystem(
     state_layout=layout,
     system_id="scalar-decay",
 )
-evolution = phx.solver.DiffraxEvolution(flow, rtol=1e-9, atol=1e-11)
+evolution = phx.solver.ContinuousEvolution(flow, rtol=1e-9, atol=1e-11)
 lyapunov_grid = phx.dynamics.TimeGrid(
     jnp.linspace(0.0, 2.0, 201),
     time_id="scalar-decay-analysis",

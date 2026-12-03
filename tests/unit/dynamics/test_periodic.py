@@ -79,7 +79,7 @@ def test_flow_multiple_shooting_and_floquet_neutral_mode() -> None:
         state_layout=layout,
         system_id="radial-limit-cycle",
     )
-    evolution = phx.solver.DiffraxEvolution(
+    evolution = phx.solver.ContinuousEvolution(
         system,
         rtol=1e-10,
         atol=1e-12,

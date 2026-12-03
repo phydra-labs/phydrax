@@ -5,7 +5,7 @@ import pytest
 import phydrax as phx
 
 
-def test_diffrax_ensemble_converts_to_process_predictive_field() -> None:
+def test_differential_ensemble_converts_to_process_predictive_field() -> None:
     problem = phx.solver.DifferentialProblem(
         lambda t, state, args: -0.3 * state,
         jnp.asarray([1.0, -1.0]),
@@ -22,7 +22,7 @@ def test_diffrax_ensemble_converts_to_process_predictive_field() -> None:
         ),
         interpretation="ito",
     )
-    solution = phx.solver.solve_diffrax_ensemble(
+    solution = phx.solver.solve_differential_ensemble(
         problem,
         save_times=jnp.asarray([0.0, 0.25, 0.5]),
         realization=phx.stochastic.WienerRealization(

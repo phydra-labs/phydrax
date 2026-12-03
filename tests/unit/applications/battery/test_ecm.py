@@ -6,7 +6,6 @@
 from types import SimpleNamespace
 from typing import Any
 
-import diffrax as dfx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -22,8 +21,8 @@ from phydrax.applications.battery._ecm import (
     ThermalEquivalentCircuitState,
 )
 from phydrax.applications.battery._experiment import (
-    BatteryDiffraxSolvePlan,
     BatteryExperimentPlan,
+    BatteryODESolvePlan,
     BatteryOutputPlan,
     BatteryRuntimeInputs,
 )
@@ -42,13 +41,12 @@ from phydrax.applications.battery._qualification import (
     THERMAL_ECM_SUPPORT,
 )
 from phydrax.applications.battery._results import BatteryRunStatus
-from phydrax.linalg import prepare_real_coordinate_tree
-from phydrax.solver import solve_diffrax
-
-
-def _identity_coordinates(state: Any) -> Any:
-    maps = jax.tree.map(lambda _: None, state)
-    return prepare_real_coordinate_tree(state, maps)
+from phydrax.solver import (
+    ForwardModeAdjoint,
+    PIDController,
+    solve_differential,
+    Tsit5,
+)
 
 
 def _constant_law(value: Any, support: Any, *, quantity: Any, unit: Any) -> Any:
@@ -149,11 +147,10 @@ def test_constant_current_and_rest_states_match_closed_forms() -> None:
         adapter, parameters, initial, current, duration=10.0
     )
     times = jnp.asarray((0.0, 2.0, 5.0, 10.0))
-    solution = solve_diffrax(
+    solution = solve_differential(
         problem,
         save_times=times,
-        solver=dfx.Tsit5(),
-        state_coordinates=_identity_coordinates(problem.initial_state),
+        solver=Tsit5(),
         dt0=0.01,
         rtol=1.0e-9,
         atol=1.0e-11,
@@ -193,11 +190,10 @@ def test_constant_current_and_rest_states_match_closed_forms() -> None:
         adapter, parameters, rest_initial, 0.0, duration=8.0
     )
     rest_times = jnp.asarray((0.0, 1.0, 4.0, 8.0))
-    rest_solution = solve_diffrax(
+    rest_solution = solve_differential(
         rest_problem,
         save_times=rest_times,
-        solver=dfx.Tsit5(),
-        state_coordinates=_identity_coordinates(rest_problem.initial_state),
+        solver=Tsit5(),
         dt0=0.01,
         rtol=1.0e-9,
         atol=1.0e-11,
@@ -539,9 +535,9 @@ def test_adapter_orchestration_uses_native_ode_and_exact_observables() -> None:
         adapter,
         protocol,
         BatteryOutputPlan(output_names),
-        BatteryDiffraxSolvePlan(
-            solver=dfx.Tsit5(),
-            stepsize_controller=dfx.PIDController(rtol=1.0e-8, atol=1.0e-10),
+        BatteryODESolvePlan(
+            solver=Tsit5(),
+            stepsize_controller=PIDController(rtol=1.0e-8, atol=1.0e-10),
             dt0=0.02,
         ),
         jnp.asarray((0.0, 0.25, 0.5, 0.75, 1.25, 1.5, 1.75, 2.0)),
@@ -621,12 +617,11 @@ def test_observation_is_jittable_vmappable_and_has_fixed_path_derivatives() -> N
         )
         rest_runtime = _runtime(parameters, 0.0, duration=2.0)
         problem = adapter.problem(prepared, initial, rest_runtime)
-        solution = solve_diffrax(
+        solution = solve_differential(
             problem,
             save_times=jnp.asarray((0.0, 2.0)),
-            solver=dfx.Tsit5(),
-            state_coordinates=_identity_coordinates(problem.initial_state),
-            adjoint=dfx.DirectAdjoint(),
+            solver=Tsit5(),
+            adjoint=ForwardModeAdjoint(),
             dt0=0.02,
             rtol=1.0e-9,
             atol=1.0e-11,

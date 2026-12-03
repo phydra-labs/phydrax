@@ -20,7 +20,7 @@ state implementations documented here.
 ## Built-in geometries
 
 - `EuclideanStateGeometry` is the identity/addition geometry. It is marked
-  trivial, so ordinary Diffrax solvers remain supported.
+  trivial, so ordinary native `solve_differential` solvers remain supported.
 - `EmbeddedStateGeometry` adapts explicit membership, tangent-projection, and
   retraction callables. Without an explicit inverse-retraction callable,
   `inverse_retract` and interpolation reject rather than substituting a
