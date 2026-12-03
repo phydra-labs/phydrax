@@ -23,6 +23,7 @@ the FMI evidence is inconclusive and exits without running.
 
 import hashlib
 import math
+import platform
 import shutil
 import subprocess
 import sys
@@ -41,7 +42,6 @@ from phydrax.interchange.fmi import (
     FMICouplingParticipant,
     FMIVariableBinding,
 )
-from phydrax.interchange.fmi._ctypes_loader import fmi_host_platform
 
 
 cpl = phx.solver.coupling
@@ -74,6 +74,20 @@ def toolchain_absence() -> str | None:
     return None
 
 
+def _fmi_host_platform() -> str:
+    raw_arch = platform.machine().lower()
+    if raw_arch in ("arm64", "aarch64"):
+        arch = "aarch64"
+    elif raw_arch in ("x86_64", "amd64"):
+        arch = "x86_64"
+    elif raw_arch in ("i386", "i686", "x86") and sys.platform != "darwin":
+        arch = "x86"
+    else:
+        raise ValueError(f"Unsupported FMI host architecture {raw_arch!r}.")
+    os_name = "darwin" if sys.platform == "darwin" else "linux"
+    return f"{arch}-{os_name}"
+
+
 def build_fmu(root: Path, /) -> tuple[Path, str]:
     """Compile the specimen and package it with its model description."""
     extension = ".dylib" if sys.platform == "darwin" else ".so"
@@ -93,7 +107,7 @@ def build_fmu(root: Path, /) -> tuple[Path, str]:
         timeout=60,
         capture_output=True,
     )
-    fmi_platform = fmi_host_platform()
+    fmi_platform = _fmi_host_platform()
     archive = root / "thermal_zone.fmu"
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
         output.write(SPECIMEN / "thermal_zone.xml", "modelDescription.xml")

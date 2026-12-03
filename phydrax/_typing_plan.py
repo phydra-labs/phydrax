@@ -236,11 +236,23 @@ def _is_vocabulary(value: object, /) -> bool:
     return False
 
 
-def contains_vocabulary(form: object, /) -> bool:
+def contains_vocabulary(form: object, /, *, _seen: frozenset[int] = frozenset()) -> bool:
     """Return whether `form` mentions any Phydrax typing vocabulary."""
-    if _is_vocabulary(form) or _is_vocabulary(get_origin(form)):
+    origin = get_origin(form)
+    if _is_vocabulary(form) or _is_vocabulary(origin):
         return True
-    return any(contains_vocabulary(argument) for argument in get_args(form))
+    if isinstance(form, TypeAliasType):
+        alias_id = id(form)
+        if alias_id in _seen:
+            return False
+        return contains_vocabulary(form.__value__, _seen=_seen | {alias_id})
+    if isinstance(origin, TypeAliasType):
+        alias_id = id(origin)
+        if alias_id not in _seen and contains_vocabulary(
+            origin.__value__, _seen=_seen | {alias_id}
+        ):
+            return True
+    return any(contains_vocabulary(argument, _seen=_seen) for argument in get_args(form))
 
 
 def _form_error(form: object, reason: str, /) -> NoReturn:
@@ -310,6 +322,8 @@ def _union(form: object, arguments: tuple[object, ...], /) -> Contract | None:
     if all(contract is None for contract in compiled):
         return None
     if any(contract is None for contract in compiled):
+        if not contains_vocabulary(form):
+            return None
         _form_error(form, "a union cannot mix contract forms with static-only forms")
     alternatives = tuple(contract for contract in compiled if contract is not None)
     inner = alternatives[0] if len(alternatives) == 1 else UnionContract(alternatives)
@@ -325,6 +339,8 @@ def _fixed_tuple(form: object, arguments: tuple[object, ...], /) -> Contract | N
     if all(contract is None for contract in compiled):
         return None
     if any(contract is None for contract in compiled):
+        if not contains_vocabulary(form):
+            return None
         _form_error(form, "a fixed tuple cannot mix contract and static-only items")
     return FixedTupleContract(
         tuple(contract for contract in compiled if contract is not None)
