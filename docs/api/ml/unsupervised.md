@@ -199,6 +199,14 @@ restoration requires a template with the selected route's evidence shape.
 
 ## Manifold learning
 
+`DiffusionMapRecipe` builds Coifman–Lafon α-normalized Markov diffusion
+embeddings; when `n_neighbors=None`, out-of-sample Nyström extension uses the
+full Gaussian kernel and declares a smooth derivative contract, while finite
+`n_neighbors` declares the hard-neighbor extension contract.
+`ConnectionSpectralEmbeddingRecipe` constructs local-PCA / Procrustes (or
+identity) connection Laplacians, returning both fiber-aligned eigensections and
+gauge-invariant per-node fiber norms under an explicit transductive contract.
+
 ::: phydrax.ml.manifold
     options:
         filters: ["!^_"]

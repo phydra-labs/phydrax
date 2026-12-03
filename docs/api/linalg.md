@@ -5192,3 +5192,53 @@ and should be rescaled with the input when changing units.
 ---
 
 ::: phydrax.linalg.shrink_covariance
+
+## Spectral filters
+
+`SpectralFilterOperator` represents `g(A)` as a composable
+`AbstractLinearOperator` across five closed `SpectralFilterKind` families:
+`"chebyshev"`, `"rational"`, `"heat"`, `"monomial"`, and `"modal"`.
+
+- `chebyshev_filter_action` evaluates `sum_{k=0}^K c_k T_k(A_tilde) v` via the
+  exact three-term recurrence after rescaling `A` from `spectral_bounds=(a, b)`
+  onto `[-1, 1]`.
+- `monomial_filter_action` evaluates the unbounded monomial baseline
+  `sum_{k=0}^K c_k A^k v`; prefer Chebyshev or rational filters at higher
+  degrees where monomial powers become ill-conditioned.
+- `heat_filter_action` evaluates the multi-scale heat filter
+  `sum_j w_j exp(-t_j A) v`. When a `TransformDiagonalRepresentation` is
+  supplied via `spectral`, the combined spectral response executes in a single
+  transform round-trip; otherwise each scale delegates to
+  `matrix_exponential_action` and retains per-scale `MatrixFunctionResult`
+  evidence.
+- `rational_filter_action` evaluates a `PartialFractionRationalFunction` filter
+  `r(A) v` and returns native `RationalFunctionResult` solve evidence.
+- `modal_filter_action` applies an exact modal response
+  `T^{-1} diag(g(lambda)) T v` directly through a
+  `TransformDiagonalRepresentation`.
+
+::: phydrax.linalg.SpectralFilterKind
+
+---
+
+::: phydrax.linalg.SpectralFilterOperator
+
+---
+
+::: phydrax.linalg.chebyshev_filter_action
+
+---
+
+::: phydrax.linalg.monomial_filter_action
+
+---
+
+::: phydrax.linalg.heat_filter_action
+
+---
+
+::: phydrax.linalg.rational_filter_action
+
+---
+
+::: phydrax.linalg.modal_filter_action

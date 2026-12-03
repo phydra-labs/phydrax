@@ -2977,7 +2977,7 @@ every PDE:
 | --- | --- | --- | --- |
 | Stable | `FNO`, `TFNO`, `DeepONet`, `MIONet`, `PODDeepONet` | Stable | Requires a current promoted scenario |
 | Experimental | `HOFNO`, `CNO`, `GraphNeuralOperator`, `SFNO`, `LocalDifferentialOperator`, `LocalGlobalOperator`, `LocalIntegralOperator`, `OperatorAttention`, `SliceAttention`, `AxialOperatorAttention`, `CodomainAttention`, `IFNO`, `AxialFactorizedFNO`, `ConditionalFlowFunctionOperator`, `LinearRecurrentOperator` | Experimental | Requires a current promoted scenario |
-| Research | `Flower`, `UNO`, `DiagonalStateSpaceMixer`, `SelectiveStateSpaceMixer`, `WeightSpaceOperator`, `LatticeEquivariantCNO`, `OrthogonalEquivariantPointCNO`, `LaplaceTemporalOperator`, `GINO`, `FunctionFrameReconstructor`, `GeometryInformedFlower`, `RIGNO`, `GAOT`, `WaveletNeuralOperator`, `MultiwaveletOperator`, `ManifoldSpectralOperator`, `CoordinateConditionedOperator`, `ChemicalConditionalAffineOperator`, `ConditionalFunctionFrameFlowOperator`, `UPT`, `CochainNeuralOperator`, `ABUPT`, `CANTO`, `CoDANO`, `EqGINO`, `InContextOperator`, `GaussianFunctionOperator`, `Poseidon`, `DPOT`, `Transolver`, `TransolverPlusPlus`, `GNOT`, `KoopmanTemporalOperator`, `GreenKernelOperator` | Research | Requires a current promoted scenario |
+| Research | `Flower`, `UNO`, `DiagonalStateSpaceMixer`, `SelectiveStateSpaceMixer`, `WeightSpaceOperator`, `LatticeEquivariantCNO`, `OrthogonalEquivariantPointCNO`, `LaplaceTemporalOperator`, `GINO`, `FunctionFrameReconstructor`, `GeometryInformedFlower`, `RIGNO`, `GAOT`, `WaveletNeuralOperator`, `MultiwaveletOperator`, `ManifoldSpectralOperator`, `CoordinateConditionedOperator`, `ChemicalConditionalAffineOperator`, `ConditionalFunctionFrameFlowOperator`, `UPT`, `CochainNeuralOperator`, `ABUPT`, `CANTO`, `CoDANO`, `EqGINO`, `InContextOperator`, `GaussianFunctionOperator`, `Poseidon`, `DPOT`, `Transolver`, `TransolverPlusPlus`, `GNOT`, `KoopmanTemporalOperator`, `GreenKernelOperator`, `HilbertBundleOperator` | Research | Requires a current promoted scenario |
 
 TFNO is `FNO(factorization="tucker")`. MIONet is a product-fusion `DeepONet`
 with a mapping of branch encoders. POD-DeepONet is a `DeepONet` with a fixed
@@ -3031,6 +3031,7 @@ The benchmark harness enforces the same source/query protocol across families.
 | `DeepONet`, `MIONet`, `PODDeepONet` | Fixed/variable sensors or point clouds | Yes; POD uses its fixed output basis | Function-to-point and multiple-input maps; finite branch–trunk rank, while POD cannot leave its fitted span |
 | `GraphNeuralOperator` | Graph or point geometry | Yes | GraphIR message passing and source-to-query transfer; graph construction and receptive field are part of the model |
 | `CochainNeuralOperator` | Typed cochains on one native metric cell complex | Resolution transfer on a compatible complex relation | Degree-valid native Hilbert-complex routes and optional harmonic projection; requires oriented incidence, an admitted full Gram/Riesz pairing, and declared field semantics |
+| `HilbertBundleOperator` | Graph, simplicial, point cloud, or manifold (optional topology and quadrature; masks supported) | Coincident or shared-topology queries only | Matrix-free sheaf and Hilbert-bundle spectral convolutions with optional fiber codecs; resolution transfer across discretizations is conditional on an inductive transport (`ContinuousConnectionTransport` or `IdentityEdgeTransport`), while transductive per-edge transports remain bound to their training graph |
 | `LocalDifferentialOperator`, `LocalIntegralOperator`, `LocalGlobalOperator` | Coordinates on grids or point clouds | Yes | Local closures and kernels with dimensional radii; finite neighborhoods and sampling quality limit them |
 | `OperatorAttention`, `SliceAttention`, `AxialOperatorAttention`, `CodomainAttention` | Weighted point sets or tensor axes | Cross-attention can use separate queries | Layer primitives rather than complete roadmap models; quadratic, slice, axial, or field-factorization bottlenecks remain |
 | `LaplaceTemporalOperator` | Monotone nonperiodic time samples | Yes in time | Stable causal transients within a pole–residue model class |
@@ -3795,3 +3796,98 @@ unrepresentable or nonpositive denominators. Coarsening reports conservative
 numerator/denominator projection bounds. The returned model is a new immutable
 PyTree with source/target topology IDs; optimizer state must be recreated, and
 no ordinary derivative is claimed through the transition.
+
+---
+
+## Hilbert bundle operators
+
+`HilbertBundleOperator` operates on sections over nodes of a discrete Hilbert
+bundle or cellular sheaf, accepting either native node-entity `OperatorTopology`
+or point-cloud coordinates discretized on the fly via
+`manifold_heat_kernel_graph` (`point_cloud_bandwidth`, `point_cloud_k`,
+`point_cloud_alpha`). Source and query topologies must reference the same
+canonical graph (or coincident point-cloud sample shapes); node and query masks
+are enforced throughout.
+
+Each `HilbertBundleConvLayer` evaluates a matrix-free spectral filter declared by
+`BundleFilterSpec` (`"chebyshev"`, `"monomial"`, `"heat"`, or `"rational"`,
+selected by `BundleFilterKind`) with `"near_identity"` or `"glorot"` weight
+initialization (`BundleInitKind`). When the active edge transport is unitary and
+declares `supports_modal_fast_path=True` (such as `CirculantOrthogonalTransport`,
+`DelayEdgeTransport`, `IdentityEdgeTransport`, or `ContinuousConnectionTransport`
+with `head="circulant"` or `"delay"`), real Chebyshev and monomial layers with
+Euclidean fiber metrics execute through a single `rfft`/`irfft` round-trip.
+
+Transports may be shared across depth or supplied per layer. Resolution transfer
+in the operator contract (`inductive_transport`) is advertised only when every
+layer transport is inductive; transductive per-edge transports reject graphs
+with a different canonical edge count. Optional fiber codecs subclassing
+`AbstractFiberCodec` (`IdentityFiberCodec`, `FourierFiberCodec`,
+`BasisTransformFiberCodec`, and `FunctionFrameFiberCodec`) project sampled fiber
+functions into finite basis coordinates and decode back to fiber samples unless
+`flatten_fiber_readout=True`.
+
+`SheafAlignmentLoss` composes with `fit_operator` to align learned transports
+and sections using either sheaf Dirichlet energy (`mode="dirichlet"`) or
+normalized positive-definite kernel discrepancy (`mode="kernel"`, requiring an
+`AbstractPositiveDefiniteKernel`, selected via `SheafAlignmentMode`).
+`HilbertBundleOperator` is research tier: focused checks cover matrix-free
+spectral convolutions, orthogonal and inductive edge transports, fiber codecs,
+and alignment losses, while broad scientific benchmark qualification remains
+pending. See [Hilbert bundles and cellular sheaves](../../guides_hilbert_bundles.md).
+
+::: phydrax.nn.operator.architectures.HilbertBundleOperator
+    options:
+        members:
+            - __init__
+            - __call__
+            - transport
+            - transport_operator
+
+---
+
+::: phydrax.nn.operator.architectures.HilbertBundleConvLayer
+    options:
+        members:
+            - __init__
+            - __call__
+
+---
+
+::: phydrax.nn.operator.architectures.BundleFilterSpec
+
+---
+
+::: phydrax.nn.operator.architectures.BundleFilterKind
+
+---
+
+::: phydrax.nn.operator.architectures.BundleInitKind
+
+---
+
+::: phydrax.nn.operator.architectures.AbstractFiberCodec
+
+---
+
+::: phydrax.nn.operator.architectures.IdentityFiberCodec
+
+---
+
+::: phydrax.nn.operator.architectures.FourierFiberCodec
+
+---
+
+::: phydrax.nn.operator.architectures.BasisTransformFiberCodec
+
+---
+
+::: phydrax.nn.operator.architectures.FunctionFrameFiberCodec
+
+---
+
+::: phydrax.nn.operator.training.SheafAlignmentLoss
+
+---
+
+::: phydrax.nn.operator.training.SheafAlignmentMode

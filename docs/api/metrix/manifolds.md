@@ -48,6 +48,7 @@ isometric transport.
 | `FixedRankManifold` | Embedded Frobenius | Truncated SVD | Destination tangent projection |
 | `SpecialOrthogonalManifold` | Induced Frobenius | Existing exponential or Cayley SO state retraction | Destination tangent projection |
 | `AffineInvariantSPDManifold` | `tr(X^-1 U X^-1 V)` | Existing congruence/exponential SPD state retraction | Exact affine geodesic parallel transport |
+| `BuresWassersteinSPDManifold` | `0.5 tr(L_P[U] V)` where `L_P[U] P + P L_P[U] = U` | Exact Bures–Wasserstein exponential `(I + L_P[V]) P (I + L_P[V])` | Levi-Civita RK4 geodesic parallel transport |
 
 Stiefel, Grassmann, oblique, and fixed-rank manifolds currently support real matrices.
 Grassmann points are orthonormal representatives; objectives must respect the
@@ -114,6 +115,10 @@ manifolds is explicit through [`ParameterGeometry`](../optim.md#parameter-pytree
 
 ---
 
+::: phydrax.metrix.BuresWassersteinSPDManifold
+
+---
+
 ::: phydrax.metrix.HyperboloidManifold
 
 ---
@@ -163,3 +168,35 @@ use the leaf's real dtype.
 ::: phydrax.metrix.ImmersedRiemannianManifoldAdapter
 
 ::: phydrax.metrix.ComplexEuclideanManifold
+
+## Bures–Wasserstein SPD helpers
+
+`BuresWassersteinSPDManifold` equips real symmetric positive-definite matrices
+with the Otto–Wasserstein metric `g_P(U, V) = 0.5 tr(L_P[U] V)`, where
+`L_P[U]` solves the continuous Lyapunov equation `L P + P L = sym(U)`. The
+manifold uses `egrad_to_rgrad(P, G) = 2 (P sym(G) + sym(G) P)`, retracts via
+the exact exponential `(I + L_P[V]) P (I + L_P[V])`, and transports tangent
+vectors along geodesics via Levi-Civita RK4 integration.
+
+The standalone helpers expose the squared Bures–Wasserstein distance (including
+singular positive-semidefinite inputs with a validity mask), Lyapunov solver,
+optimal Monge map `T` satisfying `T P T = Q`, exact geodesic midpoint,
+fiber Gram matrix and upper-triangular Cholesky whitening factor in the
+Frobenius-orthonormal symmetric vectorization basis, and the isometric
+symmetric vectorization maps `sym_to_isometric_vec` and `isometric_vec_to_sym`.
+
+::: phydrax.metrix.bures_wasserstein_squared_distance
+
+::: phydrax.metrix.bures_wasserstein_lyapunov
+
+::: phydrax.metrix.bures_wasserstein_transport_map
+
+::: phydrax.metrix.bures_wasserstein_geodesic_midpoint
+
+::: phydrax.metrix.bures_wasserstein_fiber_gram
+
+::: phydrax.metrix.bures_wasserstein_whitening_factor
+
+::: phydrax.metrix.sym_to_isometric_vec
+
+::: phydrax.metrix.isometric_vec_to_sym

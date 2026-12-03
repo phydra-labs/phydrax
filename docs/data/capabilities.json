@@ -1,5 +1,5 @@
 {
-  "catalog_id": "6c9de80de021f073e24d6af5e0b215cd34f337fb2e0192624b4b80d247eb1793",
+  "catalog_id": "d9388ed5e858c22ead60116b45d467f7157199ff3a9d4ac96661aa8408f14a70",
   "declarations": [
     {
       "capability": "accelerator.csr-1d",
@@ -52253,6 +52253,28 @@
     {
       "capability": "nn.operator.greenkerneloperator",
       "declaration_id": "e9e60c5ef0adc31f44e1445fb60064217e25fdb8700077eb31d6dcc79b3e192e",
+      "dependencies": [],
+      "disposition": "research",
+      "documentation": [
+        "docs/api/nn/architectures.md"
+      ],
+      "domain_maturity": "research",
+      "evidence": [],
+      "examples": [],
+      "intended_uses": [
+        "operator-learning-research"
+      ],
+      "kind": "capability-declaration",
+      "nonclaims": [
+        "no-scenario-specific-release-profile"
+      ],
+      "owner": "phydrax.nn.operator",
+      "profiles": [],
+      "public_symbols": []
+    },
+    {
+      "capability": "nn.operator.hilbertbundleoperator",
+      "declaration_id": "01af345203b3fc74df67aa50358259a0b5672c8b8ed16129c1d32f89b72e4cf6",
       "dependencies": [],
       "disposition": "research",
       "documentation": [

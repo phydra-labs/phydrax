@@ -929,3 +929,157 @@ Non-Abelian paths use
 order. Matrix gauge-link spaces reference the canonical edge
 `DiscreteFieldSpace` and pointwise Lie-group geometry rather than introducing
 another topology or field owner.
+
+## Manifold heat-kernel graphs and local tangent frames
+
+Manifold discretization primitives build symmetrized heat-kernel graphs with
+Coifman–Lafon density normalization and Belkin–Niyogi scaling, estimate local
+weighted-PCA tangent frames in arbitrary codimension, and compute Singer–Wu
+Procrustes orthogonal edge transports.
+
+::: phydrax.graph.ManifoldGraphConnectivity
+
+---
+
+::: phydrax.graph.KNNSymmetrization
+
+---
+
+::: phydrax.graph.ManifoldHeatKernelResult
+
+---
+
+::: phydrax.graph.manifold_heat_kernel_graph
+
+---
+
+::: phydrax.graph.LocalTangentFrameResult
+
+---
+
+::: phydrax.graph.estimate_local_tangent_frames
+
+---
+
+::: phydrax.graph.ProcrustesTransportEvidence
+
+---
+
+::: phydrax.graph.procrustes_edge_transports
+
+## Matrix-free edge transports
+
+Structured edge transport operators parameterize unitary, orthogonal,
+spectral-circulant, low-rank Woodbury Cayley, general rectangular restriction,
+and inductive continuous-connection maps without materializing dense
+`(E, d, d)` matrices.
+
+::: phydrax.graph.EdgeTransportKind
+
+---
+
+::: phydrax.graph.ContinuousConnectionHead
+
+---
+
+::: phydrax.graph.EdgeTransportContext
+
+---
+
+::: phydrax.graph.TransportOrthogonalityEvidence
+
+---
+
+::: phydrax.graph.AbstractEdgeTransport
+
+---
+
+::: phydrax.graph.IdentityEdgeTransport
+
+---
+
+::: phydrax.graph.DelayEdgeTransport
+
+---
+
+::: phydrax.graph.CirculantOrthogonalTransport
+
+---
+
+::: phydrax.graph.project_to_circulant_orthogonal
+
+---
+
+::: phydrax.graph.DiagonalEdgeTransport
+
+---
+
+::: phydrax.graph.LowRankCayleyTransport
+
+---
+
+::: phydrax.graph.DenseOrthogonalTransport
+
+---
+
+::: phydrax.graph.FixedMatrixEdgeTransport
+
+---
+
+::: phydrax.graph.GeneralRestrictionTransport
+
+---
+
+::: phydrax.graph.ContinuousConnectionTransport
+
+## Cellular sheaves and connection Laplacians
+
+Matrix-free sheaf and connection Laplacians compose directly with
+`phydrax.linalg` spectral filters, solvers, and exponential actions, and bridge
+bijectively to `phydrax.exterior.CoefficientSystem`.
+
+::: phydrax.graph.SheafNormalization
+
+---
+
+::: phydrax.graph.SheafLaplacianEvidence
+
+---
+
+::: phydrax.graph.SheafHolonomyEvidence
+
+---
+
+::: phydrax.graph.SheafLaplacianOperator
+
+---
+
+::: phydrax.graph.sheaf_coboundary_apply
+
+---
+
+::: phydrax.graph.sheaf_dirichlet_energy
+
+---
+
+::: phydrax.graph.sheaf_laplacian_apply
+
+---
+
+::: phydrax.graph.sheaf_laplacian_apply_modal
+
+---
+
+::: phydrax.graph.sheaf_from_bundle_samples
+
+---
+
+::: phydrax.graph.sheaf_heat_flow
+
+---
+
+::: phydrax.graph.sheaf_harmonic_extension
+
+---
+
+::: phydrax.graph.sheaf_holonomy_evidence
