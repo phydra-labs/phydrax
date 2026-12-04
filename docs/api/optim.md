@@ -223,7 +223,11 @@ all-invalid population reports `NO_VALID_CANDIDATES`.
 integer/binary coordinates. `MixedIntegerSolvePolicy` selects one explicit
 `AbstractMixedIntegerMethod`; the default `NativeMixedIntegerBranchAndBound`
 accepts lower bounds only from audited optimal convex relaxations and never
-rounds an incumbent silently. `MixedIntegerCandidate` values from callers or
+rounds an incumbent silently. Optional host MILP methods `SCIPMixedInteger`
+(`phydrax[solvers]`) and `HiGHSMixedInteger` (`phydrax[highs]`, backed by
+`phydrax.backends.HiGHSBackend`) consume the same canonical `LinearProgram`
+representation and pass every returned incumbent through the same independent
+mixed-integer audit. `MixedIntegerCandidate` values from callers or
 learned systems pass `audit_mixed_integer_candidate` before they may initialize
 the incumbent.
 
@@ -294,7 +298,10 @@ An unresolved inner correction can use native, right-preconditioned multi-RHS GM
 at most 32 steps and restart 32. Its target remains relative `16 * eps`, absolute zero;
 a missed inner target is not relabeled as success. Sparse topology, factor analysis,
 and correction/preconditioner planning are host preparation; Newton iterations only
-bind coefficients and reuse the current factor.
+bind coefficients and reuse the current factor. When `phydrax[compute]` is
+installed, host symbolic pattern assembly for augmented sparse KKT and `Aᵀ W A`
+quasi-definite matrices is accelerated natively while enforcing the same symbolic
+budgets and deterministic ordering.
 Reduced refinement and full-direction audits use the same scale-safe norm owner
 as native Krylov and its independent residual certificate. Coordinate rescaling
 prevents overflow or underflow in convergence norms without changing the
@@ -2101,6 +2108,7 @@ their explicit cost checks.
 materialization permission, resource budgets, and failure mode. Available methods are:
 
 - `DensePrimalDualQP`, the native dense predictor-corrector method;
+- optional `HiGHSConvex`, host HiGHS LP, convex QP, and zero/nonnegative conic solver (`phydrax[highs]`, `phydrax.backends.HiGHSBackend`);
 - optional `MPAXraPDHG`, restarted-average PDHG for assembled LP/QP;
 - optional `MPAXr2HPDHG`, reflected restarted Halpern PDHG for LP.
 

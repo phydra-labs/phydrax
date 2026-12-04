@@ -3,6 +3,10 @@
 `phydrax.pgm` provides immutable finite-discrete factor graphs, sparse and open factor
 kernels, bounded exact inference, scheduled/accelerated belief propagation, advanced
 Gibbs-family samplers, MAP bounds, checkpointing, and composable training objectives.
+When `phydrax[compute]` (`phydrax-compute`) is installed, host variable-elimination
+ordering, junction-tree clique construction, hypergraph coloring for chromatic Gibbs
+and LLR parity belief propagation, and Ising Wolff cluster updates (under
+`threefry2x32` keys) are accelerated natively with deterministic fallbacks when absent.
 
 ## Variables, factors, and graph structure
 

@@ -364,3 +364,337 @@ def test_tolerance_is_required_exactly_by_the_gridded_route() -> None:
         NonuniformFourierPlan((8,), 2, route="chunked", tolerance=1e-6)
     with pytest.raises(ValueError, match="route"):
         NonuniformFourierPlan((8,), 2, route="fast")  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValueError, match="route"):
+        NonuniformFourierType3Plan(
+            (0.0,),
+            (1.0,),
+            (0.0,),
+            (1.0,),
+            tolerance=1e-6,
+            route="fast",  # ty: ignore[invalid-argument-type]
+        )
+
+
+def test_finufft_route_fails_cleanly_when_provider_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import phydrax as phx
+    from phydrax.backends import nufft as nufft_backend
+
+    unavailable = phx.backends.BackendAvailability(
+        capabilities=phx.backends.NUFFT_CAPABILITIES,
+        available=False,
+        requirement="install phydrax[nufft]",
+        reason="required module 'finufft' is not installed",
+    )
+    monkeypatch.setattr(nufft_backend, "nufft_availability", lambda: unavailable)
+
+    plan_t1 = NonuniformFourierPlan((8,), 1, route="finufft", tolerance=1e-8)
+    plan_t3 = NonuniformFourierType3Plan(
+        (0.0,), (1.0,), (0.0,), (5.0,), tolerance=1e-8, route="finufft"
+    )
+    assert plan_t1.route == "finufft"
+    assert plan_t3.route == "finufft"
+    with pytest.raises(phx.backends.BackendUnavailableError, match="finufft"):
+        PreparedNonuniformFourier(plan_t1, dtype=jnp.float64)
+    with pytest.raises(phx.backends.BackendUnavailableError, match="finufft"):
+        PreparedNonuniformFourierType3(plan_t3, dtype=jnp.float64)
+
+
+def _install_reference_finufft(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from importlib.machinery import ModuleSpec
+    from types import ModuleType
+
+    import phydrax as phx
+    from phydrax.backends import nufft as nufft_backend
+
+    module = ModuleType("finufft")
+    module.__spec__ = ModuleSpec("finufft", None)
+
+    class _ExactPlan:
+        def __init__(
+            self,
+            nufft_type: int,
+            n_modes_or_dim: tuple[int, ...] | int,
+            *,
+            n_trans: int = 1,
+            eps: float = 1e-12,
+            isign: int = 1,
+            dtype: str = "complex128",
+            modeord: int = 0,
+        ) -> None:
+            self.nufft_type = nufft_type
+            self.n_modes_or_dim = n_modes_or_dim
+            self.n_trans = n_trans
+            self.isign = isign
+            self.dtype = np.dtype(dtype)
+            self.centered = modeord == 0
+            self.pts: dict[str, np.ndarray] = {}
+
+        def setpts(
+            self,
+            x: np.ndarray,
+            y: np.ndarray | None = None,
+            z: np.ndarray | None = None,
+            s: np.ndarray | None = None,
+            t: np.ndarray | None = None,
+            u: np.ndarray | None = None,
+        ) -> None:
+            self.pts = {
+                key: np.asarray(val, dtype=np.float64)
+                for key, val in (
+                    ("x", x),
+                    ("y", y),
+                    ("z", z),
+                    ("s", s),
+                    ("t", t),
+                    ("u", u),
+                )
+                if val is not None
+            }
+
+        def execute(self, data: np.ndarray) -> np.ndarray:
+            arr = np.asarray(data, dtype=self.dtype)
+            if self.nufft_type in (1, 2):
+                assert isinstance(self.n_modes_or_dim, tuple)
+                mode_shape = self.n_modes_or_dim
+                dim = len(mode_shape)
+                coords = np.stack(
+                    [self.pts[axis] for axis in ("x", "y", "z")[:dim]], axis=-1
+                )
+                phase = _phase_matrix(coords, mode_shape, self.isign, self.centered)
+                if self.nufft_type == 1:
+                    if self.n_trans == 1:
+                        return (phase.T @ arr).reshape(mode_shape).astype(self.dtype)
+                    return (
+                        (arr @ phase)
+                        .reshape((self.n_trans, *mode_shape))
+                        .astype(self.dtype)
+                    )
+                if self.n_trans == 1:
+                    return (phase @ arr.reshape(-1)).astype(self.dtype)
+                flat = arr.reshape((self.n_trans, -1))
+                return (flat @ phase.T).astype(self.dtype)
+            assert isinstance(self.n_modes_or_dim, int)
+            dim = self.n_modes_or_dim
+            sources = np.stack(
+                [self.pts[axis] for axis in ("x", "y", "z")[:dim]], axis=-1
+            )
+            targets = np.stack(
+                [self.pts[axis] for axis in ("s", "t", "u")[:dim]], axis=-1
+            )
+            phase = np.exp(1j * self.isign * (targets @ sources.T))
+            if self.n_trans == 1:
+                return (phase @ arr).astype(self.dtype)
+            return (arr @ phase.T).astype(self.dtype)
+
+    setattr(module, "Plan", _ExactPlan)
+    monkeypatch.setitem(sys.modules, "finufft", module)
+    availability = phx.backends.BackendAvailability(
+        capabilities=phx.backends.NUFFT_CAPABILITIES,
+        available=True,
+        requirement="install phydrax[nufft]",
+        reason="exact reference finufft mock",
+        versions=(("finufft", "2.3.0-mock"),),
+    )
+    monkeypatch.setattr(nufft_backend, "nufft_availability", lambda: availability)
+
+
+@pytest.mark.parametrize(
+    ("mode_shape", "sign", "centered"),
+    [
+        pytest.param((11,), 1, True, id="1d-centered-plus"),
+        pytest.param((7, 5), -1, False, id="2d-uncentered-minus"),
+        pytest.param((4, 3, 5), 1, True, id="3d-centered-plus"),
+    ],
+)
+def test_finufft_type1_and_type2_primal_jvp_vjp_match_direct_route(
+    monkeypatch: pytest.MonkeyPatch,
+    mode_shape: tuple[int, ...],
+    sign: int,
+    centered: bool,
+) -> None:
+    _install_reference_finufft(monkeypatch)
+    rng = np.random.default_rng(101)
+    dim = len(mode_shape)
+    points = jnp.asarray(rng.uniform(-6.0, 6.0, (17, dim)), dtype=jnp.float64)
+    strengths = jnp.asarray(
+        rng.normal(size=(17, 2)) + 1j * rng.normal(size=(17, 2)),
+        dtype=jnp.complex128,
+    )
+    coeffs = jnp.asarray(
+        rng.normal(size=(*mode_shape, 2)) + 1j * rng.normal(size=(*mode_shape, 2)),
+        dtype=jnp.complex128,
+    )
+    d_points = jnp.asarray(rng.normal(size=points.shape), dtype=jnp.float64)
+    d_strengths = jnp.asarray(
+        rng.normal(size=strengths.shape) + 1j * rng.normal(size=strengths.shape),
+        dtype=jnp.complex128,
+    )
+    d_coeffs = jnp.asarray(
+        rng.normal(size=coeffs.shape) + 1j * rng.normal(size=coeffs.shape),
+        dtype=jnp.complex128,
+    )
+    ct_modes = jnp.asarray(
+        rng.normal(size=coeffs.shape) + 1j * rng.normal(size=coeffs.shape),
+        dtype=jnp.complex128,
+    )
+    ct_pts = jnp.asarray(
+        rng.normal(size=strengths.shape) + 1j * rng.normal(size=strengths.shape),
+        dtype=jnp.complex128,
+    )
+
+    # Type 1 parity (primal, JVP, VJP, JIT)
+    t1_direct = PreparedNonuniformFourier(
+        NonuniformFourierPlan(
+            mode_shape, 1, sign=sign, centered=centered, route="direct"
+        ),
+        dtype=jnp.float64,
+    )
+    t1_finufft = PreparedNonuniformFourier(
+        NonuniformFourierPlan(
+            mode_shape, 1, sign=sign, centered=centered, route="finufft", tolerance=1e-12
+        ),
+        dtype=jnp.float64,
+    )
+    ref_t1, ref_t1_jvp = jax.jvp(
+        t1_direct.type1, (points, strengths), (d_points, d_strengths)
+    )
+    got_t1, got_t1_jvp = jax.jit(
+        lambda p, s, dp, ds: jax.jvp(t1_finufft.type1, (p, s), (dp, ds))
+    )(points, strengths, d_points, d_strengths)
+    assert _relative_error(got_t1, np.asarray(ref_t1)) <= 1e-12
+    assert _relative_error(got_t1_jvp, np.asarray(ref_t1_jvp)) <= 1e-12
+
+    _, ref_t1_vjp = jax.vjp(t1_direct.type1, points, strengths)
+    _, got_t1_vjp = jax.vjp(t1_finufft.type1, points, strengths)
+    ref_dp1, ref_ds1 = ref_t1_vjp(ct_modes)
+    got_dp1, got_ds1 = got_t1_vjp(ct_modes)
+    assert _relative_error(got_dp1, np.asarray(ref_dp1)) <= 1e-12
+    assert _relative_error(got_ds1, np.asarray(ref_ds1)) <= 1e-12
+
+    # Type 2 parity (primal, JVP, VJP, JIT)
+    t2_direct = PreparedNonuniformFourier(
+        NonuniformFourierPlan(
+            mode_shape, 2, sign=sign, centered=centered, route="direct"
+        ),
+        dtype=jnp.float64,
+    )
+    t2_finufft = PreparedNonuniformFourier(
+        NonuniformFourierPlan(
+            mode_shape, 2, sign=sign, centered=centered, route="finufft", tolerance=1e-12
+        ),
+        dtype=jnp.float64,
+    )
+    ref_t2, ref_t2_jvp = jax.jvp(t2_direct.type2, (points, coeffs), (d_points, d_coeffs))
+    got_t2, got_t2_jvp = jax.jit(
+        lambda p, c, dp, dc: jax.jvp(t2_finufft.type2, (p, c), (dp, dc))
+    )(points, coeffs, d_points, d_coeffs)
+    assert _relative_error(got_t2, np.asarray(ref_t2)) <= 1e-12
+    assert _relative_error(got_t2_jvp, np.asarray(ref_t2_jvp)) <= 1e-12
+
+    _, ref_t2_vjp = jax.vjp(t2_direct.type2, points, coeffs)
+    _, got_t2_vjp = jax.vjp(t2_finufft.type2, points, coeffs)
+    ref_dp2, ref_dc2 = ref_t2_vjp(ct_pts)
+    got_dp2, got_dc2 = got_t2_vjp(ct_pts)
+    assert _relative_error(got_dp2, np.asarray(ref_dp2)) <= 1e-12
+    assert _relative_error(got_dc2, np.asarray(ref_dc2)) <= 1e-12
+
+
+@pytest.mark.parametrize("sign", [1, -1], ids=["plus", "minus"])
+def test_finufft_type3_primal_jvp_vjp_and_box_support(
+    monkeypatch: pytest.MonkeyPatch, sign: int
+) -> None:
+    _install_reference_finufft(monkeypatch)
+    rng = np.random.default_rng(202)
+    sources = jnp.asarray(rng.uniform(-1.5, 1.5, (15, 2)), dtype=jnp.float64)
+    targets = jnp.asarray(rng.uniform(-4.0, 4.0, (11, 2)), dtype=jnp.float64)
+    strengths = jnp.asarray(
+        rng.normal(size=(15, 2)) + 1j * rng.normal(size=(15, 2)),
+        dtype=jnp.complex128,
+    )
+    d_sources = jnp.asarray(rng.normal(size=sources.shape), dtype=jnp.float64)
+    d_targets = jnp.asarray(rng.normal(size=targets.shape), dtype=jnp.float64)
+    d_strengths = jnp.asarray(
+        rng.normal(size=strengths.shape) + 1j * rng.normal(size=strengths.shape),
+        dtype=jnp.complex128,
+    )
+    cotangent = jnp.asarray(
+        rng.normal(size=(11, 2)) + 1j * rng.normal(size=(11, 2)),
+        dtype=jnp.complex128,
+    )
+
+    def direct_type3(src: jax.Array, vals: jax.Array, tgt: jax.Array) -> jax.Array:
+        phase = jnp.exp(
+            jnp.asarray(1j * sign, dtype=vals.dtype) * (tgt @ src.T).astype(vals.dtype)
+        )
+        return phase @ vals
+
+    plan = NonuniformFourierType3Plan(
+        (0.0, 0.0),
+        (2.0, 2.0),
+        (0.0, 0.0),
+        (5.0, 5.0),
+        tolerance=1e-12,
+        sign=sign,
+        route="finufft",
+    )
+    prepared = PreparedNonuniformFourierType3(plan, dtype=jnp.float64)
+
+    def finufft_values(src: jax.Array, vals: jax.Array, tgt: jax.Array) -> jax.Array:
+        return prepared.apply(src, vals, tgt).values
+
+    ref_val, ref_jvp = jax.jvp(
+        direct_type3, (sources, strengths, targets), (d_sources, d_strengths, d_targets)
+    )
+    got_val, got_jvp = jax.jvp(
+        finufft_values, (sources, strengths, targets), (d_sources, d_strengths, d_targets)
+    )
+    assert _relative_error(got_val, np.asarray(ref_val)) <= 1e-12
+    assert _relative_error(got_jvp, np.asarray(ref_jvp)) <= 1e-12
+
+    _, ref_vjp = jax.vjp(direct_type3, sources, strengths, targets)
+    _, got_vjp = jax.vjp(finufft_values, sources, strengths, targets)
+    ref_dsrc, ref_dval, ref_dtgt = ref_vjp(cotangent)
+    got_dsrc, got_dval, got_dtgt = got_vjp(cotangent)
+    assert _relative_error(got_dsrc, np.asarray(ref_dsrc)) <= 1e-12
+    assert _relative_error(got_dval, np.asarray(ref_dval)) <= 1e-12
+    assert _relative_error(got_dtgt, np.asarray(ref_dtgt)) <= 1e-12
+
+    # Preserves supported box validation!
+    out_box_targets = jnp.asarray(
+        [[1.0, 1.0], [6.0, 0.0], [-5.0, 4.9]], dtype=jnp.float64
+    )
+    res_in = prepared.apply(sources, strengths, out_box_targets)
+    assert np.array_equal(np.asarray(res_in.supported), [True, False, True])
+    out_box_sources = sources.at[0, 0].set(3.0)
+    res_out = prepared.apply(out_box_sources, strengths, out_box_targets)
+    assert not bool(jnp.any(res_out.supported))
+
+
+def test_live_finufft_route_parity_when_installed() -> None:
+    pytest.importorskip("finufft")
+
+    rng = np.random.default_rng(303)
+    points = jnp.asarray(rng.uniform(-np.pi, np.pi, (25, 2)), dtype=jnp.float64)
+    coeffs = jnp.asarray(
+        rng.normal(size=(8, 6, 2)) + 1j * rng.normal(size=(8, 6, 2)),
+        dtype=jnp.complex128,
+    )
+    direct = PreparedNonuniformFourier(
+        NonuniformFourierPlan((8, 6), 2, sign=1, centered=True, route="direct"),
+        dtype=jnp.float64,
+    )
+    finufft_prep = PreparedNonuniformFourier(
+        NonuniformFourierPlan(
+            (8, 6), 2, sign=1, centered=True, route="finufft", tolerance=1e-11
+        ),
+        dtype=jnp.float64,
+    )
+    assert (
+        _relative_error(
+            finufft_prep.type2(points, coeffs), np.asarray(direct.type2(points, coeffs))
+        )
+        <= 1e-10
+    )

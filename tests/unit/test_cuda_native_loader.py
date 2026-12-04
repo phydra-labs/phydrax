@@ -753,3 +753,38 @@ def test_graph_pipeline_and_ray_trace_component_registrations(
     lib_path.parent.mkdir(parents=True)
     lib_path.write_bytes(b"fixture")
     assert module.component_library(component) == lib_path
+
+
+def test_cusparse_precond_component_registration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected_handlers = tuple(
+        f"phydrax_cusparse_precond_{operation}_{dtype}"
+        for operation in ("analyze", "factor", "solve")
+        for dtype in ("f32", "f64", "c64", "c128")
+    ) + ("phydrax_cusparse_precond_release",)
+    assert native.CUDA_NATIVE_HANDLERS["cusparse_precond"] == expected_handlers
+    assert len(expected_handlers) == 13
+    setting = native._SETTINGS["cusparse_precond"]
+    assert setting == "cuda_cusparse_precond"
+    assert native.LIBRARY_ENVIRONMENT[setting] == "PHYDRAX_CUDA_CUSPARSE_PRECOND_LIBRARY"
+    manifest_mod_path = (
+        Path(__file__).resolve().parents[2]
+        / "native/cuda13/python/phydrax_cuda13/__init__.py"
+    )
+    spec = native.importlib.util.spec_from_file_location(
+        "_test_cuda13_cusparse_precond", manifest_mod_path
+    )
+    assert spec is not None and spec.loader is not None
+    module = native.importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "__file__", str(tmp_path / "__init__.py"))
+    lib_rel = "lib/libphydrax_cuda_cusparse_precond.so"
+    (tmp_path / "components.json").write_text(
+        json.dumps({"cusparse_precond": lib_rel}), encoding="utf-8"
+    )
+    lib_path = tmp_path / lib_rel
+    lib_path.parent.mkdir(parents=True)
+    lib_path.write_bytes(b"fixture")
+    assert module.component_library("cusparse_precond") == lib_path

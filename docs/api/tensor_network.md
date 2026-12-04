@@ -41,6 +41,8 @@ precision, approximation, resource, physicality, persistence, and maturity contr
 
 ::: phydrax.tensor_network.SlicedContractionPlan
 
+::: phydrax.tensor_network.suggest_slice_labels
+
 ::: phydrax.tensor_network.PreparedSlicedContraction
 
 ::: phydrax.tensor_network.prepare_sliced_contraction
@@ -53,6 +55,14 @@ An execution policy selects a device-local implementation without changing
 `phydrax.ein.contract`. Imported paths, bounded shape-only cuTensorNet planning,
 and numeric execution are separate choices. Installing optional libraries never
 changes the native default.
+
+`plan_contraction` supports native `optimizer="greedy"`, `"optimal"`, and
+`"hypergraph"` (recursive hypergraph-partitioning path search), while
+`suggest_slice_labels` selects contraction indices to meet a target peak
+intermediate-tensor size. When `phydrax[compute]` (`phydrax-compute`) is
+installed, hypergraph path planning, automatic slice-label selection, Abelian
+sector planning, and SU(2) Clebsch–Gordan/Wigner evaluations are accelerated
+natively with deterministic pure-Python fallbacks when absent.
 
 Prepared slice bindings retain dynamic operands and one admitted residual
 executor. Native host checkpoint/placement orchestration is not a JAX transform:

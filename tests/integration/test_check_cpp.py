@@ -48,6 +48,12 @@ def test_first_party_cpp_discovery_covers_native_and_excludes_third_party() -> N
     assert "native/meshcore/src/predicates.cpp" in files
     assert "native/meshcore/include/phydrax_meshcore.h" in files
     assert "native/meshcore/tests/test_predicates.cpp" in files
+    assert "native/compute/include/phx_compute_base.h" in files
+    assert "native/compute/src/base/base_capi.cpp" in files
+    assert "native/compute/tests/test_compute_base.cpp" in files
+    assert "native/libcint_ffi/include/phx_libcint.h" in files
+    assert "native/libcint_ffi/src/libcint_ffi.cpp" in files
+    assert "native/libcint_ffi/tests/test_libcint_ffi.cpp" in files
     assert "native/cuda/src/common/capi.cpp" in files
     assert "native/cuda/include/phydrax_cuda.h" in files
     assert "tools/metal_ioreport_probe.cpp" in files
@@ -164,6 +170,8 @@ def test_clang_tidy_flags_real_defect_and_passes_after_fix(tmp_path: Path) -> No
 
 def test_parse_lint_target_refuses_unknown_selector() -> None:
     assert check_cpp._parse_lint_target("meshcore") == "meshcore"
+    assert check_cpp._parse_lint_target("compute") == "compute"
+    assert check_cpp._parse_lint_target("libcint") == "libcint"
     assert check_cpp._parse_lint_target("standalone") == "standalone"
     assert check_cpp._parse_lint_target("all") == "all"
     with pytest.raises(SystemExit):

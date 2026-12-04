@@ -140,6 +140,15 @@ and compared against coordinates, connectivity, and fields before publication.
 Multi-file profiles such as XDMF and OpenFOAM `polyMesh` publish a complete
 bounded resource set. An unsupported profile does not select another codec.
 
+When `phydrax[meshcore]` (`phydrax-meshcore`) is installed, native C++20 codecs
+transparently accelerate STEP/IGES bulk geometry extractors, OpenCASCADE `.brep`
+text parsing and serialization, OpenFOAM `polyMesh` ASCII/binary codecs, Gmsh
+MSH 4.1/2.2 parsers, STL/OBJ/OFF/PLY surface codecs, VTK/VTKHDF polyhedral cell
+streams, NanoVDB binary encoding/header decoding/voxel sampling, Urban GIS
+polygon pruning and triangulation, and hardware-accelerated ASTM E57 CRC-32C
+checksums while preserving identical bounded-resource limits and deterministic
+pure-Python fallbacks.
+
 Use geometry-appropriate VTK-family products:
 
 - VTU for unstructured cells;

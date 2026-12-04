@@ -199,8 +199,9 @@ and required explicit release. `BackendTransferEvidence` records host-to-device 
 device-to-host bytes, and explicit synchronization count for each result.
 
 `BackendAvailability.environment_issues` is a tuple of `CudaEnvironmentIssue`
-records (empty by default). cuDSS, AmgX, and QUDA load lazily from the matching
-CUDA companion wheel, with version, component, handler, and CUDA-major checks.
+records (empty by default). cuDSS, AmgX, QUDA, and `cusparse_precond` load lazily
+from the matching CUDA companion wheel, with version, component, handler, and
+CUDA-major checks.
 NVIDIA dependencies are preloaded by absolute path from installed NVIDIA wheels,
 not selected through `LD_LIBRARY_PATH`. GPU-direct mpi4jax remains user-provided
 and must match JAX's CUDA major.
@@ -612,7 +613,96 @@ route until an external exact proof artifact is verified.
 
 ::: phydrax.backends.prepare_scip
 
+## HiGHS linear, quadratic, and mixed-integer programming
+
+HiGHS is an optional host LP, convex QP, and MILP provider installed with
+`phydrax[highs]` (`highspy>=1.10.0,<2`) and exposed lazily through
+`phydrax.backends.highs` and `phydrax.backends`. `HiGHSPlan` fixes deterministic
+solver tolerances, iteration/node limits, presolve, seed, and thread count
+(default `threads=1`). Optimization callers select it explicitly via
+`phydrax.optim.HiGHSConvex` (for LP, convex QP, and zero/nonnegative conic
+programs) or `phydrax.optim.HiGHSMixedInteger` (for MILP); every returned primal
+and dual solution or incumbent passes Phydrax's independent audit.
+
+::: phydrax.backends.HiGHSBackend
+
 ---
+
+::: phydrax.backends.HiGHSPlan
+
+---
+
+::: phydrax.backends.PreparedHiGHS
+
+---
+
+::: phydrax.backends.highs_availability
+
+---
+
+::: phydrax.backends.prepare_highs
+
+## FINUFFT and cuFINUFFT nonuniform Fourier transforms
+
+`phydrax.backends.nufft` provides lazy host (`finufft`) and optional CUDA
+(`cufinufft`) inspection and execution boundaries for Type-1, Type-2, and Type-3
+nonuniform Fourier transforms. Install `phydrax[nufft]` and select
+`route="finufft"` explicitly on `NonuniformFourierPlan` or
+`NonuniformFourierType3Plan`; installing `finufft` never alters native `"direct"`,
+`"chunked"`, or `"gridded"` routes. `cufinufft_availability()` respects the CUDA
+environment gate and requires a CUDA JAX runtime.
+
+::: phydrax.backends.FINUFFTBackend
+
+---
+
+::: phydrax.backends.CuFINUFFTBackend
+
+---
+
+::: phydrax.backends.nufft_availability
+
+---
+
+::: phydrax.backends.cufinufft_availability
+
+---
+
+::: phydrax.backends.require_finufft
+
+---
+
+::: phydrax.backends.require_cufinufft
+
+## FLINT exact arithmetic and symbolic algebra
+
+`phydrax.backends.flint` is an optional runtime-only host boundary to
+`python-flint` (LGPL-3.0, installed separately via `phydrax[flint]` and never
+bundled in Phydrax wheels). It exposes exact integer rank, determinant, and Smith
+invariant factors, exact rational linear solves, univariate polynomial GCD,
+square-free decomposition, resultant, discriminant, and real-root isolation, as
+well as `prepare_flint_symbolic` / `execute_flint_symbolic` for
+`phydrax.algebraic.ExactSymbolicPlan`. When `python-flint` is absent,
+`flint_availability().available` is false and pure-Python exact arithmetic
+remains canonical.
+
+::: phydrax.backends.FLINTBackend
+
+---
+
+::: phydrax.backends.flint_availability
+
+---
+
+::: phydrax.backends.require_flint
+
+---
+
+::: phydrax.backends.prepare_flint_symbolic
+
+---
+
+::: phydrax.backends.execute_flint_symbolic
 
 ---
 

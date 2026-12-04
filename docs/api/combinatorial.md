@@ -23,13 +23,15 @@ including overflowing signed/unsigned 64-bit indices, return `INVALID_SOURCE`
 without executing the host provider.
 
 
-The default **`host-dijkstra`** method intentionally synchronizes host/device
-execution using `jax.pure_callback` and SciPy sparse Dijkstra. Its callback
-constructs a minimum-hop tight forest, resolving the remaining tie by original
-edge ID. The callback is sequential under `vmap`; accelerator-resident inputs
-must transfer to the host. Device certificates use native sparse relation
+The default **`host-dijkstra`** method runs on the CPU backend via a native
+CPU XLA FFI Dijkstra kernel when `phydrax[compute]` (`phydrax-compute`) is
+installed (avoiding Python callback dispatch while executing inside compiled CPU
+XLA programs), and falls back to `jax.pure_callback` with SciPy sparse Dijkstra
+otherwise (or on accelerator backends, where accelerator-resident inputs transfer
+to the host). Both paths construct the same minimum-hop tight forest, resolving
+remaining ties by original edge ID. Device certificates use native sparse relation
 reductions. `sweeps=1` denotes one provider invocation, not one graph sweep;
-`work` counts valid input routes inspected (not SciPy heap operations).
+`work` counts valid input routes inspected (not heap operations).
 Results preserve the static `method` and `host_synchronization` provenance.
 
 Both methods enforce `maximum_work` (default 10 million) before execution.

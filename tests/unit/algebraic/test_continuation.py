@@ -281,18 +281,23 @@ def test_replay_succeeds_without_numerical_candidate_evaluation(
 
 
 def test_native_solve_refusal_does_not_publish_a_root_proof() -> None:
-    # Mathematically regular, but the native LU rank policy refuses a tiny pivot.
+    # Mathematically regular over Q, but the scale-invariant native LU rank
+    # policy refuses a pivot that is below eps * n * max(|J|).
     scale = Fraction(1, 2**100)
     system = algebraic.ExactSparsePolynomialSystem.from_coo(
-        ("x", "t"), ("f",), (0, 0), ((1, 0), (0, 1)), (scale, -scale)
+        ("x", "y", "t"),
+        ("f", "g"),
+        (0, 0, 1, 1),
+        ((1, 0, 0), (0, 0, 1), (0, 1, 0), (0, 0, 1)),
+        (1, -1, scale, -scale),
     )
     result = algebraic.track_polynomial_branch(
         system,
         parameter="t",
-        unknowns=("x",),
+        unknowns=("x", "y"),
         start=1,
         target=1,
-        initial_box=((1, 1),),
+        initial_box=((1, 1), (1, 1)),
         maximum_step=1,
     )
     assert not result.complete and result.proved_until is None

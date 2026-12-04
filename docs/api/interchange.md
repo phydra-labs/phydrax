@@ -33,6 +33,18 @@ Native model persistence exposes `save_brep_archive` and `load_brep_archive`
 for B-Rep models, and `save_composition_archive` and `load_composition_archive`
 for lifecycle compositions.
 
+When the optional `phydrax[meshcore]` companion (`phydrax-meshcore`) is
+installed, host file codecs transparently accelerate supported native profiles
+while preserving the exact bounded-resource admission, validation, and
+`AdapterReport` contracts (falling back to pure-Python codecs when absent):
+STEP/IGES bulk geometry extractors, OpenCASCADE `.brep` text parsing and
+serialization, OpenFOAM `polyMesh` ASCII/binary readers and writers, Gmsh MSH
+4.1/2.2 node/element/entity parsers, STL/OBJ/OFF/PLY surface codecs, VTK/VTKHDF
+polyhedral cell stream codecs and cell splitting, NanoVDB 5-4-3 binary
+encoding/header decoding/voxel sampling, Urban GIS LOD2 polygon pruning and
+ear-clipping triangulation, and hardware-accelerated ASTM E57 CRC-32C checksum
+verification.
+
 ::: phydrax.interchange.save_brep_archive
 
 ---

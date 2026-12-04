@@ -532,3 +532,73 @@ def test_ambiguous_coincident_interfaces_stop_without_continuation() -> None:
     np.testing.assert_allclose(result.volume_absorbed_power, 0.0)
     np.testing.assert_allclose(result.live_power, 0.0)
     np.testing.assert_allclose(result.power_ledger_residual, 0.0)
+
+
+def test_sparse_surface_ids_preserve_gaps_and_enforce_group_consistency() -> None:
+    vertices, triangles = _planes((0.0, 2.0))
+    sparse_ids = jnp.asarray([1, 1, 4, 4], dtype=jnp.int32)
+    kinds = jnp.asarray(
+        [
+            int(NonSequentialSurfaceKind.DIELECTRIC),
+            int(NonSequentialSurfaceKind.DIELECTRIC),
+            int(NonSequentialSurfaceKind.ABSORBER),
+            int(NonSequentialSurfaceKind.ABSORBER),
+        ],
+        dtype=jnp.int32,
+    )
+    surfaces = NonSequentialSurfaceTable(
+        vertices,
+        triangles,
+        jnp.asarray([0, 0, 1, 1], dtype=jnp.int32),
+        jnp.asarray([1, 1, 1, 1], dtype=jnp.int32),
+        jnp.asarray([1.0, 1.0], dtype=jnp.float64),
+        surface_ids=sparse_ids,
+        surface_kinds=kinds,
+    )
+    assert surfaces.surface_count == 5
+    np.testing.assert_array_equal(surfaces.surface_ids, sparse_ids)
+
+    result = trace_nonsequential_optics(
+        prepare_nonsequential_optics(
+            NonSequentialOpticsPlan(surfaces, maximum_interactions=2, branch_capacity=2)
+        ),
+        _single_ray(),
+        jnp.asarray([1.0], dtype=jnp.float64),
+        jnp.asarray([0], dtype=jnp.int32),
+    )
+    np.testing.assert_allclose(
+        result.surface_absorbed_power,
+        [[0.0, 0.0, 0.0, 0.0, 1.0]],
+        rtol=2e-6,
+    )
+    np.testing.assert_allclose(result.power_ledger_residual, 0.0, atol=2e-6)
+
+    with pytest.raises(ValueError, match="share medium sides"):
+        NonSequentialSurfaceTable(
+            vertices,
+            triangles,
+            jnp.asarray([0, 1, 1, 1], dtype=jnp.int32),
+            jnp.asarray([1, 1, 1, 1], dtype=jnp.int32),
+            jnp.asarray([1.0, 1.0], dtype=jnp.float64),
+            surface_ids=sparse_ids,
+            surface_kinds=kinds,
+        )
+
+    with pytest.raises(ValueError, match="share every optical role"):
+        NonSequentialSurfaceTable(
+            vertices,
+            triangles,
+            jnp.asarray([0, 0, 1, 1], dtype=jnp.int32),
+            jnp.asarray([1, 1, 1, 1], dtype=jnp.int32),
+            jnp.asarray([1.0, 1.0], dtype=jnp.float64),
+            surface_ids=sparse_ids,
+            surface_kinds=jnp.asarray(
+                [
+                    int(NonSequentialSurfaceKind.DIELECTRIC),
+                    int(NonSequentialSurfaceKind.ABSORBER),
+                    int(NonSequentialSurfaceKind.ABSORBER),
+                    int(NonSequentialSurfaceKind.ABSORBER),
+                ],
+                dtype=jnp.int32,
+            ),
+        )

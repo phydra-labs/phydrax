@@ -171,7 +171,8 @@ trajectory radiation. `NonuniformFourierPlan` covers Type 1
 (`f_k = sum_j c_j exp(i sign k.x_j)`) and Type 2
 (`c_j = sum_k f_k exp(i sign k.x_j)`) in one to three dimensions with integer
 modes and `2 pi`-periodic coordinates. Routes are `"direct"` and `"chunked"`
-(exact sums) and `"gridded"`, which requires `tolerance`: it spreads with the
+(exact sums), `"gridded"`, and optional `"finufft"`. The `"gridded"` route
+requires `tolerance`: it spreads with the
 exponential-of-semicircle kernel of Barnett, Magland and af Klinteberg (2019)
 onto a twofold oversampled grid, applies an FFT, and divides by the kernel
 Fourier transform evaluated by Gauss–Legendre quadrature. Half of the requested
@@ -180,9 +181,20 @@ evenly over the axes; each axis uses width
 `ceil(log10(1 / axis_tolerance)) + 1` and `beta = 2.30 * width`.
 `NonuniformFourierType3Plan` evaluates `f_k = sum_j c_j exp(i sign s_k.x_j)`
 for sources and targets in declared boxes with the same kernel and a gridded
-Type-2 inner transform; the spreading and inner stages each receive half of
-the tolerance. Its result carries a per-target `supported` mask that
-is false outside the declared boxes.
+Type-2 inner transform (or `route="finufft"`); the spreading and inner stages
+each receive half of the tolerance. Its result carries a per-target `supported`
+mask that is false outside the declared boxes.
+
+Selecting `route="finufft"` delegates execution to the optional `phydrax[nufft]`
+provider (`finufft` on CPU, or `cufinufft` on CUDA when installed; see
+`phydrax.backends.nufft_availability()` and `cufinufft_availability()`) with
+default tolerances `1e-6` (`float32`) and `1e-12` (`float64`) when `tolerance`
+is omitted. Both Type-1/2 and Type-3 `"finufft"` routes define exact first-order
+custom JVP and VJP rules: strengths/coefficients differentiate linearly via the
+adjoint transform (`jax.custom_derivatives.linear_call`), while nonuniform point
+coordinates differentiate via mode-weighted transforms without falling back to
+finite differences. Missing `finufft` raises `BackendUnavailableError` rather
+than silently substituting `"gridded"` or `"direct"`.
 
 Preparation takes an explicit real `dtype`; a tolerance below about 100 ulps
 of that dtype is refused. Gridded plans refuse fine grids above
