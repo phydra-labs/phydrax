@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 from jax import Array
 
+from phydrax.backends import clarabel_availability
 from phydrax.control.games._information import GaussianBelief
 from phydrax.control.stochastic._belief_lqg import CentralizedLQGStatus
 from phydrax.dynamics import DiscreteStepContext, TimeGrid
@@ -206,28 +207,29 @@ def test_obizhaeva_wang_exact_analytic_discrete_optimum() -> None:
         atol=1.0e-11,
     )
 
-    scalar_prop = TransientPropagatorModel(
-        jnp.asarray([1.0 / depth], dtype=jnp.float64),
-        jnp.asarray([resilience], dtype=jnp.float64),
-        model_id="scalar-transient",
-    )
-    scalar_result = solve_transient_execution_control(
-        scalar_prop,
-        grid,
-        jnp.asarray([initial_inventory], dtype=jnp.float64),
-        plan=TransientExecutionPlan(
-            solver_backend="clarabel",
-            solver_tolerance=1.0e-10,
-            plan_id="ow-clarabel",
-        ),
-    )
-    assert bool(scalar_result.converged)
-    np.testing.assert_allclose(
-        np.asarray(scalar_result.trade_schedule[:, 0], dtype=np.float64),
-        exact_schedule,
-        rtol=0.0,
-        atol=1.0e-7,
-    )
+    if clarabel_availability().available:
+        scalar_prop = TransientPropagatorModel(
+            jnp.asarray([1.0 / depth], dtype=jnp.float64),
+            jnp.asarray([resilience], dtype=jnp.float64),
+            model_id="scalar-transient",
+        )
+        scalar_result = solve_transient_execution_control(
+            scalar_prop,
+            grid,
+            jnp.asarray([initial_inventory], dtype=jnp.float64),
+            plan=TransientExecutionPlan(
+                solver_backend="clarabel",
+                solver_tolerance=1.0e-10,
+                plan_id="ow-clarabel",
+            ),
+        )
+        assert bool(scalar_result.converged)
+        np.testing.assert_allclose(
+            np.asarray(scalar_result.trade_schedule[:, 0], dtype=np.float64),
+            exact_schedule,
+            rtol=0.0,
+            atol=1.0e-7,
+        )
 
 
 def test_multi_asset_propagator_scan_jit_and_quadratic_identity() -> None:
@@ -520,6 +522,9 @@ def test_multi_asset_cross_impact_bounds_hedging_and_target_tracking() -> None:
 
 
 def test_power_cone_three_halves_temporary_impact_beats_twap() -> None:
+    availability = clarabel_availability()
+    if not availability.available:
+        pytest.skip(availability.reason)
     num_steps = 8
     grid = TimeGrid(
         jnp.linspace(0.0, 2.0, num_steps + 1, dtype=jnp.float64),

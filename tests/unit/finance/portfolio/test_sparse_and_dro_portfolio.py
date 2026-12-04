@@ -16,7 +16,11 @@ import numpy as np
 import pytest
 from scipy.optimize import linprog, minimize
 
-from phydrax.backends import BackendUnavailableError, mpax_availability
+from phydrax.backends import (
+    BackendUnavailableError,
+    clarabel_availability,
+    mpax_availability,
+)
 from phydrax.finance.core import FinanceEvidenceBinding, PhysicalLaw
 from phydrax.finance.portfolio import (
     compile_portfolio_problem,
@@ -69,6 +73,9 @@ def _law(law_id: str = "synthetic-law") -> PhysicalLaw:
 
 
 def _clarabel_policy(*, tolerance: float = 1e-8, steps: int = 200) -> ConvexSolvePolicy:
+    availability = clarabel_availability()
+    if not availability.available:
+        pytest.skip(availability.reason)
     return ConvexSolvePolicy(
         ClarabelInteriorPoint(presolve=False),
         termination=ConvexTermination(
@@ -876,25 +883,28 @@ def test_sparse_500_asset_factor_portfolio_compiles_and_solves() -> None:
     assert constraint_nnz < 5_000
     assert quadratic_nnz == n_assets + n_factors * n_factors
 
-    clarabel_result = solve_portfolio_problem(
-        compiled,
-        policy=_clarabel_policy(tolerance=1e-7),
-        feasibility_tolerance=1e-5,
-    )
     native_result = solve_portfolio_problem(
         compiled,
         policy=_native_conic_policy(tolerance=1e-7, steps=80, newton="factorized"),
         feasibility_tolerance=1e-5,
     )
-    assert bool(clarabel_result.certificate.certified)
     assert bool(native_result.certificate.certified)
-    np.testing.assert_allclose(
-        native_result.decision.weights, clarabel_result.decision.weights, atol=1e-4
-    )
-    assert float(native_result.decision.objective) == pytest.approx(
-        float(clarabel_result.decision.objective), abs=1e-5
-    )
-    weights = np.asarray(clarabel_result.decision.weights, dtype=np.float64)
+    if clarabel_availability().available:
+        clarabel_result = solve_portfolio_problem(
+            compiled,
+            policy=_clarabel_policy(tolerance=1e-7),
+            feasibility_tolerance=1e-5,
+        )
+        assert bool(clarabel_result.certificate.certified)
+        np.testing.assert_allclose(
+            native_result.decision.weights, clarabel_result.decision.weights, atol=1e-4
+        )
+        assert float(native_result.decision.objective) == pytest.approx(
+            float(clarabel_result.decision.objective), abs=1e-5
+        )
+        weights = np.asarray(clarabel_result.decision.weights, dtype=np.float64)
+    else:
+        weights = np.asarray(native_result.decision.weights, dtype=np.float64)
     assert float(np.sum(weights)) == pytest.approx(1.0, abs=1e-6)
     assert float(np.min(weights)) >= -1e-6
     assert float(np.max(weights)) <= 0.05 + 1e-6
@@ -953,18 +963,22 @@ def test_solve_portfolio_problem_dispatch_across_lp_qp_conic_and_mip() -> None:
         policy=_native_conic_policy(tolerance=1e-7, steps=100),
         feasibility_tolerance=1e-5,
     )
-    lp_clarabel = solve_portfolio_problem(
-        lp_compiled, policy=_clarabel_policy(), feasibility_tolerance=1e-5
-    )
     assert bool(lp_default.certificate.certified)
     assert bool(lp_native.certificate.certified)
-    assert bool(lp_clarabel.certificate.certified)
     assert float(lp_default.decision.objective) == pytest.approx(
-        float(lp_clarabel.decision.objective), abs=1e-5
+        float(lp_native.decision.objective), abs=1e-5
     )
-    assert float(lp_native.decision.objective) == pytest.approx(
-        float(lp_clarabel.decision.objective), abs=1e-5
-    )
+    if clarabel_availability().available:
+        lp_clarabel = solve_portfolio_problem(
+            lp_compiled, policy=_clarabel_policy(), feasibility_tolerance=1e-5
+        )
+        assert bool(lp_clarabel.certificate.certified)
+        assert float(lp_default.decision.objective) == pytest.approx(
+            float(lp_clarabel.decision.objective), abs=1e-5
+        )
+        assert float(lp_native.decision.objective) == pytest.approx(
+            float(lp_clarabel.decision.objective), abs=1e-5
+        )
 
     # 2. QP route (MeanVarianceObjective) across DensePrimalDualQP, NativeHomogeneousConic, Clarabel.
     two_asset = ForecastLaw(
@@ -985,12 +999,14 @@ def test_solve_portfolio_problem_dispatch_across_lp_qp_conic_and_mip() -> None:
     )
     qp_compiled = compile_portfolio_problem(qp_problem)
     assert isinstance(qp_compiled.program, QuadraticProgram)
-    for qp_policy in (
+    qp_policies: list[ConvexSolvePolicy | None] = [
         None,
         ConvexSolvePolicy(DensePrimalDualQP()),
         _native_conic_policy(tolerance=1e-7, steps=80),
-        _clarabel_policy(),
-    ):
+    ]
+    if clarabel_availability().available:
+        qp_policies.append(_clarabel_policy())
+    for qp_policy in qp_policies:
         qp_res = solve_portfolio_problem(
             qp_compiled, policy=qp_policy, feasibility_tolerance=2e-5
         )
@@ -1007,17 +1023,18 @@ def test_solve_portfolio_problem_dispatch_across_lp_qp_conic_and_mip() -> None:
         policy=_native_conic_policy(tolerance=1e-7, steps=80, newton="factorized"),
         feasibility_tolerance=2e-5,
     )
-    conic_clarabel = solve_portfolio_problem(
-        sparse_qp, policy=_clarabel_policy(), feasibility_tolerance=2e-5
-    )
     assert bool(conic_native.certificate.certified)
-    assert bool(conic_clarabel.certificate.certified)
     np.testing.assert_allclose(
         conic_native.decision.weights, jnp.asarray((0.8, 0.2)), atol=2e-4
     )
-    np.testing.assert_allclose(
-        conic_clarabel.decision.weights, jnp.asarray((0.8, 0.2)), atol=2e-4
-    )
+    if clarabel_availability().available:
+        conic_clarabel = solve_portfolio_problem(
+            sparse_qp, policy=_clarabel_policy(), feasibility_tolerance=2e-5
+        )
+        assert bool(conic_clarabel.certificate.certified)
+        np.testing.assert_allclose(
+            conic_clarabel.decision.weights, jnp.asarray((0.8, 0.2)), atol=2e-4
+        )
     with pytest.raises(ValueError, match="conic"):
         solve_portfolio_problem(sparse_qp, policy=ConvexSolvePolicy(DensePrimalDualQP()))
     with pytest.raises(TypeError, match="ConvexSolvePolicy"):
@@ -1060,44 +1077,45 @@ def test_solve_portfolio_problem_dispatch_across_lp_qp_conic_and_mip() -> None:
         solve_portfolio_problem(mip_compiled, policy=ConvexSolvePolicy())
 
     # 4b. Conic MIP route via ConicOuterApproximation (active SOC cut forces (0.50, 0.50, 0)).
-    conic_mip_problem = PortfolioProblem(
-        mip_forecast,
-        MeanVarianceObjective(0.0, return_weight=1.0),
-        PortfolioConstraints(
-            lower_weights=jnp.zeros(3),
-            upper_weights=jnp.asarray((0.75, 0.75, 0.75)),
-            lot_sizes=jnp.asarray((0.25, 0.25, 0.25)),
-            maximum_cardinality=2,
-            robust=(
-                RobustSOCConstraint(
-                    jnp.zeros(3),
-                    jnp.eye(3),
-                    radius=1.0,
-                    bound=0.72,
-                    constraint_id="l2-concentration",
+    if clarabel_availability().available:
+        conic_mip_problem = PortfolioProblem(
+            mip_forecast,
+            MeanVarianceObjective(0.0, return_weight=1.0),
+            PortfolioConstraints(
+                lower_weights=jnp.zeros(3),
+                upper_weights=jnp.asarray((0.75, 0.75, 0.75)),
+                lot_sizes=jnp.asarray((0.25, 0.25, 0.25)),
+                maximum_cardinality=2,
+                robust=(
+                    RobustSOCConstraint(
+                        jnp.zeros(3),
+                        jnp.eye(3),
+                        radius=1.0,
+                        bound=0.72,
+                        constraint_id="l2-concentration",
+                    ),
                 ),
             ),
-        ),
-        problem_id="dispatch-mip-oa",
-        decision_time_ns=2,
-    )
-    conic_mip_compiled = compile_portfolio_problem(conic_mip_problem)
-    assert isinstance(conic_mip_compiled.program, MixedIntegerProgram)
-    assert isinstance(conic_mip_compiled.program.relaxation, ConicProgram)
-    oa_policy = MixedIntegerSolvePolicy(
-        ConicOuterApproximation(
-            conic=_clarabel_policy(tolerance=1e-7),
-            maximum_rounds=20,
+            problem_id="dispatch-mip-oa",
+            decision_time_ns=2,
         )
-    )
-    oa_result = solve_portfolio_problem(
-        conic_mip_compiled, policy=oa_policy, feasibility_tolerance=1e-5
-    )
-    assert bool(oa_result.certificate.certified)
-    # (0.75, 0.25, 0) violates ||w||_2 <= 0.72 (0.7906 > 0.72); unique optimal lot vector is (0.50, 0.50, 0) (0.7071 <= 0.72).
-    np.testing.assert_allclose(
-        oa_result.decision.weights, jnp.asarray((0.50, 0.50, 0.0)), atol=1e-5
-    )
+        conic_mip_compiled = compile_portfolio_problem(conic_mip_problem)
+        assert isinstance(conic_mip_compiled.program, MixedIntegerProgram)
+        assert isinstance(conic_mip_compiled.program.relaxation, ConicProgram)
+        oa_policy = MixedIntegerSolvePolicy(
+            ConicOuterApproximation(
+                conic=_clarabel_policy(tolerance=1e-7),
+                maximum_rounds=20,
+            )
+        )
+        oa_result = solve_portfolio_problem(
+            conic_mip_compiled, policy=oa_policy, feasibility_tolerance=1e-5
+        )
+        assert bool(oa_result.certificate.certified)
+        # (0.75, 0.25, 0) violates ||w||_2 <= 0.72 (0.7906 > 0.72); unique optimal lot vector is (0.50, 0.50, 0) (0.7071 <= 0.72).
+        np.testing.assert_allclose(
+            oa_result.decision.weights, jnp.asarray((0.50, 0.50, 0.0)), atol=1e-5
+        )
 
 
 def test_solve_portfolio_problem_refuses_absent_mpax_explicitly() -> None:
