@@ -1445,8 +1445,10 @@ On NVIDIA CUDA 13 hosts with the `cusparse_precond` companion component
 (`PHYDRAX_CUDA_CUSPARSE_PRECOND_LIBRARY` for development builds), canonical sorted
 32-bit CSR (`int32`) `float32`/`float64`/`complex64`/`complex128` operators with
 zero fill (`fill_level=0`, `drop_tolerance=0.0`, no pivot replacement or shift)
-admit device-resident cuSPARSE ILU(0), IC(0), and triangular SpSV execution with
-rebuildable bounded native memo tokens.
+admit cuSPARSE ILU(0), IC(0), and triangular solves with bounded, rebuildable
+native memo tokens. A batch of matrices has independent pivots, solutions and
+statuses. Multiple right-hand sides for one factor reuse that factor and run
+in bounded SpSM tiles; a single right-hand side uses SpSV.
 
 ### Composable corrections, polynomials, and field splits
 

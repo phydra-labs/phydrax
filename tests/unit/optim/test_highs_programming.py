@@ -427,6 +427,33 @@ def test_mocked_highs_infeasibility_rays_and_adversarial_audit_refusal(
     assert int(corrupted.status) != int(phx.optim.ConvexProgramStatus.OPTIMAL)
 
 
+@pytest.mark.parametrize("vendor_status", ["kOptimal", "kTimeLimit"])
+def test_highs_qp_does_not_certify_missing_vendor_solution(
+    monkeypatch: pytest.MonkeyPatch, vendor_status: str
+) -> None:
+    _install_fake_highspy(
+        monkeypatch,
+        solution_provider=lambda model, statuses: {
+            "status": getattr(statuses, vendor_status),
+            "value_valid": False,
+            "dual_valid": False,
+            "col_value": [0.0],
+            "col_dual": [0.0],
+        },
+    )
+    # The placeholder returned without a solution happens to satisfy KKT.
+    qp = phx.optim.QuadraticProgram(
+        jnp.asarray([[2.0]], dtype=jnp.float64),
+        jnp.asarray([0.0], dtype=jnp.float64),
+        convexity_evidence="construction",
+    )
+    result = phx.optim.solve_convex_program(
+        qp, policy=phx.optim.ConvexSolvePolicy(phx.optim.HiGHSConvex())
+    ).result
+    assert not result.valid
+    assert int(result.status) != int(phx.optim.ConvexProgramStatus.OPTIMAL)
+
+
 def test_mocked_highs_mixed_integer_audit_barrier_and_option_forwarding(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -889,3 +916,62 @@ def test_live_highs_lp_qp_and_milp_when_installed() -> None:
     assert mip_result.feasible
     assert mip_result.certificate.proof_kind == "provider-reported"
     assert mip_result.primal[0] == 1.0
+
+
+def test_live_highs_qp_stabilization_preserves_singular_objective() -> None:
+    if not phx.backends.highs_availability().available:
+        pytest.skip("highspy is not installed in this environment.")
+
+    # The objective only depends on x + y. A bounded nullspace direction
+    # makes both the bias and disabled vendor stabilization visible.
+    qp = phx.optim.QuadraticProgram(
+        jnp.asarray([[2.0, 2.0], [2.0, 2.0]], dtype=jnp.float64),
+        jnp.asarray([-2.0, -2.0], dtype=jnp.float64),
+        equality_matrix=jnp.asarray([[1.0, 1.0]], dtype=jnp.float64),
+        equality_rhs=jnp.asarray([2.0], dtype=jnp.float64),
+        bounds=phx.optim.Bounds(0.0, 4.0),
+        convexity_evidence="construction",
+    )
+    qp_result = phx.optim.solve_convex_program(
+        qp, policy=phx.optim.ConvexSolvePolicy(phx.optim.HiGHSConvex())
+    ).result
+    assert qp_result.valid
+    np.testing.assert_allclose(qp_result.primal.sum(), 2.0, atol=1e-12)
+    np.testing.assert_allclose(qp_result.equality_dual, [-2.0], atol=1e-12)
+
+
+@pytest.mark.parametrize(("absolute", "relative"), [(5.0, 0.0), (0.0, 0.5)])
+def test_highs_mip_gap_is_not_completed_search(
+    monkeypatch: pytest.MonkeyPatch, absolute: float, relative: float
+) -> None:
+    # The provider reports kOptimal after accepting the incumbent gap, even
+    # though selecting the first variable instead improves the objective.
+    _install_fake_highspy(
+        monkeypatch,
+        solution_provider=lambda model, statuses: {
+            "status": statuses.kOptimal,
+            "col_value": [0.0, 1.0],
+            "objective": -11.0,
+            "mip_dual_bound": -13.0,
+        },
+    )
+    program = phx.optim.MixedIntegerProgram(
+        phx.optim.LinearProgram(
+            jnp.asarray([-13.0, -11.0], dtype=jnp.float64),
+            inequality_matrix=jnp.asarray([[1.0, 1.0]], dtype=jnp.float64),
+            inequality_rhs=jnp.asarray([1.0], dtype=jnp.float64),
+            bounds=phx.optim.Bounds(0.0, 1.0),
+        ),
+        binary_indices=(0, 1),
+    )
+    result = phx.optim.solve_mixed_integer_program(
+        program,
+        phx.optim.MixedIntegerSolvePolicy(
+            phx.optim.HiGHSMixedInteger(mip_abs_gap=absolute, mip_rel_gap=relative)
+        ),
+    )
+    assert int(result.status) == int(phx.optim.MixedIntegerStatus.GAP_REACHED)
+    assert result.feasible
+    assert not result.certificate.search_complete
+    assert not result.certificate.provider_solved
+    assert float(result.absolute_gap) == 2.0

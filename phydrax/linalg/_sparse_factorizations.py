@@ -2674,7 +2674,7 @@ def _csr_elimination_cuda_body(
         _cusparse_precond_available()
         and np.dtype(input_accum.dtype) in _NATIVE_SPARSE_DTYPES
         and _eliminate_pivot is _ORIGINAL_ELIMINATE_PIVOT
-        and batch_count == 1
+        and batch_count > 0
         and size > 0
         and factor_indptr.dtype == jnp.dtype(jnp.int32)
         and factor_indices.dtype == jnp.dtype(jnp.int32)
@@ -2700,7 +2700,7 @@ def _csr_elimination_cuda_body(
             jnp.zeros((), dtype=input_accum.dtype),
         )
         mode: cusparse_ffi.CusparsePrecondMode = "ic0" if is_cholesky else "ilu0"
-        val_in = csr_values[0]
+        val_in = csr_values[0] if not batch_shape else csr_values
         token = cusparse_ffi.analyze(
             val_in,
             factor_indptr,
@@ -2716,7 +2716,7 @@ def _csr_elimination_cuda_body(
             (factored.factor_values, factored.status, factored.id)
         )
         cusparse_ffi.release(replace(factored, id=id_after))
-        factor_vals = raw_factor_vals[None, :]
+        factor_vals = raw_factor_vals.reshape((batch_count, factor_nnz))
         real_dtype = np.dtype(jnp.finfo(input_accum.dtype).dtype)
         diag_vals = factor_vals[:, diagonal_positions]
         if is_cholesky:
@@ -2727,7 +2727,7 @@ def _csr_elimination_cuda_body(
         nonfinite_code = jnp.int32(int(SparseFactorizationStatus.NONFINITE))
         nonpos_code = jnp.int32(int(SparseFactorizationStatus.NONPOSITIVE_PIVOT))
         input_finite = jnp.all(jnp.isfinite(flat_input), axis=1)
-        status_vec = jnp.broadcast_to(raw_status.reshape(-1)[:1], (batch_count,))
+        status_vec = raw_status.reshape((batch_count,))
         if is_cholesky and jnp.issubdtype(input_accum.dtype, jnp.complexfloating):
             input_diag = csr_values[:, diagonal_positions]
             real_diag = jnp.real(input_diag).astype(real_dtype)
@@ -2845,19 +2845,27 @@ def _csr_elimination_batch(
         for operand, axis in zip(operands, axes, strict=True)
         if axis is not None
     )
-    static_args: list[Array] = []
-    for operand, axis in zip(operands[:-1], axes[:-1], strict=True):
-        if axis is None:
-            static_args.append(operand)
-        else:
-            static_args.append(jnp.moveaxis(operand, axis, 0)[0])
+    if any(axis is not None for axis in axes[:-1]):
+        # Equal capacities do not imply equal sparsity patterns or index maps.
+        def factor_lane(i: Array) -> tuple[Array, ...]:
+            return tuple(
+                _csr_elimination_p.bind(
+                    *(
+                        operand if axis is None else jnp.take(operand, i, axis=axis)
+                        for operand, axis in zip(operands, axes, strict=True)
+                    ),
+                    **params,
+                )
+            )
+
+        return jax.lax.map(factor_lane, jnp.arange(batch_size, dtype=jnp.int32)), (0,) * 6
     in_arr = operands[-1]
     in_axis = axes[-1]
     if in_axis is None:
         batched_in = jnp.broadcast_to(in_arr[None], (batch_size, *in_arr.shape))
     else:
         batched_in = jnp.moveaxis(in_arr, in_axis, 0)
-    out = tuple(_csr_elimination_p.bind(*static_args, batched_in, **params))
+    out = tuple(_csr_elimination_p.bind(*operands[:-1], batched_in, **params))
     return out, (0,) * 6
 
 

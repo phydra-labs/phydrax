@@ -449,6 +449,40 @@ def test_cubature_unrecombined_custom_step_and_contract_boundaries() -> None:
         )
 
 
+@pytest.mark.parametrize("recombination_degree", [1, 4])
+def test_cubature_reports_mass_lost_by_a_nonfinite_custom_branch(
+    recombination_degree: int,
+) -> None:
+    # Four of the five paths remain, exercising compression or direct retention
+    # depending on whether the degree allows four states in the retained support.
+    plan = CubatureValuationPlan(
+        _pricing_law(),
+        time_steps=1,
+        recombination_degree=recombination_degree,
+        gaussian_degree=7,
+        compute_greeks=False,
+    )
+    paths = prepare_wiener_cubature_paths(1, gaussian_degree=7)
+
+    def custom_step(states: Array, increments: Array, _widths: Array, dt: Array) -> Array:
+        children = states[:, None, :] + jnp.sqrt(dt) * increments[:, 0, :]
+        return children.at[:, 0, :].set(jnp.nan)
+
+    result = evaluate_recombined_wiener_cubature(
+        plan,
+        100.0,
+        0.2,
+        0.0,
+        1.0,
+        lambda s: s[:, 0],
+        cubature_paths=paths,
+        custom_step=custom_step,
+    )
+    assert not result.successful
+    assert result.valuation.evidence.status is ValuationStatus.NOT_CONVERGED
+    np.testing.assert_allclose(result.recombination.mass_errors, [paths.weights[0]])
+
+
 # ---------------------------------------------------------------------------
 # WS-9C: Financial Rare-Event Path Sampling (RETIS/TIS/TPS), Committor, Tilting
 # ---------------------------------------------------------------------------
@@ -1255,3 +1289,30 @@ def test_tilted_brownian_bridge_weight_scaling_and_edge_cases() -> None:
     increments = jnp.diff(best_traj[:, 0])
     scaled_action = float(jnp.sum(increments * increments) / (2.0 * easy_spec.time_step))
     assert scaled_action < 3.5
+
+
+def test_tilted_rare_event_estimate_refuses_nonfinite_paths() -> None:
+    spec = FinancialRareEventSpec(
+        _physical_law(),
+        scenario_kind="barrier_knock_in",
+        initial_state=jnp.asarray([-0.1]),
+        drift=jnp.asarray([0.0]),
+        covariance=jnp.asarray([[1.0]]),
+        time_step=0.1,
+        calm_threshold=0.0,
+        crisis_threshold=0.2,
+        interfaces=(0.1,),
+        drift_fn=lambda state: jnp.where(state < -0.35, jnp.nan, 0.0),
+    )
+    result = estimate_tilted_rare_event_probability(
+        spec,
+        key=jax.random.key(712),
+        horizon_steps=3,
+        num_paths=48,
+        tilt_control=jnp.asarray([0.0]),
+    )
+    assert not bool(result.successful)
+    assert bool(jnp.any(result.measure_change.valid))
+    assert bool(jnp.any(~result.measure_change.valid))
+    assert bool(jnp.isnan(result.probability))
+    assert bool(jnp.isnan(result.standard_error))

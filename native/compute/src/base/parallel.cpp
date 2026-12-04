@@ -25,27 +25,42 @@ namespace phx::compute {
 namespace {
 
 thread_local std::size_t region_depth = 0;
+using LeaseState = uint64_t;
 static_assert(std::atomic<int>::is_always_lock_free);
-static_assert(std::atomic<uint32_t>::is_always_lock_free);
+static_assert(std::atomic<LeaseState>::is_always_lock_free);
 std::atomic<int> pool_process{0};
-std::atomic<bool> shutting_down{false};
-std::atomic<std::size_t> active_calls{0};
 
 // Process-wide top-level region lease with an uncontended atomic fast path so
 // single-participant calls never acquire a mutex or initialize worker threads
 // while still serializing top-level regions against active multi-thread work.
-constexpr uint32_t kLeaseHeld = 1u;
-constexpr uint32_t kLeaseClosing = 2u;
-constexpr uint32_t kLeaseWaiters = 4u;
-std::atomic<uint32_t> global_lease_state{0};
+// The upper half records the PID so a child that did not inherit a worker pool
+// can claim a fresh lease, even if a parent thread held the copied lease.
+constexpr LeaseState kLeaseHeld = 1u;
+constexpr LeaseState kLeaseClosing = 2u;
+constexpr LeaseState kLeaseWaiters = 4u;
+std::atomic<LeaseState> global_lease_state{0};
 
-bool acquire_global_lease() noexcept {
-  uint32_t expected = 0;
-  if (global_lease_state.compare_exchange_strong(expected, kLeaseHeld, std::memory_order_acquire,
+LeaseState lease_owner(int process) noexcept {
+  return static_cast<LeaseState>(static_cast<uint32_t>(process)) << 32;
+}
+
+bool acquire_global_lease(int process) noexcept {
+  const LeaseState owner = lease_owner(process);
+  LeaseState expected = owner;
+  if (global_lease_state.compare_exchange_strong(expected, owner | kLeaseHeld,
+                                                 std::memory_order_acquire,
                                                  std::memory_order_relaxed)) {
     return true;
   }
   for (;;) {
+    if ((expected >> 32) != (owner >> 32)) {
+      if (global_lease_state.compare_exchange_weak(expected, owner | kLeaseHeld,
+                                                   std::memory_order_acquire,
+                                                   std::memory_order_relaxed)) {
+        return true;
+      }
+      continue;
+    }
     if ((expected & kLeaseClosing) != 0) return false;
     if ((expected & kLeaseHeld) == 0) {
       if (global_lease_state.compare_exchange_weak(expected, expected | kLeaseHeld,
@@ -68,9 +83,10 @@ bool acquire_global_lease() noexcept {
   }
 }
 
-void release_global_lease() noexcept {
-  uint32_t expected = kLeaseHeld;
-  if (global_lease_state.compare_exchange_strong(expected, 0, std::memory_order_release,
+void release_global_lease(int process) noexcept {
+  const LeaseState owner = lease_owner(process);
+  LeaseState expected = owner | kLeaseHeld;
+  if (global_lease_state.compare_exchange_strong(expected, owner, std::memory_order_release,
                                                  std::memory_order_relaxed)) {
     return;
   }
@@ -79,7 +95,7 @@ void release_global_lease() noexcept {
 }
 
 void close_global_lease() noexcept {
-  uint32_t state =
+  LeaseState state =
       global_lease_state.fetch_or(kLeaseClosing | kLeaseWaiters, std::memory_order_seq_cst) |
       kLeaseClosing | kLeaseWaiters;
   global_lease_state.notify_all();
@@ -102,15 +118,14 @@ int process_id() noexcept {
 #endif
 }
 
-void check_process() {
+void check_process(int process) {
   const int owner = pool_process.load(std::memory_order_acquire);
-  if (owner != 0 && owner != process_id()) {
+  if (owner != 0 && owner != process) {
     throw std::logic_error("parallel_for cannot use an inherited worker pool after fork");
   }
 }
 
-void register_process() {
-  const int current = process_id();
+void register_process(int current) {
   int owner = pool_process.load(std::memory_order_acquire);
   if (owner == current) return;
   if (owner == 0) {
@@ -123,31 +138,6 @@ void register_process() {
   throw std::logic_error("parallel_for cannot use an inherited worker pool after fork");
 }
 
-class CallLifetime final {
- public:
-  CallLifetime() {
-    check_process();
-    if (shutting_down.load(std::memory_order_seq_cst)) refuse_shutdown();
-    active_calls.fetch_add(1, std::memory_order_seq_cst);
-    if (shutting_down.load(std::memory_order_seq_cst)) {
-      release();
-      refuse_shutdown();
-    }
-  }
-  ~CallLifetime() { release(); }
-  CallLifetime(const CallLifetime&) = delete;
-  CallLifetime& operator=(const CallLifetime&) = delete;
-
- private:
-  [[noreturn]] static void refuse_shutdown() {
-    throw std::logic_error("parallel_for cannot start during worker-pool shutdown");
-  }
-  static void release() noexcept {
-    active_calls.fetch_sub(1, std::memory_order_seq_cst);
-    active_calls.notify_all();
-  }
-};
-
 class RegionLifetime final {
  public:
   RegionLifetime() noexcept { ++region_depth; }
@@ -158,21 +148,20 @@ class RegionLifetime final {
 
 class GlobalLease final {
  public:
-  GlobalLease() {
-    register_process();
-    acquired_ = acquire_global_lease();
-    if (!acquired_) {
+  explicit GlobalLease(int process) : process_(process) {
+    if (!acquire_global_lease(process_)) {
       throw std::logic_error("parallel_for worker pool is shutting down");
     }
   }
   ~GlobalLease() {
-    if (acquired_) release_global_lease();
+    // A serial callback may fork and then return in both processes.
+    if (process_ == process_id()) release_global_lease(process_);
   }
   GlobalLease(const GlobalLease&) = delete;
   GlobalLease& operator=(const GlobalLease&) = delete;
 
  private:
-  bool acquired_ = false;
+  int process_;
 };
 
 int32_t run_inline(std::size_t count, ParallelRequest request, std::size_t chunks,
@@ -286,10 +275,6 @@ class WorkerPool final {
   WorkerPool() = default;
 
   void run(Job& job, std::size_t worker_count) {
-    if (worker_count == 0) {
-      job.run(0);
-      return;
-    }
     ensure_workers(worker_count);
     {
       const std::lock_guard lock(work_mutex_);
@@ -300,6 +285,7 @@ class WorkerPool final {
     }
     work_changed_.notify_all();
     job.run(0);
+    check_process(process_id());  // A caller callback may have forked.
     {
       std::unique_lock lock(work_mutex_);
       workers_joined_.wait(lock, [this] { return pending_workers_ == 0; });
@@ -344,6 +330,7 @@ class WorkerPool final {
       Job* const job = job_;
       lock.unlock();
       job->run(index + 1);
+      if (pool_process.load(std::memory_order_relaxed) != process_id()) return;
       lock.lock();
       --pending_workers_;
       if (pending_workers_ == 0) workers_joined_.notify_one();
@@ -373,18 +360,15 @@ struct PoolLifetime final {
       [[maybe_unused]] const WorkerPool* leaked = pool.release();
       return;
     }
-    shutting_down.store(true, std::memory_order_seq_cst);
+    // Closing waits for the top-level lease to be released before this pool
+    // is destroyed. Nested calls stay within that lease.
     pool->shutdown();
-    for (std::size_t count = active_calls.load(std::memory_order_seq_cst); count != 0;
-         count = active_calls.load(std::memory_order_seq_cst)) {
-      active_calls.wait(count, std::memory_order_seq_cst);
-    }
     pool.reset();
   }
 };
 
-WorkerPool& process_pool() {
-  register_process();
+WorkerPool& process_pool(int process) {
+  register_process(process);
   static PoolLifetime lifetime;
   return *lifetime.pool;
 }
@@ -393,7 +377,8 @@ WorkerPool& process_pool() {
 
 int32_t parallel_detail::parallel_for_erased(std::size_t count, ParallelRequest request,
                                              const void* context, BorrowedBody body) {
-  const CallLifetime call;
+  const int process = process_id();
+  check_process(process);
   if (request.chunk_size == 0 || request.parallelism == 0 || body == nullptr) {
     return PHX_COMPUTE_INVALID_ARGUMENT;
   }
@@ -404,13 +389,13 @@ int32_t parallel_detail::parallel_for_erased(std::size_t count, ParallelRequest 
     return run_inline(count, request, chunks, context, body);
   }
 
-  const GlobalLease lease;
+  const GlobalLease lease(process);
   const std::size_t participants = std::min(chunks, static_cast<std::size_t>(request.parallelism));
   if (participants <= 1) {
     return run_inline(count, request, chunks, context, body);
   }
 
-  WorkerPool& pool = process_pool();
+  WorkerPool& pool = process_pool(process);
   Job job(count, request, context, body, chunks, participants);
   pool.run(job, participants - 1);
   return job.result();

@@ -189,15 +189,14 @@ This selects `phydrax-libcint==0.2.2`, which provides Phydrax's plain C ABI and
 CPU XLA FFI wrapper and dynamically binds an externally provided BSD-2-Clause
 `libcint` shared library at runtime (it does not statically bundle `libcint`)
 for CPU FP64 molecular Gaussian integrals (direct Schwarz-screened J/K, dense
-4-index ERI, and 3c2e/2c2e density fitting), scalar ECP integrals
-(`LibcintECPProvider`), and analytic first and second nuclear derivatives. The
-runtime loader auto-discovers an external `libcint` library from an installed
-`pyscf` (`phydrax[chemistry]`) package, a system `libcint` installation, or an
-explicit `PHYDRAX_LIBCINT_LIBRARY` override, with an optional sibling `libcgto`
-shared library for ECP evaluation where required. Explicit selection happens
-through `LibcintIntegralPlan` and `LibcintECPProvider` in
-`phydrax.operators.quantum.gaussian`; installing the companion never changes the
-native JAX default.
+4-index ERI, and 3c2e/2c2e density fitting) and analytic first and second nuclear
+derivatives. The runtime loader discovers `libcint` from PySCF
+(`phydrax[chemistry]`), a system installation visible to the platform loader, or
+an explicit `PHYDRAX_LIBCINT_LIBRARY` override. Scalar ECP integrals additionally
+require PySCF's Apache-2.0 `libcgto` shared library, which is not part of standalone
+libcint. Select these providers explicitly through `LibcintIntegralPlan` and
+`LibcintECPProvider` in `phydrax.operators.quantum.gaussian`; installing the
+companion never changes the native JAX default.
 
 For local development, set `PHYDRAX_LIBCINT_LIBRARY` to the absolute path of a
 built `libphydrax_libcint.{so,dylib}` (Linux/macOS), `phydrax_libcint.dll`
@@ -211,9 +210,12 @@ are imported lazily at runtime and are never bundled into Phydrax wheels:
 - `pip install "phydrax[flint]"` installs `python-flint` (LGPL-3.0, runtime-only,
   never bundled) to accelerate exact integer matrix and univariate polynomial
   algebra and expose `FLINTBackend` in `phydrax.backends`.
-- `pip install "phydrax[nufft]"` installs `finufft` (with optional CUDA
-  `cufinufft` probed lazily when present) to enable `route="finufft"` for Type-1,
-  Type-2, and Type-3 nonuniform Fourier transforms.
+- `pip install "phydrax[nufft]"` installs CPU FINUFFT for Type-1, Type-2 and
+  Type-3 transforms. With `route="finufft"` on CUDA, Type-1 and Type-2 prefer
+  an independently installed cuFINUFFT and matching CuPy; otherwise they use
+  CPU FINUFFT. Type-3 remains CPU-only. The JAX host-callback path requires a
+  local CPU device even when the transform itself runs on CUDA
+  (`JAX_PLATFORMS=cuda,cpu` if platforms are restricted).
 - `pip install "phydrax[highs]"` installs `highspy` for the optional HiGHS host
   LP, convex QP, and MILP provider (`HiGHSBackend`, `HiGHSConvex`, and
   `HiGHSMixedInteger`).

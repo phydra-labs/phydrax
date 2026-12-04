@@ -20,8 +20,14 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include "base/blas_dispatch.hpp"
 #include "base/capi_guard.hpp"
@@ -259,6 +265,72 @@ void test_parallel_for_determinism() {
             PHX_COMPUTE_INVALID_ARGUMENT);
   PHX_CHECK(phx_compute_parallel_for(4, 1, 1, nullptr, nullptr) == PHX_COMPUTE_INVALID_ARGUMENT);
 }
+
+#if !defined(_WIN32)
+void test_parallel_for_fork() {
+  const auto run = [](uint32_t parallelism) {
+    std::array<int, 8> values{};
+    const int32_t status = phx::compute::parallel_for(
+        values.size(), phx::compute::ParallelRequest{2, parallelism},
+        [&](std::size_t begin, std::size_t end, phx::compute::ChunkContext&) {
+          for (std::size_t i = begin; i < end; ++i) values[i] = static_cast<int>(i * i);
+        });
+    return std::pair{status, values};
+  };
+  const auto check_child = [](pid_t pid) {
+    PHX_CHECK(pid >= 0);
+    if (pid <= 0) return;
+    int status = 0;
+    PHX_CHECK(waitpid(pid, &status, 0) == pid);
+    PHX_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  };
+
+  constexpr std::array<int, 8> expected{0, 1, 4, 9, 16, 25, 36, 49};
+  PHX_CHECK(run(1) == (std::pair{static_cast<int32_t>(PHX_COMPUTE_OK), expected}));
+
+  // The child can run even if another thread held the parent-only serial lease.
+  std::atomic<bool> entered{false};
+  std::atomic<bool> finish{false};
+  {
+    const std::jthread serial([&] {
+      (void)phx::compute::parallel_for(
+          1, phx::compute::ParallelRequest{1, 1},
+          [&](std::size_t, std::size_t, phx::compute::ChunkContext&) {
+            entered.store(true, std::memory_order_release);
+            entered.notify_one();
+            finish.wait(false, std::memory_order_acquire);
+          });
+    });
+    entered.wait(false, std::memory_order_acquire);
+    const pid_t pid = fork();
+    if (pid == 0) {
+      alarm(3);
+      const auto [status, values] = run(1);
+      _exit(status == PHX_COMPUTE_OK && values == expected ? 0 : 1);
+    }
+    finish.store(true, std::memory_order_release);
+    finish.notify_one();
+    check_child(pid);
+  }
+
+  // Starting actual workers changes the contract, even for inline child requests.
+  PHX_CHECK(run(2) == (std::pair{static_cast<int32_t>(PHX_COMPUTE_OK), expected}));
+  const pid_t pid = fork();
+  if (pid == 0) {
+    alarm(3);
+    bool invoked = false;
+    const int32_t status = phx_compute_parallel_for(
+        8, 2, 1,
+        [](void* context, int64_t, int64_t, int64_t) -> int32_t {
+          *static_cast<bool*>(context) = true;
+          return PHX_COMPUTE_OK;
+        },
+        &invoked);
+    _exit(status == PHX_COMPUTE_INTERNAL_ERROR && !invoked ? 0 : 1);
+  }
+  check_child(pid);
+}
+#endif
 
 void test_threefry_jax_vectors() {
   using phx::compute::fold_in;
@@ -797,6 +869,9 @@ int main() {
   test_identity_and_self_test();
   test_capi_guard();
   test_flat_hash();
+#if !defined(_WIN32)
+  test_parallel_for_fork();
+#endif
   test_parallel_for_determinism();
   test_threefry_jax_vectors();
   test_blas_fallback_potrf_and_trsm();

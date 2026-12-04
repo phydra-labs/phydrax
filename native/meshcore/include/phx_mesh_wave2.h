@@ -461,6 +461,7 @@ PHX_MC_API int32_t phx_mc_iga_uv_classify_polygon(int64_t poly_vertex_count,
  * or whether any edge of loop A intersects any edge of loop B.
  * When loop_b_count == 0, checks self-intersection of loop A; otherwise checks
  * pairwise intersection between loop A and loop B.
+ * An out-of-domain coordinate causes PHX_MC_RANGE_ERROR, as for classification.
  * out_intersects: 1 if intersection found, 0 otherwise. */
 PHX_MC_API int32_t phx_mc_iga_uv_loops_intersect(int64_t loop_a_count, const double* loop_a,
                                                  int64_t loop_b_count, const double* loop_b,

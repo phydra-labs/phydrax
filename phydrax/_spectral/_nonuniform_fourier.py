@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from importlib import import_module
 from numbers import Integral
+from types import ModuleType
 from typing import Literal, TypeAlias
 
 import equinox as eqx
@@ -150,9 +152,13 @@ def _requested_tolerance(value: float, /) -> float:
     return tolerance
 
 
-def _validate_precision(tolerance: float, dtype: jnp.dtype, /) -> None:
+def _roundoff_floor(dtype: jnp.dtype, /) -> float:
     # Spreading, FFT and deconvolution accumulate roundoff of about 100 ulps.
-    if tolerance < 100.0 * float(jnp.finfo(dtype).eps):
+    return 100.0 * float(jnp.finfo(dtype).eps)
+
+
+def _validate_precision(tolerance: float, dtype: jnp.dtype, /) -> None:
+    if tolerance < _roundoff_floor(dtype):
         raise ValueError(
             f"Nonuniform Fourier tolerance {tolerance:g} is below the resolution "
             f"of prepared dtype {dtype.name}."
@@ -340,7 +346,7 @@ def _prefer_cuda_nufft() -> bool:
 
 
 def _default_finufft_tolerance(real_dtype: jnp.dtype, /) -> float:
-    return 1.0e-6 if jnp.dtype(real_dtype) == jnp.dtype(jnp.float32) else 1.0e-12
+    return max(1e-12, _roundoff_floor(real_dtype))
 
 
 def _finufft_type1(
@@ -352,7 +358,7 @@ def _finufft_type1(
     sign: int,
     centered: bool,
     tolerance: float,
-    prefer_gpu: bool,
+    provider: ModuleType,
 ) -> Array:
     from ..backends.nufft import execute_nufft_type1, execute_nufft_type2
 
@@ -371,7 +377,7 @@ def _finufft_type1(
                 sign=sign,
                 centered=centered,
                 tolerance=tolerance,
-                prefer_gpu=prefer_gpu,
+                provider=provider,
             ),
             out_spec,
             pts,
@@ -391,7 +397,7 @@ def _finufft_type1(
                 sign=sign,
                 centered=centered,
                 tolerance=tolerance,
-                prefer_gpu=prefer_gpu,
+                provider=provider,
             ),
             out_spec,
             pts,
@@ -441,7 +447,7 @@ def _finufft_type2(
     sign: int,
     centered: bool,
     tolerance: float,
-    prefer_gpu: bool,
+    provider: ModuleType,
 ) -> Array:
     from ..backends.nufft import execute_nufft_type1, execute_nufft_type2
 
@@ -462,7 +468,7 @@ def _finufft_type2(
                 sign=sign,
                 centered=centered,
                 tolerance=tolerance,
-                prefer_gpu=prefer_gpu,
+                provider=provider,
             ),
             out_spec,
             pts,
@@ -480,7 +486,7 @@ def _finufft_type2(
                 sign=sign,
                 centered=centered,
                 tolerance=tolerance,
-                prefer_gpu=prefer_gpu,
+                provider=provider,
             ),
             out_spec,
             pts,
@@ -730,6 +736,7 @@ class PreparedNonuniformFourier(StrictModule, NonTrainableState):
     corrections: tuple[Array, ...]
     plan: NonuniformFourierPlan = eqx.field(static=True)
     evidence: NonuniformFourierGridEvidence | None = eqx.field(static=True)
+    provider_name: str | None = eqx.field(static=True)
 
     @checked
     def __init__(
@@ -761,18 +768,21 @@ class PreparedNonuniformFourier(StrictModule, NonTrainableState):
             _validate_precision(effective, resolved_dtype)
             from ..backends.nufft import resolve_nufft_module
 
-            resolve_nufft_module(
+            provider, _ = resolve_nufft_module(
                 f"spectral.nufft.type{plan.transform_type}",
                 prefer_gpu=_prefer_cuda_nufft(),
             )
+            self.provider_name = provider.__name__
             self.fine_indices = ()
             self.corrections = ()
             self.evidence = None
         elif kernel is None or fine_shape is None or requested is None:
+            self.provider_name = None
             self.fine_indices = ()
             self.corrections = ()
             self.evidence = None
         else:
+            self.provider_name = None
             _validate_precision(requested, resolved_dtype)
             rule = _KernelTransformRule(kernel, resolved_dtype)
             self.fine_indices = tuple(
@@ -841,6 +851,8 @@ class PreparedNonuniformFourier(StrictModule, NonTrainableState):
         )
 
     def _type2_finufft(self, points: Array, values: Array, /) -> Array:
+        if self.provider_name is None:
+            raise RuntimeError("Missing prepared NUFFT provider.")
         dtype = _complex_dtype(points, values, *self.modes)
         real_dtype = jnp.finfo(dtype).dtype
         tolerance = (
@@ -856,7 +868,7 @@ class PreparedNonuniformFourier(StrictModule, NonTrainableState):
             sign=self.plan.sign,
             centered=self.plan.centered,
             tolerance=tolerance,
-            prefer_gpu=_prefer_cuda_nufft(),
+            provider=import_module(self.provider_name),
         )
 
     def type2(self, coordinates: ArrayLike, coefficients: ArrayLike, /) -> Array:
@@ -928,6 +940,8 @@ class PreparedNonuniformFourier(StrictModule, NonTrainableState):
         return _scale_modes(grid[jnp.ix_(*self.fine_indices)], self.corrections)
 
     def _type1_finufft(self, points: Array, values: Array, /) -> Array:
+        if self.provider_name is None:
+            raise RuntimeError("Missing prepared NUFFT provider.")
         dtype = _complex_dtype(points, values, *self.modes)
         real_dtype = jnp.finfo(dtype).dtype
         tolerance = (
@@ -943,7 +957,7 @@ class PreparedNonuniformFourier(StrictModule, NonTrainableState):
             sign=self.plan.sign,
             centered=self.plan.centered,
             tolerance=tolerance,
-            prefer_gpu=_prefer_cuda_nufft(),
+            provider=import_module(self.provider_name),
         )
 
     def type1(self, coordinates: ArrayLike, strengths: ArrayLike, /) -> Array:

@@ -548,26 +548,18 @@ def test_admission_type_and_selector_errors() -> None:
         ffi.cusparse_precond_admits(storage, mode="invalid")  # ty: ignore[invalid-argument-type]
 
 
-def test_expand_structure_overflow_and_fingerprint_sensitivity() -> None:
-    offsets = jax.ShapeDtypeStruct((2**30 + 1,), jnp.int32)
-    columns = jax.ShapeDtypeStruct((1,), jnp.int32)
-    with pytest.raises(ValueError, match="overflow int32"):
-        jax.eval_shape(
-            lambda off, col: ffi._expand_structure(off, col, 4),
-            offsets,
-            columns,
+@pytest.mark.parametrize("dtype", [jnp.int64, jnp.uint32], ids=["wide", "unsigned"])
+def test_analyze_refuses_noncanonical_index_width_before_native_loading(
+    dtype: jnp.dtype,
+) -> None:
+    with pytest.raises(ValueError, match="int32"):
+        ffi.analyze(
+            jnp.ones(1),
+            jnp.array([0, 1], dtype=dtype),
+            jnp.array([0], dtype=dtype),
+            capacity=1,
+            partition=1,
         )
-    off = jnp.asarray([0, 2, 3], dtype=jnp.int32)
-    col_a = jnp.asarray([0, 1, 1], dtype=jnp.int32)
-    col_b = jnp.asarray([0, 1, 0], dtype=jnp.int32)
-    fp_a = ffi._structure_fingerprint(off, col_a)
-    fp_b = ffi._structure_fingerprint(off, col_b)
-    assert fp_a.dtype == jnp.dtype(jnp.uint32)
-    assert fp_a.shape == (2,)
-    assert not bool(jnp.array_equal(fp_a, fp_b))
-    exp_off, exp_col, _ = ffi._expand_structure(off, col_a, 2)
-    np.testing.assert_array_equal(np.asarray(exp_off), [0, 2, 3, 5, 6])
-    np.testing.assert_array_equal(np.asarray(exp_col), [0, 1, 1, 2, 3, 3])
 
 
 def test_analyze_validates_inputs_before_loading_cuda() -> None:
@@ -1021,6 +1013,73 @@ def _require_cusparse_precond() -> None:
 
 
 @pytest.mark.cuda_native
+@pytest.mark.parametrize("mode", ["ilu0", "ic0"])
+def test_gpu_factorization_failure_is_local_to_matrix_lane(
+    mode: Literal["ilu0", "ic0"],
+) -> None:
+    _require_cusparse_precond()
+    partition = cuda_partition_key(f"independent-matrix-status-{mode}")
+    offsets = jnp.asarray([0, 1, 2], dtype=jnp.int32)
+    columns = jnp.asarray([0, 1], dtype=jnp.int32)
+    values = jnp.asarray([[2.0, 4.0], [0.0, 3.0]], dtype=jnp.float64)
+    rhs = jnp.ones_like(values)
+
+    def run(v: Array, b: Array) -> tuple[Array, Array]:
+        token = ffi.analyze(
+            v, offsets, columns, partition=partition, capacity=4, mode=mode
+        )
+        solution, status, _ = ffi.solve(ffi.factorize(token, v), b)
+        return solution, status
+
+    try:
+        for operation in (jax.jit(run), jax.jit(jax.vmap(run))):
+            result, status = operation(values, rhs)
+            np.testing.assert_allclose(result[0], [0.5, 0.25], rtol=1e-12)
+            np.testing.assert_array_equal(
+                status[:, 0],
+                [
+                    SparseFactorizationStatus.SUCCESS.value,
+                    (
+                        SparseFactorizationStatus.ZERO_PIVOT
+                        if mode == "ilu0"
+                        else SparseFactorizationStatus.NONPOSITIVE_PIVOT
+                    ).value,
+                ],
+            )
+    finally:
+        ffi.release_partition(partition)
+
+
+@pytest.mark.cuda_native
+def test_gpu_empty_unit_triangular_batch_preserves_multiple_rhs_and_gradients() -> None:
+    _require_cusparse_precond()
+    partition = cuda_partition_key("empty-unit-batched-identity")
+    values = jnp.empty((2, 0), dtype=jnp.float64)
+    try:
+        token = ffi.analyze(
+            values,
+            jnp.zeros(4, dtype=jnp.int32),
+            jnp.empty(0, dtype=jnp.int32),
+            partition=partition,
+            capacity=4,
+            mode="triangular",
+            unit_diagonal=True,
+        )
+        factors = ffi.factorize(token, values)
+        rhs = jnp.arange(24, dtype=jnp.float64).reshape(4, 2, 3)
+        solution, status, _ = ffi.solve(factors, rhs)
+        np.testing.assert_array_equal(solution, rhs)
+        np.testing.assert_array_equal(status, np.zeros((2, 1), dtype=np.int32))
+        grad = jax.grad(lambda b: jnp.sum(ffi.solve(factors, b)[0] ** 2))(rhs)
+        np.testing.assert_allclose(grad, 2 * rhs, rtol=1e-12)
+        empty, empty_status, _ = ffi.solve(factors, rhs[:0])
+        assert empty.shape == (0, 2, 3)
+        np.testing.assert_array_equal(empty_status, status)
+    finally:
+        ffi.release_partition(partition)
+
+
+@pytest.mark.cuda_native
 @pytest.mark.parametrize(
     "dtype",
     [
@@ -1115,6 +1174,70 @@ def test_gpu_triangular_spsv_parity(
 
 
 @pytest.mark.cuda_native
+@pytest.mark.parametrize("op", ["non_transpose", "transpose", "conjugate_transpose"])
+@pytest.mark.parametrize(
+    "mode,triangle,unit",
+    [
+        ("ilu0", "lower", False),
+        ("ic0", "lower", False),
+        ("triangular", "lower", False),
+        ("triangular", "lower", True),
+        ("triangular", "upper", False),
+        ("triangular", "upper", True),
+    ],
+    ids=["ilu", "ic", "lower", "lower-unit", "upper", "upper-unit"],
+)
+def test_gpu_multi_rhs_with_partial_tile(
+    mode: ffi.CusparsePrecondMode,
+    triangle: SparseTriangle,
+    unit: bool,
+    op: ffi.CusparseSolveOp,
+) -> None:
+    _require_cusparse_precond()
+    dtype = np.dtype(np.complex128)
+    matrix = (
+        _sample_triangular_dense(dtype, triangle, unit)
+        if mode == "triangular"
+        else _sample_spd_dense(dtype)
+    )
+    if mode == "ilu0":
+        # Tridiagonal ILU(0) is exact; distinguish the adjoint from both A and Aᵀ.
+        matrix[0, 1] += 0.75j
+    n = matrix.shape[0]
+    storage = _dense_to_csr(matrix)
+    partition = cuda_partition_key(f"multi-rhs-{mode}-{triangle}-{unit}-{op}")
+    rng = np.random.default_rng(38)
+    rhs = rng.normal(size=(67, n)) + 1j * rng.normal(size=(67, n))
+    try:
+        token = ffi.analyze(
+            storage.values,
+            storage.indptr,
+            storage.indices,
+            mode=mode,
+            triangle=triangle,
+            unit_diagonal=unit,
+            partition=partition,
+            capacity=1,
+        )
+        solution, status, _ = ffi.solve(
+            ffi.factorize(token, storage.values), jnp.asarray(rhs), op=op
+        )
+        expected_matrix = (
+            matrix
+            if op == "non_transpose"
+            else matrix.T
+            if op == "transpose"
+            else matrix.conj().T
+        )
+        np.testing.assert_allclose(
+            solution, np.linalg.solve(expected_matrix, rhs.T).T, atol=1e-12, rtol=1e-12
+        )
+        assert int(status[0]) == 0
+    finally:
+        ffi.release_partition(partition)
+
+
+@pytest.mark.cuda_native
 def test_gpu_lru_eviction_transparent_rebuild_and_zero_pivots() -> None:
     _require_cusparse_precond()
     partition = cuda_partition_key("cusparse-precond-lru-eviction")
@@ -1193,5 +1316,23 @@ def test_gpu_lru_eviction_transparent_rebuild_and_zero_pivots() -> None:
             zero_diag_vals,
         )
         assert int(fac_zero.status[0]) == SparseFactorizationStatus.ZERO_PIVOT.value
+    finally:
+        ffi.release_partition(partition)
+
+
+@pytest.mark.cuda_native
+def test_gpu_refuses_duplicate_columns_at_native_admission() -> None:
+    _require_cusparse_precond()
+    partition = cuda_partition_key("noncanonical-duplicate-column")
+    try:
+        with pytest.raises(jax.errors.JaxRuntimeError, match="strictly increasing"):
+            ffi.analyze(
+                jnp.ones(3, dtype=jnp.float64),
+                jnp.asarray([0, 2, 3], dtype=jnp.int32),
+                jnp.asarray([0, 0, 1], dtype=jnp.int32),
+                partition=partition,
+                capacity=1,
+            )
+            jax.effects_barrier()
     finally:
         ffi.release_partition(partition)

@@ -1186,7 +1186,7 @@ def estimate_competing_risks_survival(
     *,
     valid_mask: ArrayLike | None = None,
 ) -> CompetingRisksSurvivalResult:
-    """Estimate Aalen-Johansen survival and cause-specific cumulative incidence."""
+    """Estimate Aalen-Johansen survival and incidence, preserving integer times."""
 
     names = _validate_unique_names(cause_names, "cause_names")
     cause_count = len(names)
@@ -1206,7 +1206,7 @@ def estimate_competing_risks_survival(
         raise TypeError("event_types must be an integer array aligned with event_times.")
     mask = _validate_bool_mask(valid_mask, times.shape[0], "valid_mask")
     active_host_mask = np.asarray(mask)
-    active_times = np.asarray(times, dtype=np.float64)[active_host_mask]
+    active_times = np.asarray(times)[active_host_mask]
     active_types = np.asarray(types, dtype=np.int64)[active_host_mask]
     if not np.all(np.isfinite(active_times)) or np.any(active_times < 0.0):
         raise ValueError("Active event_times must be finite and nonnegative.")
@@ -1244,7 +1244,7 @@ def estimate_competing_risks_survival(
         "evidence_id": evidence.binding_id,
     }
     return CompetingRisksSurvivalResult(
-        times=aj.times.astype(jnp.float64),
+        times=aj.times,
         survival=surv,
         cumulative_incidence=cif,
         total_incidence=total_inc,

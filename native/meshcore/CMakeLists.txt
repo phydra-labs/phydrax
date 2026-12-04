@@ -313,9 +313,9 @@ set(PHX_MESHCORE_HEADERS
 set(PHX_MC_WAVE2_BASE_TESTS)
 set(PHX_MC_WAVE2_CAD_TESTS)
 set(PHX_MC_WAVE2_MESH_TESTS)
-include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/phx_mc_wave2_geom.cmake" OPTIONAL)
-include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/phx_mc_wave2_mesh.cmake" OPTIONAL)
-include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/phx_mc_wave2_io.cmake" OPTIONAL)
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/phx_mc_wave2_geom.cmake")
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/phx_mc_wave2_mesh.cmake")
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/phx_mc_wave2_io.cmake")
 
 set(PHX_MC_SOURCES
   ${PHX_GEOM_BASE_SOURCES}

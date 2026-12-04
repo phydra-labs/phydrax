@@ -48,6 +48,7 @@ benchmarks/*
 # DGX Spark ARM companion and single-GB10 scientific qualification.
 !benchmarks/spark_qualification.json
 !benchmarks/spark_wave_pipeline_qualification.json
+!benchmarks/spark_native_acceleration_qualification.json
 # Single-B300 CUDA artifacts, scientific qualification, and recovery evidence.
 !benchmarks/b300_qualification.json
 # Explicit CUDA-library drivers and observed A40 qualification evidence.

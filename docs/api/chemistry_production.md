@@ -128,8 +128,9 @@ analytic first and second nuclear derivatives through a plain C ABI and CPU XLA
 FFI boundary. `phydrax-libcint` does not statically bundle `libcint`: it
 dynamically binds an externally provided BSD-2-Clause `libcint` shared library
 at runtime, auto-discovered from `pyscf` (`phydrax[chemistry]`), a system
-`libcint` installation, or `PHYDRAX_LIBCINT_LIBRARY` (with an optional sibling
-`libcgto` library for ECP evaluation where required).
+`libcint` installation visible to the platform loader, or
+`PHYDRAX_LIBCINT_LIBRARY`. Scalar ECP additionally requires PySCF's Apache-2.0
+`libcgto` shared library; standalone libcint does not provide ECP kernels.
 
 - `LibcintIntegralPlan` selects `"direct"` (Schwarz-screened integral-direct J/K,
   the default when no auxiliary basis is provided), `"dense"` (8-fold symmetric

@@ -579,7 +579,11 @@ def parallel_for(
     chunk_size: int = 64,
     parallelism: int = 1,
 ) -> ComputeStatus:
-    """Run disjoint indexed chunks through the native compute worker pool."""
+    """Run disjoint indexed chunks through the native compute worker pool.
+
+    A forked child that inherited a worker pool returns ``INTERNAL_ERROR``
+    without calling ``body``. Inline-only parent calls do not create a pool.
+    """
     if not callable(body):
         raise TypeError("body must be callable.")
     int64_max = int(np.iinfo(np.int64).max)

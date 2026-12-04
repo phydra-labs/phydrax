@@ -2,7 +2,7 @@
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
 
-"""DP-governed reusable holdout (Thresholdout) ledger for adaptive evaluation."""
+"""Research-only Thresholdout-style evaluation and privacy accounting."""
 
 from __future__ import annotations
 
@@ -37,6 +37,7 @@ from ...privacy import (
     PrivacyReleaseLedger,
     PrivateDataScope,
     RandomnessAssurance,
+    TrustModel,
 )
 from ...typing import checked, parse, PRNGKey
 
@@ -45,7 +46,7 @@ type ThresholdoutMechanism = Literal["gaussian", "laplace"]
 type HoldoutScoreSource = Literal["sealed_evaluator", "external_scores"]
 
 _PROVIDER_ID = "phydrax-finance-reusable-holdout"
-_PROVIDER_VERSION = "0.2.2"
+_PROVIDER_VERSION = "0.3.0"
 _DEFAULT_PROFILE_ID = "finance-reusable-holdout-research-only"
 _THRESHOLD_NOISE_FACTOR = 2.0
 _COMPARISON_NOISE_FACTOR = 4.0
@@ -72,20 +73,7 @@ def _single_event_record(
             assert_never(mechanism)
 
 
-def _below_threshold_trace(
-    mechanism: ThresholdoutMechanism,
-    noise_scale: float,
-    sensitivity: float,
-    /,
-) -> MechanismTrace:
-    comparison_multiplier = (_COMPARISON_NOISE_FACTOR * noise_scale) / sensitivity
-    return MechanismTrace(
-        canonical_json(_single_event_record(mechanism, comparison_multiplier)),
-        repetitions=1,
-    )
-
-
-def _above_threshold_trace(
+def _query_trace(
     mechanism: ThresholdoutMechanism,
     noise_scale: float,
     sensitivity: float,
@@ -142,7 +130,13 @@ def _can_admit_next_query(
 
 @final
 class ReusableHoldoutSpec(StrictModule):
-    """Immutable DP-accounting specification for a Thresholdout reusable holdout."""
+    """Privacy-accounting specification for a trusted research holdout.
+
+    One row must represent one privacy unit. For add/remove adjacency,
+    ``minimum_holdout_size`` is a public lower bound on both neighboring sizes,
+    not an estimate from the sealed data. For replacement adjacency both
+    datasets have the same size.
+    """
 
     scope: PrivateDataScope = eqx.field(static=True)
     budget: PrivacyBudget = eqx.field(static=True)
@@ -151,6 +145,7 @@ class ReusableHoldoutSpec(StrictModule):
     noise_scale: float = eqx.field(static=True)
     score_lower: float = eqx.field(static=True)
     score_upper: float = eqx.field(static=True)
+    minimum_holdout_size: int = eqx.field(static=True)
     accounting_method: AccountingMethod = eqx.field(static=True)
     qualification_profile_id: str = eqx.field(static=True)
     spec_id: str = eqx.field(static=True)
@@ -167,6 +162,7 @@ class ReusableHoldoutSpec(StrictModule):
         noise_scale: float = 0.02,
         score_lower: float = 0.0,
         score_upper: float = 1.0,
+        minimum_holdout_size: int = 1,
         accounting_method: AccountingMethod = AccountingMethod.PLD,
         qualification_profile_id: str = _DEFAULT_PROFILE_ID,
     ) -> None:
@@ -177,6 +173,14 @@ class ReusableHoldoutSpec(StrictModule):
         upper = finite_real_scalar(score_upper, "score_upper")
         if not upper > lower:
             raise ValueError("score_upper must be strictly greater than score_lower.")
+        if not np.isfinite(upper - lower):
+            raise ValueError("The holdout score range must be finite.")
+        if not np.isfinite(_COMPARISON_NOISE_FACTOR * resolved_noise):
+            raise ValueError("noise_scale is too large for the holdout comparison.")
+        if type(minimum_holdout_size) is not int or minimum_holdout_size < 1:
+            raise ValueError("minimum_holdout_size must be a positive public integer.")
+        if scope.definition.trust_model is not TrustModel.CENTRAL:
+            raise ValueError("Reusable holdout requires a trusted central evaluator.")
         resolved_method = parse(accounting_method, AccountingMethod, "accounting_method")
         profile_id = canonical_identifier(
             qualification_profile_id, "qualification_profile_id"
@@ -188,6 +192,7 @@ class ReusableHoldoutSpec(StrictModule):
         self.noise_scale = resolved_noise
         self.score_lower = lower
         self.score_upper = upper
+        self.minimum_holdout_size = minimum_holdout_size
         self.accounting_method = resolved_method
         self.qualification_profile_id = profile_id
         self.spec_id = canonical_fingerprint(
@@ -200,6 +205,7 @@ class ReusableHoldoutSpec(StrictModule):
                 "noise_scale": resolved_noise,
                 "score_lower": lower,
                 "score_upper": upper,
+                "minimum_holdout_size": minimum_holdout_size,
                 "accounting_method": resolved_method.value,
                 "qualification_profile_id": profile_id,
             }
@@ -212,7 +218,7 @@ class ReusableHoldoutSpec(StrictModule):
 
 @final
 class HoldoutQueryReceipt(StrictModule):
-    """Auditable receipt for one Thresholdout query on a reusable holdout."""
+    """Research receipt; its trace assumes the documented scorer and input boundary."""
 
     training_score: Array
     released_score: Array
@@ -249,7 +255,7 @@ class HoldoutQueryReceipt(StrictModule):
 
 @final
 class ReusableHoldoutLedger(StrictModule, NonTrainableState):
-    """Immutable DP-accounted holdout ledger with fail-closed budget enforcement."""
+    """Private mechanism state, not a release; it contains raw data and noise."""
 
     holdout_data: Array
     perturbed_threshold: Array
@@ -304,8 +310,6 @@ def _validate_holdout_array(holdout_data: ArrayLike, /) -> Array:
     array = raw.astype(jnp.float64)
     if array.ndim < 1 or array.shape[0] == 0:
         raise ValueError("holdout_data must have a non-empty leading sample axis.")
-    if not bool(jnp.all(jnp.isfinite(array))):
-        raise ValueError("holdout_data must contain only finite values.")
     return jax.lax.stop_gradient(array)
 
 
@@ -313,16 +317,14 @@ def _holdout_mean_sensitivity(
     relation: NeighboringRelation,
     score_range: float,
     holdout_size: int,
+    minimum_holdout_size: int,
     /,
 ) -> float:
     match relation:
         case NeighboringRelation.ADD_OR_REMOVE_ONE:
-            if holdout_size < 2:
-                raise ValueError(
-                    "holdout_data requires at least two observations under "
-                    "NeighboringRelation.ADD_OR_REMOVE_ONE."
-                )
-            return score_range / (holdout_size - 1)
+            # For sizes n and n+1 the means differ by at most range / (n+1).
+            # Calibrate from the public admissible domain, not the private size.
+            return score_range / (minimum_holdout_size + 1)
         case NeighboringRelation.REPLACE_ONE | NeighboringRelation.REPLACE_SPECIAL:
             return score_range / holdout_size
         case _:
@@ -337,13 +339,22 @@ def create_reusable_holdout(
     *,
     key: PRNGKey,
 ) -> ReusableHoldoutLedger:
-    """Seal a sacred holdout array into a DP-governed Thresholdout ledger."""
+    """Initialize a trusted research holdout; never reseal to reset its budget.
+
+    The owner must keep the ledger private, persist one current head, use
+    fresh secret keys for separate draws, and use scope metadata that does
+    not encode private values. This API does not enforce those operational
+    requirements and its research PRNG is not release-qualified.
+    """
     data = _validate_holdout_array(holdout_data)
     holdout_size = data.shape[0]
+    if holdout_size < spec.minimum_holdout_size:
+        raise ValueError("holdout_data is below the public minimum_holdout_size.")
     sensitivity = _holdout_mean_sensitivity(
         spec.scope.definition.neighboring_relation,
         spec.score_range,
         holdout_size,
+        spec.minimum_holdout_size,
     )
     threshold_noise = _draw_perturbation(
         key,
@@ -356,10 +367,8 @@ def create_reusable_holdout(
         spec.budget,
         spec.accounting_method,
     )
-    worst_case_trace = _above_threshold_trace(
-        spec.mechanism, spec.noise_scale, sensitivity
-    )
-    exhausted = not _can_admit_next_query(privacy_ledger, worst_case_trace)
+    trace = _query_trace(spec.mechanism, spec.noise_scale, sensitivity)
+    exhausted = not _can_admit_next_query(privacy_ledger, trace)
     data_id = canonical_fingerprint(array_tree_fingerprint(data))
     ledger_id = canonical_fingerprint(
         {
@@ -399,42 +408,40 @@ def _resolve_holdout_scores(
         raise ValueError(
             "Provide exactly one of evaluator or holdout_scores per holdout query."
         )
+    lower = ledger.spec.score_lower
+    upper = ledger.spec.score_upper
     if evaluator is not None:
-        raw = jnp.asarray(evaluator(ledger.holdout_data))
-        score_source: HoldoutScoreSource = "sealed_evaluator"
-    else:
-        raw = jnp.asarray(holdout_scores)
-        score_source = "external_scores"
+        raw = jax.vmap(lambda row: jnp.asarray(evaluator(row)))(ledger.holdout_data)
+        if jnp.issubdtype(raw.dtype, jnp.complexfloating):
+            raise TypeError("The holdout evaluator must return a real scalar per row.")
+        if raw.ndim != 1:
+            raise ValueError("The holdout evaluator must return a scalar per row.")
+        scores = raw.astype(jnp.float64)
+        scores = jnp.clip(jnp.where(jnp.isfinite(scores), scores, lower), lower, upper)
+        return scores, "sealed_evaluator", ledger.spec.scope.scope_contract_id
+
+    raw = jnp.asarray(holdout_scores)
     if jnp.issubdtype(raw.dtype, jnp.complexfloating):
         raise TypeError("Holdout scores must be real-valued.")
     scores = raw.astype(jnp.float64)
-    if scores.shape != (ledger.holdout_size,):
-        raise ValueError(
-            f"Holdout scores must have shape {(ledger.holdout_size,)}; "
-            f"got {scores.shape}."
-        )
+    if scores.ndim != 1 or not scores.size:
+        raise ValueError("External holdout scores must be a non-empty vector.")
     host_scores = np.asarray(jax.device_get(scores))
     if not np.all(np.isfinite(host_scores)):
         raise ValueError("Holdout scores must be finite.")
-    lower = ledger.spec.score_lower
-    upper = ledger.spec.score_upper
-    if clip_scores:
-        scores = jnp.clip(scores, lower, upper)
-    elif bool(np.any((host_scores < lower) | (host_scores > upper))):
+    if not clip_scores and bool(np.any((host_scores < lower) | (host_scores > upper))):
         raise ValueError(
             f"Holdout scores must lie within [{lower}, {upper}] or set clip_scores=True."
         )
-    provenance_id = (
-        ledger.holdout_data_id
-        if score_source == "sealed_evaluator"
-        else canonical_fingerprint(
-            {
-                "kind": "external-holdout-scores",
-                "scores": array_tree_fingerprint(scores),
-            }
-        )
+    if clip_scores:
+        scores = jnp.clip(scores, lower, upper)
+    provenance_id = canonical_fingerprint(
+        {
+            "kind": "external-holdout-scores",
+            "scores": array_tree_fingerprint(scores),
+        }
     )
-    return scores, score_source, provenance_id
+    return scores, "external_scores", provenance_id
 
 
 @checked
@@ -449,7 +456,20 @@ def query_reusable_holdout(
     query_id: str | None = None,
     clip_scores: bool = False,
 ) -> tuple[ReusableHoldoutLedger, HoldoutQueryReceipt]:
-    """Execute one DP-accounted Thresholdout query and fail closed when exhausted."""
+    """Run a synthetic research query under a trusted central owner.
+
+    ``evaluator`` must be a pure, total JAX function of one row and public
+    parameters, returning one real scalar. Sealed values are always clipped
+    and non-finite scores become ``score_lower``. Vectorization isolates the
+    input rows; it does not sandbox Python, audit closures or suppress side
+    effects. Accounting is not a privacy guarantee for arbitrary callbacks.
+
+    ``training_score`` and optional ``holdout_scores`` must be public with
+    respect to this scope, or derived only from earlier accounted outputs.
+    External scores are not privatized by this API; ``clip_scores`` only
+    controls their range validation. Keep the ledger, raw data and random
+    keys private, and submit each new query against the latest ledger head.
+    """
     if ledger.budget_exhausted:
         raise ValueError(
             "Reusable holdout privacy budget is exhausted; further queries are refused."
@@ -460,10 +480,8 @@ def query_reusable_holdout(
         raise ValueError(
             f"training_score must lie within [{spec.score_lower}, {spec.score_upper}]."
         )
-    worst_case_trace = _above_threshold_trace(
-        spec.mechanism, spec.noise_scale, ledger.sensitivity
-    )
-    if not _can_admit_next_query(ledger.privacy_ledger, worst_case_trace):
+    trace = _query_trace(spec.mechanism, spec.noise_scale, ledger.sensitivity)
+    if not _can_admit_next_query(ledger.privacy_ledger, trace):
         raise ValueError(
             "Reusable holdout privacy budget cannot admit another query; "
             "refusing fail-closed."
@@ -481,7 +499,11 @@ def query_reusable_holdout(
     scores, score_source, score_provenance_id = _resolve_holdout_scores(
         ledger, evaluator, holdout_scores, clip_scores=clip_scores
     )
-    holdout_mean = jnp.mean(scores)
+    magnitude = max(abs(spec.score_lower), abs(spec.score_upper))
+    if magnitude <= np.finfo(np.float64).max / scores.size:
+        holdout_mean = jnp.mean(scores)
+    else:
+        holdout_mean = jnp.mean(scores / magnitude) * magnitude
     compare_key, release_key, refresh_key = jr.split(key, 3)
     compare_noise = _draw_perturbation(
         compare_key,
@@ -503,23 +525,19 @@ def query_reusable_holdout(
             _THRESHOLD_NOISE_FACTOR * spec.noise_scale,
         )
         next_threshold = jnp.asarray(spec.threshold, dtype=jnp.float64) + refresh_noise
-        trace = worst_case_trace
-        mechanism_id = f"thresholdout-{spec.mechanism}-above"
     else:
         released_score = train_arr
         next_threshold = ledger.perturbed_threshold
-        trace = _below_threshold_trace(
-            spec.mechanism, spec.noise_scale, ledger.sensitivity
-        )
-        mechanism_id = f"thresholdout-{spec.mechanism}-below"
 
+    # Account the same dominating composition on both outcomes. The noisy
+    # comparison and (possibly withheld) noisy mean bound the whole query.
     certificate = certify_private_release(
         spec.scope,
         trace,
         spec.budget,
         provider_id=_PROVIDER_ID,
         provider_version=_PROVIDER_VERSION,
-        mechanism_id=mechanism_id,
+        mechanism_id=f"thresholdout-{spec.mechanism}",
         mechanism_plan_id=spec.spec_id,
         query_l2_sensitivity=ledger.sensitivity,
         planned_iterations=trace.repetitions,
@@ -559,7 +577,7 @@ def query_reusable_holdout(
         receipt_id=receipt_id,
     )
     next_receipts = ledger.receipts + (receipt,)
-    next_exhausted = not _can_admit_next_query(next_privacy_ledger, worst_case_trace)
+    next_exhausted = not _can_admit_next_query(next_privacy_ledger, trace)
     next_ledger_id = canonical_fingerprint(
         {
             "kind": "finance-reusable-holdout-ledger",

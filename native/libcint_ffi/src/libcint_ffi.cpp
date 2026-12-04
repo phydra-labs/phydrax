@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -318,26 +319,31 @@ std::shared_ptr<const BoundLibrary> snapshot_library() {
   return state.active;
 }
 
-std::string parent_directory(const std::string& path) {
-  const std::size_t pos = path.find_last_of("/\\");
-  if (pos == std::string::npos) return {};
-  return path.substr(0, pos + 1);
-}
-
-LibHandle open_sibling_cgto(const std::string& libcint_path) noexcept {
-  const std::string dir = parent_directory(libcint_path);
+LibHandle open_pyscf_cgto(const std::string& libcint_path) {
+  const auto dir = std::filesystem::path(libcint_path).parent_path();
+  if (dir.empty()) return nullptr;
 #if defined(_WIN32)
   constexpr std::array<const char*, 2> kCandidates = {"libcgto.dll", "cgto.dll"};
 #elif defined(__APPLE__)
-  constexpr std::array<const char*, 2> kCandidates = {"libcgto.dylib", "libcgto.so"};
+  constexpr std::array<const char*, 4> kCandidates = {"libcgto.dylib", "libcgto.so", "cgto.dylib",
+                                                       "cgto.so"};
 #else
-  constexpr std::array<const char*, 1> kCandidates = {"libcgto.so"};
+  constexpr std::array<const char*, 2> kCandidates = {"libcgto.so", "cgto.so"};
 #endif
-  for (const char* name : kCandidates) {
-    const std::string candidate = dir + name;
-    if (LibHandle h = open_shared_library(candidate.c_str()); h != nullptr) {
-      return h;
+  const auto open_in = [&](const std::filesystem::path& directory) {
+    for (const char* name : kCandidates) {
+      const auto candidate = (directory / name).string();
+      if (LibHandle handle = open_shared_library(candidate.c_str()); handle != nullptr) {
+        return handle;
+      }
     }
+    return LibHandle{};
+  };
+  if (LibHandle handle = open_in(dir); handle != nullptr) return handle;
+  const auto deps = dir.parent_path();
+  if ((dir.filename() == "lib" || dir.filename() == "lib64") && deps.filename() == "deps") {
+    // PySCF wheels install libcint in lib/deps/lib and libcgto in lib.
+    return open_in(deps.parent_path());
   }
   return nullptr;
 }
@@ -382,7 +388,7 @@ int32_t load_bound_library(const std::string& target,
   }
 
   // PySCF ships ECPscalar_* kernels in a sibling libcgto shared library rather
-  // than libcint itself. Bind missing ECP symbols from sibling libcgto if present.
+  // than libcint itself. Bind the separately distributed ECP symbols if present.
   bool missing_ecp = false;
   for (int32_t i = PHX_LIBCINT_1E_ECP_SCALAR; i < PHX_LIBCINT_1E_COUNT; ++i) {
     if (tbl.int1e_sph[i] == nullptr || tbl.int1e_cart[i] == nullptr) {
@@ -391,7 +397,7 @@ int32_t load_bound_library(const std::string& target,
     }
   }
   if (missing_ecp) {
-    LibHandle cgto = open_sibling_cgto(target);
+    LibHandle cgto = open_pyscf_cgto(target);
     if (cgto != nullptr) {
       bool resolved_any = false;
       for (int32_t i = PHX_LIBCINT_1E_ECP_SCALAR; i < PHX_LIBCINT_1E_COUNT; ++i) {

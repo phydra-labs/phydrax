@@ -174,7 +174,10 @@ PHX_COMPUTE_API int32_t phx_compute_blas_registered(void);
 /* Invoke disjoint indexed chunks through the native process-wide worker pool.
  * The callback receives [begin, end) and a stable zero-based chunk index.
  * All chunks complete; returns the first non-OK callback status in chunk order.
- * A zero count invokes no callbacks but still validates the request. */
+ * A zero count invokes no callbacks but still validates the request.
+ * After fork, a child that inherited a worker pool returns
+ * PHX_COMPUTE_INTERNAL_ERROR without invoking callbacks. Inline-only parent
+ * calls do not create a pool. */
 typedef int32_t (*phx_compute_parallel_chunk_callback)(void* context, int64_t begin, int64_t end,
                                                        int64_t chunk_index);
 PHX_COMPUTE_API int32_t phx_compute_parallel_for(int64_t count, int64_t chunk_size,

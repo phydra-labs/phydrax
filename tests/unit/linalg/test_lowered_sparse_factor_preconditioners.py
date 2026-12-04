@@ -1021,6 +1021,41 @@ def test_supernodal_sparse_factorization_mixed_float32_factor_float64_rhs_primal
     )
 
 
+def test_sparse_public_vmap_preserves_independent_factor_and_rhs_status() -> None:
+    operator, _ = _grid_sparse_operator(3, kind="spd")
+    storage = operator.sparse_storage()
+    plan = la.prepare_sparse_factorization(
+        operator, la.SparseFactorizationPolicy("lu", fill_level=0)
+    )
+    numeric = jnp.stack((storage.values, jnp.zeros_like(storage.values)))
+    results = jax.jit(
+        jax.vmap(lambda v: la.refresh_sparse_factorization_values(plan, v))
+    )(numeric)
+    np.testing.assert_array_equal(
+        results.status,
+        [la.SparseFactorizationStatus.SUCCESS, la.SparseFactorizationStatus.ZERO_PIVOT],
+    )
+    healthy = la.refresh_sparse_factorization_values(plan, storage.values)
+    np.testing.assert_allclose(results.factor_values[0], healthy.factor_values)
+
+    # One matrix, two independent RHS lanes: a NaN is not a matrix failure.
+    schedule = healthy.plan.elimination
+    assert schedule is not None
+    lower = schedule.lower_analysis
+    coefficients = healthy.factor_values[schedule.lower_positions]
+    rhs = jnp.ones(lower.shape[0], dtype=storage.values.dtype)
+
+    def triangular(b: jax.Array) -> la.SparseTriangularSolveResult:
+        return la.solve_sparse_triangular(lower, coefficients, b)
+
+    solved = jax.jit(jax.vmap(triangular))(jnp.stack((rhs, rhs.at[0].set(jnp.nan))))
+    np.testing.assert_array_equal(
+        solved.status,
+        [la.SparseTriangularStatus.SUCCESS, la.SparseTriangularStatus.NONFINITE],
+    )
+    np.testing.assert_allclose(solved.value[0], triangular(rhs).value)
+
+
 def test_solve_sparse_triangular_mixed_dtype_primal_and_ad_under_strict_jax() -> None:
     # Lower triangular CSR matrix with nonzero subdiagonals.
     n = 6

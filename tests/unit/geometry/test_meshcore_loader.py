@@ -17,7 +17,12 @@ import pytest
 
 import phydrax._meshcore as meshcore
 from phydrax import _config_state, config as pxconfig
-from phydrax._meshcore import load_meshcore, meshcore_available, MeshcoreUnavailableError
+from phydrax._meshcore import (
+    _runtime,
+    load_meshcore,
+    meshcore_available,
+    MeshcoreUnavailableError,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -86,6 +91,53 @@ def test_shared_library_without_the_meshcore_abi_is_unavailable(monkeypatch: Any
         MeshcoreUnavailableError, match="lacks C ABI symbols phx_mc_version"
     ):
         load_meshcore()
+
+
+@pytest.mark.parametrize(
+    ("module", "missing"),
+    (
+        ("_algebraic_cert", "phx_mc_exact_integer_snf"),
+        ("_codecs", "phx_mc_of_parse_points"),
+        ("_multiregion", "phx_mc_voxel_observed_pairs"),
+        ("_splines", "phx_mc_bspline_bezier_extract_f64"),
+        ("_wave2_meshing", "phx_mc_iga_uv_loops_intersect"),
+    ),
+)
+def test_matching_release_missing_a_required_extension_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, module: str, missing: str
+) -> None:
+    values = {
+        "phx_mc_version": importlib.metadata.version("phydrax").encode(),
+        "phx_mc_build_hash": b"0" * 64,
+        "phx_mc_deterministic_float_self_test": 0,
+    }
+
+    class Library:
+        def __getitem__(self, name: str) -> Any:
+            if name == missing:
+                raise AttributeError(name)
+
+            def entry(*_args: object) -> bytes | int:
+                return values[name]
+
+            return entry
+
+    path = tmp_path / "incomplete-meshcore"
+    path.touch()
+    monkeypatch.setenv("PHYDRAX_MESHCORE_LIBRARY", str(path))
+    monkeypatch.setattr(_runtime.ctypes, "CDLL", lambda _path: Library())
+
+    errors = []
+    for import_consumer in (False, True):
+        if import_consumer:
+            importlib.import_module(f"phydrax._meshcore.{module}")
+        assert not meshcore_available()
+        with pytest.raises(
+            MeshcoreUnavailableError, match=f"lacks C ABI symbols {missing}"
+        ) as error:
+            load_meshcore()
+        errors.append(str(error.value))
+    assert errors[0] == errors[1]
 
 
 def test_null_meshcore_identity_is_reported_as_unavailable() -> None:

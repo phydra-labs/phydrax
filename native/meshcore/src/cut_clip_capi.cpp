@@ -172,17 +172,19 @@ int32_t phx_mc_iga_uv_loops_intersect(int64_t loop_a_count, const double* loop_a
     const phx::mc::GradualNearestScope fp_scope;
     if (!fp_scope.established()) return PHX_MC_INTERNAL_ERROR;
     if (loop_a_count < 3 || loop_b_count < 0 || loop_a == nullptr || out_intersects == nullptr ||
-        (loop_b_count > 0 && (loop_b_count < 3 || loop_b == nullptr)) ||
         !std::isfinite(tolerance) || tolerance < 0.0 ||
         !phx::mc::addressable(loop_a_count, 2, sizeof(double)) ||
-        !phx::mc::addressable(loop_b_count, 2, sizeof(double))) {
+        !phx::mc::addressable(loop_b_count, 2, sizeof(double)) ||
+        (loop_b_count > 0 && (loop_b_count < 3 || loop_b == nullptr))) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     for (int64_t i = 0; i < 2 * loop_a_count; ++i) {
       if (!std::isfinite(loop_a[i])) return PHX_MC_NONFINITE_INPUT;
+      if (!phx::mc::coordinate_in_domain(loop_a[i])) return PHX_MC_RANGE_ERROR;
     }
     for (int64_t i = 0; i < 2 * loop_b_count; ++i) {
       if (!std::isfinite(loop_b[i])) return PHX_MC_NONFINITE_INPUT;
+      if (!phx::mc::coordinate_in_domain(loop_b[i])) return PHX_MC_RANGE_ERROR;
     }
     return phx::mc::cut_clip::iga_uv_loops_intersect(loop_a_count, loop_a, loop_b_count, loop_b,
                                                      tolerance, out_intersects);

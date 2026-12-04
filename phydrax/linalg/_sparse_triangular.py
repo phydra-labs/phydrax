@@ -543,7 +543,7 @@ def _sparse_trsv_abstract(
     is_upper: bool,
     unit_diagonal: bool,
     row_width: int,
-) -> ShapedArray:
+) -> tuple[ShapedArray, ShapedArray]:
     del (
         indptr,
         indices,
@@ -556,7 +556,9 @@ def _sparse_trsv_abstract(
         unit_diagonal,
         row_width,
     )
-    return ShapedArray(rhs.shape, rhs.dtype)
+    return ShapedArray(rhs.shape, rhs.dtype), ShapedArray(
+        rhs.shape[:-2], jnp.dtype(jnp.int32)
+    )
 
 
 def _trsv_jax_body(
@@ -573,10 +575,11 @@ def _trsv_jax_body(
     is_upper: bool,
     unit_diagonal: bool,
     row_width: int,
-) -> Array:
+) -> tuple[Array, Array]:
     del diag_positions, is_upper, unit_diagonal
+    status = jnp.zeros(rhs.shape[:-2], dtype=jnp.int32)
     if size == 0 or rhs.shape[-1] == 0:
-        return jnp.zeros_like(rhs)
+        return jnp.zeros_like(rhs), status
     if rhs.ndim == 2:
         return _substitute_triangular_levels(
             indices,
@@ -587,11 +590,11 @@ def _trsv_jax_body(
             row_width,
             rhs,
             rhs.dtype,
-        )
+        ), status
     batch_shape = rhs.shape[:-2]
     batch_count = prod(batch_shape)
     if batch_count == 0:
-        return jnp.zeros_like(rhs)
+        return jnp.zeros_like(rhs), status
     nnz = off_values.shape[-1]
     flat_off = jnp.broadcast_to(off_values, batch_shape + (nnz,)).reshape(
         (batch_count, nnz)
@@ -605,7 +608,7 @@ def _trsv_jax_body(
             indices, indptr, off, diag, schedule, row_width, b, b.dtype
         )
     )(flat_off, flat_diag, flat_rhs)
-    return sol.reshape(rhs.shape)
+    return sol.reshape(rhs.shape), status
 
 
 def _trsv_cpu_body(
@@ -622,9 +625,9 @@ def _trsv_cpu_body(
     is_upper: bool,
     unit_diagonal: bool,
     row_width: int,
-) -> Array:
+) -> tuple[Array, Array]:
     if size == 0 or rhs.shape[-1] == 0:
-        return jnp.zeros_like(rhs)
+        return jnp.zeros_like(rhs), jnp.zeros(rhs.shape[:-2], dtype=jnp.int32)
     if sparse_cpu_ffi_available() and np.dtype(rhs.dtype) in _NATIVE_TRSV_DTYPES:
         return ffi_sparse_trsv(
             size=size,
@@ -634,7 +637,7 @@ def _trsv_cpu_body(
             off_values=off_values,
             safe_diagonal=safe_diagonal,
             rhs=rhs,
-        )
+        ), jnp.zeros(rhs.shape[:-2], dtype=jnp.int32)
     return _trsv_jax_body(
         indptr,
         indices,
@@ -664,13 +667,13 @@ def _trsv_cuda_body(
     is_upper: bool,
     unit_diagonal: bool,
     row_width: int,
-) -> Array:
+) -> tuple[Array, Array]:
     if size == 0 or rhs.shape[-1] == 0:
-        return jnp.zeros_like(rhs)
+        return jnp.zeros_like(rhs), jnp.zeros(rhs.shape[:-2], dtype=jnp.int32)
     batch_shape = rhs.shape[:-2]
     batch_count = prod(batch_shape) if batch_shape else 1
     if batch_count == 0:
-        return jnp.zeros_like(rhs)
+        return jnp.zeros_like(rhs), jnp.zeros(batch_shape, dtype=jnp.int32)
     nnz = indices.shape[0]
     max_i32 = np.iinfo(np.int32).max
     if (
@@ -678,8 +681,8 @@ def _trsv_cuda_body(
         and np.dtype(rhs.dtype) in _NATIVE_TRSV_DTYPES
         and indptr.dtype == jnp.dtype(jnp.int32)
         and indices.dtype == jnp.dtype(jnp.int32)
-        and size * batch_count <= max_i32
-        and nnz * batch_count <= max_i32
+        and size <= max_i32
+        and nnz <= max_i32
     ):
         from .._cuda_native import cuda_partition_key
         from .backends import _cusparse_precond_ffi as cusparse_ffi
@@ -716,14 +719,30 @@ def _trsv_cuda_body(
             unit_diagonal=unit_diagonal,
         )
         factored = cusparse_ffi.factorize(token, csr_values, pivot_tolerance=0.0)
-        sol_t, _, _ = cusparse_ffi.solve(
-            factored, rhs_in, op="non_transpose", pivot_tolerance=0.0
-        )
+
+        # This primitive's caller already owns AD and per-RHS finite evidence.
+        # Only matrix/native status may be shared across folded vmapped RHS lanes.
+        def solve_lane(
+            lane: cusparse_ffi.CusparsePrecondToken, b: Array
+        ) -> tuple[Array, Array]:
+            x, (native_status, _) = cusparse_ffi._solve_raw(
+                lane, b, op="non_transpose", pivot_tolerance=0.0
+            )
+            return x, jnp.where(lane.status != 0, lane.status, native_status)
+
+        if batch_count == 1:
+            sol_t, native_status = solve_lane(factored, rhs_in)
+        else:
+            sol_t, native_status = jax.vmap(solve_lane, in_axes=(0, 1), out_axes=(1, 0))(
+                factored, rhs_in
+            )
         sol_t, id_after = jax.lax.optimization_barrier((sol_t, factored.id))
         cusparse_ffi.release(dataclasses.replace(factored, id=id_after))
         if batch_count == 1:
-            return sol_t.T.reshape(rhs.shape)
-        return jnp.moveaxis(sol_t, 0, -1).reshape(rhs.shape)
+            return sol_t.T.reshape(rhs.shape), native_status.reshape(batch_shape)
+        return jnp.moveaxis(sol_t, 0, -1).reshape(rhs.shape), native_status.reshape(
+            batch_shape
+        )
     return _trsv_jax_body(
         indptr,
         indices,
@@ -740,20 +759,21 @@ def _trsv_cuda_body(
 
 
 _sparse_trsv_p = jex_core.Primitive("phydrax_sparse_trsv")
+_sparse_trsv_p.multiple_results = True
 _sparse_trsv_p.def_impl(partial(dispatch.apply_primitive, _sparse_trsv_p))
 _sparse_trsv_p.def_abstract_eval(_sparse_trsv_abstract)
 mlir.register_lowering(
     _sparse_trsv_p,
-    mlir.lower_fun(_trsv_jax_body, multiple_results=False),
+    mlir.lower_fun(_trsv_jax_body, multiple_results=True),
 )
 mlir.register_lowering(
     _sparse_trsv_p,
-    mlir.lower_fun(_trsv_cpu_body, multiple_results=False),
+    mlir.lower_fun(_trsv_cpu_body, multiple_results=True),
     platform="cpu",
 )
 mlir.register_lowering(
     _sparse_trsv_p,
-    mlir.lower_fun(_trsv_cuda_body, multiple_results=False),
+    mlir.lower_fun(_trsv_cuda_body, multiple_results=True),
     platform="cuda",
 )
 
@@ -762,11 +782,12 @@ def _sparse_trsv_batch(
     operands: tuple[Array, ...],
     axes: tuple[int | None, ...],
     **params: Any,
-) -> tuple[Array, int | None]:
+) -> tuple[tuple[Array, Array], tuple[int | None, int | None]]:
     indptr, indices, off_values, safe_diagonal, diag_positions, schedule, rhs = operands
     b_indptr, b_indices, b_off, b_diag, b_dpos, b_sched, b_rhs = axes
     if all(axis is None for axis in axes):
-        return _sparse_trsv_p.bind(*operands, **params), None
+        value, status = _sparse_trsv_p.bind(*operands, **params)
+        return (value, status), (None, None)
     if (
         b_indptr is not None
         or b_indices is not None
@@ -777,13 +798,13 @@ def _sparse_trsv_batch(
             lambda *xs: _trsv_jax_body(*xs, **params),
             in_axes=axes,
         )(*operands)
-        return out, 0
+        return out, (0, 0)
     if b_off is None and b_diag is None and b_rhs is not None:
         moved_rhs = jnp.moveaxis(rhs, b_rhs, -1)
         folded_rhs = moved_rhs.reshape(
             moved_rhs.shape[:-2] + (moved_rhs.shape[-2] * moved_rhs.shape[-1],)
         )
-        out_folded = _sparse_trsv_p.bind(
+        out_folded, status = _sparse_trsv_p.bind(
             indptr,
             indices,
             off_values,
@@ -793,7 +814,8 @@ def _sparse_trsv_batch(
             folded_rhs,
             **params,
         )
-        return jnp.moveaxis(out_folded.reshape(moved_rhs.shape), -1, 0), 0
+        out = jnp.moveaxis(out_folded.reshape(moved_rhs.shape), -1, 0)
+        return (out, status), (0, None)
     axis_size = next(
         operand.shape[axis]
         for operand, axis in (
@@ -818,7 +840,7 @@ def _sparse_trsv_batch(
         if b_rhs is not None
         else jnp.broadcast_to(rhs[None], (axis_size, *rhs.shape))
     )
-    out = _sparse_trsv_p.bind(
+    value, status = _sparse_trsv_p.bind(
         indptr,
         indices,
         off_b,
@@ -828,7 +850,7 @@ def _sparse_trsv_batch(
         rhs_b,
         **params,
     )
-    return out, 0
+    return (value, status), (0, 0)
 
 
 batching.primitive_batchers[_sparse_trsv_p] = _sparse_trsv_batch
@@ -844,11 +866,11 @@ def _substitute_triangular_dispatched(
     *,
     transpose: bool,
     adjoint: bool,
-) -> Array:
+) -> tuple[Array, Array]:
     """Platform-dispatched CSR triangular solve (CPU/CUDA/JAX) with arbitrary-order AD."""
     size = analysis.shape[0]
     if size == 0 or rhs_accum.shape[1] == 0:
-        return jnp.zeros_like(rhs_accum)
+        return jnp.zeros_like(rhs_accum), jnp.int32(SparseTriangularStatus.SUCCESS)
     base_values = jnp.conj(raw_values) if adjoint else raw_values
     zero_storage = jnp.zeros((), dtype=raw_values.dtype)
     raw_off = jnp.where(
@@ -897,8 +919,8 @@ def _substitute_triangular_dispatched(
         )
         return diag_term + off_term
 
-    def solve_fwd(_matvec: object, b: Array) -> Array:
-        return _sparse_trsv_p.bind(
+    def solve_fwd(_matvec: object, b: Array) -> tuple[Array, Array]:
+        value, status = _sparse_trsv_p.bind(
             fwd_indptr,
             fwd_indices,
             fwd_off,
@@ -911,9 +933,10 @@ def _substitute_triangular_dispatched(
             unit_diagonal=analysis.unit_diagonal,
             row_width=fwd_row_width,
         )
+        return value, status
 
-    def solve_t(_matvec: object, b: Array) -> Array:
-        return _sparse_trsv_p.bind(
+    def solve_t(_matvec: object, b: Array) -> tuple[Array, Array]:
+        value, status = _sparse_trsv_p.bind(
             tr_indptr,
             tr_indices,
             tr_off,
@@ -926,12 +949,14 @@ def _substitute_triangular_dispatched(
             unit_diagonal=analysis.unit_diagonal,
             row_width=tr_row_width,
         )
+        return value, status
 
     return jax.lax.custom_linear_solve(
         matvec,
         rhs_accum,
         solve=solve_fwd,
         transpose_solve=solve_t,
+        has_aux=True,
     )
 
 
@@ -1039,7 +1064,7 @@ def solve_sparse_triangular(
     if accum_dtype in _NATIVE_TRSV_DTYPES and (
         sparse_cpu_ffi_available() or _cusparse_precond_available()
     ):
-        solution_accum = _substitute_triangular_dispatched(
+        solution_accum, solver_status = _substitute_triangular_dispatched(
             analysis,
             raw_values,
             safe_diagonal,
@@ -1049,6 +1074,7 @@ def solve_sparse_triangular(
             adjoint=adjoint,
         )
     else:
+        solver_status = jnp.int32(SparseTriangularStatus.SUCCESS)
         entry_positions = jnp.arange(values_.size, dtype=diagonal_positions.dtype)
         off_diagonal = (
             jnp.ones(values_.shape, dtype=jnp.bool_)
@@ -1082,7 +1108,7 @@ def solve_sparse_triangular(
         jnp.where(
             zero_pivot,
             int(SparseTriangularStatus.ZERO_PIVOT),
-            int(SparseTriangularStatus.SUCCESS),
+            solver_status,
         ),
     ).astype(jnp.int32)
     minimum_pivot = (

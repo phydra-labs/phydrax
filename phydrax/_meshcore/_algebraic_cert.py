@@ -19,14 +19,12 @@ from ._runtime import (
     _I32,
     _I64,
     _int32_argument,
-    _load_library,
     _native_integer_array,
     _nonnegative_capacity,
     _P,
     _raise_for_call,
-    meshcore_available,
+    _resolve_symbol,
     MeshcoreStatus,
-    MeshcoreUnavailableError,
     register_signatures,
 )
 
@@ -163,16 +161,6 @@ _SIGNATURES_MAP: dict[str, tuple[Any, tuple[Any, ...]]] = {
 }
 
 register_signatures(_SIGNATURES_MAP)
-
-
-def _resolve_symbol(name: str, /) -> Any:
-    if not meshcore_available():
-        return None
-    try:
-        library = _load_library()
-    except MeshcoreUnavailableError:
-        return None
-    return library[name]
 
 
 def _checked_work_limits(

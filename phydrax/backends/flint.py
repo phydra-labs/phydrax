@@ -661,15 +661,15 @@ def _isolate_nonlinear_with_arb(
                     extracted: list[
                         tuple[tuple[Fraction, Fraction], tuple[Fraction, Fraction]]
                     ] = []
-                    finite_balls = True
-                    for root_ball in roots:
+                    for root_ball, multiplicity in roots:
+                        if multiplicity != 1:  # This factor is square-free.
+                            break
                         imag_bounds = _arb_real_interval(root_ball.imag)
                         real_bounds = _arb_real_interval(root_ball.real)
                         if imag_bounds is None or real_bounds is None:
-                            finite_balls = False
                             break
                         extracted.append((real_bounds, imag_bounds))
-                    if finite_balls:
+                    else:
                         ball_bounds = extracted
             finally:
                 module.ctx.prec = previous_prec

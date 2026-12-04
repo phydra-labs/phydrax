@@ -90,7 +90,7 @@ def cufinufft_availability() -> BackendAvailability:
         CUFINUFFT_CAPABILITIES,
         module="cufinufft",
         requirement=_CUFINUFFT_REQUIREMENT,
-        distributions=("cufinufft", "cupy"),
+        distributions=("cufinufft", "cupy", "cupy-cuda13x"),
         device_platform="cuda",
         cuda_libraries=lambda: module_native_libraries("cufinufft"),
     )
@@ -242,6 +242,7 @@ def execute_nufft_type1(
     centered: bool,
     tolerance: float,
     prefer_gpu: bool = False,
+    provider: ModuleType | None = None,
 ) -> np.ndarray:
     """Execute FINUFFT/cuFINUFFT Type-1 transform with trailing payload batching."""
     real_dtype, complex_dtype, dtype_name = _precision_dtypes(strengths.dtype)
@@ -249,7 +250,11 @@ def execute_nufft_type1(
     n_trans = math.prod(payload)
     point_count = points.shape[0]
     capability = "spectral.nufft.type1"
-    module, use_gpu = resolve_nufft_module(capability, prefer_gpu=prefer_gpu)
+    module, use_gpu = (
+        resolve_nufft_module(capability, prefer_gpu=prefer_gpu)
+        if provider is None
+        else (provider, provider.__name__ == "cufinufft")
+    )
     if n_trans == 0 or point_count == 0:
         return np.zeros((*mode_shape, *payload), dtype=complex_dtype)
     wrapped = _wrap_periodic(points, real_dtype)
@@ -290,6 +295,7 @@ def execute_nufft_type2(
     centered: bool,
     tolerance: float,
     prefer_gpu: bool = False,
+    provider: ModuleType | None = None,
 ) -> np.ndarray:
     """Execute FINUFFT/cuFINUFFT Type-2 transform with trailing payload batching."""
     real_dtype, complex_dtype, dtype_name = _precision_dtypes(coefficients.dtype)
@@ -298,7 +304,11 @@ def execute_nufft_type2(
     n_trans = math.prod(payload)
     point_count = points.shape[0]
     capability = "spectral.nufft.type2"
-    module, use_gpu = resolve_nufft_module(capability, prefer_gpu=prefer_gpu)
+    module, use_gpu = (
+        resolve_nufft_module(capability, prefer_gpu=prefer_gpu)
+        if provider is None
+        else (provider, provider.__name__ == "cufinufft")
+    )
     if n_trans == 0 or point_count == 0:
         return np.zeros((point_count, *payload), dtype=complex_dtype)
     wrapped = _wrap_periodic(points, real_dtype)

@@ -110,13 +110,22 @@ def _as_real_array(value: ArrayLike, name: str) -> Array:
     return array.astype(inexact_result_type(array))
 
 
-def _as_int_array(value: ArrayLike, name: str, dtype: jnp.dtype) -> Array:
+def _as_int_array(value: ArrayLike, name: str, /) -> Array:
     array = jnp.asarray(value)
     if array.dtype == jnp.dtype(jnp.bool_) or not jnp.issubdtype(
         array.dtype, jnp.integer
     ):
         raise TypeError(f"{name} must be an integer array.")
-    return array.astype(dtype)
+    return array
+
+
+def _as_timestamp_array(value: ArrayLike, name: str, /) -> Array:
+    array = _as_int_array(value, name)
+    if array.dtype == jnp.dtype(jnp.uint64) and np.any(
+        np.asarray(array) > np.iinfo(np.int64).max
+    ):
+        raise ValueError(f"{name} values must fit in signed 64-bit nanoseconds.")
+    return array.astype(jnp.int64)
 
 
 def _validate_covariate_names(
@@ -210,18 +219,14 @@ def _validate_slice_clocks_and_episodes(
     slice_t = (
         None
         if slice_times_ns is None
-        else _as_int_array(slice_times_ns, "slice_times_ns", jnp.dtype(jnp.int64))
+        else _as_timestamp_array(slice_times_ns, "slice_times_ns")
     )
     avail_t = (
         None
         if available_times_ns is None
-        else _as_int_array(available_times_ns, "available_times_ns", jnp.dtype(jnp.int64))
+        else _as_timestamp_array(available_times_ns, "available_times_ns")
     )
-    episodes = (
-        None
-        if episode_ids is None
-        else _as_int_array(episode_ids, "episode_ids", jnp.dtype(jnp.int32))
-    )
+    episodes = None if episode_ids is None else _as_int_array(episode_ids, "episode_ids")
     if slice_t is not None and slice_t.shape != (n_slices,):
         raise ValueError("slice_times_ns must have shape (n_slices,).")
     if avail_t is not None and avail_t.shape != (n_slices,):
@@ -954,7 +959,7 @@ def _assemble_longitudinal_panel(
             order = np.argsort(times_host[rows], kind="mergesort")
             rows = rows[order]
             ep_times = times_host[rows]
-            if ep_times.size > 1 and np.any(np.diff(ep_times) <= 0):
+            if np.any(ep_times[1:] <= ep_times[:-1]):
                 raise ValueError(
                     "Longitudinal slice_times_ns must be strictly increasing within each episode."
                 )
@@ -1276,7 +1281,11 @@ def estimate_impact_msm(
     propensity_recipe: AbstractRecipe | None = None,
     key: PRNGKey | None = None,
 ) -> CausalImpactEstimate:
-    """Longitudinal Marginal Structural Model for multi-slice time-varying confounding."""
+    """Fit a longitudinal MSM for multi-slice time-varying confounding.
+
+    ``uncensored`` restricts the fit to complete episodes. Treatment weights
+    do not correct informative censoring.
+    """
 
     kind = parse(model_kind, MSMModelKind, "model_kind")
     agg = parse(outcome_aggregation, OutcomeAggregation, "outcome_aggregation")

@@ -359,7 +359,7 @@ class CubatureValuationPlan(StrictModule):
 
 @final
 class CubatureRecombinationEvidence(StrictModule):
-    """Per-step Tchakaloff coreset compression and moment-preservation evidence."""
+    """Per-step compression and moment evidence, including lost propagation mass."""
 
     expanded_counts: Array
     compressed_counts: Array
@@ -588,7 +588,8 @@ def _direct_retained_step(
     weights: Array,
     expanded_mask: Array,
     expanded_count: Array,
-    weights_valid: Array,
+    expansion_valid: Array,
+    lost_mass: Array,
     retained_capacity: int,
     /,
 ) -> tuple[_RecombineStepCarry, _RecombineStepOutput]:
@@ -600,13 +601,13 @@ def _direct_retained_step(
     direct_mask = jnp.arange(retained_capacity, dtype=jnp.int32) < expanded_count
     direct_points = safe_points[direct_indices]
     direct_weights = jnp.where(direct_mask, weights[direct_indices], 0.0)
-    mass_err = jnp.abs(jnp.sum(direct_weights) - jnp.sum(weights))
+    mass_err = lost_mass + jnp.abs(jnp.sum(direct_weights) - jnp.sum(weights))
     min_w = jnp.min(
         jnp.where(direct_mask, direct_weights, jnp.inf),
         initial=jnp.inf,
     )
     step_ok = (
-        weights_valid
+        expansion_valid
         & (expanded_count > 0)
         & jnp.all(jnp.where(direct_mask[:, None], jnp.isfinite(direct_points), True))
     )
@@ -629,7 +630,8 @@ def _recombine_retained_step(
     weights: Array,
     expanded_mask: Array,
     expanded_count: Array,
-    weights_valid: Array,
+    expansion_valid: Array,
+    lost_mass: Array,
     features: TotalDegreePolynomialFeatures,
     plan: CubatureValuationPlan,
     /,
@@ -672,7 +674,7 @@ def _recombine_retained_step(
         1.0,
     )
     step_ok = (
-        weights_valid
+        expansion_valid
         & diag.valid
         & (diag.max_moment_error <= plan.maximum_moment_error)
         & jnp.all(jnp.where(selected_mask[:, None], jnp.isfinite(selected_points), True))
@@ -682,7 +684,7 @@ def _recombine_retained_step(
         compressed_count,
         ratio,
         diag.numerical_rank.astype(jnp.int32),
-        diag.mass_error.astype(jnp.float64),
+        (lost_mass + diag.mass_error).astype(jnp.float64),
         diag.max_moment_error.astype(jnp.float64),
         diag.minimum_weight.astype(jnp.float64),
         step_ok,
@@ -743,16 +745,21 @@ def _propagate_recombined(
                 dtype=jnp.float64,
             )
         expanded_points = propagated.reshape((expanded_capacity, asset_count))
-        expanded_mask = jnp.repeat(source_mask, path_count)
+        active_children = jnp.repeat(source_mask, path_count)
         raw_expanded_weights = (source_weights[:, None] * path_weights[None, :]).reshape(
             (expanded_capacity,)
         )
         finite_states = jnp.all(jnp.isfinite(expanded_points), axis=1)
-        expanded_mask = expanded_mask & finite_states & (raw_expanded_weights > 0.0)
+        weighted_children = active_children & (raw_expanded_weights > 0.0)
+        lost_mass = jnp.sum(
+            jnp.where(weighted_children & ~finite_states, raw_expanded_weights, 0.0)
+        )
+        expanded_mask = weighted_children & finite_states
         masked_weights = jnp.where(expanded_mask, raw_expanded_weights, 0.0)
         total_weight = jnp.sum(masked_weights)
-        weights_valid = (
-            jnp.isfinite(total_weight)
+        expansion_valid = (
+            (lost_mass == 0.0)
+            & jnp.isfinite(total_weight)
             & (total_weight > 0.0)
             & jnp.all(jnp.isfinite(masked_weights))
         )
@@ -762,24 +769,25 @@ def _propagate_recombined(
         expanded_count = jnp.sum(expanded_mask, dtype=jnp.int32)
         return jax.lax.cond(
             expanded_count > retained_capacity,
-            lambda args: _recombine_retained_step(
-                args[0],
-                args[1],
-                args[2],
-                args[3],
-                args[4],
+            lambda: _recombine_retained_step(
+                safe_points,
+                weights,
+                expanded_mask,
+                expanded_count,
+                expansion_valid,
+                lost_mass,
                 features,
                 plan,
             ),
-            lambda args: _direct_retained_step(
-                args[0],
-                args[1],
-                args[2],
-                args[3],
-                args[4],
+            lambda: _direct_retained_step(
+                safe_points,
+                weights,
+                expanded_mask,
+                expanded_count,
+                expansion_valid,
+                lost_mass,
                 retained_capacity,
             ),
-            (safe_points, weights, expanded_mask, expanded_count, weights_valid),
         )
 
     (final_points, final_weights, final_mask), history = jax.lax.scan(
@@ -1323,7 +1331,13 @@ def evaluate_recombined_wiener_cubature(
     custom_step: _CustomStepFn | None = None,
     evidence_binding: FinanceEvidenceBinding | None = None,
 ) -> CubatureValuationResult:
-    """Evaluate a multi-asset derivative via recombined Lyons--Victoir cubature and AAD."""
+    """Evaluate a multi-asset derivative via recombined Lyons--Victoir cubature and AAD.
+
+    A non-finite state on a positive-weight branch invalidates the valuation.
+    In recombining mode, the step's mass error includes the discarded branch mass.
+    Check ``successful`` before using the price; the status code is resolved
+    only when the result is assembled eagerly.
+    """
     if plan.terminal_smoothing == "gaussian_kernel" and custom_step is not None:
         raise ValueError(
             "terminal_smoothing='gaussian_kernel' requires correlated GBM dynamics (custom_step=None)."

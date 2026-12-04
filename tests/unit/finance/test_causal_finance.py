@@ -766,14 +766,20 @@ def test_counterfactual_stress_identifies_frontdoor_admg_and_enforces_stress_law
         law=_stress_law("stress-frontdoor"),
         evidence=_evidence("frontdoor"),
     )
-    result = evaluate_counterfactual_stress(frontdoor, compiled, plan)
+    results = [
+        evaluate_counterfactual_stress(frontdoor, model, plan)
+        for model in (compiled, obs_scm)
+    ]
     factual_loss_mean = float(joint[:, :, 1].sum())
     expected_delta = -100.0 * (do_mean[1] - factual_loss_mean)
 
-    assert result.identifiable
-    assert result.successful
-    assert result.identification_basis is causal.IdentificationBasis.GENERAL_ID
-    assert float(result.expected_pnl_delta) == pytest.approx(expected_delta, abs=1.0e-8)
+    for result in results:
+        assert result.identifiable
+        assert result.successful
+        assert result.identification_basis is causal.IdentificationBasis.GENERAL_ID
+        assert float(result.expected_pnl_delta) == pytest.approx(
+            expected_delta, abs=1.0e-8
+        )
 
     # PhysicalLaw cannot substitute for StressLaw.
     with pytest.raises(TypeError, match="expected StressLaw"):
@@ -965,6 +971,20 @@ def test_competing_risks_aalen_johansen_survival_and_incidence() -> None:
     assert np.asarray(result.survival) == pytest.approx([0.8, 0.6, 0.3, 0.0])
     assert np.asarray(cif_a) == pytest.approx([0.2, 0.2, 0.5, 0.5])
     assert np.asarray(cif_b) == pytest.approx([0.0, 0.2, 0.2, 0.5])
+
+
+def test_competing_risks_orders_events_separated_by_one_nanosecond() -> None:
+    start = 1_800_000_000_000_000_000
+    result = estimate_competing_risks_survival(
+        np.array([start + 2, start, start + 1], dtype=np.int64),
+        np.array([2, 1, 0], dtype=np.int32),
+        ("first", "second"),
+        _physical_law(),
+        _evidence(),
+    )
+    np.testing.assert_array_equal(result.times, [start, start + 2])
+    np.testing.assert_allclose(result.survival, [2 / 3, 0])
+    np.testing.assert_allclose(result.incidence_for("second"), [0, 2 / 3])
 
 
 # ---------------------------------------------------------------------------
@@ -1192,6 +1212,25 @@ def test_counterfactual_stress_gates_pnl_variables_multi_interventions_and_soft_
             jnp.asarray([0.7, 1.2], dtype=jnp.float64),
         ),
     )
+    # Front-door identifies an average do-effect, not the coupling required to
+    # predict what would have happened to these same factual observations.
+    pathwise = evaluate_counterfactual_stress(
+        fd_admg,
+        fd_scm,
+        CounterfactualStressPlan(
+            outcome_variable="loss",
+            interventions=(causal.PerfectIntervention(variable="shock", value=2.0),),
+            law=stress_law,
+            evidence=evidence,
+        ),
+        factual=fd_factual,
+    )
+    assert not pathwise.identifiable
+    assert not pathwise.successful
+    assert pathwise.identification_status is causal.IdentificationStatus.UNSUPPORTED
+    assert bool(jnp.isnan(pathwise.expected_pnl_delta))
+    assert bool(jnp.isnan(pathwise.worst_pnl_delta))
+
     abductive_soft = causal.InvertibleNoiseMechanism(
         output="shock",
         parents=(),
@@ -1593,3 +1632,37 @@ def test_causal_impact_iv_scale_invariance_aipw_exposure_bias_msm_if_clusters_an
     expected_se = float(np.std(ep_outcomes, ddof=1) / np.sqrt(n_long_ep))
     assert float(ipw_se) == pytest.approx(expected_se, rel=1.0e-10)
     assert float(jnp.mean(ipw_if)) == pytest.approx(0.0, abs=1.0e-12)
+
+
+def test_off_policy_execution_keeps_wide_episode_ids_distinct() -> None:
+    dataset = CausalImpactDataset(
+        pre_trade_covariates=np.zeros((4, 1)),
+        signed_trade_sizes=np.ones(4),
+        post_trade_price_changes=np.array([0.0, 2.0, 0.0, 4.0]),
+        episode_ids=np.repeat(np.array([5, 2**32 + 5], dtype=np.int64), 2),
+        slice_times_ns=np.array([1, 2, 1, 2], dtype=np.int64),
+        law=_physical_law(),
+        evidence=_evidence(),
+    )
+    result = evaluate_off_policy_execution(
+        dataset,
+        np.ones((2, 2), dtype=np.bool_),
+        behavior_propensity=np.full((2, 2), 0.5),
+        outcome_aggregation="terminal",
+    )
+    assert bool(result.successful)
+    assert float(result.policy_value) == pytest.approx(3.0)
+    assert float(result.effective_sample_size) == pytest.approx(2.0)
+
+
+def test_execution_clock_rejects_unsigned_overflow() -> None:
+    with pytest.raises(ValueError, match="signed 64-bit nanoseconds"):
+        CausalImpactDataset(
+            pre_trade_covariates=np.zeros((2, 1)),
+            signed_trade_sizes=np.ones(2),
+            post_trade_price_changes=np.zeros(2),
+            slice_times_ns=np.array([0, 1], dtype=np.uint64),
+            available_times_ns=np.array([0, 2**63], dtype=np.uint64),
+            law=_physical_law(),
+            evidence=_evidence(),
+        )

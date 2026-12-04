@@ -52,6 +52,11 @@ just the graph and ray components on DGX Spark, select
 `--components graph_pipeline,ray_trace --architectures 121-real`.
 The `graph_pipeline` and `cusparse_precond` components use host-side CUDA/cuSPARSE
 APIs; the `ray_trace` component ships device code.
+Single-device GB10 qualification for `cusparse_precond` and the optional
+cuFINUFFT provider is recorded in
+[`spark_native_acceleration_qualification.json`](../../benchmarks/spark_native_acceleration_qualification.json).
+The wheel selects `121-real`; cuSPARSE supplies the device kernels. This is not
+evidence for multi-device execution, other CUDA architectures, or GPU Type-3 NUFFT.
 An empty CMake selection configures only the common substrate. `collective`,
 `cudss_mgmn`, and `cudecomp` are explicit site components, not portable wheel defaults.
 A component's

@@ -836,8 +836,11 @@ def require_tenor_compatibility(
     /,
     *,
     tolerance: float = 1.0e-10,
-) -> None:
-    """Require every active cashflow time to coincide with a model tenor node."""
+) -> Array:
+    """Return cashflow times checked against the model tenor grid.
+
+    Use the returned times in JAX-transformed code so the checks are evaluated.
+    """
 
     if not isinstance(model, (FiniteFactorHJMModel, LiborMarketModel)):
         raise TypeError("model must be a FiniteFactorHJMModel or LiborMarketModel.")
@@ -851,7 +854,7 @@ def require_tenor_compatibility(
         "cashflow_times must be one-dimensional and finite.",
     )
     distance = jnp.min(jnp.abs(values[:, None] - model.tenor_times[None, :]), axis=1)
-    _validate_host_or_traced(
+    return _validate_host_or_traced(
         values,
         jnp.any(distance > tol),
         "Cashflow tenor is incompatible with the model tenor grid.",

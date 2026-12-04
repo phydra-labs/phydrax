@@ -514,26 +514,29 @@ def _make_fake_flint(
                 -1
             ]
 
-        def complex_roots(self) -> list[_FakeAcb]:
+        def complex_roots(self) -> list[tuple[_FakeAcb, int]]:
             deg = len(self._coeffs) - 1
             if (
                 indeterminate_below_prec is not None
                 and ctx.prec < indeterminate_below_prec
             ):
                 return [
-                    _FakeAcb(
-                        _FakeArb((0, 0), (0, 0), indeterminate=True),
-                        _FakeArb((0, 0), (0, 0), indeterminate=True),
+                    (
+                        _FakeAcb(
+                            _FakeArb((0, 0), (0, 0), indeterminate=True),
+                            _FakeArb((0, 0), (0, 0), indeterminate=True),
+                        ),
+                        1,
                     )
                     for _ in range(deg)
                 ]
             if corrupt_roots:
                 return [
-                    _FakeAcb(_FakeArb((0, 0), (1, 0)), _FakeArb((-1, -10), (1, -10)))
+                    (_FakeAcb(_FakeArb((0, 0), (1, 0)), _FakeArb((-1, -10), (1, -10))), 1)
                     for _ in range(deg)
                 ]
             np_roots = np.roots(list(reversed([float(v) for v in self._coeffs])))
-            out: list[_FakeAcb] = []
+            out: list[tuple[_FakeAcb, int]] = []
             for value in np_roots:
                 if abs(value.imag) < 1e-9:
                     approx = Fraction(float(value.real)).limit_denominator(10**12)
@@ -555,7 +558,7 @@ def _make_fake_flint(
                 else:
                     real_ball = _float_to_dyadic_ball(float(value.real), ctx.prec)
                     imag_ball = _float_to_dyadic_ball(float(value.imag), ctx.prec)
-                out.append(_FakeAcb(real_ball, imag_ball))
+                out.append((_FakeAcb(real_ball, imag_ball), 1))
             return out
 
     class _FakeNmodPoly:
@@ -918,3 +921,19 @@ def test_live_flint_parity_when_installed() -> None:
     )
     assert len(roots) == 3
     assert roots[1] == (Fraction(1), Fraction(1), 2)
+    assert roots[0][0] ** 2 > 2 > roots[0][1] ** 2
+    assert roots[2][0] ** 2 < 2 < roots[2][1] ** 2
+    # Without exact rational factorization, the Arb result also contains nonreal balls.
+    mixed = phx.backends.flint_isolate_real_roots(
+        (-2, 0, -1, 0, 1),
+        tolerance=Fraction(1, 10**12),
+        recognize_rational_roots=False,
+    )
+    assert len(mixed) == 2
+    (
+        (negative_lo, negative_hi, negative_multiplicity),
+        (positive_lo, positive_hi, positive_multiplicity),
+    ) = mixed
+    assert negative_lo**2 > 2 > negative_hi**2
+    assert positive_lo**2 < 2 < positive_hi**2
+    assert negative_multiplicity == positive_multiplicity == 1

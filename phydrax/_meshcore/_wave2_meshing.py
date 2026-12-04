@@ -20,12 +20,10 @@ from ._runtime import (
     _F64,
     _I32,
     _I64,
-    _load_library,
     _P,
     _raise_for_call,
-    meshcore_available,
+    _resolve_symbol,
     MeshcoreStatus,
-    MeshcoreUnavailableError,
     register_signatures,
 )
 
@@ -528,19 +526,6 @@ _SIGNATURES_MAP: dict[str, tuple[Any, tuple[Any, ...]]] = {
 }
 
 register_signatures(_SIGNATURES_MAP)
-
-
-def _resolve_symbol(name: str, /) -> Any:
-    if not meshcore_available():
-        return None
-    try:
-        library = _load_library()
-    except MeshcoreUnavailableError:
-        return None
-    try:
-        return library[name]
-    except KeyError:
-        return None
 
 
 def _check_status_or_escalate(status: int, operation: str, /) -> bool:

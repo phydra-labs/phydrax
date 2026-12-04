@@ -51,6 +51,15 @@ from .._validation import (
     canonical_identifier as canonical_identifier,
     finite_real_scalar as finite_real_scalar,
 )
+
+# Import the complete ABI registry before exposing the loader.
+from . import (
+    _algebraic_cert as _algebraic_cert,
+    _codecs as _codecs,
+    _multiregion as _multiregion,
+    _splines as _splines,
+    _wave2_meshing as _wave2_meshing,
+)
 from ._cad_brep import (
     _BLEND_SAMPLE_DTYPE as _BLEND_SAMPLE_DTYPE,
     _BREP_FACE_LINEAGE_DTYPE as _BREP_FACE_LINEAGE_DTYPE,

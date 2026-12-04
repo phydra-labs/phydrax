@@ -349,6 +349,12 @@ def shortest_path_field(
     edge_valid: npt.NDArray[np.bool_],
 ) -> ShortestPathFieldOutput:
     """Execute native weighted Dijkstra + linear-time tight-BFS shortest-path field."""
+    if costs.ndim != 1 or any(
+        array.shape != costs.shape for array in (edge_sources, edge_targets, edge_valid)
+    ):
+        raise ValueError("Costs, edge endpoints, and validity must be aligned vectors.")
+    if sources.ndim != 1 or offsets.shape != sources.shape:
+        raise ValueError("Sources and offsets must be aligned vectors.")
     library = _load_library()
     costs_c = np.ascontiguousarray(costs, dtype=np.float64)
     sources_c = np.ascontiguousarray(sources, dtype=np.int32)
@@ -407,6 +413,14 @@ def spatial_query_pairs(
     include_self: bool,
 ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.int32]]:
     """Exact Euclidean or periodic KD-tree spatial radius/kNN query."""
+    if (
+        source_points.ndim != 2
+        or target_points.ndim != 2
+        or target_points.shape[1] != source_points.shape[1]
+    ):
+        raise ValueError("Source and target points must have the same coordinate width.")
+    if periodic_box is not None and periodic_box.shape != (source_points.shape[1],):
+        raise ValueError("Periodic box must have one length per coordinate.")
     library = _load_library()
     src_c = np.ascontiguousarray(source_points, dtype=np.float64)
     dst_c = np.ascontiguousarray(target_points, dtype=np.float64)

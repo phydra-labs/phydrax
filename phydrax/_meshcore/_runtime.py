@@ -128,7 +128,6 @@ class MeshcoreLibrary:
         "_implicit_face_proposals_checked",
         "_implicit_face_proposals_lock",
         "_library",
-        "_lock",
         "build_hash",
         "path",
         "version",
@@ -145,7 +144,6 @@ class MeshcoreLibrary:
     ) -> None:
         self._library = library
         self._functions: dict[str, Callable[..., object]] = dict(functions)
-        self._lock = threading.Lock()
         self.path = path
         self.version = version
         self.build_hash = build_hash
@@ -157,28 +155,7 @@ class MeshcoreLibrary:
         self._implicit_face_proposals_lock = threading.Lock()
 
     def __getitem__(self, name: str, /) -> Any:
-        cached = self._functions.get(name)
-        if cached is not None:
-            return cached
-        with self._lock:
-            cached = self._functions.get(name)
-            if cached is not None:
-                return cached
-            with _SIGNATURES_LOCK:
-                signature = _SIGNATURES.get(name)
-            if signature is None:
-                raise KeyError(name)
-            restype, argtypes = signature
-            try:
-                function = self._library[name]
-            except AttributeError as error:
-                raise MeshcoreUnavailableError(
-                    f"meshcore library {str(self.path)!r} lacks required symbol {name!r}."
-                ) from error
-            function.restype = restype
-            function.argtypes = argtypes
-            self._functions[name] = function
-            return function
+        return self._functions[name]
 
     def implicit_face_proposals(self, /) -> Any:
         """Resolve the optional proposal entry once for this loaded library."""
@@ -351,6 +328,14 @@ def _load_library() -> MeshcoreLibrary:
                 "phydrax._meshcore.load_meshcore must return a MeshcoreLibrary."
             )
     return load_meshcore()
+
+
+def _resolve_symbol(name: str, /) -> Any:
+    """Return a required entry point, or None when meshcore is unavailable."""
+    try:
+        return _load_library()[name]
+    except MeshcoreUnavailableError:
+        return None
 
 
 def meshcore_identity() -> str:

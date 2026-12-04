@@ -136,6 +136,24 @@ def test_exponential_projection_matches_primary_reference_values() -> None:
     assert jnp.all(cone.contains(projected, tolerance=2e-7))
 
 
+@pytest.mark.parametrize("use_x64", [False, True])
+def test_exponential_projection_of_boundary_and_outward_normal(use_x64: bool) -> None:
+    rho = np.asarray([-28.0, 5.875, 12.0, 20.0, 50.0])
+    exp_rho = np.exp(rho)
+    boundary = np.stack((rho, np.ones_like(rho), exp_rho), axis=-1)
+    boundary /= exp_rho[:, None]
+    boundary[0] = 1e-13 * np.asarray([rho[0], 1.0, exp_rho[0]])
+    outward_normal = np.stack(
+        (exp_rho, (1.0 - rho) * exp_rho, -np.ones_like(rho)), axis=-1
+    )
+    outward_normal /= np.max(np.abs(outward_normal), axis=-1, keepdims=True)
+    # An outward normal at a smooth boundary point gives an exact Moreau pair.
+    with phx.config.context(phx.config.NumericsConfig(enable_x64=use_x64)):
+        value = jnp.asarray(boundary + outward_normal)
+        projected = jax.jit(phx.optim.ExponentialCone().project)(value)
+    np.testing.assert_allclose(projected, boundary, rtol=1e-10 if use_x64 else 5e-4)
+
+
 def test_exponential_and_power_cones_satisfy_moreau_and_regular_derivatives() -> None:
     cones = (phx.optim.ExponentialCone(), phx.optim.PowerCone(0.4))
     value = jnp.asarray([1.0, 2.0, 3.0])

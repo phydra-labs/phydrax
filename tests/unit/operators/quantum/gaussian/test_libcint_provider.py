@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import ctypes
 import importlib.metadata
+import importlib.util
 import math
+import os
+import subprocess
+import sys
 from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any
@@ -535,6 +539,46 @@ def test_graceful_unavailability_when_libcint_absent() -> None:
             phx.config.ProviderConfig(library_paths={"libcint": previous})
         )
         clear_libcint_cache()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="ELF soname lookup")
+def test_system_libcint_soname_resolves_to_the_loaded_file() -> None:
+    from phydrax.operators.quantum.gaussian import _libcint as mod
+
+    vendor = mod._discover_pyscf_libcint()
+    if vendor is None:
+        pytest.skip("The system-discovery test uses PySCF's real libcint binary.")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import ctypes.util
+import sys
+from pathlib import Path
+from phydrax.operators.quantum.gaussian import _libcint
+
+find_library = ctypes.util.find_library
+vendor = Path(sys.argv[1])
+ctypes.util.find_library = lambda name: vendor.name if name == "cint" else find_library(name)
+_libcint._discover_pyscf_libcint = lambda: None
+assert Path(_libcint.load_libcint().backend_path).samefile(vendor)
+""",
+            str(vendor),
+        ],
+        env={
+            **os.environ,
+            "PHYDRAX_LIBCINT_LIBRARY": "",
+            "LD_LIBRARY_PATH": os.pathsep.join(
+                filter(None, (str(vendor.parent), os.environ.get("LD_LIBRARY_PATH")))
+            ),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 # ===========================================================================
@@ -1671,6 +1715,48 @@ def test_ffi_mock_ecp_provider_primal_grad_hessian_and_translational_invariance(
 # ===========================================================================
 # 4. Live libcint machine-precision (~1e-14) parity (skipped cleanly if absent)
 # ===========================================================================
+
+
+@pytest.mark.libcint_native
+@pytest.mark.strict_jax
+def test_live_pyscf_ecp_matches_three_gaussian_product() -> None:
+    if importlib.util.find_spec("pyscf") is None:
+        pytest.skip("PySCF's separately distributed libcgto is required for scalar ECP.")
+    positions = jnp.asarray([[0.1, -0.2, 0.3], [-0.2, 0.4, 0.5]], dtype=jnp.float64)
+    _, system = _make_system((1, 6), np.asarray(positions), (11, 17))
+    gaussian = phx.operators.quantum.gaussian
+    alpha, zeta, coefficient = 1.25, 0.8, -1.5
+    basis = gaussian.GaussianBasisPlan.from_contracted_s(
+        [11], np.asarray([[alpha]]), np.asarray([[1.0]]), source_id="live-ecp-product"
+    ).prepare(system)
+    ecp = gaussian.EffectiveCorePotentialPlan(
+        17,
+        2,
+        0,
+        (gaussian.ECPChannelPlan(0, (gaussian.ECPGaussianTerm(2, zeta, coefficient),)),),
+        "live-ecp-local",
+    ).prepare(system)
+
+    def reference(coords: jax.Array) -> jax.Array:
+        total_exponent = 2.0 * alpha + zeta
+        separation_sq = jnp.sum(jnp.square(coords[0] - coords[1]))
+        return (
+            coefficient
+            * (2.0 * alpha / total_exponent) ** 1.5
+            * jnp.exp(-2.0 * alpha * zeta / total_exponent * separation_sq)
+        ).reshape((1, 1))
+
+    clear_libcint_cache()
+    result = LibcintECPProvider().evaluate(basis, ecp, positions, derivative_order=2)
+    assert bool(result.successful)
+    assert result.gradient is not None and result.hessian is not None
+    np.testing.assert_allclose(result.matrix, reference(positions), rtol=1e-12)
+    np.testing.assert_allclose(
+        result.gradient, jax.jacfwd(reference)(positions), atol=1e-12
+    )
+    np.testing.assert_allclose(
+        result.hessian, jax.jacfwd(jax.jacfwd(reference))(positions), atol=1e-12
+    )
 
 
 @pytest.mark.libcint_native

@@ -45,7 +45,8 @@ int32_t parallel_for_erased(std::size_t count, ParallelRequest request, const vo
 // Top-level regions share one process-wide lease, including single-participant calls;
 // concurrent top-level regions wait, and nested regions do not reacquire the lease.
 // Worker threads are created lazily, reused across regions, and joined at teardown.
-// A forked child refuses an inherited pool. Nested regions run on their calling thread.
+// A forked child refuses an inherited worker pool; inline-only parent calls
+// do not prevent the child from running. Nested regions run on their calling thread.
 template <class Body>
 int32_t parallel_for(std::size_t count, ParallelRequest request, Body&& body) {
   using ImmutableBody = const std::remove_reference_t<Body>&;

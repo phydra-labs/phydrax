@@ -2011,6 +2011,13 @@ def _simulate_tilted_paths(
             )
             prev_coord = spec.order_parameter(state)
             next_coord = spec.order_parameter(next_state)
+            # A Gaussian innovation alone does not establish a valid transition
+            # when the drift or order-parameter callback leaves its domain.
+            step_target_log_density = jnp.where(
+                jnp.all(jnp.isfinite(next_state)) & jnp.isfinite(next_coord),
+                step_target_log_density,
+                jnp.nan,
+            )
             discrete_hit = (prev_coord >= crisis) | (next_coord >= crisis)
             if brownian_bridge_correction:
                 gap_prev = jnp.maximum(crisis - prev_coord, 0.0)
@@ -2050,7 +2057,11 @@ def estimate_tilted_rare_event_probability(
     stop_tilt_at_hit: bool = True,
     evidence_binding: FinanceEvidenceBinding | None = None,
 ) -> TiltedRareEventResult:
-    """Estimate finite-horizon rare-event probability via Girsanov exponential tilting."""
+    """Estimate finite-horizon rare-event probability with Girsanov tilting.
+
+    A non-finite simulated transition or likelihood invalidates the estimate;
+    such a path is not treated as a non-hit.
+    """
     steps = positive_integer(horizon_steps, "horizon_steps")
     paths_count = positive_integer(num_paths, "num_paths")
     if paths_count < 2:
@@ -2091,37 +2102,47 @@ def estimate_tilted_rare_event_probability(
         controls,
         increments,
         durations,
+        valid=jnp.isfinite(target_log_densities)[:, None],
         proposal_model_id=f"tilted-proposal:{spec.spec_id}",
         target_model_id=f"target:{spec.spec_id}",
     )
     ratios = jnp.where(measure_change.valid, measure_change.likelihood_ratio, 0.0)
+    paths_valid = jnp.all(measure_change.valid & jnp.isfinite(ratios))
     weighted_hits = jnp.where(hits, ratios, 0.0)
-    probability = jnp.mean(weighted_hits)
-    standard_error = jnp.std(weighted_hits, ddof=1) / jnp.sqrt(float(paths_count))
+    probability = jnp.where(paths_valid, jnp.mean(weighted_hits), jnp.nan)
+    standard_error = jnp.where(
+        paths_valid,
+        jnp.std(weighted_hits, ddof=1) / jnp.sqrt(float(paths_count)),
+        jnp.nan,
+    )
     relative_se = jnp.where(
         probability > 0.0,
         standard_error / jnp.where(probability > 0.0, probability, 1.0),
         jnp.nan,
     )
-    hit_fraction = jnp.mean(hits.astype(jnp.float64))
+    hit_fraction = jnp.where(paths_valid, jnp.mean(hits.astype(jnp.float64)), jnp.nan)
     sum_w = jnp.sum(weighted_hits)
     sum_w_sq = jnp.sum(weighted_hits * weighted_hits)
-    ess = jnp.where(sum_w_sq > 0.0, (sum_w * sum_w) / sum_w_sq, 0.0)
+    ess = jnp.where(
+        paths_valid, jnp.where(sum_w_sq > 0.0, (sum_w * sum_w) / sum_w_sq, 0.0), jnp.nan
+    )
     crude_var = probability * jnp.maximum(1.0 - probability, 0.0) / float(paths_count)
     is_var = standard_error * standard_error
-    variance_ratio = jnp.where(is_var > 0.0, crude_var / is_var, 1.0)
+    variance_ratio = jnp.where(
+        paths_valid, jnp.where(is_var > 0.0, crude_var / is_var, 1.0), jnp.nan
+    )
     # Most probable crisis trajectory maximizes actual target path transition log-density under P.
-    valid_hits = hits & measure_change.valid & jnp.isfinite(target_log_densities)
+    valid_hits = hits & measure_change.valid
     any_hit = jnp.any(valid_hits)
     crisis_scores = jnp.where(valid_hits, target_log_densities, -jnp.inf)
     best_idx = jnp.argmax(crisis_scores)
     most_probable_path = jnp.where(
-        any_hit,
+        paths_valid & any_hit,
         trajectories[best_idx],
         jnp.full_like(trajectories[0], jnp.nan),
     )
     valid = (
-        jnp.all(measure_change.valid)
+        paths_valid
         & any_hit
         & jnp.isfinite(probability)
         & jnp.isfinite(standard_error)

@@ -18,7 +18,7 @@ import jax.core as jax_core
 import jax.numpy as jnp
 import numpy as np
 from jax import Array, lax
-from jax.custom_batching import custom_vmap
+from jax.custom_batching import custom_vmap, sequential_vmap
 
 from ..._cuda_native import (
     load_cuda_component,
@@ -74,7 +74,6 @@ class CusparsePrecondToken(StrictModule):
     dtype: np.dtype = eqx.field(static=True)
     n: int = eqx.field(static=True)
     nnz: int = eqx.field(static=True)
-    batch_size: int = eqx.field(static=True)
     config: Config = eqx.field(static=True)
 
 
@@ -233,39 +232,6 @@ def _structure_fingerprint(offsets: Array, columns: Array, /) -> Array:
     )
 
 
-def _expand_structure(
-    offsets: Array, columns: Array, batch_size: int, /
-) -> tuple[Array, Array, Array]:
-    if (
-        batch_size < 1
-        or max(
-            (offsets.shape[-1] - 1) * batch_size,
-            columns.shape[-1] * batch_size,
-        )
-        > np.iinfo(np.int32).max
-    ):
-        raise ValueError("cuSPARSE precond expanded CSR dimensions overflow int32.")
-    offsets = offsets.astype(jnp.int32)
-    columns = columns.astype(jnp.int32)
-    if batch_size == 1:
-        expanded_offsets, expanded_columns = offsets.reshape(-1), columns.reshape(-1)
-    else:
-        n, nnz = offsets.shape[-1] - 1, columns.shape[-1]
-        shift = jnp.arange(batch_size, dtype=jnp.int32)[:, None]
-        body = (offsets.reshape((-1, n + 1))[:, 1:] + shift * jnp.int32(nnz)).reshape(-1)
-        expanded_offsets = jnp.concatenate((jnp.zeros((1,), jnp.int32), body))
-        expanded_columns = (columns.reshape((-1, nnz)) + shift * jnp.int32(n)).reshape(-1)
-    return (
-        expanded_offsets,
-        expanded_columns,
-        _structure_fingerprint(expanded_offsets, expanded_columns),
-    )
-
-
-def _batch_of(token: CusparsePrecondToken, /) -> int:
-    return prod(token.id.shape[:-1]) * token.batch_size
-
-
 def _count_spec() -> jax.ShapeDtypeStruct:
     return jax.ShapeDtypeStruct((1,), jnp.int32)
 
@@ -335,54 +301,30 @@ def _triangular_pivot_guard(
 
 @lru_cache(maxsize=256)
 def _make_analyze(config: Config) -> Analyze:
-    @custom_vmap
+    @sequential_vmap
     def analyze_id(values: Array, offsets: Array, columns: Array) -> tuple[Array, Array]:
-        expanded_offsets, expanded_columns, fingerprint = _expand_structure(
-            offsets, columns, 1
-        )
+        fingerprint = _structure_fingerprint(offsets, columns)
         token_id, status = _call(
             "analyze",
             values.dtype,
             (_count_spec(), _count_spec()),
-            (values, expanded_offsets, expanded_columns, fingerprint),
+            (values, offsets, columns, fingerprint),
             config,
             effect=True,
             batch=1,
         )
         return token_id, status
 
-    @analyze_id.def_vmap
-    def rule(
-        axis_size: int,
-        batched: tuple[bool, ...],
-        values: Array,
-        offsets: Array,
-        columns: Array,
-    ) -> tuple[tuple[Array, Array], tuple[bool, bool]]:
-        values = (
-            values
-            if batched[0]
-            else jnp.broadcast_to(values, (axis_size,) + values.shape)
-        )
-        offsets, columns, _ = _expand_structure(offsets, columns, axis_size)
-        token_id, status = analyze_id(values.reshape(-1), offsets, columns)
-        return (
-            jnp.broadcast_to(token_id, (axis_size,) + token_id.shape),
-            jnp.broadcast_to(status, (axis_size,) + status.shape),
-        ), (True, True)
-
     return analyze_id
 
 
 @lru_cache(maxsize=256)
 def _make_factor(config: Config) -> Factor:
-    @custom_vmap
+    @sequential_vmap
     def factor_id(
         token_id: Array, offsets: Array, columns: Array, values: Array
     ) -> tuple[Array, Array, Array, Array]:
-        expanded_offsets, expanded_columns, fingerprint = _expand_structure(
-            offsets, columns, 1
-        )
+        fingerprint = _structure_fingerprint(offsets, columns)
         out_id, factor_values, status, rebuilt = _call(
             "factor",
             values.dtype,
@@ -392,42 +334,11 @@ def _make_factor(config: Config) -> Factor:
                 _count_spec(),
                 _count_spec(),
             ),
-            (token_id, expanded_offsets, expanded_columns, fingerprint, values),
+            (token_id, offsets, columns, fingerprint, values),
             config,
             effect=True,
         )
         return out_id, factor_values, status, rebuilt
-
-    @factor_id.def_vmap
-    def rule(
-        axis_size: int,
-        batched: tuple[bool, ...],
-        token_id: Array,
-        offsets: Array,
-        columns: Array,
-        values: Array,
-    ) -> tuple[tuple[Array, Array, Array, Array], tuple[bool, bool, bool, bool]]:
-        if not batched[0]:
-            raise ValueError(
-                "cuSPARSE precond vmap(factorize) with an unbatched token and "
-                "batched values is unsupported: vmap(analyze) over the batch first."
-            )
-        nnz = columns.shape[-1]
-        values = (
-            values
-            if batched[3]
-            else jnp.broadcast_to(values, (axis_size,) + values.shape)
-        )
-        offsets, columns, _ = _expand_structure(offsets, columns, axis_size)
-        out_id, factor_values, status, rebuilt = factor_id(
-            token_id.reshape(-1), offsets, columns, values.reshape(-1)
-        )
-        return (
-            jnp.broadcast_to(out_id, (axis_size,) + out_id.shape),
-            factor_values.reshape(axis_size, nnz),
-            jnp.broadcast_to(status, (axis_size,) + status.shape),
-            jnp.broadcast_to(rebuilt, (axis_size,) + rebuilt.shape),
-        ), (True, True, True, True)
 
     return factor_id
 
@@ -438,9 +349,7 @@ def _make_solve(config: Config, op_code: int) -> Solve:
     def solve_id(
         token_id: Array, offsets: Array, columns: Array, values: Array, rhs: Array
     ) -> tuple[Array, Array, Array]:
-        expanded_offsets, expanded_columns, fingerprint = _expand_structure(
-            offsets, columns, 1
-        )
+        fingerprint = _structure_fingerprint(offsets, columns)
         value, status, rebuilt = _call(
             "solve",
             values.dtype,
@@ -449,7 +358,7 @@ def _make_solve(config: Config, op_code: int) -> Solve:
                 _count_spec(),
                 _count_spec(),
             ),
-            (token_id, expanded_offsets, expanded_columns, fingerprint, values, rhs),
+            (token_id, offsets, columns, fingerprint, values, rhs),
             config,
             effect=False,
             op_code=op_code,
@@ -475,25 +384,23 @@ def _make_solve(config: Config, op_code: int) -> Solve:
                 )
             value, status, rebuilt = solve_id(token_id, offsets, columns, values, rhs)
             return (value, status, rebuilt), (True, False, False)
-        offsets, columns, _ = _expand_structure(offsets, columns, axis_size)
-        values = (
-            values
-            if batched[3]
-            else jnp.broadcast_to(values, (axis_size,) + values.shape)
+
+        # cuSPARSE reports one pivot/status per matrix. Combining distinct
+        # factors into a block diagonal system would erase healthy lanes.
+        def solve_lane(i: Array) -> tuple[Array, Array, Array]:
+            return solve_id(
+                token_id[i],
+                offsets[i] if batched[1] else offsets,
+                columns[i] if batched[2] else columns,
+                values[i] if batched[3] else values,
+                rhs[i],
+            )
+
+        return lax.map(solve_lane, jnp.arange(axis_size, dtype=jnp.int32)), (
+            True,
+            True,
+            True,
         )
-        moved = jnp.moveaxis(rhs, 0, -2)
-        value, status, rebuilt = solve_id(
-            token_id.reshape(-1),
-            offsets,
-            columns,
-            values.reshape(-1),
-            moved.reshape(moved.shape[:-2] + (-1,)),
-        )
-        return (
-            jnp.moveaxis(value.reshape(moved.shape), -2, 0),
-            jnp.broadcast_to(status, (axis_size,) + status.shape),
-            jnp.broadcast_to(rebuilt, (axis_size,) + rebuilt.shape),
-        ), (True, True, True)
 
     return solve_id
 
@@ -508,16 +415,7 @@ def _make_analyze_ad(
     @jax.custom_jvp
     def analyze_ad(values: Array, offsets: Array, columns: Array) -> CusparsePrecondToken:
         n, nnz = offsets.shape[-1] - 1, columns.shape[-1]
-        batch_size = prod(values.shape[:-1])
-        if values.ndim > 1:
-            expanded_offsets, expanded_columns, _ = _expand_structure(
-                offsets, columns, batch_size
-            )
-            token_id, status = _make_analyze(config)(
-                values.reshape(-1), expanded_offsets, expanded_columns
-            )
-        else:
-            token_id, status = _make_analyze(config)(values, offsets, columns)
+        token_id, status = _make_analyze(config)(values, offsets, columns)
         return CusparsePrecondToken(
             id=token_id,
             values=values,
@@ -533,7 +431,6 @@ def _make_analyze_ad(
             dtype=values.dtype,
             n=n,
             nnz=nnz,
-            batch_size=batch_size,
             config=config,
         )
 
@@ -589,10 +486,8 @@ def analyze(
         raise ValueError(
             "cuSPARSE precond values, offsets, and columns must be at least 1D."
         )
-    if not jnp.issubdtype(offsets.dtype, jnp.integer) or not jnp.issubdtype(
-        columns.dtype, jnp.integer
-    ):
-        raise ValueError("cuSPARSE precond offsets and columns must have integer dtype.")
+    if offsets.dtype != jnp.int32 or columns.dtype != jnp.int32:
+        raise ValueError("cuSPARSE precond offsets and columns must have int32 dtype.")
     if offsets.shape[-1] < 2:
         raise ValueError(
             "cuSPARSE precond offsets must have trailing length >= 2 (n >= 1)."
@@ -612,8 +507,10 @@ def analyze(
     nnz = columns.shape[-1]
     batch_size = prod(batch_shape) if batch_shape else 1
     max_i32 = np.iinfo(np.int32).max
-    if batch_size < 1 or n * batch_size > max_i32 or nnz * batch_size > max_i32:
-        raise ValueError("cuSPARSE precond expanded CSR dimensions overflow int32.")
+    if batch_size < 1 or n > max_i32 or nnz > max_i32:
+        raise ValueError(
+            "cuSPARSE precond CSR dimensions must fit int32 and batches must be nonempty."
+        )
     _suffix(values.dtype)
     load_cuda_component("cusparse_precond")
     config: Config = (
@@ -623,9 +520,11 @@ def analyze(
         _triangle_code(triangle),
         1 if unit_diagonal else 0,
     )
-    return _make_analyze_ad(config, mode, triangle, unit_diagonal)(
-        values, offsets.astype(jnp.int32), columns.astype(jnp.int32)
-    )
+    analyze_lane = _make_analyze_ad(config, mode, triangle, unit_diagonal)
+    axes = (0, 0 if offsets.ndim > 1 else None, 0 if columns.ndim > 1 else None)
+    for _ in batch_shape:
+        analyze_lane = jax.vmap(analyze_lane, in_axes=axes)
+    return analyze_lane(values, offsets, columns)
 
 
 def _require_factorized(token: CusparsePrecondToken, operation: str, /) -> None:
@@ -659,44 +558,21 @@ def _make_factor_ad(
 ) -> Callable[[CusparsePrecondToken, Array], CusparsePrecondToken]:
     @jax.custom_jvp
     def factor_ad(token: CusparsePrecondToken, values: Array) -> CusparsePrecondToken:
-        batch_size = _batch_of(token)
         factor_fn = _make_factor(token.config)
-        if batch_size > 1 or token.id.ndim >= 2:
-            offsets, columns, _ = _expand_structure(
-                token.offsets, token.columns, batch_size
+        if mode == "triangular":
+            safe_values, tri_zero = _triangular_pivot_guard(
+                token.offsets,
+                token.columns,
+                values,
+                unit_diagonal=token.unit_diagonal,
+                pivot_tolerance=pivot_tolerance,
             )
-            flat_values = values.reshape(-1)
-            if mode == "triangular":
-                safe_flat, tri_zero = _triangular_pivot_guard(
-                    offsets,
-                    columns,
-                    flat_values,
-                    unit_diagonal=token.unit_diagonal,
-                    pivot_tolerance=pivot_tolerance,
-                )
-            else:
-                safe_flat = flat_values
-                tri_zero = jnp.asarray(False, dtype=jnp.bool_)
-            token_id, factor_flat, raw_status, rebuilt = factor_fn(
-                token.id.reshape(-1), offsets, columns, safe_flat
-            )
-            token_id = jnp.broadcast_to(token_id, token.id.shape)
-            factor_values = factor_flat.reshape(values.shape)
         else:
-            if mode == "triangular":
-                safe_values, tri_zero = _triangular_pivot_guard(
-                    token.offsets,
-                    token.columns,
-                    values,
-                    unit_diagonal=token.unit_diagonal,
-                    pivot_tolerance=pivot_tolerance,
-                )
-            else:
-                safe_values = values
-                tri_zero = jnp.asarray(False, dtype=jnp.bool_)
-            token_id, factor_values, raw_status, rebuilt = factor_fn(
-                token.id, token.offsets, token.columns, safe_values
-            )
+            safe_values = values
+            tri_zero = jnp.asarray(False, dtype=jnp.bool_)
+        token_id, factor_values, raw_status, rebuilt = factor_fn(
+            token.id, token.offsets, token.columns, safe_values
+        )
         input_finite = jnp.all(jnp.isfinite(values))
         output_finite = jnp.all(jnp.isfinite(factor_values))
         nonfinite_code = jnp.asarray(_nonfinite_status(mode), dtype=jnp.int32)
@@ -768,16 +644,14 @@ def factorize(
         raise ValueError("pivot_tolerance must be finite and non-negative.")
     if token.mode != "triangular" and tolerance != 0.0:
         raise ValueError("cuSPARSE precond ILU(0)/IC(0) require pivot_tolerance == 0.0.")
-    if values.dtype != token.dtype or values.shape[-1] != token.nnz:
+    if values.dtype != token.dtype or values.shape != token.values.shape:
         raise ValueError(
-            "cuSPARSE precond numeric values must match the token dtype and per-block nnz."
+            "cuSPARSE precond numeric values must match the token dtype and shape."
         )
-    batch_size = _batch_of(token)
-    if (batch_size > 1 or token.id.ndim >= 2) and prod(values.shape[:-1]) != batch_size:
-        raise ValueError(
-            f"cuSPARSE precond numeric phase expects {batch_size} value blocks, got {values.shape}."
-        )
-    return _make_factor_ad(token.mode, tolerance)(token, values)
+    factor_lane = _make_factor_ad(token.mode, tolerance)
+    for _ in token.id.shape[:-1]:
+        factor_lane = jax.vmap(factor_lane)
+    return factor_lane(token, values)
 
 
 def _csr_triangular_matvec(
@@ -787,7 +661,6 @@ def _csr_triangular_matvec(
     vec: Array,
     /,
     *,
-    batch_size: int,
     triangle: SparseTriangle,
     unit_diagonal: bool,
     op: CusparseSolveOp,
@@ -795,7 +668,6 @@ def _csr_triangular_matvec(
     """Apply ``op(T) @ vec`` for a CSR triangular matrix ``T``."""
     n_total = offsets.shape[0] - 1
     nnz_total = columns.shape[0]
-    flat = vec.reshape(vec.shape[:-2] + (-1,)) if batch_size > 1 else vec
     if nnz_total == 0:
         return vec if unit_diagonal else jnp.zeros_like(vec)
     rows = jnp.repeat(
@@ -808,36 +680,36 @@ def _csr_triangular_matvec(
     else:
         mask = (columns > rows) if unit_diagonal else (columns >= rows)
     active = jnp.where(mask, values, jnp.zeros((), dtype=values.dtype))
+    active = active.reshape((1,) * (vec.ndim - 1) + (nnz_total,))
     match op:
         case "non_transpose":
             out = (
-                jnp.zeros_like(flat)
+                jnp.zeros_like(vec)
                 .at[..., rows]
-                .add(active * jnp.take(flat, columns, axis=-1))
+                .add(active * jnp.take(vec, columns, axis=-1))
             )
         case "transpose":
             out = (
-                jnp.zeros_like(flat)
+                jnp.zeros_like(vec)
                 .at[..., columns]
-                .add(active * jnp.take(flat, rows, axis=-1))
+                .add(active * jnp.take(vec, rows, axis=-1))
             )
         case "conjugate_transpose":
             out = (
-                jnp.zeros_like(flat)
+                jnp.zeros_like(vec)
                 .at[..., columns]
-                .add(jnp.conj(active) * jnp.take(flat, rows, axis=-1))
+                .add(jnp.conj(active) * jnp.take(vec, rows, axis=-1))
             )
         case _ as unreachable:
             assert_never(unreachable)
     if unit_diagonal:
-        out = out + flat
-    return out.reshape(vec.shape)
+        out = out + vec
+    return out
 
 
 def _matvec(token: CusparsePrecondToken, vec: Array, op: CusparseSolveOp, /) -> Array:
     """Apply the exact linear operator inverted by ``solve(token, rhs, op=op)``."""
-    batch_size = _batch_of(token)
-    offsets, columns, _ = _expand_structure(token.offsets, token.columns, batch_size)
+    offsets, columns = token.offsets, token.columns
     match token.mode:
         case "triangular":
             return _csr_triangular_matvec(
@@ -845,7 +717,6 @@ def _matvec(token: CusparsePrecondToken, vec: Array, op: CusparseSolveOp, /) -> 
                 columns,
                 token.values.reshape(-1),
                 vec,
-                batch_size=batch_size,
                 triangle=token.triangle,
                 unit_diagonal=token.unit_diagonal,
                 op=op,
@@ -859,7 +730,6 @@ def _matvec(token: CusparsePrecondToken, vec: Array, op: CusparseSolveOp, /) -> 
                         columns,
                         factors,
                         vec,
-                        batch_size=batch_size,
                         triangle="upper",
                         unit_diagonal=False,
                         op="non_transpose",
@@ -869,7 +739,6 @@ def _matvec(token: CusparsePrecondToken, vec: Array, op: CusparseSolveOp, /) -> 
                         columns,
                         factors,
                         ux,
-                        batch_size=batch_size,
                         triangle="lower",
                         unit_diagonal=True,
                         op="non_transpose",
@@ -880,7 +749,6 @@ def _matvec(token: CusparsePrecondToken, vec: Array, op: CusparseSolveOp, /) -> 
                         columns,
                         factors,
                         vec,
-                        batch_size=batch_size,
                         triangle="lower",
                         unit_diagonal=True,
                         op=op,
@@ -890,7 +758,6 @@ def _matvec(token: CusparsePrecondToken, vec: Array, op: CusparseSolveOp, /) -> 
                         columns,
                         factors,
                         lx,
-                        batch_size=batch_size,
                         triangle="upper",
                         unit_diagonal=False,
                         op=op,
@@ -908,7 +775,6 @@ def _matvec(token: CusparsePrecondToken, vec: Array, op: CusparseSolveOp, /) -> 
                     columns,
                     factors,
                     conj_vec,
-                    batch_size=batch_size,
                     triangle="lower",
                     unit_diagonal=False,
                     op="conjugate_transpose",
@@ -918,7 +784,6 @@ def _matvec(token: CusparsePrecondToken, vec: Array, op: CusparseSolveOp, /) -> 
                     columns,
                     factors,
                     lh_x,
-                    batch_size=batch_size,
                     triangle="lower",
                     unit_diagonal=False,
                     op="non_transpose",
@@ -929,7 +794,6 @@ def _matvec(token: CusparsePrecondToken, vec: Array, op: CusparseSolveOp, /) -> 
                 columns,
                 factors,
                 vec,
-                batch_size=batch_size,
                 triangle="lower",
                 unit_diagonal=False,
                 op="conjugate_transpose",
@@ -939,7 +803,6 @@ def _matvec(token: CusparsePrecondToken, vec: Array, op: CusparseSolveOp, /) -> 
                 columns,
                 factors,
                 lh_x,
-                batch_size=batch_size,
                 triangle="lower",
                 unit_diagonal=False,
                 op="non_transpose",
@@ -956,29 +819,10 @@ def _solve_raw(
     op: CusparseSolveOp,
     pivot_tolerance: float,
 ) -> tuple[Array, tuple[Array, Array]]:
-    batch_size = _batch_of(token)
+    if rhs.size == 0:
+        status = jnp.zeros_like(token.status)
+        return jnp.zeros_like(rhs), (status, status)
     solve_id = _make_solve(token.config, _op_code(op))
-    if batch_size > 1 or token.id.ndim >= 2:
-        offsets, columns, _ = _expand_structure(token.offsets, token.columns, batch_size)
-        flat_values = token.values.reshape(-1)
-        if token.mode == "triangular":
-            safe_values, _ = _triangular_pivot_guard(
-                offsets,
-                columns,
-                flat_values,
-                unit_diagonal=token.unit_diagonal,
-                pivot_tolerance=pivot_tolerance,
-            )
-        else:
-            safe_values = flat_values
-        value, status, rebuilt = solve_id(
-            token.id.reshape(-1),
-            offsets,
-            columns,
-            safe_values,
-            rhs.reshape(rhs.shape[:-2] + (-1,)),
-        )
-        return value.reshape(rhs.shape), (status, rebuilt)
     if token.mode == "triangular":
         safe_values, _ = _triangular_pivot_guard(
             token.offsets,
@@ -1086,18 +930,22 @@ def solve(
         raise ValueError("pivot_tolerance must be finite and non-negative.")
     if token.mode != "triangular" and tolerance != 0.0:
         raise ValueError("cuSPARSE precond ILU(0)/IC(0) require pivot_tolerance == 0.0.")
-    if rhs.dtype != token.dtype or rhs.shape[-1] != token.n:
+    if rhs.ndim == 0 or rhs.dtype != token.dtype or rhs.shape[-1] != token.n:
         raise ValueError(
             "cuSPARSE precond rhs must match the token dtype and trailing dimension."
         )
-    batch_size = _batch_of(token)
-    if (batch_size > 1 or token.id.ndim >= 2) and (
-        rhs.ndim < 2 or rhs.shape[-2] != batch_size
-    ):
-        raise ValueError(
-            f"cuSPARSE precond batch solve expects rhs (..., {batch_size}, {token.n}), "
-            f"got {rhs.shape}."
-        )
+    batch_shape = token.id.shape[:-1]
+    if batch_shape:
+        axis = rhs.ndim - len(batch_shape) - 1
+        if axis < 0 or rhs.shape[axis:-1] != batch_shape:
+            raise ValueError(
+                f"cuSPARSE precond batch solve expects trailing shape {(*batch_shape, token.n)}, got {rhs.shape}."
+            )
+        return jax.vmap(
+            lambda lane, b: solve(lane, b, op=op, pivot_tolerance=tolerance),
+            in_axes=(0, axis),
+            out_axes=(axis, 0, 0),
+        )(token, rhs)
 
     stopped = lax.stop_gradient(token)
 
@@ -1125,7 +973,7 @@ def solve(
     )
 
     if token.mode == "triangular":
-        offsets, columns, _ = _expand_structure(token.offsets, token.columns, batch_size)
+        offsets, columns = token.offsets, token.columns
         _, tri_zero = _triangular_pivot_guard(
             offsets,
             columns,

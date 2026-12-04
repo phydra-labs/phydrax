@@ -202,6 +202,7 @@ def _prepare_route(
         "output": cold_output,
         "meta": {
             "route": route,
+            "provider": prepared.provider_name or "jax",
             "preparation_amortized": route != "finufft",
             "amortization_note": _ROUTE_AMORTIZATION_NOTES[route],
             "preparation_ms": 1_000.0 * prep_seconds,
@@ -227,6 +228,7 @@ def _build_route_record(
     return {
         "status": "ok",
         "route": meta["route"],
+        "provider": meta["provider"],
         "preparation_amortized": meta["preparation_amortized"],
         "amortization_note": meta["amortization_note"],
         "preparation_ms": meta["preparation_ms"],

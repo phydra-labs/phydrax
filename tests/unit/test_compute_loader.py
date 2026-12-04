@@ -30,6 +30,8 @@ from phydrax._compute import (
     register_cpu_ffi_targets,
     register_signatures,
 )
+from phydrax._compute._csr import shortest_path_field, spatial_query_pairs
+from phydrax._compute._quantum_domain import phonon_rta_scatter
 from phydrax._config_environment import LIBRARY_ENVIRONMENT
 from phydrax._config_state import library_input
 
@@ -204,6 +206,52 @@ def test_parallel_for_propagates_callback_errors_and_non_ok_status(
             chunk_size=4,
             parallelism=1,
         )
+
+
+def test_graph_bindings_reject_inconsistent_buffer_shapes() -> None:
+    costs = np.asarray([1.0, 2.0])
+    endpoints = np.asarray([0, 1], dtype=np.int32)
+    valid = np.ones(2, dtype=np.bool_)
+    with pytest.raises(ValueError, match="edge endpoints"):
+        shortest_path_field(2, costs, endpoints, costs, endpoints, endpoints[:1], valid)
+    with pytest.raises(ValueError, match="Sources and offsets"):
+        shortest_path_field(2, costs, endpoints, costs[:1], endpoints, endpoints, valid)
+
+    source = np.zeros((2, 3))
+    target = np.zeros((1, 3))
+    options = {"same_points": False, "include_self": True}
+    with pytest.raises(ValueError, match="coordinate width"):
+        spatial_query_pairs(
+            source, target[:, :2], periodic_box=None, radius=None, k=1, **options
+        )
+    with pytest.raises(ValueError, match="Periodic box"):
+        spatial_query_pairs(
+            source, target, periodic_box=np.ones(2), radius=None, k=1, **options
+        )
+
+
+@pytest.mark.compute_native
+@pytest.mark.parametrize("width", [4e-309, 1e308])
+def test_compute_phonon_resonance_at_extreme_broadening(width: float) -> None:
+    if not compute_available():
+        pytest.skip("phydrax-compute native library is not available")
+    vertices = np.zeros((1, 2, 1, 2, 2), dtype=np.complex128)
+    vertices[0, 1, 0, 0, 0] = 0.5
+    out = phonon_rta_scatter(
+        np.asarray([1], dtype=np.int32),
+        np.asarray([[0]], dtype=np.int32),
+        np.asarray([1.0]),
+        np.asarray([[1.0, 2.0]]),
+        vertices,
+        np.zeros_like(vertices),
+        beta_hbar=1.0,
+        broadening=width,
+    )
+    # Only the decay 2 -> 1 + 1 contributes: Gaussian evaluated at zero mismatch.
+    expected = (0.125 * (2.0 / np.expm1(1.0) + 1.0) / np.sqrt(2.0 * np.pi)) / width
+    assert out.decay_rates[0, 1] > 0.0
+    np.testing.assert_allclose(out.decay_rates, [[0.0, expected]], rtol=1e-13, atol=0.0)
+    np.testing.assert_array_equal(out.coalescence_rates, 0.0)
 
 
 @pytest.mark.compute_native

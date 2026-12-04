@@ -339,14 +339,25 @@ int32_t structural_zero_status(int64_t mode) noexcept {
   return kFactorStatusZeroPivot;
 }
 
-struct SpSvPlan {
-  cusparseSpMatDescr_t mat = nullptr;
-  cusparseSpSVDescr_t descr = nullptr;
+struct SpSmPlan {
+  cusparseSpSMDescr_t descr = nullptr;
+  cusparseDnMatDescr_t rhs = nullptr;
+  cusparseDnMatDescr_t out = nullptr;
   void* buffer = nullptr;
   size_t buffer_bytes = 0;
+  int64_t nrhs = 0;
   uint64_t synced_generation = 0;
-  bool analyzed = false;
 };
+
+struct SolveSweep {
+  size_t index;
+  size_t op_slot;
+  cusparseFillMode_t fill;
+  cusparseDiagType_t diag;
+  cusparseOperation_t op;
+};
+
+constexpr int64_t kMaxRhsTile = 64;
 
 struct PrecondEntry {
   std::mutex operation_mu;
@@ -359,11 +370,10 @@ struct PrecondEntry {
   int32_t* d_offsets = nullptr;
   int32_t* d_columns = nullptr;
   void* d_factor_values = nullptr;
-  void* d_vec_buf = nullptr;
-  cusparseDnVecDescr_t vec_x = nullptr;
-  cusparseDnVecDescr_t vec_y = nullptr;
-  // [sweep_idx][op_idx]: sweep 0 = lower/primary, sweep 1 = upper (ILU0).
-  std::array<std::array<SpSvPlan, 3>, 2> spsv_plans{};
+  // Sweep 0 = lower/primary, sweep 1 = upper (ILU0).
+  std::array<cusparseSpMatDescr_t, 2> solve_matrices{};
+  // Per sweep and operation, retain only a full-width plan and a tail plan.
+  std::array<std::array<std::array<SpSmPlan, 2>, 3>, 2> spsm_plans{};
   uint32_t fp[2] = {0, 0};
   int64_t n = 0;
   int64_t nnz = 0;
@@ -416,49 +426,38 @@ struct PrecondEntry {
     }
 
     if (drained) {
-      for (auto& sweep : spsv_plans) {
-        for (auto& plan : sweep) {
-          if (plan.descr != nullptr) {
-            const cusparseStatus_t status = cusparseSpSV_destroyDescr(plan.descr);
-            if (status != CUSPARSE_STATUS_SUCCESS) {
-              phx::cuda::set_cleanup_error("cuSPARSE precond destroy SpSV descr",
-                                           cusparseGetErrorString(status));
+      auto check_cleanup = [](cusparseStatus_t status, const char* label) noexcept {
+        if (status != CUSPARSE_STATUS_SUCCESS) {
+          phx::cuda::set_cleanup_error(label, cusparseGetErrorString(status));
+        }
+      };
+      for (auto& sweep : spsm_plans) {
+        for (auto& op : sweep) {
+          for (auto& plan : op) {
+            if (plan.descr != nullptr) {
+              check_cleanup(cusparseSpSM_destroyDescr(plan.descr),
+                            "cuSPARSE precond destroy SpSM descr");
             }
-            plan.descr = nullptr;
-          }
-          if (plan.mat != nullptr) {
-            const cusparseStatus_t status = cusparseDestroySpMat(plan.mat);
-            if (status != CUSPARSE_STATUS_SUCCESS) {
-              phx::cuda::set_cleanup_error("cuSPARSE precond destroy SpMat",
-                                           cusparseGetErrorString(status));
+            if (plan.rhs != nullptr) {
+              check_cleanup(cusparseDestroyDnMat(plan.rhs), "cuSPARSE precond destroy RHS matrix");
             }
-            plan.mat = nullptr;
-          }
-          if (plan.buffer != nullptr) {
-            const cudaError_t status = cudaFree(plan.buffer);
-            if (status != cudaSuccess) {
-              phx::cuda::set_cleanup_error("cuSPARSE precond free SpSV buffer",
-                                           cudaGetErrorString(status));
+            if (plan.out != nullptr) {
+              check_cleanup(cusparseDestroyDnMat(plan.out), "cuSPARSE precond destroy output matrix");
             }
-            plan.buffer = nullptr;
+            if (plan.buffer != nullptr) {
+              const cudaError_t status = cudaFree(plan.buffer);
+              if (status != cudaSuccess) {
+                phx::cuda::set_cleanup_error("cuSPARSE precond free SpSM buffer",
+                                             cudaGetErrorString(status));
+              }
+            }
           }
         }
       }
-      if (vec_x != nullptr) {
-        const cusparseStatus_t status = cusparseDestroyDnVec(vec_x);
-        if (status != CUSPARSE_STATUS_SUCCESS) {
-          phx::cuda::set_cleanup_error("cuSPARSE precond destroy vec_x",
-                                       cusparseGetErrorString(status));
+      for (auto mat : solve_matrices) {
+        if (mat != nullptr) {
+          check_cleanup(cusparseDestroySpMat(mat), "cuSPARSE precond destroy SpMat");
         }
-        vec_x = nullptr;
-      }
-      if (vec_y != nullptr) {
-        const cusparseStatus_t status = cusparseDestroyDnVec(vec_y);
-        if (status != CUSPARSE_STATUS_SUCCESS) {
-          phx::cuda::set_cleanup_error("cuSPARSE precond destroy vec_y",
-                                       cusparseGetErrorString(status));
-        }
-        vec_y = nullptr;
       }
       if (ilu_info != nullptr) {
         const cusparseStatus_t status = cusparseDestroyCsrilu02Info(ilu_info);
@@ -493,7 +492,6 @@ struct PrecondEntry {
         pointer = nullptr;
       };
       free_device_buffer(factor_buffer, "cuSPARSE precond free factor buffer");
-      free_device_buffer(d_vec_buf, "cuSPARSE precond free vector workspace");
       free_device_buffer(d_factor_values, "cuSPARSE precond free factor values");
       if (d_columns != nullptr) {
         const cudaError_t status = cudaFree(d_columns);
@@ -600,67 +598,149 @@ cusparseOperation_t resolve_cusparse_op(int64_t op_code) noexcept {
 }
 
 template <ffi::DataType T>
-int resolve_op_slot(int64_t op_code) noexcept {
+size_t resolve_op_slot(int64_t op_code) noexcept {
   if (op_code == kOpTranspose) return 1;
   if (op_code == kOpConjTranspose) return Traits<T>::kIsComplex ? 2 : 1;
   return 0;
 }
 
-template <ffi::DataType T>
-ffi::Error ensure_spsv_plan(PrecondEntry* e, cudaStream_t stream, int sweep_idx, int op_slot,
-                            cusparseFillMode_t fill, cusparseDiagType_t diag,
-                            cusparseOperation_t op) {
-  auto& plan = e->spsv_plans[static_cast<size_t>(sweep_idx)][static_cast<size_t>(op_slot)];
-  if (!plan.analyzed) {
-    PHX_CUSPARSE_CHECK(cusparseCreateCsr(&plan.mat, e->n, e->n, e->nnz, e->d_offsets, e->d_columns,
-                                         e->d_factor_values, CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I,
-                                         CUSPARSE_INDEX_BASE_ZERO, Traits<T>::kCudaType));
-    PHX_CUSPARSE_CHECK(
-        cusparseSpMatSetAttribute(plan.mat, CUSPARSE_SPMAT_FILL_MODE, &fill, sizeof(fill)));
-    PHX_CUSPARSE_CHECK(
-        cusparseSpMatSetAttribute(plan.mat, CUSPARSE_SPMAT_DIAG_TYPE, &diag, sizeof(diag)));
-    PHX_CUSPARSE_CHECK(cusparseSpSV_createDescr(&plan.descr));
-
-    size_t vec_bytes = 0;
-    if (!checked_mul_bytes(e->n, e->scalar_bytes, &vec_bytes)) {
-      return ffi::Error::InvalidArgument("cuSPARSE precond vector byte size overflow");
-    }
-    void* dummy_x = e->d_vec_buf;
-    void* dummy_y = static_cast<char*>(e->d_vec_buf) + vec_bytes;
-    PHX_CUSPARSE_CHECK(cusparseDnVecSetValues(e->vec_x, dummy_x));
-    PHX_CUSPARSE_CHECK(cusparseDnVecSetValues(e->vec_y, dummy_y));
-
-    const auto alpha = Traits<T>::one();
-    size_t buffer_bytes = 0;
-    PHX_CUSPARSE_CHECK(cusparseSpSV_bufferSize(e->handle, op, &alpha, plan.mat, e->vec_x, e->vec_y,
-                                               Traits<T>::kCudaType, CUSPARSE_SPSV_ALG_DEFAULT,
-                                               plan.descr, &buffer_bytes));
-    const size_t alloc_bytes = std::max<size_t>(buffer_bytes, 16);
-    PHX_CUDA_CHECK(cudaMalloc(&plan.buffer, alloc_bytes));
-    plan.buffer_bytes = alloc_bytes;
-    const cusparseStatus_t analysis_status = cusparseSpSV_analysis(
-        e->handle, op, &alpha, plan.mat, e->vec_x, e->vec_y, Traits<T>::kCudaType,
-        CUSPARSE_SPSV_ALG_DEFAULT, plan.descr, plan.buffer);
-    if (analysis_status != CUSPARSE_STATUS_SUCCESS) {
-      drain_on_failure(e, stream);
-      return phx::cuda::ffi_error(std::string("cuSPARSE precond SpSV analysis failed: ") +
-                                  cusparseGetErrorString(analysis_status));
-    }
-    plan.analyzed = true;
-    plan.synced_generation = e->values_generation;
-    return ffi::Error::Success();
+// Validate the same device snapshot that will be handed to cuSPARSE. This
+// host-only component stages the index buffers in bulk on admission, not on
+// each reuse, and waits once for both copies and the optional fingerprint.
+ffi::Error validate_csr_snapshot(PrecondEntry* e, cudaStream_t stream, size_t offset_bytes,
+                                 size_t column_bytes, const uint32_t* device_fp) {
+  std::unique_ptr<int32_t[]> indices(new int32_t[e->n + 1 + e->nnz]);
+  const auto* offsets = indices.get();
+  auto* columns = indices.get() + e->n + 1;
+  StreamFailureGuard failure_guard{nullptr, stream};
+  PHX_CUDA_CHECK(cudaMemcpyAsync(indices.get(), e->d_offsets, offset_bytes, cudaMemcpyDeviceToHost,
+                                 stream));
+  if (column_bytes != 0) {
+    PHX_CUDA_CHECK(cudaMemcpyAsync(columns, e->d_columns, column_bytes, cudaMemcpyDeviceToHost,
+                                   stream));
   }
-  if (plan.synced_generation != e->values_generation) {
-    const cusparseStatus_t update_status = cusparseSpSV_updateMatrix(
-        e->handle, plan.descr, e->d_factor_values, CUSPARSE_SPSV_UPDATE_GENERAL);
-    if (update_status != CUSPARSE_STATUS_SUCCESS) {
-      drain_on_failure(e, stream);
-      return phx::cuda::ffi_error(std::string("cuSPARSE precond SpSV updateMatrix failed: ") +
-                                  cusparseGetErrorString(update_status));
+  if (device_fp != nullptr) {
+    PHX_CUDA_CHECK(cudaMemcpyAsync(e->fp, device_fp, sizeof(e->fp), cudaMemcpyDeviceToHost, stream));
+  }
+  PHX_CUDA_CHECK(cudaStreamSynchronize(stream));
+  failure_guard.armed = false;
+
+  if (offsets[0] != 0 || offsets[e->n] != e->nnz) {
+    return ffi::Error::InvalidArgument("cuSPARSE precond CSR offsets must start at 0 and end at nnz");
+  }
+  const bool require_diagonal = e->options.mode == kModeTriangular && !e->options.unit_diagonal;
+  for (int64_t row = 0; row < e->n; ++row) {
+    const int32_t begin = offsets[row];
+    const int32_t end = offsets[row + 1];
+    if (end < begin || end > e->nnz) {
+      return ffi::Error::InvalidArgument("cuSPARSE precond CSR offsets must be nondecreasing and bounded by nnz");
     }
-    plan.synced_generation = e->values_generation;
+    int32_t previous = -1;
+    bool has_diagonal = false;
+    for (int32_t k = begin; k < end; ++k) {
+      const int32_t column = columns[k];
+      if (column < 0 || column >= e->n) {
+        return ffi::Error::InvalidArgument("cuSPARSE precond CSR column index outside [0, n)");
+      }
+      if (column <= previous) {
+        return ffi::Error::InvalidArgument("cuSPARSE precond CSR columns must be strictly increasing within each row");
+      }
+      previous = column;
+      has_diagonal |= column == row;
+    }
+    if (require_diagonal && !has_diagonal) e->structural_zero_pivot = true;
+  }
+  if (e->structural_zero_pivot) e->factor_status = kTriStatusZeroPivot;
+  return ffi::Error::Success();
+}
+
+ffi::Error solve_status(cusparseStatus_t status, const char* operation, bool* zero_pivot) {
+  if (status == CUSPARSE_STATUS_ZERO_PIVOT) {
+    *zero_pivot = true;
+  } else if (status != CUSPARSE_STATUS_SUCCESS) {
+    return phx::cuda::ffi_error(std::string("cuSPARSE precond SpSM ") + operation + " failed: " +
+                                cusparseGetErrorString(status));
   }
   return ffi::Error::Success();
+}
+
+template <ffi::DataType T>
+ffi::Error run_spsm_sweep(PrecondEntry* e, const SolveSweep& sweep, int64_t nrhs, bool tail,
+                         void* rhs, void* out, bool* zero_pivot) {
+  auto& mat = e->solve_matrices[sweep.index];
+  if (mat == nullptr) {
+    auto fill = sweep.fill;
+    auto diag = sweep.diag;
+    PHX_CUSPARSE_CHECK(cusparseCreateCsr(&mat, e->n, e->n, e->nnz, e->d_offsets, e->d_columns,
+                                         e->d_factor_values, CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I,
+                                         CUSPARSE_INDEX_BASE_ZERO, e->dtype));
+    PHX_CUSPARSE_CHECK(cusparseSpMatSetAttribute(mat, CUSPARSE_SPMAT_FILL_MODE, &fill, sizeof(fill)));
+    PHX_CUSPARSE_CHECK(cusparseSpMatSetAttribute(mat, CUSPARSE_SPMAT_DIAG_TYPE, &diag, sizeof(diag)));
+  }
+
+  auto& plan = e->spsm_plans[sweep.index][sweep.op_slot][tail];
+  const auto alpha = Traits<T>::one();
+  constexpr auto op_b = CUSPARSE_OPERATION_NON_TRANSPOSE;
+  constexpr auto alg = CUSPARSE_SPSM_ALG_DEFAULT;
+  if (plan.nrhs != nrhs) {
+    if (plan.descr != nullptr) {
+      // This shape slot was last used by an earlier operation on this entry.
+      plan.nrhs = 0;
+      PHX_CUDA_CHECK(cudaEventSynchronize(e->done));
+      PHX_CUSPARSE_CHECK(cusparseSpSM_destroyDescr(plan.descr));
+      plan.descr = nullptr;
+      PHX_CUSPARSE_CHECK(cusparseDestroyDnMat(plan.rhs));
+      plan.rhs = nullptr;
+      PHX_CUSPARSE_CHECK(cusparseDestroyDnMat(plan.out));
+      plan.out = nullptr;
+    }
+    // The caller's contiguous [rhs, row] memory is an N-by-nrhs matrix in
+    // column-major order; no packing or transpose of the dense operands.
+    PHX_CUSPARSE_CHECK(
+        cusparseCreateDnMat(&plan.rhs, e->n, nrhs, e->n, nullptr, e->dtype, CUSPARSE_ORDER_COL));
+    PHX_CUSPARSE_CHECK(
+        cusparseCreateDnMat(&plan.out, e->n, nrhs, e->n, nullptr, e->dtype, CUSPARSE_ORDER_COL));
+    PHX_CUSPARSE_CHECK(cusparseSpSM_createDescr(&plan.descr));
+
+    size_t buffer_bytes = 0;
+    const auto buffer_status = cusparseSpSM_bufferSize(
+        e->handle, sweep.op, op_b, &alpha, mat, plan.rhs, plan.out, e->dtype, alg, plan.descr,
+        &buffer_bytes);
+    if (buffer_status != CUSPARSE_STATUS_SUCCESS) {
+      return solve_status(buffer_status, "bufferSize", zero_pivot);
+    }
+    buffer_bytes = std::max<size_t>(buffer_bytes, 16);
+    if (plan.buffer_bytes < buffer_bytes) {
+      if (plan.buffer != nullptr) {
+        PHX_CUDA_CHECK(cudaFree(plan.buffer));
+        plan.buffer = nullptr;
+        plan.buffer_bytes = 0;
+      }
+      PHX_CUDA_CHECK(cudaMalloc(&plan.buffer, buffer_bytes));
+      plan.buffer_bytes = buffer_bytes;
+    }
+    const auto analysis_status = cusparseSpSM_analysis(
+        e->handle, sweep.op, op_b, &alpha, mat, plan.rhs, plan.out, e->dtype, alg, plan.descr,
+        plan.buffer);
+    if (analysis_status != CUSPARSE_STATUS_SUCCESS) {
+      return solve_status(analysis_status, "analysis", zero_pivot);
+    }
+    plan.nrhs = nrhs;
+    plan.synced_generation = e->values_generation;
+  } else if (plan.synced_generation != e->values_generation) {
+    const auto update_status = cusparseSpSM_updateMatrix(
+        e->handle, plan.descr, e->d_factor_values, CUSPARSE_SPSM_UPDATE_GENERAL);
+    if (update_status != CUSPARSE_STATUS_SUCCESS) {
+      return solve_status(update_status, "updateMatrix", zero_pivot);
+    }
+    plan.synced_generation = e->values_generation;
+  }
+
+  PHX_CUSPARSE_CHECK(cusparseDnMatSetValues(plan.rhs, rhs));
+  PHX_CUSPARSE_CHECK(cusparseDnMatSetValues(plan.out, out));
+  return solve_status(cusparseSpSM_solve(e->handle, sweep.op, op_b, &alpha, mat, plan.rhs, plan.out,
+                                         e->dtype, alg, plan.descr),
+                      "solve", zero_pivot);
 }
 
 template <ffi::DataType T>
@@ -767,16 +847,12 @@ ffi::Error create_entry(cudaStream_t stream, ffi::Buffer<T>& values, ffi::Buffer
   }
 
   size_t offset_bytes = 0;
-  size_t col_alloc_bytes = 0;
-  size_t val_alloc_bytes = 0;
-  size_t vec_buf_bytes = 0;
-  size_t vec_bytes = 0;
+  size_t column_bytes = 0;
+  size_t value_bytes = 0;
   const size_t scalar_bytes = sizeof(typename Traits<T>::Scalar);
   if (!checked_mul_bytes(offset_count, sizeof(int32_t), &offset_bytes) ||
-      !checked_mul_bytes(std::max<int64_t>(nnz, 1), sizeof(int32_t), &col_alloc_bytes) ||
-      !checked_mul_bytes(std::max<int64_t>(nnz, 1), scalar_bytes, &val_alloc_bytes) ||
-      !checked_mul_bytes(n, scalar_bytes, &vec_bytes) ||
-      !checked_mul_bytes(2 * n, scalar_bytes, &vec_buf_bytes)) {
+      !checked_mul_bytes(nnz, sizeof(int32_t), &column_bytes) ||
+      !checked_mul_bytes(nnz, scalar_bytes, &value_bytes)) {
     return ffi::Error::InvalidArgument("cuSPARSE precond allocation size overflow");
   }
 
@@ -795,44 +871,30 @@ ffi::Error create_entry(cudaStream_t stream, ffi::Buffer<T>& values, ffi::Buffer
   if (prefetched_fp != nullptr) {
     e->fp[0] = prefetched_fp[0];
     e->fp[1] = prefetched_fp[1];
-  } else {
-    PHX_CUDA_CHECK(cudaMemcpyAsync(e->fp, fingerprint.typed_data(), sizeof(e->fp),
-                                   cudaMemcpyDeviceToHost, stream));
-    PHX_CUDA_CHECK(cudaStreamSynchronize(stream));
+  }
+
+  PHX_CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&e->d_offsets), offset_bytes));
+  PHX_CUDA_CHECK(cudaMemcpyAsync(e->d_offsets, offsets.typed_data(), offset_bytes,
+                                 cudaMemcpyDeviceToDevice, stream));
+  if (nnz > 0) {
+    PHX_CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&e->d_columns), column_bytes));
+    PHX_CUDA_CHECK(cudaMemcpyAsync(e->d_columns, columns.typed_data(), column_bytes,
+                                   cudaMemcpyDeviceToDevice, stream));
+  }
+  const uint32_t* device_fp = prefetched_fp == nullptr ? fingerprint.typed_data() : nullptr;
+  if (auto err = validate_csr_snapshot(e.get(), stream, offset_bytes, column_bytes, device_fp);
+      err.failure()) {
+    return err;
   }
 
   PHX_CUSPARSE_CHECK(cusparseCreate(&e->handle));
   PHX_CUSPARSE_CHECK(cusparseSetPointerMode(e->handle, CUSPARSE_POINTER_MODE_HOST));
   PHX_CUSPARSE_CHECK(cusparseSetStream(e->handle, stream));
-
-  PHX_CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&e->d_offsets), offset_bytes));
-  PHX_CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&e->d_columns), col_alloc_bytes));
-  PHX_CUDA_CHECK(cudaMalloc(&e->d_factor_values, val_alloc_bytes));
-  PHX_CUDA_CHECK(cudaMalloc(&e->d_vec_buf, vec_buf_bytes));
-
-  PHX_CUDA_CHECK(cudaMemcpyAsync(e->d_offsets, offsets.typed_data(), offset_bytes,
-                                 cudaMemcpyDeviceToDevice, stream));
   if (nnz > 0) {
-    size_t col_copy_bytes = 0;
-    size_t val_copy_bytes = 0;
-    if (!checked_mul_bytes(nnz, sizeof(int32_t), &col_copy_bytes) ||
-        !checked_mul_bytes(nnz, scalar_bytes, &val_copy_bytes)) {
-      return ffi::Error::InvalidArgument("cuSPARSE precond copy size overflow");
-    }
-    PHX_CUDA_CHECK(cudaMemcpyAsync(e->d_columns, columns.typed_data(), col_copy_bytes,
+    PHX_CUDA_CHECK(cudaMalloc(&e->d_factor_values, value_bytes));
+    PHX_CUDA_CHECK(cudaMemcpyAsync(e->d_factor_values, values.untyped_data(), value_bytes,
                                    cudaMemcpyDeviceToDevice, stream));
-    PHX_CUDA_CHECK(cudaMemcpyAsync(e->d_factor_values, values.untyped_data(), val_copy_bytes,
-                                   cudaMemcpyDeviceToDevice, stream));
-  } else {
-    PHX_CUDA_CHECK(cudaMemsetAsync(e->d_columns, 0, col_alloc_bytes, stream));
-    PHX_CUDA_CHECK(cudaMemsetAsync(e->d_factor_values, 0, val_alloc_bytes, stream));
   }
-  PHX_CUDA_CHECK(cudaMemsetAsync(e->d_vec_buf, 0, vec_buf_bytes, stream));
-
-  void* dummy_x = e->d_vec_buf;
-  void* dummy_y = static_cast<char*>(e->d_vec_buf) + vec_bytes;
-  PHX_CUSPARSE_CHECK(cusparseCreateDnVec(&e->vec_x, e->n, dummy_x, Traits<T>::kCudaType));
-  PHX_CUSPARSE_CHECK(cusparseCreateDnVec(&e->vec_y, e->n, dummy_y, Traits<T>::kCudaType));
 
   if (nnz == 0) {
     if (options.mode == kModeTriangular && options.unit_diagonal == 1) {
@@ -914,7 +976,7 @@ ffi::Error create_entry(cudaStream_t stream, ffi::Buffer<T>& values, ffi::Buffer
     }
   }
 
-  // SpSV plans are analyzed lazily on first solve() for the requested op mode.
+  // SpSM plans are analyzed lazily for the requested operation and RHS width.
   PHX_CUDA_CHECK(cudaEventRecord(e->done, stream));
   failure_guard.armed = false;
   *output = std::move(e);
@@ -996,29 +1058,6 @@ ffi::Error factor_entry(PrecondEntry* e, cudaStream_t stream, ffi::Buffer<T>& va
 }
 
 template <ffi::DataType T>
-ffi::Error run_spsv_sweep(PrecondEntry* e, cudaStream_t stream, int sweep_idx, int op_slot,
-                          cusparseOperation_t op, void* rhs_ptr, void* out_ptr,
-                          bool* zero_pivot_out) {
-  (void)stream;
-  auto& plan = e->spsv_plans[static_cast<size_t>(sweep_idx)][static_cast<size_t>(op_slot)];
-  PHX_CUSPARSE_CHECK(cusparseDnVecSetValues(e->vec_x, rhs_ptr));
-  PHX_CUSPARSE_CHECK(cusparseDnVecSetValues(e->vec_y, out_ptr));
-  const auto alpha = Traits<T>::one();
-  const cusparseStatus_t status =
-      cusparseSpSV_solve(e->handle, op, &alpha, plan.mat, e->vec_x, e->vec_y, Traits<T>::kCudaType,
-                         CUSPARSE_SPSV_ALG_DEFAULT, plan.descr);
-  if (status == CUSPARSE_STATUS_ZERO_PIVOT) {
-    *zero_pivot_out = true;
-    return ffi::Error::Success();
-  }
-  if (status != CUSPARSE_STATUS_SUCCESS) {
-    return phx::cuda::ffi_error(std::string("cuSPARSE precond SpSV solve failed: ") +
-                                cusparseGetErrorString(status));
-  }
-  return ffi::Error::Success();
-}
-
-template <ffi::DataType T>
 ffi::Error factor_for_read(cudaStream_t stream, ffi::Buffer<ffi::S32>& token,
                            ffi::Buffer<ffi::S32>& offsets, ffi::Buffer<ffi::S32>& columns,
                            ffi::Buffer<ffi::U32>& fingerprint, ffi::Buffer<T>& values,
@@ -1036,11 +1075,10 @@ ffi::Error factor_for_read(cudaStream_t stream, ffi::Buffer<ffi::S32>& token,
   *rebuilt = !e || !e->factorized;
   if (*rebuilt) {
     const int64_t rebuild_batch = e ? e->batch : lease->token_count;
+    // A read of an unfactorized memo is transient; it must not retire that
+    // memo while a concurrent factor call can still use it.
     if (lease->lock.owns_lock()) lease->lock.unlock();
-    if (lease->in_registry) {
-      registry().erase(lease->device, options.partition, lease->id);
-      lease->in_registry = false;
-    }
+    lease->in_registry = false;
     e.reset();
     if (auto err = create_entry<T>(stream, values, offsets, columns, fingerprint, rebuild_batch,
                                    lease->device, options, &e, lease->fp);
@@ -1216,101 +1254,55 @@ ffi::Error solve(cudaStream_t stream, ffi::Buffer<ffi::S32> token, ffi::Buffer<f
     }
   };
 
-  if (e->options.mode == kModeTriangular) {
-    if (e->nnz == 0 && e->options.unit_diagonal == 1) {
-      PHX_CUDA_CHECK(cudaMemcpyAsync(output->untyped_data(), rhs.untyped_data(), out_bytes,
-                                     cudaMemcpyDeviceToDevice, stream));
-    } else {
-      const cusparseFillMode_t fill = e->options.triangle == kTriangleLower
-                                          ? CUSPARSE_FILL_MODE_LOWER
-                                          : CUSPARSE_FILL_MODE_UPPER;
-      const cusparseDiagType_t diag =
-          e->options.unit_diagonal == 1 ? CUSPARSE_DIAG_TYPE_UNIT : CUSPARSE_DIAG_TYPE_NON_UNIT;
-      const int op_slot = resolve_op_slot<T>(op_code);
-      const cusparseOperation_t cu_op = resolve_cusparse_op<T>(op_code);
-      if (auto err = ensure_spsv_plan<T>(e.get(), stream, 0, op_slot, fill, diag, cu_op);
-          err.failure()) {
-        retire_on_error();
-        return err;
-      }
-      for (int64_t k = 0; k < nrhs && !zero_pivot; ++k) {
-        const size_t offset = static_cast<size_t>(k) * vec_bytes;
-        if (auto err = run_spsv_sweep<T>(e.get(), stream, 0, op_slot, cu_op, rhs_base + offset,
-                                         out_base + offset, &zero_pivot);
-            err.failure()) {
-          retire_on_error();
-          return err;
-        }
-      }
-    }
-  } else if (e->options.mode == kModeIlu0) {
-    const int op_slot = resolve_op_slot<T>(op_code);
-    const cusparseOperation_t cu_op = resolve_cusparse_op<T>(op_code);
-    if (auto err = ensure_spsv_plan<T>(e.get(), stream, 0, op_slot, CUSPARSE_FILL_MODE_LOWER,
-                                       CUSPARSE_DIAG_TYPE_UNIT, cu_op);
-        err.failure()) {
-      retire_on_error();
-      return err;
-    }
-    if (auto err = ensure_spsv_plan<T>(e.get(), stream, 1, op_slot, CUSPARSE_FILL_MODE_UPPER,
-                                       CUSPARSE_DIAG_TYPE_NON_UNIT, cu_op);
-        err.failure()) {
-      retire_on_error();
-      return err;
-    }
-    const bool forward = op_code == kOpNonTranspose;
-    const int first_sweep = forward ? 0 : 1;
-    const int second_sweep = forward ? 1 : 0;
-    for (int64_t k = 0; k < nrhs && !zero_pivot; ++k) {
-      const size_t offset = static_cast<size_t>(k) * vec_bytes;
-      if (auto err = run_spsv_sweep<T>(e.get(), stream, first_sweep, op_slot, cu_op,
-                                       rhs_base + offset, e->d_vec_buf, &zero_pivot);
-          err.failure()) {
-        retire_on_error();
-        return err;
-      }
-      if (!zero_pivot) {
-        if (auto err = run_spsv_sweep<T>(e.get(), stream, second_sweep, op_slot, cu_op,
-                                         e->d_vec_buf, out_base + offset, &zero_pivot);
-            err.failure()) {
-          retire_on_error();
-          return err;
-        }
-      }
-    }
+  if (e->options.mode == kModeTriangular && e->nnz == 0) {
+    // Only an empty unit-diagonal matrix reaches this path.
+    PHX_CUDA_CHECK(cudaMemcpyAsync(out_base, rhs_base, out_bytes, cudaMemcpyDeviceToDevice, stream));
   } else {
-    // IC0: A ~= L L^H (L L^T for real). Forward and adjoint solves are identical.
-    if (auto err =
-            ensure_spsv_plan<T>(e.get(), stream, 0, 0, CUSPARSE_FILL_MODE_LOWER,
-                                CUSPARSE_DIAG_TYPE_NON_UNIT, CUSPARSE_OPERATION_NON_TRANSPOSE);
-        err.failure()) {
-      retire_on_error();
-      return err;
+    const auto lower = CUSPARSE_FILL_MODE_LOWER;
+    const auto upper = CUSPARSE_FILL_MODE_UPPER;
+    const auto unit = CUSPARSE_DIAG_TYPE_UNIT;
+    const auto non_unit = CUSPARSE_DIAG_TYPE_NON_UNIT;
+    const auto op = resolve_cusparse_op<T>(op_code);
+    const size_t op_slot = resolve_op_slot<T>(op_code);
+    std::array<SolveSweep, 2> sweeps{};
+    const bool two_sweeps = e->options.mode != kModeTriangular;
+    if (!two_sweeps) {
+      sweeps[0] = {0, op_slot, e->options.triangle == kTriangleLower ? lower : upper,
+                   e->options.unit_diagonal ? unit : non_unit, op};
+    } else if (e->options.mode == kModeIlu0) {
+      sweeps = {{{0, op_slot, lower, unit, op}, {1, op_slot, upper, non_unit, op}}};
+      if (op_code != kOpNonTranspose) std::swap(sweeps[0], sweeps[1]);
+    } else {
+      // IC0 stores L, with A ~= L L^H (L L^T for real).
+      sweeps = {{{0, 0, lower, non_unit, CUSPARSE_OPERATION_NON_TRANSPOSE},
+                 {0, resolve_op_slot<T>(kOpConjTranspose), lower, non_unit,
+                  resolve_cusparse_op<T>(kOpConjTranspose)}}};
     }
-    const int adj_slot = resolve_op_slot<T>(kOpConjTranspose);
-    const cusparseOperation_t adj_op = resolve_cusparse_op<T>(kOpConjTranspose);
-    if (auto err = ensure_spsv_plan<T>(e.get(), stream, 0, adj_slot, CUSPARSE_FILL_MODE_LOWER,
-                                       CUSPARSE_DIAG_TYPE_NON_UNIT, adj_op);
-        err.failure()) {
-      retire_on_error();
-      return err;
-    }
-    for (int64_t k = 0; k < nrhs && !zero_pivot; ++k) {
+
+    // Bound the dense tile width and keep its element count within int32.
+    const int64_t tile = std::min({nrhs, kMaxRhsTile, std::numeric_limits<int32_t>::max() / e->n});
+    for (int64_t k = 0; k < nrhs && !zero_pivot;) {
+      const int64_t width = std::min(tile, nrhs - k);
       const size_t offset = static_cast<size_t>(k) * vec_bytes;
-      if (auto err = run_spsv_sweep<T>(e.get(), stream, 0, 0, CUSPARSE_OPERATION_NON_TRANSPOSE,
-                                       rhs_base + offset, e->d_vec_buf, &zero_pivot);
+      void* out_tile = out_base + offset;
+      if (auto err =
+              run_spsm_sweep<T>(e.get(), sweeps[0], width, width != tile, rhs_base + offset,
+                                out_tile, &zero_pivot);
           err.failure()) {
         retire_on_error();
         return err;
       }
-      if (!zero_pivot) {
-        if (auto err = run_spsv_sweep<T>(e.get(), stream, 0, adj_slot, adj_op, e->d_vec_buf,
-                                         out_base + offset, &zero_pivot);
+      // SpSM supports B/C aliasing. The first sweep's result is already in
+      // the output, so a second sweep does not need a dense scratch matrix.
+      if (two_sweeps && !zero_pivot) {
+        if (auto err = run_spsm_sweep<T>(e.get(), sweeps[1], width, width != tile, out_tile,
+                                        out_tile, &zero_pivot);
             err.failure()) {
           retire_on_error();
           return err;
         }
       }
+      k += width;
     }
   }
 

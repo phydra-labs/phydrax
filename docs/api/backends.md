@@ -623,6 +623,8 @@ solver tolerances, iteration/node limits, presolve, seed, and thread count
 `phydrax.optim.HiGHSConvex` (for LP, convex QP, and zero/nonnegative conic
 programs) or `phydrax.optim.HiGHSMixedInteger` (for MILP); every returned primal
 and dual solution or incumbent passes Phydrax's independent audit.
+HiGHS MILP results that stop at a configured positive gap report `GAP_REACHED`,
+not a completed search.
 
 ::: phydrax.backends.HiGHSBackend
 
@@ -649,8 +651,12 @@ and dual solution or incumbent passes Phydrax's independent audit.
 nonuniform Fourier transforms. Install `phydrax[nufft]` and select
 `route="finufft"` explicitly on `NonuniformFourierPlan` or
 `NonuniformFourierType3Plan`; installing `finufft` never alters native `"direct"`,
-`"chunked"`, or `"gridded"` routes. `cufinufft_availability()` respects the CUDA
-environment gate and requires a CUDA JAX runtime.
+`"chunked"`, or `"gridded"` routes. `cufinufft_availability()` requires a CUDA
+JAX runtime, a compatible cuFINUFFT library, and CuPy. For Type-1 and Type-2,
+`PreparedNonuniformFourier.provider_name` records the provider selected during
+preparation; subsequent applications cannot silently switch from GPU to CPU.
+Type-3 uses CPU FINUFFT. External plans are constructed inside a host callback
+per application; the cuFINUFFT route is not a zero-copy JAX FFI kernel.
 
 ::: phydrax.backends.FINUFFTBackend
 

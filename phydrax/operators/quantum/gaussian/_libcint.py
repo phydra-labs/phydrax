@@ -74,6 +74,7 @@ import importlib
 import importlib.metadata
 import importlib.util
 import math
+import os
 import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -468,20 +469,21 @@ def _discover_pyscf_libcint() -> Path | None:
     suffixes = _shared_lib_suffixes()
     for root in spec.submodule_search_locations:
         lib_dir = Path(root) / "lib"
-        if not lib_dir.is_dir():
-            continue
-        candidates = sorted(
-            path
-            for path in lib_dir.iterdir()
-            if path.is_file()
-            and path.name.startswith(("libcint", "cint"))
-            and any(
-                path.name.endswith(suffix) or f"{suffix}." in path.name
-                for suffix in suffixes
+        for directory in (lib_dir / "deps" / "lib", lib_dir / "deps" / "lib64", lib_dir):
+            if not directory.is_dir():
+                continue
+            candidates = sorted(
+                path
+                for path in directory.iterdir()
+                if path.is_file()
+                and path.name.startswith(("libcint", "cint"))
+                and any(
+                    path.name.endswith(suffix) or f"{suffix}." in path.name
+                    for suffix in suffixes
+                )
             )
-        )
-        if candidates:
-            return candidates[0]
+            if candidates:
+                return candidates[0]
     return None
 
 
@@ -495,6 +497,40 @@ def _discover_packaged_ffi() -> Path | None:
     return path if path.is_file() else None
 
 
+def _discover_system_libcint() -> Path | None:
+    found = ctypes.util.find_library("cint")
+    if found is None:
+        return None
+    path = Path(found)
+    if path.is_absolute() or sys.platform == "win32":
+        return path.absolute() if path.is_file() else None
+
+    # POSIX find_library may return only a soname. Let the loader resolve it,
+    # then ask for the actual image so hashing and adjacent-library lookup use
+    # the same file as the C ABI wrapper.
+    class _DlInfo(ctypes.Structure):
+        _fields_ = [
+            ("dli_fname", ctypes.c_char_p),
+            ("dli_fbase", _P),
+            ("dli_sname", ctypes.c_char_p),
+            ("dli_saddr", _P),
+        ]
+
+    try:
+        library = ctypes.CDLL(found)
+        address = ctypes.cast(library["int1e_ovlp_sph"], _P)
+        dladdr = ctypes.CDLL(ctypes.util.find_library("dl")).dladdr
+    except (AttributeError, OSError):
+        return None
+    dladdr.argtypes = (_P, ctypes.POINTER(_DlInfo))
+    dladdr.restype = ctypes.c_int
+    info = _DlInfo()
+    if dladdr(address, ctypes.byref(info)) == 0 or not info.dli_fname:
+        return None
+    resolved = Path(os.fsdecode(info.dli_fname)).absolute()
+    return resolved if resolved.is_file() else None
+
+
 def _discover_raw_libcint(sibling_dir: Path | None = None, /) -> Path | None:
     suffixes = _shared_lib_suffixes()
     if sibling_dir is not None and sibling_dir.is_dir():
@@ -503,38 +539,32 @@ def _discover_raw_libcint(sibling_dir: Path | None = None, /) -> Path | None:
                 candidate = sibling_dir / f"{name}{suffix}"
                 if candidate.is_file():
                     return candidate
-    pyscf_path = _discover_pyscf_libcint()
-    if pyscf_path is not None:
-        return pyscf_path
-    found = ctypes.util.find_library("cint")
-    if found:
-        candidate = Path(found)
-        if candidate.is_file():
-            return candidate
-    return None
+    return _discover_pyscf_libcint() or _discover_system_libcint()
 
 
 def _discover_sibling_libcgto(libcint_path: Path, /) -> Path | None:
-    """Locate a sibling PySCF ``libcgto`` shared library for ``ECPscalar_*`` symbols."""
+    """Locate PySCF's ``libcgto`` for separately distributed ECP kernels."""
     parent = libcint_path.parent
-    if not parent.is_dir():
-        return None
-    suffixes = _shared_lib_suffixes()
-    for name in ("libcgto", "cgto"):
-        for suffix in suffixes:
-            candidate = parent / f"{name}{suffix}"
-            if candidate.is_file():
-                return candidate
-    candidates = sorted(
-        path
-        for path in parent.iterdir()
-        if path.is_file()
-        and path.name.startswith(("libcgto", "cgto"))
-        and any(
-            path.name.endswith(suffix) or f"{suffix}." in path.name for suffix in suffixes
-        )
-    )
-    return candidates[0] if candidates else None
+    directories = (parent,)
+    if parent.name in ("lib", "lib64") and parent.parent.name == "deps":
+        directories += (parent.parent.parent,)
+    for directory in directories:
+        for name in ("libcgto", "cgto"):
+            for suffix in _shared_lib_suffixes():
+                candidate = directory / f"{name}{suffix}"
+                if candidate.is_file():
+                    return candidate
+        if directory.is_dir():
+            candidates = sorted(
+                path
+                for path in directory.iterdir()
+                if path.is_file()
+                and path.name.startswith(("libcgto", "cgto"))
+                and any(f"{suffix}." in path.name for suffix in _shared_lib_suffixes())
+            )
+            if candidates:
+                return candidates[0]
+    return None
 
 
 def _load_sibling_ecp_cdll(libcint_path: Path, /) -> ctypes.CDLL | None:
@@ -4109,6 +4139,12 @@ def _make_ecp_kernel(
     coeffs = layout.coefficients
 
     def _call_op(op: _Op1e, pos: Array) -> Array:
+        if not lib.has_1e(op, is_sph):
+            raise LibcintUnavailableError(
+                f"Scalar ECP evaluation requires {_INT1E_NAMES[op]} from PySCF's "
+                "libcgto shared library in addition to libcint. Install phydrax[chemistry] "
+                "or place a compatible libcgto library next to libcint."
+            )
         ncomp = _INT1E_COMPS[op]
         out_shape = (nao, nao) if ncomp == 1 else (ncomp, nao, nao)
 
@@ -4202,7 +4238,7 @@ def _make_ecp_kernel(
 
 
 class LibcintECPProvider(AbstractECPIntegralProvider):
-    """Scalar ECP integral provider backed by libcint ``ECPscalar*`` kernels."""
+    """Scalar ECP integrals from PySCF's ``libcgto`` with a compatible libcint."""
 
     num_threads: int = eqx.field(static=True)
     provider_id: str = eqx.field(static=True)

@@ -6,16 +6,22 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from collections.abc import Callable
 from importlib.machinery import ModuleSpec
 from types import ModuleType
 from typing import Any
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
 import phydrax as phx
 from phydrax._spectral._nonuniform_fourier import (
+    NonuniformFourierPlan,
+    NonuniformFourierType,
     NonuniformFourierType3Plan,
+    PreparedNonuniformFourier,
     PreparedNonuniformFourierType3,
 )
 from phydrax.backends import nufft as nufft_backend
@@ -513,3 +519,53 @@ def test_live_finufft_parity_when_installed() -> None:
     wavevectors = np.stack([g.reshape(-1) for g in grids], axis=-1)
     reference = (np.exp(1j * points @ wavevectors.T).T @ strengths).reshape((8, 6, 2))
     assert np.linalg.norm(result - reference) / np.linalg.norm(reference) <= 1e-10
+
+
+@pytest.mark.parametrize("shape", [(5,), (5, 4), (3, 4, 5)], ids=["1d", "2d", "3d"])
+@pytest.mark.parametrize("real_dtype", [np.float32, np.float64], ids=["single", "double"])
+@pytest.mark.parametrize(
+    "centered,sign", [(True, 1), (False, -1)], ids=["centered-positive", "fft-negative"]
+)
+@pytest.mark.parametrize("kind", [1, 2], ids=["type1", "type2"])
+def test_live_cufinufft_jit_against_fourier_matrix(
+    shape: tuple[int, ...],
+    real_dtype: type[np.float32] | type[np.float64],
+    centered: bool,
+    sign: int,
+    kind: NonuniformFourierType,
+    record_property: Callable[[str, float], None],
+) -> None:
+    availability = nufft_backend.cufinufft_availability()
+    if not availability.available:
+        pytest.skip(availability.reason)
+    complex_dtype = np.complex64 if real_dtype == np.float32 else np.complex128
+    rng = np.random.default_rng(31)
+    points = rng.uniform(-np.pi, np.pi, (7, len(shape))).astype(real_dtype)
+    axes = [
+        np.arange(n, dtype=np.float64) - n // 2
+        if centered
+        else np.rint(np.fft.fftfreq(n) * n)
+        for n in shape
+    ]
+    vectors = np.stack(
+        np.meshgrid(*axes, indexing="ij"), axis=-1, dtype=np.float64
+    ).reshape(-1, len(shape))
+    matrix = np.exp(1j * sign * (points.astype(np.float64) @ vectors.T))
+    data_shape = ((len(points),) if kind == 1 else shape) + (2,)
+    data = (rng.normal(size=data_shape) + 1j * rng.normal(size=data_shape)).astype(
+        complex_dtype
+    )
+    plan = PreparedNonuniformFourier(
+        NonuniformFourierPlan(shape, kind, sign=sign, centered=centered, route="finufft"),
+        dtype=real_dtype,
+    )
+    assert plan.provider_name == "cufinufft"
+    apply = plan.type1 if kind == 1 else plan.type2
+    observed = jax.jit(lambda p, v: apply(p, v))(jnp.asarray(points), jnp.asarray(data))
+    reference = (matrix.T if kind == 1 else matrix) @ data.reshape(-1, 2)
+    error = float(
+        np.linalg.norm(np.asarray(observed).reshape(-1, 2) - reference)
+        / np.linalg.norm(reference)
+    )
+    record_property("relative_l2", error)
+    assert error < (1.5e-5 if real_dtype == np.float32 else 1e-11)

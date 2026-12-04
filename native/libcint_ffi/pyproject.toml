@@ -12,7 +12,7 @@ build-backend = "scikit_build_core.build"
 name = "phydrax-libcint"
 # Released in lockstep with phydrax, which pins and verifies this exact version.
 version = "0.2.2"
-description = "CPU molecular Gaussian integrals, ECP, and 1st/2nd nuclear derivatives via libcint for Phydrax (plain C ABI + CPU XLA FFI)."
+description = "CPU molecular Gaussian integrals and nuclear derivatives via libcint, with scalar ECP via PySCF libcgto (plain C ABI + CPU XLA FFI)."
 requires-python = ">=3.11"
 authors = [{email = "leonard@phydra.ai", name = "Phydra Labs"}]
 license-files = ["LICENSE", "NOTICE"]

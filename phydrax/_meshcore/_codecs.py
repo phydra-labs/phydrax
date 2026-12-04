@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import ctypes
-import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import IntEnum
@@ -23,9 +22,10 @@ from ._runtime import (
     _P,
     _raise_for_call,
     _U64,
-    MeshcoreLibrary,
+    meshcore_available,
     MeshcoreStatus,
     MeshcoreUnavailableError,
+    register_signatures,
 )
 
 
@@ -487,11 +487,6 @@ class _UrbanLod2Summary(ctypes.Structure):
     ]
 
 
-# ---------------------------------------------------------------------------
-# Lazy symbol table (does NOT register into _runtime._SIGNATURES so older
-# wheels without Wave 2B symbols continue to load and fall back cleanly).
-# ---------------------------------------------------------------------------
-
 _CODEC_SIGNATURES: dict[str, tuple[Any, tuple[Any, ...]]] = {
     # Layer 1: BRep text
     "phx_mc_brep_text_parse": (_I32, (_P, _I64, _P, _P)),
@@ -605,49 +600,21 @@ _CODEC_SIGNATURES: dict[str, tuple[Any, tuple[Any, ...]]] = {
     "phx_mc_urban_lod2_free": (None, (_P,)),
 }
 
-_SYMBOL_CACHE_LOCK = threading.Lock()
-_SYMBOL_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
+register_signatures(_CODEC_SIGNATURES)
 
 
 def _resolve_symbols(*names: str) -> tuple[Any, ...] | None:
-    """Resolve optional Wave 2B C ABI symbols from the active meshcore library."""
+    """Return required entry points, or None when meshcore is unavailable."""
     try:
-        library: MeshcoreLibrary = _load_library()
+        library = _load_library()
     except MeshcoreUnavailableError:
         return None
-    cache_key = (str(library.path), library.build_hash)
-    with _SYMBOL_CACHE_LOCK:
-        table = _SYMBOL_CACHE.get(cache_key)
-        if table is None:
-            if len(_SYMBOL_CACHE) >= 8:
-                _SYMBOL_CACHE.clear()
-            table = {}
-            _SYMBOL_CACHE[cache_key] = table
-        resolved: list[Any] = []
-        cdll = library._library
-        for name in names:
-            if name in table:
-                fn = table[name]
-            else:
-                restype, argtypes = _CODEC_SIGNATURES[name]
-                # ctypes reports a missing symbol only as AttributeError.
-                try:
-                    fn = cdll[name]
-                except AttributeError:
-                    fn = None
-                if fn is not None:
-                    fn.restype = restype
-                    fn.argtypes = argtypes
-                table[name] = fn
-            if fn is None:
-                return None
-            resolved.append(fn)
-    return tuple(resolved)
+    return tuple(library[name] for name in names)
 
 
 def mesh_io_available(symbol: str = "phx_mc_orient_polyhedra_batch") -> bool:
-    """Return True if the active native meshcore library exports ``symbol``."""
-    return _resolve_symbols(symbol) is not None
+    """Return whether the matching native meshcore library can be loaded."""
+    return symbol in _CODEC_SIGNATURES and meshcore_available()
 
 
 def _ptr(array: np.ndarray | None) -> int:

@@ -16,15 +16,13 @@ from ._runtime import (
     _flag_array,
     _I32,
     _I64,
-    _load_library,
     _native_integer_array,
     _P,
     _raise_for_call,
     _real_array,
+    _resolve_symbol,
     _validate_csr_offsets,
-    meshcore_available,
     MeshcoreStatus,
-    MeshcoreUnavailableError,
     register_signatures,
 )
 
@@ -174,16 +172,6 @@ _SIGNATURES_MAP: dict[str, tuple[Any, tuple[Any, ...]]] = {
 }
 
 register_signatures(_SIGNATURES_MAP)
-
-
-def _resolve_symbol(name: str, /) -> Any:
-    if not meshcore_available():
-        return None
-    try:
-        library = _load_library()
-    except MeshcoreUnavailableError:
-        return None
-    return library[name]
 
 
 def _check_status(status: int, operation: str, /) -> bool:

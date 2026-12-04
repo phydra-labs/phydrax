@@ -1155,10 +1155,13 @@ def evaluate_counterfactual_stress(
     *,
     factual: FactualObservation | None = None,
 ) -> CounterfactualStressResult:
-    """Gate counterfactual stress testing on graphical identifiability before execution.
+    """Gate stress evaluation on graphical identifiability before execution.
 
-    Non-identifiable causal graphs fail closed with ``identifiable=False`` and the
-    exact ``HedgeWitness`` without emitting counterfactual PnL numbers.
+    Non-identifiable causal graphs fail closed without emitting PnL numbers.
+    Direct mechanism interventions and pathwise abduction require an SCM with
+    the same directed graph and no bidirected confounding in the gate graph.
+    A finite observational factorization with a different graph can instead
+    evaluate a supported atomic effect through the identification certificate.
     """
 
     graph.schema.index(plan.outcome_variable)
@@ -1186,6 +1189,26 @@ def evaluate_counterfactual_stress(
     is_finite_scm = all(
         isinstance(mechanism, FiniteConditionalMechanism) for mechanism in scm.mechanisms
     )
+    same_causal_graph = scm.graph.directed_edges == graph.directed_edges and not (
+        isinstance(graph, CausalADMG) and graph.bidirected_edges
+    )
+    if not same_causal_graph:
+        if is_finite_scm:
+            observed = compile_finite_scm(baseline_regime(scm))
+            return _evaluate_compiled_finite_scm_stress(graph, observed, plan, gate)
+        return _fail_closed_result(
+            graph=graph,
+            plan=plan,
+            identifiable=False,
+            identification_status=IdentificationStatus.UNSUPPORTED,
+            identification_basis=None,
+            hedge_witness=None,
+            counterfactual_status=None,
+            reason=(
+                "Pathwise stress requires an SCM matching the gate graph's directed "
+                "edges and cannot reuse abducted noise under bidirected confounding."
+            ),
+        )
     if is_finite_scm:
         return _evaluate_finite_scm_plan_stress(graph, scm, plan, gate)
     return _evaluate_continuous_scm_stress(graph, scm, plan, gate, factual)

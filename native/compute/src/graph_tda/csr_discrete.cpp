@@ -1264,11 +1264,11 @@ PHX_COMPUTE_API int32_t phx_compute_shortest_path_field(
                           edge_valid == nullptr)) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
-    if (!addressable(num_vertices + 1, 1, sizeof(int64_t)) ||
-        !addressable(num_edges + 1, 1, sizeof(int64_t)) ||
-        num_vertices > std::numeric_limits<int32_t>::max() ||
+    if (num_vertices > std::numeric_limits<int32_t>::max() ||
         num_edges > std::numeric_limits<int32_t>::max() ||
-        num_sources > std::numeric_limits<int32_t>::max()) {
+        num_sources > std::numeric_limits<int32_t>::max() ||
+        !addressable(num_vertices + 1, 1, sizeof(int64_t)) ||
+        !addressable(num_edges + 1, 1, sizeof(int64_t))) {
       return PHX_COMPUTE_INDEX_RANGE_ERROR;
     }
 

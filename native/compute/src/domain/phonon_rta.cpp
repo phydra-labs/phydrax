@@ -136,8 +136,19 @@ PHX_COMPUTE_API int32_t phx_compute_phonon_rta_scatter(
       }
       occ[i] = 1.0 / denom;
     }
-    const double gaussian_scale = 1.0 / (broadening * std::sqrt(2.0 * kPi));
+    const double inv_sqrt_two_pi = 1.0 / std::sqrt(2.0 * kPi);
+    const double gaussian_scale = inv_sqrt_two_pi / broadening;
     const double inv_width = 1.0 / broadening;
+    const bool finite_inv_width = std::isfinite(inv_width);
+    const auto gaussian = [&](double difference) {
+      if (finite_inv_width) {
+        const double z = difference * inv_width;
+        return gaussian_scale * std::exp(-0.5 * z * z);
+      }
+      // Divide directly when the reciprocal would overflow, including at resonance.
+      const double z = difference / broadening;
+      return (inv_sqrt_two_pi * std::exp(-0.5 * z * z)) / broadening;
+    };
 
     const std::size_t chunk_size = 1;
     const std::size_t n_chunks = qn;
@@ -183,16 +194,14 @@ PHX_COMPUTE_API int32_t phx_compute_phonon_rta_scatter(
                   for (std::size_t b3 = 0; b3 < bn; ++b3) {
                     const std::size_t idx2 = (base_b2 + b3) * 2;
                     const double omega_d = frequencies[q_dec * bn + b3];
-                    const double z_d = (omega1 - omega2 - omega_d) * inv_width;
-                    const double delta_d = gaussian_scale * std::exp(-0.5 * z_d * z_d);
+                    const double delta_d = gaussian(omega1 - omega2 - omega_d);
                     const double dr = decay_vertices_c128[idx2];
                     const double di = decay_vertices_c128[idx2 + 1];
                     const double amp_d = dr * dr + di * di;
                     acc_dec += 0.5 * wq2 * amp_d * (n2 + occ[q_dec * bn + b3] + 1.0) * delta_d;
 
                     const double omega_c = frequencies[q_coal * bn + b3];
-                    const double z_c = (omega1 + omega2 - omega_c) * inv_width;
-                    const double delta_c = gaussian_scale * std::exp(-0.5 * z_c * z_c);
+                    const double delta_c = gaussian(omega1 + omega2 - omega_c);
                     const double cr = coal_vertices_c128[idx2];
                     const double ci = coal_vertices_c128[idx2 + 1];
                     const double amp_c = cr * cr + ci * ci;

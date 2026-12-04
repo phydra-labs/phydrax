@@ -352,37 +352,87 @@ def _solve_single_convex_case(
 
     solution = solver.getSolution()
     col_value = np.asarray(solution.col_value, dtype=np.float64)
-    row_value = np.asarray(solution.row_value, dtype=np.float64)
     row_dual = np.asarray(solution.row_dual, dtype=np.float64)
     col_dual = np.asarray(solution.col_dual, dtype=np.float64)
+    shift = None
+    solver_rhs = rhs
+    if (
+        has_quadratic
+        and token == "koptimal"
+        and solution.value_valid
+        and solution.dual_valid
+        and iterations < max_iterations
+    ):
+        shifted_linear = linear + quadratic @ col_value
+        stationarity = shifted_linear - matrix.T @ row_dual
+        stationarity -= col_dual
+        if np.max(np.abs(stationarity)) > prepared.plan.dual_feasibility_tolerance:
+            # Keep HiGHS's diagonal stabilization, which is needed for singular
+            # QPs, but center it on the first solution rather than the origin.
+            time_limit = prepared.plan.time_limit
+            remaining_time = (
+                None if time_limit is None else time_limit - float(solver.getRunTime())
+            )
+            if remaining_time is None or remaining_time > 0.0:
+                shifted_solver = module.Highs()
+                _configure_convex_highs(shifted_solver, prepared.plan)
+                shifted_solver.setOptionValue(
+                    "qp_iteration_limit", max_iterations - iterations
+                )
+                if remaining_time is not None:
+                    shifted_solver.setOptionValue("time_limit", remaining_time)
+                shifted_rhs = rhs - matrix @ col_value
+                lp.col_cost_ = shifted_linear
+                lp.col_lower_ = lower_bounds - col_value
+                lp.col_upper_ = upper_bounds - col_value
+                lp.row_lower_ = np.where(is_equality, shifted_rhs, -infinity)
+                lp.row_upper_ = shifted_rhs
+                shifted_solver.passModel(model)
+                shifted_solver.run()
+                refinement_iterations = _convex_iteration_count(shifted_solver.getInfo())
+                iterations = min(
+                    iterations + max(refinement_iterations, 0), max_iterations
+                )
+                if _status_token(shifted_solver.getModelStatus()) == "koptimal":
+                    refined = shifted_solver.getSolution()
+                    if refined.value_valid and refined.dual_valid:
+                        solution = refined
+                        shift = col_value
+                        col_value = np.asarray(refined.col_value, dtype=np.float64)
+                        row_dual = np.asarray(refined.row_dual, dtype=np.float64)
+                        col_dual = np.asarray(refined.col_dual, dtype=np.float64)
+                        solver_rhs = shifted_rhs
+    row_value = np.asarray(solution.row_value, dtype=np.float64)
     primal = (
         col_value
-        if col_value.shape == (num_variables,)
-        else np.zeros(num_variables, dtype=np.float64)
+        if solution.value_valid and col_value.shape == (num_variables,)
+        else np.full(num_variables, np.nan, dtype=np.float64)
     )
+    if shift is not None:
+        primal = primal + shift
     slack = (
-        rhs - row_value
+        solver_rhs - row_value
         if row_value.shape == (num_constraints,)
         else rhs - np.asarray(matrix @ primal, dtype=np.float64)
     )
     dual = (
         -row_dual
-        if row_dual.shape == (num_constraints,)
-        else np.zeros(num_constraints, dtype=np.float64)
+        if solution.dual_valid and row_dual.shape == (num_constraints,)
+        else np.full(num_constraints, np.nan, dtype=np.float64)
     )
-    if col_dual.shape == (num_variables,):
+    if solution.dual_valid and col_dual.shape == (num_variables,):
         lower_dual = np.maximum(col_dual, 0.0)
         upper_dual = np.maximum(-col_dual, 0.0)
     else:
-        lower_dual = np.zeros(num_variables, dtype=np.float64)
-        upper_dual = np.zeros(num_variables, dtype=np.float64)
+        lower_dual = np.full(num_variables, np.nan, dtype=np.float64)
+        upper_dual = lower_dual
     return (
         primal,
         slack,
         dual,
         lower_dual,
         upper_dual,
-        token == "koptimal",
+        token == "koptimal" and bool(solution.value_valid and solution.dual_valid),
         iterations,
     )
 
@@ -758,16 +808,17 @@ def solve_highs_mixed_integer(
     status = _mip_provider_status(raw_status)
     solution = solver.getSolution()
     info = solver.getInfo()
+    provider_objective = float(info.objective_function_value)
     col_value = np.asarray(solution.col_value, dtype=np.float64)
     has_solution = bool(
         col_value.shape == (relaxation.num_variables,)
         and np.all(np.isfinite(col_value))
         and bool(solution.value_valid)
+        and abs(provider_objective) <= np.finfo(np.dtype(relaxation.linear.dtype)).max
     )
     audit = None
     if has_solution:
         primal = jnp.asarray(col_value, dtype=relaxation.linear.dtype)
-        provider_objective = float(info.objective_function_value)
         reported = MixedIntegerCandidate(
             primal,
             reported_objective=provider_objective,
@@ -783,10 +834,16 @@ def solve_highs_mixed_integer(
         accepted_count += int(bool(np.asarray(audit.valid)))
         if not bool(np.asarray(audit.valid)):
             audit = None
-            if status == MixedIntegerStatus.OPTIMAL:
-                status = MixedIntegerStatus.CERTIFICATION_FAILURE
 
     lower_bound = float(info.mip_dual_bound)
+    if status == MixedIntegerStatus.OPTIMAL:
+        if audit is None:
+            status = MixedIntegerStatus.CERTIFICATION_FAILURE
+        elif provider_objective > lower_bound and (
+            method.plan.mip_abs_gap > 0.0 or method.plan.mip_rel_gap > 0.0
+        ):
+            # HiGHS also uses kOptimal when its configured gap is met.
+            status = MixedIntegerStatus.GAP_REACHED
     explored_nodes = max(int(info.mip_node_count), 0)
     objective = float("inf") if audit is None else float(np.asarray(audit.objective))
     if np.isfinite(objective) and np.isfinite(lower_bound):
