@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from math import isfinite
+from typing import final
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -13,28 +13,35 @@ from jax import Array
 from jax.typing import ArrayLike
 
 from ..._strict import StrictModule
+from ..._validation import finite_real_scalar, positive_integer
+
+
+def _as_real_floating(value: ArrayLike, name: str, /) -> Array:
+    result = jnp.asarray(value)
+    if not (
+        jnp.issubdtype(result.dtype, jnp.floating)
+        or jnp.issubdtype(result.dtype, jnp.integer)
+    ):
+        raise TypeError(f"{name} must contain real numeric values.")
+    if not jnp.issubdtype(result.dtype, jnp.floating):
+        result = result.astype(jnp.result_type(result.dtype, jnp.float32))
+    return result
 
 
 def _finite_array(value: ArrayLike, name: str, /, *, ndim: int) -> Array:
-    result = jnp.asarray(value)
+    result = _as_real_floating(value, name)
     if result.ndim != ndim or 0 in result.shape:
         kind = "vector" if ndim == 1 else "matrix"
         raise ValueError(f"{name} must be a non-empty {kind}.")
-    if jnp.issubdtype(result.dtype, jnp.complexfloating):
-        raise TypeError(f"{name} must be real-valued.")
-    result = result.astype(jnp.result_type(result.dtype, jnp.float32))
     if not bool(np.all(np.isfinite(np.asarray(result)))):
         raise ValueError(f"{name} must be finite.")
     return result
 
 
-def _weight_bound(value: ArrayLike, name: str, /, *, lower: bool) -> Array:
-    result = jnp.asarray(value)
+def _bound_vector(value: ArrayLike, name: str, /, *, lower: bool) -> Array:
+    result = _as_real_floating(value, name)
     if result.ndim != 1 or result.shape[0] == 0:
         raise ValueError(f"{name} must be a non-empty vector.")
-    if jnp.issubdtype(result.dtype, jnp.complexfloating):
-        raise TypeError(f"{name} must be real-valued.")
-    result = result.astype(jnp.result_type(result.dtype, jnp.float32))
     host = np.asarray(result)
     invalid_infinity = np.isposinf(host) if lower else np.isneginf(host)
     if np.any(np.isnan(host)) or np.any(invalid_infinity):
@@ -43,6 +50,87 @@ def _weight_bound(value: ArrayLike, name: str, /, *, lower: bool) -> Array:
     return result
 
 
+def _validate_weight_bounds(
+    lower_weights: ArrayLike | None,
+    upper_weights: ArrayLike | None,
+    /,
+) -> tuple[Array | None, Array | None]:
+    lower = (
+        None
+        if lower_weights is None
+        else _bound_vector(lower_weights, "lower_weights", lower=True)
+    )
+    upper = (
+        None
+        if upper_weights is None
+        else _bound_vector(upper_weights, "upper_weights", lower=False)
+    )
+    if lower is not None and upper is not None:
+        if lower.shape != upper.shape:
+            raise ValueError("Weight bounds must have identical shapes.")
+        if bool(np.any(np.asarray(lower) > np.asarray(upper))):
+            raise ValueError("lower_weights must not exceed upper_weights.")
+    return lower, upper
+
+
+def _validate_linear_constraints(
+    linear_matrix: ArrayLike | None,
+    linear_lower: ArrayLike | None,
+    linear_upper: ArrayLike | None,
+    /,
+) -> tuple[Array | None, Array | None, Array | None]:
+    supplied = (linear_matrix, linear_lower, linear_upper)
+    if all(value is None for value in supplied):
+        return None, None, None
+    if any(value is None for value in supplied):
+        raise ValueError(
+            "linear_matrix, linear_lower, and linear_upper must be supplied together."
+        )
+    if linear_matrix is None or linear_lower is None or linear_upper is None:
+        raise RuntimeError("Linear constraint components unexpectedly missing.")
+    matrix = _finite_array(linear_matrix, "linear_matrix", ndim=2)
+    linear_lo = _bound_vector(linear_lower, "linear_lower", lower=True).astype(
+        matrix.dtype
+    )
+    linear_hi = _bound_vector(linear_upper, "linear_upper", lower=False).astype(
+        matrix.dtype
+    )
+    rows = matrix.shape[0]
+    if linear_lo.shape != (rows,) or linear_hi.shape != (rows,):
+        raise ValueError(f"Linear bounds must both have shape ({rows},).")
+    if bool(np.any(np.asarray(linear_lo) > np.asarray(linear_hi))):
+        raise ValueError("Linear bounds must be ordered.")
+    return matrix, linear_lo, linear_hi
+
+
+def _validate_optional_limit(
+    value: float | None, name: str, /, *, allow_zero: bool
+) -> float | None:
+    if value is None:
+        return None
+    scalar = finite_real_scalar(value, name)
+    valid = scalar >= 0.0 if allow_zero else scalar > 0.0
+    if not valid:
+        relation = "non-negative" if allow_zero else "positive"
+        raise ValueError(f"{name} must be finite and {relation}.")
+    return scalar
+
+
+def _validate_optional_vector(
+    value: ArrayLike | None, name: str, /, *, strictly_positive: bool
+) -> Array | None:
+    if value is None:
+        return None
+    array = _finite_array(value, name, ndim=1)
+    host = np.asarray(array)
+    invalid = np.any(host <= 0.0) if strictly_positive else np.any(host < 0.0)
+    if bool(invalid):
+        relation = "strictly positive" if strictly_positive else "non-negative"
+        raise ValueError(f"{name} must be {relation}.")
+    return array
+
+
+@final
 class RobustSOCConstraint(StrictModule):
     """Ellipsoidal robust bound ``nominal·w + radius ||Lᵀw||₂ <= bound``."""
 
@@ -70,13 +158,11 @@ class RobustSOCConstraint(StrictModule):
             raise ValueError(
                 "factor_loading must have one row per nominal exposure coordinate."
             )
-        radius_ = float(radius)
-        bound_ = float(bound)
+        radius_ = finite_real_scalar(radius, "radius")
+        bound_ = finite_real_scalar(bound, "bound")
         identifier = str(constraint_id)
-        if not isfinite(radius_) or radius_ < 0.0:
+        if radius_ < 0.0:
             raise ValueError("radius must be finite and non-negative.")
-        if not isfinite(bound_):
-            raise ValueError("bound must be finite.")
         if not identifier:
             raise ValueError("constraint_id must be non-empty.")
         self.nominal = nominal_
@@ -86,6 +172,7 @@ class RobustSOCConstraint(StrictModule):
         self.constraint_id = identifier
 
 
+@final
 class ScenarioTree(StrictModule):
     """Finite scenario histories used to compile deterministic nonanticipativity."""
 
@@ -126,33 +213,53 @@ class ScenarioTree(StrictModule):
         self.stage_count = stages
         self.tree_id = identifier
 
-    def nonanticipativity_matrix(self, asset_count: int, /) -> Array:
-        """Return deterministic equality rows for equal observed histories."""
+    def _nonanticipativity_pairs(
+        self, asset_count: int, /
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return deterministic ``(left_col, right_col, asset)`` index triplets."""
 
-        if isinstance(asset_count, bool) or int(asset_count) <= 0:
-            raise ValueError("asset_count must be a positive integer.")
-        assets = int(asset_count)
+        assets = positive_integer(asset_count, "asset_count")
         labels = np.asarray(self.history_labels)
-        variables = self.scenario_count * self.stage_count * assets
-        rows: list[np.ndarray] = []
+        asset_range = np.arange(assets, dtype=np.int32)
+        left_chunks: list[np.ndarray] = []
+        right_chunks: list[np.ndarray] = []
+        asset_chunks: list[np.ndarray] = []
         for stage in range(self.stage_count):
             for history in np.unique(labels[:, stage]):
                 members = np.flatnonzero(labels[:, stage] == history)
                 representative = int(members[0])
+                right_base = (representative * self.stage_count + stage) * assets
                 for scenario in members[1:]:
-                    for asset in range(assets):
-                        row = np.zeros((variables,), dtype=np.float64)
-                        left = (int(scenario) * self.stage_count + stage) * assets + asset
-                        right = (
-                            representative * self.stage_count + stage
-                        ) * assets + asset
-                        row[left], row[right] = 1.0, -1.0
-                        rows.append(row)
-        return jnp.asarray(
-            np.stack(rows) if rows else np.empty((0, variables), dtype=np.float64)
+                    left_base = (int(scenario) * self.stage_count + stage) * assets
+                    left_chunks.append(left_base + asset_range)
+                    right_chunks.append(right_base + asset_range)
+                    asset_chunks.append(asset_range)
+        if not left_chunks:
+            empty = np.empty((0,), dtype=np.int32)
+            return empty, empty, empty
+        return (
+            np.concatenate(left_chunks),
+            np.concatenate(right_chunks),
+            np.concatenate(asset_chunks),
         )
 
+    def nonanticipativity_matrix(self, asset_count: int, /) -> Array:
+        """Return deterministic equality rows for equal observed histories."""
 
+        left, right, _ = self._nonanticipativity_pairs(asset_count)
+        assets = positive_integer(asset_count, "asset_count")
+        variables = self.scenario_count * self.stage_count * assets
+        count = left.size
+        if count == 0:
+            return jnp.asarray(np.empty((0, variables), dtype=np.float64))
+        matrix = np.zeros((count, variables), dtype=np.float64)
+        row_ids = np.arange(count, dtype=np.int32)
+        matrix[row_ids, left] = 1.0
+        matrix[row_ids, right] = -1.0
+        return jnp.asarray(matrix)
+
+
+@final
 class PortfolioConstraints(StrictModule):
     """Validated portfolio feasibility contract, independent of an objective law."""
 
@@ -187,72 +294,24 @@ class PortfolioConstraints(StrictModule):
         robust: tuple[RobustSOCConstraint, ...] = (),
         scenario_tree: ScenarioTree | None = None,
     ) -> None:
-        lower = (
+        lower, upper = _validate_weight_bounds(lower_weights, upper_weights)
+        budget_ = finite_real_scalar(budget, "budget")
+        matrix, linear_lo, linear_hi = _validate_linear_constraints(
+            linear_matrix, linear_lower, linear_upper
+        )
+        turnover = _validate_optional_limit(
+            turnover_limit, "turnover_limit", allow_zero=True
+        )
+        gross = _validate_optional_limit(gross_limit, "gross_limit", allow_zero=False)
+        lots = _validate_optional_vector(lot_sizes, "lot_sizes", strictly_positive=True)
+        cardinality = (
             None
-            if lower_weights is None
-            else _weight_bound(lower_weights, "lower_weights", lower=True)
+            if maximum_cardinality is None
+            else positive_integer(maximum_cardinality, "maximum_cardinality")
         )
-        upper = (
-            None
-            if upper_weights is None
-            else _weight_bound(upper_weights, "upper_weights", lower=False)
+        fees = _validate_optional_vector(
+            fixed_fees, "fixed_fees", strictly_positive=False
         )
-        if lower is not None and upper is not None:
-            if lower.shape != upper.shape:
-                raise ValueError("Weight bounds must have identical shapes.")
-            if bool(np.any(np.asarray(lower) > np.asarray(upper))):
-                raise ValueError("lower_weights must not exceed upper_weights.")
-        budget_ = float(budget)
-        if not isfinite(budget_):
-            raise ValueError("budget must be finite.")
-        supplied_linear = (linear_matrix, linear_lower, linear_upper)
-        if any(value is not None for value in supplied_linear) and not all(
-            value is not None for value in supplied_linear
-        ):
-            raise ValueError(
-                "linear_matrix, linear_lower, and linear_upper must be supplied together."
-            )
-        matrix: Array | None = None
-        linear_lo: Array | None = None
-        linear_hi: Array | None = None
-        if (
-            linear_matrix is not None
-            and linear_lower is not None
-            and linear_upper is not None
-        ):
-            matrix = _finite_array(linear_matrix, "linear_matrix", ndim=2)
-            linear_lo = jnp.asarray(linear_lower, dtype=matrix.dtype)
-            linear_hi = jnp.asarray(linear_upper, dtype=matrix.dtype)
-            rows = matrix.shape[0]
-            if linear_lo.shape != (rows,) or linear_hi.shape != (rows,):
-                raise ValueError(f"Linear bounds must both have shape ({rows},).")
-            lo = np.asarray(linear_lo)
-            hi = np.asarray(linear_hi)
-            if np.any(np.isnan(lo)) or np.any(np.isnan(hi)) or np.any(lo > hi):
-                raise ValueError("Linear bounds must be ordered and cannot contain NaN.")
-        turnover = None if turnover_limit is None else float(turnover_limit)
-        gross = None if gross_limit is None else float(gross_limit)
-        if turnover is not None and (not isfinite(turnover) or turnover < 0.0):
-            raise ValueError("turnover_limit must be finite and non-negative.")
-        if gross is not None and (not isfinite(gross) or gross <= 0.0):
-            raise ValueError("gross_limit must be finite and positive.")
-        lots = (
-            None if lot_sizes is None else _finite_array(lot_sizes, "lot_sizes", ndim=1)
-        )
-        if lots is not None and bool(np.any(np.asarray(lots) <= 0.0)):
-            raise ValueError("lot_sizes must be strictly positive.")
-        cardinality = None if maximum_cardinality is None else int(maximum_cardinality)
-        if isinstance(maximum_cardinality, bool) or (
-            cardinality is not None and cardinality <= 0
-        ):
-            raise ValueError("maximum_cardinality must be a positive integer or None.")
-        fees = (
-            None
-            if fixed_fees is None
-            else _finite_array(fixed_fees, "fixed_fees", ndim=1)
-        )
-        if fees is not None and bool(np.any(np.asarray(fees) < 0.0)):
-            raise ValueError("fixed_fees must be non-negative.")
         robust_ = tuple(robust)
         if any(not isinstance(item, RobustSOCConstraint) for item in robust_):
             raise TypeError("robust entries must be RobustSOCConstraint values.")

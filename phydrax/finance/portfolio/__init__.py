@@ -2,8 +2,22 @@
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
 
-"""Portfolio specifications, native optimization lowering, and ledger replay."""
+"""Portfolio specifications, sparse conic lowering, implicit differentiation, combinatorial layers, and ledger replay."""
 
+from ._combinatorial import (
+    CapacitatedAllocationSpec,
+    CardinalitySelectionSpec,
+    CombinatorialAllocationResult,
+    CombinatorialDiffMode,
+    differentiable_capacitated_allocation,
+    differentiable_cardinality_selection,
+    differentiable_rebalance_flow,
+    PerturbedOnlyDiffMode,
+    RebalanceFlowSpec,
+    solve_capacitated_allocation,
+    solve_cardinality_selection,
+    solve_rebalance_flow,
+)
 from ._compile import (
     CanonicalPortfolioProgram,
     compile_portfolio_problem,
@@ -11,12 +25,23 @@ from ._compile import (
     portfolio_result_from_native,
     PortfolioCompiled,
     PortfolioDecision,
+    PortfolioLowering,
     PortfolioOptimizerCertificate,
     PortfolioPlan,
+    PortfolioProgramKind,
     PortfolioResult,
+    PortfolioSolvePolicy,
     refresh_portfolio_compilation,
+    solve_portfolio_problem,
 )
 from ._constraints import PortfolioConstraints, RobustSOCConstraint, ScenarioTree
+from ._differentiable import (
+    differentiable_portfolio_weights,
+    DifferentiablePortfolioLayer,
+    DifferentiablePortfolioResult,
+    PortfolioDifferentiationMode,
+    prepare_differentiable_portfolio,
+)
 from ._ledger import (
     CashBalance,
     Holding,
@@ -36,8 +61,12 @@ from ._objectives import (
     KLDivergenceRobustObjective,
     MeanVarianceObjective,
     PortfolioObjective,
+    PowerImpactTerm,
     SpectralRiskObjective,
     TrackingErrorObjective,
+    WassersteinDROObjective,
+    WassersteinMetric,
+    WassersteinOrder,
 )
 from ._problem import ForecastLaw, PortfolioProblem, PortfolioScaling
 from ._replay import (
@@ -50,9 +79,15 @@ from ._replay import (
 
 __all__ = [
     "BlackLittermanObjective",
-    "CanonicalPortfolioProgram",
-    "CashBalance",
     "CVaRObjective",
+    "CanonicalPortfolioProgram",
+    "CapacitatedAllocationSpec",
+    "CardinalitySelectionSpec",
+    "CashBalance",
+    "CombinatorialAllocationResult",
+    "CombinatorialDiffMode",
+    "DifferentiablePortfolioLayer",
+    "DifferentiablePortfolioResult",
     "DrawdownRiskObjective",
     "EVaRObjective",
     "FiniteScenarioKellyObjective",
@@ -62,29 +97,48 @@ __all__ = [
     "LedgerTrade",
     "LotLedgerEntry",
     "MeanVarianceObjective",
+    "PerturbedOnlyDiffMode",
     "PortfolioCompiled",
     "PortfolioConstraints",
     "PortfolioDecision",
+    "PortfolioDifferentiationMode",
     "PortfolioLedger",
     "PortfolioLedgerSnapshot",
+    "PortfolioLowering",
     "PortfolioObjective",
     "PortfolioOptimizerCertificate",
     "PortfolioPlan",
     "PortfolioProblem",
+    "PortfolioProgramKind",
     "PortfolioReplayMarket",
     "PortfolioResult",
     "PortfolioScaling",
+    "PortfolioSolvePolicy",
+    "PowerImpactTerm",
     "RealizedPortfolioResult",
+    "RebalanceFlowSpec",
     "ReplayCostInputs",
     "RobustSOCConstraint",
     "ScenarioTree",
     "SpectralRiskObjective",
     "TaxLot",
     "TrackingErrorObjective",
+    "WassersteinDROObjective",
+    "WassersteinMetric",
+    "WassersteinOrder",
     "compile_portfolio_problem",
     "decode_portfolio_decision",
+    "differentiable_capacitated_allocation",
+    "differentiable_cardinality_selection",
+    "differentiable_portfolio_weights",
+    "differentiable_rebalance_flow",
     "portfolio_ledger_snapshot",
     "portfolio_result_from_native",
+    "prepare_differentiable_portfolio",
     "refresh_portfolio_compilation",
     "replay_self_financing",
+    "solve_capacitated_allocation",
+    "solve_cardinality_selection",
+    "solve_portfolio_problem",
+    "solve_rebalance_flow",
 ]

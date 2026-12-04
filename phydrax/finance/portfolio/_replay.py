@@ -4,9 +4,11 @@
 
 from __future__ import annotations
 
-from math import isfinite
+from typing import assert_never, final
 
 import equinox as eqx
+import jax
+import jax.core as jax_core
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -14,7 +16,14 @@ from jax.typing import ArrayLike
 
 from ..._strict import StrictModule
 from ..core import AssetReference, Currency
-from ._ledger import PortfolioLedger
+from ..risk._measures import (
+    _entropic_risk_from_radius,
+    _validate_confidence,
+    cvar_atoms,
+    expected_shortfall,
+    spectral_risk,
+)
+from ._ledger import LedgerTrade, PortfolioLedger
 from ._objectives import (
     BlackLittermanObjective,
     CVaRObjective,
@@ -25,22 +34,46 @@ from ._objectives import (
     MeanVarianceObjective,
     SpectralRiskObjective,
     TrackingErrorObjective,
+    WassersteinDROObjective,
 )
 from ._problem import PortfolioProblem
 
 
-def _array(value: ArrayLike, name: str, /, *, ndim: int) -> Array:
+def _validate_host_or_traced(array: Array, invalid: Array, message: str, /) -> Array:
+    if isinstance(invalid, jax_core.Tracer):
+        return eqx.error_if(array, invalid, message)
+    if bool(np.asarray(invalid)):
+        raise ValueError(message)
+    return array
+
+
+def _validate_array(
+    value: ArrayLike,
+    name: str,
+    /,
+    *,
+    ndim: int,
+    allow_empty: bool = False,
+) -> Array:
     result = jnp.asarray(value)
-    if result.ndim != ndim or 0 in result.shape:
-        raise ValueError(f"{name} must be a non-empty rank-{ndim} array.")
-    if jnp.issubdtype(result.dtype, jnp.complexfloating):
+    if result.ndim != ndim or (not allow_empty and 0 in result.shape):
+        qualifier = "" if allow_empty else "non-empty "
+        raise ValueError(f"{name} must be a {qualifier}rank-{ndim} array.")
+    if not (
+        jnp.issubdtype(result.dtype, jnp.floating)
+        or jnp.issubdtype(result.dtype, jnp.integer)
+    ):
         raise TypeError(f"{name} must be real-valued.")
-    result = result.astype(jnp.result_type(result.dtype, jnp.float32))
-    if not np.all(np.isfinite(np.asarray(result))):
-        raise ValueError(f"{name} must be finite.")
-    return result
+    if not jnp.issubdtype(result.dtype, jnp.floating):
+        result = result.astype(jnp.result_type(result.dtype, jnp.float32))
+    return _validate_host_or_traced(
+        result,
+        ~jnp.all(jnp.isfinite(result)),
+        f"{name} must be finite.",
+    )
 
 
+@final
 class PortfolioReplayMarket(StrictModule):
     """Fixed-shape realized market and financing inputs for independent replay."""
 
@@ -88,37 +121,66 @@ class PortfolioReplayMarket(StrictModule):
             or base_currency.currency_id not in currency_ids
         ):
             raise ValueError("base_currency must be present in currencies.")
-        prices_ = _array(prices, "prices", ndim=2)
-        fx = _array(fx_to_base, "fx_to_base", ndim=2).astype(prices_.dtype)
+        prices_ = _validate_array(prices, "prices", ndim=2)
+        dtype = prices_.dtype
+        zero = jnp.asarray(0.0, dtype=dtype)
+        one = jnp.asarray(1.0, dtype=dtype)
+        fx = _validate_array(fx_to_base, "fx_to_base", ndim=2).astype(dtype)
         times, asset_count = prices_.shape
         currency_count = len(currencies_)
         if asset_count != len(assets_) or fx.shape != (times, currency_count):
             raise ValueError("Price and FX axes must match assets, currencies, and time.")
-        if np.any(np.asarray(prices_) <= 0.0) or np.any(np.asarray(fx) <= 0.0):
-            raise ValueError("Prices and FX rates must be strictly positive.")
+        prices_ = _validate_host_or_traced(
+            prices_,
+            jnp.any(prices_ <= zero),
+            "Prices and FX rates must be strictly positive.",
+        )
+        fx = _validate_host_or_traced(
+            fx,
+            jnp.any(fx <= zero),
+            "Prices and FX rates must be strictly positive.",
+        )
         rate_shape_cash = (max(times - 1, 0), currency_count)
         rate_shape_asset = (max(times - 1, 0), asset_count)
-        funding = jnp.asarray(funding_rates, dtype=prices_.dtype)
-        cash_borrow = jnp.asarray(cash_borrow_rates, dtype=prices_.dtype)
-        asset_borrow = jnp.asarray(asset_borrow_rates, dtype=prices_.dtype)
-        costs = _array(transaction_cost_rates, "transaction_cost_rates", ndim=2).astype(
-            prices_.dtype
-        )
+        funding = _validate_array(
+            funding_rates, "funding_rates", ndim=2, allow_empty=True
+        ).astype(dtype)
+        cash_borrow = _validate_array(
+            cash_borrow_rates, "cash_borrow_rates", ndim=2, allow_empty=True
+        ).astype(dtype)
+        asset_borrow = _validate_array(
+            asset_borrow_rates, "asset_borrow_rates", ndim=2, allow_empty=True
+        ).astype(dtype)
+        costs = _validate_array(
+            transaction_cost_rates, "transaction_cost_rates", ndim=2
+        ).astype(dtype)
         if funding.shape != rate_shape_cash or cash_borrow.shape != rate_shape_cash:
             raise ValueError(f"Cash-rate inputs must both have shape {rate_shape_cash}.")
         if asset_borrow.shape != rate_shape_asset:
             raise ValueError(f"asset_borrow_rates must have shape {rate_shape_asset}.")
         if costs.shape != prices_.shape:
             raise ValueError("transaction_cost_rates must match prices.")
-        rate_arrays = (funding, cash_borrow, asset_borrow, costs)
-        if any(not np.all(np.isfinite(np.asarray(value))) for value in rate_arrays):
-            raise ValueError("Replay rates must be finite.")
-        if any(np.any(np.asarray(value) < 0.0) for value in rate_arrays):
-            raise ValueError("Replay rates must be non-negative.")
+        funding = _validate_host_or_traced(
+            funding, jnp.any(funding < zero), "Replay rates must be non-negative."
+        )
+        cash_borrow = _validate_host_or_traced(
+            cash_borrow, jnp.any(cash_borrow < zero), "Replay rates must be non-negative."
+        )
+        asset_borrow = _validate_host_or_traced(
+            asset_borrow,
+            jnp.any(asset_borrow < zero),
+            "Replay rates must be non-negative.",
+        )
+        costs = _validate_host_or_traced(
+            costs, jnp.any(costs < zero), "Replay rates must be non-negative."
+        )
         base_index = currency_ids.index(base_currency.currency_id)
-        tolerance = 64.0 * np.finfo(np.asarray(fx).dtype).eps
-        if np.max(np.abs(np.asarray(fx[:, base_index]) - 1.0)) > tolerance:
-            raise ValueError("The base-currency FX series must equal one.")
+        tolerance = jnp.asarray(64.0 * jnp.finfo(dtype).eps, dtype=dtype)
+        fx = _validate_host_or_traced(
+            fx,
+            jnp.max(jnp.abs(fx[:, base_index] - one)) > tolerance,
+            "The base-currency FX series must equal one.",
+        )
         asset_currency = tuple(
             currency_ids.index(asset.currency.currency_id)
             if asset.currency.currency_id in currency_ids
@@ -130,9 +192,9 @@ class PortfolioReplayMarket(StrictModule):
         benchmark = (
             None
             if benchmark_returns is None
-            else _array(benchmark_returns, "benchmark_returns", ndim=1).astype(
-                prices_.dtype
-            )
+            else _validate_array(
+                benchmark_returns, "benchmark_returns", ndim=1, allow_empty=True
+            ).astype(dtype)
         )
         if benchmark is not None and benchmark.shape != (max(times - 1, 0),):
             raise ValueError("benchmark_returns must have one entry per realized period.")
@@ -145,6 +207,7 @@ class PortfolioReplayMarket(StrictModule):
         self.base_currency_index = base_index
 
 
+@final
 class ReplayCostInputs(StrictModule):
     """Caller-supplied realized commissions and tax costs, in trade currencies."""
 
@@ -152,15 +215,24 @@ class ReplayCostInputs(StrictModule):
     tax_costs: Array
 
     def __init__(self, commissions: ArrayLike, tax_costs: ArrayLike, /) -> None:
-        commission = _array(commissions, "commissions", ndim=1)
-        taxes = _array(tax_costs, "tax_costs", ndim=1).astype(commission.dtype)
+        commission = _validate_array(commissions, "commissions", ndim=1, allow_empty=True)
+        dtype = commission.dtype
+        zero = jnp.asarray(0.0, dtype=dtype)
+        taxes = _validate_array(tax_costs, "tax_costs", ndim=1, allow_empty=True).astype(
+            dtype
+        )
         if taxes.shape != commission.shape:
             raise ValueError("commissions and tax_costs must have identical shapes.")
-        if np.any(np.asarray(commission) < 0.0) or np.any(np.asarray(taxes) < 0.0):
-            raise ValueError("Realized costs must be non-negative.")
+        commission = _validate_host_or_traced(
+            commission, jnp.any(commission < zero), "Realized costs must be non-negative."
+        )
+        taxes = _validate_host_or_traced(
+            taxes, jnp.any(taxes < zero), "Realized costs must be non-negative."
+        )
         self.commissions, self.tax_costs = commission, taxes
 
 
+@final
 class RealizedPortfolioResult(StrictModule):
     """Independent accounting replay; contains no forecast or optimizer certificate."""
 
@@ -185,174 +257,443 @@ class RealizedPortfolioResult(StrictModule):
     problem_id: str = eqx.field(static=True)
 
 
-def _weighted_tail(
-    losses: np.ndarray, probabilities: np.ndarray, confidence: float, /
-) -> tuple[float, float]:
-    order = np.argsort(losses, kind="stable")
-    sorted_losses, sorted_probabilities = losses[order], probabilities[order]
-    cumulative = np.cumsum(sorted_probabilities)
-    index = min(
-        int(np.searchsorted(cumulative, confidence, side="left")), losses.size - 1
-    )
-    value_at_risk = float(sorted_losses[index])
-    previous = np.concatenate((np.asarray((0.0,)), cumulative[:-1]))
-    mass = np.maximum(np.minimum(cumulative, 1.0) - np.maximum(previous, confidence), 0.0)
-    expected_shortfall = float(np.sum(mass * sorted_losses) / (1.0 - confidence))
-    return value_at_risk, expected_shortfall
-
-
-def _entropic_risk(losses: np.ndarray, radius: float, /) -> float:
-    spread = float(np.max(losses) - np.min(losses))
-    if spread == 0.0:
-        return float(losses[0])
-    probabilities = np.full(losses.shape, 1.0 / losses.size)
-    logarithms = np.log(probabilities)
-    lower = max(np.finfo(losses.dtype).eps * spread, np.finfo(losses.dtype).tiny)
-    upper = spread * 1e6
-    for _ in range(80):
-        tau = np.sqrt(lower * upper)
-        shifted = losses / tau + logarithms
-        maximum = float(np.max(shifted))
-        maximum + float(np.log(np.sum(np.exp(shifted - maximum))))
-        tilted = np.exp(shifted - maximum)
-        tilted /= np.sum(tilted)
-        divergence = float(np.sum(tilted * (np.log(tilted) - logarithms)))
-        if divergence > radius:
-            lower = tau
-        else:
-            upper = tau
-    tau = upper
-    shifted = losses / tau + logarithms
-    maximum = float(np.max(shifted))
-    return tau * (radius + maximum + float(np.log(np.sum(np.exp(shifted - maximum)))))
-
-
-def _constraint_violation(
-    problem: PortfolioProblem, weights: np.ndarray, /
-) -> np.ndarray:
+def _constraint_violation(problem: PortfolioProblem, weights: Array, /) -> Array:
     constraints = problem.constraints
+    dtype = weights.dtype
+    zero = jnp.asarray(0.0, dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
     times = weights.shape[0]
-    result = np.zeros((times,), dtype=weights.dtype)
-    result = np.maximum(result, np.abs(np.sum(weights, axis=1) - constraints.budget))
+    result = jnp.zeros((times,), dtype=dtype)
+    result = jnp.maximum(
+        result,
+        jnp.abs(jnp.sum(weights, axis=1) - jnp.asarray(constraints.budget, dtype=dtype)),
+    )
     if constraints.lower_weights is not None:
-        result = np.maximum(
+        lower = constraints.lower_weights.astype(dtype)
+        result = jnp.maximum(
             result,
-            np.max(
-                np.maximum(np.asarray(constraints.lower_weights)[None, :] - weights, 0.0),
-                axis=1,
-            ),
+            jnp.max(jnp.maximum(lower[None, :] - weights, zero), axis=1),
         )
     if constraints.upper_weights is not None:
-        result = np.maximum(
+        upper = constraints.upper_weights.astype(dtype)
+        result = jnp.maximum(
             result,
-            np.max(
-                np.maximum(weights - np.asarray(constraints.upper_weights)[None, :], 0.0),
+            jnp.max(jnp.maximum(weights - upper[None, :], zero), axis=1),
+        )
+    if (
+        constraints.linear_matrix is not None
+        and constraints.linear_lower is not None
+        and constraints.linear_upper is not None
+    ):
+        exposure = weights @ constraints.linear_matrix.astype(dtype).T
+        result = jnp.maximum(
+            result,
+            jnp.max(
+                jnp.maximum(
+                    constraints.linear_lower.astype(dtype)[None, :] - exposure, zero
+                ),
                 axis=1,
             ),
         )
-    if constraints.linear_matrix is not None:
-        exposure = weights @ np.asarray(constraints.linear_matrix).T
-        result = np.maximum(
+        result = jnp.maximum(
             result,
-            np.max(
-                np.maximum(np.asarray(constraints.linear_lower)[None, :] - exposure, 0.0),
-                axis=1,
-            ),
-        )
-        result = np.maximum(
-            result,
-            np.max(
-                np.maximum(exposure - np.asarray(constraints.linear_upper)[None, :], 0.0),
+            jnp.max(
+                jnp.maximum(
+                    exposure - constraints.linear_upper.astype(dtype)[None, :], zero
+                ),
                 axis=1,
             ),
         )
     if constraints.gross_limit is not None:
-        result = np.maximum(
+        gross_limit = jnp.asarray(constraints.gross_limit, dtype=dtype)
+        result = jnp.maximum(
             result,
-            np.maximum(np.sum(np.abs(weights), axis=1) - constraints.gross_limit, 0.0),
+            jnp.maximum(jnp.sum(jnp.abs(weights), axis=1) - gross_limit, zero),
         )
-    if constraints.turnover_limit is not None:
-        initial = np.asarray(problem.current_weights)
-        previous = np.concatenate((initial[None, :], weights[:-1]), axis=0)
-        result = np.maximum(
+    if constraints.turnover_limit is not None and problem.current_weights is not None:
+        initial = problem.current_weights.astype(dtype)
+        previous = jnp.concatenate((initial[None, :], weights[:-1]), axis=0)
+        turnover_limit = jnp.asarray(constraints.turnover_limit, dtype=dtype)
+        result = jnp.maximum(
             result,
-            np.maximum(
-                np.sum(np.abs(weights - previous), axis=1) - constraints.turnover_limit,
-                0.0,
+            jnp.maximum(
+                jnp.sum(jnp.abs(weights - previous), axis=1) - turnover_limit, zero
             ),
         )
     if constraints.lot_sizes is not None:
-        ratios = weights / np.asarray(constraints.lot_sizes)[None, :]
-        result = np.maximum(result, np.max(np.abs(ratios - np.rint(ratios)), axis=1))
+        ratios = weights / constraints.lot_sizes.astype(dtype)[None, :]
+        result = jnp.maximum(result, jnp.max(jnp.abs(ratios - jnp.rint(ratios)), axis=1))
     if constraints.maximum_cardinality is not None:
-        count = np.sum(np.abs(weights) > 1e-10, axis=1)
-        result = np.maximum(
-            result, np.maximum(count - constraints.maximum_cardinality, 0.0)
-        )
+        count = jnp.sum(
+            jnp.abs(weights) > jnp.asarray(1.0e-10, dtype=dtype), axis=1
+        ).astype(dtype)
+        max_card = jnp.asarray(constraints.maximum_cardinality, dtype=dtype)
+        result = jnp.maximum(result, jnp.maximum(count - max_card, zero))
     for robust in constraints.robust:
-        uncertain = np.sqrt(
-            np.sum((weights @ np.asarray(robust.factor_loading)) ** 2, axis=1)
+        sq = jnp.sum((weights @ robust.factor_loading.astype(dtype)) ** 2, axis=1)
+        uncertain = jnp.where(sq > zero, jnp.sqrt(jnp.where(sq > zero, sq, one)), zero)
+        value = (
+            weights @ robust.nominal.astype(dtype)
+            + jnp.asarray(robust.radius, dtype=dtype) * uncertain
         )
-        value = weights @ np.asarray(robust.nominal) + robust.radius * uncertain
-        result = np.maximum(result, np.maximum(value - robust.bound, 0.0))
+        result = jnp.maximum(
+            result,
+            jnp.maximum(value - jnp.asarray(robust.bound, dtype=dtype), zero),
+        )
     return result
+
+
+def _realized_wasserstein_objective(
+    objective: WassersteinDROObjective,
+    losses: Array,
+    mean: Array,
+    weights: Array,
+    /,
+) -> Array:
+    dtype = weights.dtype
+    zero = jnp.asarray(0.0, dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+    if losses.shape[0] == 0:
+        return zero
+    period_weights = weights[:-1]
+    if objective.cvar_confidence is None:
+        nominal_risk = -mean
+    else:
+        probabilities = jnp.full(losses.shape, 1.0 / losses.shape[0], dtype=dtype)
+        nominal_risk = expected_shortfall(
+            losses, probabilities, objective.cvar_confidence
+        )
+    match objective.metric:
+        case "l1":
+            per_period_norm = jnp.max(jnp.abs(period_weights), axis=1)
+        case "l2":
+            sq = jnp.sum(period_weights * period_weights, axis=1)
+            nz = sq > zero
+            per_period_norm = jnp.where(nz, jnp.sqrt(jnp.where(nz, sq, one)), zero)
+        case unreachable:
+            assert_never(unreachable)
+    match objective.order:
+        case 1:
+            dual_penalty = jnp.mean(per_period_norm)
+        case 2:
+            mean_sq = jnp.mean(per_period_norm * per_period_norm)
+            nz_sq = mean_sq > zero
+            dual_penalty = jnp.where(
+                nz_sq, jnp.sqrt(jnp.where(nz_sq, mean_sq, one)), zero
+            )
+        case unreachable:
+            assert_never(unreachable)
+    worst_case_risk = (
+        nominal_risk + jnp.asarray(objective.effective_radius, dtype=dtype) * dual_penalty
+    )
+    return (
+        jnp.asarray(objective.risk_weight, dtype=dtype) * worst_case_risk
+        - jnp.asarray(objective.return_weight, dtype=dtype) * mean
+    )
 
 
 def _realized_objective(
     problem: PortfolioProblem,
-    returns: np.ndarray,
-    nav: np.ndarray,
+    returns: Array,
+    nav: Array,
+    weights: Array,
     market: PortfolioReplayMarket,
     /,
-) -> float:
+) -> Array:
     objective = problem.objective
-    mean = float(np.mean(returns)) if returns.size else 0.0
-    variance = float(np.var(returns)) if returns.size else 0.0
+    dtype = nav.dtype
+    zero = jnp.asarray(0.0, dtype=dtype)
+    has_returns = returns.shape[0] > 0
+    mean = jnp.mean(returns) if has_returns else zero
+    variance = jnp.var(returns) if has_returns else zero
     if isinstance(objective, MeanVarianceObjective):
-        return objective.risk_aversion * variance - objective.return_weight * mean
+        return (
+            jnp.asarray(objective.risk_aversion, dtype=dtype) * variance
+            - jnp.asarray(objective.return_weight, dtype=dtype) * mean
+        )
     if isinstance(objective, TrackingErrorObjective):
         if market.benchmark_returns is None:
             raise ValueError("Tracking replay requires benchmark_returns.")
-        active = returns - np.asarray(market.benchmark_returns)
+        active = returns - market.benchmark_returns.astype(dtype)
+        active_mse = jnp.mean(active * active) if has_returns else zero
         return (
-            objective.tracking_aversion * float(np.mean(active * active))
-            - objective.return_weight * mean
+            jnp.asarray(objective.tracking_aversion, dtype=dtype) * active_mse
+            - jnp.asarray(objective.return_weight, dtype=dtype) * mean
         )
     if isinstance(objective, BlackLittermanObjective):
-        return objective.risk_aversion * variance - mean
+        return jnp.asarray(objective.risk_aversion, dtype=dtype) * variance - mean
     if isinstance(objective, FiniteScenarioKellyObjective):
-        if np.any(nav <= objective.bankruptcy_floor):
-            return float("inf")
-        return -float(np.mean(np.log1p(returns))) if returns.size else 0.0
+        bankrupt = jnp.any(nav <= jnp.asarray(objective.bankruptcy_floor, dtype=dtype))
+        if not has_returns:
+            return jnp.where(bankrupt, jnp.asarray(jnp.inf, dtype=dtype), zero)
+        safe_returns = jnp.where(returns > jnp.asarray(-1.0, dtype=dtype), returns, zero)
+        return jnp.where(
+            bankrupt,
+            jnp.asarray(jnp.inf, dtype=dtype),
+            -jnp.mean(jnp.log1p(safe_returns)),
+        )
     losses = -returns
     if isinstance(objective, CVaRObjective):
-        probabilities = np.full(losses.shape, 1.0 / losses.size)
-        _, tail = _weighted_tail(losses, probabilities, objective.confidence)
-        return objective.risk_weight * tail - objective.return_weight * mean
+        if not has_returns:
+            return zero
+        probabilities = jnp.full(losses.shape, 1.0 / losses.shape[0], dtype=dtype)
+        tail = expected_shortfall(losses, probabilities, objective.confidence)
+        return (
+            jnp.asarray(objective.risk_weight, dtype=dtype) * tail
+            - jnp.asarray(objective.return_weight, dtype=dtype) * mean
+        )
     if isinstance(objective, SpectralRiskObjective):
-        probabilities = np.full(losses.shape, 1.0 / losses.size)
-        risk = 0.0
-        for confidence, weight in zip(
-            np.asarray(objective.confidences), np.asarray(objective.weights), strict=True
-        ):
-            _, tail = _weighted_tail(losses, probabilities, float(confidence))
-            risk += float(weight) * tail
-        return objective.risk_weight * risk - objective.return_weight * mean
+        if not has_returns:
+            return zero
+        probabilities = jnp.full(losses.shape, 1.0 / losses.shape[0], dtype=dtype)
+        risk = spectral_risk(
+            losses, probabilities, objective.confidences, objective.weights
+        )
+        return (
+            jnp.asarray(objective.risk_weight, dtype=dtype) * risk
+            - jnp.asarray(objective.return_weight, dtype=dtype) * mean
+        )
     if isinstance(objective, (EVaRObjective, KLDivergenceRobustObjective)):
+        if not has_returns:
+            return zero
         radius = (
             objective.relative_entropy_radius
             if isinstance(objective, EVaRObjective)
             else objective.radius
         )
+        probabilities = jnp.full(losses.shape, 1.0 / losses.shape[0], dtype=dtype)
+        risk, _ = _entropic_risk_from_radius(losses, probabilities, radius)
         return (
-            objective.risk_weight * _entropic_risk(losses, radius)
-            - objective.return_weight * mean
+            jnp.asarray(objective.risk_weight, dtype=dtype) * risk
+            - jnp.asarray(objective.return_weight, dtype=dtype) * mean
         )
     if isinstance(objective, DrawdownRiskObjective):
-        peak = np.maximum.accumulate(nav)
-        drawdown = np.max((peak - nav) / np.maximum(peak, np.finfo(nav.dtype).tiny))
-        return objective.risk_weight * float(drawdown) - objective.return_weight * mean
+        peak = jnp.maximum.accumulate(nav)
+        tiny = jnp.asarray(jnp.finfo(dtype).tiny, dtype=dtype)
+        drawdown = jnp.max((peak - nav) / jnp.maximum(peak, tiny))
+        return (
+            jnp.asarray(objective.risk_weight, dtype=dtype) * drawdown
+            - jnp.asarray(objective.return_weight, dtype=dtype) * mean
+        )
+    if isinstance(objective, WassersteinDROObjective):
+        return _realized_wasserstein_objective(objective, losses, mean, weights)
     raise TypeError("Unsupported realized objective.")
+
+
+def _initial_portfolio_state(
+    ledger: PortfolioLedger,
+    asset_index: dict[str, int],
+    currency_index: dict[str, int],
+    asset_count: int,
+    currency_count: int,
+    dtype: jnp.dtype,
+    /,
+) -> tuple[Array, Array, Array]:
+    quantities = jnp.zeros((asset_count,), dtype=dtype)
+    for holding in ledger.initial_holdings:
+        if holding.asset.asset_id not in asset_index:
+            raise ValueError(
+                "Every initial holding must be present in the replay market."
+            )
+        quantities = quantities.at[asset_index[holding.asset.asset_id]].add(
+            jnp.asarray(holding.quantity, dtype=dtype)
+        )
+    cash = jnp.zeros((currency_count,), dtype=dtype)
+    for balance in ledger.initial_cash:
+        key = balance.currency.currency_id
+        if key not in currency_index:
+            raise ValueError(
+                "Every initial cash currency must be present in the replay market."
+            )
+        units = jnp.asarray(balance.amount.atoms, dtype=dtype) / jnp.asarray(
+            balance.currency.atoms_per_unit, dtype=dtype
+        )
+        cash = cash.at[currency_index[key]].add(units)
+    pending = jnp.zeros((currency_count,), dtype=dtype)
+    return quantities, cash, pending
+
+
+def _aggregate_trade_events(
+    trades: tuple[LedgerTrade, ...],
+    costs: ReplayCostInputs,
+    market: PortfolioReplayMarket,
+    asset_index: dict[str, int],
+    asset_currency: Array,
+    /,
+) -> tuple[Array, Array, Array, Array, Array]:
+    times, asset_count = market.prices.shape
+    currency_count = len(market.currencies)
+    dtype = market.prices.dtype
+    qty_delta = jnp.zeros((times, asset_count), dtype=dtype)
+    exec_liability = jnp.zeros((times, currency_count), dtype=dtype)
+    settle_liability = jnp.zeros((times, currency_count), dtype=dtype)
+    tx_cost = jnp.zeros((times,), dtype=dtype)
+    tax_cost = jnp.zeros((times,), dtype=dtype)
+    if not trades:
+        return qty_delta, exec_liability, settle_liability, tx_cost, tax_cost
+    trade_qty = jnp.stack(
+        tuple(jnp.asarray(trade.quantity, dtype=dtype) for trade in trades)
+    )
+    exec_t = jnp.asarray(
+        tuple(trade.execution_index for trade in trades), dtype=jnp.int32
+    )
+    settle_t = jnp.asarray(
+        tuple(trade.settlement_index for trade in trades), dtype=jnp.int32
+    )
+    trade_asset = jnp.asarray(
+        tuple(asset_index[trade.asset.asset_id] for trade in trades), dtype=jnp.int32
+    )
+    trade_currency = asset_currency[trade_asset]
+    exec_prices = market.prices[exec_t, trade_asset]
+    exec_tc_rates = market.transaction_cost_rates[exec_t, trade_asset].astype(dtype)
+    exec_fx = market.fx_to_base[exec_t, trade_currency].astype(dtype)
+    impact = jnp.abs(trade_qty) * exec_prices * exec_tc_rates
+    economic_cost = impact + costs.commissions.astype(dtype)
+    tax_local = costs.tax_costs.astype(dtype)
+    liabilities = trade_qty * exec_prices + economic_cost + tax_local
+    qty_delta = qty_delta.at[exec_t, trade_asset].add(trade_qty)
+    exec_liability = exec_liability.at[exec_t, trade_currency].add(liabilities)
+    settle_liability = settle_liability.at[settle_t, trade_currency].add(liabilities)
+    tx_cost = tx_cost.at[exec_t].add(economic_cost * exec_fx)
+    tax_cost = tax_cost.at[exec_t].add(tax_local * exec_fx)
+    return qty_delta, exec_liability, settle_liability, tx_cost, tax_cost
+
+
+def _scan_accounting(
+    initial_quantities: Array,
+    initial_cash: Array,
+    initial_pending: Array,
+    market: PortfolioReplayMarket,
+    asset_currency: Array,
+    trade_deltas: tuple[Array, Array, Array, Array, Array],
+    /,
+) -> tuple[Array, Array, Array, Array, Array, Array, Array, Array, Array]:
+    times, asset_count = market.prices.shape
+    currency_count = len(market.currencies)
+    dtype = market.prices.dtype
+    zero = jnp.asarray(0.0, dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+    zero_i32 = jnp.asarray(0, dtype=jnp.int32)
+    qty_delta, exec_liability, settle_liability, tx_cost, tax_cost = trade_deltas
+    funding_padded = jnp.concatenate(
+        (jnp.zeros((1, currency_count), dtype=dtype), market.funding_rates.astype(dtype)),
+        axis=0,
+    )
+    cash_borrow_padded = jnp.concatenate(
+        (
+            jnp.zeros((1, currency_count), dtype=dtype),
+            market.cash_borrow_rates.astype(dtype),
+        ),
+        axis=0,
+    )
+    asset_borrow_padded = jnp.concatenate(
+        (
+            jnp.zeros((1, asset_count), dtype=dtype),
+            market.asset_borrow_rates.astype(dtype),
+        ),
+        axis=0,
+    )
+    step_indices = jnp.arange(times, dtype=jnp.int32)
+
+    def _step(
+        carry: tuple[Array, Array, Array, Array],
+        step_inputs: tuple[
+            Array, Array, Array, Array, Array, Array, Array, Array, Array, Array, Array
+        ],
+    ) -> tuple[
+        tuple[Array, Array, Array, Array],
+        tuple[Array, Array, Array, Array, Array, Array, Array, Array, Array],
+    ]:
+        quantities, cash, pending, previous_nav = carry
+        (
+            step_index,
+            price_t,
+            fx_t,
+            funding_t,
+            cash_borrow_t,
+            asset_borrow_t,
+            qty_delta_t,
+            exec_liab_t,
+            settle_liab_t,
+            tx_cost_t,
+            tax_cost_t,
+        ) = step_inputs
+        current_asset_base = price_t * fx_t[asset_currency]
+        pre_event_nav = jnp.sum(quantities * current_asset_base) + jnp.sum(
+            (cash - pending) * fx_t
+        )
+        is_first = step_index == zero_i32
+        prev_nav = jnp.where(is_first, pre_event_nav, previous_nav)
+        revaluation_t = jnp.where(is_first, zero, pre_event_nav - prev_nav)
+
+        positive = jnp.maximum(cash, zero) * funding_t
+        negative = jnp.minimum(cash, zero) * cash_borrow_t
+        accrual_local = positive + negative
+        cash_after_accrual = cash + accrual_local
+
+        asset_short_cost = jnp.maximum(-quantities, zero) * price_t * asset_borrow_t
+        short_cost_local = (
+            jnp.zeros((currency_count,), dtype=dtype)
+            .at[asset_currency]
+            .add(asset_short_cost)
+        )
+        cash_after_borrow = cash_after_accrual - short_cost_local
+        funding_pnl_t = jnp.sum(accrual_local * fx_t)
+        borrow_cost_t = jnp.sum(short_cost_local * fx_t)
+
+        quantities_next = quantities + qty_delta_t
+        pending_next = pending + exec_liab_t - settle_liab_t
+        cash_next = cash_after_borrow - settle_liab_t
+
+        nav_t = jnp.sum(quantities_next * current_asset_base) + jnp.sum(
+            (cash_next - pending_next) * fx_t
+        )
+        expected_t = (
+            prev_nav
+            + revaluation_t
+            + funding_pnl_t
+            - borrow_cost_t
+            - tx_cost_t
+            - tax_cost_t
+        )
+        residual_t = nav_t - expected_t
+        asset_values = quantities_next * current_asset_base
+        positive_nav = nav_t > zero
+        safe_nav = jnp.where(positive_nav, nav_t, one)
+        weights_t = jnp.where(positive_nav, asset_values / safe_nav, zero)
+        return (
+            (quantities_next, cash_next, pending_next, nav_t),
+            (
+                nav_t,
+                quantities_next,
+                cash_next,
+                pending_next,
+                weights_t,
+                revaluation_t,
+                funding_pnl_t,
+                borrow_cost_t,
+                residual_t,
+            ),
+        )
+
+    _, outputs = jax.lax.scan(
+        _step,
+        (initial_quantities, initial_cash, initial_pending, zero),
+        (
+            step_indices,
+            market.prices,
+            market.fx_to_base.astype(dtype),
+            funding_padded,
+            cash_borrow_padded,
+            asset_borrow_padded,
+            qty_delta,
+            exec_liability,
+            settle_liability,
+            tx_cost,
+            tax_cost,
+        ),
+    )
+    return outputs
 
 
 def replay_self_financing(
@@ -374,9 +715,7 @@ def replay_self_financing(
         costs, ReplayCostInputs
     ):
         raise TypeError("problem and costs have incorrect types.")
-    confidence = float(risk_confidence)
-    if not isfinite(confidence) or not 0.0 < confidence < 1.0:
-        raise ValueError("risk_confidence must lie in (0, 1).")
+    confidence = _validate_confidence(risk_confidence, "risk_confidence")
     trades = ledger.trades
     if costs.commissions.shape != (len(trades),) or costs.tax_costs.shape != (
         len(trades),
@@ -398,160 +737,90 @@ def replay_self_financing(
         raise ValueError(
             "Every trade execution and settlement must lie in the replay horizon."
         )
-    quantities = np.zeros((asset_count,), dtype=np.asarray(market.prices).dtype)
-    for holding in ledger.initial_holdings:
-        if holding.asset.asset_id not in asset_index:
-            raise ValueError(
-                "Every initial holding must be present in the replay market."
-            )
-        quantities[asset_index[holding.asset.asset_id]] += float(
-            np.asarray(holding.quantity)
-        )
-    cash = np.zeros((len(market.currencies),), dtype=quantities.dtype)
-    for balance in ledger.initial_cash:
-        key = balance.currency.currency_id
-        if key not in currency_index:
-            raise ValueError(
-                "Every initial cash currency must be present in the replay market."
-            )
-        cash[currency_index[key]] += (
-            int(np.asarray(balance.amount.atoms)) / balance.currency.atoms_per_unit
-        )
-    pending = np.zeros_like(cash)
-    liabilities = np.zeros((len(trades),), dtype=quantities.dtype)
-    holdings_history = np.zeros((times, asset_count), dtype=quantities.dtype)
-    cash_history = np.zeros((times, cash.size), dtype=quantities.dtype)
-    pending_history = np.zeros_like(cash_history)
-    weight_history = np.zeros((times, asset_count), dtype=quantities.dtype)
-    nav = np.zeros((times,), dtype=quantities.dtype)
-    revaluation = np.zeros_like(nav)
-    funding_pnl = np.zeros_like(nav)
-    borrow_cost = np.zeros_like(nav)
-    transaction_cost = np.zeros_like(nav)
-    tax_cost = np.zeros_like(nav)
-    residual = np.zeros_like(nav)
-    prices = np.asarray(market.prices)
-    fx = np.asarray(market.fx_to_base)
-    asset_currency = np.asarray(market.asset_currency_index, dtype=np.int64)
-    trade_by_execution: list[list[int]] = [[] for _ in range(times)]
-    trade_by_settlement: list[list[int]] = [[] for _ in range(times)]
-    for index, trade in enumerate(trades):
-        trade_by_execution[trade.execution_index].append(index)
-        trade_by_settlement[trade.settlement_index].append(index)
-    previous_nav = None
-    for time in range(times):
-        current_asset_base = prices[time] * fx[time, asset_currency]
-        pre_event_nav = float(
-            np.sum(quantities * current_asset_base) + np.sum((cash - pending) * fx[time])
-        )
-        if previous_nav is None:
-            previous_nav = pre_event_nav
-            revaluation[time] = 0.0
-        else:
-            revaluation[time] = pre_event_nav - previous_nav
-        accrual_local = np.zeros_like(cash)
-        if time > 0:
-            positive = np.maximum(cash, 0.0) * np.asarray(market.funding_rates)[time - 1]
-            negative = (
-                np.minimum(cash, 0.0) * np.asarray(market.cash_borrow_rates)[time - 1]
-            )
-            accrual_local = positive + negative
-            cash += accrual_local
-            short_cost_local = np.zeros_like(cash)
-            for asset in range(asset_count):
-                cost = (
-                    max(-quantities[asset], 0.0)
-                    * prices[time, asset]
-                    * float(np.asarray(market.asset_borrow_rates)[time - 1, asset])
-                )
-                short_cost_local[asset_currency[asset]] += cost
-            cash -= short_cost_local
-            funding_pnl[time] = float(np.sum(accrual_local * fx[time]))
-            borrow_cost[time] = float(np.sum(short_cost_local * fx[time]))
-        for trade_index in trade_by_execution[time]:
-            trade = trades[trade_index]
-            asset = asset_index[trade.asset.asset_id]
-            currency = asset_currency[asset]
-            quantity = float(np.asarray(trade.quantity))
-            impact = (
-                abs(quantity)
-                * prices[time, asset]
-                * float(np.asarray(market.transaction_cost_rates)[time, asset])
-            )
-            commission = float(np.asarray(costs.commissions)[trade_index])
-            tax = float(np.asarray(costs.tax_costs)[trade_index])
-            economic_cost = impact + commission
-            liability = quantity * prices[time, asset] + economic_cost + tax
-            liabilities[trade_index] = liability
-            quantities[asset] += quantity
-            pending[currency] += liability
-            transaction_cost[time] += (economic_cost) * fx[time, currency]
-            tax_cost[time] += tax * fx[time, currency]
-        for trade_index in trade_by_settlement[time]:
-            trade = trades[trade_index]
-            asset = asset_index[trade.asset.asset_id]
-            currency = asset_currency[asset]
-            cash[currency] -= liabilities[trade_index]
-            pending[currency] -= liabilities[trade_index]
-        nav[time] = float(
-            np.sum(quantities * current_asset_base) + np.sum((cash - pending) * fx[time])
-        )
-        expected = (
-            previous_nav
-            + revaluation[time]
-            + funding_pnl[time]
-            - borrow_cost[time]
-            - transaction_cost[time]
-            - tax_cost[time]
-        )
-        residual[time] = nav[time] - expected
-        holdings_history[time], cash_history[time], pending_history[time] = (
-            quantities,
-            cash,
-            pending,
-        )
-        asset_values = quantities * current_asset_base
-        if nav[time] != 0.0:
-            weight_history[time] = asset_values / nav[time]
-        previous_nav = nav[time]
-    if not np.isfinite(nav[0]) or nav[0] <= 0.0:
-        raise ValueError(
-            "Replay requires strictly positive initial post-event net asset value."
-        )
-    period_returns = nav[1:] / nav[:-1] - 1.0
-    probabilities = (
-        np.full(period_returns.shape, 1.0 / period_returns.size)
-        if period_returns.size
-        else np.empty((0,), dtype=nav.dtype)
+    dtype = market.prices.dtype
+    zero = jnp.asarray(0.0, dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+    asset_currency = jnp.asarray(market.asset_currency_index, dtype=jnp.int32)
+    initial_quantities, initial_cash, initial_pending = _initial_portfolio_state(
+        ledger, asset_index, currency_index, asset_count, len(currency_ids), dtype
     )
-    if period_returns.size:
-        value_at_risk, expected_shortfall = _weighted_tail(
-            -period_returns, probabilities, confidence
+    trade_deltas = _aggregate_trade_events(
+        trades, costs, market, asset_index, asset_currency
+    )
+    _, _, _, transaction_cost, tax_cost = trade_deltas
+    (
+        nav,
+        holdings_history,
+        cash_history,
+        pending_history,
+        weight_history,
+        revaluation,
+        funding_pnl,
+        borrow_cost,
+        residual,
+    ) = _scan_accounting(
+        initial_quantities,
+        initial_cash,
+        initial_pending,
+        market,
+        asset_currency,
+        trade_deltas,
+    )
+    nav = eqx.error_if(
+        nav,
+        ~jnp.isfinite(nav[0]) | (nav[0] <= zero),
+        "Replay requires strictly positive initial post-event net asset value.",
+    )
+    solvent_prev = nav[:-1] > zero
+    safe_prev = jnp.where(solvent_prev, nav[:-1], one)
+    raw_returns = nav[1:] / safe_prev - one
+    nan_scalar = jnp.asarray(jnp.nan, dtype=dtype)
+    period_returns = jnp.where(solvent_prev, raw_returns, nan_scalar)
+    all_solvent = jnp.all(nav > zero)
+    safe_returns = jnp.where(solvent_prev, raw_returns, zero)
+    if period_returns.shape[0] > 0:
+        probabilities = jnp.full(
+            period_returns.shape, 1.0 / period_returns.shape[0], dtype=dtype
         )
+        atoms = cvar_atoms(-safe_returns, probabilities, confidence)
+        value_at_risk = jnp.where(all_solvent, atoms.value_at_risk, nan_scalar)
+        realized_es = jnp.where(all_solvent, atoms.expected_shortfall, nan_scalar)
     else:
-        value_at_risk, expected_shortfall = 0.0, 0.0
+        value_at_risk = zero
+        realized_es = zero
     violations = _constraint_violation(problem, weight_history)
-    objective = _realized_objective(problem, period_returns, nav, market)
-    tolerance = 256.0 * np.finfo(nav.dtype).eps * np.maximum(np.abs(nav), 1.0)
-    valid = np.all(np.isfinite(nav)) and np.all(np.abs(residual) <= tolerance)
+    raw_objective = _realized_objective(
+        problem, safe_returns, nav, weight_history, market
+    )
+    objective = (
+        raw_objective
+        if isinstance(problem.objective, FiniteScenarioKellyObjective)
+        else jnp.where(all_solvent, raw_objective, nan_scalar)
+    )
+    tolerance = jnp.asarray(256.0 * jnp.finfo(dtype).eps, dtype=dtype) * jnp.maximum(
+        jnp.abs(nav), one
+    )
+    valid = (
+        jnp.all(jnp.isfinite(nav)) & all_solvent & jnp.all(jnp.abs(residual) <= tolerance)
+    )
     return RealizedPortfolioResult(
-        net_asset_value=jnp.asarray(nav),
-        period_returns=jnp.asarray(period_returns),
-        holdings=jnp.asarray(holdings_history),
-        cash=jnp.asarray(cash_history),
-        unsettled_payables=jnp.asarray(pending_history),
-        weights=jnp.asarray(weight_history),
-        market_and_fx_pnl=jnp.asarray(revaluation),
-        funding_pnl=jnp.asarray(funding_pnl),
-        asset_borrow_cost=jnp.asarray(borrow_cost),
-        transaction_cost=jnp.asarray(transaction_cost),
-        tax_cost=jnp.asarray(tax_cost),
-        constraint_violation=jnp.asarray(violations),
-        self_financing_residual=jnp.asarray(residual),
-        realized_objective=jnp.asarray(objective),
-        realized_var=jnp.asarray(value_at_risk),
-        realized_expected_shortfall=jnp.asarray(expected_shortfall),
-        valid=jnp.asarray(valid),
+        net_asset_value=nav,
+        period_returns=period_returns,
+        holdings=holdings_history,
+        cash=cash_history,
+        unsettled_payables=pending_history,
+        weights=weight_history,
+        market_and_fx_pnl=revaluation,
+        funding_pnl=funding_pnl,
+        asset_borrow_cost=borrow_cost,
+        transaction_cost=transaction_cost,
+        tax_cost=tax_cost,
+        constraint_violation=violations,
+        self_financing_residual=residual,
+        realized_objective=objective,
+        realized_var=value_at_risk,
+        realized_expected_shortfall=realized_es,
+        valid=valid,
         ledger_id=ledger.ledger_id,
         problem_id=problem.problem_id,
     )
