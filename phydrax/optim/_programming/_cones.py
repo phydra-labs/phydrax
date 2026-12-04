@@ -7,9 +7,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from math import sqrt
 from operator import index
-from typing import Any
+from typing import Any, final
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 from jax import Array
 
@@ -26,6 +27,22 @@ def _cone_dimension(value: int, name: str, minimum: int, /) -> int:
     return size
 
 
+def _safe_norm(value: Array, /, *, keepdims: bool = False) -> Array:
+    """Euclidean norm along the trailing axis with zero-safe reverse-mode VJP."""
+    if value.shape[-1] == 0:
+        shape = value.shape[:-1] + ((1,) if keepdims else ())
+        return jnp.zeros(shape, dtype=value.dtype)
+    scale = jnp.max(jnp.abs(value), axis=-1, keepdims=True)
+    nz = scale > 0.0
+    safe_scale = jax.lax.stop_gradient(jnp.where(nz, scale, 1.0))
+    scaled = value / safe_scale
+    sq = jnp.sum(scaled * scaled, axis=-1, keepdims=keepdims)
+    out_scale = safe_scale if keepdims else jnp.squeeze(safe_scale, axis=-1)
+    out_nz = nz if keepdims else jnp.squeeze(nz, axis=-1)
+    return jnp.where(out_nz, out_scale * jnp.sqrt(jnp.where(out_nz, sq, 1.0)), 0.0)
+
+
+@final
 class ZeroCone(AbstractConvexCone):
     """The singleton cone containing only the origin."""
 
@@ -42,13 +59,14 @@ class ZeroCone(AbstractConvexCone):
 
     def interior_margin(self, value: Any, /) -> Array:
         array = self._validate(value)
-        return -jnp.linalg.norm(array, axis=-1)
+        return -_safe_norm(array)
 
     def dual_projection_smoothness_margin(self, value: Any, /) -> Array:
         array = self._validate(value)
         return jnp.full(array.shape[:-1], jnp.inf, dtype=array.dtype)
 
 
+@final
 class NonnegativeCone(AbstractConvexCone):
     """Elementwise nonnegative orthant."""
 
@@ -78,6 +96,7 @@ class NonnegativeCone(AbstractConvexCone):
         return jnp.min(jnp.abs(array), axis=-1)
 
 
+@final
 class SecondOrderCone(AbstractConvexCone):
     """Lorentz cone ``(t, x)`` satisfying ``||x||₂ <= t``."""
 
@@ -92,8 +111,8 @@ class SecondOrderCone(AbstractConvexCone):
         array = self._validate(value)
         scalar = array[..., :1]
         vector = array[..., 1:]
-        norm = jnp.linalg.norm(vector, axis=-1, keepdims=True)
-        safe_norm = jnp.maximum(norm, jnp.finfo(array.dtype).tiny)
+        norm = _safe_norm(vector, keepdims=True)
+        safe_norm = jnp.where(norm > 0.0, norm, 1.0)
         middle_scalar = 0.5 * (norm + scalar)
         middle_vector = 0.5 * (1.0 + scalar / safe_norm) * vector
         middle = jnp.concatenate((middle_scalar, middle_vector), axis=-1)
@@ -106,15 +125,16 @@ class SecondOrderCone(AbstractConvexCone):
 
     def interior_margin(self, value: Any, /) -> Array:
         array = self._validate(value)
-        return array[..., 0] - jnp.linalg.norm(array[..., 1:], axis=-1)
+        return array[..., 0] - _safe_norm(array[..., 1:])
 
     def dual_projection_smoothness_margin(self, value: Any, /) -> Array:
         array = self._validate(value)
         scalar = array[..., 0]
-        norm = jnp.linalg.norm(array[..., 1:], axis=-1)
+        norm = _safe_norm(array[..., 1:])
         return jnp.minimum(jnp.abs(norm - scalar), jnp.abs(norm + scalar))
 
 
+@final
 class RotatedSecondOrderCone(AbstractConvexCone):
     """Rotated cone ``(x, y, z)`` satisfying ``2xy >= ||z||₂²`` and ``x,y >= 0``."""
 
@@ -168,11 +188,13 @@ class RotatedSecondOrderCone(AbstractConvexCone):
         return self._soc.dual_projection_smoothness_margin(self._to_soc(array))
 
 
+@final
 class ProductCone(AbstractConvexCone):
     """Ordered product of cone blocks over one flat trailing axis."""
 
     cones: tuple[AbstractConvexCone, ...]
     slices: tuple[slice, ...] = eqx.field(static=True)
+    _runs: tuple[tuple[int, slice, int], ...] = eqx.field(static=True)
 
     def __init__(self, cones: Sequence[AbstractConvexCone] = (), /) -> None:
         requested = tuple(cones)
@@ -194,12 +216,30 @@ class ProductCone(AbstractConvexCone):
             )
         cursor = 0
         slices: list[slice] = []
-        for cone in cones_:
+        runs: list[tuple[int, slice, int]] = []
+        for idx, cone in enumerate(cones_):
             dimension = index(cone.dimension)
-            slices.append(slice(cursor, cursor + dimension))
+            block = slice(cursor, cursor + dimension)
+            slices.append(block)
             cursor += dimension
+            if (
+                runs
+                and dimension > 0
+                and type(cones_[runs[-1][0]]) is type(cone)
+                and cones_[runs[-1][0]].cone_id == cone.cone_id
+                and runs[-1][1].stop == block.start
+            ):
+                prev_idx, prev_slice, prev_count = runs[-1]
+                runs[-1] = (
+                    prev_idx,
+                    slice(prev_slice.start, block.stop),
+                    prev_count + 1,
+                )
+            else:
+                runs.append((idx, block, 1))
         self.cones = cones_
         self.slices = tuple(slices)
+        self._runs = tuple(runs)
         self.dimension = cursor
         self.cone_id = canonical_fingerprint(
             {"kind": "product-cone", "blocks": [cone.cone_id for cone in cones_]}
@@ -214,53 +254,72 @@ class ProductCone(AbstractConvexCone):
             return jnp.empty(reference.shape[:-1] + (0,), dtype=reference.dtype)
         return jnp.concatenate(blocks, axis=-1)
 
+    def _project_runs(self, array: Array, /, *, dual: bool) -> Array:
+        batch_shape = array.shape[:-1]
+        blocks: list[Array] = []
+        for cone_idx, run_slice, count in self._runs:
+            cone = self.cones[cone_idx]
+            segment = array[..., run_slice]
+            fn = cone.project_dual if dual else cone.project
+            if count == 1:
+                blocks.append(fn(segment))
+            else:
+                grouped = segment.reshape(batch_shape + (count, cone.dimension))
+                blocks.append(
+                    fn(grouped).reshape(batch_shape + (count * cone.dimension,))
+                )
+        return self._join(tuple(blocks), array)
+
     def project(self, value: Any, /) -> Array:
-        array = self._validate(value)
-        blocks = tuple(
-            cone.project(block)
-            for cone, block in zip(self.cones, self.split(array), strict=True)
-        )
-        return self._join(blocks, array)
+        return self._project_runs(self._validate(value), dual=False)
 
     def project_dual(self, value: Any, /) -> Array:
-        array = self._validate(value)
-        blocks = tuple(
-            cone.project_dual(block)
-            for cone, block in zip(self.cones, self.split(array), strict=True)
-        )
-        return self._join(blocks, array)
+        return self._project_runs(self._validate(value), dual=True)
+
+    def _margin_runs(self, array: Array, /, *, smoothness: bool) -> Array:
+        if not self.cones:
+            return jnp.full(array.shape[:-1], jnp.inf, dtype=array.dtype)
+        batch_shape = array.shape[:-1]
+        margins: list[Array] = []
+        for cone_idx, run_slice, count in self._runs:
+            cone = self.cones[cone_idx]
+            segment = array[..., run_slice]
+            fn = (
+                cone.dual_projection_smoothness_margin
+                if smoothness
+                else cone.interior_margin
+            )
+            if count == 1:
+                margins.append(fn(segment)[..., None])
+            else:
+                grouped = segment.reshape(batch_shape + (count, cone.dimension))
+                margins.append(fn(grouped))
+        return jnp.min(jnp.concatenate(margins, axis=-1), axis=-1)
 
     def interior_margin(self, value: Any, /) -> Array:
-        array = self._validate(value)
-        if not self.cones:
-            return jnp.full(array.shape[:-1], jnp.inf, dtype=array.dtype)
-        margins = tuple(
-            cone.interior_margin(block)
-            for cone, block in zip(self.cones, self.split(array), strict=True)
-        )
-        return jnp.min(jnp.stack(margins, axis=-1), axis=-1)
+        return self._margin_runs(self._validate(value), smoothness=False)
 
     def dual_projection_smoothness_margin(self, value: Any, /) -> Array:
-        array = self._validate(value)
-        if not self.cones:
-            return jnp.full(array.shape[:-1], jnp.inf, dtype=array.dtype)
-        margins = tuple(
-            cone.dual_projection_smoothness_margin(block)
-            for cone, block in zip(self.cones, self.split(array), strict=True)
-        )
-        return jnp.min(jnp.stack(margins, axis=-1), axis=-1)
+        return self._margin_runs(self._validate(value), smoothness=True)
 
     def block_complementarity(self, primal: Any, dual: Any, /) -> Array:
-        primal_ = self.split(primal)
-        dual_ = self.split(dual)
+        primal_arr = self._validate(primal)
+        dual_arr = self._validate(dual)
         if not self.cones:
-            reference = self._validate(primal)
-            return jnp.empty(reference.shape[:-1] + (0,), dtype=reference.dtype)
-        values = tuple(
-            cone.complementarity(p, d)
-            for cone, p, d in zip(self.cones, primal_, dual_, strict=True)
-        )
-        return jnp.stack(values, axis=-1)
+            return jnp.empty(primal_arr.shape[:-1] + (0,), dtype=primal_arr.dtype)
+        batch_shape = primal_arr.shape[:-1]
+        values: list[Array] = []
+        for cone_idx, run_slice, count in self._runs:
+            cone = self.cones[cone_idx]
+            p_seg = primal_arr[..., run_slice]
+            d_seg = dual_arr[..., run_slice]
+            if count == 1:
+                values.append(cone.complementarity(p_seg, d_seg)[..., None])
+            else:
+                p_grp = p_seg.reshape(batch_shape + (count, cone.dimension))
+                d_grp = d_seg.reshape(batch_shape + (count, cone.dimension))
+                values.append(cone.complementarity(p_grp, d_grp))
+        return jnp.concatenate(values, axis=-1)
 
 
 __all__ = [

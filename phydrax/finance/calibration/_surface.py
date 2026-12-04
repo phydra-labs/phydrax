@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import final
 
 import equinox as eqx
 import jax
@@ -39,6 +40,7 @@ def _ordered(value: ArrayLike, name: str, /, *, positive: bool = False) -> Array
     return eqx.error_if(array, invalid, f"{name} must be finite and strictly increasing.")
 
 
+@final
 class SVIParameters(StrictModule):
     """Raw-SVI total-variance parameters with non-negative global minimum."""
 
@@ -104,6 +106,7 @@ class SVIParameters(StrictModule):
         return self.slope * self.width**2 / (shifted**2 + self.width**2) ** 1.5
 
 
+@final
 class SVISlice(StrictModule):
     expiry: Array
     parameters: SVIParameters
@@ -123,6 +126,7 @@ class SVISlice(StrictModule):
         return jnp.sqrt(self.total_variance(log_moneyness) / self.expiry)
 
 
+@final
 class SVISurface(StrictModule):
     slices: tuple[SVISlice, ...]
     expiries: Array
@@ -149,29 +153,40 @@ class SVISurface(StrictModule):
         stacked = jnp.stack(
             tuple(value.total_variance(k) for value in self.slices), axis=0
         )
-        upper = (
-            jnp.clip(
-                jnp.searchsorted(self.expiries, expiry_, side="right"),
-                1,
-                self.slice_count - 1,
-            )
-            if self.slice_count > 1
-            else jnp.zeros_like(expiry_, dtype=jnp.int32)
+        below = expiry_ < self.expiries[0]
+        scaled_first = (jnp.maximum(expiry_, 0.0) / self.expiries[0]) * stacked[0]
+        if self.slice_count == 1:
+            return jnp.where(below, scaled_first, stacked[0])
+        upper = jnp.clip(
+            jnp.searchsorted(self.expiries, expiry_, side="right"),
+            1,
+            self.slice_count - 1,
         )
         lower = jnp.maximum(upper - 1, 0)
-        if self.slice_count == 1:
-            return stacked[0]
-        weight = jnp.clip(
-            (expiry_ - self.expiries[lower])
-            / (self.expiries[upper] - self.expiries[lower]),
+        raw_weight = (expiry_ - self.expiries[lower]) / (
+            self.expiries[upper] - self.expiries[lower]
+        )
+        weight = jnp.where(
+            below,
             0.0,
-            1.0,
+            jnp.where(expiry_ > self.expiries[-1], 1.0, raw_weight),
         )
         lower_value = jnp.take_along_axis(stacked, lower[None, ...], axis=0)[0]
         upper_value = jnp.take_along_axis(stacked, upper[None, ...], axis=0)[0]
-        return (1.0 - weight) * lower_value + weight * upper_value
+        interpolated = (1.0 - weight) * lower_value + weight * upper_value
+        return jnp.where(below, scaled_first, interpolated)
+
+    def implied_volatility(self, expiry: ArrayLike, log_moneyness: ArrayLike, /) -> Array:
+        expiry_ = jnp.asarray(expiry, dtype=jnp.float64)
+        expiry_ = eqx.error_if(
+            expiry_,
+            jnp.any(~jnp.isfinite(expiry_)) | jnp.any(expiry_ <= 0.0),
+            "expiry must be finite and positive.",
+        )
+        return jnp.sqrt(self.total_variance(expiry_, log_moneyness) / expiry_)
 
 
+@final
 class ESSVISurface(StrictModule):
     """Extended SSVI surface with monotone ATM variance and sufficient bounds."""
 
@@ -217,12 +232,26 @@ class ESSVISurface(StrictModule):
             gamma_, (gamma_ < 0.0) | (gamma_ > 1.0), "gamma must lie in [0, 1]."
         )
         phi = eta_ / (theta**gamma_ * (1.0 + theta) ** (1.0 - gamma_))
+        psi = theta * phi
         eta_ = eqx.error_if(
             eta_,
-            jnp.any(theta * phi * (1.0 + jnp.abs(rho)) >= 4.0)
-            | jnp.any(theta * phi**2 * (1.0 + jnp.abs(rho)) > 4.0),
+            jnp.any(psi * (1.0 + jnp.abs(rho)) >= 4.0)
+            | jnp.any(psi * phi * (1.0 + jnp.abs(rho)) > 4.0),
             "eSSVI parameters violate sufficient butterfly-arbitrage bounds.",
         )
+        # Hendriks-Martini (2019) Theorem 3.1 calendar no-arbitrage condition on slices:
+        # psi_i * (1 +/- rho_i) must be nondecreasing across expiries (with phi_i nonincreasing).
+        if expiries_.size > 1:
+            calendar_violation = (
+                jnp.any(jnp.diff(psi * (1.0 + rho)) < -1.0e-12)
+                | jnp.any(jnp.diff(psi * (1.0 - rho)) < -1.0e-12)
+                | jnp.any(jnp.diff(phi) > 1.0e-12)
+            )
+            eta_ = eqx.error_if(
+                eta_,
+                calendar_violation,
+                "eSSVI parameters violate Hendriks-Martini calendar no-arbitrage conditions.",
+            )
         self.expiries, self.atm_total_variances, self.correlations = expiries_, theta, rho
         self.eta, self.gamma, self.expiry_count = eta_, gamma_, expiries_.size
 
@@ -233,26 +262,46 @@ class ESSVISurface(StrictModule):
             jnp.any(~jnp.isfinite(expiry_)) | jnp.any(expiry_ <= 0.0),
             "expiry must be finite and positive.",
         )
-        return (
-            linear_interpolate(self.expiries, self.atm_total_variances, expiry_).values,
-            linear_interpolate(self.expiries, self.correlations, expiry_).values,
+        theta_ext = linear_interpolate(
+            self.expiries, self.atm_total_variances, expiry_, bounds="extrapolate"
+        ).values
+        rho_ext = linear_interpolate(
+            self.expiries, self.correlations, expiry_, bounds="extrapolate"
+        ).values
+        below = expiry_ < self.expiries[0]
+        above = expiry_ > self.expiries[-1]
+        theta = jnp.where(
+            below,
+            self.atm_total_variances[0],
+            jnp.where(above, self.atm_total_variances[-1], theta_ext),
         )
+        rho = jnp.where(
+            below,
+            self.correlations[0],
+            jnp.where(above, self.correlations[-1], rho_ext),
+        )
+        return theta, rho
 
     def total_variance(self, expiry: ArrayLike, log_moneyness: ArrayLike, /) -> Array:
-        theta, rho = self._theta_rho(expiry)
+        expiry_ = jnp.asarray(expiry, dtype=jnp.float64)
+        theta, rho = self._theta_rho(expiry_)
         k = jnp.asarray(log_moneyness, dtype=jnp.float64)
-        theta, rho, k = jnp.broadcast_arrays(theta, rho, k)
+        expiry_, theta, rho, k = jnp.broadcast_arrays(expiry_, theta, rho, k)
         phi = self.eta / (theta**self.gamma * (1.0 + theta) ** (1.0 - self.gamma))
-        return (
+        raw = (
             0.5
             * theta
             * (1.0 + rho * phi * k + jnp.sqrt((phi * k + rho) ** 2 + 1.0 - rho**2))
         )
+        below = expiry_ < self.expiries[0]
+        return jnp.where(below, (expiry_ / self.expiries[0]) * raw, raw)
 
     def implied_volatility(self, expiry: ArrayLike, log_moneyness: ArrayLike, /) -> Array:
-        return jnp.sqrt(self.total_variance(expiry, log_moneyness) / jnp.asarray(expiry))
+        expiry_ = jnp.asarray(expiry, dtype=jnp.float64)
+        return jnp.sqrt(self.total_variance(expiry_, log_moneyness) / expiry_)
 
 
+@final
 class VolatilityObservationSet(StrictModule):
     expiries: Array
     log_moneyness: Array
@@ -335,6 +384,7 @@ class VolatilityObservationSet(StrictModule):
         return self.implied_volatilities**2 * self.expiries
 
 
+@final
 class SurfaceArbitrageEvidence(StrictModule):
     minimum_total_variance: Array
     minimum_density_factor: Array

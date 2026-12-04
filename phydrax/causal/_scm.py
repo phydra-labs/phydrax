@@ -855,7 +855,11 @@ def compile_finite_scm(regime: MechanismRegime) -> CompiledFiniteSCM:
             VariableSelection(group, jnp.asarray([schema.index(name)], dtype=jnp.int32))
             for name in scope_names
         )
-        log_table = np.where(table > 0, np.log(table), -np.inf)
+        log_table = np.where(
+            table > 0,
+            np.log(np.where(table > 0, table, 1.0)),
+            -np.inf,
+        )
         factors.append(
             DenseTableFactorGroup(
                 selections,

@@ -4,7 +4,19 @@
 
 """Collateral, exposure, wrong-way risk, and valuation adjustments."""
 
-from ._bsde import evaluate_exposure_bsde, ExposureBSDEEvaluation, ExposureBSDERoute
+from ._bsde import (
+    BSDEControlMode,
+    BSDEQuadrature,
+    evaluate_exposure_bsde,
+    ExposureBSDEEvaluation,
+    ExposureBSDERoute,
+    NonlinearXVABSDEPlan,
+    NonlinearXVABSDEResult,
+    solve_nonlinear_xva_bsde,
+    XVABSDEDriverRoute,
+    XVABSDESolverRoute,
+    XVAFundingMode,
+)
 from ._collateral import (
     CloseoutConvention,
     CloseoutIdentityBinding,
@@ -63,6 +75,8 @@ from ._xva import (
 
 
 __all__ = [
+    "BSDEControlMode",
+    "BSDEQuadrature",
     "CVAResult",
     "CloseoutIdentityBinding",
     "CloseoutConvention",
@@ -88,6 +102,8 @@ __all__ = [
     "MarginFundingPolicy",
     "NettingSet",
     "NettingSetCollection",
+    "NonlinearXVABSDEPlan",
+    "NonlinearXVABSDEResult",
     "PathWeighting",
     "PathwiseExposure",
     "PathwiseTradeValues",
@@ -96,6 +112,9 @@ __all__ = [
     "WrongWayRiskLink",
     "WrongWayRiskMode",
     "WrongWayRiskResult",
+    "XVABSDEDriverRoute",
+    "XVABSDESolverRoute",
+    "XVAFundingMode",
     "XVAReplay",
     "XVAResult",
     "aggregate_exposure",
@@ -116,4 +135,5 @@ __all__ = [
     "replay_xva",
     "resolve_closeout",
     "simulate_exposure",
+    "solve_nonlinear_xva_bsde",
 ]
